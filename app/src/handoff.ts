@@ -5,8 +5,9 @@ import { lsGet, lsSet } from './util';
 const t = getT('handoff');
 
 // Continue with another tool. The new session is granted yi_session read access to the original one (`Hub::create` with
-// `handoffFrom`), so the default first message carries a short digest plus the session id for session_read; the new tool
-// never has to find or parse another tool's log. In the first turn it only reports back, without continuing the work.
+// `handoffFrom`), so the default first message gives the original session's title and id and asks the new tool to read
+// it with session_read instead of finding or parsing another tool's log (`{digest}` remains available for custom
+// templates). In the first turn it only reports back, without continuing the work.
 // Terminal sessions whose tool log the daemon can't parse (typed input isn't in our events) keep the log-file template
 
 /** Format notes for each tool's session files, so the new tool doesn't waste time guessing the format */
@@ -54,13 +55,16 @@ export function defaultHandoffTemplate(viaSessionRead = true): string {
 }
 
 /** The template a hand-off from `info` will use. supported false: the host's daemon predates session read grants
- *  (no `session.digest`), so the new session couldn't call session_read and the log-file template is used */
+ *  (no `session.readGrants` / `session.digest`), so the new session couldn't call session_read and the log-file template is used */
 export function handoffTemplate(info: SessionInfo, supported = true): string {
   return customHandoffTemplate() ?? defaultHandoffTemplate(supported && handoffViaSessionRead(info));
 }
 
 /** Whether the template needs the log file path ({path} / {format}) */
 export const templateNeedsPath = (tpl: string) => /\{(path|format)\}/.test(tpl);
+
+/** Whether the template needs the session digest ({digest}) */
+export const templateNeedsDigest = (tpl: string) => /\{digest\}/.test(tpl);
 
 /** The user's own template; null if never edited */
 export function customHandoffTemplate(): string | null {
@@ -80,7 +84,7 @@ export function handoffPrompt(info: SessionInfo, opts: { path?: string; exported
   const fmt = opts.exported ? t('markdownExportedByYiConsole') : formatHint(info.tool);
   const vars: Record<string, string> = {
     tool: TOOL_LABEL[info.tool],
-    title: info.title || t('untitledSession'),
+    title: info.title.trim() || t('untitledSession'),
     cwd: info.cwd,
     path: opts.path ?? '',
     format: fmt,

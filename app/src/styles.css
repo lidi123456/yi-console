@@ -11100,6 +11100,7 @@ button.wp-commit-title .chev {
 
 .ns-composer textarea {
   min-height: 88px;
+  max-height: 320px;
 }
 
 /* Open button: last in the chip row (Files) or at the end of the one-line command box (shell) */

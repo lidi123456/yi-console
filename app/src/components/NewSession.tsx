@@ -316,6 +316,28 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const hasInput = tool !== 'files' && !ns.resumeId;
   const canAttach = hasInput && aiTool && !bot;
 
+  // Fit the textarea to its wrapped content (up to 320 px for hand-off / Bot, 240 px otherwise)
+  useLayoutEffect(() => {
+    const el = ta.current;
+    if (!el || !hasInput) return;
+    const maxH = ns.handoff || bot ? 320 : 240;
+    const minH = bot ? 82 : 0;
+    const fit = () => {
+      el.style.height = '0px';
+      const border = el.offsetHeight - el.clientHeight;
+      el.style.height = `${Math.min(maxH, Math.max(minH, el.scrollHeight + border))}px`;
+    };
+    fit();
+    let lastW = el.clientWidth;
+    const ro = new ResizeObserver(() => {
+      if (el.clientWidth === lastW) return;
+      lastW = el.clientWidth;
+      fit();
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, hasInput, ns.handoff, bot]);
+
   useEffect(() => {
     setAccountSummary(null);
     setAccountId('');
@@ -898,7 +920,6 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                       addFiles(fs);
                     }
                   }}
-                  style={{ height: Math.min(ns.handoff || bot ? 320 : 240, Math.max(bot ? 82 : 0, 22 + text.split('\n').length * 20)) }}
                 />
               </div>
             )}

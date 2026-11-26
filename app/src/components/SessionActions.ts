@@ -3,7 +3,7 @@ import { errorToast, getState, loadSession, navigate, openNewSession, panelSessi
 import { rpc } from '../transport';
 import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
-import { handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsPath } from '../handoff';
+import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { canReferenceSessions, sessionDigest } from '../sessionRefs';
 import { writeClipboard } from '../clipboard';
 import { openAccountManager } from './AccountManagerModal';
@@ -101,24 +101,35 @@ export async function exportSession(hostId: string, info: SessionInfo, how: 'cop
 }
 
 /** Continue with another tool: open the new session dialog with a first message that asks the new tool to read the original
- *  session and report back. The new session gets yi_session read access to the original one, so the default message only
- *  carries a digest and the session id. The log file (for Cursor, a Markdown export into the upload directory) is only
- *  looked up when the template uses {path} / {format}, or for terminal sessions session_read can't fully see */
+ *  session and report back. The new session gets yi_session read access to the original one, so the default message carries
+ *  the session title and id for `session_read`, fetching `session.digest` only when a custom template uses `{digest}`. The
+ *  log file (for Cursor, a Markdown export into the upload directory) is only looked up when the template uses {path} /
+ *  {format}, or for terminal sessions session_read can't fully see */
 export async function handoffSession(hostId: string, info: SessionInfo, opts: { limit?: boolean } = {}) {
   try {
     // The daemon also says whether there's any user message: a session with no conversation yet has nothing to hand off
     // (the menu already filters most empty sessions; this catches ACP sessions created before anything was said, and after /clear).
     // Older daemons don't send hasUser; skip the check then
     let { path, hasUser } = await rpc<{ path: string | null; hasUser?: boolean }>(hostId, 'session.logFile', { sessionId: info.id });
-    // The digest doubles as a capability check: a daemon without it doesn't grant the new session read access either,
-    // so the hand-off falls back to the log file (or a Markdown export) as before
+    const custom = customHandoffTemplate();
+    const needDigest = !!custom && templateNeedsDigest(custom);
     let digest = '';
     let supported = true;
-    try {
-      digest = await sessionDigest(hostId, info.id);
-    } catch (e) {
-      if (!/未知方法|unknown method/i.test(String(e))) throw e;
-      supported = false;
+    if (needDigest) {
+      try {
+        digest = await sessionDigest(hostId, info.id);
+      } catch (e) {
+        if (!/未知方法|unknown method/i.test(String(e))) throw e;
+        supported = false;
+      }
+    } else if (handoffViaSessionRead(info) || custom) {
+      // Lightweight capability check: daemons that support session.readGrants also grant yi_session access on handoffFrom
+      try {
+        await rpc(hostId, 'session.readGrants', { sessionId: info.id });
+      } catch (e) {
+        if (!/未知方法|unknown method/i.test(String(e))) throw e;
+        supported = false;
+      }
     }
     const tpl = handoffTemplate(info, supported);
     const needPath = templateNeedsPath(tpl) || !supported || !handoffViaSessionRead(info);
