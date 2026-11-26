@@ -6681,39 +6681,401 @@ body.resizing-y {
   padding-top: 10px;
 }
 
-.upgrade-toast {
-  position: fixed;
-  right: 16px;
-  bottom: 16px;
-  z-index: 900;
+/* Title-bar / mobile-bar status pills (app self-update & daemon waiting upgrade) */
+.tb-status {
   display: flex;
   align-items: center;
-  gap: 10px;
-  max-width: 420px;
-  padding: 8px 12px;
-  font-size: 12.5px;
+  gap: 6px;
+  flex: none;
+  margin-right: 6px;
+  min-width: 0;
+}
+.tb-status:empty {
+  display: none;
+}
+.titlebar > .tb-status:last-child {
+  margin-right: 10px;
+}
+.mobile-bar .tb-status {
+  margin-left: auto;
+  margin-right: 0;
+}
+.app.framed .mobile-bar .tb-status {
+  display: none;
+}
+
+.tb-pill-wrap {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.tb-pill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 99px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.56);
+  border: 1px solid rgba(0, 0, 0, 0.1);
+  backdrop-filter: blur(8px);
+  white-space: nowrap;
+  max-width: 240px;
+  transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+button.tb-pill:hover {
+  background: rgba(255, 255, 255, 0.78);
+  border-color: rgba(0, 0, 0, 0.16);
+}
+.tb-pill.open {
+  border-color: var(--link);
+  box-shadow: 0 0 0 2px var(--focus);
+}
+
+.tb-pill-ok {
+  background: rgba(218, 251, 225, 0.85);
+  border-color: rgba(26, 127, 55, 0.28);
+  color: #116329;
+}
+.tb-pill-warn {
+  background: rgba(255, 248, 197, 0.86);
+  border-color: rgba(154, 103, 0, 0.28);
+  color: #7d4e00;
+}
+button.tb-pill-warn:hover {
+  background: rgba(255, 244, 173, 0.96);
+  border-color: rgba(154, 103, 0, 0.4);
+}
+.tb-pill-err {
+  background: rgba(255, 235, 233, 0.9);
+  border-color: rgba(207, 34, 46, 0.28);
+  color: var(--err);
+}
+button.tb-pill-err:hover {
+  background: rgba(255, 223, 220, 0.98);
+  border-color: rgba(207, 34, 46, 0.42);
+}
+
+/* Direct-action split pill for available app updates: [● vX.Y.Z] [Update Now] [×] */
+.tb-pill-split {
+  padding: 0 3px 0 0;
+  gap: 4px;
+  max-width: none;
+}
+.tb-pill-main {
+  height: 100%;
+  padding: 0 4px 0 8px;
+  border-radius: 99px 0 0 99px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: inherit;
+  font-size: inherit;
+  font-weight: 600;
+  line-height: 1;
+}
+.tb-pill-main:hover {
+  background: rgba(26, 127, 55, 0.09);
+}
+.tb-pill-ver {
+  max-width: 84px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tb-pill-cta {
+  height: 18px;
+  padding: 0 7px;
+  border-radius: 99px;
+  background: var(--ok);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  transition: filter 0.15s;
+}
+.tb-pill-cta:hover {
+  filter: brightness(0.94);
+}
+.tb-pill-x {
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+  opacity: 0.68;
+  flex: none;
+}
+.tb-pill-x:hover {
+  opacity: 1;
+  background: rgba(0, 0, 0, 0.08);
+}
+
+.tb-pill-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.tb-pill-ico {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.tb-pill-ico.ok {
+  color: var(--ok);
+}
+.tb-pill-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  flex: none;
+}
+.tb-pill-dot.ok {
+  background: var(--ok);
+  box-shadow: 0 0 0 2.5px rgba(26, 127, 55, 0.18);
+}
+.tb-pill-dot.warn {
+  background: var(--warn);
+  box-shadow: 0 0 0 2.5px rgba(154, 103, 0, 0.18);
+}
+.tb-pill-dot.err {
+  background: var(--err);
+  box-shadow: 0 0 0 2.5px rgba(207, 34, 46, 0.18);
+}
+.tb-pill-spin {
+  width: 11px;
+  height: 11px;
+  border-width: 1.5px;
+  flex: none;
+}
+.tb-pill-bar {
+  display: inline-block;
+  width: 46px;
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(0, 0, 0, 0.12);
+  overflow: hidden;
+  flex: none;
+}
+.tb-pill-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--ok);
+  transition: width 0.25s;
+}
+.tb-pill-bar-fill.indeterminate {
+  width: 38%;
+  animation: upgrade-slide 1.2s ease-in-out infinite;
+}
+
+/* Anchored details popover */
+.tb-status-pop {
+  position: fixed;
+  z-index: 950;
+  width: 348px;
+  max-width: calc(100vw - 20px);
   background: var(--panel);
   border: 1px solid var(--border);
-  border-radius: 10px;
+  border-radius: 12px;
   box-shadow: var(--shadow);
+  padding: 13px 15px;
+  color: var(--text);
 }
-
-/* Daemon upgrade waiting notice: one line, the message truncates before the button wraps */
-.upgrade-waiting { max-width: min(640px, calc(100vw - 32px)); white-space: nowrap; }
-.upgrade-waiting-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.upgrade-waiting .link-btn { flex: none; }
-
-/* App self-update (AppUpdate.tsx): corner notice reuses .upgrade-toast; above the daemon-upgrade notice if both show */
-.app-update {
-  bottom: 60px;
-  min-width: 260px;
+.tb-daemon-pop {
+  width: 376px;
 }
-.app-update .upgrade-bar {
-  margin-top: 6px;
+.tb-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
 }
-.app-update .link-btn.muted {
+.tb-pop-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13.5px;
+  font-weight: 600;
+  min-width: 0;
+}
+.tb-pop-ver {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 99px;
+  background: var(--add-bg);
+  color: var(--add-fg);
+  flex: none;
+}
+.tb-pop-meta {
+  font-size: 11.5px;
+  color: var(--text-3);
+  white-space: nowrap;
+  flex: none;
+}
+.tb-pop-msg {
+  line-height: 1.5;
+  margin-bottom: 10px;
+}
+.tb-pop-hint {
+  margin-top: 8px;
+}
+.tb-pop-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 12px;
+}
+.tb-daemon-list {
+  display: flex;
+  flex-direction: column;
+}
+.tb-host-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 0;
+  border-top: 1px solid var(--border);
+}
+.tb-host-row:first-child {
+  border-top: none;
+  padding-top: 2px;
+}
+.tb-host-row:last-child {
+  padding-bottom: 2px;
+}
+.tb-host-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+.tb-host-msg {
+  font-size: 11.5px;
   color: var(--text-2);
+  margin-top: 2px;
+  line-height: 1.4;
 }
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) .tb-pill {
+    background: rgba(255, 255, 255, 0.1);
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+  :root:not([data-theme='light']) button.tb-pill:hover {
+    background: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.22);
+  }
+  :root:not([data-theme='light']) .tb-pill-ok {
+    background: rgba(63, 185, 80, 0.18);
+    border-color: rgba(63, 185, 80, 0.36);
+    color: #7ee2a0;
+  }
+  :root:not([data-theme='light']) .tb-pill-main:hover {
+    background: rgba(63, 185, 80, 0.14);
+  }
+  :root:not([data-theme='light']) .tb-pill-cta {
+    color: #081b0c;
+  }
+  :root:not([data-theme='light']) .tb-pill-x:hover {
+    background: rgba(255, 255, 255, 0.12);
+  }
+  :root:not([data-theme='light']) .tb-pill-warn {
+    background: rgba(210, 153, 34, 0.18);
+    border-color: rgba(210, 153, 34, 0.36);
+    color: #f0c05a;
+  }
+  :root:not([data-theme='light']) button.tb-pill-warn:hover {
+    background: rgba(210, 153, 34, 0.26);
+    border-color: rgba(210, 153, 34, 0.48);
+  }
+  :root:not([data-theme='light']) .tb-pill-err {
+    background: rgba(248, 81, 73, 0.18);
+    border-color: rgba(248, 81, 73, 0.38);
+    color: #ff7b72;
+  }
+  :root:not([data-theme='light']) button.tb-pill-err:hover {
+    background: rgba(248, 81, 73, 0.26);
+    border-color: rgba(248, 81, 73, 0.5);
+  }
+  :root:not([data-theme='light']) .tb-pill-dot.ok {
+    box-shadow: 0 0 0 2.5px rgba(63, 185, 80, 0.24);
+  }
+  :root:not([data-theme='light']) .tb-pill-dot.warn {
+    box-shadow: 0 0 0 2.5px rgba(210, 153, 34, 0.24);
+  }
+  :root:not([data-theme='light']) .tb-pill-dot.err {
+    box-shadow: 0 0 0 2.5px rgba(248, 81, 73, 0.24);
+  }
+  :root:not([data-theme='light']) .tb-pill-bar {
+    background: rgba(255, 255, 255, 0.16);
+  }
+}
+
+:root[data-theme='dark'] .tb-pill {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+:root[data-theme='dark'] button.tb-pill:hover {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+:root[data-theme='dark'] .tb-pill-ok {
+  background: rgba(63, 185, 80, 0.18);
+  border-color: rgba(63, 185, 80, 0.36);
+  color: #7ee2a0;
+}
+:root[data-theme='dark'] .tb-pill-main:hover {
+  background: rgba(63, 185, 80, 0.14);
+}
+:root[data-theme='dark'] .tb-pill-cta {
+  color: #081b0c;
+}
+:root[data-theme='dark'] .tb-pill-x:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+:root[data-theme='dark'] .tb-pill-warn {
+  background: rgba(210, 153, 34, 0.18);
+  border-color: rgba(210, 153, 34, 0.36);
+  color: #f0c05a;
+}
+:root[data-theme='dark'] button.tb-pill-warn:hover {
+  background: rgba(210, 153, 34, 0.26);
+  border-color: rgba(210, 153, 34, 0.48);
+}
+:root[data-theme='dark'] .tb-pill-err {
+  background: rgba(248, 81, 73, 0.18);
+  border-color: rgba(248, 81, 73, 0.38);
+  color: #ff7b72;
+}
+:root[data-theme='dark'] button.tb-pill-err:hover {
+  background: rgba(248, 81, 73, 0.26);
+  border-color: rgba(248, 81, 73, 0.5);
+}
+:root[data-theme='dark'] .tb-pill-dot.ok {
+  box-shadow: 0 0 0 2.5px rgba(63, 185, 80, 0.24);
+}
+:root[data-theme='dark'] .tb-pill-dot.warn {
+  box-shadow: 0 0 0 2.5px rgba(210, 153, 34, 0.24);
+}
+:root[data-theme='dark'] .tb-pill-dot.err {
+  box-shadow: 0 0 0 2.5px rgba(248, 81, 73, 0.24);
+}
+:root[data-theme='dark'] .tb-pill-bar {
+  background: rgba(255, 255, 255, 0.16);
+}
+
 .app-update-section {
   margin-top: 10px;
   border-top: 1px solid var(--border);
@@ -6736,18 +7098,31 @@ body.resizing-y {
   border: 1px solid var(--border);
   border-radius: 8px;
 }
-/* Phones: notices at the top, clear of the input box (the daemon one sat on the send button); the app one below it if both show */
 @media (max-width: 760px) {
-  .app-update,
-  .upgrade-waiting {
-    left: 12px;
-    right: 12px;
-    bottom: auto;
-    top: calc(env(safe-area-inset-top, 0px) + 56px);
+  .mobile-bar .tb-pill {
+    background: var(--bg-2);
+    border-color: var(--border);
+    backdrop-filter: none;
+    max-width: 160px;
+  }
+  .mobile-bar .tb-pill-ok {
+    background: var(--add-bg);
+    border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+    color: var(--add-fg);
     max-width: none;
   }
-  .upgrade-waiting ~ .app-update {
-    top: calc(env(safe-area-inset-top, 0px) + 104px);
+  .mobile-bar .tb-pill-warn {
+    background: var(--warn-soft);
+    border-color: color-mix(in srgb, var(--warn) 32%, transparent);
+    color: var(--warn);
+  }
+  .mobile-bar .tb-pill-err {
+    background: var(--err-soft);
+    border-color: color-mix(in srgb, var(--err) 32%, transparent);
+    color: var(--err);
+  }
+  .mobile-bar .tb-pill-ver {
+    max-width: 62px;
   }
 }
 
@@ -10547,13 +10922,27 @@ button.wp-commit-title .chev {
 }
 
 @media (max-width: 760px) {
-  /* The session page merges the left drawer button into .session-head, saving the separate .mobile-bar row above */
-  .main:has(.session-head) > .mobile-bar {
+  /* The session page merges the left drawer button into .session-head, saving the separate .mobile-bar row above;
+     when an upgrade status pill is active on mobile, keep only a slim status strip at the top so it stays reachable without overlapping */
+  .main:has(.session-head) > .mobile-bar:not(:has(.tb-pill)),
+  .app.framed .main:has(.session-head) > .mobile-bar {
+    display: none;
+  }
+  .app:not(.framed) .main:has(.session-head) > .mobile-bar:has(.tb-pill) {
+    justify-content: flex-end;
+    padding: calc(5px + env(safe-area-inset-top)) 10px 5px;
+    background: var(--bg-2);
+  }
+  .app:not(.framed) .main:has(.session-head) > .mobile-bar:has(.tb-pill) > .icon-btn,
+  .app:not(.framed) .main:has(.session-head) > .mobile-bar:has(.tb-pill) > .mobile-title {
     display: none;
   }
   .session-head {
     padding: calc(8px + env(safe-area-inset-top)) 10px 8px;
     gap: 6px;
+  }
+  .app:not(.framed) .main:has(> .mobile-bar:has(.tb-pill)) .session-head {
+    padding-top: 8px;
   }
   .session-nav-btn {
     position: relative;

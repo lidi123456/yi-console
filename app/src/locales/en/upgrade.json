@@ -4,5 +4,12 @@
   "retry": "Retry",
   "temporarilyUnavailableDuringUpgradeIt": "Temporarily unavailable during upgrade. It will reconnect automatically and all sessions will be preserved.",
   "text": ": ",
-  "upgradeNow": "Upgrade Now"
+  "upgradeNow": "Upgrade Now",
+  "pillHostWaiting": "{{name}} · Upgrade",
+  "pillMultiWaiting_one": "{{count}} host pending upgrade",
+  "pillMultiWaiting_other": "{{count}} hosts pending upgrade",
+  "pillWaitingShort": "Upgrade",
+  "pillMultiWaitingShort": "{{count}} pending",
+  "waitingPopoverTitle": "yi-agentd pending upgrade",
+  "waitingPopoverHint": "Upgrades automatically when idle"
 }

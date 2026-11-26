@@ -4,5 +4,11 @@
   "retry": "重试",
   "temporarilyUnavailableDuringUpgradeIt": "升级期间暂时无法使用，完成后会自动重新连接，会话都会保留。",
   "text": "：",
-  "upgradeNow": "立即升级"
+  "upgradeNow": "立即升级",
+  "pillHostWaiting": "{{name}} · 待升级",
+  "pillMultiWaiting_other": "{{count}} 台主机待升级",
+  "pillWaitingShort": "待升级",
+  "pillMultiWaitingShort": "{{count}} 待升级",
+  "waitingPopoverTitle": "yi-agentd 等待升级",
+  "waitingPopoverHint": "会话结束后自动升级"
 }

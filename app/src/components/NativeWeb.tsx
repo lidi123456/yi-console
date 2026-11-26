@@ -50,7 +50,7 @@ function painted(cs: CSSStyleDeclaration) {
 }
 
 const OVERLAY_SEL =
-  '.modal-bg, .ctx-scrim, .ctx-menu, .palette-scrim, .palette, .pop, .wp-pop, .cref-pop, .toasts, .upgrade-bg, .upgrade-toast, .acc-drawer, .nav-picker, .nav-peek, [role="dialog"], [role="menu"], [role="listbox"]';
+  '.modal-bg, .ctx-scrim, .ctx-menu, .palette-scrim, .palette, .pop, .wp-pop, .cref-pop, .toasts, .upgrade-bg, .tb-status-pop, .acc-drawer, .nav-picker, .nav-peek, [role="dialog"], [role="menu"], [role="listbox"]';
 
 function hasVisibleOverlay(el: HTMLElement, r: DOMRect): boolean {
   const els = document.querySelectorAll(OVERLAY_SEL);

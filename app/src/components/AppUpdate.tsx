@@ -12,32 +12,40 @@ import {
   type UpdateState,
 } from '../update';
 import { fmtSize } from '../util';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { Icon } from './Icon';
+import { StatusPopover } from './StatusPopover';
 
 const t = getT('appUpdate');
 
-// App self-update UI: a corner notice when a new version is found (or while it downloads / installs),
+// App self-update UI: a compact status pill in the title bar / mobile bar with an anchored popover,
 // and the "Updates" part of the About card in system settings. Logic is in app/src/update.ts.
 
 function percent(u: UpdateState): number | null {
   return u.total ? Math.min(100, Math.round(((u.got ?? 0) / u.total) * 100)) : null;
 }
 
+function fmtVer(v?: string): string {
+  if (!v) return '';
+  return /^v/i.test(v) ? v : `v${v}`;
+}
+
 function progressText(u: UpdateState): string {
   const p = percent(u);
-  return p != null
-    ? t('downloadingUpdate', { p })
-    : t('downloadingUpdate2', { v: fmtSize(u.got ?? 0) });
+  return p != null ? t('downloadingUpdate', { p }) : t('downloadingUpdate2', { v: fmtSize(u.got ?? 0) });
+}
+
+function pillProgressText(u: UpdateState, mobile?: boolean): string {
+  const p = percent(u);
+  if (mobile) return p != null ? `${p}%` : fmtSize(u.got ?? 0);
+  return p != null ? t('pillDownloadingPct', { p }) : t('pillDownloadingSize', { v: fmtSize(u.got ?? 0) });
 }
 
 function installingText(): string {
-  return updatePlatform === 'android'
-    ? t('confirmTheInstallInThe')
-    : t('installingTheAppWillRestart');
+  return updatePlatform === 'android' ? t('confirmTheInstallInThe') : t('installingTheAppWillRestart');
 }
 
-const PERMISSION_TEXT = () =>
-  t('allowYiConsoleToInstall');
+const PERMISSION_TEXT = () => t('allowYiConsoleToInstall');
 
 function Bar({ u }: { u: UpdateState }) {
   const p = percent(u);
@@ -48,51 +56,255 @@ function Bar({ u }: { u: UpdateState }) {
   );
 }
 
-/** Corner notice: new version found (unless "Later" was clicked for it), download progress, install state, install errors */
-export function AppUpdateNotice() {
+/** Title-bar / mobile-bar self-update status pill with direct-action variant on available updates and an anchored details popover */
+export function AppUpdatePill({
+  open,
+  onToggle,
+  onClose,
+  mobile,
+}: {
+  open: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  mobile?: boolean;
+}) {
   const u = useUpdate();
-  // "Close" hides the notice for the phase it was closed in (Android: waiting for the installer / the permission)
+  const anchorRef = useRef<HTMLDivElement | null>(null);
+  // "Close" hides the pill for the phase it was closed in (Android installer / permission, or install error)
   const [closedIn, setClosedIn] = useState<string | null>(null);
-  if (!updateSupported || closedIn === u.phase) return null;
-  // Failed checks count as "up to date" and never show an error; install errors show in the settings card
+
+  useEffect(() => {
+    if (closedIn && closedIn !== u.phase) setClosedIn(null);
+  }, [closedIn, u.phase]);
+
   const show =
-    (u.phase === 'available' && !isDismissed(u.version)) || ['downloading', 'installing', 'permission'].includes(u.phase);
+    updateSupported &&
+    closedIn !== u.phase &&
+    ((u.phase === 'available' && !isDismissed(u.version)) ||
+      ['downloading', 'installing', 'permission', 'error'].includes(u.phase));
+
+  useEffect(() => {
+    if (!show && open) onClose();
+  }, [show, open, onClose]);
+
   if (!show) return null;
+
+  const ver = fmtVer(u.version);
+  const p = percent(u);
+  const installLabel = u.installable === false ? t('download') : t('updateNow');
+  const sizeSummary =
+    u.phase === 'downloading'
+      ? u.total
+        ? `${fmtSize(u.got ?? 0)} / ${fmtSize(u.total)}`
+        : fmtSize(u.got ?? 0)
+      : '';
+
+  const handleInstall = () => {
+    onClose();
+    installUpdate();
+  };
+
+  const handleDismiss = () => {
+    onClose();
+    dismissUpdate();
+  };
+
+  const handleClosePhase = () => {
+    onClose();
+    setClosedIn(u.phase);
+  };
+
   return (
-    <div className="upgrade-toast app-update" role="status">
-      <div className="grow min0">
+    <div ref={anchorRef} className="tb-pill-wrap">
+      {u.phase === 'available' && (
+        <div
+          className={`tb-pill tb-pill-ok tb-pill-split ${open ? 'open' : ''}`}
+          role="status"
+          title={t('yiConsoleIsAvailable', { version: u.version ?? '' })}
+        >
+          <button
+            type="button"
+            className="tb-pill-main"
+            aria-expanded={open}
+            onClick={onToggle}
+          >
+            <span className="tb-pill-dot ok" />
+            <span className="tb-pill-ver">{ver}</span>
+          </button>
+          <button type="button" className="tb-pill-cta" onClick={handleInstall}>
+            {installLabel}
+          </button>
+          <button type="button" className="tb-pill-x" title={t('later')} aria-label={t('later')} onClick={handleDismiss}>
+            <Icon name="x" size={11} />
+          </button>
+        </div>
+      )}
+
+      {u.phase === 'downloading' && (
+        <button
+          type="button"
+          className={`tb-pill tb-pill-dl ${open ? 'open' : ''}`}
+          role="status"
+          aria-expanded={open}
+          title={progressText(u)}
+          onClick={onToggle}
+        >
+          <span className="tb-pill-ico ok">
+            <Icon name="arrow-down" size={12} />
+          </span>
+          <span className="tb-pill-text">{pillProgressText(u, mobile)}</span>
+          {!mobile && (
+            <span className="tb-pill-bar">
+              <span
+                className={`tb-pill-bar-fill ${p == null ? 'indeterminate' : ''}`}
+                style={p == null ? undefined : { width: `${p}%` }}
+              />
+            </span>
+          )}
+        </button>
+      )}
+
+      {u.phase === 'installing' && (
+        <button
+          type="button"
+          className={`tb-pill ${open ? 'open' : ''}`}
+          role="status"
+          aria-expanded={open}
+          title={installingText()}
+          onClick={onToggle}
+        >
+          <span className="spinner tb-pill-spin" />
+          <span className="tb-pill-text">{t('pillInstalling')}</span>
+        </button>
+      )}
+
+      {u.phase === 'permission' && (
+        <button
+          type="button"
+          className={`tb-pill tb-pill-warn ${open ? 'open' : ''}`}
+          role="status"
+          aria-expanded={open}
+          title={PERMISSION_TEXT()}
+          onClick={onToggle}
+        >
+          <span className="tb-pill-dot warn" />
+          <span className="tb-pill-text">{t('pillPermission')}</span>
+        </button>
+      )}
+
+      {u.phase === 'error' && (
+        <button
+          type="button"
+          className={`tb-pill tb-pill-err ${open ? 'open' : ''}`}
+          role="status"
+          aria-expanded={open}
+          title={u.error || t('pillError')}
+          onClick={onToggle}
+        >
+          <span className="tb-pill-dot err" />
+          <span className="tb-pill-text">{t('pillError')}</span>
+        </button>
+      )}
+
+      <StatusPopover open={open} anchorRef={anchorRef} onClose={onClose} className="tb-app-pop">
         {u.phase === 'available' && (
-          <span>{t('yiConsoleIsAvailable', { version: u.version ?? '' })}</span>
-        )}
-        {u.phase === 'downloading' && (
           <>
-            <span>{progressText(u)}</span>
-            <Bar u={u} />
+            <div className="tb-pop-head">
+              <div className="tb-pop-title">
+                <span>{t('popoverTitleAvailable')}</span>
+                {ver && <span className="tb-pop-ver">{ver}</span>}
+              </div>
+              {u.current && <span className="tb-pop-meta">{t('currentVersion', { current: u.current })}</span>}
+            </div>
+            {u.notes && <div className="app-update-notes small">{u.notes}</div>}
+            <div className="tb-pop-foot">
+              <button type="button" className="btn small" onClick={handleDismiss}>
+                {t('later')}
+              </button>
+              <button type="button" className="btn primary small" onClick={handleInstall}>
+                {installLabel}
+              </button>
+            </div>
           </>
         )}
-        {u.phase === 'installing' && <span>{installingText()}</span>}
-        {u.phase === 'permission' && <span>{PERMISSION_TEXT()}</span>}
-      </div>
-      {u.phase === 'available' && (
-        <>
-          <button className="link-btn small" onClick={() => installUpdate()}>
-            {u.installable === false ? t('download') : t('updateNow')}
-          </button>
-          <button className="link-btn small muted" onClick={dismissUpdate}>
-            {t('later')}
-          </button>
-        </>
-      )}
-      {u.phase === 'installing' && updatePlatform === 'android' && (
-        <button className="link-btn small" onClick={() => installUpdate()}>
-          {t('installAgain')}
-        </button>
-      )}
-      {(u.phase === 'installing' || u.phase === 'permission') && updatePlatform === 'android' && (
-        <button className="link-btn small muted" onClick={() => setClosedIn(u.phase)}>
-          {t('close')}
-        </button>
-      )}
+
+        {u.phase === 'downloading' && (
+          <>
+            <div className="tb-pop-head">
+              <div className="tb-pop-title">
+                <span>{t('popoverTitleDownloading')}</span>
+                {ver && <span className="tb-pop-ver">{ver}</span>}
+              </div>
+              {sizeSummary && <span className="tb-pop-meta">{sizeSummary}</span>}
+            </div>
+            <Bar u={u} />
+            {u.notes && <div className="app-update-notes small">{u.notes}</div>}
+            <div className="tb-pop-hint muted small">
+              {updatePlatform === 'android' ? t('openInstallerAfterDownload') : t('autoRestartAfterDownload')}
+            </div>
+          </>
+        )}
+
+        {u.phase === 'installing' && (
+          <>
+            <div className="tb-pop-head">
+              <div className="tb-pop-title">
+                <span className="spinner tb-pill-spin" />
+                <span>{t('popoverTitleInstalling')}</span>
+                {ver && <span className="tb-pop-ver">{ver}</span>}
+              </div>
+            </div>
+            <div className="small muted tb-pop-msg">{installingText()}</div>
+            {updatePlatform === 'android' && (
+              <div className="tb-pop-foot">
+                <button type="button" className="btn small" onClick={handleClosePhase}>
+                  {t('close')}
+                </button>
+                <button type="button" className="btn primary small" onClick={handleInstall}>
+                  {t('installAgain')}
+                </button>
+              </div>
+            )}
+          </>
+        )}
+
+        {u.phase === 'permission' && (
+          <>
+            <div className="tb-pop-head">
+              <div className="tb-pop-title">
+                <span className="tb-pill-dot warn" />
+                <span>{t('popoverTitlePermission')}</span>
+              </div>
+            </div>
+            <div className="small muted tb-pop-msg">{PERMISSION_TEXT()}</div>
+            <div className="tb-pop-foot">
+              <button type="button" className="btn small" onClick={handleClosePhase}>
+                {t('close')}
+              </button>
+            </div>
+          </>
+        )}
+
+        {u.phase === 'error' && (
+          <>
+            <div className="tb-pop-head">
+              <div className="tb-pop-title">
+                <span className="tb-pill-dot err" />
+                <span>{t('popoverTitleError')}</span>
+              </div>
+            </div>
+            {u.error && <div className="error-text small tb-pop-msg">{u.error}</div>}
+            <div className="tb-pop-foot">
+              <button type="button" className="btn small" onClick={handleClosePhase}>
+                {t('close')}
+              </button>
+              <button type="button" className="btn primary small" onClick={handleInstall}>
+                {t('retry')}
+              </button>
+            </div>
+          </>
+        )}
+      </StatusPopover>
     </div>
   );
 }
@@ -116,9 +328,7 @@ export function UpdateSection({ Switch }: { Switch: (p: { checked: boolean; onCh
       <div className="pref-row">
         <div className="grow min0">
           <div>{t('checkForUpdatesAutomatically')}</div>
-          <div className="muted small">
-            {t('atStartupAndEvery6')}
-          </div>
+          <div className="muted small">{t('atStartupAndEvery6')}</div>
         </div>
         <Switch
           checked={auto}
@@ -135,11 +345,7 @@ export function UpdateSection({ Switch }: { Switch: (p: { checked: boolean; onCh
         </div>
         {u.phase === 'available' || (u.phase === 'installing' && updatePlatform === 'android') ? (
           <button className="btn primary small" onClick={() => installUpdate()}>
-            {u.phase !== 'available'
-              ? t('installAgain')
-              : u.installable === false
-                ? t('download')
-                : t('updateNow')}
+            {u.phase !== 'available' ? t('installAgain') : u.installable === false ? t('download') : t('updateNow')}
           </button>
         ) : (
           <button className="btn small" disabled={busy} onClick={() => checkUpdate()}>

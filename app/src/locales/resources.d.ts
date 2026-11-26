@@ -222,7 +222,8 @@ export default interface Resources {
   },
   "appUpdate": {
     "allowYiConsoleToInstall": "请允许 Yi Console 安装应用，返回后会继续安装",
-    "atStartupAndEvery6": "启动后和之后每 6 小时检查一次，有新版本时在右下角提示。",
+    "atStartupAndEvery6": "启动后和之后每 6 小时检查一次，有新版本时在顶部标题栏提示。",
+    "autoRestartAfterDownload": "下载完成后将自动安装并重启",
     "checkForUpdates": "检查更新",
     "checkForUpdatesAutomatically": "自动检查更新",
     "checkingForUpdates": "正在检查更新…",
@@ -236,6 +237,18 @@ export default interface Resources {
     "installingTheAppWillRestart": "正在安装，完成后会自动重启",
     "later": "稍后",
     "newVersionAvailable": "发现新版本 {{version}}",
+    "openInstallerAfterDownload": "下载完成后将打开系统安装界面",
+    "pillDownloadingPct": "更新中 {{p}}%",
+    "pillDownloadingSize": "更新中 {{v}}",
+    "pillError": "更新失败",
+    "pillInstalling": "正在安装…",
+    "pillPermission": "需要安装权限",
+    "popoverTitleAvailable": "Yi Console 有新版本",
+    "popoverTitleDownloading": "Yi Console 正在更新",
+    "popoverTitleError": "更新失败",
+    "popoverTitleInstalling": "正在安装更新",
+    "popoverTitlePermission": "需要安装权限",
+    "retry": "重试",
     "updateNow": "立即更新",
     "yiConsoleIsAvailable": "Yi Console {{version}} 可以更新了",
     "youAreUpToDate": "已经是最新版本（{{current}}）"
@@ -2937,11 +2950,17 @@ export default interface Resources {
   },
   "upgrade": {
     "close": "关闭",
+    "pillHostWaiting": "{{name}} · 待升级",
+    "pillMultiWaitingShort": "{{count}} 待升级",
+    "pillMultiWaiting_other": "{{count}} 台主机待升级",
+    "pillWaitingShort": "待升级",
     "retry": "重试",
     "temporarilyUnavailableDuringUpgradeIt": "升级期间暂时无法使用，完成后会自动重新连接，会话都会保留。",
     "text": "：",
     "upgradeNow": "立即升级",
-    "upgradingYiAgentd": "正在升级 yi-agentd"
+    "upgradingYiAgentd": "正在升级 yi-agentd",
+    "waitingPopoverHint": "会话结束后自动升级",
+    "waitingPopoverTitle": "yi-agentd 等待升级"
   },
   "usageDialog": {
     "allAccountsQuota": "该工具已配置的全部账号额度",

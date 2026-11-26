@@ -4,6 +4,7 @@ import { goBack, goForward, toggleSidebar, useStore } from '../store';
 import { isTauri } from '../transport';
 import { Icon } from './Icon';
 import { MOD } from './Palette';
+import { TitleBarStatus } from './TitleBarStatus';
 
 const t = getT('titleBar');
 
@@ -65,6 +66,7 @@ export function TitleBar() {
         </button>
       </div>
       <div className="grow" {...drag} />
+      <TitleBarStatus />
       {customFrame && !isMac && <WindowButtons />}
     </div>
   );

@@ -22,9 +22,9 @@ import { setState, skey, useStore } from './store';
 import { countPendingApprovalSessions } from './overview';
 import { Overlays, useContextMenu } from './components/Overlay';
 import { customFrame, TitleBar } from './components/TitleBar';
+import { TitleBarStatus } from './components/TitleBarStatus';
 import { Lightbox } from './components/Lightbox';
 import { UpgradeOverlay } from './components/Upgrade';
-import { AppUpdateNotice } from './components/AppUpdate';
 import { AccountManagerHost } from './components/AccountManagerModal';
 import { getT, useLang } from './i18n';
 
@@ -129,6 +129,7 @@ export function App() {
             {attn > 0 && <span className="badge">{attn}</span>}
           </button>
           <span className="mobile-title">Yi Console</span>
+          <TitleBarStatus mobile />
         </div>
         <div className={`main-body view-${view.kind}`}>
           <Main />
@@ -141,7 +142,6 @@ export function App() {
       <Lightbox />
       <Overlays />
       <UpgradeOverlay />
-      <AppUpdateNotice />
     </div>
   );
 }
