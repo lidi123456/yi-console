@@ -39,7 +39,8 @@ import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView
 import { Composer, startReeditToComposer } from './Composer';
 import type { BranchesResult } from './GitOpsDialogs';
 import { Icon, ToolBadge } from './Icon';
-import { INSERT_COMPOSER } from './FilePanel';
+import { INSERT_COMPOSER } from '../composerBridge';
+import { isUnknownMethod, rpcErrorMessage } from '../rpcError';
 import { ModelMenu } from './ModelPicker';
 import { askConfirm, askText } from './Overlay';
 import { bringSideChatToMain } from '../sideChat';
@@ -665,8 +666,8 @@ export function ReviewLaunchDialog({
       })
       .catch((e) => {
         if (reqId !== scopeReqId.current) return;
-        const msg = String((e as Error)?.message ?? e ?? '');
-        if (/unknown|not found|未知|不支持的方法|-32601/i.test(msg)) {
+        const msg = rpcErrorMessage(e);
+        if (isUnknownMethod(e)) {
           setLegacyDaemon(true);
           setScopeRes(null);
         } else {

@@ -1,0 +1,2830 @@
+//! Hub: the session manager. Holds the runtime state of every session and handles event numbering, persistence and broadcasting.
+
+mod deliver;
+mod emit;
+mod failover;
+mod models;
+mod terminal;
+mod worktree;
+#[cfg(test)]
+mod tests;
+
+pub use emit::Emitter;
+pub(crate) use deliver::strip_handoff_prefix;
+#[cfg(test)]
+pub(crate) use terminal::{codex_owners, kiro_owned, RunRef};
+
+use crate::adapters::{self, qoder_tasks, AdapterCmd, Prompt, PromptImage, StartSpec};
+use crate::store::Store;
+use crate::util::{now_ms, truncate};
+use anyhow::{anyhow, bail, Result};
+use models::{base_model, models_path, sanitize_effort, SessionModels};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use terminal::{norm_cwd, start_when_sized};
+use tokio::sync::{broadcast, mpsc};
+use worktree::{derive_worktree_name, plan_session_worktree_naming};
+use yi_proto::*;
+
+/// Terminal replay buffer limit
+const TERM_BUF_MAX: usize = 2 * 1024 * 1024;
+
+/// Per-image size limit
+pub const IMAGE_MAX: usize = 5 * 1024 * 1024;
+
+/// Image sent by the client (base64)
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingImage {
+    pub mime_type: String,
+    pub data: String,
+}
+
+fn image_ext(mime: &str) -> Option<&'static str> {
+    match mime {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        _ => None,
+    }
+}
+
+fn uploads_dir(sid: &str) -> PathBuf {
+    crate::paths::base_dir().join("uploads").join(sid)
+}
+
+/// Session ids are UUIDs we generate: only hex digits and `-`. Used before building paths to block `..`, absolute paths and empty strings
+fn safe_sid(sid: &str) -> bool {
+    !sid.is_empty() && sid.len() <= 64 && sid.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+}
+
+/// Validate a session ID before using it as a ticket filename component (allows UUIDs and test IDs, blocks path traversal).
+pub(crate) fn is_safe_ticket_sid(sid: &str) -> bool {
+    !sid.is_empty()
+        && sid.len() <= 64
+        && sid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Regular files pasted / dropped into the input box: saved to `uploads/<session>/files/`, with (1) (2) appended on name clashes, deleted with the session
+pub fn attach_file(sid: &str, name: &str, data: &str) -> Result<serde_json::Value> {
+    let clean: String = std::path::Path::new(name)
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default()
+        .chars()
+        // Replace spaces too: paths with spaces in @references need quoting, which some tools don't understand
+        .map(|c| if c.is_control() || c.is_whitespace() || r#"<>:"/\|?*"#.contains(c) { '_' } else { c })
+        .collect();
+    let clean = if clean.trim().is_empty() || clean.trim_matches('.').is_empty() { "file".to_string() } else { clean };
+    let dir = uploads_dir(sid).join("files");
+    std::fs::create_dir_all(&dir)?;
+    let (stem, ext) = match clean.rfind('.') {
+        Some(i) if i > 0 => (clean[..i].to_string(), clean[i..].to_string()),
+        _ => (clean.clone(), String::new()),
+    };
+    let mut p = dir.join(&clean);
+    let mut n = 1;
+    while p.exists() {
+        p = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    crate::fsapi::upload(&p.display().to_string(), data, false)
+}
+
+/// Subsequent chunks of a chunked upload: appended to the file `attach_file` just created. Only files already in this session's upload directory are accepted, up to 50MB total
+pub fn attach_append(sid: &str, path: &str, data: &str) -> Result<serde_json::Value> {
+    use base64::Engine;
+    use std::io::Write;
+    let p = PathBuf::from(path);
+    if p.parent() != Some(uploads_dir(sid).join("files").as_path()) {
+        bail!("只能续传到这个会话的上传目录");
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data.as_bytes())
+        .map_err(|_| anyhow!("文件数据无效"))?;
+    let len = std::fs::metadata(&p).map_err(|_| anyhow!("上传的文件不存在（可能已取消）"))?.len();
+    if len + bytes.len() as u64 > crate::fsapi::MAX_RAW {
+        bail!("文件超过 50MB，太大了");
+    }
+    std::fs::OpenOptions::new().append(true).open(&p)?.write_all(&bytes)?;
+    Ok(json!({ "path": path, "size": len + bytes.len() as u64 }))
+}
+
+/// Message to client connections. When `session_id` is set, it goes only to connections subscribed to that session.
+#[derive(Debug, Clone)]
+pub struct Outbound {
+    pub session_id: Option<String>,
+    pub method: &'static str,
+    pub params: Value,
+}
+
+/// Process-lifetime runtime state for a session's current/recent adapter process.
+/// Must remain a leaf lock below `info` and never be held together with `turn` or across `info`/`store`/`emit`.
+struct ProcessRt {
+    cmd: Option<mpsc::UnboundedSender<AdapterCmd>>,
+    /// Incremented on every adapter start; late events from an old adapter are dropped by generation
+    generation: u64,
+    /// Permission mode when the current process started
+    launched_mode: String,
+    /// The account the current process's environment was built from (`StartSpec.account_id`; `None` = the system
+    /// login): what that process's reports belong to
+    launched_account: Option<String>,
+    mcp_fingerprint: String,
+    /// Models the tool reported on this start
+    models: SessionModels,
+    /// Slash commands reported by the tool
+    commands: Vec<SlashCommand>,
+    /// Terminal-mode process runs (memory only), for matching the tool session each run created (`guess_terminal_session`)
+    runs: Vec<TermRun>,
+    /// Last terminal viewport dimensions reported via `pty.resize`
+    term_size: Option<(u16, u16)>,
+    /// The appended system prompt changed: ACP tools get it again with the next launch's first prompt
+    prompt_dirty: bool,
+    /// Permission mode changed but needs a process restart to apply (Claude switching to allow-all); restart once this turn ends
+    restart_pending: bool,
+}
+
+impl ProcessRt {
+    fn new() -> Self {
+        Self {
+            cmd: None,
+            generation: 0,
+            launched_mode: String::new(),
+            launched_account: None,
+            mcp_fingerprint: mcp_fingerprint(&[], false),
+            models: SessionModels::default(),
+            commands: vec![],
+            runs: vec![],
+            term_size: None,
+            prompt_dirty: false,
+            restart_pending: false,
+        }
+    }
+
+    fn running_tx(&self) -> Option<mpsc::UnboundedSender<AdapterCmd>> {
+        self.cmd.as_ref().filter(|t| !t.is_closed()).cloned()
+    }
+
+    /// Take any command channel and bump `generation` if one was present so late exit events are ignored.
+    fn retire_cmd(&mut self) -> Option<mpsc::UnboundedSender<AdapterCmd>> {
+        let tx = self.cmd.take();
+        if tx.is_some() {
+            self.generation += 1;
+        }
+        tx
+    }
+
+    /// Take any command channel and unconditionally bump `generation` so in-flight events/timers are retired.
+    fn invalidate(&mut self) -> Option<mpsc::UnboundedSender<AdapterCmd>> {
+        let tx = self.cmd.take();
+        self.generation += 1;
+        tx
+    }
+
+    fn reset(&mut self, kind: ResetKind) {
+        let ProcessRt {
+            cmd: _,
+            generation: _,
+            launched_mode: _,
+            launched_account: _,
+            mcp_fingerprint: _,
+            models: _,
+            commands,
+            runs: _,
+            term_size: _,
+            prompt_dirty: _,
+            restart_pending,
+        } = self;
+        *restart_pending = false;
+        if matches!(kind, ResetKind::ModeSwitch) {
+            commands.clear();
+        }
+    }
+}
+
+/// Turn- and handoff-lifetime runtime state for a session.
+/// Must remain a leaf lock below `info` and never be held together with `proc` or across `info`/`store`/`emit`.
+struct TurnRt {
+    pending: HashSet<String>,
+    /// Waiting approvals in arrival order; the first one is `info.pending`
+    pending_briefs: Vec<PendingBrief>,
+    /// Last reply segment of this turn; its beginning goes into the turn-finished notification
+    last_text: String,
+    /// In-progress streaming assistant deltas `(message_id, accumulated_text)`, cleared once finalized or turn ends
+    live_text: Vec<(String, String)>,
+    /// Files edited in the current turn (`info.turn.files_changed` is its size)
+    turn_files: HashSet<String>,
+    /// Active turn's pre-turn hidden git checkpoint awaiting TurnEnd finalization
+    active_checkpoint: Option<ActiveCheckpoint>,
+    /// Side chat has not yet resolved its initial parent context (lazy resolution on first launch/delivery)
+    side_context_pending: bool,
+    /// The user clicked interrupt; don't auto-send queued messages after this turn
+    interrupted: bool,
+    /// Bumped whenever the pending automatic continue changes; a timer only fires while its token is still current
+    resume_token: u64,
+    /// This turn ended on the usage limit: hold queued messages and send a usage-limit notification instead of "turn finished"
+    limited: bool,
+    /// Asking the quota probe when the limit resets; the decision comes after the turn-end notification
+    limit_probing: bool,
+    /// Compact Level-2 handoff context queued for injection into the next delivered structured prompt
+    pending_handoff: Option<String>,
+    /// Queued automatic account failover `(target_account_id, resets_at, limit)` to run right after TurnEnd
+    pending_failover: Option<(String, Option<i64>, Option<String>)>,
+    /// Accounts already attempted during the current rate-limit streak (cleared on clean turn completion)
+    failover_tried: Vec<String>,
+    /// Last task snapshot read from the Qoder account and tool session's own directory
+    qoder_plan: Option<(PathBuf, Vec<PlanEntry>)>,
+    /// Monotonic checkpoint turn watermark preserved across trims
+    next_checkpoint_turn: u32,
+    /// Monotonic unique suffix for hidden git checkpoint refs
+    next_checkpoint_ref: u64,
+}
+
+impl TurnRt {
+    fn new(max_checkpoint_turn: u32) -> Self {
+        Self {
+            pending: HashSet::new(),
+            pending_briefs: vec![],
+            last_text: String::new(),
+            live_text: Vec::new(),
+            turn_files: HashSet::new(),
+            active_checkpoint: None,
+            side_context_pending: false,
+            interrupted: false,
+            resume_token: 0,
+            limited: false,
+            limit_probing: false,
+            pending_handoff: None,
+            pending_failover: None,
+            failover_tried: vec![],
+            qoder_plan: None,
+            next_checkpoint_turn: max_checkpoint_turn,
+            next_checkpoint_ref: 0,
+        }
+    }
+
+    fn reset(&mut self, kind: ResetKind) -> Option<String> {
+        let TurnRt {
+            pending,
+            pending_briefs,
+            last_text,
+            live_text,
+            turn_files,
+            active_checkpoint,
+            side_context_pending,
+            interrupted,
+            resume_token,
+            limited,
+            limit_probing,
+            pending_handoff,
+            pending_failover,
+            failover_tried,
+            qoder_plan,
+            next_checkpoint_turn,
+            next_checkpoint_ref: _,
+        } = self;
+        *resume_token += 1;
+        *limited = false;
+        *limit_probing = false;
+        pending.clear();
+        pending_briefs.clear();
+        turn_files.clear();
+        last_text.clear();
+        live_text.clear();
+        *interrupted = false;
+        *qoder_plan = None;
+        *pending_failover = None;
+        failover_tried.clear();
+        let stale_ref = active_checkpoint.take().map(|c| c.base_ref);
+        match kind {
+            ResetKind::Clear => {
+                *side_context_pending = false;
+                *pending_handoff = None;
+                *next_checkpoint_turn = 0;
+            }
+            ResetKind::ModeSwitch => {}
+        }
+        stale_ref
+    }
+}
+
+/// Per-session runtime state.
+///
+/// Strict lock hierarchy (never invert, never hold `proc` and `turn` together, never acquire `info`/`store`/`sessions`/`emit` under `proc` or `turn`):
+/// `delivery_lock -> persist_lock -> queue / info -> proc | turn | activity_push`
+struct SessionRt {
+    info: Mutex<SessionInfo>,
+    proc: Mutex<ProcessRt>,
+    turn: Mutex<TurnRt>,
+    /// Messages queued until the current turn ends
+    queue: Mutex<VecDeque<Queued>>,
+    term: Mutex<VecDeque<u8>>,
+    /// Throttle for activity-only broadcasts: when the last one went out, and whether a trailing one is scheduled
+    activity_push: Mutex<(i64, bool)>,
+    /// Serializes message delivery / queue dispatch with in-place worktree migration
+    delivery_lock: Mutex<()>,
+    /// Serializes `SessionInfo` persistence and `session.updated` broadcasts with event commits and deletes
+    persist_lock: Mutex<()>,
+    /// An adapter watch (Antigravity's `AgyWatch`) is still waiting for background task discovery or a reactive wakeup turn
+    watch_active: AtomicBool,
+    /// Guards in-flight worktree migration against concurrent sends or duplicate enter_worktree calls
+    worktree_busy: AtomicBool,
+    /// Guards in-flight background semantic branch auto-rename so at most one runs per session
+    worktree_auto_renaming: AtomicBool,
+    /// Guards in-flight `/clear` against concurrent sends, queue dispatches, resumes, or mode switches
+    clearing: AtomicBool,
+    /// Guards in-flight mode transitions (`set_mode`) against concurrent operations
+    transitioning: AtomicBool,
+    /// Set synchronously on session deletion so delayed broadcasts or DB writes cannot resurrect it
+    deleted: AtomicBool,
+}
+
+struct FlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for FlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ResetKind {
+    Clear,
+    ModeSwitch,
+}
+
+impl SessionRt {
+    fn busy_transition_error(&self) -> Option<&'static str> {
+        if self.deleted.load(Ordering::Acquire) {
+            Some("会话已删除")
+        } else if self.clearing.load(Ordering::Acquire) {
+            Some("会话正在清空，请稍候再操作")
+        } else if self.transitioning.load(Ordering::Acquire) {
+            Some("会话正在切换模式，请稍候再操作")
+        } else if self.worktree_busy.load(Ordering::Acquire) {
+            Some("会话正在切入 Worktree，请稍候再发送")
+        } else {
+            None
+        }
+    }
+
+    fn reset_runtime_state(&self, kind: ResetKind) -> Option<String> {
+        let SessionRt {
+            info: _,
+            proc,
+            turn,
+            queue,
+            term,
+            activity_push: _,
+            delivery_lock: _,
+            persist_lock: _,
+            watch_active,
+            worktree_busy: _,
+            worktree_auto_renaming: _,
+            clearing: _,
+            transitioning: _,
+            deleted: _,
+        } = self;
+        queue.lock().unwrap().clear();
+        term.lock().unwrap().clear();
+        proc.lock().unwrap().reset(kind);
+        watch_active.store(false, Ordering::Relaxed);
+        turn.lock().unwrap().reset(kind)
+    }
+}
+
+enum DeliverError {
+    BeforeCommit(anyhow::Error),
+    AfterCommit(anyhow::Error),
+}
+
+impl DeliverError {
+    fn into_anyhow(self) -> anyhow::Error {
+        match self {
+            Self::BeforeCommit(e) | Self::AfterCommit(e) => e,
+        }
+    }
+}
+
+struct PreparedCheckpoint {
+    turn: u32,
+    user_seq: i64,
+    base_ref: String,
+    end_ref: String,
+    cwd: String,
+    files_changed: u32,
+    added: u64,
+    deleted: u64,
+    paths: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveCheckpoint {
+    turn: u32,
+    user_seq: i64,
+    base_ref: String,
+    base_tree: String,
+    worktree_key: String,
+    shared_concurrent: bool,
+}
+
+/// One terminal-mode process run
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TermRun {
+    gen: u64,
+    start: i64,
+    end: Option<i64>,
+    /// Started with an existing tool session (`codex resume <id>`), so it creates none at startup
+    resumed: bool,
+    /// The run's process tree as sampled while running (Kiro only)
+    pids: HashSet<u32>,
+}
+
+/// A queued message. Its images are saved to the session's upload directory when it's queued, so the queue can be
+/// written to the store as is (`queues` table) and survive a daemon restart
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Queued {
+    id: String,
+    text: String,
+    #[serde(default)]
+    images: Vec<ImageRef>,
+    /// The user clicked "Send now"
+    #[serde(skip)]
+    now: bool,
+    /// `UserMessage.origin` once it is sent
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    /// Sessions the user referenced with `@` in this message: read grants written when it is delivered (and only then),
+    /// to whichever session delivers it, so they follow the message through a hand-off
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    reads: Vec<String>,
+}
+
+impl Queued {
+    fn view(&self) -> QueuedMessage {
+        QueuedMessage {
+            id: self.id.clone(),
+            text: self.text.clone(),
+            images: self.images.len() as u32,
+        }
+    }
+}
+
+/// Permission modes each tool actually supports (manually kept in sync with the frontend's `permModes`).
+/// auto is the tool's own automatic approval: Claude's `--permission-mode auto`, Codex's auto_review
+pub fn permission_modes(tool: ToolKind, mode: SessionMode) -> &'static [&'static str] {
+    use SessionMode::*;
+    use ToolKind::*;
+    match (tool, mode) {
+        (Claude, _) | (Codex, Structured) => &["default", "acceptEdits", "auto", "plan", "bypass"],
+        (Codex, Terminal) => &["default", "auto", "plan", "bypass"],
+        (Cursor | Kiro, Structured) => &["default", "acceptEdits", "plan", "bypass"],
+        (Cursor, Terminal) => &["default", "plan", "bypass"],
+        (Kiro, Terminal) => &["default", "bypass"],
+        // Qoder has no plan mode
+        (Qoder, _) => &["default", "acceptEdits", "bypass"],
+        (Codebuddy, _) => &["default", "acceptEdits", "plan", "bypass"],
+        // Antigravity's own modes (default / accept-edits / auto / plan), allow-all answers every request
+        (Antigravity, _) => &["default", "acceptEdits", "auto", "plan", "bypass"],
+        (Shell | Files, _) => &[],
+    }
+}
+
+pub struct Hub {
+    pub store: Store,
+    sessions: Mutex<HashMap<String, Arc<SessionRt>>>,
+    pub bus: broadcast::Sender<Arc<Outbound>>,
+    pub settings: RwLock<DaemonSettings>,
+    settings_write: Mutex<()>,
+    pub shutdown: tokio::sync::Notify,
+    pub desktop: crate::computer_use::Desktop,
+    /// The AI browser (`yi_browser`), one Chrome per session that turned it on
+    pub browsers: crate::browser::Browsers,
+    /// Host personal long-term memory (`yi_memory`), shared across all AI tools
+    pub memories: crate::memory::Memories,
+    /// Read-only related-session MCP gateway (`yi_session`) for side chats and parent conversations
+    pub session_mcp: crate::session_mcp::SessionMcp,
+    /// Strictly read-only AI code review MCP gateway (`yi_review`) for review side chats
+    pub review_mcp: crate::review_mcp::ReviewMcp,
+    /// Clients that said who they are (`client.hello`), and the client MCP bridge
+    pub clients: crate::clientmcp::Clients,
+    /// Each tool's most recently reported model list (persisted, used for new sessions)
+    tool_models: Mutex<HashMap<String, Vec<ModelOption>>>,
+    /// Each tool's most recently reported slash commands (memory only)
+    tool_commands: Mutex<HashMap<String, Vec<SlashCommand>>>,
+    /// Cursor models whose cached "no parameters" was confirmed by Cursor since this daemon started (see `stored_config`)
+    config_checked: Mutex<HashSet<String>>,
+    /// Per-tool multi-account credential profiles & failover configuration
+    pub accounts: Arc<crate::accounts::AccountManager>,
+    /// Interactive / device-auth account login manager
+    pub logins: Arc<crate::account_login::LoginManager>,
+    #[cfg(test)]
+    pub(crate) after_user_emit_hook: Mutex<Option<Box<dyn FnOnce(&str) + Send>>>,
+}
+
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateParams {
+    pub tool: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub mode: Option<SessionMode>,
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Continue an existing tool session (history import)
+    #[serde(default)]
+    pub resume_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    /// default / acceptEdits / bypass / plan
+    #[serde(default)]
+    pub permission_mode: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Custom command line for the shell tool or terminal mode
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Images sent with the first message (chat mode only)
+    #[serde(default)]
+    pub images: Vec<IncomingImage>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+    /// Bottom terminal panel: the chat session it belongs to
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    /// Start as a hidden side chat attached to `parent_id`, inheriting a compact digest of the parent's recent context
+    #[serde(default)]
+    pub side_chat: bool,
+    /// Continue with another tool: the session this one takes over from (see `hand_over`)
+    #[serde(default)]
+    pub handoff_from: Option<String>,
+    /// Cursor model parameters chosen on the new session page {id: value}; ids or values the model lacks are dropped
+    #[serde(default)]
+    pub model_config: HashMap<String, String>,
+    /// Extra system prompt (see `SessionInfo::append_system_prompt`)
+    #[serde(default)]
+    pub append_system_prompt: Option<String>,
+    /// MCP servers served by a client (chat mode of the six AI tools only)
+    #[serde(default)]
+    pub client_mcp: Vec<ClientMcp>,
+    /// The Bot this session belongs to
+    #[serde(default)]
+    pub bot: Option<BotLink>,
+    /// Start with Computer Use enabled right away (AI chat mode on supported hosts only)
+    #[serde(default)]
+    pub computer_use: bool,
+    /// Start with the AI browser (`yi_browser`) enabled (AI chat mode only)
+    #[serde(default)]
+    pub browser_use: bool,
+    /// Configured account id to bind this session to (when omitted, uses the tool's active account if configured)
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Read-only cross-tool AI code review metadata (implies `side_chat = true`)
+    #[serde(default)]
+    pub review: Option<ReviewMeta>,
+    /// Create a managed Git worktree for this session (`~/.yi-console/worktrees/...`)
+    #[serde(default)]
+    pub worktree: bool,
+    /// Optional branch name for the new worktree (defaults to `yi/<name>`)
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    /// Optional base branch/ref for the new worktree (defaults to HEAD)
+    #[serde(default)]
+    pub worktree_base: Option<String>,
+}
+
+impl Hub {
+    pub fn new(store: Store, settings: DaemonSettings) -> Arc<Hub> {
+        let (bus, _) = broadcast::channel(4096);
+        let accounts = Arc::new(crate::accounts::AccountManager::new());
+        let logins = Arc::new(crate::account_login::LoginManager::new(accounts.clone()));
+        let hub = Arc::new(Hub {
+            store,
+            sessions: Mutex::new(HashMap::new()),
+            bus,
+            settings: RwLock::new(settings),
+            settings_write: Mutex::new(()),
+            shutdown: tokio::sync::Notify::new(),
+            desktop: crate::computer_use::Desktop::new(),
+            browsers: crate::browser::Browsers::new(),
+            memories: crate::memory::Memories::default(),
+            session_mcp: crate::session_mcp::SessionMcp::default(),
+            review_mcp: crate::review_mcp::ReviewMcp::default(),
+            clients: Default::default(),
+            tool_models: Mutex::new(
+                std::fs::read(models_path())
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok())
+                    .unwrap_or_default(),
+            ),
+            tool_commands: Mutex::new(HashMap::new()),
+            config_checked: Mutex::new(HashSet::new()),
+            accounts,
+            logins,
+            #[cfg(test)]
+            after_user_emit_hook: Mutex::new(None),
+        });
+        hub.restore();
+        hub
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_accounts(
+        store: Store,
+        settings: DaemonSettings,
+        accounts: Arc<crate::accounts::AccountManager>,
+    ) -> Arc<Hub> {
+        let (bus, _) = broadcast::channel(4096);
+        let logins = Arc::new(crate::account_login::LoginManager::new(accounts.clone()));
+        let hub = Arc::new(Hub {
+            store,
+            sessions: Mutex::new(HashMap::new()),
+            bus,
+            settings: RwLock::new(settings),
+            settings_write: Mutex::new(()),
+            shutdown: tokio::sync::Notify::new(),
+            desktop: crate::computer_use::Desktop::new(),
+            browsers: crate::browser::Browsers::new(),
+            memories: crate::memory::Memories::default(),
+            session_mcp: crate::session_mcp::SessionMcp::default(),
+            review_mcp: crate::review_mcp::ReviewMcp::default(),
+            clients: Default::default(),
+            tool_models: Mutex::new(HashMap::new()),
+            tool_commands: Mutex::new(HashMap::new()),
+            config_checked: Mutex::new(HashSet::new()),
+            accounts,
+            logins,
+            #[cfg(test)]
+            after_user_emit_hook: Mutex::new(None),
+        });
+        hub.restore();
+        hub
+    }
+
+    /// After a daemon restart, the old tool processes are all gone, so mark everything exited. Queued messages come
+    /// back held (`queue_paused` = restart): what the user meant to send next may no longer fit, so they wait for "resume"
+    fn restore(&self) {
+        let Ok(list) = self.store.load_sessions() else {
+            return;
+        };
+        let mut queues: HashMap<String, VecDeque<Queued>> = self
+            .store
+            .load_queues()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(id, items)| serde_json::from_str(&items).ok().map(|q| (id, q)))
+            .collect();
+        let mut interrupted = vec![];
+        let mut map = self.sessions.lock().unwrap();
+        for mut info in list {
+            info.model_config_pending = false;
+            // Sessions from before the parameter cache (or not started since) take the cached parameters; an old
+            // `model[k=v,…]` string becomes the model once its values are in them
+            if info.tool == ToolKind::Cursor && info.model_config_options.is_empty() {
+                if let Some(options) = info.model.as_deref().and_then(|m| self.cached_config(m)) {
+                    info.model_config_options = options;
+                    info.model = info.model.as_deref().map(|m| base_model(m).to_string());
+                }
+            }
+            let clean_effort = sanitize_effort(info.tool, info.model.as_deref(), info.effort.clone(),
+                &self.cached_models(info.tool, info.account_id.as_deref()));
+            if info.effort != clean_effort {
+                info.effort = clean_effort;
+                let _ = self.store.save_session(&info);
+            }
+            let queue = queues
+                .remove(&info.id)
+                .filter(|_| info.tool.has_process() && info.mode == SessionMode::Structured)
+                .unwrap_or_default();
+            info.queued = queue.iter().map(Queued::view).collect();
+            // A chat turn still running when the daemon stopped was cut off with its process. Terminal sessions in tmux
+            // keep running, so only chat mode counts
+            let cut = info.tool.has_process()
+                && info.mode == SessionMode::Structured
+                && matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting);
+            if cut {
+                info.restart_interrupted = true;
+                interrupted.push(info.id.clone());
+            }
+            // A hold from before the restart (paused by hand, interrupted, handed off) keeps its reason
+            info.queue_paused = if queue.is_empty() {
+                None
+            } else {
+                info.queue_paused.take().or_else(|| Some("restart".to_string()))
+            };
+            if info.computer_use || info.browser_use { info.computer_use = false; info.browser_use = false; let _ = self.store.save_session(&info); }
+            info.last_seq = self.store.max_seq(&info.id).unwrap_or(info.last_seq);
+            if !info.tool.has_process() {
+                // Files sessions have no process: always idle
+                if info.status != SessionStatus::Idle {
+                    info.status = SessionStatus::Idle;
+                    let _ = self.store.save_session(&info);
+                }
+            } else if info.status != SessionStatus::Exited || cut {
+                info.status = SessionStatus::Exited;
+                info.pending_permissions = 0;
+                let _ = self.store.save_session(&info);
+            }
+            // The process that asked or was busy is gone, and its background tasks with it (they were saved with the
+            // info; a resumed tool only sends task_notification for them, not another background_tasks_changed)
+            info.pending = None;
+            info.background_tasks.clear();
+            if let Ok(Some(repaired)) = self.store.repaired_updated_at(&info.id, info.created_at, info.updated_at) {
+                info.updated_at = repaired;
+                let _ = self.store.save_session(&info);
+            }
+            let stopped = info.updated_at;
+            if let Some(t) = &mut info.turn {
+                t.activity = None;
+                t.ended_at.get_or_insert(stopped);
+            }
+            let rt = new_rt(info);
+            *rt.queue.lock().unwrap() = queue;
+            let id = rt.info.lock().unwrap().id.clone();
+            map.insert(id, Arc::new(rt));
+        }
+        drop(map);
+        for id in interrupted {
+            self.emit_inner(&id, 0, EventBody::Interrupted { reason: "restart".into() }, false, false);
+        }
+    }
+
+    fn get(&self, id: &str) -> Result<Arc<SessionRt>> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("会话不存在: {id}"))
+    }
+
+    pub fn list(&self) -> Vec<SessionInfo> {
+        let rts: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let mut v: Vec<SessionInfo> = rts
+            .into_iter()
+            .map(|s| s.info.lock().unwrap().clone())
+            .collect();
+        v.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        v
+    }
+
+    /// Kill, delete, /clear and mode switches end computer use and the AI browser
+    fn revoke_desktop(&self, sid: &str) {
+        let _ = self.desktop.change(sid, "stop");
+        let _ = self.browsers.change(sid, "stop");
+        if let Ok(rt) = self.get(sid) {
+            self.persist_info_best_effort(&rt, |info| {
+                if !info.computer_use && !info.browser_use {
+                    return false;
+                }
+                info.computer_use = false;
+                info.browser_use = false;
+                true
+            });
+        }
+    }
+
+    fn revoke_browser(&self, sid: &str) {
+        let _ = self.browsers.change(sid, "stop");
+        if let Ok(rt) = self.get(sid) {
+            self.persist_info_best_effort(&rt, |info| {
+                if !info.browser_use {
+                    return false;
+                }
+                info.browser_use = false;
+                true
+            });
+        }
+    }
+
+    /// `browserUse.status`
+    pub fn browser_status(&self, sid: Option<&str>) -> Value {
+        self.browsers.status(sid, &self.settings.read().unwrap())
+    }
+
+    /// `session.browserUse`: enable / stop / pause / resume. Enabling relaunches the tool (same tool session) with the
+    /// `yi_browser` entry; stopping closes the browser but doesn't interrupt the reply, and the next message reloads
+    /// the tool without the entry (it is part of the launch fingerprint), as computer use does
+    pub async fn browser_use(self: &Arc<Self>, sid: &str, action: &str, p: &Value) -> Result<Value> {
+        let rt = self.get(sid)?;
+        let info = rt.info.lock().unwrap().clone();
+        if info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) {
+            bail!("浏览器仅支持 AI 工具的聊天模式");
+        }
+        let settings = self.settings.read().unwrap().clone();
+        match action {
+            // The person's own use of the live view: no timeline entry
+            "start" => {
+                self.browsers.start(sid, &settings).await?;
+                return Ok(self.browser_status(Some(sid)));
+            }
+            "size" => {
+                self.browsers.view_size(sid, p, &settings).await?;
+                return Ok(self.browser_status(Some(sid)));
+            }
+            "open" | "back" | "forward" | "reload" | "tab" => {
+                self.browsers.navigate(sid, action, p, &settings).await?;
+                return Ok(self.browser_status(Some(sid)));
+            }
+            "headed" | "headless" => {
+                self.browsers.restart(sid, action == "headless", &settings).await?;
+                self.desktop_event(sid, EventBody::BrowserUse { action_id: uuid::Uuid::new_v4().to_string(), tool: action.into(), status: "control".into(), message: String::new(), duration_ms: 0, url: String::new(), images: vec![] });
+                return Ok(self.browser_status(Some(sid)));
+            }
+            _ => {}
+        }
+        if action == "enable" {
+            if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission { bail!("请先停止当前回复，再开启浏览器"); }
+            self.browsers.configure(sid, &settings)?;
+        } else {
+            self.browsers.change(sid, action)?;
+        }
+        self.persist_info(&rt, |info| {
+            info.browser_use = self.browsers.enabled(sid);
+            true
+        })?;
+        if action == "enable" {
+            if let Err(error) = self.relaunch(&rt) { self.revoke_browser(sid); return Err(error); }
+        }
+        self.desktop_event(sid, EventBody::BrowserUse { action_id: uuid::Uuid::new_v4().to_string(), tool: action.into(), status: "control".into(), message: String::new(), duration_ms: 0, url: String::new(), images: vec![] });
+        Ok(self.browser_status(Some(sid)))
+    }
+
+    pub fn desktop_event(&self, sid: &str, event: EventBody) { self.emit(sid, 0, event); }
+
+    pub async fn computer_use(self: &Arc<Self>, sid: &str, action: &str) -> Result<Value> {
+        let rt = self.get(sid)?;
+        let info = rt.info.lock().unwrap().clone();
+        if info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) {
+            bail!("操作电脑仅支持 AI 工具的聊天模式");
+        }
+        if action == "capture" {
+            self.desktop.capture(self, sid).await?;
+            return Ok(self.desktop.status(Some(sid)));
+        }
+        // macOS: open the System Settings pane of one grant ("settings:accessibility" / "settings:screenRecording")
+        if let Some(kind) = action.strip_prefix("settings:") {
+            self.desktop.open_settings(kind)?;
+            return Ok(self.desktop.status_checked(Some(sid)).await);
+        }
+        if action == "enable" {
+            if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission { bail!("请先停止当前回复，再开启操作电脑"); }
+            // The whole desktop, as in OpenBot: the model picks windows itself
+            self.desktop.configure(sid)?;
+        } else { self.desktop.change(sid, action)?; self.desktop.close_if_idle().await; }
+        self.persist_info(&rt, |info| {
+            info.computer_use = self.desktop.status(Some(sid))["enabled"] == true;
+            true
+        })?;
+        if action == "enable" {
+            // Attach the new MCP entry while continuing the same CLI session.
+            if let Err(error) = self.relaunch(&rt) { self.revoke_desktop(sid); self.desktop.close_if_idle().await; return Err(error); }
+        }
+        // Turning off does not interrupt the reply (the user stops it if they want); the revoked ticket refuses further desktop calls.
+        self.desktop_event(sid, EventBody::ComputerUse { action_id: uuid::Uuid::new_v4().to_string(), tool: action.into(), status: "control".into(), message: String::new(), duration_ms: 0, images: vec![] });
+        Ok(self.desktop.status_checked(Some(sid)).await)
+    }
+
+    /// Refresh after the current turn, or lazily before the next message of an idle session.
+    pub fn mcp_settings_changed(&self, old: &DaemonSettings, new: &DaemonSettings) {
+        let mem_toggled = old.memory.enabled != new.memory.enabled;
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for rt in list {
+            let need_restart = {
+                let info = rt.info.lock().unwrap();
+                info.mode == SessionMode::Structured
+                    && matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                    && (crate::mcp::selected(old, info.tool) != crate::mcp::selected(new, info.tool)
+                        || (mem_toggled && crate::mcp::supported(info.tool)))
+            };
+            if need_restart {
+                rt.proc.lock().unwrap().restart_pending = true;
+            }
+        }
+    }
+
+    /// Broadcast that host personal memories or pending proposals changed.
+    pub fn memory_changed(&self) {
+        let _ = self.bus.send(Arc::new(Outbound {
+            session_id: None,
+            method: methods::EV_MEMORY_CHANGED,
+            params: json!({}),
+        }));
+    }
+
+    /// Change what a session was launched with (client MCP servers, appended system prompt, Bot link). A running turn
+    /// keeps its process and restarts when it ends; an idle process restarts before the next message (`send`)
+    fn update_launch(&self, id: &str, change: impl FnOnce(&mut SessionInfo) -> Result<bool>) -> Result<SessionInfo> {
+        let rt = self.get(id)?;
+        let _persist = rt.persist_lock.lock().unwrap();
+        if rt.deleted.load(Ordering::Acquire) {
+            bail!("会话已删除");
+        }
+        let (info, relaunch) = {
+            let mut info = rt.info.lock().unwrap();
+            let relaunch = change(&mut info)?;
+            (info.clone(), relaunch)
+        };
+        if relaunch && matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission) {
+            rt.proc.lock().unwrap().restart_pending = true;
+        }
+        self.store.save_session(&info)?;
+        self.broadcast_updated(&info);
+        Ok(info)
+    }
+
+    pub fn set_client_mcp(&self, id: &str, list: Vec<ClientMcp>) -> Result<SessionInfo> {
+        crate::clientmcp::validate(&list, &self.settings.read().unwrap())?;
+        self.update_launch(id, |info| {
+            if !list.is_empty() && (info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool)) {
+                bail!("客户端 MCP 只能用于 AI 工具的聊天模式");
+            }
+            let changed = info.client_mcp != list;
+            info.client_mcp = list;
+            Ok(changed)
+        })
+    }
+
+    pub fn set_system_prompt(&self, id: &str, prompt: Option<String>) -> Result<SessionInfo> {
+        let prompt = prompt.filter(|s| !s.trim().is_empty());
+        let rt = self.get(id)?;
+        let mut changed = false;
+        let info = self.update_launch(id, |info| {
+            changed = info.append_system_prompt != prompt;
+            info.append_system_prompt = prompt;
+            Ok(changed)
+        })?;
+        if changed {
+            rt.proc.lock().unwrap().prompt_dirty = true;
+        }
+        Ok(info)
+    }
+
+    pub fn set_bot(&self, id: &str, bot: Option<BotLink>) -> Result<SessionInfo> {
+        self.update_launch(id, |info| {
+            info.bot = bot;
+            Ok(false)
+        })
+    }
+
+    pub fn info(&self, id: &str) -> Result<SessionInfo> {
+        Ok(self.get(id)?.info.lock().unwrap().clone())
+    }
+
+    pub fn subscription_info(&self, id: &str) -> Result<SessionInfo> {
+        let rt = self.get(id)?;
+        let gen = rt.proc.lock().unwrap().generation;
+        let info = rt.info.lock().unwrap().clone();
+        // An open session is refreshed by its adapter. A saved session can recover its list without starting Qoder.
+        if info.tool != ToolKind::Qoder || info.mode != SessionMode::Structured || info.external_id.is_none()
+            || self.running_tx(&rt).is_some()
+        {
+            return Ok(info);
+        }
+        let account = self.accounts.resolve(info.tool, info.account_id.as_deref());
+        let cwd = Path::new(&info.cwd);
+        let dir = match &account {
+            Some(account) => qoder_tasks::config_dir(cwd, &account.env, &account.env_unset),
+            None => qoder_tasks::config_dir(cwd, &Default::default(), &[]),
+        };
+        self.sync_qoder_plan(id, gen, &dir);
+        self.info(id)
+    }
+
+    /// Return whether the native task list owns this session's plan, even if the last read needs retrying.
+    pub(super) fn sync_qoder_plan(&self, id: &str, gen: u64, config_dir: &Path) -> bool {
+        let Ok(rt) = self.get(id) else { return false };
+        let dir = {
+            let info = rt.info.lock().unwrap();
+            info.external_id
+                .as_deref()
+                .filter(|_| info.tool == ToolKind::Qoder && info.mode == SessionMode::Structured)
+                .and_then(|sid| qoder_tasks::task_dir(config_dir, sid))
+        };
+        let Some(dir) = dir else { return false };
+        let previous = {
+            let turn_rt = rt.turn.lock().unwrap();
+            turn_rt
+                .qoder_plan
+                .as_ref()
+                .filter(|(path, _)| *path == dir)
+                .map(|(_, entries)| entries.clone())
+        };
+        let Some(entries) = qoder_tasks::read(&dir) else { return previous.is_some() };
+        if rt.proc.lock().unwrap().generation != gen {
+            return false;
+        }
+        if previous.as_ref().is_some_and(|last| last == &entries) {
+            return true;
+        }
+        let event = EventBody::Plan { entries: entries.clone(), session_scoped: true };
+        if previous.is_some() || self.store.last_plan(id).ok().flatten().as_ref() != Some(&event) {
+            self.emit(id, gen, event);
+        }
+        if rt.proc.lock().unwrap().generation == gen {
+            rt.turn.lock().unwrap().qoder_plan = Some((dir, entries));
+        }
+        true
+    }
+
+    pub fn create(self: &Arc<Self>, p: CreateParams) -> Result<SessionInfo> {
+        let tool = ToolKind::parse(&p.tool).ok_or_else(|| anyhow!("未知工具: {}", p.tool))?;
+        let mode = if tool == ToolKind::Shell {
+            SessionMode::Terminal
+        } else if !tool.has_process() {
+            SessionMode::Structured
+        } else {
+            p.mode.unwrap_or(SessionMode::Structured)
+        };
+        let cwd = crate::paths::expand(&p.cwd);
+        if !cwd.is_dir() {
+            bail!("目录不存在: {}", cwd.display());
+        }
+        if !p.client_mcp.is_empty() {
+            if mode != SessionMode::Structured || !crate::mcp::supported(tool) {
+                bail!("客户端 MCP 只能用于 AI 工具的聊天模式");
+            }
+            crate::clientmcp::validate(&p.client_mcp, &self.settings.read().unwrap())?;
+        }
+        if p.computer_use && (mode != SessionMode::Structured || !crate::mcp::supported(tool)) {
+            bail!("操作电脑仅支持 AI 工具的聊天模式");
+        }
+        if p.browser_use && (mode != SessionMode::Structured || !crate::mcp::supported(tool)) {
+            bail!("浏览器仅支持 AI 工具的聊天模式");
+        }
+        let (account_id, account_label) = if tool.supports_accounts() {
+            match p.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(req_id) => {
+                    let acc = self
+                        .accounts
+                        .resolve_exact(tool, req_id)
+                        .ok_or_else(|| anyhow!("所选账号不存在: {req_id}"))?;
+                    if acc.isolation == AccountIsolation::HostActive {
+                        let outcome = self.accounts.activate(tool, &acc.id)?;
+                        if outcome.host_switched {
+                            if let Some(stored) = self.accounts.get_stored(tool, &acc.id) {
+                                self.sync_other_host_sessions(tool, None, &stored, "host_switched");
+                            }
+                            self.publish_accounts_updated(tool, Some(acc.id.clone()));
+                        }
+                    }
+                    (Some(acc.id), Some(acc.label))
+                }
+                None => match self.accounts.resolve(tool, None) {
+                    Some(acc) => (Some(acc.id), Some(acc.label)),
+                    None => (None, None),
+                },
+            }
+        } else {
+            (None, None)
+        };
+        if let (Some(rid), Some(aid)) = (&p.resume_id, &account_id) {
+            if matches!(tool, ToolKind::Codex | ToolKind::Claude | ToolKind::Qoder) {
+                let target_dir = self.accounts.resolve_exact(tool, aid).and_then(|r| r.data_dir);
+                if !crate::history::tool_session_exists_in(tool, rid, target_dir.as_deref()) {
+                    if let Err(e) = self.accounts.copy_session_history_for_switch(tool, None, aid, rid) {
+                        crate::warn!("复制工具 {tool:?} 会话 {rid} 到账号 {aid} 失败: {e:#}");
+                    }
+                }
+            }
+        }
+        let side_chat = p.side_chat || (p.review.is_some() && p.parent_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        if side_chat {
+            if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell {
+                bail!("旁路对话仅支持 AI 工具的聊天模式");
+            }
+            let pid = p
+                .parent_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("旁路对话缺少所属主会话"))?;
+            let parent = self.info(pid).map_err(|_| anyhow!("所属主会话不存在"))?;
+            if parent.side_chat {
+                bail!("不能在旁路对话内嵌套创建旁路对话");
+            }
+        }
+        if p.worktree {
+            if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell || side_chat || p.review.is_some() || p.parent_id.is_some() {
+                bail!("只有顶层 AI 对话会话支持独立 Worktree");
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        let auto_rename_seed: Option<String> = p
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| p.prompt.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+            .map(str::to_string);
+        let created_worktree = p.worktree;
+        let (cwd, session_worktree) = if p.worktree {
+            let settings = self.settings.read().unwrap().clone();
+            let wt_root = crate::gitops::worktree_root(&settings);
+            let folder_name = derive_worktree_name(&id, p.title.as_deref(), p.prompt.as_deref());
+            let (auto_slug, wt_prefix, wt_temp) = plan_session_worktree_naming(
+                &id,
+                &settings,
+                p.worktree_branch.as_deref(),
+                auto_rename_seed.as_deref(),
+            );
+            let (wt_path, wt_meta) = crate::gitops::worktree_add_session(
+                &wt_root,
+                &cwd.to_string_lossy(),
+                &folder_name,
+                p.worktree_branch.as_deref(),
+                auto_slug.as_deref(),
+                p.worktree_base.as_deref(),
+                &wt_prefix,
+                wt_temp,
+            )?;
+            (PathBuf::from(wt_path), Some(wt_meta))
+        } else {
+            let detected = if mode == SessionMode::Structured && tool.has_process() && tool != ToolKind::Shell && !side_chat && p.review.is_none() && p.parent_id.is_none() {
+                crate::gitops::detect_existing_worktree(&cwd.to_string_lossy())
+            } else {
+                None
+            };
+            (cwd, detected)
+        };
+        let cleanup_new_wt = |created: bool, wt_dir: &Path| {
+            if created {
+                let wt_root = crate::gitops::worktree_root(&self.settings.read().unwrap());
+                crate::gitops::worktree_remove_best_effort(&wt_root, &wt_dir.to_string_lossy(), true, true);
+            }
+        };
+        if p.computer_use {
+            if let Err(e) = self.desktop.configure(&id) {
+                cleanup_new_wt(created_worktree, &cwd);
+                return Err(e);
+            }
+        }
+        if p.browser_use {
+            let settings = self.settings.read().unwrap().clone();
+            if let Err(e) = self.browsers.configure(&id, &settings) {
+                let _ = self.desktop.change(&id, "stop");
+                cleanup_new_wt(created_worktree, &cwd);
+                return Err(e);
+            }
+        }
+        let now = now_ms();
+        // Cursor: an old `model[k=v,…]` string is split into the model and its values, so the session (and what it
+        // shows) carries only the model; the values chosen on the new session page go on top
+        let cursor = tool == ToolKind::Cursor;
+        let mut config = if cursor { p.model.as_deref().and_then(|m| self.cached_config(m)) } else { None };
+        for o in config.iter_mut().flatten() {
+            if let Some(v) = p.model_config.get(&o.id).filter(|v| o.options.iter().any(|c| &c.value == *v)) {
+                o.current_value = v.clone();
+            }
+        }
+        let model = p.model.as_deref().map(|m| if cursor { base_model(m) } else { m }).filter(|m| !m.is_empty()).map(str::to_string);
+        let effort = sanitize_effort(tool, model.as_deref(), p.effort.clone(), &self.cached_models(tool, account_id.as_deref()));
+        let info = SessionInfo {
+            id,
+            tool,
+            mode,
+            cwd: cwd.display().to_string(),
+            title: p.title.clone().unwrap_or_default(),
+            status: if tool.has_process() { SessionStatus::Starting } else { SessionStatus::Idle },
+            external_id: if tool.has_process() { p.resume_id.clone() } else { None },
+            created_at: now,
+            updated_at: now,
+            last_process_error_at: None,
+            last_seq: 0,
+            pending_permissions: 0,
+            usage: Usage::default(),
+            model_config_pending: cursor && mode == SessionMode::Structured && model.is_some() && config.is_none(),
+            model_config_options: config.unwrap_or_default(),
+            model,
+            command: p.command.clone(),
+            context_percent: None,
+            permission_mode: p
+                .permission_mode
+                .clone()
+                .filter(|m| permission_modes(tool, mode).contains(&m.as_str())),
+            effort,
+            pinned: false,
+            queued: vec![],
+            queue_paused: None,
+            restart_interrupted: false,
+            background_tasks: vec![],
+            parent_id: p.parent_id.clone(),
+            side_chat,
+            synced_users: None,
+            auto_resume: None,
+            limit_hits: 0,
+            computer_use: p.computer_use,
+            browser_use: p.browser_use,
+            pending: None,
+            turn: None,
+            bot: p.bot.clone(),
+            client_mcp: p.client_mcp.clone(),
+            append_system_prompt: p.append_system_prompt.clone().filter(|s| !s.trim().is_empty()),
+            account_id,
+            account_label,
+            checkpoints: vec![],
+            review: p.review.clone(),
+            worktree: session_worktree.clone(),
+        };
+        if let Err(e) = self.store.save_session(&info) {
+            if p.computer_use {
+                let _ = self.desktop.change(&info.id, "stop");
+            }
+            if p.browser_use {
+                let _ = self.browsers.change(&info.id, "stop");
+            }
+            cleanup_new_wt(created_worktree, &cwd);
+            return Err(e);
+        }
+        let rt = Arc::new(new_rt(info.clone()));
+        self.sessions
+            .lock()
+            .unwrap()
+            .insert(info.id.clone(), rt.clone());
+        if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) {
+            if let Some(seed) = auto_rename_seed.as_deref() {
+                self.maybe_auto_rename_worktree(&info.id, seed);
+            }
+        }
+        if !tool.has_process() {
+            self.broadcast_updated(&info);
+            return Ok(info);
+        }
+
+        // Continuing a history session: for tools readable offline (claude/codex), import the history into the event log first;
+        // for those that aren't (ACP tools), let the tool replay it on session/load
+        let mut replay = p.resume_id.is_some();
+        if let Some(rid) = &p.resume_id {
+            if mode == SessionMode::Structured && matches!(tool, ToolKind::Claude | ToolKind::Codex) {
+                if let Ok(evs) = crate::history::read(tool, rid) {
+                    for ev in evs {
+                        self.emit(&info.id, 0, ev);
+                    }
+                    replay = false;
+                }
+            }
+        }
+
+        // Announce the session only once launch has opened its command channel: the frontend mounts a terminal on this
+        // broadcast and sends pty.resize at once. Announced earlier, that resize could arrive before the channel existed,
+        // was dropped ("not running"), and the shell only started after start_when_sized's 3 s timeout
+        let started = self
+            .spec_for(&info, replay, p.cols.unwrap_or(120), p.rows.unwrap_or(32))
+            .and_then(|spec| self.launch(&rt, spec));
+        if started.is_err() && (p.computer_use || p.browser_use) {
+            self.revoke_desktop(&info.id);
+        }
+        {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if !rt.deleted.load(Ordering::Acquire) {
+                self.broadcast_updated(&rt.info.lock().unwrap());
+            }
+        }
+        started?;
+        if p.computer_use {
+            self.desktop_event(
+                &info.id,
+                EventBody::ComputerUse {
+                    action_id: uuid::Uuid::new_v4().to_string(),
+                    tool: "enable".into(),
+                    status: "control".into(),
+                    message: String::new(),
+                    duration_ms: 0,
+                    images: vec![],
+                },
+            );
+        }
+        if p.browser_use {
+            self.desktop_event(&info.id, EventBody::BrowserUse { action_id: uuid::Uuid::new_v4().to_string(), tool: "enable".into(), status: "control".into(), message: String::new(), duration_ms: 0, url: String::new(), images: vec![] });
+        }
+        let from = p
+            .handoff_from
+            .filter(|f| *f != info.id)
+            .and_then(|f| self.get(&f).ok().map(|rt| (f, rt)));
+        if let Some((fid, frt)) = &from {
+            let tool = frt.info.lock().unwrap().tool;
+            self.emit(&info.id, 0, EventBody::Handoff { session_id: fid.clone(), tool, to: false });
+            // The new tool reads the original conversation through yi_session; the hand-off itself is the user's grant.
+            // Written before the first message is sent, so the first turn can already call session_read
+            if let Err(e) = crate::session_mcp::grant(self, &info.id, fid) {
+                crate::warn!("转交会话读取授权失败 {fid} -> {}: {e}", info.id);
+            }
+        }
+        if info.side_chat && info.review.is_none() {
+            rt.turn.lock().unwrap().side_context_pending = true;
+        }
+        let images = if mode == SessionMode::Structured { p.images } else { vec![] };
+        match p.prompt.filter(|s| !s.trim().is_empty()) {
+            Some(prompt) => self.send(&info.id, &prompt, images, false, None)?,
+            None if !images.is_empty() => self.send(&info.id, "", images, false, None)?,
+            None => {}
+        }
+        if let Some((fid, frt)) = from {
+            self.hand_over(&fid, &frt, &info);
+        }
+        Ok(self.info(&info.id)?)
+    }
+
+    /// Continue with another tool: the original session stops waiting to continue by itself, its queued messages move
+    /// to the new session (held there, since its first turn only reports back), and it records where the work went
+    fn hand_over(self: &Arc<Self>, from: &str, frt: &Arc<SessionRt>, to: &SessionInfo) {
+        self.cancel_resume(from, "handoff");
+        let items: Vec<Queued> = frt.queue.lock().unwrap().drain(..).collect();
+        self.sync_queue(frt);
+        if let (false, Ok(rt)) = (items.is_empty(), self.get(&to.id)) {
+            let dst = uploads_dir(&to.id);
+            let _ = std::fs::create_dir_all(&dst);
+            for r in items.iter().flat_map(|it| &it.images) {
+                let src = uploads_dir(from).join(&r.id);
+                if std::fs::rename(&src, dst.join(&r.id)).is_err() && std::fs::copy(&src, dst.join(&r.id)).is_ok() {
+                    let _ = std::fs::remove_file(&src);
+                }
+            }
+            rt.queue.lock().unwrap().extend(items);
+            self.set_queue_paused(&rt, Some("handoff"));
+            self.sync_queue(&rt);
+        }
+        self.emit(from, 0, EventBody::Handoff { session_id: to.id.clone(), tool: to.tool, to: true });
+    }
+
+    fn spec_for(
+        &self,
+        info: &SessionInfo,
+        replay: bool,
+        cols: u16,
+        rows: u16,
+    ) -> Result<StartSpec> {
+        let settings = self.settings.read().unwrap().clone();
+        let program = crate::tools::resolve(info.tool, &settings)
+            .ok_or_else(|| anyhow!("这台机器上没有找到 {}", info.tool.as_str()))?;
+        let resolved = self.accounts.resolve(info.tool, info.account_id.as_deref());
+        if info.tool == ToolKind::Cursor {
+            if let Some(res) = &resolved {
+                if res.auth_kind == AccountAuthKind::Oauth {
+                    self.accounts.ensure_cursor_oauth_host_clean(&res.id)?;
+                }
+            }
+        }
+        // Claude in the terminal: pin the session id on first launch, and continue that session on later restarts.
+        // If it was opened and exited without anything said, Claude leaves no record, so start a new one with the same id
+        let mut resume = info.external_id.clone();
+        let mut session_id = None;
+        if info.mode == SessionMode::Terminal && crate::history::pins_session_id(info.tool) {
+            let data_dir = resolved.as_ref().and_then(|r| r.data_dir.as_deref());
+            match &info.external_id {
+                Some(id) if crate::history::tool_session_exists_in(info.tool, id, data_dir) => {}
+                Some(id) => {
+                    resume = None;
+                    session_id = Some(id.clone());
+                }
+                None => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    self.set_external_id(&info.id, &id);
+                    session_id = Some(id);
+                }
+            }
+        }
+        if info.tool == ToolKind::Codex {
+            if let Some(ext_id) = resume.as_deref() {
+                if let Err(e) = self.accounts.sync_codex_rollout_provider(
+                    resolved.as_ref().and_then(|r| r.data_dir.as_deref()),
+                    ext_id,
+                ) {
+                    crate::warn!("同步 Codex 会话提供商失败 {ext_id}: {e:#}");
+                }
+            }
+        }
+        let mut extra_args = crate::tools::extra_args(info.tool, &settings);
+        if info.mode == SessionMode::Terminal && info.tool == ToolKind::Codex && crate::tools::codex_no_daemon(&program) {
+            extra_args.push("--no-daemon".into());
+        }
+        let mut servers = if info.mode == SessionMode::Structured { crate::mcp::selected(&settings, info.tool) } else { vec![] };
+        let mut desktop = false;
+        if info.mode == SessionMode::Structured && info.computer_use {
+            if let Some(config) = self.desktop.mcp_config(&info.id) { servers.push(crate::mcp::desktop(config)?); desktop = true; }
+        }
+        if info.mode == SessionMode::Structured && info.browser_use {
+            if let Some(config) = self.browsers.mcp_config(&info.id) { servers.push(crate::mcp::browser(config)?); }
+        }
+        let mcp_fingerprint = if info.mode == SessionMode::Structured {
+            self.session_launch_fingerprint(&settings, info, desktop, resolved.as_ref())
+        } else {
+            mcp_fingerprint(&[], false)
+        };
+        let structured_ai = info.mode == SessionMode::Structured && crate::mcp::supported(info.tool);
+        let mut memory_prompt = None;
+        if structured_ai && settings.memory.enabled {
+            let readonly_session = info.bot.is_some();
+            if self
+                .memories
+                .ensure_session(&info.id, Path::new(&info.cwd), readonly_session)
+                .is_ok()
+            {
+                if let Some(config) = self.memories.mcp_config(&info.id) {
+                    servers.push(crate::mcp::memory(config)?);
+                }
+            }
+            memory_prompt = self
+                .memories
+                .build_l0_prompt(Path::new(&info.cwd), &settings, readonly_session);
+        }
+        if structured_ai && info.bot.is_none() {
+            if self.session_mcp.ensure_session(&info.id).is_ok() {
+                if let Some(config) = self.session_mcp.mcp_config(&info.id) {
+                    servers.push(crate::mcp::session(config)?);
+                }
+            }
+            if info.review.is_some() && self.review_mcp.ensure_session(&info.id).is_ok() {
+                if let Some(config) = self.review_mcp.mcp_config(&info.id) {
+                    servers.push(crate::mcp::review(config)?);
+                }
+            }
+        }
+        let mut allow_mcp = vec![];
+        if structured_ai {
+            for m in &info.client_mcp {
+                servers.push(self.clients.server_config(&info.id, &m.name)?);
+                allow_mcp.push(m.name.clone());
+            }
+        }
+        let mcp_servers = crate::mcp::inject(info.tool, &servers, &mut extra_args);
+        let mut fork_session = false;
+        let mut fork_fallback_handoff = None;
+        if info.side_chat && info.review.is_none() && info.mode == SessionMode::Structured {
+            if let Some(pid) = info.parent_id.as_deref() {
+                if resume.is_none() {
+                    if let Some((_, parent_ext)) = self.can_native_fork_side(info) {
+                        resume = Some(parent_ext);
+                        fork_session = true;
+                        fork_fallback_handoff = Some(self.side_context_digest(pid));
+                        if let Ok(rt) = self.get(&info.id) {
+                            let need_framing = {
+                                let mut turn_rt = rt.turn.lock().unwrap();
+                                std::mem::take(&mut turn_rt.side_context_pending)
+                                    && turn_rt.pending_handoff.is_none()
+                            };
+                            if need_framing {
+                                let framing = self.side_chat_native_framing(pid);
+                                let mut turn_rt = rt.turn.lock().unwrap();
+                                if turn_rt.pending_handoff.is_none() {
+                                    turn_rt.pending_handoff = Some(framing);
+                                }
+                            }
+                        }
+                    } else if let Ok(rt) = self.get(&info.id) {
+                        let need_digest = {
+                            let mut turn_rt = rt.turn.lock().unwrap();
+                            std::mem::take(&mut turn_rt.side_context_pending)
+                                && turn_rt.pending_handoff.is_none()
+                        };
+                        if need_digest {
+                            let digest = self.side_context_digest(pid);
+                            let mut turn_rt = rt.turn.lock().unwrap();
+                            if turn_rt.pending_handoff.is_none() {
+                                turn_rt.pending_handoff = Some(digest);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !info.side_chat
+            && info.mode == SessionMode::Structured
+            && info.tool.has_process()
+            && info.tool != ToolKind::Shell
+            && resume.is_none()
+            && info.account_id.is_some()
+        {
+            if let Ok(rt) = self.get(&info.id) {
+                let need_handoff = rt.turn.lock().unwrap().pending_handoff.is_none();
+                if need_handoff && self.store.count_user_messages(&info.id).unwrap_or(0) > 0 {
+                    if let Some(digest) = self.handoff_digest(&info.id) {
+                        let mut turn_rt = rt.turn.lock().unwrap();
+                        if turn_rt.pending_handoff.is_none() {
+                            turn_rt.pending_handoff = Some(digest);
+                        }
+                    }
+                }
+            }
+        }
+        let system_prompt = info.append_system_prompt.clone().filter(|_| structured_ai);
+        // A new tool session has not seen the prompt yet; `launch` also sets this after the prompt changed
+        let system_notice = (system_prompt.is_some() || info.review.is_some()) && resume.is_none();
+        let memory_notice = memory_prompt.is_some() && resume.is_none();
+        let account_handoff = if info.mode == SessionMode::Structured
+            && matches!(info.tool, ToolKind::Codex | ToolKind::Cursor)
+            && resume.is_some()
+            && !fork_session
+            && info.account_id.is_some()
+        {
+            self.handoff_digest(&info.id)
+        } else {
+            None
+        };
+        let models = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&info.id)
+            .cloned()
+            .map(|rt| self.models_for(&rt))
+            .unwrap_or_else(|| self.cached_models(info.tool, info.account_id.as_deref()));
+        let effort = sanitize_effort(info.tool, info.model.as_deref(), info.effort.clone(), &models);
+        Ok(StartSpec {
+            tool: info.tool,
+            mode: info.mode,
+            cwd: PathBuf::from(&info.cwd),
+            resume,
+            session_id,
+            replay,
+            replay_skip: 0,
+            model: info.model.clone(),
+            effort,
+            model_config_options: info.model_config_options.clone(),
+            permission_mode: info.permission_mode.clone().unwrap_or_else(|| "default".into()),
+            command: info.command.clone(),
+            program,
+            extra_args,
+            mcp_servers,
+            mcp_fingerprint,
+            allow_mcp,
+            system_notice,
+            system_prompt,
+            memory_prompt,
+            memory_notice,
+            cols,
+            rows,
+            // tmux keeps AI terminal sessions and standalone shells alive across daemon restarts. Bottom-panel shells
+            // (parent_id set) run as plain ptys, like VS Code's integrated terminal
+            tmux: ((info.mode == SessionMode::Terminal || info.tool == ToolKind::Shell) && info.parent_id.is_none())
+                .then_some(())
+                .filter(|_| settings.terminal_tmux.unwrap_or(true) && crate::tmux::program().is_some())
+                .map(|_| crate::tmux::session_name(&info.id)),
+            env: resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default(),
+            env_unset: resolved.as_ref().map(|r| r.env_unset.clone()).unwrap_or_default(),
+            account_id: resolved.as_ref().map(|r| r.id.clone()),
+            data_dir: resolved.as_ref().and_then(|r| r.data_dir.clone()),
+            auth_method: resolved.as_ref().and_then(|r| r.auth_method.clone()),
+            account_handoff,
+            fork_session,
+            fork_fallback_handoff,
+            read_only_review: info.review.is_some(),
+        })
+    }
+
+    fn launch(self: &Arc<Self>, rt: &Arc<SessionRt>, spec: StartSpec) -> Result<()> {
+        self.launch_inner(rt, spec, false).map(|_| ())
+    }
+
+    /// Launch only if no process is currently running; otherwise return the existing command channel.
+    /// Prevents concurrent `session.resume` (prewarm) and `session.send` (`deliver`) from racing past `spec_for`
+    /// and overwriting a newly launched process (which would silently drop the delivered prompt).
+    fn launch_if_stopped(
+        self: &Arc<Self>,
+        rt: &Arc<SessionRt>,
+        spec: StartSpec,
+    ) -> Result<mpsc::UnboundedSender<AdapterCmd>> {
+        self.launch_inner(rt, spec, true)
+    }
+
+    fn launch_inner(
+        self: &Arc<Self>,
+        rt: &Arc<SessionRt>,
+        mut spec: StartSpec,
+        only_if_stopped: bool,
+    ) -> Result<mpsc::UnboundedSender<AdapterCmd>> {
+        if !spec.tool.has_process() {
+            bail!("文件会话没有进程");
+        }
+        if only_if_stopped {
+            if let Some(existing) = self.running_tx(rt) {
+                return Ok(existing);
+            }
+        }
+        let sid = rt.info.lock().unwrap().id.clone();
+        if spec.mode == SessionMode::Structured && spec.tool != ToolKind::Shell {
+            self.make_room(&sid);
+        }
+        let (tx, rx, gen) = {
+            let mut proc = rt.proc.lock().unwrap();
+            if only_if_stopped {
+                if let Some(existing) = proc.running_tx() {
+                    return Ok(existing);
+                }
+            }
+            if std::mem::take(&mut proc.prompt_dirty) {
+                spec.system_notice = spec.system_prompt.is_some() || spec.read_only_review;
+            }
+            proc.generation += 1;
+            let gen = proc.generation;
+            let (tx, rx) = mpsc::unbounded_channel();
+            proc.cmd = Some(tx.clone());
+            proc.launched_mode = spec.permission_mode.clone();
+            proc.launched_account = spec.account_id.clone();
+            proc.mcp_fingerprint = spec.mcp_fingerprint.clone();
+            proc.restart_pending = false;
+            rt.watch_active.store(false, std::sync::atomic::Ordering::Relaxed);
+            (tx, rx, gen)
+        };
+        // The new tool process starts its own desktop, browser, memory, session and client MCP proxies
+        self.desktop.release_proxy(&sid);
+        self.browsers.release_proxy(&sid);
+        self.memories.release_proxy(&sid);
+        self.session_mcp.release_proxy(&sid);
+        self.review_mcp.release_proxy(&sid);
+        self.clients.release_proxies(&sid);
+        if spec.mode == SessionMode::Terminal && matches!(spec.tool, ToolKind::Codex | ToolKind::Kiro) {
+            let mut proc = rt.proc.lock().unwrap();
+            let now = now_ms();
+            for r in proc.runs.iter_mut().filter(|r| r.end.is_none()) {
+                r.end = Some(now);
+            }
+            proc.runs.push(TermRun { gen, start: now, resumed: spec.resume.is_some(), ..Default::default() });
+            let n = proc.runs.len();
+            if n > 20 {
+                proc.runs.drain(..n - 20);
+            }
+        }
+        let em = Emitter {
+            hub: self.clone(),
+            sid,
+            gen,
+        };
+        em.status(SessionStatus::Starting, None);
+        if spec.mode == SessionMode::Terminal || spec.tool == ToolKind::Shell {
+            if let Some((cols, rows)) = rt.proc.lock().unwrap().term_size {
+                spec.cols = cols;
+                spec.rows = rows;
+                adapters::start(spec, em, rx);
+            } else {
+                tokio::spawn(start_when_sized(spec, em, rx));
+            }
+        } else {
+            adapters::start(spec, em, rx);
+        }
+        Ok(tx)
+    }
+
+    fn running_tx(&self, rt: &SessionRt) -> Option<mpsc::UnboundedSender<AdapterCmd>> {
+        rt.proc.lock().unwrap().running_tx()
+    }
+
+    /// Compact context: every tool understands /compact (the adapter turns it into thread/compact/start for Codex), sent as a normal message
+    pub fn compact(self: &Arc<Self>, id: &str) -> Result<()> {
+        let info = self.get(id)?.info.lock().unwrap().clone();
+        if info.mode == SessionMode::Terminal || info.tool == ToolKind::Shell {
+            bail!("终端模式请直接在终端里输入 /compact");
+        }
+        self.send(id, "/compact", vec![], true, None)
+    }
+
+    /// /clear: end the tool process, delete the chat history, reset usage and forget the tool session id; the next message starts a new tool session.
+    /// The Yi Console session (id, title, directory, model, permission mode, bottom terminal) stays; a reply in progress is interrupted
+    pub async fn clear(self: &Arc<Self>, id: &str) -> Result<()> {
+        self.revoke_desktop(id);
+        let rt = self.get(id)?;
+        let (old, _clear_guard) = {
+            let _delivery = rt.delivery_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                bail!("会话已删除");
+            }
+            if rt.worktree_busy.load(Ordering::Acquire) {
+                bail!("会话正在切入 Worktree，请稍候再清空");
+            }
+            if rt.transitioning.load(Ordering::Acquire) {
+                bail!("会话正在切换模式，请稍候再清空");
+            }
+            if rt
+                .clearing
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                bail!("会话正在清空，请稍候");
+            }
+            let guard = FlagGuard(&rt.clearing);
+            {
+                let i = rt.info.lock().unwrap();
+                if i.mode == SessionMode::Terminal || i.tool == ToolKind::Shell {
+                    bail!("终端模式请直接在终端里输入 /clear");
+                }
+                if !i.tool.has_process() {
+                    bail!("文件会话没有对话");
+                }
+            }
+            // Invalidate the generation and bump resume_token first so late events or timers cannot race clear.
+            rt.turn.lock().unwrap().resume_token += 1;
+            let old = rt.proc.lock().unwrap().invalidate();
+            (old, guard)
+        };
+        if let Some(tx) = old {
+            let _ = tx.send(AdapterCmd::Kill);
+            for _ in 0..40 {
+                if tx.is_closed() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let info = {
+            let _delivery = rt.delivery_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            let (info, stale_ref) = {
+                let _persist = rt.persist_lock.lock().unwrap();
+                if rt.deleted.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let info = {
+                    let mut i = rt.info.lock().unwrap();
+                    i.external_id = None;
+                    i.synced_users = None;
+                    i.usage = Default::default();
+                    i.context_percent = None;
+                    i.status = SessionStatus::Exited;
+                    i.pending_permissions = 0;
+                    i.queued.clear();
+                    i.queue_paused = None;
+                    i.restart_interrupted = false;
+                    i.background_tasks.clear();
+                    i.auto_resume = None;
+                    i.limit_hits = 0;
+                    i.pending = None;
+                    i.turn = None;
+                    i.checkpoints.clear();
+                    i.clone()
+                };
+                let stale_ref = rt.reset_runtime_state(ResetKind::Clear);
+                let _ = self.store.save_queue(id, "[]");
+                self.store.delete_events(id)?;
+                self.store.save_session(&info)?;
+                self.broadcast_updated(&info);
+                (info, stale_ref)
+            };
+            if let Some(r) = stale_ref {
+                crate::gitops::delete_ref(&info.cwd, &r);
+            }
+            // Images and attachments in the chat are only referenced by the deleted records, so delete them too
+            if safe_sid(id) {
+                let _ = std::fs::remove_dir_all(uploads_dir(id));
+                crate::gitops::delete_session_checkpoints(&info.cwd, id);
+            }
+            // seq keeps counting up; emit inside delivery_lock so no concurrent prompt interleaves before Cleared.
+            self.emit(id, 0, EventBody::Cleared {});
+            info
+        };
+        let _ = info;
+        Ok(())
+    }
+
+    /// Stop a background task when supported by the tool
+    pub fn stop_task(&self, id: &str, task_id: &str) -> Result<()> {
+        let rt = self.get(id)?;
+        let Some(task) = rt.info.lock().unwrap().background_tasks.iter().find(|t| t.id == task_id).cloned() else {
+            bail!("后台任务已经结束");
+        };
+        if task.unstoppable {
+            bail!("该后台任务不支持从外部停止");
+        }
+        let tx = self.running_tx(&rt).ok_or_else(|| anyhow!("会话已结束"))?;
+        tx.send(AdapterCmd::StopTask(task_id.to_string())).map_err(|_| anyhow!("会话已结束"))
+    }
+
+    /// Restart an exited session (without sending a message), to view an ACP tool's history or reopen a terminal
+    pub fn resume(self: &Arc<Self>, id: &str, cols: u16, rows: u16) -> Result<()> {
+        let rt = self.get(id)?;
+        let _delivery = rt.delivery_lock.lock().unwrap();
+        if let Some(msg) = rt.busy_transition_error() {
+            bail!("{msg}");
+        }
+        if self.running_tx(&rt).is_some() {
+            return Ok(());
+        }
+        let info = rt.info.lock().unwrap().clone();
+        if !info.tool.has_process() {
+            return Ok(());
+        }
+        let replay = info.last_seq == 0 || self.history_missing(&info);
+        let spec = self.spec_for(&info, replay, cols, rows)?;
+        self.launch_if_stopped(&rt, spec).map(|_| ())
+    }
+
+    /// When an ACP session taken over from tool history (Cursor, Kiro…) failed its first session/load (e.g. the session was held by another Kiro),
+    /// the history was never replayed but the events already contain an error record, so last_seq isn't 0: the tool still needs to replay
+    fn history_missing(&self, info: &SessionInfo) -> bool {
+        info.mode == SessionMode::Structured
+            && !matches!(info.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Shell)
+            && info.external_id.is_some()
+            && self.store.count_user_messages(&info.id).is_ok_and(|n| n == 0)
+    }
+
+    /// Switch between chat mode and terminal mode, continuing the same tool session.
+    /// To terminal: record how many user messages the tool session already has, and resume in the tool's interactive UI;
+    /// back to chat: import only what was said in the terminal (Claude / Codex read the tool log; Cursor / Kiro replay and skip the earlier part)
+    pub async fn set_mode(self: &Arc<Self>, id: &str, mode: SessionMode) -> Result<()> {
+        let rt = self.get(id)?;
+        let (info_mode, _mode_guard) = {
+            let _delivery = rt.delivery_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                bail!("会话已删除");
+            }
+            if rt.clearing.load(Ordering::Acquire) {
+                bail!("会话正在清空，请稍候");
+            }
+            if rt.worktree_busy.load(Ordering::Acquire) {
+                bail!("会话正在切入 Worktree，请稍候");
+            }
+            if rt
+                .transitioning
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                bail!("会话正在切换模式，请稍候");
+            }
+            let guard = FlagGuard(&rt.transitioning);
+            let info = rt.info.lock().unwrap().clone();
+            if info.tool == ToolKind::Shell || info.parent_id.is_some() {
+                bail!("普通终端没有对话模式");
+            }
+            if !info.tool.has_process() {
+                bail!("文件会话不能切换模式");
+            }
+            if info.mode == mode {
+                return Ok(());
+            }
+            rt.turn.lock().unwrap().resume_token += 1;
+            (info.mode, guard)
+        };
+        self.revoke_desktop(id);
+        // Automatic continue only works in chat mode
+        self.cancel_resume(id, "mode");
+        // Codex / Cursor / Kiro in the terminal that haven't recorded a tool session id yet: look it up in the tool history first
+        self.guess_terminal_session(id).await;
+        // End the current process. Invalidate the generation first so the old process's exit status and code aren't recorded on the session
+        let old = {
+            let _delivery = rt.delivery_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                bail!("会话已删除");
+            }
+            let old = rt.proc.lock().unwrap().invalidate();
+            if let Some(tx) = &old {
+                let _ = tx.send(AdapterCmd::Kill);
+            }
+            old
+        };
+        if info_mode == SessionMode::Terminal {
+            // Switched away by the user: the program in tmux ends too; continue once it has exited
+            if !crate::tmux::kill_and_wait(&crate::tmux::session_name(id)).await {
+                // No tmux: the adapter kills the process on Kill directly; leave a little time to wrap up
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+        } else if let Some(tx) = old {
+            // Wait for the chat-mode tool process to exit, so two processes don't write the same tool session at once
+            for _ in 0..40 {
+                if tx.is_closed() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+        let hub = self.clone();
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || hub.finish_set_mode(&id, mode)).await?
+    }
+
+    fn finish_set_mode(self: &Arc<Self>, id: &str, mode: SessionMode) -> Result<()> {
+        let rt = self.get(id)?;
+        let _delivery = rt.delivery_lock.lock().unwrap();
+        if rt.deleted.load(Ordering::Acquire) {
+            bail!("会话已删除");
+        }
+        let cur = rt.info.lock().unwrap().clone();
+        let tool = cur.tool;
+        let offline = matches!(tool, ToolKind::Claude | ToolKind::Codex);
+        let history = |ext: &Option<String>| ext.as_deref().and_then(|e| crate::history::read(tool, e).ok());
+        let mut import = vec![];
+        let mut skip = 0;
+        let mut synced_users = cur.synced_users;
+        let mut next_external_id = cur.external_id.clone();
+        if mode == SessionMode::Terminal {
+            let users = if offline {
+                history(&next_external_id).map(|evs| count_users(&evs)).unwrap_or(0)
+            } else {
+                self.store.count_user_messages(id)? as usize
+            };
+            synced_users = Some(users as u32);
+            // A session where nothing was said may have no record on the tool side, and resume would fail; for Claude, spec_for handles it with --session-id
+            if users == 0 && !offline {
+                next_external_id = None;
+            }
+        } else {
+            skip = synced_users.take().unwrap_or(0) as usize;
+            let data_dir = self
+                .accounts
+                .resolve(tool, cur.account_id.as_deref())
+                .and_then(|r| r.data_dir);
+            if crate::history::pins_session_id(tool)
+                && next_external_id
+                    .as_deref()
+                    .is_some_and(|e| !crate::history::tool_session_exists_in(tool, e, data_dir.as_deref()))
+            {
+                // Claude was opened in the terminal but nothing was said, so there's no session to continue
+                next_external_id = None;
+            }
+            if offline {
+                import = history(&next_external_id).map(|evs| after_users(evs, skip)).unwrap_or_default();
+            }
+        }
+        if let (ToolKind::Cursor, Some(ext)) = (tool, &next_external_id) {
+            if let Err(e) = crate::history::cursor_handoff(ext, &cur.cwd, mode == SessionMode::Terminal) {
+                crate::warn!("Cursor 会话 {ext} 换到{}失败: {e}", if mode == SessionMode::Terminal { "终端" } else { "对话" });
+            }
+        }
+        let (info, stale_ref) = {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                bail!("会话已删除");
+            }
+            let info = {
+                let mut i = rt.info.lock().unwrap();
+                i.external_id = next_external_id;
+                i.synced_users = synced_users;
+                i.mode = mode;
+                i.permission_mode = i
+                    .permission_mode
+                    .clone()
+                    .filter(|m| permission_modes(tool, mode).contains(&m.as_str()));
+                // Mark it exited, so launch is sure to broadcast the new session info when it reports Starting
+                i.status = SessionStatus::Exited;
+                i.pending_permissions = 0;
+                i.queued.clear();
+                i.queue_paused = None;
+                i.restart_interrupted = false;
+                i.background_tasks.clear();
+                i.pending = None;
+                i.turn = None;
+                i.clone()
+            };
+            let stale_ref = rt.reset_runtime_state(ResetKind::ModeSwitch);
+            let _ = self.store.save_queue(id, "[]");
+            self.store.save_session(&info)?;
+            self.broadcast_updated(&info);
+            (info, stale_ref)
+        };
+        if let Some(r) = stale_ref {
+            crate::gitops::delete_ref(&info.cwd, &r);
+        }
+        drop(_delivery);
+
+        let label = if mode == SessionMode::Terminal { "终端模式" } else { "对话模式" };
+        self.emit(id, 0, EventBody::System { text: format!("已切换到{label}") });
+        for ev in import {
+            self.emit(id, 0, ev);
+        }
+        // Cursor / Kiro can't read history offline; have the tool replay via session/load and skip what's already in the chat
+        let replay = mode == SessionMode::Structured && !offline && info.external_id.is_some();
+        let mut spec = self.spec_for(&info, replay, 120, 32)?;
+        spec.replay_skip = skip;
+        // In terminal mode, start_when_sized waits for the frontend to report its size before starting the process
+        self.launch(&rt, spec)
+    }
+
+    /// The last background task (or adapter wakeup watch) ended: a restart held back for it (permission mode or
+    /// account switch) runs now if the session is idle; a running turn does it at its end (`after_turn`)
+    fn restart_when_settled(self: &Arc<Self>, sid: &str, gen: u64) {
+        let Some(rt) = self.alive(sid, gen) else {
+            return;
+        };
+        let settled = {
+            let i = rt.info.lock().unwrap();
+            i.status == SessionStatus::Idle
+                && i.background_tasks.is_empty()
+                && !rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        if !settled || !std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
+            return;
+        }
+        let (hub, sid) = (self.clone(), sid.to_string());
+        // Not from inside the adapter's own call
+        tokio::spawn(async move {
+            if let Err(e) = hub.relaunch(&rt) {
+                hub.emit(&sid, 0, EventBody::Error { message: format!("重启会话失败: {e}") });
+            }
+        });
+    }
+
+    /// End the current process and start it again with the session's current settings (continuing the same tool session)
+    fn relaunch(self: &Arc<Self>, rt: &Arc<SessionRt>) -> Result<()> {
+        let info = rt.info.lock().unwrap().clone();
+        // Refresh a deferred Level-2 account handoff digest right before relaunch so events produced after the switch aren't missed
+        if info.external_id.is_none() && info.mode == SessionMode::Structured {
+            let needs_refresh = rt
+                .turn
+                .lock()
+                .unwrap()
+                .pending_handoff
+                .as_deref()
+                .is_some_and(|h| h.starts_with("<yi-account-handoff>"));
+            if needs_refresh {
+                if let Some(fresh) = self.handoff_digest(&info.id) {
+                    rt.turn.lock().unwrap().pending_handoff = Some(fresh);
+                }
+            }
+        }
+        let spec = self.spec_for(&info, false, 120, 32)?;
+        rt.watch_active.store(false, std::sync::atomic::Ordering::Relaxed);
+        let old = {
+            let mut proc = rt.proc.lock().unwrap();
+            if proc.running_tx().is_some() {
+                // Retire the old generation first: its exit would otherwise show "process ended" before the new process starts
+                proc.retire_cmd()
+            } else {
+                None
+            }
+        };
+        if let Some(tx) = old {
+            let _ = tx.send(AdapterCmd::Kill);
+        }
+        self.launch(rt, spec)
+    }
+
+    pub fn interrupt(&self, id: &str) -> Result<()> {
+        let _ = self.desktop.change(id, "pause");
+        let _ = self.browsers.change(id, "pause");
+        let rt = self.get(id)?;
+        let tx = self.running_tx(&rt).ok_or_else(|| anyhow!("会话未在运行"))?;
+        rt.turn.lock().unwrap().interrupted = true;
+        tx.send(AdapterCmd::Interrupt).map_err(|_| anyhow!("会话已结束"))
+    }
+
+    /// Switch permission mode: recorded on the session (kept on resume), and the tool switches right away if running
+    pub fn set_permission_mode(self: &Arc<Self>, id: &str, mode: &str) -> Result<()> {
+        let rt = self.get(id)?;
+        let info = {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                bail!("会话已删除");
+            }
+            let info = {
+                let mut i = rt.info.lock().unwrap();
+                if i.mode == SessionMode::Terminal {
+                    bail!("终端模式的审批模式在启动时就定了，要换请新开一个会话");
+                }
+                if i.review.is_some() {
+                    bail!("代码审阅会话锁定为只读模式");
+                }
+                if !permission_modes(i.tool, i.mode).contains(&mode) {
+                    bail!("{} 不支持这个审批模式: {mode}", i.tool.as_str());
+                }
+                i.permission_mode = Some(mode.to_string());
+                i.clone()
+            };
+            self.store.save_session(&info)?;
+            self.broadcast_updated(&info);
+            info
+        };
+        let Some(tx) = self.running_tx(&rt) else {
+            return Ok(());
+        };
+        // Claude can only switch to allow-all if it was started with the skip-permissions flag, so the process must restart.
+        // Antigravity's allow-all is its --dangerously-skip-permissions flag too, which also has to go when leaving it
+        let launched = rt.proc.lock().unwrap().launched_mode.clone();
+        let restart = match info.tool {
+            ToolKind::Claude => mode == "bypass" && launched != "bypass",
+            ToolKind::Antigravity => (mode == "bypass") != (launched == "bypass"),
+            _ => false,
+        };
+        if restart {
+            let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                || !info.background_tasks.is_empty()
+                || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed);
+            if busy {
+                rt.proc.lock().unwrap().restart_pending = true;
+            } else {
+                self.relaunch(&rt)?;
+            }
+            return Ok(());
+        }
+        rt.proc.lock().unwrap().restart_pending = false;
+        let _ = tx.send(AdapterCmd::SetPermissionMode(mode.to_string()));
+        Ok(())
+    }
+
+    /// Global search: messages whose text contains q, with the session title and some context around the match
+    pub fn search(&self, q: &str, limit: usize) -> Result<Value> {
+        let hits = self.store.search(q, limit)?;
+        let sessions = self.sessions.lock().unwrap();
+        let out: Vec<Value> = hits
+            .into_iter()
+            .filter_map(|(sid, seq, ts, body)| {
+                let rt = sessions.get(&sid)?;
+                let info = rt.info.lock().unwrap();
+                if info.parent_id.is_some() {
+                    return None;
+                }
+                let (kind, text) = match &body {
+                    EventBody::UserMessage { text, .. } => ("user", text.as_str()),
+                    EventBody::AssistantText { text, .. } => ("assistant", text.as_str()),
+                    _ => return None,
+                };
+                Some(json!({
+                    "sessionId": sid, "seq": seq, "ts": ts, "kind": kind,
+                    "title": info.title, "tool": info.tool, "cwd": info.cwd,
+                    "snippet": around(text, q, 60),
+                }))
+            })
+            .collect();
+        Ok(json!(out))
+    }
+
+    pub fn pin(&self, id: &str, pinned: bool) -> Result<()> {
+        let rt = self.get(id)?;
+        self.persist_info(&rt, |i| {
+            i.pinned = pinned;
+            true
+        })?;
+        Ok(())
+    }
+
+    /// Slash commands: those the tool reported on this start, otherwise the tool's last list
+    pub fn session_commands(&self, id: &str) -> Result<Vec<SlashCommand>> {
+        let rt = self.get(id)?;
+        let tool = rt.info.lock().unwrap().tool;
+        let c = rt.proc.lock().unwrap().commands.clone();
+        if !c.is_empty() {
+            return Ok(c);
+        }
+        Ok(self
+            .tool_commands
+            .lock()
+            .unwrap()
+            .get(tool.as_str())
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    pub fn command(&self, id: &str, cmd: AdapterCmd) -> Result<()> {
+        let rt = self.get(id)?;
+        if let AdapterCmd::PtyResize { cols, rows } = &cmd {
+            if *cols > 0 && *rows > 0 {
+                rt.proc.lock().unwrap().term_size = Some((*cols, *rows));
+            }
+        }
+        let tx = self.running_tx(&rt).ok_or_else(|| anyhow!("会话未在运行"))?;
+        tx.send(cmd).map_err(|_| anyhow!("会话已结束"))
+    }
+
+    /// After a daemon restart, reattach terminal sessions still alive in tmux
+    pub fn reattach_terminals(self: &Arc<Self>) {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let ids: Vec<String> = list
+            .into_iter()
+            .filter_map(|rt| {
+                let i = rt.info.lock().unwrap();
+                (i.mode == SessionMode::Terminal || i.tool == ToolKind::Shell).then(|| i.id.clone())
+            })
+            .collect();
+        for id in ids {
+            if crate::tmux::alive(&crate::tmux::session_name(&id)) {
+                crate::info!("接上 tmux 里的终端会话 {id}");
+                if let Err(e) = self.resume(&id, 120, 32) {
+                    crate::warn!("接上终端会话 {id} 失败: {e}");
+                }
+            }
+        }
+    }
+
+    /// Sessions with a tool process open in chat mode (terminal mode and shells don't count: they may contain programs the user started)
+    fn live_structured(&self) -> Vec<(Arc<SessionRt>, SessionInfo)> {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        list.into_iter()
+            .filter(|rt| self.running_tx(rt).is_some())
+            .map(|rt| {
+                let info = rt.info.lock().unwrap().clone();
+                (rt, info)
+            })
+            .filter(|(_, i)| i.mode == SessionMode::Structured && i.tool != ToolKind::Shell)
+            .collect()
+    }
+
+    /// Whether this process can be ended without losing anything: not replying, no queued messages, no background tasks.
+    /// Idle ones need a tool session id (to reconnect later); errored ones lose nothing by ending;
+    /// with `waiting`, those awaiting approval count too (the approval is voided and redone on the next message)
+    fn releasable(rt: &SessionRt, info: &SessionInfo, waiting: bool) -> bool {
+        let queue_empty = rt.queue.lock().unwrap().is_empty();
+        if !queue_empty
+            || !info.background_tasks.is_empty()
+            || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return false;
+        }
+        match info.status {
+            SessionStatus::Idle => info.external_id.is_some() && rt.turn.lock().unwrap().pending.is_empty(),
+            SessionStatus::Error => true,
+            SessionStatus::WaitingPermission => waiting,
+            _ => false,
+        }
+    }
+
+    /// Before upgrading `tool`: how many of its sessions can't let go of the executable (chat sessions mid-turn, queued
+    /// or with background tasks; on Windows also live terminal sessions, since a running .exe can't be replaced), and,
+    /// with `release`, end the processes of its idle chat sessions (they restart on the next message, as with
+    /// `release_idle`). Returns the busy count and the command channels of the released ones, closed once they exit
+    pub fn tool_in_use(&self, tool: ToolKind, release: bool) -> (usize, Vec<mpsc::UnboundedSender<AdapterCmd>>) {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let (mut busy, mut released) = (0, vec![]);
+        for rt in list {
+            let Some(tx) = self.running_tx(&rt) else { continue };
+            let info = rt.info.lock().unwrap().clone();
+            if info.tool != tool {
+                continue;
+            }
+            if info.mode == SessionMode::Structured {
+                if !Self::releasable(&rt, &info, false) {
+                    busy += 1;
+                } else if release {
+                    crate::info!("升级 {} 前结束闲置会话 {} 的进程", tool.as_str(), info.id);
+                    let _ = tx.send(AdapterCmd::Kill);
+                    released.push(tx);
+                }
+            } else if cfg!(windows) {
+                busy += 1;
+            }
+        }
+        (busy, released)
+    }
+
+    /// End tool processes idle for too long (each takes about 100–250MB of memory); the session log and tool session id remain,
+    /// and send restarts the original session automatically on the next message. Processes waiting too long for approval, or errored but not exited, are ended too
+    pub fn release_idle(&self) {
+        let minutes = self
+            .settings
+            .read()
+            .unwrap()
+            .idle_release_minutes
+            .unwrap_or(yi_proto::DEFAULT_IDLE_RELEASE_MINUTES);
+        if minutes == 0 {
+            return;
+        }
+        let cutoff = crate::util::now_ms() - minutes as i64 * 60_000;
+        for (rt, info) in self.live_structured() {
+            if info.updated_at >= cutoff || !Self::releasable(&rt, &info, true) {
+                continue;
+            }
+            if let Some(tx) = self.running_tx(&rt) {
+                crate::info!("会话 {} 闲置超过 {minutes} 分钟，结束工具进程", info.id);
+                let _ = tx.send(AdapterCmd::Kill);
+            }
+        }
+    }
+
+    /// Before starting a chat-mode tool process for `id`, make sure the number open at once stays within the limit:
+    /// when over, end idle processes in order of least recent activity. If all are busy, go over for now and reclaim once they're idle
+    fn make_room(&self, id: &str) {
+        let max = self
+            .settings
+            .read()
+            .unwrap()
+            .max_live_processes
+            .unwrap_or(yi_proto::DEFAULT_MAX_LIVE_PROCESSES) as usize;
+        if max == 0 {
+            return;
+        }
+        let live: Vec<_> = self.live_structured().into_iter().filter(|(_, i)| i.id != id).collect();
+        let over = (live.len() + 1).saturating_sub(max);
+        if over == 0 {
+            return;
+        }
+        let mut idle: Vec<_> = live.into_iter().filter(|(rt, i)| Self::releasable(rt, i, false)).collect();
+        idle.sort_by_key(|(_, i)| i.updated_at);
+        for (rt, info) in idle.into_iter().take(over) {
+            if let Some(tx) = self.running_tx(&rt) {
+                crate::info!("工具进程已到上限 {max} 个，结束最久没用的会话 {} 的进程", info.id);
+                let _ = tx.send(AdapterCmd::Kill);
+            }
+        }
+    }
+
+    pub fn kill(&self, id: &str) -> Result<()> {
+        let rt = self.get(id)?;
+        self.revoke_desktop(id);
+        if let Some(tx) = self.running_tx(&rt) {
+            let _ = tx.send(AdapterCmd::Kill);
+        }
+        Ok(())
+    }
+
+    pub fn delete(&self, id: &str) -> Result<()> {
+        // The id comes from the client and is later used in ticket/upload paths and remove_dir_all: only handle sessions that really exist
+        let rt = self.get(id)?;
+        rt.deleted.store(true, Ordering::Release);
+        rt.turn.lock().unwrap().resume_token += 1;
+        self.revoke_desktop(id);
+        self.memories.remove_session(id);
+        self.session_mcp.remove_session(id);
+        self.review_mcp.remove_session(id);
+        let (bot_link, session_cwd, session_wt) = {
+            let i = rt.info.lock().unwrap();
+            (i.bot.clone(), i.cwd.clone(), i.worktree.clone())
+        };
+        // First delete its terminals in the bottom terminal panel
+        let snapshot: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let kids: Vec<String> = snapshot
+            .into_iter()
+            .filter_map(|rt| {
+                let i = rt.info.lock().unwrap();
+                (i.parent_id.as_deref() == Some(id)).then(|| i.id.clone())
+            })
+            .collect();
+        for k in kids {
+            let _ = self.delete(&k);
+        }
+        let _ = self.kill(id);
+        // When the process isn't running (e.g. the daemon just restarted and hasn't reattached), the tmux session must be cleaned up too
+        crate::tmux::kill(&crate::tmux::session_name(id));
+        self.sessions.lock().unwrap().remove(id);
+        self.clients.forget(id);
+        {
+            let _persist = rt.persist_lock.lock().unwrap();
+            self.store.delete_session(id)?;
+        }
+        if safe_sid(id) {
+            let _ = std::fs::remove_dir_all(uploads_dir(id));
+            crate::gitops::delete_session_checkpoints(&session_cwd, id);
+        }
+        if let Some(wt) = session_wt.filter(|w| !w.attached) {
+            let wt_root = crate::gitops::worktree_root(&self.settings.read().unwrap());
+            let wt_dir = crate::gitops::repo_root(Path::new(&session_cwd))
+                .unwrap_or_else(|| PathBuf::from(&session_cwd));
+            let wt_canon = wt_dir.canonicalize().ok();
+            let root_canon = wt_root.canonicalize().ok();
+            let under_root = wt_canon
+                .as_ref()
+                .zip(root_canon.as_ref())
+                .is_some_and(|(d, r)| d.starts_with(r) && d != r);
+            let others: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+            let other_cwds: Vec<String> = others
+                .into_iter()
+                .map(|other| other.info.lock().unwrap().cwd.clone())
+                .collect();
+            let still_in_use = wt_canon.as_ref().is_some_and(|d| {
+                other_cwds.iter().any(|oc| {
+                    let op = crate::paths::expand(oc);
+                    let oc_canon = op.canonicalize().unwrap_or(op);
+                    oc_canon == *d || oc_canon.starts_with(d)
+                })
+            });
+            if under_root && !still_in_use && crate::gitops::worktree_is_clean_and_merged(&session_cwd, &wt) {
+                let wt_remove_path = wt_dir.to_string_lossy().into_owned();
+                if crate::gitops::worktree_remove(&wt_root, &wt_remove_path, true, true).is_err() {
+                    std::thread::spawn(move || {
+                        let _ = crate::gitops::worktree_remove_best_effort(&wt_root, &wt_remove_path, true, true);
+                    });
+                }
+            }
+        }
+        if let Some(bot) = bot_link {
+            let safe = |s: &str| !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            let same_dir = |a: &str, b: &std::path::Path| norm_cwd(a) == norm_cwd(&b.to_string_lossy());
+            let remove_dir_with_retry = |target: std::path::PathBuf, parent_if_empty: Option<std::path::PathBuf>| {
+                let try_rm = |t: &std::path::Path, p: Option<&std::path::Path>| -> bool {
+                    let ok = !t.exists() || std::fs::remove_dir_all(t).is_ok();
+                    if ok {
+                        if let Some(parent) = p {
+                            let _ = std::fs::remove_dir(parent);
+                        }
+                    }
+                    ok
+                };
+                if !try_rm(&target, parent_if_empty.as_deref()) {
+                    std::thread::spawn(move || {
+                        for ms in [200u64, 500, 1000, 2000] {
+                            std::thread::sleep(std::time::Duration::from_millis(ms));
+                            if try_rm(&target, parent_if_empty.as_deref()) {
+                                break;
+                            }
+                        }
+                    });
+                }
+            };
+            let cur = std::path::Path::new(&session_cwd);
+            if bot.role == "task" {
+                if let Some(tid) = bot.task_id.as_deref().filter(|t| safe(&bot.bot_id) && safe(t)) {
+                    let p1 = crate::paths::expand(&format!("~/.yi-console/bots/{}/tasks/{tid}", bot.bot_id));
+                    let p2 = crate::paths::base_dir().join("bots").join(&bot.bot_id).join("tasks").join(tid);
+                    if same_dir(&session_cwd, &p1) || same_dir(&session_cwd, &p2) {
+                        remove_dir_with_retry(cur.to_path_buf(), cur.parent().map(|p| p.to_path_buf()));
+                    }
+                }
+            } else if bot.role == "bot" && safe(&bot.bot_id) {
+                let p1 = crate::paths::expand(&format!("~/.yi-console/bots/{}", bot.bot_id));
+                let p2 = crate::paths::base_dir().join("bots").join(&bot.bot_id);
+                if same_dir(&session_cwd, &p1) || same_dir(&session_cwd, &p2) {
+                    let target = cur.to_path_buf();
+                    let try_bot_rm = |t: &std::path::Path| -> bool {
+                        if !t.exists() {
+                            return true;
+                        }
+                        let has_tasks = std::fs::read_dir(t.join("tasks")).ok().is_some_and(|mut d| d.next().is_some());
+                        !has_tasks && std::fs::remove_dir_all(t).is_ok()
+                    };
+                    if !try_bot_rm(&target) {
+                        std::thread::spawn(move || {
+                            for ms in [200u64, 500, 1000, 2000] {
+                                std::thread::sleep(std::time::Duration::from_millis(ms));
+                                if try_bot_rm(&target) {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        self.publish(
+            None,
+            methods::EV_SESSION_REMOVED,
+            json!({ "sessionId": id }),
+        );
+        Ok(())
+    }
+
+    /// Retire any idle child process and wait briefly for it to close so directory handles are released (e.g. on Windows)
+    fn retire_idle_process(&self, id: &str, rt: &Arc<SessionRt>, mode: SessionMode) -> bool {
+        let tx = rt.proc.lock().unwrap().retire_cmd();
+        let had_proc = tx.is_some();
+        if let Some(tx) = tx {
+            let _ = tx.send(AdapterCmd::Kill);
+            for _ in 0..10 {
+                if tx.is_closed() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        if mode == SessionMode::Terminal {
+            crate::tmux::kill(&crate::tmux::session_name(id));
+        }
+        had_proc
+    }
+
+    /// Record the tool's own session id (used to resume when terminal mode restarts)
+    pub fn set_external_id(&self, id: &str, ext: &str) {
+        let Ok(rt) = self.get(id) else { return };
+        self.persist_info_best_effort(&rt, |i| {
+            i.external_id = Some(ext.to_string());
+            true
+        });
+    }
+
+    pub fn rename(self: &Arc<Self>, id: &str, title: &str) -> Result<()> {
+        let rt = self.get(id)?;
+        let Some(info) = self.persist_info(&rt, |i| {
+            i.title = title.to_string();
+            true
+        })? else {
+            return Ok(());
+        };
+        if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) && !title.trim().is_empty() {
+            self.maybe_auto_rename_worktree(id, title);
+        }
+        Ok(())
+    }
+
+    pub fn backlog(&self, id: &str, since: i64) -> Result<Vec<Event>> {
+        self.get(id)?;
+        self.store.events_since(id, since, 20_000)
+    }
+
+    /// The latest limit events (before empty) or the limit events before before, so long sessions don't have to be sent all at once on open
+    pub fn backlog_tail(&self, id: &str, before: Option<i64>, limit: usize) -> Result<(Vec<Event>, bool)> {
+        self.get(id)?;
+        self.store.events_tail(id, before, limit.clamp(1, 20_000))
+    }
+
+    pub fn user_messages(&self, id: &str) -> Result<Vec<UserMessageSummary>> {
+        self.get(id)?;
+        self.store.user_messages(id)
+    }
+
+    pub fn term_snapshot(&self, id: &str) -> Result<Vec<u8>> {
+        let rt = self.get(id)?;
+        let t = rt.term.lock().unwrap();
+        let (a, b) = t.as_slices();
+        Ok([a, b].concat())
+    }
+
+    pub fn publish(&self, session_id: Option<String>, method: &'static str, params: Value) {
+        let _ = self.bus.send(Arc::new(Outbound {
+            session_id,
+            method,
+            params,
+        }));
+    }
+
+    fn broadcast_updated(&self, info: &SessionInfo) {
+        self.publish(
+            None,
+            methods::EV_SESSION_UPDATED,
+            serde_json::to_value(info).unwrap_or(Value::Null),
+        );
+    }
+
+    /// Remember the client's UI language for the continue message
+    pub fn set_ui_lang(&self, lang: &str) -> Result<()> {
+        self.set_ui_lang_with(lang, crate::settings::save)
+    }
+
+    fn set_ui_lang_with(&self, lang: &str, save: impl FnOnce(&DaemonSettings) -> Result<()>) -> Result<()> {
+        if !matches!(lang, "zh" | "en") {
+            bail!("未知语言: {lang}");
+        }
+        let _guard = self.settings_write.lock().unwrap();
+        let mut next = self.settings.read().unwrap().clone();
+        if next.ui_lang.as_deref() != Some(lang) {
+            next.ui_lang = Some(lang.to_string());
+            save(&next)?;
+            *self.settings.write().unwrap() = next;
+        }
+        Ok(())
+    }
+
+    /// Validate, persist, and commit a settings update atomically with respect to concurrent settings/language writes.
+    pub fn update_settings(&self, p: Value) -> Result<(DaemonSettings, DaemonSettings)> {
+        self.update_settings_with(p, crate::settings::save)
+    }
+
+    fn update_settings_with(
+        &self,
+        p: Value,
+        save: impl FnOnce(&DaemonSettings) -> Result<()>,
+    ) -> Result<(DaemonSettings, DaemonSettings)> {
+        let _guard = self.settings_write.lock().unwrap();
+        let old = self.settings.read().unwrap().clone();
+        let mut new: DaemonSettings = serde_json::from_value(p.clone())?;
+        if p.get("mcpServers").is_none() {
+            new.mcp_servers = old.mcp_servers.clone();
+        }
+        if p.get("memory").is_none() {
+            new.memory = old.memory.clone();
+        }
+        if p.get("uiLang").is_none() {
+            new.ui_lang = old.ui_lang.clone();
+        }
+        new.memory.write_policy = new.memory.normalized_policy().into();
+        crate::mcp::keep_secrets(&mut new, &old)?;
+        crate::mcp::validate(&new)?;
+        save(&new)?;
+        *self.settings.write().unwrap() = new.clone();
+        Ok((old, new))
+    }
+
+    /// The turn cut off by a restart is being dealt with (a message goes out, or the user dismissed it)
+    fn clear_interrupted(&self, rt: &SessionRt) {
+        self.persist_info_best_effort(rt, |i| {
+            if !i.restart_interrupted {
+                return false;
+            }
+            i.restart_interrupted = false;
+            true
+        });
+    }
+
+    /// `session.interrupted`: continue sends the "finish what was cut off" message (queued messages follow after that
+    /// turn, unless the queue is held); dismiss only drops the flag
+    pub fn interrupted_action(self: &Arc<Self>, id: &str, action: &str) -> Result<()> {
+        let rt = self.get(id)?;
+        let info = rt.info.lock().unwrap().clone();
+        if !info.restart_interrupted {
+            bail!("这个会话没有被重启打断的回合");
+        }
+        match action {
+            "continue" => self.send(id, &self.restart_continue_text(&info), vec![], false, None),
+            "dismiss" => {
+                self.clear_interrupted(&rt);
+                Ok(())
+            }
+            _ => bail!("未知操作: {action}"),
+        }
+    }
+
+    fn restart_continue_text(&self, info: &SessionInfo) -> String {
+        if self.continue_text(info) == CONTINUE_ZH { RESTART_CONTINUE_ZH } else { RESTART_CONTINUE_EN }.to_string()
+    }
+
+    /// The continue message, in the UI language last reported by a client; before any client reported one, guess from the session title
+    fn continue_text(&self, info: &SessionInfo) -> String {
+        let lang = self.settings.read().unwrap().ui_lang.clone();
+        let zh = match lang.as_deref() {
+            Some("zh") => true,
+            Some("en") => false,
+            _ => info.title.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
+        };
+        if zh { CONTINUE_ZH } else { CONTINUE_EN }.to_string()
+    }
+
+    fn alive(&self, sid: &str, gen: u64) -> Option<Arc<SessionRt>> {
+        let rt = self.get(sid).ok()?;
+        if rt.deleted.load(Ordering::Acquire) {
+            return None;
+        }
+        let cur = rt.proc.lock().unwrap().generation;
+        (cur == gen || gen == 0).then_some(rt)
+    }
+
+    fn session_launch_fingerprint(
+        &self,
+        settings: &DaemonSettings,
+        info: &SessionInfo,
+        desktop: bool,
+        resolved: Option<&crate::accounts::ResolvedAccount>,
+    ) -> String {
+        let mut base = launch_fingerprint(settings, info, desktop);
+        // The yi_browser entry, like computer use: turning it off reloads the tool on the next message
+        if info.mode == SessionMode::Structured && info.browser_use && self.browsers.enabled(&info.id) {
+            base.push_str("+browser");
+        }
+        // Only the master memory switch enters the fingerprint, never memory contents (preserves KV cache).
+        // Enabled is the default, so mark only the non-default disabled state to keep the default fingerprint invariant.
+        if info.mode == SessionMode::Structured && crate::mcp::supported(info.tool) && !settings.memory.enabled {
+            base.push_str("-memory");
+        }
+        if let Some(acc) = resolved {
+            base.push('+');
+            base.push_str(&acc.fingerprint);
+        }
+        base
+    }
+}
+
+fn count_users(evs: &[EventBody]) -> usize {
+    evs.iter().filter(|e| matches!(e, EventBody::UserMessage { .. })).count()
+}
+
+/// Skip the first skip user messages (with their replies) and return the events after them
+fn after_users(evs: Vec<EventBody>, skip: usize) -> Vec<EventBody> {
+    let mut seen = 0;
+    evs.into_iter()
+        .filter(|e| {
+            if matches!(e, EventBody::UserMessage { .. }) {
+                seen += 1;
+            }
+            seen > skip
+        })
+        .collect()
+}
+
+/// Take ctx characters on each side of the match and flatten into one line
+fn around(text: &str, q: &str, ctx: usize) -> String {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = one.to_lowercase();
+    let chars: Vec<char> = one.chars().collect();
+    // to_lowercase may change byte lengths, so convert by character position
+    let pos = lower
+        .find(&q.to_lowercase())
+        .map(|b| lower[..b].chars().count())
+        .unwrap_or(0);
+    let start = pos.saturating_sub(ctx);
+    let end = (pos + q.chars().count() + ctx).min(chars.len());
+    let mut s: String = chars[start..end].iter().collect();
+    if start > 0 {
+        s.insert(0, '…');
+    }
+    if end < chars.len() {
+        s.push('…');
+    }
+    s
+}
+
+fn display_name(info: &SessionInfo) -> String {
+    match info.tool {
+        ToolKind::Claude => "Claude Code",
+        ToolKind::Codex => "Codex",
+        ToolKind::Cursor => "Cursor",
+        ToolKind::Kiro => "Kiro",
+        ToolKind::Qoder => "Qoder",
+        ToolKind::Codebuddy => "CodeBuddy",
+        ToolKind::Antigravity => "Antigravity",
+        ToolKind::Shell => "终端",
+        ToolKind::Files => "文件",
+    }
+    .to_string()
+}
+
+fn new_rt(info: SessionInfo) -> SessionRt {
+    let max_checkpoint_turn = info.checkpoints.iter().map(|c| c.turn).max().unwrap_or(0);
+    SessionRt {
+        info: Mutex::new(info),
+        proc: Mutex::new(ProcessRt::new()),
+        turn: Mutex::new(TurnRt::new(max_checkpoint_turn)),
+        queue: Mutex::new(VecDeque::new()),
+        term: Mutex::new(VecDeque::new()),
+        activity_push: Mutex::new((0, false)),
+        delivery_lock: Mutex::new(()),
+        persist_lock: Mutex::new(()),
+        watch_active: AtomicBool::new(false),
+        worktree_busy: AtomicBool::new(false),
+        worktree_auto_renaming: AtomicBool::new(false),
+        clearing: AtomicBool::new(false),
+        transitioning: AtomicBool::new(false),
+        deleted: AtomicBool::new(false),
+    }
+}
+
+/// What the automatic continue sends (wording follows Claude Code's own auto-continue)
+/// What "continue" sends after a daemon restart cut a turn off
+const RESTART_CONTINUE_ZH: &str = "上一轮回复被后台服务重启打断了，进行中的命令也已经停止。请先检查当前状态，接着完成被打断的任务，已经完成的部分不要重复做。";
+const RESTART_CONTINUE_EN: &str = "Your last turn was cut off by a restart of the background service, and any command it was running has stopped. Check the current state first, then finish the interrupted task; do not repeat work that is already complete.";
+const CONTINUE_ZH: &str = "额度已恢复。请继续完成额度用完时正在做的任务，已经完成的部分不要重复做。";
+const CONTINUE_EN: &str =
+    "Your usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.";
+const FAILOVER_CONTINUE_ZH: &str = "已自动切换到备用账号。请继续完成刚才因额度限制中断的任务，已经完成的部分不要重复做。";
+const FAILOVER_CONTINUE_EN: &str =
+    "Switched to a backup account due to usage limits. Continue the task that was interrupted; do not repeat work that is already complete.";
+const SWITCH_CONTINUE_ZH: &str = "已切换到备用账号。请继续完成刚才因额度限制中断的任务，已经完成的部分不要重复做。";
+const SWITCH_CONTINUE_EN: &str =
+    "Switched to a backup account. Continue the task that was interrupted by the usage limit; do not repeat work that is already complete.";
+
+/// The MCP setup a tool process was started with: the user's servers and whether the desktop entry was attached
+/// (its ticket changes on every enable, so only its presence counts)
+fn mcp_fingerprint(servers: &[yi_proto::McpServerConfig], desktop: bool) -> String {
+    format!("{}{}", crate::mcp::fingerprint(servers), if desktop { "+desktop" } else { "" })
+}
+
+/// What a chat-mode process was started with: host MCP servers, computer use, client MCP servers and the appended
+/// system prompt. When it no longer matches, the next message of an idle session restarts the process
+fn launch_fingerprint(settings: &DaemonSettings, info: &SessionInfo, desktop: bool) -> String {
+    let base = mcp_fingerprint(&crate::mcp::selected(settings, info.tool), desktop);
+    if info.client_mcp.is_empty() && info.append_system_prompt.is_none() {
+        return base;
+    }
+    let extra = serde_json::to_vec(&(&info.client_mcp, &info.append_system_prompt)).unwrap_or_default();
+    format!("{base}+{:x}", md5::compute(extra))
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_tool(hub: &Hub, id: &str, tool: ToolKind) {
+    hub.get(id).unwrap().info.lock().unwrap().tool = tool;
+}
+
+#[cfg(test)]
+pub(crate) fn test_info(hub: &Hub, id: &str) -> SessionInfo {
+    hub.get(id).unwrap().info.lock().unwrap().clone()
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_model(hub: &Hub, id: &str, model: &str, options: Vec<ModelConfigOption>) {
+    let rt = hub.get(id).unwrap();
+    let mut i = rt.info.lock().unwrap();
+    i.model = Some(model.into());
+    i.model_config_options = options;
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_permission_mode(hub: &Hub, id: &str, mode: &str) {
+    hub.get(id).unwrap().info.lock().unwrap().permission_mode = Some(mode.into());
+}
+
+#[cfg(test)]
+pub(crate) fn test_pending_handoff(hub: &Hub, id: &str) -> Option<String> {
+    hub.get(id).unwrap().turn.lock().unwrap().pending_handoff.clone()
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_restart_pending(hub: &Hub, id: &str, pending: bool) {
+    hub.get(id).unwrap().proc.lock().unwrap().restart_pending = pending;
+}
+
+#[cfg(test)]
+pub(crate) fn test_restart_pending(hub: &Hub, id: &str) -> bool {
+    hub.get(id).unwrap().proc.lock().unwrap().restart_pending
+}
+
+#[cfg(test)]
+pub(crate) fn test_watch_active(hub: &Hub, id: &str) -> bool {
+    hub.get(id).unwrap().watch_active.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(crate) fn test_set_open_turn(hub: &Hub, id: &str, started_at: i64) {
+    hub.get(id).unwrap().info.lock().unwrap().turn = Some(TurnInfo { started_at, ..Default::default() });
+}
+
+/// An emitter for a running chat session "s" in a fresh in-memory hub, for adapter tests; keep the receiver alive
+#[cfg(test)]
+pub(crate) fn test_emitter() -> (Arc<Hub>, Emitter, mpsc::UnboundedReceiver<AdapterCmd>) {
+    // Accounts of its own: the host's (`Hub::new` reads ~/.yi-console) would decide which account lists belong to
+    let dir = tempfile::tempdir().unwrap().keep();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(dir.join("base"), dir.join("home")));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
+    let rx = tests::live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
+    let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
+    (hub, em, rx)
+}

@@ -8,11 +8,11 @@
 //! docs/proposals/browser.md 7.4).
 
 use crate::computer_use::{process, proxy_access, ProxyAccess};
+use crate::mcp::{run_stdio_proxy, tool_error, write_ticket_file, StdioProxyConfig};
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -223,14 +223,8 @@ impl Browsers {
             bail!(MISSING);
         }
         let path = ticket_path(sid);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path.parent().unwrap(), std::fs::Permissions::from_mode(0o700))?;
-        }
         let ticket = uuid::Uuid::new_v4().to_string();
-        std::fs::write(&path, serde_json::to_vec(&json!({"ticket": ticket}))?)?;
+        write_ticket_file(&path, &ticket)?;
         let nonce = uuid::Uuid::new_v4().simple().to_string();
         // Logins survive only without an allowlist: pages saved in the profile could run before the guard is in
         let persistent = settings.browser.persistent_profile && clean_domains(&settings.browser.allowed_domains).is_empty();
@@ -580,7 +574,7 @@ impl Browsers {
 
     /// Watch a session's browser on one connection. Frames: only the latest is kept, one in flight until acked
     /// (or ACK_TIMEOUT), at most `max_fps`. Status: on every change, deduplicated
-    pub fn attach(&self, hub: Arc<crate::hub::Hub>, sid: &str, opts: ViewOpts, out: mpsc::UnboundedSender<String>) -> Result<View> {
+    pub fn attach(&self, hub: Arc<crate::hub::Hub>, sid: &str, opts: ViewOpts, out: mpsc::Sender<String>) -> Result<View> {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let slot = self.slot(sid)?;
         let id = NEXT.fetch_add(1, Ordering::SeqCst);
@@ -595,7 +589,6 @@ impl Browsers {
         let mut ticks = slot.ticks.subscribe();
         drop(slot);
         let task = tokio::spawn(async move {
-            let notify = |method: &str, params: Value| out.send(serde_json::to_string(&yi_proto::Notification { method: method.into(), params }).unwrap_or_default()).is_ok();
             let interval = Duration::from_millis(1000 / opts.max_fps.max(1) as u64);
             let mut last_status = Value::Null;
             let mut last_sent: Option<tokio::time::Instant> = None;
@@ -613,7 +606,13 @@ impl Browsers {
                         let st = hub.browsers.view_status(&sid, &slot);
                         let open = st["enabled"] == true;
                         if st != last_status {
-                            if !notify(yi_proto::methods::EV_BROWSER_STATUS, st.clone()) { break }
+                            let line = serde_json::to_string(&yi_proto::Notification {
+                                method: yi_proto::methods::EV_BROWSER_STATUS.into(),
+                                params: st.clone(),
+                            }).unwrap_or_default();
+                            if !matches!(tokio::time::timeout(Duration::from_secs(5), out.send(line)).await, Ok(Ok(()))) {
+                                break;
+                            }
                             last_status = st;
                         }
                         if !open { break }
@@ -628,7 +627,14 @@ impl Browsers {
                         }
                         let Some(f) = frames.borrow_and_update().clone() else { continue };
                         let params = json!({"sessionId": sid, "seq": f.seq, "data": f.frame.data, "metadata": f.frame.metadata});
-                        if !notify(yi_proto::methods::EV_BROWSER_FRAME, params) { break }
+                        let line = serde_json::to_string(&yi_proto::Notification {
+                            method: yi_proto::methods::EV_BROWSER_FRAME.into(),
+                            params,
+                        }).unwrap_or_default();
+                        match out.try_send(line) {
+                            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
                         in_flight = Some(f.seq);
                         last_sent = Some(tokio::time::Instant::now());
                     }
@@ -870,57 +876,23 @@ fn save_image(sid: &str, png: &[u8], mime: &str) -> Result<ImageRef> {
     Ok(ImageRef { id, mime_type: mime.into() })
 }
 
-fn tool_error(msg: &str) -> Value {
-    json!({"isError": true, "content": [{"type": "text", "text": msg}]})
-}
-
 /// Same rule as the computer-use proxy: --home only when the daemon itself runs with YI_CONSOLE_HOME
 fn proxy_args(home: Option<std::ffi::OsString>, sid: &str, ticket: &std::path::Path) -> Vec<String> {
-    let mut args = vec![];
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
-        args.extend(["--home".to_string(), home.to_string_lossy().into_owned()]);
-    }
-    args.extend(["browser-mcp", "--session", sid, "--ticket-file"].map(String::from));
-    args.push(ticket.to_string_lossy().into_owned());
-    args
+    crate::mcp::proxy_args(home, "browser-mcp", sid, &[], ticket)
 }
 
 /// `yi-agentd browser-mcp`: the stdio MCP server the AI tool starts
 pub fn proxy_main(args: &[String]) -> Result<()> {
-    let arg = |key: &str| args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).cloned();
-    let sid = arg("--session").ok_or_else(|| anyhow!("缺少会话标识"))?;
-    let path = arg("--ticket-file").ok_or_else(|| anyhow!("缺少浏览器连接凭据"))?;
-    let value: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    let ticket = value["ticket"].as_str().ok_or_else(|| anyhow!("浏览器连接凭据无效"))?.to_string();
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.len() > 1024 * 1024 {
-            bail!("MCP 请求过大");
-        }
-        let Ok(packet) = serde_json::from_str::<Value>(&line) else { continue };
-        if packet.get("id").is_none() {
-            continue;
-        }
-        let id = packet["id"].clone();
-        // Never start a daemon from here: a new one has no grant for this session
-        let result = crate::daemon_request(
-            yi_proto::methods::BROWSER_USE_MCP,
-            json!({"sessionId": sid, "ticket": ticket, "packet": packet}),
-            false,
-            CALL_TIMEOUT.as_secs() + 30,
-        );
-        let response = match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err(e) if packet["method"] == "tools/call" => json!({"jsonrpc": "2.0", "id": id, "result": tool_error(&e.to_string())}),
-            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.to_string()}}),
-        };
-        serde_json::to_writer(&mut stdout, &response)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
-    }
-    Ok(())
+    run_stdio_proxy(
+        args,
+        StdioProxyConfig {
+            method: yi_proto::methods::BROWSER_USE_MCP,
+            timeout_secs: CALL_TIMEOUT.as_secs() + 30,
+            missing_ticket_err: "缺少浏览器连接凭据",
+            invalid_ticket_err: "浏览器连接凭据无效",
+            require_server: false,
+        },
+    )
 }
 
 /// Claude / Codex system prompt addition when the session has the browser (the MCP entry is in their arguments)
@@ -1113,7 +1085,7 @@ mod tests {
         assert!(std::fs::read(&file).unwrap().starts_with(b"\x89PNG"));
         assert!(events.iter().any(|e| matches!(&e.body, EventBody::BrowserUse { tool, status, .. } if tool == "browser_open" && status == "failed")));
         // Live view on a connection: status and a JPEG frame arrive, the next frame waits for the ack
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::channel::<String>(32);
         let view = hub.browsers.attach(hub.clone(), "s", ViewOpts::new(true, &json!({})), tx).unwrap();
         let (mut got_status, mut frame_seq) = (false, None);
         let deadline = Instant::now() + Duration::from_secs(15);

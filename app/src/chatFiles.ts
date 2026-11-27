@@ -2,7 +2,7 @@
 // this adds the file icon and opens the file in the session's file panel on click / Enter.
 import type { ImgCtx } from './chatImages';
 import { filePath } from './chatImages';
-import { fileGlyph } from './components/FilePanel';
+import { fileGlyph } from './components/fileIcons';
 import { openFileInPanel } from './components/SessionActions';
 import { getT } from './i18n';
 import { rpc } from './transport';

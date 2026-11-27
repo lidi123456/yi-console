@@ -13,5 +13,5 @@ pub mod settings;
 pub mod ssh;
 pub mod sshconfig;
 
-pub use api::{ClientHub, Sink};
+pub use api::{error_code, ClientHub, Sink};
 pub use ext::{Extension, Identity};

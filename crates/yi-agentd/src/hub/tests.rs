@@ -1,0 +1,3825 @@
+use super::failover::{exhausted_reset, resume_decision};
+use super::models::SessionModels;
+use super::terminal::norm_cwd;
+use super::worktree::resolve_branch_slug_cli_target;
+use super::*;
+
+#[test]
+fn turning_computer_use_off_changes_the_mcp_fingerprint() {
+    assert_ne!(mcp_fingerprint(&[], true), mcp_fingerprint(&[], false));
+    assert_eq!(mcp_fingerprint(&[], false), crate::mcp::fingerprint(&[]));
+}
+
+fn run(sid: &str, cwd: &str, start: i64, end: Option<i64>, resumed: bool, pids: &[u32]) -> RunRef {
+    RunRef {
+        sid: sid.into(),
+        cwd: norm_cwd(cwd),
+        run: TermRun { gen: 0, start, end, resumed, pids: pids.iter().copied().collect() },
+    }
+}
+fn cand(id: &str, cwd: &str, started: i64, updated: i64, pid: Option<u32>) -> crate::history::TermCandidate {
+    crate::history::TermCandidate { id: id.into(), cwd: cwd.into(), started, pid, updated }
+}
+
+/// Times (s) from the runs measured with codex 0.163.0 on Windows
+#[test]
+fn codex_owner_by_creation_time() {
+    let s = |x: f64| (x * 1000.0) as i64;
+    // Two sessions 7 s apart in one directory; A talked first, so "newest in the directory" swapped them
+    let runs = vec![
+        run("A", r"D:\w\par", s(8.7), Some(s(60.0)), false, &[]),
+        run("B", "d:/w/par/", s(16.3), Some(s(62.0)), false, &[]),
+    ];
+    let cands = vec![cand("ra", r"D:\w\par", s(11.1), s(78.0), None), cand("rb", r"D:\w\par", s(18.6), s(69.0), None)];
+    let o = codex_owners(&runs, &cands);
+    assert_eq!(o.get("ra").map(String::as_str), Some("A"));
+    assert_eq!(o.get("rb").map(String::as_str), Some("B"));
+
+    // Launched within the same second: can't tell, so neither is assigned
+    let runs = vec![run("A", "/w", s(0.0), None, false, &[]), run("B", "/w", s(0.5), None, false, &[])];
+    let o = codex_owners(&runs, &[cand("r1", "/w", s(3.0), 1, None), cand("r2", "/w", s(3.4), 1, None)]);
+    assert!(o.is_empty(), "{o:?}");
+
+    // /new 30 s into the only run in the directory: also this session's
+    let runs = vec![run("A", "/w", s(0.0), None, false, &[])];
+    let o = codex_owners(&runs, &[cand("r1", "/w", s(2.5), 1, None), cand("r2", "/w", s(40.0), 2, None)]);
+    assert_eq!(o.len(), 2);
+
+    // /new while another session runs in the same directory: ambiguous
+    let runs = vec![run("A", "/w", s(0.0), None, false, &[]), run("B", "/w", s(10.0), None, false, &[])];
+    let o = codex_owners(&runs, &[cand("ra", "/w", s(2.5), 1, None), cand("rb", "/w", s(12.5), 1, None), cand("rn", "/w", s(90.0), 1, None)]);
+    assert_eq!(o.get("ra").map(String::as_str), Some("A"));
+    assert_eq!(o.get("rb").map(String::as_str), Some("B"));
+    assert!(!o.contains_key("rn"));
+
+    // A `codex resume` run creates nothing at startup, so a session started next to it belongs to the other run
+    let runs = vec![run("A", "/w", s(0.0), None, true, &[]), run("B", "/w", s(5.0), None, false, &[])];
+    let o = codex_owners(&runs, &[cand("rb", "/w", s(7.5), 1, None)]);
+    assert_eq!(o.get("rb").map(String::as_str), Some("B"));
+
+    // Other directories, and sessions started after the run ended, don't count
+    let runs = vec![run("A", "/w", s(0.0), Some(s(20.0)), false, &[])];
+    let o = codex_owners(&runs, &[cand("x", "/other", s(2.0), 1, None), cand("y", "/w", s(40.0), 1, None)]);
+    assert!(o.is_empty(), "{o:?}");
+}
+
+#[test]
+fn kiro_owned_by_lock_pid() {
+    let runs = vec![run("A", r"D:\w\k", 1000, Some(90_000), false, &[36436, 16300, 48656]), run("A", r"D:\w\k", 100_000, None, true, &[35220])];
+    let cands = vec![
+        cand("first", r"D:\w\k", 2_000, 10, Some(48656)),
+        cand("resumed", r"D:\w\k", 107_000, 20, Some(35220)),
+        // Another session in the same directory
+        cand("other", r"D:\w\k", 3_000, 30, Some(14192)),
+        // Same pid, but the lock was written after that run ended (pid reused)
+        cand("late", r"D:\w\k", 95_000, 40, Some(48656)),
+    ];
+    let mut ids: Vec<String> = kiro_owned(&runs, &cands).into_iter().map(|c| c.id).collect();
+    ids.sort();
+    assert_eq!(ids, ["first", "resumed"]);
+}
+
+fn user(t: &str) -> EventBody {
+    EventBody::UserMessage { text: t.into(), images: vec![], origin: None }
+}
+fn reply(t: &str) -> EventBody {
+    EventBody::AssistantText { id: t.into(), text: t.into() }
+}
+
+fn updates(rx: &mut broadcast::Receiver<Arc<Outbound>>) -> Vec<SessionInfo> {
+    let mut out = vec![];
+    while let Ok(m) = rx.try_recv() {
+        if m.method == methods::EV_SESSION_UPDATED {
+            out.push(serde_json::from_value(m.params.clone()).unwrap());
+        }
+    }
+    out
+}
+
+fn tool_call(id: &str, name: &str, title: &str, files: &[&str]) -> EventBody {
+    EventBody::ToolCall {
+        id: id.into(),
+        name: name.into(),
+        title: title.into(),
+        input: Value::Null,
+        diffs: files.iter().map(|f| FileDiff { path: (*f).into(), old_text: None, new_text: None, unified: None }).collect(),
+    }
+}
+
+fn say(hub: &Arc<Hub>, text: &str) {
+    let rt = hub.get("s").unwrap();
+    let info = hub.info("s").unwrap();
+    hub.deliver(&rt, &info, text, vec![], vec![], None).unwrap();
+}
+
+#[test]
+fn turn_info_tracks_start_files_and_end() {
+    let (hub, em, _rx) = test_emitter();
+    // Imported history (user messages and tool calls emitted without `deliver`) starts no turn
+    em.event(user("old"));
+    em.event(tool_call("0", "Edit", "x.rs", &["/w/x.rs"]));
+    assert!(hub.info("s").unwrap().turn.is_none());
+
+    let mut bus = hub.bus.subscribe();
+    say(&hub, "go");
+    let t = hub.info("s").unwrap().turn.unwrap();
+    assert!(t.ended_at.is_none() && t.files_changed == 0);
+    let started = t.started_at;
+
+    em.event(tool_call("1", "Edit", "a.rs\nmore", &["/w/a.rs"]));
+    em.event(tool_call("2", "Edit", "a.rs", &["/w/a.rs", "/w/b.rs"]));
+    em.event(tool_call("3", "Bash", "cargo test", &[]));
+    let t = hub.info("s").unwrap().turn.unwrap();
+    assert_eq!(t.files_changed, 2);
+    assert_eq!(t.activity.as_ref().map(|a| (a.name.as_str(), a.title.as_str())), Some(("Bash", "cargo test")));
+    // Only the user message goes out: it restarts the throttle window, and the tool calls right after it fall
+    // inside (no runtime here, so no trailing broadcast either)
+    assert_eq!(updates(&mut bus).len(), 1);
+
+    em.event(EventBody::TurnEnd { stop_reason: None, model: None });
+    let t = hub.info("s").unwrap().turn.unwrap();
+    assert!(t.ended_at.is_some() && t.activity.is_none());
+    assert_eq!((t.started_at, t.files_changed), (started, 2));
+    assert!(updates(&mut bus).last().and_then(|i| i.turn.as_ref()).is_some_and(|t| t.ended_at.is_some()));
+
+    // The next message starts a new turn with a fresh file count
+    say(&hub, "again");
+    em.event(tool_call("4", "Edit", "c.rs", &["/w/c.rs"]));
+    let t = hub.info("s").unwrap().turn.unwrap();
+    assert!(t.ended_at.is_none());
+    assert_eq!(t.files_changed, 1);
+
+    // A process exit ends the turn, so the next message doesn't continue it
+    em.event(EventBody::Status { status: SessionStatus::Exited, message: None });
+    assert!(hub.info("s").unwrap().turn.unwrap().ended_at.is_some());
+}
+
+#[test]
+fn process_exit_does_not_update_session_time() {
+    for (message, expected_status) in [
+        (None, SessionStatus::Exited),
+        (Some("进程退出".into()), SessionStatus::Error),
+    ] {
+        let (hub, em, _rx) = test_emitter();
+        em.event(EventBody::PermissionRequest {
+            request_id: "request".into(),
+            tool_name: "Bash".into(),
+            title: "cargo test".into(),
+            input: Value::Null,
+            options: vec![],
+            questions: vec![],
+        });
+        let before_exit = 1;
+        hub.get("s").unwrap().info.lock().unwrap().updated_at = before_exit;
+        let mut bus = hub.bus.subscribe();
+
+        em.exited(message);
+
+        let info = hub.info("s").unwrap();
+        assert_eq!(info.updated_at, before_exit);
+        assert_eq!(info.status, expected_status);
+        assert_eq!(info.pending_permissions, 0);
+        let published = updates(&mut bus);
+        assert_eq!(published.last().unwrap().status, expected_status);
+        assert!(published.iter().all(|info| info.updated_at == before_exit));
+        assert_eq!(hub.store.load_sessions().unwrap()[0].updated_at, before_exit);
+
+        let events = hub.backlog("s", 0).unwrap();
+        let exit = events.last().unwrap();
+        assert!(matches!(exit.body, EventBody::Status { status, .. } if status == expected_status));
+        assert_eq!(info.last_process_error_at, (expected_status == SessionStatus::Error).then_some(exit.ts));
+    }
+}
+
+#[test]
+fn qoder_plan_tracks_disk_changes_after_a_turn_ends() {
+    let (hub, em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Qoder);
+    let config = tempfile::tempdir().unwrap();
+    let native_id = uuid::Uuid::new_v4().to_string();
+    hub.set_external_id("s", &native_id);
+    let dir = config.path().join("tasks").join(native_id);
+    std::fs::create_dir_all(&dir).unwrap();
+    let task = dir.join("2.json");
+    std::fs::write(dir.join("10.json"), r#"{"subject":"Second","status":"pending"}"#).unwrap();
+    std::fs::write(&task, r#"{"subject":"First","status":"pending"}"#).unwrap();
+    assert!(em.sync_qoder_plan(config.path()));
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    // A poll can overlap a write, and the task list should keep its last complete snapshot.
+    std::fs::write(&task, b"{").unwrap();
+    assert!(em.sync_qoder_plan(config.path()));
+    std::fs::write(&task, r#"{"subject":"First","status":"completed"}"#).unwrap();
+    assert!(em.sync_qoder_plan(config.path()));
+    assert!(em.sync_qoder_plan(config.path()));
+
+    let events = hub.backlog("s", 0).unwrap();
+    assert_eq!(events.len(), 3);
+    assert!(matches!(events[1].body, EventBody::TurnEnd { .. }));
+    assert_eq!(events[2].body, EventBody::Plan {
+        entries: vec![
+            PlanEntry { content: "#2 First".into(), status: "completed".into() },
+            PlanEntry { content: "#10 Second".into(), status: "pending".into() },
+        ],
+        session_scoped: true,
+    });
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+}
+
+#[test]
+fn pending_brief_follows_the_oldest_request() {
+    let (hub, em, _rx) = test_emitter();
+    let req = |id: &str, input: Value, questions: Vec<Question>| EventBody::PermissionRequest {
+        request_id: id.into(),
+        tool_name: "Bash".into(),
+        title: "Bash: run tests".into(),
+        input,
+        options: vec![PermissionOption { id: "allow_once".into(), label: "允许".into(), kind: "allow_once".into() }],
+        questions,
+    };
+    em.event(req("r1", json!({ "command": ["bash", "-lc", "cargo test -p relay"] }), vec![]));
+    em.event(req("r2", json!({ "file_path": "/w/a.rs" }), vec![]));
+    let p = hub.info("s").unwrap().pending.unwrap();
+    assert_eq!((p.request_id.as_str(), p.detail.as_deref(), p.detail_kind.as_deref()), ("r1", Some("cargo test -p relay"), Some("command")));
+    assert_eq!(p.options.len(), 1);
+
+    em.event(EventBody::PermissionResolved { request_id: "r1".into(), option_id: "allow_once".into(), answers: vec![] });
+    let p = hub.info("s").unwrap().pending.unwrap();
+    assert_eq!((p.request_id.as_str(), p.detail.as_deref(), p.detail_kind.as_deref()), ("r2", Some("/w/a.rs"), Some("file")));
+
+    em.event(EventBody::PermissionResolved { request_id: "r2".into(), option_id: "allow_once".into(), answers: vec![] });
+    assert!(hub.info("s").unwrap().pending.is_none());
+
+    // Inside a turn, choosing a reject option is remembered on the turn; allowing isn't
+    say(&hub, "go");
+    let mut r4 = req("r4", json!({ "command": "rm -rf build" }), vec![]);
+    if let EventBody::PermissionRequest { options, .. } = &mut r4 {
+        options.push(PermissionOption { id: "reject_once".into(), label: "拒绝".into(), kind: "reject_once".into() });
+    }
+    em.event(r4);
+    em.event(EventBody::PermissionResolved { request_id: "r4".into(), option_id: "reject_once".into(), answers: vec![] });
+    assert_eq!(hub.info("s").unwrap().turn.unwrap().rejected.as_deref(), Some("rm -rf build"));
+    // The next turn starts clean
+    em.event(EventBody::TurnEnd { stop_reason: None, model: None });
+    say(&hub, "again");
+    assert!(hub.info("s").unwrap().turn.unwrap().rejected.is_none());
+
+    // Questions carry no detail or options: they are answered on the session page
+    let q = Question {
+        id: "q".into(), header: String::new(), question: "Which?".into(), options: vec![], multi_select: false, allow_other: true, secret: false,
+    };
+    em.event(req("r3", json!({ "command": "x" }), vec![q]));
+    let p = hub.info("s").unwrap().pending.unwrap();
+    assert!(p.question && p.detail.is_none() && p.options.is_empty());
+}
+
+#[test]
+fn after_users_skips_synced_turns() {
+    let evs = vec![user("1"), reply("a"), user("2"), reply("b"), user("3"), reply("c")];
+    assert_eq!(count_users(&evs), 3);
+    assert_eq!(after_users(evs.clone(), 2), vec![user("3"), reply("c")]);
+    assert_eq!(after_users(evs.clone(), 0), evs);
+    assert!(after_users(evs, 3).is_empty());
+}
+
+#[test]
+fn model_choices_never_wait_for_cursor_and_only_switch_answers_fill_the_cache() {
+    let (hub, em, _rx) = test_emitter();
+    hub.get("s").unwrap().info.lock().unwrap().tool = ToolKind::Cursor;
+    let opt = |id: &str, values: &[&str], current: &str| ModelConfigOption {
+        id: id.into(), name: id.into(), category: "model_config".into(), description: String::new(),
+        current_value: current.into(),
+        options: values.iter().map(|v| yi_proto::ModelConfigValue { value: (*v).into(), name: (*v).into() }).collect(),
+    };
+    let grok = vec![opt("fast", &["false", "true"], "false"), opt("context", &["256k", "500k"], "256k")];
+    em.model_config_confirmed("grok-4.7", grok.clone());
+    // A cached model: parameters at once, with the model's defaults, and adjustable while Cursor is busy
+    hub.set_model("s", "composer-2.5").unwrap();
+    hub.set_model("s", "grok-4.7").unwrap();
+    let i = hub.info("s").unwrap();
+    assert!(!i.model_config_pending);
+    assert_eq!(i.model_config_options.iter().map(|o| o.current_value.as_str()).collect::<Vec<_>>(), ["", ""]);
+    hub.set_model_config("s", "fast", "true").unwrap();
+    // Cursor's answer reports the old value; the user's choice is queued and stays
+    em.model_config_confirmed("grok-4.7", grok.clone());
+    let i = hub.info("s").unwrap();
+    assert_eq!(i.model_config_options[0].current_value, "true");
+    assert_eq!(i.model_config_options[1].current_value, "256k");
+    // Picking the same model again keeps the choice; another model with Fast carries it over
+    hub.set_model("s", "grok-4.7").unwrap();
+    assert_eq!(hub.info("s").unwrap().model_config_options[0].current_value, "true");
+    em.model_config_confirmed("grok-4.6", grok.clone());
+    hub.set_model("s", "grok-4.6").unwrap();
+    let i = hub.info("s").unwrap();
+    assert_eq!((i.model_config_options[0].current_value.as_str(), i.model_config_options[1].current_value.as_str()), ("true", "256k"));
+    // A model without Fast offers no Fast; a cold model waits only for its own parameters
+    hub.set_model("s", "gemini-4-argon").unwrap();
+    let i = hub.info("s").unwrap();
+    assert!(i.model_config_pending && i.model_config_options.is_empty());
+    assert!(hub.set_model_config("s", "fast", "true").is_err());
+    // A late answer for the previous model fills the cache but doesn't touch the session
+    em.model_config_confirmed("grok-4.7", grok.clone());
+    assert_eq!(hub.info("s").unwrap().model.as_deref(), Some("gemini-4-argon"));
+    assert!(hub.info("s").unwrap().model_config_pending);
+    em.model_config_confirmed("gemini-4-argon", vec![opt("reasoning_effort", &["low", "high"], "low")]);
+    let i = hub.info("s").unwrap();
+    assert!(!i.model_config_pending);
+    assert_eq!(i.model_config_options[0].id, "reasoning_effort");
+    // The cache never keeps a session's values; an empty list is a known model without parameters
+    assert_eq!(hub.store.model_config("grok-4.7").unwrap().unwrap()[0].current_value, "");
+    em.model_config_confirmed("composer-2.5", vec![]);
+    assert_eq!(hub.store.model_config("composer-2.5").unwrap(), Some(vec![]));
+    // An empty answer never replaces known parameters
+    em.model_config_confirmed("grok-4.7", vec![]);
+    assert_eq!(hub.store.model_config("grok-4.7").unwrap().unwrap().len(), 2);
+    // Old model strings carry their values into the cached parameters
+    let legacy = hub.cached_config("grok-4.7[context=500k,fast=true]").unwrap();
+    assert_eq!(legacy.iter().map(|o| o.current_value.as_str()).collect::<Vec<_>>(), ["true", "500k"]);
+    // A failed switch stops the waiting and keeps the choice
+    hub.set_model("s", "cold").unwrap();
+    em.model_config_settled();
+    let i = hub.info("s").unwrap();
+    assert_eq!(i.model.as_deref(), Some("cold"));
+    assert!(!i.model_config_pending);
+}
+
+#[test]
+fn switching_to_model_without_effort_clears_previous_effort() {
+    let (hub, em, mut rx) = test_emitter();
+    hub.get("s").unwrap().info.lock().unwrap().tool = ToolKind::Antigravity;
+    let model = |id: &str, efforts: &[&str]| ModelOption {
+        id: id.into(),
+        name: id.into(),
+        description: String::new(),
+        resolved: String::new(),
+        efforts: efforts.iter().map(|s| (*s).into()).collect(),
+        default_effort: if efforts.contains(&"medium") { "medium".into() } else { String::new() },
+    };
+    em.models(vec![
+        model("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
+        model("gemini-4-argon", &["low", "medium", "high"]),
+        model("gemini-pro-orchestrator-neon", &[]),
+    ]);
+
+    // Select a model and thinking level, then switch to another model that supports the same level -> preserved
+    hub.set_model("s", "gemini-4-neon").unwrap();
+    hub.set_effort("s", "high").unwrap();
+    assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("high"));
+    hub.set_model("s", "gemini-4-argon").unwrap();
+    assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("high"));
+
+    // Drain earlier commands before checking commands for clearing
+    while rx.try_recv().is_ok() {}
+
+    // Switch to a model with no thinking levels -> effort is cleared and adapter is told to clear it
+    hub.set_model("s", "gemini-pro-orchestrator-neon").unwrap();
+    assert_eq!(hub.info("s").unwrap().effort, None);
+    assert!(matches!(rx.try_recv().unwrap(), AdapterCmd::SetModel(m) if m == "gemini-pro-orchestrator-neon"));
+    assert!(matches!(rx.try_recv().unwrap(), AdapterCmd::SetEffort(e) if e.is_empty()));
+
+    // Explicitly setting an effort on a model without thinking levels is rejected; clearing is allowed
+    assert!(hub.set_effort("s", "medium").is_err());
+    hub.set_effort("s", "").unwrap();
+
+    // Switching from xhigh -> model that only offers low/medium/high also clears effort
+    hub.set_model("s", "gemini-4-neon").unwrap();
+    hub.set_effort("s", "xhigh").unwrap();
+    assert_eq!(hub.info("s").unwrap().effort.as_deref(), Some("xhigh"));
+    hub.set_model("s", "gemini-4-argon").unwrap();
+    assert_eq!(hub.info("s").unwrap().effort, None);
+
+    // Stale saved effort on a model without thinking levels is sanitized when models arrive
+    hub.get("s").unwrap().info.lock().unwrap().model = Some("gemini-pro-orchestrator-neon".into());
+    hub.get("s").unwrap().info.lock().unwrap().effort = Some("medium".into());
+    let spec = hub.spec_for(&hub.info("s").unwrap(), false, 120, 32).unwrap();
+    assert_eq!(spec.effort, None);
+    em.models(vec![
+        model("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
+        model("gemini-pro-orchestrator-neon", &[]),
+    ]);
+    assert_eq!(hub.info("s").unwrap().effort, None);
+}
+
+#[test]
+fn session_id_path_guard() {
+    assert!(safe_sid(&uuid::Uuid::new_v4().to_string()));
+    for bad in ["", "..", "../../victim", "/home/me", "a/b", r"C:\x", "abc def"] {
+        assert!(!safe_sid(bad), "{bad}");
+    }
+}
+
+/// Insert a session with a "running process" into the hub; returns a receiver showing which commands it gets
+#[test]
+fn model_lists_are_kept_per_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home) = (tmp.path().join("yi-base"), tmp.path().join("home"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    let hub = Hub::with_accounts(crate::store::Store::open_memory().unwrap(), Default::default(), accounts.clone());
+    let opt = |id: &str| ModelOption { id: id.into(), name: id.into(), description: String::new(), resolved: String::new(),
+        efforts: vec![], default_effort: String::new() };
+    // A list saved before lists were per account (or by the system login) is what accounts start from
+    hub.remember_models_for(ToolKind::Claude, None, &[opt("legacy")]);
+    let key = |label: &str| accounts.save(crate::accounts::SaveAccountRequest {
+        tool: ToolKind::Claude, id: None, label: Some(label.into()), auth_kind: Some(AccountAuthKind::ApiKey),
+        allow_auto_failover: None, priority: None,
+        api_config: Some(ApiKeyConfig { api_key: format!("sk-ant-{label}"), ..Default::default() }),
+        verified_identity: None, activate: false,
+    }).unwrap();
+    let (a, b) = (key("a"), key("b"));
+    assert_eq!(hub.cached_models(ToolKind::Claude, Some(&a.id))[0].id, "legacy");
+    assert!(!hub.has_saved_models(ToolKind::Claude, Some(&a.id)));
+    hub.remember_models_for(ToolKind::Claude, Some(&a.id), &[opt("only-a")]);
+    assert_eq!(hub.cached_models(ToolKind::Claude, Some(&a.id))[0].id, "only-a");
+    assert_eq!(hub.cached_models(ToolKind::Claude, Some(&b.id))[0].id, "legacy");
+
+    // A running session on account B keeps its list when account A is refreshed
+    let _rx = live(&hub, "on-b", SessionMode::Structured, SessionStatus::Running, 0);
+    {
+        let rt = hub.get("on-b").unwrap();
+        rt.info.lock().unwrap().tool = ToolKind::Claude;
+        rt.info.lock().unwrap().account_id = Some(b.id.clone());
+        rt.proc.lock().unwrap().models = SessionModels { account: Some(b.id.clone()), list: vec![opt("b-start")] };
+    }
+    hub.apply_refreshed_models(ToolKind::Claude, Some(&a.id), &[opt("only-a"), opt("a-new")]);
+    assert_eq!(hub.cached_models(ToolKind::Claude, Some(&a.id)).len(), 2);
+    let on_b: Vec<_> = hub.models_for(&hub.get("on-b").unwrap()).into_iter().map(|m| m.id).collect();
+    assert_eq!(on_b, ["b-start"]);
+    hub.apply_refreshed_models(ToolKind::Claude, Some(&b.id), &[opt("b-new")]);
+    let on_b: Vec<_> = hub.models_for(&hub.get("on-b").unwrap()).into_iter().map(|m| m.id).collect();
+    assert_eq!(on_b, ["b-new"]);
+}
+
+fn claude_key_hub() -> (Arc<Hub>, Arc<crate::accounts::AccountManager>, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home) = (tmp.path().join("yi-base"), tmp.path().join("home"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), Default::default(), accounts.clone());
+    (hub, accounts, tmp)
+}
+
+fn claude_key(accounts: &crate::accounts::AccountManager, label: &str, activate: bool) -> String {
+    accounts.save(crate::accounts::SaveAccountRequest {
+        tool: ToolKind::Claude, id: None, label: Some(label.into()), auth_kind: Some(AccountAuthKind::ApiKey),
+        allow_auto_failover: None, priority: None,
+        api_config: Some(ApiKeyConfig { api_key: format!("sk-ant-{label}"), ..Default::default() }),
+        verified_identity: None, activate,
+    }).unwrap().id
+}
+
+#[test]
+fn a_session_drops_its_model_list_when_its_account_changes() {
+    let (hub, accounts, _tmp) = claude_key_hub();
+    let (a, b) = (claude_key(&accounts, "a", false), claude_key(&accounts, "b", false));
+    let opt = |id: &str| ModelOption { id: id.into(), name: id.into(), description: String::new(), resolved: String::new(),
+        efforts: vec![], default_effort: String::new() };
+    let _rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
+    {
+        let rt = hub.get("s").unwrap();
+        rt.info.lock().unwrap().tool = ToolKind::Claude;
+        rt.info.lock().unwrap().account_id = Some(a.clone());
+        rt.proc.lock().unwrap().launched_account = Some(a.clone());
+    }
+    Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 }.models(vec![opt("from-a")]);
+    hub.remember_models_for(ToolKind::Claude, Some(&b), &[opt("from-b")]);
+    let ids = || hub.models_for(&hub.get("s").unwrap()).into_iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(ids(), ["from-a"]);
+    // Switched to account B (the process restarts later): B's list, not the old process's
+    hub.get("s").unwrap().info.lock().unwrap().account_id = Some(b.clone());
+    assert_eq!(ids(), ["from-b"]);
+}
+
+#[test]
+fn a_system_login_process_saves_for_the_system_login_after_an_account_becomes_active() {
+    let (hub, accounts, _tmp) = claude_key_hub();
+    let opt = |id: &str| ModelOption { id: id.into(), name: id.into(), description: String::new(), resolved: String::new(),
+        efforts: vec![], default_effort: String::new() };
+    let _rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
+    hub.get("s").unwrap().info.lock().unwrap().tool = ToolKind::Claude;
+    // Launched with no account (launched_account None); the first account is made active before it reports
+    let a = claude_key(&accounts, "a", true);
+    Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 }.models(vec![opt("system")]);
+    assert_eq!(hub.saved_models(ToolKind::Claude, None).unwrap()[0].id, "system");
+    assert!(hub.saved_models(ToolKind::Claude, Some(&a)).is_none());
+}
+
+#[test]
+fn a_cut_short_cursor_list_never_replaces_a_full_one() {
+    let (hub, _em, _rx) = test_emitter();
+    let opt = |id: String| ModelOption { id: id.clone(), name: id, description: String::new(), resolved: String::new(),
+        efforts: vec![], default_effort: String::new() };
+    let full: Vec<_> = (0..12).map(|i| opt(format!("m{i}"))).collect();
+    assert!(hub.remember_models_for(ToolKind::Cursor, Some("acc"), &full));
+    assert!(!hub.remember_models_for(ToolKind::Cursor, Some("acc"), &[opt("auto".into())]));
+    let tiny4: Vec<_> = (0..4).map(|i| opt(format!("t{i}"))).collect();
+    assert!(!hub.remember_models_for(ToolKind::Cursor, Some("acc"), &tiny4));
+    assert!(hub.remember_models_for(ToolKind::Cursor, Some("acc"), &full), "the same list again counts as saved");
+    assert_eq!(hub.saved_models(ToolKind::Cursor, Some("acc")).unwrap().len(), 12);
+
+    // A legitimate catalog/plan reduction still > 4 models must be accepted rather than rejected forever.
+    let shrunk: Vec<_> = (0..5).map(|i| opt(format!("s{i}"))).collect();
+    assert!(hub.remember_models_for(ToolKind::Cursor, Some("acc"), &shrunk));
+    assert_eq!(hub.saved_models(ToolKind::Cursor, Some("acc")).unwrap().len(), 5);
+}
+
+#[test]
+fn a_refresh_also_checks_the_thinking_level_of_sessions_reading_the_saved_list() {
+    let (hub, _em, mut rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Codex);
+    let opt = |id: &str, efforts: &[&str]| ModelOption { id: id.into(), name: id.into(), description: String::new(),
+        resolved: String::new(), efforts: efforts.iter().map(|e| e.to_string()).collect(), default_effort: String::new() };
+    {
+        let rt = hub.get("s").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.model = Some("gpt".into());
+        i.effort = Some("high".into());
+    }
+    hub.apply_refreshed_models(ToolKind::Codex, None, &[opt("gpt", &["low"])]);
+    assert_eq!(hub.get("s").unwrap().info.lock().unwrap().effort, None);
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|c| matches!(c, AdapterCmd::SetEffort(ref e) if e.is_empty())));
+}
+
+#[tokio::test]
+async fn an_inactive_system_wide_account_is_not_probed_for_models() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home) = (tmp.path().join("yi-base"), tmp.path().join("home"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), Default::default(), accounts.clone());
+    let snap = |token: &str| crate::accounts::SnapshotBundle {
+        files: [(".gemini/antigravity-cli/antigravity-oauth-token".into(), token.into())].into_iter().collect(),
+        ..Default::default()
+    };
+    let _a = accounts.save_oauth_from_dir(ToolKind::Antigravity, None, Some("Google A"), None, Some(snap("eyJ0b2tlbiI6ImEifQ==")), true).unwrap();
+    let b = accounts.save_oauth_from_dir(ToolKind::Antigravity, None, Some("Google B"), None, Some(snap("eyJ0b2tlbiI6ImIifQ==")), false).unwrap();
+    let err = crate::probe::models(&hub, ToolKind::Antigravity, &Default::default(), Some(&b.id)).await.unwrap_err();
+    assert!(err.to_string().contains("系统级单活账号"), "{err}");
+}
+
+#[test]
+fn an_old_process_reports_models_for_the_account_it_started_on() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home) = (tmp.path().join("yi-base"), tmp.path().join("home"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), Default::default(), accounts.clone());
+    let key = |label: &str| accounts.save(crate::accounts::SaveAccountRequest {
+        tool: ToolKind::Claude, id: None, label: Some(label.into()), auth_kind: Some(AccountAuthKind::ApiKey),
+        allow_auto_failover: None, priority: None,
+        api_config: Some(ApiKeyConfig { api_key: format!("sk-ant-{label}"), ..Default::default() }),
+        verified_identity: None, activate: false,
+    }).unwrap();
+    let (a, b) = (key("a"), key("b"));
+    let opt = |id: &str| ModelOption { id: id.into(), name: id.into(), description: String::new(), resolved: String::new(),
+        efforts: vec![], default_effort: String::new() };
+    let _rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
+    {
+        let rt = hub.get("s").unwrap();
+        rt.info.lock().unwrap().tool = ToolKind::Claude;
+        rt.proc.lock().unwrap().launched_account = Some(a.id.clone());
+        // Switched to B while A's process finishes its turn
+        rt.info.lock().unwrap().account_id = Some(b.id.clone());
+    }
+    let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
+    em.models(vec![opt("from-a")]);
+    assert_eq!(hub.saved_models(ToolKind::Claude, Some(&a.id)).unwrap()[0].id, "from-a");
+    assert!(hub.saved_models(ToolKind::Claude, Some(&b.id)).is_none());
+    assert!(hub.models_for(&hub.get("s").unwrap()).is_empty());
+}
+
+#[test]
+fn an_accounts_first_cursor_list_is_saved_even_when_the_system_list_is_longer() {
+    let (hub, _em, _rx) = test_emitter();
+    let opt = |id: String| ModelOption { id: id.clone(), name: id, description: String::new(), resolved: String::new(),
+        efforts: vec![], default_effort: String::new() };
+    hub.remember_models_for(ToolKind::Cursor, None, &(0..30).map(|i| opt(format!("m{i}"))).collect::<Vec<_>>());
+    hub.remember_models_for(ToolKind::Cursor, Some("acc"), &(0..10).map(|i| opt(format!("m{i}"))).collect::<Vec<_>>());
+    assert_eq!(hub.saved_models(ToolKind::Cursor, Some("acc")).unwrap().len(), 10);
+    // Now that the account has its own list, a cut-short one is still ignored
+    hub.remember_models_for(ToolKind::Cursor, Some("acc"), &[opt("auto".into())]);
+    assert_eq!(hub.saved_models(ToolKind::Cursor, Some("acc")).unwrap().len(), 10);
+}
+
+pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus, updated_at: i64) -> mpsc::UnboundedReceiver<AdapterCmd> {
+    let info = SessionInfo {
+        id: id.into(),
+        tool: ToolKind::Kiro,
+        mode,
+        cwd: "/tmp".into(),
+        title: String::new(),
+        status,
+        external_id: Some(format!("ext-{id}")),
+        created_at: 0,
+        updated_at,
+        last_process_error_at: None,
+        last_seq: 0,
+        pending_permissions: 0,
+        usage: Default::default(),
+        model: None,
+        command: None,
+        context_percent: None,
+        permission_mode: None,
+        effort: None,
+        model_config_options: vec![],
+        model_config_pending: false,
+        pinned: false,
+        queued: vec![],
+        queue_paused: None,
+        restart_interrupted: false,
+        background_tasks: vec![],
+        parent_id: None,
+        side_chat: false,
+        synced_users: None,
+        auto_resume: None,
+        limit_hits: 0,
+        computer_use: false,
+        browser_use: false,
+        pending: None,
+        turn: None,
+        bot: None,
+        client_mcp: vec![],
+        append_system_prompt: None,
+        account_id: None,
+        account_label: None,
+        checkpoints: vec![],
+        review: None,
+        worktree: None,
+    };
+    let rt = new_rt(info);
+    let (tx, rx) = mpsc::unbounded_channel();
+    rt.proc.lock().unwrap().cmd = Some(tx);
+    hub.sessions.lock().unwrap().insert(id.into(), Arc::new(rt));
+    rx
+}
+
+#[test]
+fn resume_decisions() {
+    let now = 1_000_000_000;
+    assert_eq!(resume_decision(true, now + 5000, 1, now), Ok(now + 5000 + AUTO_RESUME_DELAY_MS));
+    // Reset time already passed: continue shortly
+    assert_eq!(resume_decision(true, now - 5000, 1, now), Ok(now + AUTO_RESUME_DELAY_MS));
+    assert_eq!(resume_decision(false, now + 5000, 1, now), Err("off"));
+    assert_eq!(resume_decision(true, now + AUTO_RESUME_HORIZON_MS + 1, 1, now), Err("far"));
+    assert_eq!(resume_decision(true, now + 5000, MAX_AUTO_RESUMES + 1, now), Err("repeated"));
+}
+
+#[test]
+fn exhausted_window_from_quota() {
+    // tools.quota shapes: Codex resetsAt in ms, Claude as an ISO string
+    let q = json!({"windows":[{"usedPercent":100,"resetsAt":2000},{"usedPercent":40,"resetsAt":9000}]});
+    assert_eq!(exhausted_reset(&q, 1000), Some(2000));
+    let q = json!({"windows":[{"usedPercent":100.0,"resetsAt":"2026-10-28T05:29:59Z"}]});
+    assert_eq!(exhausted_reset(&q, 0), crate::util::parse_iso("2026-10-28T05:29:59Z"));
+    assert_eq!(exhausted_reset(&q, i64::MAX), None);
+    assert_eq!(exhausted_reset(&json!({"windows":[{"usedPercent":99,"resetsAt":5}]}), 0), None);
+}
+
+fn queue_texts(hub: &Hub, id: &str) -> Vec<String> {
+    hub.info(id).unwrap().queued.into_iter().map(|q| q.text).collect()
+}
+
+#[tokio::test]
+async fn queue_kept_across_restart_and_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.db");
+    {
+        let hub = Hub::new(crate::store::Store::open(&db).unwrap(), DaemonSettings::default());
+        let _rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
+        hub.store.save_session(&hub.info("s").unwrap()).unwrap();
+        hub.send("s", "one", vec![], true, None).unwrap();
+        hub.send("s", "two", vec![], true, None).unwrap();
+        assert_eq!(queue_texts(&hub, "s"), ["one", "two"]);
+        assert_eq!(hub.info("s").unwrap().queue_paused, None);
+    }
+    let hub = Hub::new(crate::store::Store::open(&db).unwrap(), DaemonSettings::default());
+    let info = hub.info("s").unwrap();
+    assert_eq!(queue_texts(&hub, "s"), ["one", "two"]);
+    assert_eq!(info.queue_paused.as_deref(), Some("restart"));
+    assert_eq!(info.status, SessionStatus::Exited);
+    // It was mid-turn: flagged, with a line in the timeline
+    assert!(info.restart_interrupted);
+    assert_eq!(info.updated_at, 0);
+    let last = hub.store.events_since("s", 0, 1000).unwrap().pop().unwrap().body;
+    assert!(matches!(last, EventBody::Interrupted { reason } if reason == "restart"));
+    // Resume first asks the tool to finish the cut-off turn; the queue follows that turn
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    hub.get("s").unwrap().proc.lock().unwrap().cmd = Some(tx);
+    hub.queue_action("s", &json!({"action": "resume"})).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == RESTART_CONTINUE_EN));
+    let info = hub.info("s").unwrap();
+    assert!(!info.restart_interrupted && info.queue_paused.is_none());
+    assert_eq!(queue_texts(&hub, "s"), ["one", "two"]);
+    hub.get("s").unwrap().proc.lock().unwrap().cmd = None;
+    drop(rx);
+    // A hold by hand keeps its reason across the next restart
+    hub.queue_action("s", &json!({"action": "pause"})).unwrap();
+    drop(hub);
+    let hub = Hub::new(crate::store::Store::open(&db).unwrap(), DaemonSettings::default());
+    assert_eq!(hub.info("s").unwrap().queue_paused.as_deref(), Some("user"));
+    assert!(hub.interrupted_action("s", "dismiss").is_err(), "not cut off this time");
+    // Clearing removes it from the store as well
+    hub.queue_action("s", &json!({"action": "clear"})).unwrap();
+    assert!(hub.info("s").unwrap().queue_paused.is_none());
+    drop(hub);
+    let hub = Hub::new(crate::store::Store::open(&db).unwrap(), DaemonSettings::default());
+    assert!(queue_texts(&hub, "s").is_empty());
+}
+
+#[tokio::test]
+async fn queue_edit_move_pause_resume() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let mut rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
+    let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
+    for t in ["a", "b", "c"] {
+        hub.send("s", t, vec![], true, None).unwrap();
+    }
+    let ids: Vec<String> = hub.info("s").unwrap().queued.into_iter().map(|q| q.id).collect();
+    hub.queue_action("s", &json!({"action": "edit", "id": ids[1], "text": "B"})).unwrap();
+    hub.queue_action("s", &json!({"action": "move", "id": ids[2], "to": 0})).unwrap();
+    assert_eq!(queue_texts(&hub, "s"), ["c", "a", "B"]);
+    assert!(hub.queue_action("s", &json!({"action": "edit", "id": ids[0], "text": "  "})).is_err());
+    assert!(hub.queue_action("s", &json!({"action": "edit", "id": "gone", "text": "x"})).is_err());
+
+    // Held by hand: the turn end sends nothing
+    hub.queue_action("s", &json!({"action": "pause"})).unwrap();
+    assert_eq!(hub.info("s").unwrap().queue_paused.as_deref(), Some("user"));
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    em.status(SessionStatus::Idle, None);
+    assert!(rx.try_recv().is_err(), "a held queue must wait");
+
+    // Resuming an idle session sends the first one at once, the rest after each turn
+    hub.queue_action("s", &json!({"action": "resume"})).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "c"));
+    assert_eq!(queue_texts(&hub, "s"), ["a", "B"]);
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "a"));
+
+    // An interrupted turn holds the rest, and says why
+    hub.interrupt("s").unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Interrupt)));
+    em.event(EventBody::TurnEnd { stop_reason: Some("interrupted".into()), model: None });
+    assert!(rx.try_recv().is_err());
+    assert_eq!(hub.info("s").unwrap().queue_paused.as_deref(), Some("interrupt"));
+    // The last message leaving the queue ends the hold
+    hub.queue_action("s", &json!({"action": "remove", "id": hub.info("s").unwrap().queued[0].id})).unwrap();
+    assert!(hub.info("s").unwrap().queue_paused.is_none());
+}
+
+#[tokio::test]
+async fn hand_over_moves_queue_and_cancels_resume() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _ra = live(&hub, "a", SessionMode::Structured, SessionStatus::Running, 0);
+    let _rb = live(&hub, "b", SessionMode::Structured, SessionStatus::Running, 0);
+    let em = Emitter { hub: hub.clone(), sid: "a".into(), gen: 0 };
+    hub.send("a", "next step", vec![], true, None).unwrap();
+    em.event(crate::adapters::limit_hit(Some(now_ms() + 3_600_000), None));
+    em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    assert!(hub.info("a").unwrap().auto_resume.is_some());
+
+    let to = hub.info("b").unwrap();
+    hub.hand_over("a", &hub.get("a").unwrap(), &to);
+    let a = hub.info("a").unwrap();
+    assert!(a.auto_resume.is_none() && a.queued.is_empty());
+    assert_eq!(limit_phases(&hub, "a").last().map(String::as_str), Some("cancelled:handoff"));
+    assert_eq!(queue_texts(&hub, "b"), ["next step"]);
+    assert_eq!(hub.info("b").unwrap().queue_paused.as_deref(), Some("handoff"));
+    let last = hub.store.events_since("a", 0, 1000).unwrap().pop().unwrap().body;
+    assert!(matches!(last, EventBody::Handoff { session_id, to: true, .. } if session_id == "b"));
+}
+
+#[tokio::test]
+async fn read_grants_follow_queued_messages_through_hand_over() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _ra = live(&hub, "a", SessionMode::Structured, SessionStatus::Running, 0);
+    let _rb = live(&hub, "b", SessionMode::Structured, SessionStatus::Idle, 0);
+    let _rt = live(&hub, "t", SessionMode::Structured, SessionStatus::Idle, 0);
+    // Kiro mid-turn: the message is queued, and no grant exists until it is delivered
+    hub.send_with_reads("a", "see the referenced session", vec![], true, None, vec!["t".into()]).unwrap();
+    assert_eq!(queue_texts(&hub, "a"), ["see the referenced session"]);
+    assert!(!hub.store.has_session_read("a", "t").unwrap());
+
+    let to = hub.info("b").unwrap();
+    hub.hand_over("a", &hub.get("a").unwrap(), &to);
+    let item = hub.get("b").unwrap().queue.lock().unwrap().pop_front().unwrap();
+    assert_eq!(item.reads, ["t"]);
+    hub.send_queued("b", item).unwrap();
+    // Granted to the session that delivered it, never to the original one
+    assert!(hub.store.has_session_read("b", "t").unwrap());
+    assert!(!hub.store.has_session_read("a", "t").unwrap());
+
+    // Delivered at once when idle; a deleted target is skipped without failing the message
+    hub.send_with_reads("t", "hello", vec![], true, None, vec!["gone".into()]).unwrap();
+    assert!(!hub.store.has_session_read("t", "gone").unwrap());
+}
+
+fn limit_phases(hub: &Hub, id: &str) -> Vec<String> {
+    hub.store
+        .events_since(id, 0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.body {
+            EventBody::RateLimit { phase, reason, .. } => Some(format!("{phase}{}", reason.map(|r| format!(":{r}")).unwrap_or_default())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn auto_resume_flow() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let mut rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
+    let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
+    hub.get("s").unwrap().queue.lock().unwrap().push_back(Queued { id: "q".into(), text: "later".into(), images: vec![], now: false, origin: None, reads: vec![] });
+
+    // The turn fails on the limit: scheduled, the queue is held
+    let resets = now_ms() + 3_600_000;
+    em.event(crate::adapters::limit_hit(Some(resets), Some("five_hour".into())));
+    em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    let info = hub.info("s").unwrap();
+    assert_eq!(info.auto_resume.as_ref().map(|a| a.at), Some(resets + AUTO_RESUME_DELAY_MS));
+    assert_eq!(info.limit_hits, 1);
+    assert!(rx.try_recv().is_err(), "queued message must wait");
+    assert_eq!(limit_phases(&hub, "s"), ["hit", "scheduled"]);
+
+    // The user sends a message by hand: cancelled
+    hub.send("s", "hi", vec![], false, None).unwrap();
+    assert!(hub.info("s").unwrap().auto_resume.is_none());
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "hi"));
+    assert_eq!(limit_phases(&hub, "s"), ["hit", "scheduled", "cancelled:manual"]);
+
+    // Hit again, then "Continue now" sends the continue message (English: no CJK in the title, no language reported)
+    em.event(crate::adapters::limit_hit(Some(resets), None));
+    em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    assert_eq!(hub.info("s").unwrap().limit_hits, 2);
+    hub.auto_resume_action("s", "now").unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == CONTINUE_EN));
+    assert!(hub.auto_resume_action("s", "cancel").is_err());
+
+    // A normal turn end resets the counter and releases the queue
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    assert_eq!(hub.info("s").unwrap().limit_hits, 0);
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "later"));
+
+    // Language follows the client; past MAX_AUTO_RESUMES it gives up
+    hub.settings.write().unwrap().ui_lang = Some("zh".into());
+    assert_eq!(hub.continue_text(&hub.info("s").unwrap()), CONTINUE_ZH);
+    for _ in 0..=MAX_AUTO_RESUMES {
+        em.event(crate::adapters::limit_hit(Some(resets), None));
+        em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+        hub.cancel_resume("s", "user");
+    }
+    assert!(limit_phases(&hub, "s").last().unwrap() == "skipped:repeated");
+}
+
+#[test]
+fn cursor_cache_rechecks_no_parameters_and_old_model_strings_split() {
+    let (hub, em, _rx) = test_emitter();
+    let opt = |id: &str, values: &[&str]| ModelConfigOption {
+        id: id.into(), name: id.into(), category: if id == "reasoning" { "thought_level" } else { "model_config" }.into(),
+        description: String::new(), current_value: String::new(),
+        options: values.iter().map(|v| yi_proto::ModelConfigValue { value: (*v).into(), name: (*v).into() }).collect(),
+    };
+    // "No parameters" left by an earlier daemon is asked again before it counts
+    hub.store.save_model_config("grok-4.7", &[]).unwrap();
+    assert!(hub.cached_config("grok-4.7").is_none());
+    hub.save_config("composer-2.5", &[]);
+    assert_eq!(hub.cached_config("composer-2.5"), Some(vec![]));
+    // A session on an old `model[k=v,…]` string keeps just the model once Cursor answers; the string's values are kept
+    {
+        let rt = hub.get("s").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Cursor;
+        i.model = Some("grok-4.7[context=256k,reasoning_effort=high,fast=true]".into());
+    }
+    em.model_config_confirmed("grok-4.7", vec![opt("fast", &["false", "true"]), opt("reasoning", &["low", "high"]), opt("context", &["256k", "500k"])]);
+    let i = hub.info("s").unwrap();
+    assert_eq!(i.model.as_deref(), Some("grok-4.7"));
+    assert_eq!(i.model_config_options.iter().map(|o| o.current_value.as_str()).collect::<Vec<_>>(), ["true", "high", "256k"]);
+    assert_eq!(hub.cached_config("grok-4.7").unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn files_session_has_no_process() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let dir = tempfile::tempdir().unwrap();
+    let p = CreateParams {
+        tool: "files".into(),
+        cwd: dir.path().display().to_string(),
+        prompt: Some("hi".into()),
+        resume_id: Some("x".into()),
+        ..Default::default()
+    };
+    let info = hub.create(p.clone()).unwrap();
+    assert_eq!(info.tool, ToolKind::Files);
+    assert_eq!(info.status, SessionStatus::Idle);
+    assert!(info.external_id.is_none());
+    let rt = hub.get(&info.id).unwrap();
+    assert!(hub.running_tx(&rt).is_none());
+    assert_eq!(hub.store.max_seq(&info.id).unwrap(), 0, "prompt must not be sent");
+    // Several in the same directory
+    assert_ne!(hub.create(p).unwrap().id, info.id);
+    // Process actions are refused or no-ops
+    assert!(hub.send(&info.id, "x", vec![], false, None).is_err());
+    assert!(hub.set_mode(&info.id, SessionMode::Terminal).await.is_err());
+    assert!(hub.clear(&info.id).await.is_err());
+    hub.resume(&info.id, 80, 24).unwrap();
+    assert!(hub.running_tx(&rt).is_none());
+    assert_eq!(hub.info(&info.id).unwrap().status, SessionStatus::Idle);
+    hub.delete(&info.id).unwrap();
+    assert!(hub.info(&info.id).is_err());
+}
+
+fn killed(rx: &mut mpsc::UnboundedReceiver<AdapterCmd>) -> bool {
+    matches!(rx.try_recv(), Ok(AdapterCmd::Kill))
+}
+
+#[test]
+fn make_room_stops_least_recently_used_idle() {
+    use SessionMode::*;
+    use SessionStatus::*;
+    let settings = DaemonSettings { max_live_processes: Some(3), ..Default::default() };
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+    let mut old = live(&hub, "old", Structured, Idle, 1);
+    let mut newer = live(&hub, "newer", Structured, Idle, 5);
+    let mut busy = live(&hub, "busy", Structured, Running, 0);
+    let mut asking = live(&hub, "asking", Structured, WaitingPermission, 0);
+    let mut term = live(&hub, "term", Terminal, Idle, 0);
+    // 4 open in chat mode, and opening 1 more must bring it down to 2: both idle ones must stop; busy, awaiting-approval and terminal ones are left alone
+    hub.make_room("new");
+    assert!(killed(&mut old) && killed(&mut newer));
+    assert!(!killed(&mut busy) && !killed(&mut asking) && !killed(&mut term));
+
+    // When only 1 over, stop only the least recently used one
+    let hub = Hub::new(
+        crate::store::Store::open_memory().unwrap(),
+        DaemonSettings { max_live_processes: Some(3), ..Default::default() },
+    );
+    let mut a = live(&hub, "a", Structured, Idle, 1);
+    let mut b = live(&hub, "b", Structured, Idle, 2);
+    let mut c = live(&hub, "c", Structured, Idle, 3);
+    hub.make_room("new");
+    assert!(killed(&mut a) && !killed(&mut b) && !killed(&mut c));
+    // Restarting the process of an already open session doesn't count as a new one
+    let mut c2 = live(&hub, "c", Structured, Idle, 3);
+    hub.make_room("c");
+    assert!(!killed(&mut c2));
+
+    // 0 means unlimited
+    let hub = Hub::new(
+        crate::store::Store::open_memory().unwrap(),
+        DaemonSettings { max_live_processes: Some(0), ..Default::default() },
+    );
+    let mut rxs: Vec<_> = (0..10).map(|i| live(&hub, &format!("s{i}"), Structured, Idle, i)).collect();
+    hub.make_room("new");
+    assert!(rxs.iter_mut().all(|r| !killed(r)));
+}
+
+#[test]
+fn release_idle_covers_waiting_and_error() {
+    use SessionMode::*;
+    use SessionStatus::*;
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), Default::default());
+    let long_ago = crate::util::now_ms() - 31 * 60_000;
+    let mut idle = live(&hub, "idle", Structured, Idle, long_ago);
+    let mut asking = live(&hub, "asking", Structured, WaitingPermission, long_ago);
+    let mut err = live(&hub, "err", Structured, Error, long_ago);
+    let mut busy = live(&hub, "busy", Structured, Running, long_ago);
+    let mut term = live(&hub, "term", Terminal, Idle, long_ago);
+    let mut recent = live(&hub, "recent", Structured, Idle, crate::util::now_ms());
+    let mut queued = live(&hub, "queued", Structured, Idle, long_ago);
+    hub.get("queued").unwrap().queue.lock().unwrap().push_back(Queued {
+        id: "q".into(),
+        text: "x".into(),
+        images: vec![],
+        now: false,
+        origin: None,
+        reads: vec![],
+    });
+    hub.release_idle();
+    assert!(killed(&mut idle) && killed(&mut asking) && killed(&mut err));
+    assert!(!killed(&mut busy) && !killed(&mut term) && !killed(&mut recent) && !killed(&mut queued));
+}
+
+#[test]
+fn tool_in_use_counts_busy_and_releases_idle() {
+    use SessionMode::*;
+    use SessionStatus::*;
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), Default::default());
+    let now = crate::util::now_ms();
+    let mut idle = live(&hub, "idle", Structured, Idle, now);
+    let mut busy = live(&hub, "busy", Structured, Running, now);
+    let mut term = live(&hub, "term", Terminal, Idle, now);
+    // Another tool's session is never touched
+    let mut other = live(&hub, "other", Structured, Idle, now);
+    hub.get("other").unwrap().info.lock().unwrap().tool = ToolKind::Claude;
+    let (n, released) = hub.tool_in_use(ToolKind::Kiro, false);
+    assert_eq!((n, released.len()), (if cfg!(windows) { 2 } else { 1 }, 0));
+    assert!(!killed(&mut idle));
+    let (n, released) = hub.tool_in_use(ToolKind::Kiro, true);
+    assert_eq!((n, released.len()), (if cfg!(windows) { 2 } else { 1 }, 1));
+    assert!(killed(&mut idle) && !killed(&mut busy) && !killed(&mut term) && !killed(&mut other));
+}
+
+#[test]
+fn delete_unknown_session_is_rejected() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), Default::default());
+    assert!(hub.delete("../../victim").is_err());
+    assert!(hub.delete("").is_err());
+}
+
+#[test]
+fn delete_and_gateways_never_remove_outside_or_unregistered_tickets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let victim = tmp.path().join("victim.json");
+    std::fs::write(&victim, r#"{"keep":true}"#).unwrap();
+
+    let sess_dir = tmp.path().join("session-tickets");
+    let rev_dir = tmp.path().join("review-tickets");
+    let mem_dir = tmp.path().join("memory");
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    std::fs::create_dir_all(&rev_dir).unwrap();
+    std::fs::create_dir_all(mem_dir.join("tickets")).unwrap();
+
+    let smcp = crate::session_mcp::SessionMcp::new(sess_dir.clone());
+    let rmcp = crate::review_mcp::ReviewMcp::new(rev_dir.clone());
+    let mem = crate::memory::Memories::new(crate::memory::store::MemoryStore::new(Some(mem_dir)));
+
+    for bad_id in ["../victim", "../../victim", "sub/victim", "sub\\victim", ""] {
+        assert!(smcp.ensure_session(bad_id).is_err());
+        assert!(rmcp.ensure_session(bad_id).is_err());
+        assert!(mem.ensure_session(bad_id, tmp.path(), false).is_err());
+        smcp.remove_session(bad_id);
+        rmcp.remove_session(bad_id);
+        mem.remove_session(bad_id);
+        assert!(victim.exists(), "traversal id {bad_id:?} must not remove outside file");
+    }
+
+    // Even a valid-looking ID that was never registered must not delete an unregistered file.
+    let orphan_sess = sess_dir.join("orphan.json");
+    let orphan_rev = rev_dir.join("orphan.json");
+    std::fs::write(&orphan_sess, r#"{"orphan":true}"#).unwrap();
+    std::fs::write(&orphan_rev, r#"{"orphan":true}"#).unwrap();
+    smcp.remove_session("orphan");
+    rmcp.remove_session("orphan");
+    assert!(orphan_sess.exists());
+    assert!(orphan_rev.exists());
+
+    // Hub::kill and Hub::delete reject unknown/traversal IDs before touching any gateway tickets.
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), Default::default());
+    assert!(hub.kill("../victim").is_err());
+    assert!(hub.delete("../victim").is_err());
+    assert!(victim.exists());
+}
+
+#[test]
+fn create_rejects_computer_use_for_non_chat_tools() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), Default::default());
+    let cwd = dir.path().display().to_string();
+    for (tool, mode) in [("shell", None), ("files", None), ("claude", Some(SessionMode::Terminal))] {
+        let err = hub
+            .create(CreateParams {
+                tool: tool.into(),
+                cwd: cwd.clone(),
+                mode,
+                computer_use: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("操作电脑仅支持 AI 工具的聊天模式"), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn switch_account_keeps_same_session_and_prepares_handoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("yi-base");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home.clone()));
+    let hub = Hub::with_accounts(crate::store::Store::open_memory().unwrap(), Default::default(), accounts.clone());
+
+    // Codex (Isolated): two OAuth accounts; switching preserves external_id & copies rollout jsonl
+    let dir_a = tmp.path().join("codex-a");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::write(&dir_a.join("auth.json"), r#"{"tokens":{"access_token":"tok-a"}}"#).unwrap();
+    let acc_a = accounts.save_oauth_from_dir(ToolKind::Codex, None, Some("Codex A"), Some(&dir_a), None, true).unwrap();
+
+    let dir_b = tmp.path().join("codex-b");
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(&dir_b.join("auth.json"), r#"{"tokens":{"access_token":"tok-b"}}"#).unwrap();
+    let acc_b = accounts.save_oauth_from_dir(ToolKind::Codex, None, Some("Codex B"), Some(&dir_b), None, false).unwrap();
+
+    let mut rx_codex = live(&hub, "s-codex", SessionMode::Structured, SessionStatus::Idle, 0);
+    {
+        let rt = hub.get("s-codex").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Codex;
+        i.external_id = Some("thread-123".into());
+        i.account_id = Some(acc_a.id.clone());
+        i.account_label = Some(acc_a.label.clone());
+    }
+    let rollout_src = accounts.profile_home(ToolKind::Codex, &acc_a.id).join("sessions/2026/11/15/rollout-thread-123.jsonl");
+    std::fs::create_dir_all(rollout_src.parent().unwrap()).unwrap();
+    std::fs::write(&rollout_src, "{\"id\":\"thread-123\"}\n").unwrap();
+
+    let updated = hub.switch_session_account("s-codex", &acc_b.id, Some("manual"), false).unwrap();
+    assert_eq!(updated.id, "s-codex");
+    assert_eq!(updated.account_id.as_deref(), Some(acc_b.id.as_str()));
+    assert_eq!(updated.external_id.as_deref(), Some("thread-123"));
+    assert!(accounts.profile_home(ToolKind::Codex, &acc_b.id).join("sessions/2026/11/15/rollout-thread-123.jsonl").exists());
+    assert!(matches!(rx_codex.try_recv(), Ok(AdapterCmd::Kill)));
+    let evs = hub.backlog("s-codex", 0).unwrap();
+    assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AccountSwitched { context_carried, to_label, .. } if context_carried == "native_resume" && to_label == "Codex B")));
+
+    // HostActive OAuth -> Isolated API Key on Antigravity: clears external_id, injects handoff cleanly without polluting UserMessage
+    let agy_snap_a = crate::accounts::SnapshotBundle {
+        files: [("~/.gemini/antigravity-cli/antigravity-oauth-token".into(), "{\"token\":\"t1\"}".into())].into_iter().collect(),
+        ..Default::default()
+    };
+    let agy_oauth = accounts.save_oauth_from_dir(ToolKind::Antigravity, None, Some("Google A"), None, Some(agy_snap_a), true).unwrap();
+    let agy_key = accounts.save(crate::accounts::SaveAccountRequest {
+        tool: ToolKind::Antigravity,
+        id: None,
+        label: Some("Gemini Key".into()),
+        auth_kind: Some(AccountAuthKind::ApiKey),
+        allow_auto_failover: None,
+        priority: None,
+        api_config: Some(ApiKeyConfig { api_key: "AIzaTestKey".into(), ..Default::default() }),
+        verified_identity: None,
+        activate: false,
+    }).unwrap();
+    assert!(!agy_key.allow_auto_failover);
+
+    let mut rx_agy = live(&hub, "s-agy", SessionMode::Structured, SessionStatus::Idle, 0);
+    {
+        let rt = hub.get("s-agy").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Antigravity;
+        i.external_id = Some("conv-old".into());
+        i.account_id = Some(agy_oauth.id.clone());
+        i.account_label = Some(agy_oauth.label.clone());
+    }
+    hub.emit("s-agy", 0, EventBody::UserMessage { text: "fix login bug".into(), images: vec![], origin: None });
+    hub.emit("s-agy", 0, EventBody::AssistantText { id: "a1".into(), text: "I inspected auth.rs and found the issue.".into() });
+    hub.emit("s-agy", 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    let updated_agy = hub.switch_session_account("s-agy", &agy_key.id, Some("manual"), false).unwrap();
+    assert_eq!(updated_agy.external_id, None);
+    assert_eq!(updated_agy.account_id.as_deref(), Some(agy_key.id.as_str()));
+    assert!(matches!(rx_agy.try_recv(), Ok(AdapterCmd::Kill)));
+    // Next prompt on the switched session (with a fresh running adapter channel attached for test)
+    let (tx_new, mut rx_new) = mpsc::unbounded_channel();
+    {
+        let rt = hub.get("s-agy").unwrap();
+        let resolved = accounts.resolve(ToolKind::Antigravity, Some(&agy_key.id));
+        let expected = hub.session_launch_fingerprint(&hub.settings.read().unwrap(), &updated_agy, false, resolved.as_ref());
+        rt.proc.lock().unwrap().mcp_fingerprint = expected;
+        rt.proc.lock().unwrap().cmd = Some(tx_new);
+    }
+    hub.send("s-agy", "continue fixing auth.rs", vec![], false, None).unwrap();
+    let sent_prompt = match rx_new.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send prompt, got {other:?}"),
+    };
+    assert!(sent_prompt.contains("<yi-account-handoff>"), "{sent_prompt}");
+    assert!(sent_prompt.contains("fix login bug"), "{sent_prompt}");
+    assert!(sent_prompt.ends_with("continue fixing auth.rs"), "{sent_prompt}");
+    let agy_evs = hub.backlog("s-agy", 0).unwrap();
+    let last_user = agy_evs.iter().rev().find_map(|e| match &e.body {
+        EventBody::UserMessage { text, .. } => Some(text.as_str()),
+        _ => None,
+    }).unwrap();
+    assert_eq!(last_user, "continue fixing auth.rs");
+
+    // Terminal-mode running session: switching account is allowed and retires the old terminal process
+    let mut rx_term = live(&hub, "s-term", SessionMode::Terminal, SessionStatus::Running, 0);
+    {
+        let rt = hub.get("s-term").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Cursor;
+    }
+    let cursor_key = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            tool: ToolKind::Cursor,
+            label: Some("Cursor Key".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            api_config: Some(ApiKeyConfig {
+                api_key: "crsr_test_key".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let switched_term = hub
+        .switch_session_account("s-term", &cursor_key.id, Some("manual"), false)
+        .unwrap();
+    assert_eq!(switched_term.account_id.as_deref(), Some(cursor_key.id.as_str()));
+    assert_eq!(switched_term.status, SessionStatus::Exited);
+    assert!(matches!(rx_term.try_recv(), Ok(AdapterCmd::Kill)));
+}
+
+#[tokio::test]
+async fn rate_limit_auto_failover_respects_policy_and_resets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("yi-base");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    let hub = Hub::with_accounts(crate::store::Store::open_memory().unwrap(), Default::default(), accounts.clone());
+
+    let dir1 = tmp.path().join("c1");
+    let dir2 = tmp.path().join("c2");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::write(&dir1.join(".credentials.json"), "{}").unwrap();
+    std::fs::write(&dir2.join(".credentials.json"), "{}").unwrap();
+    let oauth_a = accounts.save_oauth_from_dir(ToolKind::Claude, None, Some("Claude A"), Some(&dir1), None, true).unwrap();
+    let _api_no_failover = accounts.save(crate::accounts::SaveAccountRequest {
+        tool: ToolKind::Claude,
+        id: None,
+        label: Some("Anthropic API Key".into()),
+        auth_kind: Some(AccountAuthKind::ApiKey),
+        allow_auto_failover: None, // defaults false
+        priority: Some(100),
+        api_config: Some(ApiKeyConfig { api_key: "sk-ant-test".into(), ..Default::default() }),
+        verified_identity: None,
+        activate: false,
+    }).unwrap();
+    let oauth_b = accounts.save_oauth_from_dir(ToolKind::Claude, None, Some("Claude B"), Some(&dir2), None, false).unwrap();
+
+    let mut rx = live(&hub, "s-failover", SessionMode::Structured, SessionStatus::Running, 0);
+    {
+        let rt = hub.get("s-failover").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.account_id = Some(oauth_a.id.clone());
+        i.account_label = Some(oauth_a.label.clone());
+    }
+    // Simulate Turn 1 hit limit -> pending_failover skips API Key (allow_auto_failover=false) and picks Claude B
+    hub.limit_hit("s-failover", 0, None, Some("five_hour".into()));
+    let rt = hub.get("s-failover").unwrap();
+    let picked = rt.turn.lock().unwrap().pending_failover.as_ref().map(|(id, _, _)| id.clone());
+    assert_eq!(picked.as_deref(), Some(oauth_b.id.as_str()));
+
+    // Completing TurnEnd triggers after_turn which switches account in place; mock next channel to capture failover continue
+    // First call after_turn manually right after TurnEnd (before killing old process, set up live idle -> switch retires rx, then send needs launch/mock)
+    // Here `switch_session_account` kills `rx`, and `send` will attempt to spawn claude if `cmd` is None; verify switch happened even without spawning binary
+    hub.emit("s-failover", 0, EventBody::TurnEnd { stop_reason: None, model: None });
+    hub.after_turn("s-failover", 0, None);
+    assert_eq!(hub.info("s-failover").unwrap().account_id.as_deref(), Some(oauth_b.id.as_str()));
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Kill)));
+    // Original account should be marked Limited
+    let summary = accounts.list(Some(ToolKind::Claude), &HashMap::new(), &|_, _| None, false);
+    assert_eq!(summary[0].accounts.iter().find(|a| a.id == oauth_a.id).unwrap().state, AccountState::Limited);
+
+    // A clean turn on oauth_b clears failover_tried and Limited state on current account
+    accounts.set_runtime_state(ToolKind::Claude, &oauth_b.id, AccountState::Limited, Some("transient".into()));
+    rt.turn.lock().unwrap().failover_tried.push(oauth_a.id.clone());
+    hub.emit("s-failover", 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    hub.after_turn("s-failover", 0, Some("end_turn"));
+    assert!(rt.turn.lock().unwrap().failover_tried.is_empty());
+    let summary2 = accounts.list(Some(ToolKind::Claude), &HashMap::new(), &|_, _| None, false);
+    assert_eq!(summary2[0].accounts.iter().find(|a| a.id == oauth_b.id).unwrap().state, AccountState::Ready);
+}
+
+#[tokio::test]
+async fn switch_account_auto_continue_and_cancel_reason() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().join("yi-base");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    accounts.set_policy(ToolKind::Claude, false).unwrap();
+
+    let mut settings = DaemonSettings {
+        ui_lang: Some("zh".into()),
+        ..Default::default()
+    };
+    settings.tools.insert(
+        "claude".into(),
+        yi_proto::ToolOverride {
+            command: tmp.path().join("no-such-claude").display().to_string(),
+            ..Default::default()
+        },
+    );
+    let hub = Hub::with_accounts(crate::store::Store::open_memory().unwrap(), settings, accounts.clone());
+
+    let dir1 = tmp.path().join("c1");
+    let dir2 = tmp.path().join("c2");
+    std::fs::create_dir_all(&dir1).unwrap();
+    std::fs::create_dir_all(&dir2).unwrap();
+    std::fs::write(dir1.join(".credentials.json"), "{}").unwrap();
+    std::fs::write(dir2.join(".credentials.json"), "{}").unwrap();
+    let acc_a = accounts
+        .save_oauth_from_dir(ToolKind::Claude, None, Some("Claude A"), Some(&dir1), None, true)
+        .unwrap();
+    let acc_b = accounts
+        .save_oauth_from_dir(ToolKind::Claude, None, Some("Claude B"), Some(&dir2), None, false)
+        .unwrap();
+
+    let _rx1 = live(&hub, "s-switch-1", SessionMode::Structured, SessionStatus::Running, 0);
+    {
+        let rt = hub.get("s-switch-1").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = tmp.path().display().to_string();
+        i.account_id = Some(acc_a.id.clone());
+        i.account_label = Some(acc_a.label.clone());
+    }
+    let resets = now_ms() + 3_600_000;
+    let em1 = Emitter { hub: hub.clone(), sid: "s-switch-1".into(), gen: 0 };
+    em1.event(crate::adapters::limit_hit(Some(resets), Some("five_hour".into())));
+    em1.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    assert!(hub.info("s-switch-1").unwrap().auto_resume.is_some());
+
+    // Clicking the already-active account must neither cancel auto_resume nor send a prompt
+    let same = hub.switch_session_account_async("s-switch-1", &acc_a.id, true).await.unwrap();
+    assert!(same.auto_resume.is_some());
+    assert!(!hub.backlog("s-switch-1", 0).unwrap().iter().any(|e| matches!(e.body, EventBody::UserMessage { .. })));
+
+    // Switching without auto_continue cancels auto_resume with "account_switched" (never "manual") and sends no prompt
+    let manual = hub.switch_session_account_async("s-switch-1", &acc_b.id, false).await.unwrap();
+    assert_eq!(manual.account_id.as_deref(), Some(acc_b.id.as_str()));
+    assert!(manual.auto_resume.is_none());
+    assert_eq!(limit_phases(&hub, "s-switch-1"), ["hit", "scheduled", "cancelled:account_switched"]);
+    assert!(!hub.backlog("s-switch-1", 0).unwrap().iter().any(|e| matches!(e.body, EventBody::UserMessage { .. })));
+
+    // Switching from LimitDock with auto_continue=true cancels auto_resume and emits the continue UserMessage
+    let _rx2 = live(&hub, "s-switch-2", SessionMode::Structured, SessionStatus::Running, 0);
+    {
+        let rt = hub.get("s-switch-2").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = tmp.path().display().to_string();
+        i.account_id = Some(acc_b.id.clone());
+        i.account_label = Some(acc_b.label.clone());
+    }
+    let em2 = Emitter { hub: hub.clone(), sid: "s-switch-2".into(), gen: 0 };
+    em2.event(crate::adapters::limit_hit(Some(resets), Some("five_hour".into())));
+    em2.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    assert!(hub.info("s-switch-2").unwrap().auto_resume.is_some());
+
+    let switched = hub.switch_session_account_async("s-switch-2", &acc_a.id, true).await.unwrap();
+    assert_eq!(switched.account_id.as_deref(), Some(acc_a.id.as_str()));
+    assert!(switched.auto_resume.is_none());
+    assert_eq!(limit_phases(&hub, "s-switch-2"), ["hit", "scheduled", "cancelled:account_switched"]);
+
+    let evs = hub.backlog("s-switch-2", 0).unwrap();
+    let switched_idx = evs
+        .iter()
+        .position(|e| matches!(&e.body, EventBody::AccountSwitched { to_id, reason, .. } if to_id == &acc_a.id && reason == "manual"))
+        .expect("expected AccountSwitched event");
+    let user_idx = evs
+        .iter()
+        .position(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == SWITCH_CONTINUE_ZH))
+        .expect("expected continue UserMessage");
+    assert!(user_idx > switched_idx);
+
+    // Also check English continue wording
+    hub.settings.write().unwrap().ui_lang = Some("en".into());
+    assert_eq!(hub.manual_switch_continue_text(&switched), SWITCH_CONTINUE_EN);
+}
+
+#[tokio::test]
+async fn watch_active_holds_deferred_restart_and_release_until_wakeup_settles() {
+    let (hub, em, mut rx) = test_emitter();
+    let rt = hub.get("s").unwrap();
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Antigravity;
+        i.external_id = Some("ext-1".into());
+    }
+    rt.proc.lock().unwrap().restart_pending = true;
+    rt.turn.lock().unwrap().pending_handoff = Some(
+        "<yi-account-handoff>\nold digest\n</yi-account-handoff>".into(),
+    );
+
+    let task = BackgroundTask {
+        id: "ext-1/task-1".into(),
+        kind: "local_bash".into(),
+        description: "Run E2E".into(),
+        started_at: 1,
+        output_file: None,
+        unstoppable: true,
+    };
+    em.background_tasks(vec![task]);
+    em.watch_active(true);
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+    assert!(rt.proc.lock().unwrap().restart_pending, "after_turn must hold restart while task/watch active");
+    assert!(rx.try_recv().is_err(), "adapter must not be killed yet");
+
+    // Task ends -> background_tasks becomes empty, but watch_active is still true waiting for parent wakeup!
+    em.background_tasks(vec![]);
+    tokio::task::yield_now().await;
+    assert!(rt.proc.lock().unwrap().restart_pending, "empty background_tasks must NOT restart while watch_active is true");
+    assert!(rx.try_recv().is_err(), "adapter must survive to run its reactive wakeup turn");
+    assert!(!Hub::releasable(&rt, &hub.info("s").unwrap(), false), "watch_active session must not be releasable");
+    assert!(hub.has_running_host_session(ToolKind::Antigravity), "watch_active session must block host account probes");
+
+    // Wakeup turn runs and emits fresh reply, then watch finishes and TurnEnd settles
+    em.status(SessionStatus::Running, None);
+    em.event(EventBody::AssistantText { id: "wake-1".into(), text: "Wakeup handled failure".into() });
+    em.watch_active(false);
+    assert!(rt.proc.lock().unwrap().restart_pending, "watch_active(false) while Running waits for TurnEnd");
+    // Clear external_id as a Level-2 account switch does so relaunch refreshes the account handoff digest
+    rt.info.lock().unwrap().external_id = None;
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    assert!(!rt.proc.lock().unwrap().restart_pending, "after_turn must consume restart_pending once wakeup finishes");
+    let handoff = test_pending_handoff(&hub, "s").unwrap();
+    assert!(handoff.contains("Wakeup handled failure"), "deferred relaunch must refresh account handoff digest: {handoff}");
+}
+
+#[test]
+fn account_switch_defers_while_idle_with_background_tasks_or_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        dir.path().to_path_buf(),
+        dir.path().to_path_buf(),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts.clone());
+    let acc_b = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            tool: ToolKind::Antigravity,
+            id: None,
+            label: Some("Backup".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: Some(true),
+            priority: Some(1),
+            api_config: Some(ApiKeyConfig { api_key: "k".into(), ..Default::default() }),
+            verified_identity: None,
+            activate: false,
+        })
+        .unwrap();
+    let stored_b = accounts.get_stored(ToolKind::Antigravity, &acc_b.id).unwrap();
+
+    let mut rx = live(&hub, "s-bg", SessionMode::Structured, SessionStatus::Idle, 0);
+    let rt = hub.get("s-bg").unwrap();
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Antigravity;
+        i.external_id = Some("ext-bg".into());
+        i.background_tasks = vec![BackgroundTask {
+            id: "ext-bg/task-1".into(),
+            kind: "local_bash".into(),
+            description: "Build".into(),
+            started_at: 1,
+            output_file: None,
+            unstoppable: true,
+        }];
+    }
+    hub.apply_account_switch(&rt, &stored_b, "host_switched", true, true);
+    assert!(rx.try_recv().is_err(), "idle session with running background task must NOT be killed");
+    assert!(rt.proc.lock().unwrap().restart_pending, "account switch must defer via restart_pending");
+    assert_eq!(hub.info("s-bg").unwrap().background_tasks.len(), 1, "background_tasks must stay intact");
+
+    // Same when background_tasks just emptied but watch_active is still true waiting for wakeup
+    let mut rx2 = live(&hub, "s-watch", SessionMode::Structured, SessionStatus::Idle, 0);
+    let rt2 = hub.get("s-watch").unwrap();
+    {
+        let mut i = rt2.info.lock().unwrap();
+        i.tool = ToolKind::Antigravity;
+        i.external_id = Some("ext-watch".into());
+    }
+    rt2.watch_active.store(true, std::sync::atomic::Ordering::Relaxed);
+    hub.apply_account_switch(&rt2, &stored_b, "host_switched", true, true);
+    assert!(rx2.try_recv().is_err(), "idle session with active wakeup watch must NOT be killed");
+    assert!(rt2.proc.lock().unwrap().restart_pending, "account switch must defer while watch_active");
+}
+
+#[test]
+fn launch_if_stopped_preserves_existing_process_when_resume_races_deliver() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let mut rx = live(&hub, "s-race", SessionMode::Structured, SessionStatus::Starting, 1);
+    let rt = hub.get("s-race").unwrap();
+    let spec = StartSpec {
+        tool: ToolKind::Antigravity,
+        mode: SessionMode::Structured,
+        cwd: std::env::temp_dir(),
+        resume: Some("ext-race".into()),
+        replay: false,
+        replay_skip: 0,
+        permission_mode: "default".into(),
+        model: None,
+        model_config_options: vec![],
+        effort: None,
+        program: PathBuf::from("agy"),
+        command: None,
+        extra_args: vec![],
+        cols: 120,
+        rows: 32,
+        tmux: None,
+        session_id: None,
+        mcp_servers: vec![],
+        mcp_fingerprint: String::new(),
+        allow_mcp: vec![],
+        system_prompt: None,
+        system_notice: false,
+        memory_prompt: None,
+        memory_notice: false,
+        env: Default::default(),
+        env_unset: vec![],
+        account_id: None,
+        data_dir: None,
+        auth_method: None,
+        account_handoff: None,
+        fork_session: false,
+        fork_fallback_handoff: None,
+        read_only_review: false,
+    };
+    let before_gen = rt.proc.lock().unwrap().generation;
+    let returned_tx = hub.launch_if_stopped(&rt, spec).unwrap();
+    assert_eq!(rt.proc.lock().unwrap().generation, before_gen, "must not bump generation when a process is already running");
+    returned_tx.send(AdapterCmd::Send(Prompt { text: "继续".into(), images: vec![] })).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "继续"));
+}
+
+#[tokio::test]
+async fn clear_resets_pending_handoff_and_failover_state() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let rx = live(&hub, "s-clear", SessionMode::Structured, SessionStatus::Idle, 1);
+    let rt = hub.get("s-clear").unwrap();
+    rt.turn.lock().unwrap().pending_handoff = Some("<yi-account-handoff>\nstale summary\n</yi-account-handoff>".into());
+    rt.turn.lock().unwrap().pending_failover = Some(("acc-2".into(), None, None));
+    rt.turn.lock().unwrap().failover_tried.push("acc-1".into());
+    rt.turn.lock().unwrap().limit_probing = true;
+
+    drop(rx);
+    hub.clear("s-clear").await.unwrap();
+
+    assert!(rt.turn.lock().unwrap().pending_handoff.is_none());
+    assert!(rt.turn.lock().unwrap().pending_failover.is_none());
+    assert!(rt.turn.lock().unwrap().failover_tried.is_empty());
+    assert!(!rt.turn.lock().unwrap().limit_probing);
+
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    rt.proc.lock().unwrap().cmd = Some(tx2);
+    rt.info.lock().unwrap().status = SessionStatus::Idle;
+    hub.send("s-clear", "fresh prompt", vec![], false, None).unwrap();
+    assert!(matches!(rx2.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "fresh prompt"));
+}
+
+#[tokio::test]
+async fn turn_checkpoints_capture_diff_and_cleanup() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    run(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("app.txt"), "v0\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+    let cwd = repo.to_string_lossy().to_string();
+
+    let sid = "00000000-0000-0000-0000-000000000001";
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let mut rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid).unwrap().info.lock().unwrap().cwd = cwd.clone();
+
+    // Turn with no file changes should not record a checkpoint or leave refs behind
+    hub.send(sid, "Read-only question", vec![], false, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(_))));
+    hub.emit(sid, 0, EventBody::AssistantText { id: "a0".into(), text: "Just answering".into() });
+    hub.emit(sid, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    assert!(hub.info(sid).unwrap().checkpoints.is_empty());
+
+    // Turn 1: edits app.txt -> v1
+    hub.send(sid, "First edit", vec![], false, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(_))));
+    std::fs::write(repo.join("app.txt"), "v1\n").unwrap();
+    hub.emit(sid, 0, EventBody::AssistantText { id: "a1".into(), text: "Updated to v1".into() });
+    hub.emit(sid, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    // Turn 2: edits app.txt -> v2 and adds extra.txt
+    hub.send(sid, "Second edit", vec![], false, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(_))));
+    std::fs::write(repo.join("app.txt"), "v2\n").unwrap();
+    std::fs::write(repo.join("extra.txt"), "new file\n").unwrap();
+    hub.emit(sid, 0, EventBody::AssistantText { id: "a2".into(), text: "Updated to v2".into() });
+    hub.emit(sid, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    let info = hub.info(sid).unwrap();
+    assert_eq!(info.checkpoints.len(), 2);
+    assert_eq!(info.checkpoints[0].turn, 1);
+    assert_eq!(info.checkpoints[0].files_changed, 1);
+    assert!(info.checkpoints[0].end_ref.is_some());
+    assert_eq!(info.checkpoints[1].turn, 2);
+    assert_eq!(info.checkpoints[1].files_changed, 2);
+    assert!(info.checkpoints[1].end_ref.is_some());
+
+    // Turn 2 diff only sees Turn 2's changes (v1 -> v2 + extra.txt)
+    let c2 = &info.checkpoints[1];
+    let diff = crate::gitops::ref_diff(&cwd, &c2.base_ref, c2.end_ref.as_deref().unwrap(), true, None).unwrap();
+    assert_eq!(diff["files"].as_array().unwrap().len(), 2);
+
+    // /clear removes all checkpoints and hidden refs
+    drop(rx);
+    hub.clear(sid).await.unwrap();
+    assert!(hub.info(sid).unwrap().checkpoints.is_empty());
+    let out = std::process::Command::new("git")
+        .args(["for-each-ref", "refs/yi/checkpoints/"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).trim().is_empty());
+}
+
+#[tokio::test]
+async fn side_chat_inherits_parent_context_and_cascades_delete() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let dir = tempfile::tempdir().unwrap();
+    let cwd = dir.path().display().to_string();
+
+    // Reject invalid side chat configurations (missing parent, non-chat tool, nested side chat)
+    assert!(hub
+        .create(CreateParams {
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            side_chat: true,
+            ..Default::default()
+        })
+        .is_err());
+    assert!(hub
+        .create(CreateParams {
+            tool: "files".into(),
+            cwd: cwd.clone(),
+            parent_id: Some("p".into()),
+            side_chat: true,
+            ..Default::default()
+        })
+        .is_err());
+
+    // Set up a running parent session with conversation history
+    let _parent_rx = live(&hub, "parent", SessionMode::Structured, SessionStatus::Running, 1);
+    {
+        let rt = hub.get("parent").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.cwd = cwd.clone();
+        info.title = "Refactor queue persistence".into();
+        hub.store.save_session(&info).unwrap();
+    }
+    hub.emit("parent", 0, EventBody::UserMessage { text: "Persist session queue in SQLite".into(), images: vec![], origin: None });
+    hub.emit("parent", 0, EventBody::AssistantText { id: "a1".into(), text: "Updated store.rs with queues table".into() });
+
+    // Digest includes parent title, status, and recent events
+    let digest = hub.side_context_digest("parent");
+    assert!(digest.starts_with("<yi-side-context>") && digest.ends_with("</yi-side-context>"), "{digest}");
+    assert!(digest.contains("Refactor queue persistence"), "{digest}");
+    assert!(digest.contains("Persist session queue in SQLite"), "{digest}");
+    assert!(digest.contains("Updated store.rs with queues table"), "{digest}");
+
+    // Seed a child side chat, inject side context, and verify deliver() sends context to adapter without polluting UserMessage
+    let mut side_rx = live(&hub, "side-1", SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get("side-1").unwrap();
+        {
+            let mut info = rt.info.lock().unwrap();
+            info.cwd = cwd.clone();
+            info.parent_id = Some("parent".into());
+            info.side_chat = true;
+            hub.store.save_session(&info).unwrap();
+        }
+        rt.turn.lock().unwrap().pending_handoff = Some(digest);
+    }
+
+    // Reject nesting a side chat inside another side chat
+    assert!(hub
+        .create(CreateParams {
+            tool: "claude".into(),
+            cwd: cwd.clone(),
+            parent_id: Some("side-1".into()),
+            side_chat: true,
+            ..Default::default()
+        })
+        .is_err());
+
+    hub.send("side-1", "Why does deliver() split locks?", vec![], false, None).unwrap();
+    let sent = match side_rx.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("unexpected adapter cmd: {other:?}"),
+    };
+    assert!(sent.contains("<yi-side-context>"), "{sent}");
+    assert!(sent.ends_with("Why does deliver() split locks?"), "{sent}");
+
+    // Stored UserMessage stays clean and no checkpoints are recorded for side chats
+    let evs = hub.backlog("side-1", 0).unwrap();
+    let user_text = evs.iter().find_map(|e| match &e.body {
+        EventBody::UserMessage { text, .. } => Some(text.as_str()),
+        _ => None,
+    });
+    assert_eq!(user_text, Some("Why does deliver() split locks?"));
+    assert!(hub.info("side-1").unwrap().checkpoints.is_empty());
+
+    // Deleting parent cascades to side chats
+    hub.delete("parent").unwrap();
+    assert!(hub.info("side-1").is_err());
+}
+
+#[tokio::test]
+async fn side_chat_digest_captures_live_deltas_and_budget_prioritizes_first_and_latest() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _parent_rx = live(&hub, "parent", SessionMode::Structured, SessionStatus::Running, 1);
+
+    // Emit first goal + many bulky middle messages (>16k chars) + latest Q&A + live streaming delta
+    hub.emit("parent", 0, EventBody::UserMessage {
+        text: "ORIGINAL_GOAL_TOKEN: migrate billing API to v2".into(),
+        images: vec![],
+        origin: None,
+    });
+    for i in 1..=12 {
+        let filler = format!("MIDDLE_BLOCK_{i:02} {}", "x".repeat(1600));
+        hub.emit("parent", 0, EventBody::AssistantText {
+            id: format!("mid-{i}"),
+            text: filler,
+        });
+    }
+    hub.emit("parent", 0, EventBody::UserMessage {
+        text: "LATEST_USER_TOKEN: check invoice retries".into(),
+        images: vec![],
+        origin: None,
+    });
+    hub.emit("parent", 0, EventBody::AssistantText {
+        id: "last-a".into(),
+        text: "LATEST_ASSISTANT_TOKEN: updated invoices.ts".into(),
+    });
+    hub.emit("parent", 0, EventBody::AssistantDelta {
+        id: "stream-1".into(),
+        delta: "STREAMING_NOW: running billing ".into(),
+    });
+    hub.emit("parent", 0, EventBody::AssistantDelta {
+        id: "stream-1".into(),
+        delta: "test suite...".into(),
+    });
+
+    let digest = hub.side_context_digest("parent");
+    assert!(digest.contains("do NOT continue, finish, or redo the main conversation's task"), "{digest}");
+    assert!(digest.contains("ORIGINAL_GOAL_TOKEN"), "must retain first user goal");
+    assert!(digest.contains("LATEST_USER_TOKEN"), "must retain latest user message");
+    assert!(digest.contains("LATEST_ASSISTANT_TOKEN"), "must retain latest assistant reply");
+    assert!(digest.contains("STREAMING_NOW: running billing test suite..."), "must include live streaming output");
+    assert!(digest.contains("Latest omitted seqs:"), "must report omitted seqs for on-demand recovery");
+    assert!(digest.contains("session_read"), "must guide model to yi_session session_read");
+
+    // Finalizing stream-1 clears it from live_text_snapshot
+    hub.emit("parent", 0, EventBody::AssistantText {
+        id: "stream-1".into(),
+        text: "Final test output".into(),
+    });
+    assert!(hub.live_text_snapshot("parent").is_empty());
+}
+
+#[tokio::test]
+async fn side_chat_native_fork_eligibility_and_session_mcp_family_isolation() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _parent_rx = live(&hub, "parent", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _side_rx = live(&hub, "side-1", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _other_rx = live(&hub, "unrelated", SessionMode::Structured, SessionStatus::Idle, 1);
+
+    {
+        let prt = hub.get("parent").unwrap();
+        let mut pinfo = prt.info.lock().unwrap();
+        pinfo.tool = ToolKind::Claude;
+        pinfo.title = "Main billing work".into();
+        pinfo.external_id = Some("claude-parent-uuid".into());
+        pinfo.account_id = Some("acc-1".into());
+        hub.store.save_session(&pinfo).unwrap();
+
+        let srt = hub.get("side-1").unwrap();
+        let mut sinfo = srt.info.lock().unwrap();
+        sinfo.tool = ToolKind::Claude;
+        sinfo.title = "Side question".into();
+        sinfo.parent_id = Some("parent".into());
+        sinfo.side_chat = true;
+        sinfo.external_id = None;
+        sinfo.account_id = Some("acc-1".into());
+        hub.store.save_session(&sinfo).unwrap();
+    }
+
+    // Eligible when parent is idle, same tool/account, and has external_id
+    let side_info = hub.info("side-1").unwrap();
+    assert_eq!(
+        hub.can_native_fork_side(&side_info),
+        Some(("parent".into(), "claude-parent-uuid".into()))
+    );
+    // Once the side chat has its own external_id, it resumes itself instead of forking again
+    let mut already_started = side_info.clone();
+    already_started.external_id = Some("side-own-uuid".into());
+    assert!(hub.can_native_fork_side(&already_started).is_none());
+
+    // Ineligible when parent is running
+    {
+        let prt = hub.get("parent").unwrap();
+        prt.info.lock().unwrap().status = SessionStatus::Running;
+    }
+    assert!(hub.can_native_fork_side(&side_info).is_none());
+
+    // Ineligible across tools or accounts even when parent is idle again
+    {
+        let prt = hub.get("parent").unwrap();
+        prt.info.lock().unwrap().status = SessionStatus::Idle;
+    }
+    let mut cross_tool = side_info.clone();
+    cross_tool.tool = ToolKind::Codex;
+    assert!(hub.can_native_fork_side(&cross_tool).is_none());
+    let mut diff_acc = side_info.clone();
+    diff_acc.account_id = Some("acc-2".into());
+    assert!(hub.can_native_fork_side(&diff_acc).is_none());
+
+    // Populate parent + unrelated sessions and verify yi_session MCP gateway
+    let long_reply = format!("HEAD_{}_TAIL", "a".repeat(500));
+    let seq_user = hub.emit_returning_seq("parent", 0, EventBody::UserMessage {
+        text: "Explain auth flow".into(),
+        images: vec![],
+        origin: None,
+    });
+    hub.emit("parent", 0, EventBody::ToolCall {
+        id: "tc1".into(),
+        name: "Read".into(),
+        title: "src/auth.rs".into(),
+        input: json!({}),
+        diffs: vec![],
+    });
+    let seq_reply = hub.emit_returning_seq("parent", 0, EventBody::AssistantText {
+        id: "a1".into(),
+        text: long_reply.clone(),
+    });
+    hub.emit("parent", 0, EventBody::AssistantDelta {
+        id: "live-1".into(),
+        delta: "Checking refresh token...".into(),
+    });
+    hub.emit("unrelated", 0, EventBody::UserMessage {
+        text: "TOP_SECRET_OTHER_SESSION".into(),
+        images: vec![],
+        origin: None,
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let smcp = crate::session_mcp::SessionMcp::new(tmp.path().to_path_buf());
+    smcp.ensure_session("side-1").unwrap();
+    let ticket_val: Value =
+        serde_json::from_slice(&std::fs::read(tmp.path().join("side-1.json")).unwrap()).unwrap();
+    let ticket = ticket_val["ticket"].as_str().unwrap();
+
+    // 1) Side chat defaults to reading its parent, includes liveText and hides ToolCall in messages view
+    let res = smcp
+        .mcp(
+            &hub,
+            "side-1",
+            ticket,
+            json!({"method": "tools/call", "params": {"name": "session_read", "arguments": {}}}),
+        )
+        .unwrap();
+    assert_eq!(res["isError"], false);
+    assert_eq!(res["structuredContent"]["session"]["sessionId"], "parent");
+    assert_eq!(res["structuredContent"]["session"]["liveText"], "Checking refresh token...");
+    let items = res["structuredContent"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["seq"], seq_user);
+    assert_eq!(items[1]["seq"], seq_reply);
+
+    // 2) activity view includes ToolCall
+    let act_res = smcp
+        .mcp(
+            &hub,
+            "side-1",
+            ticket,
+            json!({"method": "tools/call", "params": {"name": "session_read", "arguments": {"view": "activity"}}}),
+        )
+        .unwrap();
+    assert_eq!(act_res["structuredContent"]["items"].as_array().unwrap().len(), 3);
+
+    // 3) Single-item slice pagination by seq + textOffset
+    let slice1 = smcp
+        .mcp(
+            &hub,
+            "side-1",
+            ticket,
+            json!({"method": "tools/call", "params": {"name": "session_read", "arguments": {"seq": seq_reply, "maxCharsPerItem": 200}}}),
+        )
+        .unwrap();
+    assert_eq!(slice1["structuredContent"]["items"][0]["truncated"], true);
+    let next_off = slice1["structuredContent"]["items"][0]["nextTextOffset"].as_u64().unwrap();
+    assert_eq!(next_off, 200);
+    let slice2 = smcp
+        .mcp(
+            &hub,
+            "side-1",
+            ticket,
+            json!({"method": "tools/call", "params": {"name": "session_read", "arguments": {"seq": seq_reply, "textOffset": next_off, "maxCharsPerItem": 400}}}),
+        )
+        .unwrap();
+    assert_eq!(slice2["structuredContent"]["items"][0]["truncated"], false);
+    assert!(slice2["structuredContent"]["items"][0]["text"].as_str().unwrap().ends_with("_TAIL"));
+
+    // 4) Unrelated session is strictly refused
+    let denied = smcp
+        .mcp(
+            &hub,
+            "side-1",
+            ticket,
+            json!({"method": "tools/call", "params": {"name": "session_read", "arguments": {"sessionId": "unrelated"}}}),
+        )
+        .unwrap();
+    assert_eq!(denied["isError"], true);
+    assert!(!denied["content"][0]["text"].as_str().unwrap().contains("TOP_SECRET"));
+
+    // 5) session_list_related returns parent + side-1, excluding unrelated
+    let rel = smcp
+        .mcp(
+            &hub,
+            "side-1",
+            ticket,
+            json!({"method": "tools/call", "params": {"name": "session_list_related", "arguments": {}}}),
+        )
+        .unwrap();
+    let rel_ids: Vec<&str> = rel["structuredContent"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["sessionId"].as_str())
+        .collect();
+    assert_eq!(rel_ids, vec!["parent", "side-1"]);
+}
+
+#[test]
+fn session_read_grants_open_only_user_granted_sessions() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _a = live(&hub, "caller", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _s = live(&hub, "caller-side", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _t = live(&hub, "target", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _ts = live(&hub, "target-side", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _o = live(&hub, "other", SessionMode::Structured, SessionStatus::Idle, 1);
+    for (kid, parent) in [("caller-side", "caller"), ("target-side", "target")] {
+        let rt = hub.get(kid).unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.parent_id = Some(parent.into());
+        info.side_chat = true;
+        hub.store.save_session(&info).unwrap();
+    }
+    hub.emit("target", 0, EventBody::UserMessage { text: "Plan the DB migration".into(), images: vec![], origin: None });
+    hub.emit("target", 0, EventBody::AssistantText { id: "a1".into(), text: "MIGRATION_PLAN_V2".into() });
+    hub.emit("other", 0, EventBody::UserMessage { text: "TOP_SECRET_OTHER".into(), images: vec![], origin: None });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let smcp = crate::session_mcp::SessionMcp::new(tmp.path().to_path_buf());
+    let ticket_of = |sid: &str| {
+        smcp.ensure_session(sid).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(tmp.path().join(format!("{sid}.json"))).unwrap()).unwrap();
+        v["ticket"].as_str().unwrap().to_string()
+    };
+    let read = |sid: &str, target: &str| {
+        smcp.mcp(&hub, sid, &ticket_of(sid), json!({"method": "tools/call", "params": {"name": "session_read", "arguments": {"sessionId": target}}}))
+            .unwrap()
+    };
+
+    // Before any grant: refused
+    assert_eq!(read("caller", "target")["isError"], true);
+
+    crate::session_mcp::grant(&hub, "caller", "target").unwrap();
+    let ok = read("caller", "target");
+    assert_eq!(ok["isError"], false);
+    assert!(ok["content"][0]["text"].as_str().unwrap().contains("MIGRATION_PLAN_V2"));
+    // The grant covers the target's side chats and is inherited by the caller's side chats
+    assert_eq!(read("caller", "target-side")["isError"], false);
+    assert_eq!(read("caller-side", "target")["isError"], false);
+    // Unrelated sessions stay closed, and grants are one-way
+    let denied = read("caller", "other");
+    assert_eq!(denied["isError"], true);
+    assert!(!denied["content"][0]["text"].as_str().unwrap().contains("TOP_SECRET"));
+    assert_eq!(read("target", "caller")["isError"], true);
+
+    // Listed in session_list_related and session.readGrants
+    let rel = smcp
+        .mcp(&hub, "caller", &ticket_of("caller"), json!({"method": "tools/call", "params": {"name": "session_list_related", "arguments": {}}}))
+        .unwrap();
+    assert!(rel["structuredContent"]["sessions"].as_array().unwrap().iter().any(|r| r["sessionId"] == "target" && r["role"] == "granted"));
+    let side_grants = crate::session_mcp::list_grants(&hub, "caller-side").unwrap();
+    assert_eq!(side_grants[0]["sessionId"], "target");
+    assert_eq!(side_grants[0]["inherited"], true);
+    // Granted both directly and through the parent: both rows are listed
+    crate::session_mcp::grant(&hub, "caller-side", "target").unwrap();
+    let both = crate::session_mcp::list_grants(&hub, "caller-side").unwrap();
+    assert_eq!(both.as_array().unwrap().len(), 2);
+    crate::session_mcp::revoke(&hub, "caller-side", "target").unwrap();
+
+    // Digest carries the latest reply
+    assert!(crate::session_mcp::reference_digest(&hub, "target").unwrap().contains("MIGRATION_PLAN_V2"));
+
+    // Bot sessions can't be granted anything
+    hub.get("other").unwrap().info.lock().unwrap().bot =
+        Some(BotLink { bot_id: "b".into(), bot_name: "b".into(), role: "bot".into(), task_id: None, client_id: "c".into() });
+    assert!(crate::session_mcp::grant(&hub, "other", "target").is_err());
+
+    // Revoke, then deleting a session clears its grants
+    crate::session_mcp::revoke(&hub, "caller", "target").unwrap();
+    assert_eq!(read("caller", "target")["isError"], true);
+    crate::session_mcp::grant(&hub, "caller", "target").unwrap();
+    hub.store.delete_session("target").unwrap();
+    assert!(!hub.store.has_session_read("caller", "target").unwrap());
+}
+
+#[test]
+fn session_read_pagination_scans_past_invisible_events_in_both_directions() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _parent_rx = live(&hub, "parent", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _side_rx = live(&hub, "side-1", SessionMode::Structured, SessionStatus::Running, 1);
+    {
+        let side = hub.get("side-1").unwrap();
+        let mut info = side.info.lock().unwrap();
+        info.parent_id = Some("parent".into());
+        info.side_chat = true;
+        hub.store.save_session(&info).unwrap();
+    }
+    let seq_user = hub.emit_returning_seq("parent", 0, EventBody::UserMessage {
+        text: "First user question".into(),
+        images: vec![],
+        origin: None,
+    });
+    for i in 0..500 {
+        hub.emit("parent", 0, EventBody::ToolCall {
+            id: format!("tc-{i}"),
+            name: "Read".into(),
+            title: format!("file-{i}.rs"),
+            input: json!({}),
+            diffs: vec![],
+        });
+    }
+    let seq_reply = hub.emit_returning_seq("parent", 0, EventBody::AssistantText {
+        id: "a-end".into(),
+        text: "Final summary".into(),
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let smcp = crate::session_mcp::SessionMcp::new(tmp.path().to_path_buf());
+    smcp.ensure_session("side-1").unwrap();
+    let ticket_val: Value =
+        serde_json::from_slice(&std::fs::read(tmp.path().join("side-1.json")).unwrap()).unwrap();
+    let ticket = ticket_val["ticket"].as_str().unwrap();
+
+    // Newest-first: limit=1 gets the reply with earlierSeq + hasMore=true, then paging scans past 500 ToolCalls to seq_user
+    let p1 = smcp.mcp(&hub, "side-1", ticket, json!({
+        "method": "tools/call",
+        "params": {"name": "session_read", "arguments": {"view": "messages", "limit": 1}}
+    })).unwrap();
+    assert_eq!(p1["structuredContent"]["items"][0]["seq"], seq_reply);
+    assert_eq!(p1["structuredContent"]["hasMore"], true);
+    let earlier = p1["structuredContent"]["earlierSeq"].as_i64().unwrap();
+
+    let p2 = smcp.mcp(&hub, "side-1", ticket, json!({
+        "method": "tools/call",
+        "params": {"name": "session_read", "arguments": {"view": "messages", "beforeSeq": earlier, "limit": 1}}
+    })).unwrap();
+    assert_eq!(p2["structuredContent"]["items"][0]["seq"], seq_user);
+    assert_eq!(p2["structuredContent"]["earlierSeq"], Value::Null);
+    assert_eq!(p2["structuredContent"]["hasMore"], false);
+
+    // Oldest-first: afterSeq=0 gets seq_user with nextSeq + hasMore=true, then paging scans past 500 ToolCalls to seq_reply
+    let f1 = smcp.mcp(&hub, "side-1", ticket, json!({
+        "method": "tools/call",
+        "params": {"name": "session_read", "arguments": {"view": "messages", "afterSeq": 0, "limit": 1}}
+    })).unwrap();
+    assert_eq!(f1["structuredContent"]["items"][0]["seq"], seq_user);
+    assert_eq!(f1["structuredContent"]["hasMore"], true);
+    let next_seq = f1["structuredContent"]["nextSeq"].as_i64().unwrap();
+
+    let f2 = smcp.mcp(&hub, "side-1", ticket, json!({
+        "method": "tools/call",
+        "params": {"name": "session_read", "arguments": {"view": "messages", "afterSeq": next_seq, "limit": 1}}
+    })).unwrap();
+    assert_eq!(f2["structuredContent"]["items"][0]["seq"], seq_reply);
+    assert_eq!(f2["structuredContent"]["hasMore"], false);
+}
+
+#[tokio::test]
+async fn side_chat_excluded_from_search_and_notify_carries_parent_hints() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _parent_rx = live(&hub, "parent", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _side_rx = live(&hub, "side-1", SessionMode::Structured, SessionStatus::Running, 1);
+
+    {
+        let prt = hub.get("parent").unwrap();
+        let mut pinfo = prt.info.lock().unwrap();
+        pinfo.title = "Main session".into();
+        hub.store.save_session(&pinfo).unwrap();
+
+        let srt = hub.get("side-1").unwrap();
+        let mut sinfo = srt.info.lock().unwrap();
+        sinfo.title = "Side question".into();
+        sinfo.parent_id = Some("parent".into());
+        sinfo.side_chat = true;
+        hub.store.save_session(&sinfo).unwrap();
+    }
+
+    hub.emit(
+        "parent",
+        0,
+        EventBody::UserMessage {
+            text: "unique_needle parent hit".into(),
+            images: vec![],
+            origin: None,
+        },
+    );
+    hub.emit(
+        "side-1",
+        0,
+        EventBody::UserMessage {
+            text: "unique_needle side hidden hit".into(),
+            images: vec![],
+            origin: None,
+        },
+    );
+
+    let hits = hub.search("unique_needle", 10).unwrap();
+    let hit_ids: Vec<&str> = hits
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v["sessionId"].as_str())
+        .collect();
+    assert_eq!(hit_ids, vec!["parent"]);
+
+    let mut bus_rx = hub.bus.subscribe();
+    hub.emit(
+        "side-1",
+        0,
+        EventBody::PermissionRequest {
+            request_id: "req-1".into(),
+            tool_name: "Bash".into(),
+            title: "git grep -n openCanvas".into(),
+            input: json!({ "command": "git grep -n openCanvas" }),
+            options: vec![],
+            questions: vec![],
+        },
+    );
+    hub.emit(
+        "side-1",
+        0,
+        EventBody::TurnEnd {
+            stop_reason: Some("end_turn".into()),
+            model: None,
+        },
+    );
+
+    let mut notices = Vec::new();
+    while let Ok(msg) = bus_rx.try_recv() {
+        if msg.method == methods::EV_NOTIFY {
+            notices.push(msg.params.clone());
+        }
+    }
+    assert_eq!(notices.len(), 2);
+    assert_eq!(notices[0]["sessionId"], "side-1");
+    assert_eq!(notices[0]["kind"], "permission");
+    assert_eq!(notices[0]["parentId"], "parent");
+    assert_eq!(notices[0]["sideChat"], true);
+    assert_eq!(notices[1]["sessionId"], "side-1");
+    assert_eq!(notices[1]["kind"], "turn_end");
+    assert_eq!(notices[1]["parentId"], "parent");
+    assert_eq!(notices[1]["sideChat"], true);
+}
+
+#[tokio::test]
+async fn account_switch_preserves_session_updated_at() {
+    let tmp = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        tmp.path().join("yi-base"),
+        tmp.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts.clone());
+    let dir_a = tmp.path().join("codex-a");
+    let dir_b = tmp.path().join("codex-b");
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::write(dir_a.join("auth.json"), r#"{"tokens":{"access_token":"tok-a"}}"#).unwrap();
+    std::fs::write(dir_b.join("auth.json"), r#"{"tokens":{"access_token":"tok-b"}}"#).unwrap();
+    let acc_a = accounts.save_oauth_from_dir(ToolKind::Codex, None, Some("Codex A"), Some(&dir_a), None, true).unwrap();
+    let acc_b = accounts.save_oauth_from_dir(ToolKind::Codex, None, Some("Codex B"), Some(&dir_b), None, false).unwrap();
+
+    let _rx = live(&hub, "s-upd", SessionMode::Structured, SessionStatus::Idle, 12345);
+    {
+        let rt = hub.get("s-upd").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Codex;
+        i.account_id = Some(acc_a.id.clone());
+        i.account_label = Some(acc_a.label.clone());
+    }
+    let mut bus = hub.bus.subscribe();
+
+    // Switch twice in a row so any stale in-memory updated_at would surface on the second save/broadcast.
+    let s1 = hub.switch_session_account("s-upd", &acc_b.id, Some("manual"), false).unwrap();
+    let s2 = hub.switch_session_account("s-upd", &acc_a.id, Some("manual"), false).unwrap();
+
+    assert_eq!(s1.updated_at, 12345);
+    assert_eq!(s2.updated_at, 12345);
+    assert_eq!(hub.info("s-upd").unwrap().updated_at, 12345);
+    assert!(updates(&mut bus).iter().all(|i| i.updated_at == 12345));
+    assert_eq!(hub.store.load_sessions().unwrap().into_iter().find(|i| i.id == "s-upd").unwrap().updated_at, 12345);
+
+    let evs = hub.backlog("s-upd", 0).unwrap();
+    let sw_count = evs.iter().filter(|e| matches!(e.body, EventBody::AccountSwitched { .. })).count();
+    assert_eq!(sw_count, 2);
+}
+
+#[tokio::test]
+async fn passive_host_sync_skips_exited_timeline_and_builds_handoff_lazily() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut settings = DaemonSettings::default();
+    settings.memory.enabled = false;
+    let fake_agy = tmp.path().join("agy");
+    std::fs::write(&fake_agy, "").unwrap();
+    settings.tools.insert(
+        "antigravity".into(),
+        yi_proto::ToolOverride {
+            command: fake_agy.display().to_string(),
+            ..Default::default()
+        },
+    );
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        tmp.path().join("yi-base"),
+        tmp.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), settings, accounts.clone());
+
+    let snap_a = crate::accounts::SnapshotBundle {
+        files: [(".gemini/antigravity-cli/antigravity-oauth-token".into(), "eyJ0b2tlbiI6ImEifQ==".into())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let snap_b = crate::accounts::SnapshotBundle {
+        files: [(".gemini/antigravity-cli/antigravity-oauth-token".into(), "eyJ0b2tlbiI6ImIifQ==".into())]
+            .into_iter()
+            .collect(),
+        ..Default::default()
+    };
+    let acc_a = accounts
+        .save_oauth_from_dir(ToolKind::Antigravity, None, Some("Google A"), None, Some(snap_a), true)
+        .unwrap();
+    let acc_b = accounts
+        .save_oauth_from_dir(ToolKind::Antigravity, None, Some("Google B"), None, Some(snap_b), false)
+        .unwrap();
+
+    // Exited Antigravity session with prior conversation
+    let _rx_exited = live(&hub, "s-exited", SessionMode::Structured, SessionStatus::Idle, 100);
+    {
+        let rt = hub.get("s-exited").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Antigravity;
+        i.cwd = tmp.path().display().to_string();
+        i.account_id = Some(acc_a.id.clone());
+        i.account_label = Some(acc_a.label.clone());
+    }
+    hub.emit("s-exited", 0, EventBody::UserMessage { text: "old user task".into(), images: vec![], origin: None });
+    hub.emit("s-exited", 0, EventBody::AssistantText { id: "a1".into(), text: "old assistant reply".into() });
+    hub.emit("s-exited", 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    {
+        let rt = hub.get("s-exited").unwrap();
+        rt.proc.lock().unwrap().cmd = None;
+        let mut i = rt.info.lock().unwrap();
+        i.status = SessionStatus::Exited;
+        i.external_id = Some("ext-old".into());
+        i.updated_at = 55555;
+        hub.store.save_session(&i).unwrap();
+    }
+    let exited_seq_before = hub.info("s-exited").unwrap().last_seq;
+
+    // Live idle Antigravity session
+    let mut rx_live = live(&hub, "s-live", SessionMode::Structured, SessionStatus::Idle, 77777);
+    {
+        let rt = hub.get("s-live").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Antigravity;
+        i.cwd = tmp.path().display().to_string();
+        i.external_id = Some("ext-live".into());
+        i.account_id = Some(acc_a.id.clone());
+        i.account_label = Some(acc_a.label.clone());
+        i.updated_at = 77777;
+        hub.store.save_session(&i).unwrap();
+    }
+    hub.emit("s-live", 0, EventBody::UserMessage { text: "live task".into(), images: vec![], origin: None });
+    hub.emit("s-live", 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    {
+        let rt = hub.get("s-live").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.updated_at = 77777;
+        hub.store.save_session(&i).unwrap();
+    }
+
+    // Trigger host-wide switch via on_host_account_activated (without touching host OS keyring in unit test)
+    hub.on_host_account_activated(ToolKind::Antigravity, &acc_b.id, Some("host_active"));
+
+    let exited_info = hub.info("s-exited").unwrap();
+    assert_eq!(exited_info.account_id.as_deref(), Some(acc_b.id.as_str()));
+    assert_eq!(exited_info.account_label.as_deref(), Some("Google B"));
+    assert_eq!(exited_info.external_id, None);
+    assert_eq!(exited_info.updated_at, 55555);
+    assert_eq!(exited_info.last_seq, exited_seq_before, "exited session must not get AccountSwitched event");
+    assert!(test_pending_handoff(&hub, "s-exited").is_none(), "handoff must stay lazy before launch");
+
+    let live_info = hub.info("s-live").unwrap();
+    assert_eq!(live_info.account_id.as_deref(), Some(acc_b.id.as_str()));
+    assert_eq!(live_info.updated_at, 77777);
+    assert!(matches!(rx_live.try_recv(), Ok(AdapterCmd::Kill)));
+    assert!(test_pending_handoff(&hub, "s-live").is_some());
+    assert!(hub
+        .backlog("s-live", 0)
+        .unwrap()
+        .iter()
+        .any(|e| matches!(&e.body, EventBody::AccountSwitched { reason, .. } if reason == "host_active")));
+
+    // Deleting acc_b falls back to acc_a via on_account_deleted: still silent on exited session
+    accounts.delete(ToolKind::Antigravity, &acc_b.id).unwrap();
+    hub.on_account_deleted(ToolKind::Antigravity, &acc_b.id);
+    let exited_after_del = hub.info("s-exited").unwrap();
+    assert_eq!(exited_after_del.account_id.as_deref(), Some(acc_a.id.as_str()));
+    assert_eq!(exited_after_del.updated_at, 55555);
+    assert_eq!(exited_after_del.last_seq, exited_seq_before);
+
+    // Next launch via spec_for lazily builds <yi-account-handoff>
+    let _spec = hub.spec_for(&exited_after_del, false, 120, 32).unwrap();
+    let handoff = test_pending_handoff(&hub, "s-exited").expect("spec_for must build lazy account handoff");
+    assert!(handoff.contains("<yi-account-handoff>"), "{handoff}");
+    assert!(handoff.contains("old user task"), "{handoff}");
+
+    // After /clear (no user messages), spec_for must NOT build a handoff
+    hub.clear("s-exited").await.unwrap();
+    let cleared_info = hub.info("s-exited").unwrap();
+    let _spec_cleared = hub.spec_for(&cleared_info, false, 120, 32).unwrap();
+    assert!(test_pending_handoff(&hub, "s-exited").is_none());
+}
+
+#[test]
+fn restore_repairs_updated_at_polluted_by_account_switched() {
+    let store = Store::open_memory().unwrap();
+    let switch = EventBody::AccountSwitched {
+        from_id: Some("a1".into()),
+        from_label: Some("A".into()),
+        to_id: "a2".into(),
+        to_label: "B".into(),
+        reason: "host_active".into(),
+        context_carried: "summary_injected".into(),
+    };
+
+    let mut base = SessionInfo {
+        id: String::new(),
+        tool: ToolKind::Antigravity,
+        mode: SessionMode::Structured,
+        cwd: "/tmp".into(),
+        title: "t".into(),
+        status: SessionStatus::Exited,
+        external_id: None,
+        created_at: 100,
+        updated_at: 0,
+        last_process_error_at: None,
+        last_seq: 0,
+        pending_permissions: 0,
+        usage: Usage::default(),
+        model: None,
+        command: None,
+        context_percent: None,
+        permission_mode: None,
+        effort: None,
+        model_config_options: vec![],
+        model_config_pending: false,
+        pinned: false,
+        parent_id: None,
+        side_chat: false,
+        synced_users: None,
+        auto_resume: None,
+        limit_hits: 0,
+        computer_use: false,
+        browser_use: false,
+        pending: None,
+        turn: None,
+        bot: None,
+        client_mcp: vec![],
+        append_system_prompt: None,
+        account_id: None,
+        account_label: None,
+        checkpoints: vec![],
+        review: None,
+        worktree: None,
+        queued: vec![],
+        queue_paused: None,
+        restart_interrupted: false,
+        background_tasks: vec![],
+    };
+
+    // 1) Polluted exited session with prior turn
+    let mut s1 = base.clone();
+    s1.id = "s-polluted".into();
+    s1.created_at = 500;
+    s1.updated_at = 9000;
+    s1.last_seq = 3;
+    store.save_session(&s1).unwrap();
+    store
+        .append_event(
+            "s-polluted",
+            &Event {
+                seq: 1,
+                ts: 1500,
+                body: EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None },
+            },
+        )
+        .unwrap();
+    store
+        .append_event(
+            "s-polluted",
+            &Event { seq: 2, ts: 2500, body: EventBody::Status { status: SessionStatus::Exited, message: None } },
+        )
+        .unwrap();
+    store.append_event("s-polluted", &Event { seq: 3, ts: 9000, body: switch.clone() }).unwrap();
+
+    // 2) Polluted exited session with zero prior real events -> falls back to created_at
+    let mut s2 = base.clone();
+    s2.id = "s-empty".into();
+    s2.created_at = 400;
+    s2.updated_at = 9000;
+    s2.last_seq = 1;
+    store.save_session(&s2).unwrap();
+    store.append_event("s-empty", &Event { seq: 1, ts: 9000, body: switch.clone() }).unwrap();
+
+    // 3) Mid-history AccountSwitched followed by newer TurnEnd -> untouched
+    base.id = "s-clean".into();
+    base.created_at = 300;
+    base.updated_at = 8000;
+    base.last_seq = 2;
+    store.save_session(&base).unwrap();
+    store.append_event("s-clean", &Event { seq: 1, ts: 1000, body: switch }).unwrap();
+    store
+        .append_event(
+            "s-clean",
+            &Event {
+                seq: 2,
+                ts: 8000,
+                body: EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None },
+            },
+        )
+        .unwrap();
+
+    let hub = Hub::new(store, DaemonSettings::default());
+    assert_eq!(hub.info("s-polluted").unwrap().updated_at, 1500);
+    assert_eq!(hub.info("s-empty").unwrap().updated_at, 400);
+    assert_eq!(hub.info("s-clean").unwrap().updated_at, 8000);
+
+    let persisted = hub.store.load_sessions().unwrap();
+    let by_id: HashMap<String, SessionInfo> = persisted.into_iter().map(|s| (s.id.clone(), s)).collect();
+    assert_eq!(by_id["s-polluted"].updated_at, 1500);
+    assert_eq!(by_id["s-empty"].updated_at, 400);
+    assert_eq!(by_id["s-clean"].updated_at, 8000);
+}
+
+#[test]
+fn review_side_chat_skips_parent_context_locks_readonly_and_tags_notify() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _parent_rx = live(&hub, "parent", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _rev_rx = live(&hub, "rev-1", SessionMode::Structured, SessionStatus::Idle, 2);
+    {
+        let prt = hub.get("parent").unwrap();
+        let mut pinfo = prt.info.lock().unwrap();
+        pinfo.tool = ToolKind::Claude;
+        pinfo.external_id = Some("claude-parent".into());
+        hub.store.save_session(&pinfo).unwrap();
+
+        let rrt = hub.get("rev-1").unwrap();
+        let mut rinfo = rrt.info.lock().unwrap();
+        rinfo.tool = ToolKind::Claude;
+        rinfo.parent_id = Some("parent".into());
+        rinfo.side_chat = true;
+        rinfo.external_id = None;
+        rinfo.permission_mode = Some("plan".into());
+        rinfo.review = Some(yi_proto::ReviewMeta {
+            scope: "uncommitted".into(),
+            included_files: vec!["src/lib.rs".into()],
+            ..Default::default()
+        });
+        hub.store.save_session(&rinfo).unwrap();
+    }
+
+    // Review side chats must NOT fork parent session
+    let rev_info = hub.info("rev-1").unwrap();
+    assert!(hub.can_native_fork_side(&rev_info).is_none());
+
+    // Permission mode is locked to read-only for review sessions
+    assert!(hub.set_permission_mode("rev-1", "bypass").is_err());
+
+    // Notifications carry parentId, sideChat, and review flags
+    let mut rx = hub.bus.subscribe();
+    hub.emit(
+        "rev-1",
+        0,
+        EventBody::TurnEnd {
+            stop_reason: Some("end_turn".into()),
+            model: None,
+        },
+    );
+    let mut saw_notify = false;
+    while let Ok(msg) = rx.try_recv() {
+        if msg.method == yi_proto::methods::EV_NOTIFY {
+            assert_eq!(msg.params["parentId"], "parent");
+            assert_eq!(msg.params["sideChat"], true);
+            assert_eq!(msg.params["review"], true);
+            saw_notify = true;
+        }
+    }
+    assert!(saw_notify, "expected EV_NOTIFY with review=true");
+}
+
+#[tokio::test]
+async fn session_worktree_enter_attach_and_safe_delete_cleanup() {
+    let d = tempfile::tempdir().unwrap();
+    let wt_root = d.path().join("worktrees");
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |dir: &Path, a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&repo, &["init", "-q", "-b", "main"]);
+    run(&repo, &["config", "user.email", "t@t"]);
+    run(&repo, &["config", "user.name", "t"]);
+    run(&repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("app.txt"), "base\n").unwrap();
+    run(&repo, &["add", "."]);
+    run(&repo, &["commit", "-qm", "init"]);
+
+    let settings = DaemonSettings {
+        worktree_root: Some(wt_root.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let hub = Hub::new(Store::open_memory().unwrap(), settings);
+
+    // 1. Busy session refuses enter_worktree; idle session migrates in place
+    let sid1 = "11111111-1111-1111-1111-111111111111";
+    let _rx1 = live(&hub, sid1, SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get(sid1).unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.cwd = repo.to_string_lossy().to_string();
+        info.title = "Fix limit switch".into();
+        hub.store.save_session(&info).unwrap();
+    }
+    hub.emit(sid1, 0, EventBody::UserMessage { text: "Investigate bug".into(), images: vec![], origin: None });
+    hub.emit(sid1, 0, EventBody::AssistantText { id: "a1".into(), text: "Found cause in app.txt".into() });
+    assert!(hub.enter_worktree(sid1, None, None, None).is_err());
+    hub.emit(sid1, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    let migrated = hub.enter_worktree(sid1, Some("dirty-wt"), None, None).unwrap();
+    let wt1 = migrated.worktree.clone().expect("worktree metadata must be attached");
+    assert_eq!(wt1.branch, "yi/dirty-wt");
+    assert!(Path::new(&migrated.cwd).starts_with(&wt_root));
+    assert!(migrated.external_id.is_none());
+    assert!(test_pending_handoff(&hub, sid1).is_some_and(|h| h.contains("<yi-workspace-handoff>")));
+
+    // Editing inside the worktree must preserve directory & branch when session is deleted
+    std::fs::write(Path::new(&migrated.cwd).join("app.txt"), "fixed\n").unwrap();
+    assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "base\n");
+    hub.delete(sid1).unwrap();
+    assert!(Path::new(&migrated.cwd).exists(), "dirty worktree must be preserved on session delete");
+
+    // 2. Clean 0-ahead managed worktree is automatically removed (including its yi/* branch) on session delete
+    let sid2 = "22222222-2222-2222-2222-222222222222";
+    let _rx2 = live(&hub, sid2, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid2).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt2 = hub.enter_worktree(sid2, Some("clean-del"), None, None).unwrap();
+    let branch2 = wt2.worktree.as_ref().unwrap().branch.clone();
+    assert!(Path::new(&wt2.cwd).exists());
+    hub.delete(sid2).unwrap();
+    assert!(!Path::new(&wt2.cwd).exists(), "clean worktree dir must be removed on delete");
+    let br_check = std::process::Command::new("git")
+        .args(["branch", "--list", &branch2])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&br_check.stdout).trim().is_empty(), "empty worktree branch must be deleted");
+
+    // 3. Attaching an existing external worktree detects metadata, and deleting the session never removes it
+    let ext_wt = d.path().join("external-wt");
+    run(&repo, &["worktree", "add", "-qb", "feat/external", &ext_wt.to_string_lossy(), "main"]);
+    let sid3 = "33333333-3333-3333-3333-333333333333";
+    let _rx3 = live(&hub, sid3, SessionMode::Structured, SessionStatus::Idle, 1);
+    let det = crate::gitops::detect_existing_worktree(&ext_wt.to_string_lossy()).unwrap();
+    assert_eq!(det.branch, "feat/external");
+    {
+        let rt3 = hub.get(sid3).unwrap();
+        let mut info = rt3.info.lock().unwrap();
+        info.cwd = ext_wt.to_string_lossy().to_string();
+        info.worktree = Some(det);
+    }
+    hub.delete(sid3).unwrap();
+    assert!(ext_wt.exists(), "external worktree outside wt_root must never be deleted");
+}
+
+#[tokio::test]
+async fn concurrent_shared_cwd_checkpoints_do_not_contaminate() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    run(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("a.txt"), "a0\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "b0\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+    let cwd = repo.to_string_lossy().to_string();
+
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let sid_a = "aaaaaaaa-0000-0000-0000-000000000001";
+    let sid_b = "bbbbbbbb-0000-0000-0000-000000000002";
+    let mut rx_a = live(&hub, sid_a, SessionMode::Structured, SessionStatus::Idle, 1);
+    let mut rx_b = live(&hub, sid_b, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_a).unwrap().info.lock().unwrap().cwd = cwd.clone();
+    hub.get(sid_b).unwrap().info.lock().unwrap().cwd = cwd.clone();
+
+    // Session A starts turn 1 alone; while A is running, Session B starts and finishes editing b.txt
+    hub.send(sid_a, "Edit a.txt", vec![], false, None).unwrap();
+    assert!(matches!(rx_a.try_recv(), Ok(AdapterCmd::Send(_))));
+    hub.emit(sid_a, 0, EventBody::ToolCall {
+        id: "ta".into(),
+        name: "Edit".into(),
+        title: "a.txt".into(),
+        input: json!({}),
+        diffs: vec![FileDiff { path: "a.txt".into(), old_text: None, new_text: None, unified: None }],
+    });
+    std::fs::write(repo.join("a.txt"), "a1\n").unwrap();
+
+    hub.send(sid_b, "Edit b.txt", vec![], false, None).unwrap();
+    assert!(matches!(rx_b.try_recv(), Ok(AdapterCmd::Send(_))));
+    hub.emit(sid_b, 0, EventBody::ToolCall {
+        id: "tb".into(),
+        name: "Edit".into(),
+        title: "b.txt".into(),
+        input: json!({}),
+        diffs: vec![FileDiff { path: "b.txt".into(), old_text: None, new_text: None, unified: None }],
+    });
+    std::fs::write(repo.join("b.txt"), "b1\n").unwrap();
+    hub.emit(sid_b, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    // Session A finishes AFTER Session B has already ended
+    hub.emit(sid_a, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    let info_a = hub.info(sid_a).unwrap();
+    let info_b = hub.info(sid_b).unwrap();
+    assert_eq!(info_a.checkpoints.len(), 1);
+    assert_eq!(info_b.checkpoints.len(), 1);
+    assert_eq!(info_a.checkpoints[0].files_changed, 1);
+    assert_eq!(info_a.checkpoints[0].paths, vec!["a.txt".to_string()]);
+    assert_eq!(info_b.checkpoints[0].files_changed, 1);
+    assert_eq!(info_b.checkpoints[0].paths, vec!["b.txt".to_string()]);
+}
+
+#[tokio::test]
+async fn worktree_rename_sync_prefix_and_auto_rename() {
+    let d = tempfile::tempdir().unwrap();
+    let wt_root = d.path().join("worktrees");
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |dir: &Path, a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&repo, &["init", "-q", "-b", "main"]);
+    run(&repo, &["config", "user.email", "t@t"]);
+    run(&repo, &["config", "user.name", "t"]);
+    run(&repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("app.txt"), "base\n").unwrap();
+    run(&repo, &["add", "."]);
+    run(&repo, &["commit", "-qm", "init"]);
+
+    let settings = DaemonSettings {
+        worktree_root: Some(wt_root.to_string_lossy().to_string()),
+        worktree_branch_prefix: Some("feat/".into()),
+        worktree_auto_rename: Some(true),
+        ..Default::default()
+    };
+    let hub = Hub::new(Store::open_memory().unwrap(), settings);
+
+    // 1. Live rename via rename_worktree_branch keeps directory intact and updates all sharing sessions
+    let sid1 = "44444444-4444-4444-4444-444444444444";
+    let _rx1 = live(&hub, sid1, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid1).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt_info = hub.enter_worktree(sid1, None, None, None).unwrap();
+    let orig_dir = wt_info.cwd.clone();
+    let orig_branch = wt_info.worktree.as_ref().unwrap().branch.clone();
+    assert!(orig_branch.starts_with("feat/"), "{orig_branch}");
+    assert!(wt_info.worktree.as_ref().unwrap().temporary_branch);
+
+    let sid2 = "55555555-5555-5555-5555-555555555555";
+    let _rx2 = live(&hub, sid2, SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt2 = hub.get(sid2).unwrap();
+        let mut info2 = rt2.info.lock().unwrap();
+        info2.cwd = orig_dir.clone();
+        info2.worktree = crate::gitops::detect_existing_worktree(&orig_dir);
+        hub.store.save_session(&info2).unwrap();
+    }
+
+    let renamed = hub.rename_worktree_branch(sid1, "feat/custom-live").unwrap();
+    assert_eq!(renamed.cwd, orig_dir);
+    assert_eq!(renamed.worktree.as_ref().unwrap().branch, "feat/custom-live");
+    assert!(!renamed.worktree.as_ref().unwrap().temporary_branch);
+    assert_eq!(
+        hub.info(sid2).unwrap().worktree.as_ref().unwrap().branch,
+        "feat/custom-live"
+    );
+
+    // 2. Passive sync reconciles external `git branch -m`
+    run(Path::new(&orig_dir), &["branch", "-m", "feat/external-cli"]);
+    hub.sync_worktree_branch_for_cwd(&orig_dir, "feat/external-cli");
+    assert_eq!(
+        hub.info(sid1).unwrap().worktree.as_ref().unwrap().branch,
+        "feat/external-cli"
+    );
+    assert_eq!(
+        hub.info(sid2).unwrap().worktree.as_ref().unwrap().branch,
+        "feat/external-cli"
+    );
+
+    // 3. Auto-rename skips manually renamed (non-temporary) branches, works on temporary ones, and respects prefix=""
+    assert!(!hub.apply_auto_worktree_branch_slug(sid1, "should-skip").unwrap());
+    {
+        *hub.settings.write().unwrap() = DaemonSettings {
+            worktree_root: Some(wt_root.to_string_lossy().to_string()),
+            worktree_branch_prefix: Some(String::new()),
+            worktree_auto_rename: Some(true),
+            ..Default::default()
+        };
+    }
+    let sid3 = "66666666-6666-6666-6666-666666666666";
+    let _rx3 = live(&hub, sid3, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid3).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt3 = hub.enter_worktree(sid3, None, None, None).unwrap();
+    assert_eq!(wt3.worktree.as_ref().unwrap().branch, "s-66666666");
+    assert!(wt3.worktree.as_ref().unwrap().temporary_branch);
+    assert!(hub.apply_auto_worktree_branch_slug(sid3, "fix-review-panel").unwrap());
+    let wt3_after = hub.info(sid3).unwrap();
+    assert_eq!(wt3_after.worktree.as_ref().unwrap().branch, "fix-review-panel");
+    assert!(!wt3_after.worktree.as_ref().unwrap().temporary_branch);
+
+    // 4. Auto-rename skips branches that already have a remote upstream (pushed)
+    let remote = d.path().join("remote.git");
+    run(d.path(), &["init", "--bare", "-q", &remote.to_string_lossy()]);
+    run(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+    let sid4 = "77777777-7777-7777-7777-777777777777";
+    let _rx4 = live(&hub, sid4, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid4).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt4 = hub.enter_worktree(sid4, None, None, None).unwrap();
+    run(Path::new(&wt4.cwd), &["push", "-qu", "origin", "s-77777777"]);
+    assert!(!hub.apply_auto_worktree_branch_slug(sid4, "should-not-rename-pushed").unwrap());
+    assert_eq!(hub.info(sid4).unwrap().worktree.as_ref().unwrap().branch, "s-77777777");
+}
+
+#[tokio::test]
+async fn attached_or_shared_worktree_is_preserved_on_create_rollback_and_delete() {
+    let d = tempfile::tempdir().unwrap();
+    let wt_root = d.path().join("worktrees");
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+
+    let mut settings = DaemonSettings {
+        worktree_root: Some(wt_root.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    settings.browser.executable_path = Some(d.path().join("nonexistent-browser").to_string_lossy().into());
+    let hub = Hub::new(Store::open_memory().unwrap(), settings);
+
+    // 1. Creator session creates a clean worktree under wt_root
+    let sid1 = "11111111-1111-1111-1111-111111111111";
+    let _rx1 = live(&hub, sid1, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid1).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt1 = hub.enter_worktree(sid1, Some("shared-wt"), None, None).unwrap();
+    let wt_path = wt1.cwd.clone();
+    assert!(Path::new(&wt_path).exists());
+
+    // 2. Failing create() on that existing worktree (worktree=false) must NOT delete it during rollback
+    let res = hub.create(CreateParams {
+        tool: "claude".into(),
+        cwd: wt_path.clone(),
+        mode: Some(SessionMode::Structured),
+        worktree: false,
+        browser_use: true,
+        ..Default::default()
+    });
+    assert!(res.is_err());
+    assert!(Path::new(&wt_path).exists(), "failed create on existing worktree must not delete it");
+
+    // 3. Attaching a second session marks attached=true; deleting sid1 while sid2 uses it keeps the worktree
+    let sid2 = "22222222-2222-2222-2222-222222222222";
+    let _rx2 = live(&hub, sid2, SessionMode::Structured, SessionStatus::Idle, 1);
+    let det = crate::gitops::detect_existing_worktree(&wt_path).unwrap();
+    assert!(det.attached);
+    {
+        let rt2 = hub.get(sid2).unwrap();
+        let mut info2 = rt2.info.lock().unwrap();
+        info2.cwd = wt_path.clone();
+        info2.worktree = Some(det);
+    }
+    hub.delete(sid1).unwrap();
+    assert!(Path::new(&wt_path).exists(), "worktree still used by sid2 must be preserved");
+
+    // 4. Deleting sid2 (attached=true) must also preserve the worktree it did not create
+    hub.delete(sid2).unwrap();
+    assert!(Path::new(&wt_path).exists(), "attached session delete must not remove worktree");
+}
+
+#[tokio::test]
+async fn mid_turn_append_preserves_turn_checkpoint() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    run(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("a.txt"), "a0\n").unwrap();
+    std::fs::write(repo.join("b.txt"), "b0\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+    let cwd = repo.to_string_lossy().to_string();
+
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let sid = "cccccccc-0000-0000-0000-000000000001";
+    let mut rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get(sid).unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Codex;
+        i.cwd = cwd.clone();
+    }
+
+    hub.send(sid, "Start turn", vec![], false, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(_))));
+    std::fs::write(repo.join("a.txt"), "a1\n").unwrap();
+
+    // Mid-turn steer/append on Codex joins the open turn without resetting active_checkpoint
+    assert_eq!(hub.info(sid).unwrap().status, SessionStatus::Running);
+    hub.send(sid, "Also edit b.txt", vec![], true, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(_))));
+    std::fs::write(repo.join("b.txt"), "b1\n").unwrap();
+
+    hub.emit(sid, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    let info = hub.info(sid).unwrap();
+    assert_eq!(info.checkpoints.len(), 1);
+    assert_eq!(info.checkpoints[0].files_changed, 2);
+}
+
+#[tokio::test]
+async fn concurrent_subdir_same_worktree_marks_concurrent_while_other_worktree_isolated() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    let sub = repo.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let run = |dir: &Path, a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&repo, &["init", "-q", "-b", "main"]);
+    run(&repo, &["config", "user.email", "t@t"]);
+    run(&repo, &["config", "user.name", "t"]);
+    run(&repo, &["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("a.txt"), "a0\n").unwrap();
+    std::fs::write(sub.join("b.txt"), "b0\n").unwrap();
+    std::fs::write(repo.join("c.txt"), "c0\n").unwrap();
+    run(&repo, &["add", "."]);
+    run(&repo, &["commit", "-qm", "init"]);
+
+    let wt = d.path().join("linked-wt");
+    run(&repo, &["worktree", "add", "-qb", "feat/other", &wt.to_string_lossy(), "main"]);
+
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let sid_a = "dddddddd-0000-0000-0000-000000000001";
+    let sid_b = "dddddddd-0000-0000-0000-000000000002";
+    let sid_c = "dddddddd-0000-0000-0000-000000000003";
+    let mut rx_a = live(&hub, sid_a, SessionMode::Structured, SessionStatus::Idle, 1);
+    let mut rx_b = live(&hub, sid_b, SessionMode::Structured, SessionStatus::Idle, 1);
+    let mut rx_c = live(&hub, sid_c, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_a).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    hub.get(sid_b).unwrap().info.lock().unwrap().cwd = sub.to_string_lossy().to_string();
+    hub.get(sid_c).unwrap().info.lock().unwrap().cwd = wt.to_string_lossy().to_string();
+
+    // A in repo/ and B in repo/sub/ share the same git worktree root
+    hub.send(sid_a, "Edit a.txt", vec![], false, None).unwrap();
+    assert!(matches!(rx_a.try_recv(), Ok(AdapterCmd::Send(_))));
+    hub.emit(sid_a, 0, EventBody::ToolCall {
+        id: "ta".into(), name: "Edit".into(), title: "a.txt".into(), input: json!({}),
+        diffs: vec![FileDiff { path: "a.txt".into(), old_text: None, new_text: None, unified: None }],
+    });
+    std::fs::write(repo.join("a.txt"), "a1\n").unwrap();
+
+    hub.send(sid_b, "Edit b.txt", vec![], false, None).unwrap();
+    assert!(matches!(rx_b.try_recv(), Ok(AdapterCmd::Send(_))));
+    hub.emit(sid_b, 0, EventBody::ToolCall {
+        id: "tb".into(), name: "Edit".into(), title: "b.txt".into(), input: json!({}),
+        diffs: vec![FileDiff { path: "b.txt".into(), old_text: None, new_text: None, unified: None }],
+    });
+    std::fs::write(sub.join("b.txt"), "b1\n").unwrap();
+
+    hub.emit(sid_b, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    hub.emit(sid_a, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    let info_a = hub.info(sid_a).unwrap();
+    let info_b = hub.info(sid_b).unwrap();
+    assert_eq!(info_a.checkpoints[0].paths, vec!["a.txt".to_string()]);
+    assert_eq!(info_b.checkpoints[0].paths, vec!["sub/b.txt".to_string()]);
+
+    // A in repo/ and C in linked-wt/ are isolated worktrees -> NOT marked concurrent
+    hub.send(sid_a, "Edit a.txt again", vec![], false, None).unwrap();
+    assert!(matches!(rx_a.try_recv(), Ok(AdapterCmd::Send(_))));
+    std::fs::write(repo.join("a.txt"), "a2\n").unwrap();
+
+    hub.send(sid_c, "Edit c.txt", vec![], false, None).unwrap();
+    assert!(matches!(rx_c.try_recv(), Ok(AdapterCmd::Send(_))));
+    std::fs::write(wt.join("c.txt"), "c1\n").unwrap();
+
+    hub.emit(sid_c, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    hub.emit(sid_a, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    let info_a2 = hub.info(sid_a).unwrap();
+    assert_eq!(info_a2.checkpoints.len(), 2);
+    assert!(info_a2.checkpoints[1].paths.is_empty(), "separate worktree must not mark concurrent");
+    assert_eq!(info_a2.checkpoints[1].files_changed, 1);
+}
+
+#[test]
+fn send_and_send_queued_reject_while_worktree_busy() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let sid = "eeeeeeee-0000-0000-0000-000000000001";
+    let _rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 1);
+    let rt = hub.get(sid).unwrap();
+    rt.worktree_busy.store(true, std::sync::atomic::Ordering::Release);
+
+    assert!(hub.send(sid, "hello", vec![], false, None).is_err());
+
+    let item = Queued {
+        id: "q1".into(),
+        text: "queued msg".into(),
+        images: vec![],
+        now: false,
+        origin: None,
+        reads: vec![],
+    };
+    assert!(hub.send_queued(sid, item).is_err());
+    assert_eq!(rt.queue.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn branch_slug_cli_target_is_strictly_same_tool_and_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        dir.path().to_path_buf(),
+        dir.path().to_path_buf(),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts.clone());
+    let claude_a = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            tool: ToolKind::Claude,
+            id: None,
+            label: Some("Claude A".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: Some(false),
+            priority: Some(1),
+            api_config: Some(ApiKeyConfig { api_key: "sk-c-a".into(), ..Default::default() }),
+            verified_identity: None,
+            activate: true,
+        })
+        .unwrap();
+    let claude_b = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            tool: ToolKind::Claude,
+            id: None,
+            label: Some("Claude B".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: Some(false),
+            priority: Some(2),
+            api_config: Some(ApiKeyConfig { api_key: "sk-c-b".into(), ..Default::default() }),
+            verified_identity: None,
+            activate: false,
+        })
+        .unwrap();
+    let codex_a = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            tool: ToolKind::Codex,
+            id: None,
+            label: Some("Codex A".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: Some(false),
+            priority: Some(1),
+            api_config: Some(ApiKeyConfig { api_key: "sk-x-a".into(), ..Default::default() }),
+            verified_identity: None,
+            activate: true,
+        })
+        .unwrap();
+
+    // Non-Claude/Codex tools never fall back to Claude/Codex CLI naming
+    for other in [
+        ToolKind::Cursor,
+        ToolKind::Kiro,
+        ToolKind::Qoder,
+        ToolKind::Codebuddy,
+        ToolKind::Antigravity,
+        ToolKind::Shell,
+        ToolKind::Files,
+    ] {
+        assert!(resolve_branch_slug_cli_target(&hub, other, None).is_none());
+        assert!(resolve_branch_slug_cli_target(&hub, other, Some(&claude_a.id)).is_none());
+    }
+
+    // Explicit bound account selects strictly that account; unknown ID refuses fallback
+    let (t, res) = resolve_branch_slug_cli_target(&hub, ToolKind::Claude, Some(&claude_b.id)).unwrap();
+    assert_eq!(t, ToolKind::Claude);
+    assert_eq!(res.unwrap().id, claude_b.id);
+    assert!(resolve_branch_slug_cli_target(&hub, ToolKind::Claude, Some("missing-acc")).is_none());
+    assert!(resolve_branch_slug_cli_target(&hub, ToolKind::Codex, Some(&claude_a.id)).is_none());
+
+    // Unspecified account uses only that tool's own default resolution
+    let (t, res) = resolve_branch_slug_cli_target(&hub, ToolKind::Claude, None).unwrap();
+    assert_eq!(t, ToolKind::Claude);
+    assert_eq!(res.unwrap().id, claude_a.id);
+
+    let (t, res) = resolve_branch_slug_cli_target(&hub, ToolKind::Codex, None).unwrap();
+    assert_eq!(t, ToolKind::Codex);
+    assert_eq!(res.unwrap().id, codex_a.id);
+}
+
+#[tokio::test]
+async fn clear_and_set_mode_reject_concurrent_sends_and_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
+    let sid = "ffffffff-0000-0000-0000-000000000001";
+    let mut rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 1);
+    let rt = hub.get(sid).unwrap();
+    rt.info.lock().unwrap().cwd = dir.path().to_string_lossy().to_string();
+    hub.store.save_session(&hub.info(sid).unwrap()).unwrap();
+
+    rt.clearing.store(true, std::sync::atomic::Ordering::Release);
+    assert!(hub.send(sid, "hi", vec![], false, None).is_err());
+    assert!(hub.resume(sid, 120, 32).is_err());
+    assert!(hub.queue_action(sid, &json!({ "action": "pause" })).is_err());
+    assert!(hub.clear(sid).await.is_err());
+    assert!(hub.set_mode(sid, SessionMode::Terminal).await.is_err());
+    assert!(hub.enter_worktree(sid, None, None, None).is_err());
+    rt.clearing.store(false, std::sync::atomic::Ordering::Release);
+
+    rt.transitioning.store(true, std::sync::atomic::Ordering::Release);
+    assert!(hub.send(sid, "hi", vec![], false, None).is_err());
+    assert!(hub.resume(sid, 120, 32).is_err());
+    assert!(hub.queue_action(sid, &json!({ "action": "pause" })).is_err());
+    assert!(hub.clear(sid).await.is_err());
+    assert!(hub.set_mode(sid, SessionMode::Terminal).await.is_err());
+    assert!(hub.enter_worktree(sid, None, None, None).is_err());
+    rt.transitioning.store(false, std::sync::atomic::Ordering::Release);
+
+    rt.queue.lock().unwrap().push_back(Queued {
+        id: "q1".into(),
+        text: "queued".into(),
+        images: vec![],
+        now: false,
+        origin: None,
+        reads: vec![],
+    });
+    rt.turn.lock().unwrap().last_text = "leftover".into();
+    rt.turn.lock().unwrap().pending.insert("req1".into());
+    rt.turn.lock().unwrap().active_checkpoint = Some(ActiveCheckpoint {
+        turn: 1,
+        user_seq: 1,
+        base_ref: "refs/yi/checkpoints/x".into(),
+        base_tree: "tree".into(),
+        worktree_key: "wt".into(),
+        shared_concurrent: false,
+    });
+
+    let killer = tokio::spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            if matches!(cmd, AdapterCmd::Kill) {
+                break;
+            }
+        }
+    });
+    hub.clear(sid).await.unwrap();
+    let _ = killer.await;
+
+    assert!(rt.queue.lock().unwrap().is_empty());
+    assert!(rt.turn.lock().unwrap().last_text.is_empty());
+    assert!(rt.turn.lock().unwrap().pending.is_empty());
+    assert!(rt.turn.lock().unwrap().active_checkpoint.is_none());
+    let info = hub.info(sid).unwrap();
+    assert!(info.external_id.is_none());
+    assert!(info.checkpoints.is_empty());
+    let events = hub.store.events_since(sid, 0, 100).unwrap();
+    assert!(matches!(events.last().map(|e| &e.body), Some(EventBody::Cleared {})));
+}
+
+#[test]
+fn deleted_session_ignores_delayed_activity_and_persist_updates() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
+    let sid = "ffffffff-0000-0000-0000-000000000002";
+    let _rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Running, 1);
+    hub.store.save_session(&hub.info(sid).unwrap()).unwrap();
+    let rt_keep = hub.get(sid).unwrap();
+    assert!(Arc::strong_count(&rt_keep) > 1);
+
+    let mut bus = hub.bus.subscribe();
+    hub.delete(sid).unwrap();
+
+    let mut saw_removed = false;
+    while let Ok(msg) = bus.try_recv() {
+        if msg.method == methods::EV_SESSION_REMOVED && msg.params["sessionId"] == sid {
+            saw_removed = true;
+        }
+    }
+    assert!(saw_removed);
+
+    rt_keep.activity_push.lock().unwrap().0 = 0;
+    hub.push_activity(&rt_keep, 9_999_999_999_999);
+    assert!(
+        hub.persist_info_best_effort(&rt_keep, |i| {
+            i.title = "zombie".into();
+            true
+        })
+        .is_none()
+    );
+    hub.emit(sid, 0, EventBody::System { text: "zombie".into() });
+
+    while let Ok(msg) = bus.try_recv() {
+        assert_ne!(msg.method, methods::EV_SESSION_UPDATED);
+        assert_ne!(msg.method, methods::EV_SESSION_EVENT);
+    }
+    assert!(hub.store.load_sessions().unwrap().into_iter().all(|s| s.id != sid));
+}
+
+#[test]
+fn queue_dispatch_failure_requeues_before_commit_and_pauses_after_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts.clone());
+    let sid = "ffffffff-0000-0000-0000-000000000003";
+    let _rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 1);
+    let rt = hub.get(sid).unwrap();
+    rt.info.lock().unwrap().cwd = dir.path().to_string_lossy().to_string();
+    hub.store.save_session(&hub.info(sid).unwrap()).unwrap();
+
+    rt.queue.lock().unwrap().push_back(Queued {
+        id: "q-missing-img".into(),
+        text: "hello".into(),
+        images: vec![ImageRef { id: "missing.png".into(), mime_type: "image/png".into() }],
+        now: false,
+        origin: None,
+        reads: vec![],
+    });
+    hub.set_queue_paused(&rt, Some("user"));
+    hub.sync_queue(&rt);
+
+    // Before-commit failure on resume restores item at queue front
+    assert!(hub.queue_action(sid, &json!({ "action": "resume" })).is_err());
+    assert_eq!(rt.queue.lock().unwrap().len(), 1);
+    assert!(hub.info(sid).unwrap().queue_paused.is_none());
+
+    // Before-commit failure on sendNow restores item at queue front
+    assert!(hub.queue_action(sid, &json!({ "action": "sendNow", "id": "q-missing-img" })).is_err());
+    assert_eq!(rt.queue.lock().unwrap().len(), 1);
+
+    // Before-commit failure in after_turn restores item, pauses queue ("error"), and emits Error
+    hub.after_turn(sid, 0, Some("end_turn"));
+    assert_eq!(rt.queue.lock().unwrap().len(), 1);
+    assert_eq!(hub.info(sid).unwrap().queue_paused.as_deref(), Some("error"));
+    let events = hub.store.events_since(sid, 0, 100).unwrap();
+    assert!(matches!(events.last().map(|e| &e.body), Some(EventBody::Error { .. })));
+
+    // Part B: post-commit dead-channel failure rolls back turn & checkpoint without duplicating queued item
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("f.txt"), "v0\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+
+    let cursor_cfg_dir = dir.path().join("home/.config/cursor");
+    let cursor_dot_dir = dir.path().join("home/.cursor");
+    std::fs::create_dir_all(&cursor_cfg_dir).unwrap();
+    std::fs::create_dir_all(&cursor_dot_dir).unwrap();
+    let jwt = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhdXRoMHx1MSIsInR5cGUiOiJzZXNzaW9uIn0.sig";
+    std::fs::write(
+        cursor_cfg_dir.join("auth.json"),
+        json!({ "accessToken": jwt, "refreshToken": jwt }).to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        cursor_dot_dir.join("cli-config.json"),
+        r#"{"authInfo":{"email":"oauth@example.com","authId":"auth0|u1"}}"#,
+    )
+    .unwrap();
+    let oauth_acc = accounts.capture(ToolKind::Cursor, Some("Cursor OAuth")).unwrap();
+    std::fs::remove_file(
+        dir.path()
+            .join("base/accounts/cursor")
+            .join(&oauth_acc.id)
+            .join("snapshot.json"),
+    )
+    .unwrap();
+    let sid_b = "ffffffff-0000-0000-0000-000000000013";
+    let rx_b = live(&hub, sid_b, SessionMode::Structured, SessionStatus::Idle, 1);
+    let rt_b = hub.get(sid_b).unwrap();
+    {
+        let mut i = rt_b.info.lock().unwrap();
+        i.tool = ToolKind::Cursor;
+        i.account_id = Some(oauth_acc.id);
+        i.cwd = repo.to_string_lossy().to_string();
+    }
+    hub.store.save_session(&hub.info(sid_b).unwrap()).unwrap();
+    rt_b.queue.lock().unwrap().push_back(Queued {
+        id: "q-after-commit".into(),
+        text: "committed msg".into(),
+        images: vec![],
+        now: false,
+        origin: None,
+        reads: vec![],
+    });
+    hub.sync_queue(&rt_b);
+
+    let rx_cell = std::sync::Mutex::new(Some(rx_b));
+    *hub.after_user_emit_hook.lock().unwrap() = Some(Box::new(move |_| {
+        drop(rx_cell.lock().unwrap().take());
+    }));
+    hub.after_turn(sid_b, 0, Some("end_turn"));
+
+    assert!(rt_b.queue.lock().unwrap().is_empty(), "committed item must not be re-queued");
+    assert!(rt_b.turn.lock().unwrap().active_checkpoint.is_none(), "checkpoint must be cleaned up");
+    let info_b = hub.info(sid_b).unwrap();
+    assert!(info_b.turn.is_none(), "unstarted turn must roll back");
+    assert_eq!(info_b.status, SessionStatus::Exited);
+    let events_b = hub.store.events_since(sid_b, 0, 100).unwrap();
+    assert!(matches!(events_b.last().map(|e| &e.body), Some(EventBody::Error { .. })));
+}
+
+#[test]
+fn append_event_failure_rolls_back_info_and_skips_broadcast() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("agentd.db");
+    let store = Store::open(&db_path).unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        dir.path().join("base"),
+        dir.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(store, DaemonSettings::default(), accounts);
+    let sid = "ffffffff-0000-0000-0000-000000000004";
+    let _rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid).unwrap().info.lock().unwrap().cwd = dir.path().to_string_lossy().to_string();
+    hub.store.save_session(&hub.info(sid).unwrap()).unwrap();
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    raw.execute(
+        "CREATE TRIGGER fail_events_insert BEFORE INSERT ON events \
+         BEGIN SELECT RAISE(ABORT, 'injected write failure'); END;",
+        [],
+    )
+    .unwrap();
+    drop(raw);
+
+    let mut bus = hub.bus.subscribe();
+    assert!(hub.send(sid, "hello", vec![], false, None).is_err());
+
+    let info = hub.info(sid).unwrap();
+    assert_eq!(info.last_seq, 0);
+    assert!(info.turn.is_none());
+    assert_eq!(info.status, SessionStatus::Idle);
+    while let Ok(msg) = bus.try_recv() {
+        assert_ne!(msg.method, methods::EV_SESSION_EVENT);
+        assert_ne!(msg.method, methods::EV_SESSION_UPDATED);
+    }
+}
+
+#[test]
+fn turn_end_finalizes_checkpoint_before_idle_broadcast_and_avoids_ref_collision() {
+    let d = tempfile::tempdir().unwrap();
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    run(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("a.txt"), "a0\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(
+        d.path().join("base"),
+        d.path().join("home"),
+    ));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
+    let sid = "ffffffff-0000-0000-0000-000000000005";
+    let mut rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 1);
+    let rt = hub.get(sid).unwrap();
+    rt.info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+
+    hub.send(sid, "Edit a.txt", vec![], false, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(_))));
+    std::fs::write(repo.join("a.txt"), "a1\n").unwrap();
+
+    let mut bus = hub.bus.subscribe();
+    hub.emit(sid, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    let ups = updates(&mut bus);
+    let idle_ups: Vec<_> = ups.into_iter().filter(|u| u.status == SessionStatus::Idle).collect();
+    assert_eq!(idle_ups.len(), 1, "must emit exactly one Idle broadcast");
+    assert_eq!(idle_ups[0].checkpoints.len(), 1);
+    assert_eq!(idle_ups[0].checkpoints[0].turn, 1);
+    assert_eq!(idle_ups[0].checkpoints[0].files_changed, 1);
+
+    // Even if persisted checkpoints were trimmed/cleared, next_checkpoint_turn prevents ref collision
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.checkpoints.clear();
+    }
+    rt.turn.lock().unwrap().next_checkpoint_turn = 5;
+
+    hub.send(sid, "Edit a.txt again", vec![], false, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(_))));
+    std::fs::write(repo.join("a.txt"), "a2\n").unwrap();
+    hub.emit(sid, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    let info2 = hub.info(sid).unwrap();
+    assert_eq!(info2.checkpoints.len(), 1);
+    assert_eq!(info2.checkpoints[0].turn, 6);
+    assert!(info2.checkpoints[0].base_ref.contains("/t6-"));
+    assert!(info2.checkpoints[0].end_ref.as_deref().is_some_and(|r| r.contains("/t6-")));
+}
+#[test]
+fn process_and_turn_rt_reset_clears_all_transient_fields_on_clear_and_mode_switch() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx = live(&hub, "s-reset", SessionMode::Structured, SessionStatus::Idle, 0);
+    let rt = hub.get("s-reset").unwrap();
+
+    rt.queue.lock().unwrap().push_back(Queued {
+        id: "q1".into(),
+        text: "queued".into(),
+        images: vec![],
+        now: false,
+        origin: None,
+        reads: vec![],
+    });
+    rt.term.lock().unwrap().extend(b"hello");
+    rt.watch_active.store(true, Ordering::Relaxed);
+    {
+        let mut proc = rt.proc.lock().unwrap();
+        proc.commands.push(SlashCommand {
+            name: "test".into(),
+            description: "desc".into(),
+            hint: String::new(),
+        });
+        proc.restart_pending = true;
+    }
+    {
+        let mut turn = rt.turn.lock().unwrap();
+        turn.pending.insert("req-1".into());
+        turn.pending_briefs.push(PendingBrief {
+            request_id: "req-1".into(),
+            tool_name: "Bash".into(),
+            title: "Run".into(),
+            detail_kind: None,
+            detail: None,
+            at: 1,
+            question: false,
+            options: vec![],
+        });
+        turn.last_text = "reply".into();
+        turn.live_text.push(("m1".into(), "delta".into()));
+        turn.turn_files.insert("a.rs".into());
+        turn.active_checkpoint = Some(ActiveCheckpoint {
+            turn: 2,
+            user_seq: 3,
+            base_ref: "refs/yi/checkpoints/s-reset/t2-1-base".into(),
+            base_tree: "tree1".into(),
+            worktree_key: "wt".into(),
+            shared_concurrent: false,
+        });
+        turn.side_context_pending = true;
+        turn.interrupted = true;
+        turn.resume_token = 10;
+        turn.limited = true;
+        turn.limit_probing = true;
+        turn.pending_handoff = Some("handoff".into());
+        turn.pending_failover = Some(("acc2".into(), Some(99), Some("5h".into())));
+        turn.failover_tried.push("acc1".into());
+        turn.qoder_plan = Some((PathBuf::from("/tmp/q"), vec![]));
+        turn.next_checkpoint_turn = 7;
+    }
+
+    let stale_mode = rt.reset_runtime_state(ResetKind::ModeSwitch);
+    assert_eq!(stale_mode.as_deref(), Some("refs/yi/checkpoints/s-reset/t2-1-base"));
+    assert!(rt.queue.lock().unwrap().is_empty());
+    assert!(rt.term.lock().unwrap().is_empty());
+    assert!(!rt.watch_active.load(Ordering::Relaxed));
+    {
+        let proc = rt.proc.lock().unwrap();
+        assert!(proc.commands.is_empty());
+        assert!(!proc.restart_pending);
+    }
+    {
+        let turn = rt.turn.lock().unwrap();
+        assert!(turn.pending.is_empty());
+        assert!(turn.pending_briefs.is_empty());
+        assert!(turn.last_text.is_empty());
+        assert!(turn.live_text.is_empty());
+        assert!(turn.turn_files.is_empty());
+        assert!(turn.active_checkpoint.is_none());
+        assert!(!turn.interrupted);
+        assert_eq!(turn.resume_token, 11);
+        assert!(!turn.limited);
+        assert!(!turn.limit_probing);
+        assert!(turn.pending_failover.is_none());
+        assert!(turn.failover_tried.is_empty());
+        assert!(turn.qoder_plan.is_none());
+        // ModeSwitch preserves handoff and checkpoint turn floor
+        assert!(turn.side_context_pending);
+        assert_eq!(turn.pending_handoff.as_deref(), Some("handoff"));
+        assert_eq!(turn.next_checkpoint_turn, 7);
+    }
+
+    // Clear also clears side_context_pending, pending_handoff, and next_checkpoint_turn
+    {
+        let mut turn = rt.turn.lock().unwrap();
+        turn.active_checkpoint = Some(ActiveCheckpoint {
+            turn: 8,
+            user_seq: 9,
+            base_ref: "refs/yi/checkpoints/s-reset/t8-2-base".into(),
+            base_tree: "tree2".into(),
+            worktree_key: "wt".into(),
+            shared_concurrent: false,
+        });
+    }
+    let stale_clear = rt.reset_runtime_state(ResetKind::Clear);
+    assert_eq!(stale_clear.as_deref(), Some("refs/yi/checkpoints/s-reset/t8-2-base"));
+    let turn = rt.turn.lock().unwrap();
+    assert_eq!(turn.resume_token, 12);
+    assert!(!turn.side_context_pending);
+    assert!(turn.pending_handoff.is_none());
+    assert_eq!(turn.next_checkpoint_turn, 0);
+}
+
+#[test]
+fn process_rt_retire_cmd_and_invalidate_bump_generation_atomically() {
+    let mut proc = ProcessRt::new();
+    assert_eq!(proc.generation, 0);
+    assert!(proc.retire_cmd().is_none());
+    assert_eq!(proc.generation, 0, "retire_cmd with no cmd leaves generation untouched");
+
+    let (tx, _rx) = mpsc::unbounded_channel();
+    proc.cmd = Some(tx);
+    assert!(proc.retire_cmd().is_some());
+    assert!(proc.cmd.is_none());
+    assert_eq!(proc.generation, 1);
+
+    assert!(proc.invalidate().is_none());
+    assert_eq!(proc.generation, 2, "invalidate always bumps generation even when cmd is None");
+
+    let (tx2, _rx2) = mpsc::unbounded_channel();
+    proc.cmd = Some(tx2);
+    assert!(proc.invalidate().is_some());
+    assert!(proc.cmd.is_none());
+    assert_eq!(proc.generation, 3);
+}
+
+#[test]
+fn sync_qoder_plan_emits_without_holding_turn_lock_deadlock() {
+    let (hub, _em, _rx) = test_emitter();
+    test_set_tool(&hub, "s", ToolKind::Qoder);
+    let config = tempfile::tempdir().unwrap();
+    let native_id = uuid::Uuid::new_v4().to_string();
+    hub.set_external_id("s", &native_id);
+    let task_dir = config.path().join("tasks").join(&native_id);
+    std::fs::create_dir_all(&task_dir).unwrap();
+    std::fs::write(task_dir.join("1.json"), r#"{"subject":"Plan step","status":"in_progress"}"#).unwrap();
+
+    assert!(hub.sync_qoder_plan("s", 0, config.path()));
+    assert!(hub.sync_qoder_plan("s", 0, config.path()));
+
+    let events = hub.backlog("s", 0).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].body,
+        EventBody::Plan {
+            entries: vec![PlanEntry {
+                content: "#1 Plan step".into(),
+                status: "in_progress".into(),
+            }],
+            session_scoped: true,
+        }
+    );
+}
+
+#[test]
+fn concurrent_emit_and_side_context_digest_no_deadlock() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx = live(&hub, "parent", SessionMode::Structured, SessionStatus::Running, 0);
+    std::thread::scope(|scope| {
+        let h1 = &hub;
+        scope.spawn(move || {
+            for i in 0..40 {
+                h1.emit(
+                    "parent",
+                    0,
+                    EventBody::AssistantDelta {
+                        id: format!("m-{i}"),
+                        delta: format!("chunk-{i} "),
+                    },
+                );
+                h1.emit(
+                    "parent",
+                    0,
+                    EventBody::AssistantText {
+                        id: format!("m-{i}"),
+                        text: format!("reply-{i}"),
+                    },
+                );
+                h1.emit(
+                    "parent",
+                    0,
+                    EventBody::TurnEnd {
+                        stop_reason: Some("end_turn".into()),
+                        model: None,
+                    },
+                );
+            }
+        });
+        let h2 = &hub;
+        scope.spawn(move || {
+            for _ in 0..40 {
+                let digest = h2.side_context_digest("parent");
+                assert!(digest.contains("<yi-side-context>"));
+            }
+        });
+    });
+}
+
+#[cfg(test)]
+mod attach_tests {
+    #[test]
+    fn attach_names() {
+        let home = std::env::temp_dir().join(format!("ah-attach-{}", std::process::id()));
+        std::env::set_var("YI_CONSOLE_HOME", &home);
+        let a = crate::hub::attach_file("s1", "../my notes.txt", "aGk=").unwrap();
+        let b = crate::hub::attach_file("s1", "my notes.txt", "aGk=").unwrap();
+        let (a, b) = (a["path"].as_str().unwrap().to_string(), b["path"].as_str().unwrap().to_string());
+        assert!(a.ends_with("my_notes.txt") && a.contains("files"), "{a}");
+        assert!(b.ends_with("my_notes (1).txt"), "{b}");
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "hi");
+        // Chunked upload: later chunks append to the end; files outside the directory or nonexistent files are refused
+        crate::hub::attach_append("s1", &a, "IHRoZXJl").unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "hi there");
+        let outside = home.join("x.txt");
+        std::fs::write(&outside, "x").unwrap();
+        assert!(crate::hub::attach_append("s1", &outside.display().to_string(), "aGk=").is_err());
+        assert!(crate::hub::attach_append("s2", &a, "aGk=").is_err());
+        let gone = a.replace("my_notes.txt", "gone.txt");
+        assert!(crate::hub::attach_append("s1", &gone, "aGk=").is_err());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::super::*;
+
+    #[test]
+    fn concurrent_settings_and_ui_lang_updates_stay_consistent_with_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("settings.json");
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+
+        let save_to = |s: &DaemonSettings| -> Result<()> {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::fs::write(&path, serde_json::to_string_pretty(s)?)?;
+            Ok(())
+        };
+
+        std::thread::scope(|scope| {
+            let h1 = &hub;
+            let s1 = &save_to;
+            scope.spawn(move || {
+                for i in 1..=10u32 {
+                    h1.update_settings_with(serde_json::json!({ "idleReleaseMinutes": i }), s1)
+                        .unwrap();
+                }
+            });
+            let h2 = &hub;
+            let s2 = &save_to;
+            scope.spawn(move || {
+                for i in 0..10u32 {
+                    let lang = if i % 2 == 0 { "en" } else { "zh" };
+                    h2.set_ui_lang_with(lang, s2).unwrap();
+                }
+            });
+        });
+
+        let disk: DaemonSettings = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mem = hub.settings.read().unwrap().clone();
+        assert_eq!(serde_json::to_value(&disk).unwrap(), serde_json::to_value(&mem).unwrap());
+        assert_eq!(mem.idle_release_minutes, Some(10));
+        assert_eq!(mem.ui_lang.as_deref(), Some("zh"));
+    }
+
+    fn model(id: &str) -> ModelOption {
+        ModelOption { id: id.into(), name: id.into(), description: String::new(), resolved: String::new(),
+            efforts: vec![], default_effort: String::new() }
+    }
+
+    fn session_model_ids(hub: &Arc<Hub>, sid: &str) -> Vec<String> {
+        hub.session_models(sid).unwrap()["models"].as_array().unwrap().iter()
+            .map(|m| m["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn refreshed_models_reach_a_running_session() {
+        let (hub, em, _rx) = test_emitter();
+        test_set_tool(&hub, "s", ToolKind::Codex);
+        // The process reported its list when it started; later lists only come from a refresh
+        em.models(vec![model("gpt-old")]);
+        assert_eq!(session_model_ids(&hub, "s"), ["gpt-old"]);
+        let saved = hub.apply_refreshed_models(ToolKind::Codex, None, &[model("gpt-old"), model("gpt-new")]);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(session_model_ids(&hub, "s"), ["gpt-old", "gpt-new"]);
+        assert_eq!(hub.cached_models(ToolKind::Codex, None).len(), 2);
+        // Another tool's refresh leaves this session alone
+        hub.apply_refreshed_models(ToolKind::Claude, None, &[model("opus")]);
+        assert_eq!(session_model_ids(&hub, "s"), ["gpt-old", "gpt-new"]);
+    }
+
+    #[test]
+    fn a_refresh_that_drops_the_thinking_level_tells_the_running_adapter() {
+        let (hub, em, mut rx) = test_emitter();
+        test_set_tool(&hub, "s", ToolKind::Codex);
+        let with_high = ModelOption { efforts: vec!["high".into()], ..model("gpt") };
+        em.models(vec![with_high]);
+        {
+            let rt = hub.get("s").unwrap();
+            let mut i = rt.info.lock().unwrap();
+            i.model = Some("gpt".into());
+            i.effort = Some("high".into());
+        }
+        while rx.try_recv().is_ok() {}
+        hub.apply_refreshed_models(ToolKind::Codex, None, &[ModelOption { efforts: vec!["low".into()], ..model("gpt") }]);
+        assert_eq!(hub.get("s").unwrap().info.lock().unwrap().effort, None);
+        let mut sent = vec![];
+        while let Ok(cmd) = rx.try_recv() { sent.push(format!("{cmd:?}")); }
+        assert!(sent.iter().any(|c| c == "SetEffort(\"\")"), "{sent:?}");
+    }
+
+    #[test]
+    fn a_cut_short_cursor_refresh_keeps_the_saved_list() {
+        let (hub, em, _rx) = test_emitter();
+        test_set_tool(&hub, "s", ToolKind::Cursor);
+        let many: Vec<_> = (0..10).map(|i| model(&format!("m{i}"))).collect();
+        em.models(many.clone());
+        let saved = hub.apply_refreshed_models(ToolKind::Cursor, None, &[model("auto")]);
+        // The saved list may also hold other tests' Cursor models (they share the test models file)
+        assert!(saved.len() >= 10);
+        assert_eq!(session_model_ids(&hub, "s"), saved.iter().map(|m| m.id.clone()).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn on_account_updated_releases_proc_lock_before_persisting_info() {
+    let (hub, accounts, _tmp) = claude_key_hub();
+    let view = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            tool: ToolKind::Claude,
+            id: None,
+            label: Some("acc".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: None,
+            priority: None,
+            api_config: Some(ApiKeyConfig { api_key: "sk-ant-acc".into(), ..Default::default() }),
+            verified_identity: None,
+            activate: false,
+        })
+        .unwrap();
+
+    for i in 0..24 {
+        let sid = format!("acct-lock-{i}");
+        let mut rx = live(&hub, &sid, SessionMode::Structured, SessionStatus::Idle, 0);
+        {
+            let rt = hub.get(&sid).unwrap();
+            let mut info = rt.info.lock().unwrap();
+            info.tool = ToolKind::Claude;
+            info.account_id = Some(view.id.clone());
+            info.account_label = Some(view.label.clone());
+            rt.proc.lock().unwrap().mcp_fingerprint = "stale-fingerprint".into();
+        }
+        let barrier = std::sync::Barrier::new(2);
+        let em = Emitter { hub: hub.clone(), sid: sid.clone(), gen: 0 };
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                for n in 0..8 {
+                    em.event(reply(&format!("ev-{n}")));
+                }
+            });
+            barrier.wait();
+            hub.on_account_updated(ToolKind::Claude, &view);
+        });
+        assert_eq!(hub.get(&sid).unwrap().info.lock().unwrap().status, SessionStatus::Exited);
+        assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Kill)));
+    }
+}

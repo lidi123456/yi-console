@@ -1,8 +1,12 @@
 //! Provider-neutral MCP configuration. Never rewrites a CLI's global configuration files.
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::io::{BufRead, Read, Write};
+use std::path::Path;
 use yi_proto::{DaemonSettings, McpServerConfig, McpTransport, ToolKind};
+
+pub const MAX_PROXY_LINE_BYTES: usize = 1024 * 1024;
 
 pub const DESKTOP_SERVER: &str = "yi_computer_use";
 pub const BROWSER_SERVER: &str = crate::browser::SERVER;
@@ -155,6 +159,157 @@ pub fn review(config: Value) -> Result<McpServerConfig> {
     Ok(serde_json::from_value(json!({"name":REVIEW_SERVER,"command":config["command"],"args":config["args"]}))?)
 }
 
+pub fn write_ticket_file(path: &Path, ticket: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let data = serde_json::to_vec(&json!({ "ticket": ticket }))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(&data)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, &data)?;
+    }
+    crate::util::restrict_file(path);
+    Ok(())
+}
+
+/// The proxy must reach this daemon's IPC pipe/socket: `--home` switches to a hashed name, so pass it
+/// only when the daemon itself runs with `YI_CONSOLE_HOME`.
+pub fn proxy_args(
+    home: Option<std::ffi::OsString>,
+    subcmd: &str,
+    sid: &str,
+    extra: &[(&str, &str)],
+    ticket_path: &Path,
+) -> Vec<String> {
+    let mut args = vec![];
+    if let Some(h) = home.filter(|v| !v.is_empty()) {
+        args.extend(["--home".into(), h.to_string_lossy().into_owned()]);
+    }
+    args.extend([subcmd.into(), "--session".into(), sid.into()]);
+    for &(k, v) in extra {
+        args.extend([k.into(), v.into()]);
+    }
+    args.extend([
+        "--ticket-file".into(),
+        ticket_path.to_string_lossy().into_owned(),
+    ]);
+    args
+}
+
+pub fn tool_ok(text: &str, structured: Value) -> Value {
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": structured,
+        "isError": false,
+    })
+}
+
+pub fn tool_error(msg: &str) -> Value {
+    json!({
+        "content": [{"type": "text", "text": msg}],
+        "isError": true,
+    })
+}
+
+pub struct StdioProxyConfig<'a> {
+    pub method: &'a str,
+    pub timeout_secs: u64,
+    pub missing_ticket_err: &'a str,
+    pub invalid_ticket_err: &'a str,
+    pub require_server: bool,
+}
+
+pub fn run_stdio_proxy(args: &[String], cfg: StdioProxyConfig<'_>) -> Result<()> {
+    let arg = |key: &str| {
+        args.iter()
+            .position(|a| a == key)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let sid = arg("--session").ok_or_else(|| anyhow!("缺少会话标识"))?;
+    let server = if cfg.require_server {
+        Some(arg("--server").ok_or_else(|| anyhow!("缺少 MCP 名称"))?)
+    } else {
+        None
+    };
+    let path = arg("--ticket-file").ok_or_else(|| anyhow!("{}", cfg.missing_ticket_err))?;
+    let value: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let ticket = value["ticket"]
+        .as_str()
+        .ok_or_else(|| anyhow!("{}", cfg.invalid_ticket_err))?
+        .to_string();
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    run_stdio_proxy_io(stdin.lock(), stdout.lock(), |packet| {
+        let mut params = json!({ "sessionId": sid, "ticket": ticket, "packet": packet });
+        if let Some(srv) = server.as_deref() {
+            params["server"] = json!(srv);
+        }
+        // Never spawn a fresh daemon from here: a new daemon would not have this session's grant.
+        crate::daemon_request(cfg.method, params, false, cfg.timeout_secs)
+    })
+}
+
+pub(crate) fn run_stdio_proxy_io<R, W, F>(mut reader: R, mut writer: W, mut send: F) -> Result<()>
+where
+    R: BufRead,
+    W: Write,
+    F: FnMut(Value) -> Result<Value>,
+{
+    loop {
+        let mut line = String::new();
+        let n = (&mut reader)
+            .take((MAX_PROXY_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed_len = line.trim_end_matches(['\r', '\n']).len();
+        if trimmed_len > MAX_PROXY_LINE_BYTES {
+            bail!("MCP 请求过大");
+        }
+        let Ok(packet) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if packet.get("id").is_none() {
+            continue;
+        }
+        let id = packet["id"].clone();
+        let is_tool_call = packet["method"] == "tools/call";
+        let result = send(packet);
+        let response = match result {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(e) if is_tool_call => {
+                json!({"jsonrpc": "2.0", "id": id, "result": tool_error(&e.to_string())})
+            }
+            Err(e) => {
+                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.to_string()}})
+            }
+        };
+        serde_json::to_writer(&mut writer, &response)?;
+        writer.write_all(b"\n")?;
+        writer.flush()?;
+    }
+    Ok(())
+}
+
 /// Cache identity only; the digest is not used as an authorization credential.
 pub fn fingerprint(servers: &[McpServerConfig]) -> String {
     format!(
@@ -280,5 +435,76 @@ mod tests {
         settings.mcp_servers[0].enabled = false;
         assert!(selected(&settings, ToolKind::Kiro).is_empty());
         assert!(selected(&settings, ToolKind::Shell).is_empty());
+    }
+
+    #[test]
+    fn write_ticket_file_and_proxy_args_behave_consistently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("ticket.json");
+        write_ticket_file(&path, "sec-123").unwrap();
+        let raw: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["ticket"], "sec-123");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let f_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            let d_mode = std::fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(f_mode, 0o600);
+            assert_eq!(d_mode, 0o700);
+        }
+
+        let t = Path::new("t.json");
+        assert_eq!(
+            proxy_args(None, "client-mcp", "s1", &[("--server", "yi_bot")], t),
+            ["client-mcp", "--session", "s1", "--server", "yi_bot", "--ticket-file", "t.json"]
+        );
+        assert_eq!(
+            &proxy_args(Some("/iso".into()), "memory-mcp", "s1", &[], t)[..3],
+            ["--home", "/iso", "memory-mcp"]
+        );
+        assert_eq!(
+            proxy_args(Some("".into()), "browser-mcp", "s1", &[], t)[0],
+            "browser-mcp"
+        );
+    }
+
+    #[test]
+    fn stdio_proxy_io_skips_noise_wraps_tool_errors_and_caps_line_size() {
+        let input = concat!(
+            "\n",
+            "   \n",
+            "not-json\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"boom\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}\n"
+        );
+        let mut out = Vec::new();
+        run_stdio_proxy_io(std::io::Cursor::new(input.as_bytes()), &mut out, |pkt| {
+            match pkt["method"].as_str().unwrap() {
+                "ping" => Ok(json!({ "ok": true })),
+                "tools/call" => bail!("tool blew up"),
+                _ => bail!("other error"),
+            }
+        })
+        .unwrap();
+
+        let lines: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["result"]["ok"], true);
+        assert_eq!(lines[1]["result"]["isError"], true);
+        assert_eq!(lines[1]["result"]["content"][0]["text"], "tool blew up");
+        assert_eq!(lines[2]["error"]["code"], -32000);
+        assert_eq!(lines[2]["error"]["message"], "other error");
+
+        let huge = format!("{{\"id\":1,\"pad\":\"{}\"}}\n", "x".repeat(MAX_PROXY_LINE_BYTES + 32));
+        let mut huge_out = Vec::new();
+        let err = run_stdio_proxy_io(std::io::Cursor::new(huge.as_bytes()), &mut huge_out, |_| Ok(json!({})))
+            .unwrap_err();
+        assert!(err.to_string().contains("MCP 请求过大"));
     }
 }

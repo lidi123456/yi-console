@@ -96,6 +96,13 @@ pub struct ClientHub {
     ext: std::sync::OnceLock<Arc<dyn crate::ext::Extension>>,
 }
 
+/// Extract a structured JSON-RPC / application error code attached to an anyhow error chain, if any.
+pub fn error_code(e: &anyhow::Error) -> Option<i32> {
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<yi_proto::AppError>())
+        .map(|app| app.code)
+}
+
 /// Errors not worth retrying (they need the user to act)
 fn fatal_code(e: &str) -> Option<&'static str> {
     // The relay or the computer explicitly rejected this device (removed, pairings reset, identity mismatch): reconnecting won't help, so don't keep retrying
@@ -640,7 +647,10 @@ impl ClientHub {
             }
             _ => match self.ext.get().filter(|e| e.handles(cmd)).cloned() {
                 Some(ext) => ext.call(cmd, args).await?,
-                None => bail!("未知命令: {cmd}"),
+                None => return Err(yi_proto::AppError::new(
+                    yi_proto::error_codes::METHOD_NOT_FOUND,
+                    format!("未知命令: {cmd}"),
+                ).into()),
             },
         })
     }
@@ -669,13 +679,20 @@ impl ClientHub {
         };
         match (method, sid) {
             ("session.subscribe", Some(sid)) => {
-                let max = r["events"]
+                let mut cur = r["events"]
                     .as_array()
                     .and_then(|a| a.iter().filter_map(|e| e["seq"].as_i64()).max())
                     .unwrap_or(0);
                 let mut subs = c.subs.lock().unwrap();
                 let e = subs.entry(sid).or_insert(0);
-                *e = (*e).max(max);
+                if r["reset"].as_bool() == Some(true) && cur > 0 {
+                    *e = cur;
+                } else {
+                    if cur < *e {
+                        cur = *e;
+                    }
+                    *e = cur;
+                }
             }
             ("session.unsubscribe", Some(sid)) => {
                 c.subs.lock().unwrap().remove(&sid);
@@ -1107,7 +1124,7 @@ impl ClientHub {
         r
     }
 
-    /// After reconnecting, catch up events from the largest seq received for each session
+    /// After reconnecting, catch up events from the largest contiguous seq received for each session
     async fn resubscribe(&self, id: &str, c: &HostConn, rpc: &RpcConn) {
         let subs: Vec<(String, i64)> = c
             .subs
@@ -1116,6 +1133,10 @@ impl ClientHub {
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect();
+        self.resubscribe_list(id, c, rpc, subs).await;
+    }
+
+    async fn resubscribe_list(&self, id: &str, c: &HostConn, rpc: &RpcConn, subs: Vec<(String, i64)>) {
         for (sid, since) in subs {
             match self
                 .subscribe(c, rpc, json!({"sessionId": sid, "sinceSeq": since}))
@@ -1126,14 +1147,23 @@ impl ClientHub {
                         .as_array()
                         .and_then(|a| a.iter().filter_map(|e| e["seq"].as_i64()).max())
                     {
-                        c.subs.lock().unwrap().insert(sid.clone(), max.max(since));
+                        if let Some(v) = c.subs.lock().unwrap().get_mut(&sid) {
+                            if r["reset"].as_bool() == Some(true) {
+                                *v = max;
+                            } else {
+                                *v = (*v).max(max).max(since);
+                            }
+                        }
                     }
                     r["sessionId"] = json!(sid);
+                    r["sinceSeq"] = json!(since);
                     self.emit(json!({"type":"notification","hostId":id,
                         "method":"session.backlog","params":r}));
                 }
-                Err(_) => {
-                    c.subs.lock().unwrap().remove(&sid);
+                Err(e) => {
+                    if e.to_string().contains("不存在") {
+                        c.subs.lock().unwrap().remove(&sid);
+                    }
                 }
             }
         }
@@ -1145,9 +1175,14 @@ impl ClientHub {
                 n.params["sessionId"].as_str(),
                 n.params["event"]["seq"].as_i64(),
             ) {
+                let kind = n.params["event"]["kind"].as_str();
                 if let Some(v) = c.subs.lock().unwrap().get_mut(sid) {
-                    *v = (*v).max(seq);
+                    *v = advance_sub_seq(*v, seq, kind);
                 }
+            }
+        } else if n.method == "session.removed" {
+            if let Some(sid) = n.params["sessionId"].as_str() {
+                c.subs.lock().unwrap().remove(sid);
             }
         }
         if n.method == "client.call" {
@@ -1199,13 +1234,20 @@ impl ClientHub {
             ext.observe(id, &n.method, &n.params);
         }
         if n.method == "resync" {
+            let subs: Vec<(String, i64)> = c
+                .subs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect();
             let me = self.clone();
             let c = c.clone();
             let id = id.to_string();
             tokio::spawn(async move {
                 let rpc = c.rpc.lock().unwrap().clone();
                 if let Some(rpc) = rpc {
-                    me.resubscribe(&id, &c, &rpc).await;
+                    me.resubscribe_list(&id, &c, &rpc, subs).await;
                 }
             });
             return;
@@ -1630,9 +1672,20 @@ fn read_local_preview(
     Ok(buf)
 }
 
+/// Advance a cached subscription watermark only across contiguous sequences (or explicit clear resets).
+pub(crate) fn advance_sub_seq(cur: i64, seq: i64, kind: Option<&str>) -> i64 {
+    if kind == Some("cleared") {
+        cur.max(seq)
+    } else if seq == cur + 1 {
+        seq
+    } else {
+        cur
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{local_file_identity, open_local_preview_file, read_local_preview, LocalPreviewErr};
+    use super::{advance_sub_seq, local_file_identity, open_local_preview_file, read_local_preview, LocalPreviewErr};
 
     #[test]
     fn local_preview_enforces_root_and_regular_file() {
@@ -1680,5 +1733,14 @@ mod tests {
             read_local_preview(&target.display().to_string(), None, Some(id_a), 1024),
             Err(LocalPreviewErr::IdentityChanged)
         ));
+    }
+
+    #[test]
+    fn sub_seq_advances_only_contiguously_or_on_clear() {
+        assert_eq!(advance_sub_seq(5, 6, Some("assistant_text")), 6);
+        assert_eq!(advance_sub_seq(5, 8, Some("assistant_text")), 5);
+        assert_eq!(advance_sub_seq(5, 0, Some("assistant_delta")), 5);
+        assert_eq!(advance_sub_seq(5, 12, Some("cleared")), 12);
+        assert_eq!(advance_sub_seq(12, 10, Some("cleared")), 12);
     }
 }

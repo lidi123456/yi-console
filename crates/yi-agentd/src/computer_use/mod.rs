@@ -1,10 +1,10 @@
 //! Session-scoped desktop tools. Providers can reach only this gateway, never the driver's transport.
+use crate::mcp::write_ticket_file;
 use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -196,16 +196,7 @@ impl Desktop {
             proxy: None,
         };
         let path = Self::ticket_path(sid);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                path.parent().unwrap(),
-                std::fs::Permissions::from_mode(0o700),
-            )?;
-        }
-        std::fs::write(&path, serde_json::to_vec(&json!({"ticket": grant.ticket}))?)?;
+        write_ticket_file(&path, &grant.ticket)?;
         control.grants.insert(sid.into(), grant);
         drop(control);
         self.bump(sid);
@@ -959,59 +950,20 @@ pub(crate) fn proxy_access(bound: Option<(u32, Option<u32>)>, pid: u32, parent: 
 /// The proxy must reach this daemon's pipe. --home switches to a hashed pipe name (see paths::pipe_name), so pass it
 /// only when the daemon itself runs with YI_CONSOLE_HOME; otherwise the proxy would look for a different daemon.
 fn proxy_args(home: Option<std::ffi::OsString>, sid: &str, ticket: &std::path::Path) -> Vec<String> {
-    let mut args = vec![];
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
-        args.extend(["--home".to_string(), home.to_string_lossy().into_owned()]);
-    }
-    args.extend(["computer-use-mcp", "--session", sid, "--ticket-file"].map(String::from));
-    args.push(ticket.to_string_lossy().into_owned());
-    args
+    crate::mcp::proxy_args(home, "computer-use-mcp", sid, &[], ticket)
 }
 
 pub fn proxy_main(args: &[String]) -> Result<()> {
-    let arg = |key: &str| {
-        args.iter()
-            .position(|a| a == key)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
-    let sid = arg("--session").ok_or_else(|| anyhow!("缺少会话标识"))?;
-    let path = arg("--ticket-file").ok_or_else(|| anyhow!("缺少桌面连接凭据"))?;
-    let value: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    let ticket = value["ticket"]
-        .as_str()
-        .ok_or_else(|| anyhow!("桌面连接凭据无效"))?;
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.len() > 128 * 1024 {
-            bail!("MCP 请求过大");
-        }
-        let packet: Value = serde_json::from_str(&line)?;
-        if packet.get("id").is_none() {
-            continue;
-        }
-        let id = packet["id"].clone();
-        // Never start a daemon from here: a new one has no grant for this session
-        let result = crate::daemon_call_running(
-            yi_proto::methods::COMPUTER_USE_MCP,
-            json!({"sessionId":sid,"ticket":ticket,"packet":packet}),
-        );
-        let response = match result {
-            Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
-            Err(e) if packet["method"] == "tools/call" => {
-                json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":e.to_string()}]}})
-            }
-            Err(e) => {
-                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":e.to_string()}})
-            }
-        };
-        serde_json::to_writer(&mut stdout, &response)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
-    }
-    Ok(())
+    crate::mcp::run_stdio_proxy(
+        args,
+        crate::mcp::StdioProxyConfig {
+            method: yi_proto::methods::COMPUTER_USE_MCP,
+            timeout_secs: 30,
+            missing_ticket_err: "缺少桌面连接凭据",
+            invalid_ticket_err: "桌面连接凭据无效",
+            require_server: false,
+        },
+    )
 }
 
 /// The CLI keeps the original model result. Only the console's display copy drops screenshot bytes.

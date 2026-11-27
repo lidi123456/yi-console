@@ -1,7 +1,7 @@
 //! JSON-RPC connection to yi-agentd (line-delimited JSON), independent of the transport (stdio / SSH channel / relay).
 
 use anyhow::{anyhow, Result};
-use yi_proto::{Message, Notification, Request};
+use yi_proto::{AppError, Message, Notification, Request, RpcError};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -10,7 +10,14 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>>;
+
+fn disconnected_rpc_err() -> RpcError {
+    RpcError {
+        code: yi_proto::error_codes::INTERNAL,
+        message: "连接已断开".into(),
+    }
+}
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow_and_update() {
@@ -29,6 +36,24 @@ pub struct RpcConn {
     next: AtomicU64,
     closed: watch::Receiver<bool>,
     cancel_tx: watch::Sender<bool>,
+}
+
+/// Per-method RPC timeout budget in seconds (model probing and history pages allow 120s).
+pub(crate) fn rpc_timeout_secs(method: &str) -> u64 {
+    match method {
+        // Model lists and quota probes may start the tool to ask it (`probe::MODELS_BUDGET`, 100 s)
+        "history.list"
+        | "history.read"
+        | "session.history"
+        | "session.create"
+        | "hello"
+        | "tools.detect"
+        | "tools.models"
+        | "tools.modelConfig"
+        | "tools.quotas"
+        | "session.models" => 120,
+        _ => 60,
+    }
 }
 
 impl RpcConn {
@@ -82,7 +107,7 @@ impl RpcConn {
             drop(w);
             let _ = cancel_tx_w.send(true);
             for (_, tx) in p1.lock().unwrap().drain() {
-                let _ = tx.send(Err("连接已断开".into()));
+                let _ = tx.send(Err(disconnected_rpc_err()));
             }
             if rem1.fetch_sub(1, Ordering::AcqRel) == 1 {
                 let _ = c1.send(true);
@@ -107,7 +132,7 @@ impl RpcConn {
                     Ok(Message::Response(resp)) => {
                         if let Some(tx) = p2.lock().unwrap().remove(&resp.id) {
                             let _ = tx.send(match resp.error {
-                                Some(e) => Err(e.message),
+                                Some(e) => Err(e),
                                 None => Ok(resp.result.unwrap_or(Value::Null)),
                             });
                         }
@@ -120,7 +145,7 @@ impl RpcConn {
             let _ = cancel_tx_r.send(true);
             // Connection lost: fail every pending request
             for (_, tx) in p2.lock().unwrap().drain() {
-                let _ = tx.send(Err("连接已断开".into()));
+                let _ = tx.send(Err(disconnected_rpc_err()));
             }
             if rem2.fetch_sub(1, Ordering::AcqRel) == 1 {
                 let _ = closed_tx.send(true);
@@ -140,17 +165,12 @@ impl RpcConn {
     pub fn close(&self) {
         let _ = self.cancel_tx.send(true);
         for (_, tx) in self.pending.lock().unwrap().drain() {
-            let _ = tx.send(Err("连接已断开".into()));
+            let _ = tx.send(Err(disconnected_rpc_err()));
         }
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        let timeout = match method {
-            // Model lists may start the tool to ask it (`probe::MODELS_BUDGET`, 100 s)
-            "history.list" | "history.read" | "session.history" | "session.create" | "hello" | "tools.detect"
-            | "tools.models" | "session.models" => 120,
-            _ => 60,
-        };
+        let timeout = rpc_timeout_secs(method);
         self.call_timeout(method, params, Duration::from_secs(timeout)).await
     }
 
@@ -176,7 +196,7 @@ impl RpcConn {
         }
         match tokio::time::timeout(t, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(e))) => Err(anyhow!(e)),
+            Ok(Ok(Err(e))) => Err(AppError::new(e.code, e.message).into()),
             Ok(Err(_)) => Err(anyhow!("连接已断开")),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
@@ -283,5 +303,46 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    #[test]
+    fn rpc_timeout_includes_model_config_and_quotas() {
+        assert_eq!(rpc_timeout_secs("tools.modelConfig"), 120);
+        assert_eq!(rpc_timeout_secs("tools.quotas"), 120);
+        assert_eq!(rpc_timeout_secs("tools.models"), 120);
+        assert_eq!(rpc_timeout_secs("fs.read"), 60);
+    }
+
+    #[tokio::test]
+    async fn preserves_structured_rpc_error_code_across_wire() {
+        use tokio::io::AsyncBufReadExt;
+
+        let (client_stream, server_stream) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(client_stream);
+        let rpc = RpcConn::start(r, w, Arc::new(|_| {}));
+
+        let (sr, mut sw) = tokio::io::split(server_stream);
+        let srv = tokio::spawn(async move {
+            let mut lines = BufReader::new(sr).lines();
+            let line = lines.next_line().await.unwrap().unwrap();
+            let req: Request = serde_json::from_str(&line).unwrap();
+            let resp = yi_proto::Response {
+                id: req.id,
+                result: None,
+                error: Some(RpcError {
+                    code: yi_proto::error_codes::CONFLICT,
+                    message: "conflict from peer".into(),
+                }),
+            };
+            let mut out = serde_json::to_string(&resp).unwrap();
+            out.push('\n');
+            sw.write_all(out.as_bytes()).await.unwrap();
+            sw.flush().await.unwrap();
+        });
+
+        let err = rpc.call("fs.write", serde_json::json!({})).await.unwrap_err();
+        assert_eq!(crate::error_code(&err), Some(yi_proto::error_codes::CONFLICT));
+        assert!(err.to_string().contains("conflict from peer"));
+        srv.await.unwrap();
     }
 }

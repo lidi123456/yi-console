@@ -7,6 +7,7 @@ use yi_connector::{cut, emit, http, kv_get, kv_set, ContextMessage, ContextPage,
 
 const API: &str = "https://api.github.com";
 const MAX_TEXT: usize = 4000;
+const MAX_POLL_PAGES: usize = 8;
 
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -109,44 +110,150 @@ pub fn to_event(n: &Value, comment: &Value, me: &str) -> Option<Event> {
     )
 }
 
+/// Parse an RFC 8288 `Link` header for `rel="next"`, restricted to GitHub API URLs.
+pub fn next_link(header: &str) -> Option<String> {
+    for part in header.split(',') {
+        let Some(start) = part.find('<') else { continue };
+        let Some(end_rel) = part[start + 1..].find('>') else { continue };
+        let url = part[start + 1..start + 1 + end_rel].trim();
+        let params = &part[start + 1 + end_rel + 1..];
+        let is_next = params.split(';').any(|p| {
+            let Some((k, v)) = p.trim().split_once('=') else { return false };
+            if !k.trim().eq_ignore_ascii_case("rel") {
+                return false;
+            }
+            let val = v.trim().trim_matches('"');
+            val.split_whitespace().any(|tok| tok.eq_ignore_ascii_case("next"))
+        });
+        if is_next && url.starts_with("https://api.github.com/") {
+            return Some(url.to_string());
+        }
+    }
+    None
+}
+
+#[derive(Debug, PartialEq)]
+pub enum CommentFetch {
+    Ok(Value),
+    Missing,
+    Retryable(String),
+}
+
+pub fn classify_comment_response(resp: Result<http::Response, String>) -> CommentFetch {
+    match resp {
+        Err(e) => CommentFetch::Retryable(e),
+        Ok(r) if r.ok() => match r.json::<Value>() {
+            Ok(v) => CommentFetch::Ok(v),
+            Err(e) => CommentFetch::Retryable(e),
+        },
+        Ok(r) if matches!(r.status, 404 | 410 | 422) => CommentFetch::Missing,
+        Ok(r) => CommentFetch::Retryable(format!("HTTP {}: {}", r.status, cut(&r.body, 200))),
+    }
+}
+
 fn poll() -> Result<u64, String> {
     let c = config()?;
     let me = me(&c.token)?;
-    let mut req = api("GET", "/notifications?participating=true&per_page=50", &c.token);
-    if let Some(lm) = kv_get("lastModified") {
-        req = req.header("if-modified-since", lm);
-    }
-    let r = req.send()?;
-    let interval = r.header("x-poll-interval").and_then(|s| s.parse().ok()).unwrap_or(60u64);
-    match r.status {
-        304 => return Ok(interval),
-        401 => return Err("The access token is invalid or has expired".into()),
-        _ => {}
-    }
-    if let Some(lm) = r.header("last-modified") {
-        kv_set("lastModified", lm);
-    }
-    let list: Vec<Value> = r.expect_json()?;
-    for n in list.iter().rev() {
-        let repo = n["repository"]["full_name"].as_str().unwrap_or("");
-        if !c.repos.is_empty() && !c.repos.iter().any(|x| x.trim().eq_ignore_ascii_case(repo)) {
-            continue;
+    let mut pages: Vec<Vec<Value>> = vec![];
+    let mut url = "/notifications?participating=true&per_page=50".to_string();
+    let mut first_last_modified: Option<String> = None;
+    let mut min_interval: u64 = 60;
+    let mut incomplete_pages = false;
+
+    for page in 0..MAX_POLL_PAGES {
+        let mut req = api("GET", &url, &c.token);
+        if page == 0 {
+            if let Some(lm) = kv_get("lastModified") {
+                req = req.header("if-modified-since", lm);
+            }
         }
-        let latest = n["subject"]["latest_comment_url"].as_str().or(n["subject"]["url"].as_str()).unwrap_or("");
-        let comment: Value = if latest.is_empty() {
-            Value::Null
-        } else {
-            api("GET", latest, &c.token).send().ok().filter(|r| r.ok()).and_then(|r| r.json().ok()).unwrap_or(Value::Null)
+        let r = match req.send() {
+            Ok(r) => r,
+            Err(e) => {
+                if page == 0 {
+                    return Err(e);
+                }
+                yi_connector::warn(&format!("GitHub notifications page {} failed: {e}", page + 1));
+                incomplete_pages = true;
+                break;
+            }
         };
-        if let Some(e) = to_event(n, &comment, &me) {
-            emit(e);
+        if let Some(interval) = r.header("x-poll-interval").and_then(|s| s.parse::<u64>().ok()) {
+            min_interval = min_interval.max(interval);
         }
-        // Read: the next poll only brings what is new
-        if let Some(id) = n["id"].as_str() {
-            let _ = api("PATCH", &format!("/notifications/threads/{id}"), &c.token).send();
+        if page == 0 && r.status == 304 {
+            return Ok(min_interval);
+        }
+        if r.status == 401 {
+            if page == 0 {
+                return Err("The access token is invalid or has expired".into());
+            }
+            incomplete_pages = true;
+            break;
+        }
+        if page == 0 {
+            first_last_modified = r.header("last-modified").map(str::to_string);
+        }
+        let next = r.header("link").and_then(next_link);
+        let list: Vec<Value> = match r.expect_json() {
+            Ok(v) => v,
+            Err(e) => {
+                if page == 0 {
+                    return Err(e);
+                }
+                yi_connector::warn(&format!("GitHub notifications page {} error: {e}", page + 1));
+                incomplete_pages = true;
+                break;
+            }
+        };
+        pages.push(list);
+        match next {
+            None => break,
+            Some(_) if page + 1 >= MAX_POLL_PAGES => {
+                incomplete_pages = true;
+                break;
+            }
+            Some(u) => url = u,
         }
     }
-    Ok(interval)
+
+    let mut had_retryable_err = false;
+    for list in pages.iter().rev() {
+        for n in list.iter().rev() {
+            let repo = n["repository"]["full_name"].as_str().unwrap_or("");
+            if !c.repos.is_empty() && !c.repos.iter().any(|x| x.trim().eq_ignore_ascii_case(repo)) {
+                continue;
+            }
+            let latest = n["subject"]["latest_comment_url"].as_str().or(n["subject"]["url"].as_str()).unwrap_or("");
+            let comment = if latest.is_empty() {
+                Value::Null
+            } else {
+                match classify_comment_response(api("GET", latest, &c.token).send()) {
+                    CommentFetch::Ok(v) => v,
+                    CommentFetch::Missing => Value::Null,
+                    CommentFetch::Retryable(why) => {
+                        yi_connector::warn(&format!("Skipping notification comment fetch ({latest}): {why}"));
+                        had_retryable_err = true;
+                        continue;
+                    }
+                }
+            };
+            if let Some(e) = to_event(n, &comment, &me) {
+                emit(e);
+            }
+            // Read: the next poll only brings what is new
+            if let Some(id) = n["id"].as_str() {
+                let _ = api("PATCH", &format!("/notifications/threads/{id}"), &c.token).send();
+            }
+        }
+    }
+
+    if !had_retryable_err && !incomplete_pages {
+        if let Some(lm) = first_last_modified {
+            kv_set("lastModified", &lm);
+        }
+    }
+    Ok(min_interval)
 }
 
 fn schedule(seconds: u64) {
@@ -275,5 +382,21 @@ mod tests {
         let e = to_event(&ci, &Value::Null, "me").unwrap().0;
         assert!(!e.addressed);
         assert_eq!(e.thread, "github:a/b:ci");
+    }
+
+    #[test]
+    fn pagination_link_and_comment_classification() {
+        let h = r#"<https://api.github.com/notifications?page=2>; rel="next", <https://api.github.com/notifications?page=4>; rel="last""#;
+        assert_eq!(next_link(h).as_deref(), Some("https://api.github.com/notifications?page=2"));
+        assert_eq!(next_link(r#"<https://evil.example.com/x>; rel="next""#), None);
+        assert_eq!(next_link(r#"<https://api.github.com/notifications?page=1>; rel="prev""#), None);
+
+        let resp = |status: u16, body: &str| http::Response { status, headers: Default::default(), body: body.into() };
+        assert_eq!(classify_comment_response(Ok(resp(200, r#"{"body":"hi"}"#))), CommentFetch::Ok(json!({"body": "hi"})));
+        assert_eq!(classify_comment_response(Ok(resp(404, "{}"))), CommentFetch::Missing);
+        assert_eq!(classify_comment_response(Ok(resp(410, "{}"))), CommentFetch::Missing);
+        assert!(matches!(classify_comment_response(Ok(resp(503, "busy"))), CommentFetch::Retryable(_)));
+        assert!(matches!(classify_comment_response(Ok(resp(429, "rate"))), CommentFetch::Retryable(_)));
+        assert!(matches!(classify_comment_response(Err("timeout".into())), CommentFetch::Retryable(_)));
     }
 }

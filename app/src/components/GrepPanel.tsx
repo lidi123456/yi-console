@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { buildGrepReplaceOpts, dirtyDraftSignature, isGrepStale, isGrepStaleWithLiveDirty, type GrepParams } from '../grepState';
 import { getT } from '../i18n';
+import { isUnknownMethod, rpcErrorMessage } from '../rpcError';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
 import { lsGet, lsSet } from '../util';
-import { FileIcon } from './FilePanel';
+import { FileIcon } from './fileIcons';
 import { Icon } from './Icon';
 import { askConfirm } from './Overlay';
 
@@ -38,6 +40,8 @@ interface Result {
   stat?: Record<string, [number, number]>;
   /** Whether the search included the replace text (rows then show the replacement) */
   withRep?: boolean;
+  /** Exact input parameters that produced this result (used to detect staleness and lock replace options) */
+  params?: GrepParams;
   error?: string;
 }
 
@@ -171,6 +175,22 @@ export function GrepPanel({
   const hi = useHistory('wp-grep-inc-hist', inc, setInc);
   const he = useHistory('wp-grep-exc-hist', exc, setExc);
   const openKey = openOnly ? openFiles.join('\n') : '';
+  const dirtyKey = useMemo(() => dirtyDraftSignature(dirty), [dirty?.rel, dirty?.draft]);
+  const liveParams: GrepParams = {
+    root,
+    query: term,
+    caseSensitive: cs,
+    wholeWord: ww,
+    regex: re,
+    include: inc.trim(),
+    exclude: exc.trim(),
+    openOnly,
+    openKey,
+    withRep: showRep,
+    replace: rep,
+    preserveCase: pc,
+    dirtyKey,
+  };
 
   useEffect(() => {
     if (visible) input.current?.focus();
@@ -214,23 +234,32 @@ export function GrepPanel({
       return;
     }
     let alive = true;
+    const snap = liveParams;
     const t = setTimeout(() => {
       setBusy(true);
-      const range = { include: inc.trim(), exclude: exc.trim(), ...(openOnly ? { paths: openFiles } : {}) };
-      const withRep = showRep;
-      rpc<Omit<Result, 'q'>>(hostId, 'fs.grep', {
-        root,
-        query: term,
-        caseSensitive: cs,
-        wholeWord: ww,
-        regex: re,
+      const liveDirty = getLiveDirty?.();
+      const dirtyForSearch = getLiveDirty ? (liveDirty ? { rel: liveDirty.rel, draft: liveDirty.draft } : null) : dirty;
+      const overrides = dirtyForSearch ? { [dirtyForSearch.rel]: dirtyForSearch.draft } : undefined;
+      const snapWithLive: GrepParams = { ...snap, dirtyKey: dirtyDraftSignature(dirtyForSearch) };
+      const range = {
+        include: snap.include,
+        exclude: snap.exclude,
+        ...(snap.openOnly ? { paths: openFiles } : {}),
+        ...(overrides ? { overrides } : {}),
+      };
+      rpc<Omit<Result, 'q' | 'params'>>(hostId, 'fs.grep', {
+        root: snap.root,
+        query: snap.query,
+        caseSensitive: snap.caseSensitive,
+        wholeWord: snap.wholeWord,
+        regex: snap.regex,
         ...range,
-        ...(withRep ? { replace: rep, preserveCase: pc } : {}),
+        ...(snap.withRep ? { replace: snap.replace, preserveCase: snap.preserveCase } : {}),
         limit: 2000,
       })
         .then((r) => {
           if (!alive) return;
-          setRes({ ...r, q: term, withRep });
+          setRes({ ...r, q: snap.query, withRep: snap.withRep, params: snapWithLive });
           setDismissed(new Set());
           setGone(new Set());
         })
@@ -238,11 +267,12 @@ export function GrepPanel({
           (e) =>
             alive &&
             setRes({
-              q: term,
+              q: snap.query,
               hits: [],
               truncated: false,
               files: 0,
-              error: String((e as Error)?.message ?? e).includes('未知方法') ? tx('thisHostSDaemonIs') : String((e as Error)?.message ?? e),
+              params: snapWithLive,
+              error: isUnknownMethod(e) ? tx('thisHostSDaemonIs') : rpcErrorMessage(e),
             }),
         )
         .finally(() => alive && setBusy(false));
@@ -251,7 +281,7 @@ export function GrepPanel({
       alive = false;
       clearTimeout(t);
     };
-  }, [hostId, root, term, cs, ww, re, inc, exc, openOnly, openKey, showRep, showRep && rep, showRep && pc, nonce]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [hostId, root, term, cs, ww, re, inc, exc, openOnly, openKey, showRep, showRep && rep, showRep && pc, dirtyKey, nonce]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // One item per match, grouped by file, without dismissed ones (precompute display segments once)
   const groups = useMemo(() => {
@@ -379,8 +409,9 @@ export function GrepPanel({
   }, [flatRows, scrollToRowIndex]);
 
   const total = flat.length;
+  const stale = isGrepStale(res?.params, liveParams);
   const previewing = showRep && !!res?.withRep;
-  const canReplace = previewing && total > 0 && !working && !busy;
+  const canReplace = previewing && total > 0 && !working && !busy && !stale;
 
   const toggle = (k: 'cs' | 'ww' | 're' | 'open' | 'pc') => {
     const [v, set] = ({ cs: [cs, setCs], ww: [ww, setWw], re: [re, setRe], open: [openOnly, setOpenOnly], pc: [pc, setPc] } as const)[k] as [
@@ -395,23 +426,20 @@ export function GrepPanel({
     setShowRep(!showRep);
   };
 
-  const opts = () => ({
-    root,
-    query: res!.q,
-    caseSensitive: cs,
-    wholeWord: ww,
-    regex: re,
-    replace: rep,
-    preserveCase: pc,
-  });
-
   const replaceIn = async (items: Item[]) => {
-    if (!res || !items.length || working) return;
+    if (!res?.params || !items.length || working || busy || stale) return;
+    const liveDirty = getLiveDirty ? getLiveDirty() : undefined;
+    if (isGrepStaleWithLiveDirty(res.params, liveParams, liveDirty, dirty)) {
+      toast(tx('draftChanged'), 'error');
+      setNonce((n) => n + 1);
+      return;
+    }
+    const snap = res.params;
+    const replaceOpts = buildGrepReplaceOpts(snap);
     hq.push();
     hr.push();
     const byFile = new Map<string, Item[]>();
     for (const i of items) byFile.set(i.path, [...(byFile.get(i.path) ?? []), i]);
-    const liveDirty = getLiveDirty ? getLiveDirty() : null;
     const draftTarget = liveDirty && byFile.has(liveDirty.rel) ? liveDirty : null;
     const files = [...byFile.entries()]
       .filter(([p]) => p !== draftTarget?.rel)
@@ -424,7 +452,7 @@ export function GrepPanel({
       const written: string[] = [];
       const skipped: ReplaceOut['skipped'] = [];
       if (files.length) {
-        const r = await rpc<ReplaceOut>(hostId, 'fs.replace', { ...opts(), files });
+        const r = await rpc<ReplaceOut>(hostId, 'fs.replace', { ...replaceOpts, files });
         for (const f of r.files) {
           count += f.count;
           nfiles++;
@@ -433,9 +461,14 @@ export function GrepPanel({
         }
         skipped.push(...r.skipped);
       }
-      // The open file with unsaved edits: replace in the draft (every match in it, since the draft may differ from disk)
+      // The open file with unsaved edits: replace only the selected match coordinates in the draft
       if (draftTarget) {
-        const r = await rpc<ReplaceOut>(hostId, 'fs.replace', { ...opts(), dryRun: true, files: [{ path: draftTarget.rel, content: draftTarget.draft }] });
+        const draftItems = byFile.get(draftTarget.rel) ?? [];
+        const r = await rpc<ReplaceOut>(hostId, 'fs.replace', {
+          ...replaceOpts,
+          dryRun: true,
+          files: [{ path: draftTarget.rel, content: draftTarget.draft, matches: draftItems.map((i) => [i.line, i.col]) }],
+        });
         const f = r.files[0];
         if (f?.after != null && f.count) {
           const appliedRev = onDraft(f.after, { path: draftTarget.path, rev: draftTarget.rev, draft: draftTarget.draft });
@@ -446,6 +479,8 @@ export function GrepPanel({
           } else {
             skipped.push({ path: draftTarget.rel, reason: tx('draftChanged') });
           }
+        } else if (r.skipped[0]) {
+          skipped.push(r.skipped[0]);
         }
       }
       if (written.length) onReplaced(written);
@@ -497,12 +532,18 @@ export function GrepPanel({
   };
 
   const replaceAll = async () => {
-    if (!canReplace) return;
+    if (!canReplace || !res?.params) return;
+    const liveDirty = getLiveDirty ? getLiveDirty() : undefined;
+    if (isGrepStaleWithLiveDirty(res.params, liveParams, liveDirty, dirty)) {
+      toast(tx('draftChanged'), 'error');
+      setNonce((n) => n + 1);
+      return;
+    }
     const ok = await askConfirm({
       title: tx('replaceAll'),
       message:
-        tx('replaceConfirm', { occurrences: tx('occurrenceCount', { count: total }), files: tx('fileCount', { count: groups.length }), rep }) +
-        (res?.truncated ? tx('theListIsIncompleteOnly') : ''),
+        tx('replaceConfirm', { occurrences: tx('occurrenceCount', { count: total }), files: tx('fileCount', { count: groups.length }), rep: res.params.replace }) +
+        (res.truncated ? tx('theListIsIncompleteOnly') : ''),
       okText: tx('replace'),
     });
     if (ok) replaceIn(flat);
@@ -510,15 +551,27 @@ export function GrepPanel({
 
   const open = (it: Item) => {
     setCur(keyOf(it));
-    if (!previewing) return onOpen(it.path, it.line, it.col, it.len);
+    if (!previewing || !res?.params) return onOpen(it.path, it.line, it.col, it.len);
+    const liveDirty = getLiveDirty ? getLiveDirty() : undefined;
+    if (isGrepStaleWithLiveDirty(res.params, liveParams, liveDirty, dirty)) {
+      toast(tx('draftChanged'), 'error');
+      setNonce((n) => n + 1);
+      return;
+    }
     // Preview: the file with this file's listed matches replaced, as a diff (VS Code's replace preview)
     const its = groups.find(([p]) => p === it.path)?.[1] ?? [it];
-    const liveDirty = getLiveDirty?.();
-    const draft = liveDirty?.rel === it.path ? liveDirty.draft : dirty?.rel === it.path ? dirty.draft : undefined;
+    const draft =
+      liveDirty !== undefined
+        ? liveDirty?.rel === it.path
+          ? liveDirty.draft
+          : undefined
+        : dirty?.rel === it.path
+          ? dirty.draft
+          : undefined;
     rpc<ReplaceOut>(hostId, 'fs.replace', {
-      ...opts(),
+      ...buildGrepReplaceOpts(res.params),
       dryRun: true,
-      files: [{ path: it.path, ...(draft != null ? { content: draft } : { matches: its.map((i) => [i.line, i.col]) }) }],
+      files: [{ path: it.path, matches: its.map((i) => [i.line, i.col]), ...(draft != null ? { content: draft } : {}) }],
     })
       .then((r) => {
         const f = r.files[0];
@@ -718,7 +771,7 @@ export function GrepPanel({
                         <button
                           className="icon-btn"
                           title={tx('replaceAllInFile')}
-                          disabled={working}
+                          disabled={working || busy || stale}
                           onClick={(e) => (e.stopPropagation(), replaceIn(row.items))}
                         >
                           <Icon name="check" size={12} />
@@ -753,7 +806,7 @@ export function GrepPanel({
                     </span>
                     <span className="grep-acts">
                       {previewing && (
-                        <button className="icon-btn" title={tx('replace')} disabled={working} onClick={(e) => (e.stopPropagation(), replaceIn([row.item]))}>
+                        <button className="icon-btn" title={tx('replace')} disabled={working || busy || stale} onClick={(e) => (e.stopPropagation(), replaceIn([row.item]))}>
                           <Icon name="check" size={12} />
                         </button>
                       )}

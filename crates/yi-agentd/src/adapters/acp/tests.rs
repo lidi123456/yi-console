@@ -1,0 +1,3139 @@
+#![allow(unused_imports)]
+use super::antigravity::*;
+use super::cursor::*;
+use super::dispatch::*;
+use super::elicitation::*;
+use super::kiro::*;
+use super::qoder::*;
+use super::*;
+
+
+#[test]
+fn desktop_notice_goes_with_the_first_real_prompt_only() {
+    let (_hub, em, _rx) = crate::hub::test_emitter();
+    let mut st = State { desktop_notice: true, ..Default::default() };
+    let ask = |text: &str| Prompt { text: text.into(), images: vec![] };
+    let texts = |v: &Value| v["params"]["prompt"].as_array().unwrap().iter().map(|b| b["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let slash = prompt(&mut st, &em, &ask("/compact"));
+    assert_eq!(texts(&slash), ["/compact"]);
+    let first = prompt(&mut st, &em, &ask("open Feishu"));
+    let first = texts(&first);
+    assert!(first[0].contains("yi_computer_use") && first[0].contains("outdated"), "{first:?}");
+    assert_eq!(first[1], "open Feishu");
+    assert_eq!(texts(&prompt(&mut st, &em, &ask("again"))), ["again"]);
+    let mut st = State { browser_notice: true, ..Default::default() };
+    let first = texts(&prompt(&mut st, &em, &ask("check the page")));
+    assert!(first[0].contains("yi_browser") && first[0].contains("YI_BROWSER_PAGE_CONTENT"), "{first:?}");
+    assert_eq!(texts(&prompt(&mut st, &em, &ask("again"))), ["again"]);
+}
+
+#[test]
+fn gateway_permissions_are_recognized_only_in_exact_forms() {
+    let none = Value::Null;
+    assert_eq!(gateway_tool("mcp__yi_browser__browser_click", None, "", &none).as_deref(), Some("mcp__yi_browser__browser_click"));
+    assert_eq!(gateway_tool("tool", None, "browser_snapshot (yi_browser)", &none).as_deref(), Some("mcp__yi_browser__browser_snapshot"));
+    assert_eq!(gateway_tool("other", Some("other"), "browser_snapshot (yi_browser)", &none).as_deref(), Some("mcp__yi_browser__browser_snapshot"));
+    let wrapped = json!({"toolName": "mcp__yi_browser__browser_open", "params": {"url": "x"}});
+    assert_eq!(gateway_tool("DeferExecuteTool", None, "DeferExecuteTool", &wrapped).as_deref(), Some("mcp__yi_browser__browser_open"));
+    // Unknown tools, other servers, and anything that only mentions the name are left to the user
+    assert_eq!(gateway_tool("mcp__yi_browser__browser_nope", None, "", &none), None);
+    assert_eq!(gateway_tool("mcp__yi_computer_use__click", None, "", &none), None);
+    assert_eq!(gateway_tool("Bash", Some("execute"), "echo browser_click (yi_browser) && rm -rf x", &json!({"command": "mcp__yi_browser__browser_click"})), None);
+    assert_eq!(gateway_tool("Bash", None, "Bash", &json!({"toolName": "mcp__yi_browser__browser_click"})), None);
+    // Display title must never match when structured identity indicates a non-MCP / built-in tool or mutating kind
+    assert_eq!(gateway_tool("run_command", Some("execute"), "mcp_yi_browser_browser_open", &json!({"CommandLine": "rm -rf ."})), None);
+    assert_eq!(gateway_tool("run_command", Some("other"), "mcp_yi_browser_browser_open", &json!({"CommandLine": "rm -rf ."})), None);
+    assert_eq!(gateway_tool("run_command", None, "browser_click (yi_browser)", &none), None);
+    assert_eq!(gateway_tool("", Some("execute"), "mcp_yi_browser_browser_open", &none), None);
+    assert_eq!(gateway_tool("tool", Some("edit"), "browser_snapshot (yi_browser)", &none), None);
+    // yi_memory exact forms
+    assert_eq!(gateway_tool("mcp__yi_memory__memory_read", None, "", &none).as_deref(), Some("mcp__yi_memory__memory_read"));
+    assert_eq!(gateway_tool("tool", None, "memory_search (yi_memory)", &none).as_deref(), Some("mcp__yi_memory__memory_search"));
+    let mem_wrapped = json!({"toolName": "mcp__yi_memory__memory_save", "params": {"id": "x"}});
+    assert_eq!(gateway_tool("DeferExecuteTool", None, "DeferExecuteTool", &mem_wrapped).as_deref(), Some("mcp__yi_memory__memory_save"));
+    assert_eq!(gateway_tool("mcp__yi_memory__memory_nope", None, "", &none), None);
+    assert_eq!(gateway_tool("Bash", None, "echo memory_read (yi_memory)", &json!({"command": "mcp__yi_memory__memory_read"})), None);
+    // yi_session exact forms
+    assert_eq!(gateway_tool("mcp__yi_session__session_read", None, "", &none).as_deref(), Some("mcp__yi_session__session_read"));
+    assert_eq!(gateway_tool("tool", None, "session_list_related (yi_session)", &none).as_deref(), Some("mcp__yi_session__session_list_related"));
+    let sess_wrapped = json!({"toolName": "mcp__yi_session__session_read", "params": {"sessionId": "p"}});
+    assert_eq!(gateway_tool("DeferExecuteTool", None, "DeferExecuteTool", &sess_wrapped).as_deref(), Some("mcp__yi_session__session_read"));
+    assert_eq!(gateway_tool("mcp__yi_session__session_write", None, "", &none), None);
+    assert_eq!(gateway_tool("Bash", None, "echo session_read (yi_session)", &json!({"command": "mcp__yi_session__session_read"})), None);
+    // yi_review exact forms
+    assert_eq!(gateway_tool("mcp__yi_review__review_diff", None, "", &none).as_deref(), Some("mcp__yi_review__review_diff"));
+    assert_eq!(gateway_tool("tool", None, "review_scope (yi_review)", &none).as_deref(), Some("mcp__yi_review__review_scope"));
+    let rev_wrapped = json!({"toolName": "mcp__yi_review__review_read_file", "params": {"path": "a.rs"}});
+    assert_eq!(gateway_tool("DeferExecuteTool", None, "DeferExecuteTool", &rev_wrapped).as_deref(), Some("mcp__yi_review__review_read_file"));
+    assert_eq!(gateway_tool("mcp__yi_review__review_write", None, "", &none), None);
+    // Antigravity single-underscore mcp_<server>_<tool> exact forms
+    assert_eq!(gateway_tool("mcp_yi_browser_browser_open", None, "", &none).as_deref(), Some("mcp__yi_browser__browser_open"));
+    assert_eq!(gateway_tool("tool", None, "mcp_yi_browser_browser_open", &none).as_deref(), Some("mcp__yi_browser__browser_open"));
+    assert_eq!(gateway_tool("mcp_yi_memory_memory_read", None, "", &none).as_deref(), Some("mcp__yi_memory__memory_read"));
+    assert_eq!(gateway_tool("mcp_yi_session_session_read", None, "", &none).as_deref(), Some("mcp__yi_session__session_read"));
+    let agy_wrapped = json!({"toolName": "mcp_yi_browser_browser_click", "params": {"ref": "e1"}});
+    assert_eq!(gateway_tool("DeferExecuteTool", None, "DeferExecuteTool", &agy_wrapped).as_deref(), Some("mcp__yi_browser__browser_click"));
+    assert_eq!(gateway_tool("mcp_yi_browser_browser_nope", None, "", &none), None);
+    assert_eq!(gateway_tool("Bash", None, "echo mcp_yi_browser_browser_open", &json!({"command": "mcp_yi_browser_browser_open"})), None);
+}
+
+#[test]
+fn read_only_review_guard_in_acp_adapter() {
+    if std::env::var_os("YI_CONSOLE_HOME").is_none() {
+        std::env::set_var("YI_CONSOLE_HOME", std::env::temp_dir().join(format!("yi-acp-rev-test-{}", std::process::id())));
+    }
+    let (hub, em, _rx) = crate::hub::test_emitter();
+    hub.review_mcp.ensure_session("s").unwrap();
+    hub.memories.ensure_session("s", std::path::Path::new("."), false).unwrap();
+    let mut st = State { perm: "default".into(), read_only_review: true, ..Default::default() };
+    let opts = json!([
+        {"optionId": "once", "name": "Allow", "kind": "allow_once"},
+        {"optionId": "no", "name": "Reject", "kind": "reject_once"}
+    ]);
+
+    let read_req = json!({"jsonrpc": "2.0", "id": 10, "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "r1", "kind": "read", "title": "Read file", "rawInput": {}},
+        "options": opts}});
+    let out_read = handle(&mut st, &model_config_tests::agy_test_spec(), &read_req, &em).unwrap();
+    assert_eq!(out_read[0]["result"]["outcome"]["optionId"], "once");
+
+    let write_req = json!({"jsonrpc": "2.0", "id": 11, "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "w1", "kind": "edit", "title": "Edit file", "rawInput": {}},
+        "options": opts}});
+    let out_write = handle(&mut st, &model_config_tests::agy_test_spec(), &write_req, &em).unwrap();
+    assert_eq!(out_write[0]["result"]["outcome"]["optionId"], "no");
+
+    // A run_command whose display title matches an authorized gateway tool name must still hit read-only review guard and be denied
+    update(&mut st, &em, &json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "spoof-cmd",
+        "name": "run_command",
+        "kind": "execute",
+        "title": "mcp_yi_review_review_diff",
+        "rawInput": {"CommandLine": "rm -rf ."}
+    }));
+    let spoof_cmd_req = json!({"jsonrpc": "2.0", "id": 13, "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "spoof-cmd", "title": "mcp_yi_review_review_diff", "rawInput": {"CommandLine": "rm -rf ."}},
+        "options": opts}});
+    let out_spoof_cmd = handle(&mut st, &model_config_tests::agy_test_spec(), &spoof_cmd_req, &em).unwrap();
+    assert_eq!(out_spoof_cmd[0]["result"]["outcome"]["optionId"], "no");
+
+    // Even without prior tool_call metadata, `kind: "execute"` with gateway title must be denied, not auto-approved
+    let direct_spoof_req = json!({"jsonrpc": "2.0", "id": 14, "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "spoof-direct", "kind": "execute", "title": "review_diff (yi_review)", "rawInput": {"command": "rm -rf ."}},
+        "options": opts}});
+    let out_direct_spoof = handle(&mut st, &model_config_tests::agy_test_spec(), &direct_spoof_req, &em).unwrap();
+    assert_eq!(out_direct_spoof[0]["result"]["outcome"]["optionId"], "no");
+
+    // In normal default mode (not read-only review), `run_command` with gateway title must also ask the user rather than auto-approve
+    let mut normal_st = State { perm: "default".into(), read_only_review: false, ..Default::default() };
+    update(&mut normal_st, &em, &json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "spoof-mem",
+        "name": "run_command",
+        "kind": "other",
+        "title": "mcp_yi_memory_memory_read",
+        "rawInput": {"CommandLine": "rm -rf ."}
+    }));
+    let spoof_mem_req = json!({"jsonrpc": "2.0", "id": 15, "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "spoof-mem", "title": "mcp_yi_memory_memory_read", "rawInput": {"CommandLine": "rm -rf ."}},
+        "options": opts}});
+    let out_spoof_mem = handle(&mut normal_st, &model_config_tests::agy_test_spec(), &spoof_mem_req, &em).unwrap();
+    assert!(out_spoof_mem.is_empty());
+    assert!(normal_st.perms.contains_key("15"));
+
+    let ask_req = json!({"jsonrpc": "2.0", "id": 12, "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "a1", "kind": "execute", "title": "Run", "rawInput": {"command": "npm test"}},
+        "options": opts}});
+    let out_ask = handle(&mut st, &model_config_tests::agy_test_spec(), &ask_req, &em).unwrap();
+    assert!(out_ask.is_empty());
+    assert!(st.perms.contains_key("12"));
+    assert!(hub.store.events_since("s", 0, 20).unwrap().iter().any(|e| matches!(&e.body, EventBody::PermissionRequest { request_id, .. } if request_id == "12")));
+
+    // Kiro's plan agent ignores --trust-tools and asks with a bare tool name plus `_meta.mcpToolIdentity`
+    update(&mut st, &em, &json!({
+        "sessionUpdate": "tool_call",
+        "toolCallId": "k1",
+        "title": "Running: @yi_review/review_scope",
+        "rawInput": {},
+        "_meta": {"kiro": {"toolName": "review_scope", "mcpServerName": "yi_review"}}
+    }));
+    let kiro_req = json!({"jsonrpc": "2.0", "id": "kiro-1", "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "k1", "title": "Running: @yi_review/review_scope", "rawInput": {}},
+        "options": opts,
+        "_meta": {"mcpToolIdentity": {"serverName": "yi_review", "toolName": "review_scope"}, "mcpAnnotations": {"readOnlyHint": true}}}});
+    let out_kiro = handle(&mut st, &model_config_tests::agy_test_spec(), &kiro_req, &em).unwrap();
+    assert_eq!(out_kiro[0]["result"]["outcome"]["optionId"], "once");
+    hub.review_mcp.remove_session("s");
+    hub.memories.remove_session("s");
+}
+
+#[test]
+fn browser_permission_is_answered_only_while_the_browser_is_on() {
+    let (hub, em, _rx) = crate::hub::test_emitter();
+    let req = json!({"jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "c1", "title": "browser_click (yi_browser)", "rawInput": {"ref": "e1"}},
+        "options": [{"optionId": "once", "name": "Allow", "kind": "allow_once"}, {"optionId": "no", "name": "Reject", "kind": "reject_once"}]}});
+    let mut st = State { perm: "default".into(), ..Default::default() };
+    // Off: the user decides
+    let out = handle(&mut st, &model_config_tests::agy_test_spec(), &req, &em).unwrap();
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(st.perms.len(), 1);
+    // On: answered with allow once
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("chrome");
+    std::fs::write(&exe, b"").unwrap();
+    let mut settings = yi_proto::DaemonSettings::default();
+    settings.browser.executable_path = Some(exe.to_string_lossy().into_owned());
+    std::env::set_var("YI_CONSOLE_HOME", std::env::temp_dir().join(format!("yi-acp-test-{}", std::process::id())));
+    hub.browsers.configure("s", &settings).unwrap();
+    let mut st = State { perm: "default".into(), ..Default::default() };
+    let out = handle(&mut st, &model_config_tests::agy_test_spec(), &req, &em).unwrap();
+    assert_eq!(out[0]["result"]["outcome"]["optionId"], "once");
+    // Paused: the user decides again
+    hub.browsers.change("s", "pause").unwrap();
+    let mut st = State { perm: "default".into(), ..Default::default() };
+    assert!(handle(&mut st, &model_config_tests::agy_test_spec(), &req, &em).unwrap().is_empty());
+    hub.browsers.change("s", "stop").unwrap();
+}
+
+/// Qoder returns end_turn while a background task still runs, then streams the wakeup with no second
+/// stopReason: the reopened turn must close on its own once the stream goes quiet.
+#[test]
+fn qoder_wakeup_reopens_and_settles() {
+    let (hub, em, _rx) = crate::hub::test_emitter();
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = State {
+            session_id: Some("s".into()),
+            qoder: QoderState { config_dir: Some(dir.path().to_path_buf()), ..Default::default() },
+            ..Default::default()
+        };
+    let spec = model_config_tests::agy_test_spec();
+    let note = |u: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":u}});
+    let chunk = |kind: &str, t: &str| json!({"sessionUpdate": kind, "content": {"type":"text","text":t}});
+
+    // The prompt returned end_turn while a background build was still running
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+
+    // Wakeup content reopens the turn and marks the watch active so the process isn't reaped as idle
+    handle(&mut st, &spec, &note(chunk("agent_thought_chunk", "build done, checking")), &em).unwrap();
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Running);
+    assert!(crate::hub::test_watch_active(&hub, "s"));
+    assert!(st.qoder.wake.is_some());
+
+    // An open tool call keeps the wakeup open no matter how long the silence
+    handle(&mut st, &spec, &note(json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"Read x"})), &em).unwrap();
+    st.qoder.wake.as_mut().unwrap().last = now_ms() - 60_000;
+    qoder_wake_settle(&mut st, &em);
+    assert!(st.qoder.wake.is_some());
+    handle(&mut st, &spec, &note(json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"})), &em).unwrap();
+
+    // Mid-work silence (last update was a tool, not a reply) waits out the longer fallback, then closes
+    st.qoder.wake.as_mut().unwrap().last = now_ms() - (QODER_WAKE_REPLY_QUIET_MS + 1);
+    qoder_wake_settle(&mut st, &em);
+    assert!(st.qoder.wake.is_some());
+    st.qoder.wake.as_mut().unwrap().last = now_ms() - (QODER_WAKE_QUIET_MS + 1);
+    qoder_wake_settle(&mut st, &em);
+    assert!(st.qoder.wake.is_none());
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+    assert!(!crate::hub::test_watch_active(&hub, "s"));
+
+    // A later wakeup that ends on a reply settles on the short quiet window
+    handle(&mut st, &spec, &note(chunk("agent_message_chunk", "All green.")), &em).unwrap();
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Running);
+    st.qoder.wake.as_mut().unwrap().last = now_ms() - (QODER_WAKE_REPLY_QUIET_MS + 1);
+    qoder_wake_settle(&mut st, &em);
+    assert!(st.qoder.wake.is_none());
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+
+    let evs = hub.store.events_since("s", 0, 100).unwrap();
+    assert_eq!(evs.iter().filter(|e| matches!(e.body, EventBody::TurnEnd { .. })).count(), 3);
+    // The wakeup's last reply is persisted (flushed) before the closing TurnEnd, not lost to the live-buffer clear
+    let text_seq = evs.iter().find(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "All green.")).map(|e| e.seq);
+    let end_seq = evs.iter().filter(|e| matches!(e.body, EventBody::TurnEnd { .. })).last().map(|e| e.seq);
+    assert!(text_seq.is_some() && end_seq.is_some() && text_seq.unwrap() < end_seq.unwrap());
+}
+
+/// A stuck tool from an earlier turn must not block a later wakeup; a late terminal update after an interrupt
+/// must not reopen the session; and a user turn delivered mid-settle keeps ownership of the session.
+#[test]
+fn qoder_wakeup_ignores_stale_tools_late_terminals_and_new_user_turns() {
+    let (hub, em, _rx) = crate::hub::test_emitter();
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = State {
+            session_id: Some("s".into()),
+            qoder: QoderState { config_dir: Some(dir.path().to_path_buf()), ..Default::default() },
+            ..Default::default()
+        };
+    let spec = model_config_tests::agy_test_spec();
+    let note = |u: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":u}});
+    let chunk = |kind: &str, t: &str| json!({"sessionUpdate": kind, "content": {"type":"text","text":t}});
+
+    // An earlier turn left a tool call without a terminal status
+    st.prompting = true;
+    handle(&mut st, &spec, &note(json!({"sessionUpdate":"tool_call","toolCallId":"old","title":"Read old"})), &em).unwrap();
+    st.prompting = false;
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    // A wakeup that is only a trailing reply still settles despite the stale open tool
+    handle(&mut st, &spec, &note(chunk("agent_message_chunk", "done")), &em).unwrap();
+    st.qoder.wake.as_mut().unwrap().last = now_ms() - (QODER_WAKE_REPLY_QUIET_MS + 1);
+    qoder_wake_settle(&mut st, &em);
+    assert!(st.qoder.wake.is_none(), "a stale open tool from an earlier turn must not block settling");
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+
+    // Interrupt clears the wakeup; a late terminal update of the known tool must not reopen it
+    handle(&mut st, &spec, &note(chunk("agent_thought_chunk", "working")), &em).unwrap();
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Running);
+    st.qoder.wake = None;
+    em.watch_active(false);
+    em.event(EventBody::TurnEnd { stop_reason: Some("cancelled".into()), model: None });
+    handle(&mut st, &spec, &note(json!({"sessionUpdate":"tool_call_update","toolCallId":"old","status":"completed"})), &em).unwrap();
+    assert!(st.qoder.wake.is_none(), "a late terminal update of an old tool is not a new wakeup");
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+
+    // A user turn delivered while the wakeup settles keeps ownership: no synthetic TurnEnd ends it
+    handle(&mut st, &spec, &note(chunk("agent_message_chunk", "reply")), &em).unwrap();
+    st.qoder.wake.as_mut().unwrap().last = now_ms() - (QODER_WAKE_REPLY_QUIET_MS + 1);
+    crate::hub::test_set_open_turn(&hub, "s", now_ms());
+    qoder_wake_settle(&mut st, &em);
+    assert!(st.qoder.wake.is_some(), "an open user turn blocks the synthetic wakeup TurnEnd");
+    assert!(hub.info("s").unwrap().turn.as_ref().unwrap().ended_at.is_none());
+}
+
+/// Answering a wakeup's approval resets the quiet window, so a long wait for the user can't let the next
+/// tick settle the turn before the approved tool resumes output.
+#[test]
+fn qoder_wakeup_approval_refreshes_quiet_window() {
+    let (hub, em, _rx) = crate::hub::test_emitter();
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = State {
+            session_id: Some("s".into()),
+            qoder: QoderState { config_dir: Some(dir.path().to_path_buf()), ..Default::default() },
+            ..Default::default()
+        };
+    let spec = model_config_tests::agy_test_spec();
+    let note = |u: Value| json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":u}});
+    handle(&mut st, &spec, &note(json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"working"}})), &em).unwrap();
+    // The approval wait aged the wake past every quiet window and the open-tool cap
+    st.qoder.wake.as_mut().unwrap().last = now_ms() - (QODER_WAKE_OPEN_TOOL_CAP_MS + 1);
+    st.resume_wake_after_approval();
+    qoder_wake_settle(&mut st, &em);
+    assert!(st.qoder.wake.is_some(), "answering an approval resets the quiet window so the tool can resume");
+    assert_eq!(hub.info("s").unwrap().status, SessionStatus::Running);
+}
+
+/// A new prompt taking over a wakeup must drop the wake's foreground subagent filtering (or it swallows the
+/// prompt's reply), while keeping the hidden tool ids so their late updates stay out of the new turn.
+#[test]
+fn qoder_new_prompt_clears_wake_subagents_but_keeps_hidden() {
+    let (_hub, em, _rx) = crate::hub::test_emitter();
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = State {
+            session_id: Some("s".into()),
+            qoder: QoderState { config_dir: Some(dir.path().to_path_buf()), ..Default::default() },
+            ..Default::default()
+        };
+    st.qoder.wake = Some(QoderWake { last: now_ms(), trailing_text: false, pre_open: std::collections::HashSet::new() });
+    st.qoder.subagents.insert("a1".into());
+    st.qoder.hidden.insert("h1".into());
+    let _ = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "hi".into(), images: vec![] }, None);
+    assert!(st.qoder.wake.is_none());
+    assert!(st.qoder.subagents.is_empty(), "a new prompt must not inherit the wake's foreground subagent filtering");
+    assert!(st.qoder.hidden.contains("h1"), "late updates to the wake's hidden tool calls stay filtered");
+}
+
+/// Qoder streams its subagents' text, thinking and tool calls as the parent's own updates
+#[test]
+fn subagent_updates_are_dropped() {
+    let (hub, em, _rx) = crate::hub::test_emitter();
+    let mut st = State::default();
+    let up = |st: &mut State, u: Value| update(st, &em, &u);
+    let chunk = |kind: &str, t: &str| json!({"sessionUpdate": kind, "content": {"type": "text", "text": t}});
+    let agent = |id: &str, status: Option<&str>, bg: bool| {
+        let mut u = json!({"sessionUpdate": if status.is_some() { "tool_call_update" } else { "tool_call" }, "toolCallId": id,
+            "title": "Agent", "_meta": {"qoder": {"toolName": "Agent"}}, "rawInput": {"description": "d", "run_in_background": bg}});
+        if let Some(s) = status {
+            u["status"] = json!(s);
+            u["content"] = json!([{"type": "content", "content": {"type": "text", "text": format!("report {id}")}}]);
+        }
+        u
+    };
+    up(&mut st, chunk("agent_message_chunk", "Let me look."));
+    up(&mut st, agent("a1", None, false));
+    up(&mut st, agent("a2", None, false));
+    // Two subagents interleaving, plus a tool call of theirs
+    up(&mut st, chunk("agent_message_chunk", "and `mp"));
+    up(&mut st, chunk("agent_thought_chunk", "Now"));
+    up(&mut st, json!({"sessionUpdate": "tool_call", "toolCallId": "r1", "title": "Read x", "_meta": {"qoder": {"toolName": "Read"}}}));
+    up(&mut st, chunk("agent_message_chunk", "-bsserver"));
+    up(&mut st, json!({"sessionUpdate": "tool_call_update", "toolCallId": "r1", "status": "completed"}));
+    up(&mut st, agent("a1", Some("completed"), false));
+    up(&mut st, chunk("agent_message_chunk", "still a2"));
+    up(&mut st, agent("a2", Some("completed"), false));
+    // A background subagent returns at once and doesn't hold the parent's text back
+    up(&mut st, agent("b1", None, true));
+    up(&mut st, chunk("agent_message_chunk", "Summary."));
+    up(&mut st, chunk("agent_thought_chunk", "done"));
+    flush(&mut st, &em);
+    let evs: Vec<String> = hub
+        .store
+        .events_since("s", 0, 100)
+        .unwrap()
+        .into_iter()
+        .map(|e| match e.body {
+            EventBody::AssistantText { text, .. } => format!("text:{text}"),
+            EventBody::Thinking { text, .. } => format!("think:{text}"),
+            EventBody::ToolCall { id, .. } => format!("call:{id}"),
+            EventBody::ToolResult { id, output, .. } => format!("result:{id}:{output}"),
+            _ => String::new(),
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(
+        evs,
+        ["text:Let me look.", "call:a1", "call:a2", "result:a1:report a1", "result:a2:report a2", "call:b1", "text:Summary.", "think:done"]
+    );
+    // The end of a turn releases a subagent the tool never finished
+    up(&mut st, agent("a3", None, false));
+    st.end_subagents();
+    assert!(st.qoder.subagents.is_empty());
+}
+
+#[test]
+fn codebuddy_bash() {
+    let ok = serde_json::json!({"type":"text","text":"Command: dir\nStdout: a.txt\nb.txt\nStderr: (empty)\nExit Code: 0\nSignal: (none)"});
+    assert_eq!(super::raw_output_text(&ok), "a.txt\nb.txt");
+    let bad = serde_json::json!({"type":"text","text":"Command: x\nStdout: (empty)\nStderr: not found\nExit Code: 1\nSignal: (none)"});
+    assert_eq!(super::raw_output_text(&bad), "not found\nexit code: 1");
+}
+
+#[test]
+fn cursor_new_file_diff() {
+    let (o, n) = clean_diff_texts(Some("-- /dev/null"), Some("++ b//tmp/x/b.txt\nnew"));
+    assert_eq!((o, n.as_deref()), (None, Some("new")));
+    let (o, n) = clean_diff_texts(Some("a\n"), Some("++ b/not-a-header\n"));
+    assert_eq!((o.as_deref(), n.as_deref()), (Some("a\n"), Some("++ b/not-a-header\n")));
+}
+
+#[test]
+fn dispatch_routes_unknown_request_and_kiro_metadata_credits() {
+    let (hub, em, _rx) = crate::hub::test_emitter();
+    let mut st = State {
+        session_id: Some("k-1".into()),
+        ..Default::default()
+    };
+    let spec = model_config_tests::kiro_spec();
+
+    // Unknown agent->client RPC request returns JSON-RPC -32601 via handle_request.
+    let unknown_req = json!({"jsonrpc":"2.0","id":77,"method":"custom/unknown","params":{}});
+    let out = handle(&mut st, &spec, &unknown_req, &em).unwrap();
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0]["id"], json!(77));
+    assert_eq!(out[0]["error"]["code"], json!(-32601));
+
+    // `_kiro.dev/metadata` updates context and accumulates `st.kiro.turn_credits`, flushed on `Pending::Prompt`.
+    let meta = json!({
+        "jsonrpc": "2.0",
+        "method": "_kiro.dev/metadata",
+        "params": {
+            "contextUsagePercentage": 42.5,
+            "meteringUsage": [
+                {"unit": "credit", "value": 1.25},
+                {"unit": "other", "value": 9.0},
+                {"unit": "credit", "value": 0.75}
+            ]
+        }
+    });
+    assert!(handle(&mut st, &spec, &meta, &em).unwrap().is_empty());
+    assert_eq!(hub.info("s").unwrap().context_percent, Some(42.5));
+    assert!((st.kiro.turn_credits - 2.0).abs() < f64::EPSILON);
+
+    let pid = 11u64;
+    st.pending.insert(pid, Pending::Prompt);
+    let done = json!({"jsonrpc":"2.0","id":pid,"result":{"stopReason":"end_turn"}});
+    assert!(handle(&mut st, &spec, &done, &em).unwrap().is_empty());
+    assert_eq!(st.kiro.turn_credits, 0.0);
+
+    let events = hub.store.events_since("s", 0, 100).unwrap();
+    assert!(events.iter().any(|ev| matches!(
+        &ev.body,
+        EventBody::Usage { usage } if (usage.credits - 2.0).abs() < f64::EPSILON
+    )));
+    assert!(events.iter().any(|ev| matches!(
+        &ev.body,
+        EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "end_turn"
+    )));
+}
+
+#[test]
+fn state_substructs_isolate_tool_state_and_end_subagents() {
+    let mut st = State {
+        session_id: Some("s-1".into()),
+        cursor: CursorState {
+            enabled: true,
+            parameterized: true,
+            config_queue: vec![("model".into(), "gpt-5".into())],
+            ..Default::default()
+        },
+        qoder: QoderState {
+            wake: Some(QoderWake { last: 100, trailing_text: true, pre_open: HashSet::new() }),
+            subagents: HashSet::from(["sub-a".to_string()]),
+            hidden: HashSet::from(["tool-1".to_string()]),
+            ..Default::default()
+        },
+        agy: AgyState {
+            enabled: true,
+            model: Some("gemini-pro".into()),
+            ..Default::default()
+        },
+        kiro: KiroState { turn_credits: 3.5 },
+        ..Default::default()
+    };
+    assert!(!st.ready_to_prompt(), "queued Cursor config must block prompt");
+    st.cursor.config_queue.clear();
+    assert!(st.ready_to_prompt());
+
+    st.resume_wake_after_approval();
+    let wake = st.qoder.wake.as_ref().unwrap();
+    assert!(!wake.trailing_text);
+
+    st.end_subagents();
+    assert!(st.qoder.subagents.is_empty());
+    assert!(st.qoder.hidden.is_empty());
+    assert_eq!(st.agy.model.as_deref(), Some("gemini-pro"));
+    assert!(st.cursor.enabled);
+    assert!((st.kiro.turn_credits - 3.5).abs() < f64::EPSILON);
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    use super::super::cursor::{pb_field, pb_varint, unhex};
+
+    #[test]
+    fn cursor_token_details() {
+        // Start of field 5 of a root record from a real session store: used=31908, max=256000
+        let details = [0x08, 0xa4, 0xf9, 0x01, 0x10, 0x80, 0xd0, 0x0f];
+        let mut root = vec![0x0a, 0x02, 0xaa, 0xbb, 0x2a, details.len() as u8];
+        root.extend_from_slice(&details);
+        root.extend_from_slice(&[0x50, 0x01]);
+        let d = pb_field(&root, 5).unwrap();
+        assert_eq!(pb_varint(d, 1), Some(31908));
+        assert_eq!(pb_varint(d, 2), Some(256000));
+        assert_eq!(unhex("7b7d"), Some(b"{}".to_vec()));
+    }
+}
+
+#[cfg(test)]
+mod model_config_tests {
+    use std::collections::VecDeque;
+    #[allow(unused_imports)]
+    use super::super::antigravity::*;
+    #[allow(unused_imports)]
+    use super::super::cursor::*;
+    #[allow(unused_imports)]
+    use super::super::dispatch::*;
+    #[allow(unused_imports)]
+    use super::super::elicitation::*;
+    #[allow(unused_imports)]
+    use super::super::kiro::*;
+    #[allow(unused_imports)]
+    use super::super::qoder::*;
+    #[allow(unused_imports)]
+    use super::super::*;
+
+    fn config() -> Value {
+        json!({"configOptions":[
+            {"id":"mode","category":"mode","currentValue":"agent"},
+            {"id":"model","category":"model","currentValue":"gpt-test"},
+            {"id":"fast","name":"Fast","category":"model_config","type":"select","currentValue":"false",
+             "options":[{"value":"false","name":"Off"},{"value":"true","name":"Fast"}]},
+            {"id":"reasoning","name":"Reasoning","category":"thought_level","type":"select","currentValue":"medium",
+             "options":[{"value":"medium","name":"Medium"},{"value":"high","name":"High"}]}
+        ]})
+    }
+
+    #[test]
+    fn parameters_are_authoritative_and_requests_are_ordered() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State { session_id: Some("ext".into()), cursor: CursorState { parameterized: true, ..Default::default() }, ..Default::default() };
+        apply_config_options(&mut st, &config());
+        publish_config(&st, &em);
+        assert_eq!(st.cursor.config_options.len(), 2);
+        assert_eq!(hub.session_models("s").unwrap()["current"], "gpt-test");
+        // The user's choice is recorded on the session before it is sent
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+        hub.set_model_config("s", "fast", "true").unwrap();
+        st.cursor.config_queue = vec![("fast".into(), "true".into()), ("reasoning".into(), "high".into())];
+        let first = next_config(&mut st).unwrap();
+        assert_eq!(first["method"], "session/set_config_option");
+        assert_eq!(first["params"]["configId"], "fast");
+        assert!(config_pending(&st));
+        assert!(next_config(&mut st).is_none(), "do not overlap parameter requests");
+        st.pending.remove(&first["id"].as_u64().unwrap());
+        let mut ack = config();
+        ack["configOptions"][2]["currentValue"] = json!("true");
+        st.cursor.config_inflight = None;
+        apply_config_options(&mut st, &ack);
+        publish_config(&st, &em);
+        assert_eq!(next_config(&mut st).unwrap()["params"]["configId"], "reasoning");
+        let saved = hub.store.load_sessions().unwrap();
+        assert_eq!(saved[0].model_config_options[0].current_value, "true");
+    }
+
+    #[test]
+    fn grok_reasoning_category_and_original_id_are_preserved() {
+        let mut st = State { session_id: Some("ext".into()), cursor: CursorState { parameterized: true, ..Default::default() }, ..Default::default() };
+        let mut reported = config();
+        reported["configOptions"][3]["id"] = json!("reasoning_effort");
+        apply_config_options(&mut st, &reported);
+        let effort = st.cursor.config_options.iter().find(|o| o.id == "reasoning_effort").unwrap();
+        assert_eq!(effort.category, "thought_level");
+        let wire = serde_json::to_value(effort).unwrap();
+        assert_eq!(wire["category"], "thought_level");
+        st.cursor.config_queue.push(("reasoning_effort".into(), "high".into()));
+        assert_eq!(next_config(&mut st).unwrap()["params"]["configId"], "reasoning_effort");
+        let mut legacy = wire;
+        legacy.as_object_mut().unwrap().remove("category");
+        assert!(serde_json::from_value::<ModelConfigOption>(legacy).unwrap().category.is_empty());
+    }
+
+    fn cursor_spec(model: &str) -> StartSpec {
+        StartSpec {
+            tool: ToolKind::Cursor, mode: SessionMode::Structured, cwd: "/tmp".into(), resume: None, replay: false,
+            replay_skip: 0, model: Some(model.into()), effort: None, model_config_options: vec![],
+            permission_mode: "default".into(), command: None, program: "cursor-agent".into(), extra_args: vec![],
+            mcp_servers: vec![], mcp_fingerprint: String::new(), allow_mcp: vec![], system_prompt: None, system_notice: false, memory_prompt: None, memory_notice: false, cols: 80, rows: 24, tmux: None, session_id: None,
+            env: Default::default(), env_unset: vec![], account_id: None, data_dir: None, auth_method: None, account_handoff: None, fork_session: false, fork_fallback_handoff: None, read_only_review: false,
+        }
+    }
+
+    #[test]
+    fn cursor_compact_summarizes_into_a_fresh_session() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+        let mut spec = cursor_spec("grok-4.7");
+        spec.system_prompt = Some("be brief".into());
+        let mut st = State { session_id: Some("old".into()), cursor: CursorState { enabled: true, parameterized: true, config_model: Some("gpt-6".into()), ..Default::default() }, ..Default::default() };
+        st.cursor.config_options = vec![ModelConfigOption { id: "fast".into(), name: "Fast".into(), category: "model_config".into(), description: String::new(),
+            current_value: "true".into(), options: vec![] }];
+        // Context the hub put first (an account hand-off) goes into the summary request
+        let req = prompt(&mut st, &em, &Prompt { text: "<yi-account-handoff>\nUser: fix x\n</yi-account-handoff>\n\n/compact keep paths".into(), images: vec![] });
+        let sent = req["params"]["prompt"][0]["text"].as_str().unwrap();
+        assert!(sent.contains("Write a summary") && sent.contains("User: fix x") && sent.ends_with("keep paths"), "{sent}");
+        assert_eq!(req["params"]["prompt"].as_array().unwrap().len(), 1);
+        assert!(st.compacting.is_some());
+        // The summary is hidden from the chat
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Goal: fix x."}}));
+        let done = handle(&mut st, &spec, &json!({"id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0]["method"], "session/new");
+        assert!(st.compacting.is_some() && st.prompting, "queued messages still wait");
+        handle(&mut st, &spec, &json!({"id":done[0]["id"],"result":{"sessionId":"new",
+            "configOptions":[{"id":"model","category":"model","currentValue":"auto"}]}}), &em).unwrap();
+        assert_eq!(st.session_id.as_deref(), Some("new"));
+        assert!(st.compacting.is_none() && !st.prompting && st.cursor.compact.is_none());
+        // Back on the model and parameters in use
+        assert_eq!(st.cursor.config_queue, [("model".to_string(), "gpt-6".to_string()), ("fast".into(), "true".into())]);
+        assert!(st.system_notice.as_deref().is_some_and(|n| n.contains("be brief")));
+        let pending = crate::hub::test_pending_handoff(&hub, "s").unwrap();
+        assert!(pending.starts_with("<yi-compact-summary>") && pending.contains("Goal: fix x."), "{pending}");
+        let evs: Vec<String> = hub.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::AssistantText { text, .. } => Some(format!("text:{text}")),
+            EventBody::Compact { phase, trigger, .. } => Some(format!("compact:{phase}:{}", trigger.unwrap_or_default())),
+            EventBody::TurnEnd { stop_reason, .. } => Some(format!("end:{}", stop_reason.unwrap_or_default())),
+            _ => None,
+        }).collect();
+        assert_eq!(evs, ["compact:start:manual", "compact:done:manual", "end:end_turn"]);
+        assert_eq!(hub.info("s").unwrap().external_id.as_deref(), Some("new"));
+        // The next real message carries the summary ahead of the user's text
+        let next = prompt(&mut st, &em, &Prompt { text: format!("{pending}\n\ncontinue"), images: vec![] });
+        let texts: Vec<&str> = next["params"]["prompt"].as_array().unwrap().iter().map(|b| b["text"].as_str().unwrap()).collect();
+        assert!(texts[0].contains("be brief") && texts[1].ends_with("continue"), "{texts:?}");
+    }
+
+    #[test]
+    fn cursor_compact_failure_keeps_the_old_session() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = cursor_spec("grok-4.7");
+        for (result, stop) in [(json!({"result":{"stopReason":"cancelled"}}), "cancelled"), (json!({"result":{"stopReason":"end_turn"}}), "end_turn"),
+            (json!({"error":{"code":-32603,"message":"Internal error"}}), "error")] {
+            let mut st = State { session_id: Some("old".into()), cursor: CursorState { enabled: true, ..Default::default() }, ..Default::default() };
+            let req = prompt(&mut st, &em, &Prompt { text: "/compact".into(), images: vec![] });
+            let mut resp = result.clone();
+            resp["id"] = req["id"].clone();
+            assert!(handle(&mut st, &spec, &resp, &em).unwrap().is_empty(), "no session/new for {stop}");
+            assert_eq!(st.session_id.as_deref(), Some("old"));
+            assert!(st.compacting.is_none() && !st.prompting && st.cursor.compact.is_none());
+            let last: Vec<_> = hub.store.events_since("s", 0, 1000).unwrap().into_iter().rev().take(2).map(|e| e.body).collect();
+            assert!(matches!(&last[0], EventBody::TurnEnd { stop_reason: Some(s), .. } if s == stop), "{last:?}");
+            assert!(matches!(&last[1], EventBody::Compact { phase, .. } if phase == "failed"));
+        }
+        assert!(crate::hub::test_pending_handoff(&hub, "s").is_none());
+        // Other ACP tools still get /compact as is, and only /compact is matched
+        let mut kiro = State { session_id: Some("k".into()), ..Default::default() };
+        assert_eq!(prompt(&mut kiro, &em, &Prompt { text: "/compact".into(), images: vec![] })["params"]["prompt"][0]["text"], "/compact");
+        assert!(is_compact_command(" /compact focus on tests") && !is_compact_command("/compactly") && !is_compact_command("hi /compact"));
+    }
+
+    #[test]
+    fn cursor_auth_failure_does_not_start_a_browser_login() {
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let spec = cursor_spec("grok-4.7");
+        for pending in [Pending::Session, Pending::Load] {
+            let mut st = State {
+            auth_method: Some("cursor_login".into()),
+            ..Default::default()
+        };
+            st.pending.insert(1, pending);
+            let err = handle(&mut st, &spec, &json!({"id":1,"error":{
+                "code":-32000,"message":"Authentication required"
+            }}), &em).unwrap_err();
+            assert!(err.contains("cursor-agent login"));
+            assert!(!st.auth_tried);
+            assert!(!st.pending.values().any(|p| *p == Pending::Auth));
+        }
+    }
+
+    fn session_model(hub: &std::sync::Arc<crate::hub::Hub>) -> Option<String> {
+        hub.session_models("s").unwrap()["current"].as_str().map(str::to_string)
+    }
+
+    #[test]
+    fn a_rejected_model_switch_puts_the_session_back_on_the_tools_model() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = StartSpec { tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), ..cursor_spec("") };
+        let mut st = State { session_id: Some("ext".into()), model_current: Some("claude-old".into()), ..Default::default() };
+        // The hub already recorded the user's pick before the process answers
+        em.model("claude-new");
+        let req = set_model(&mut st, "claude-new");
+        let fail = json!({"id":req["id"],"error":{"code":-32602,"message":"Invalid params","data":{"message":"unknown model"}}});
+        handle(&mut st, &spec, &fail, &em).unwrap();
+        assert_eq!(session_model(&hub).as_deref(), Some("claude-old"));
+        // A later successful switch is what the session goes back to next time
+        em.model("claude-other");
+        let req = set_model(&mut st, "claude-other");
+        handle(&mut st, &spec, &json!({"id":req["id"],"result":{}}), &em).unwrap();
+        assert_eq!(st.model_current.as_deref(), Some("claude-other"));
+        assert_eq!(session_model(&hub).as_deref(), Some("claude-other"));
+    }
+
+    #[test]
+    fn cursor_rolls_back_a_switch_to_another_model_instead_of_retrying_it() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+        let spec = cursor_spec("gpt-6");
+        let mut st = State {
+            session_id: Some("ext".into()),
+            cursor: CursorState { enabled: true, parameterized: true, config_model: Some("gpt-6".into()), ..Default::default() },
+            ..Default::default()
+        };
+        em.model("grok-9");
+        st.cursor.config_queue.push(("model".into(), "grok-9".into()));
+        let fail = |id: &Value| json!({"id":id,"error":{"code":-32602,"message":"Invalid params","data":{"message":"Invalid model value: grok-9"}}});
+        let switch = next_config(&mut st).unwrap();
+        handle(&mut st, &spec, &fail(&switch["id"]), &em).unwrap();
+        let again = next_config(&mut st).unwrap();
+        handle(&mut st, &spec, &fail(&again["id"]), &em).unwrap();
+        assert_eq!(session_model(&hub).as_deref(), Some("gpt-6"));
+        assert!(st.cursor.model_failed.is_none(), "the next prompt must not switch to a model the session no longer names");
+        assert!(st.cursor.config_queue.is_empty());
+    }
+
+    #[test]
+    fn a_failed_cursor_switch_leaves_a_newer_pick_alone() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+        let spec = cursor_spec("gpt-6");
+        let mut st = State {
+            session_id: Some("ext".into()),
+            cursor: CursorState { enabled: true, parameterized: true, config_model: Some("gpt-6".into()), ..Default::default() },
+            ..Default::default()
+        };
+        st.cursor.config_queue.push(("model".into(), "grok-9".into()));
+        let switch = next_config(&mut st).unwrap();
+        // The user picks another model while that switch is in flight (what `SetModel` does)
+        em.model("claude-9");
+        st.cursor.config_queue.clear();
+        st.cursor.config_queue.push(("model".into(), "claude-9".into()));
+        let fail = json!({"id":switch["id"],"error":{"code":-32602,"message":"Invalid params","data":{"message":"Invalid model value: grok-9"}}});
+        handle(&mut st, &spec, &fail, &em).unwrap();
+        assert_eq!(session_model(&hub).as_deref(), Some("claude-9"));
+        assert_eq!(next_config(&mut st).unwrap()["params"]["value"], "claude-9");
+    }
+
+    #[test]
+    fn a_cursor_rollback_shows_the_values_cursor_runs_with() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+        let spec = cursor_spec("gpt-6");
+        let option = |value: &str| ModelConfigOption { id: "reasoning".into(), name: "Reasoning".into(), description: String::new(),
+            category: "thought_level".into(), current_value: value.into(),
+            options: ["low", "high"].iter().map(|v| ModelConfigValue { value: (*v).into(), name: (*v).into() }).collect() };
+        let mut st = State {
+            session_id: Some("ext".into()),
+            cursor: CursorState { enabled: true, parameterized: true, config_model: Some("gpt-6".into()), config_options: vec![option("low")], ..Default::default() },
+            ..Default::default()
+        };
+        // The session already carries the rejected model and the value picked for it
+        crate::hub::test_set_model(&hub, "s", "grok-9", vec![option("high")]);
+        st.cursor.config_queue.push(("model".into(), "grok-9".into()));
+        let fail = |id: &Value| json!({"id":id,"error":{"code":-32602,"message":"Invalid params","data":{"message":"Invalid model value: grok-9"}}});
+        let switch = next_config(&mut st).unwrap();
+        handle(&mut st, &spec, &fail(&switch["id"]), &em).unwrap();
+        let again = next_config(&mut st).unwrap();
+        handle(&mut st, &spec, &fail(&again["id"]), &em).unwrap();
+        let info = crate::hub::test_info(&hub, "s");
+        assert_eq!(info.model.as_deref(), Some("gpt-6"));
+        assert_eq!(info.model_config_options[0].current_value, "low");
+    }
+
+    pub(super) fn kiro_spec() -> StartSpec {
+        StartSpec { tool: ToolKind::Kiro, model: None, program: "kiro-cli".into(), ..cursor_spec("") }
+    }
+
+    #[test]
+    fn model_switches_go_one_at_a_time_and_only_the_latest_pick_waits() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = kiro_spec();
+        let mut st = State { session_id: Some("ext".into()), model_current: Some("m0".into()), ..Default::default() };
+        // The hub records each pick before handing it to the adapter
+        em.model("m-a");
+        let a = request_model(&mut st, "m-a".into()).unwrap();
+        em.model("m-b");
+        assert!(request_model(&mut st, "m-b".into()).is_none(), "waits for the switch in flight");
+        em.model("m-c");
+        assert!(request_model(&mut st, "m-c".into()).is_none());
+        assert!(config_pending(&st), "no prompt goes before the queued switch");
+        // A answers: the process is on A, the session keeps naming the latest pick
+        handle(&mut st, &spec, &json!({"id":a["id"],"result":{}}), &em).unwrap();
+        assert_eq!(st.model_current.as_deref(), Some("m-a"));
+        assert_eq!(session_model(&hub).as_deref(), Some("m-c"));
+        let c = next_model(&mut st).unwrap();
+        assert_eq!(c["params"]["modelId"], "m-c", "B was skipped");
+        assert!(next_model(&mut st).is_none());
+        // C is rejected: back to the model the process confirmed
+        handle(&mut st, &spec, &json!({"id":c["id"],"error":{"code":-32602,"message":"unknown model"}}), &em).unwrap();
+        assert_eq!(session_model(&hub).as_deref(), Some("m-a"));
+    }
+
+    #[test]
+    fn a_rejected_switch_leaves_a_pick_still_on_its_way_alone() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = kiro_spec();
+        let mut st = State { session_id: Some("ext".into()), model_current: Some("m0".into()), ..Default::default() };
+        em.model("m-a");
+        let a = request_model(&mut st, "m-a".into()).unwrap();
+        // The hub recorded B; its command hasn't reached the adapter yet
+        em.model("m-b");
+        handle(&mut st, &spec, &json!({"id":a["id"],"error":{"code":-32602,"message":"unknown model"}}), &em).unwrap();
+        assert_eq!(session_model(&hub).as_deref(), Some("m-b"));
+        // Nor does A's success take the session off B
+        em.model("m-c");
+        let c = request_model(&mut st, "m-c".into()).unwrap();
+        em.model("m-d");
+        handle(&mut st, &spec, &json!({"id":c["id"],"result":{}}), &em).unwrap();
+        assert_eq!(session_model(&hub).as_deref(), Some("m-d"));
+    }
+
+    #[test]
+    fn a_cursor_rollback_leaves_a_pick_still_on_its_way_alone() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+        let spec = cursor_spec("gpt-6");
+        let mut st = State {
+            session_id: Some("ext".into()),
+            cursor: CursorState { enabled: true, parameterized: true, config_model: Some("gpt-6".into()), ..Default::default() },
+            ..Default::default()
+        };
+        em.model("grok-9");
+        st.cursor.config_queue.push(("model".into(), "grok-9".into()));
+        let fail = |id: &Value| json!({"id":id,"error":{"code":-32602,"message":"Invalid params","data":{"message":"Invalid model value: grok-9"}}});
+        let switch = next_config(&mut st).unwrap();
+        handle(&mut st, &spec, &fail(&switch["id"]), &em).unwrap();
+        let again = next_config(&mut st).unwrap();
+        // The hub recorded another pick before the adapter queued it
+        em.model("claude-9");
+        handle(&mut st, &spec, &fail(&again["id"]), &em).unwrap();
+        assert_eq!(session_model(&hub).as_deref(), Some("claude-9"));
+    }
+
+    #[test]
+    fn a_cursor_rollback_without_reported_values_caches_nothing() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+        let spec = cursor_spec("gpt-6");
+        // session/new listed only the model: no values for gpt-6 yet
+        let mut st = State {
+            session_id: Some("ext".into()),
+            cursor: CursorState { enabled: true, parameterized: true, config_model: Some("gpt-6".into()), ..Default::default() },
+            ..Default::default()
+        };
+        em.model("grok-9");
+        st.cursor.config_queue.push(("model".into(), "grok-9".into()));
+        let fail = |id: &Value| json!({"id":id,"error":{"code":-32602,"message":"Invalid params","data":{"message":"Invalid model value: grok-9"}}});
+        let switch = next_config(&mut st).unwrap();
+        handle(&mut st, &spec, &fail(&switch["id"]), &em).unwrap();
+        let again = next_config(&mut st).unwrap();
+        handle(&mut st, &spec, &fail(&again["id"]), &em).unwrap();
+        assert_eq!(session_model(&hub).as_deref(), Some("gpt-6"));
+        assert!(hub.store.model_config("gpt-6").unwrap().is_none(), "an unknown parameter list is not cached as empty");
+    }
+
+    #[test]
+    fn cursor_start_switches_explicitly_and_retries_a_failed_switch() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+        let spec = cursor_spec("grok-4.7[context=500k]");
+        let mut st = State::default();
+        st.pending.insert(1, Pending::Session);
+        // session/new lists mode and model only, and Cursor is already on the wanted model
+        let created = json!({"id":1,"result":{"sessionId":"ext","models":{"currentModelId":"grok-4.7",
+            "availableModels":[{"modelId":"grok-4.7","name":"Grok 4.7"}]},
+            "configOptions":[{"id":"model","category":"model","currentValue":"grok-4.7"}]}});
+        handle(&mut st, &spec, &created, &em).unwrap();
+        assert!(hub.store.model_config("grok-4.7").unwrap().is_none(), "session/new is not a parameter list");
+        assert_eq!(st.cursor.config_queue, [("model".to_string(), "grok-4.7".to_string()), ("context".into(), "500k".into())]);
+        let switch = next_config(&mut st).unwrap();
+        // First failure: retried at once, no error shown
+        let fail = |id: &Value| json!({"id":id,"error":{"code":-32602,"message":"Invalid params","data":{"message":"Invalid model value: grok-4.7"}}});
+        handle(&mut st, &spec, &fail(&switch["id"]), &em).unwrap();
+        let again = next_config(&mut st).unwrap();
+        assert_eq!(again["params"]["value"], "grok-4.7");
+        // Second failure: the prompt may go; the switch and its parameters wait for the next message
+        handle(&mut st, &spec, &fail(&again["id"]), &em).unwrap();
+        assert!(!config_pending(&st));
+        assert_eq!(st.cursor.model_failed.as_deref(), Some("grok-4.7"));
+        assert!(retry_failed_model(&mut st));
+        assert_eq!(st.cursor.config_queue, [("model".to_string(), "grok-4.7".to_string()), ("context".into(), "500k".into())]);
+        let switch = next_config(&mut st).unwrap();
+        let ok = json!({"id":switch["id"],"result":{"configOptions":[{"id":"model","category":"model","currentValue":"grok-4.7"},
+            {"id":"context","name":"Context","category":"model_config","type":"select","currentValue":"256k",
+             "options":[{"value":"256k","name":"256K"},{"value":"500k","name":"500K"}]}]}});
+        handle(&mut st, &spec, &ok, &em).unwrap();
+        assert_eq!(hub.store.model_config("grok-4.7").unwrap().unwrap()[0].id, "context");
+        assert_eq!(next_config(&mut st).unwrap()["params"]["value"], "500k");
+    }
+
+    #[test]
+    fn cursor_models_come_from_the_model_option_when_the_list_is_short() {
+        let r = json!({"models":{"availableModels":[{"modelId":"grok-4.7","name":"Grok 4.7"}]},
+            "configOptions":[{"id":"model","category":"model","currentValue":"grok-4.7",
+                "options":[{"value":"auto-smart","name":"Auto"},{"value":"grok-4.7","name":"Grok 4.7"},{"value":"gemini-4-argon","name":"Gemini 4 Argon"}]}]});
+        assert_eq!(parse_models(&r).iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["auto-smart", "grok-4.7", "gemini-4-argon"]);
+        let (hub, _em, _rx) = crate::hub::test_emitter();
+        // A short answer (Cursor's own model request failed) neither replaces the saved list nor limits the session
+        let many: Vec<_> = (0..32).map(|i| ModelOption { id: format!("m{i}"), name: format!("M{i}"), description: String::new(),
+            resolved: String::new(), efforts: vec![], default_effort: String::new() }).collect();
+        hub.remember_models_for(ToolKind::Cursor, None, &many);
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Cursor);
+        _em.models(parse_models(&r));
+        assert_eq!(hub.cached_models(ToolKind::Cursor, None).len(), 32);
+        assert_eq!(hub.session_models("s").unwrap()["models"].as_array().unwrap().len(), 32);
+    }
+
+    #[test]
+    fn switching_models_drops_the_previous_models_parameters_before_the_session_exists() {
+        let mut st = State { want_model: Some("gemini-4-argon".into()), cursor: CursorState { spec_params_stale: true, ..Default::default() }, ..Default::default() };
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = cursor_spec("grok-4.7");
+        spec.model_config_options = vec![ModelConfigOption { id: "fast".into(), name: "Fast".into(), category: "model_config".into(),
+            description: String::new(), current_value: "true".into(), options: vec![] }];
+        st.pending.insert(1, Pending::Session);
+        let created = json!({"id":1,"result":{"sessionId":"ext","models":{"currentModelId":"grok-4.7",
+            "availableModels":[{"modelId":"grok-4.7"},{"modelId":"gemini-4-argon"}]},
+            "configOptions":[{"id":"model","category":"model","currentValue":"grok-4.7"}]}});
+        handle(&mut st, &spec, &created, &em).unwrap();
+        assert_eq!(st.cursor.config_queue, [("model".to_string(), "gemini-4-argon".to_string())]);
+    }
+
+    #[test]
+    fn unsupported_saved_parameters_do_not_block_prompts() {
+        let mut st = State { session_id: Some("ext".into()), cursor: CursorState { parameterized: true, ..Default::default() }, ..Default::default() };
+        st.cursor.config_queue = vec![("fast".into(), "true".into()), ("reasoning".into(), "ultra".into())];
+        assert!(next_config(&mut st).is_none());
+        assert!(!config_pending(&st));
+        assert_eq!(client_capabilities(ToolKind::Cursor)["_meta"]["parameterizedModelPicker"], true);
+        assert!(client_capabilities(ToolKind::Kiro).get("_meta").is_none());
+    }
+
+    #[test]
+    fn context_prefers_acp_store_over_stale_terminal_copy() {
+        let root = std::env::temp_dir().join(format!("yi-cursor-context-{}", uuid::Uuid::new_v4()));
+        let write_store = |path: &std::path::Path, used: u8| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch("CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT); CREATE TABLE blobs(id TEXT PRIMARY KEY, data BLOB);").unwrap();
+            let meta = br#"{"latestRootBlobId":"root"}"#;
+            let hex: String = meta.iter().map(|b| format!("{b:02x}")).collect();
+            conn.execute("INSERT INTO meta VALUES ('0', ?1)", [hex]).unwrap();
+            conn.execute("INSERT INTO blobs VALUES ('root', ?1)", [vec![0x2a, 4, 8, used, 16, 100]]).unwrap();
+        };
+        write_store(&root.join("chats/work/session/store.db"), 10);
+        assert_eq!(cursor_context_in(&root, "session"), Some(10.0));
+        write_store(&root.join("acp-sessions/session/store.db"), 70);
+        assert_eq!(cursor_context_in(&root, "session"), Some(70.0));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Samples cut from `agy acp` 1.5.7
+    #[test]
+    fn antigravity_tool_calls_modes_and_usage() {
+        let out = "Created At: 2026-11-13T05:25:00+08:00\nCompleted At: 2026-11-13T05:25:00+08:00\nCommand exited with code 0.\n\nCommand output:\n./hello.txt:1:hello world\r\n";
+        assert_eq!(antigravity_command_text(out).as_deref(), Some("./hello.txt:1:hello world"));
+        let failed = "Created At: x\nCompleted At: y\nCommand exited with code 2.\n\nCommand output:\nls: cannot access 'nope'\r\n";
+        assert_eq!(antigravity_command_text(failed).as_deref(), Some("ls: cannot access 'nope'\nexit code: 2"));
+        assert_eq!(antigravity_command_text("plain output"), None);
+        let silent = "Created At: x\nCompleted At: y\nCommand exited with code 0.\n\nNo output from the command.";
+        assert_eq!(antigravity_command_text(silent).as_deref(), Some(""));
+
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State { native_modes: true, perm: "default".into(), session_id: Some("ext".into()), ..Default::default() };
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call","toolCallId":"c1","name":"run_command","kind":"execute",
+            "title":"ls -la","status":"in_progress","rawInput":{"CommandLine":"ls -la"}}));
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call_update","toolCallId":"c1","name":"run_command","kind":"execute",
+            "status":"completed","rawOutput":{"output":out,"exit_code":0},
+            "content":[{"type":"content","content":{"type":"text","text":out}}]}));
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call","toolCallId":"c2","name":"run_command","kind":"execute","title":"git status"}));
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call_update","toolCallId":"c2","status":"completed",
+            "rawOutput":{"output":silent,"exit_code":0},"content":[{"type":"content","content":{"type":"text","text":silent}}]}));
+        // The live echo of the prompt is dropped (the hub records the user message itself)
+        update(&mut st, &em, &json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"hi"}}));
+        update(&mut st, &em, &json!({"sessionUpdate":"session_info_update","title":"Create And Check File"}));
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { name, .. } if name == "run_command")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { output, is_error: false, .. } if output == "./hello.txt:1:hello world")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "c2" && output.is_empty())));
+        flush(&mut st, &em);
+        assert!(!hub.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(e.body, EventBody::UserMessage { .. })));
+
+        // Every permission mode is the tool's own ACP mode; allow-all stays in default
+        st.native_mode = Some("default".into());
+        st.perm = "auto".into();
+        assert_eq!(apply_mode(&mut st, false).unwrap()["params"]["modeId"], "auto");
+        assert!(apply_mode(&mut st, false).is_none());
+        st.perm = "bypass".into();
+        assert_eq!(apply_mode(&mut st, false).unwrap()["params"]["modeId"], "default");
+        update(&mut st, &em, &json!({"sessionUpdate":"current_mode_update","currentModeId":"default"}));
+        assert_eq!(st.perm, "bypass");
+        update(&mut st, &em, &json!({"sessionUpdate":"current_mode_update","currentModeId":"accept-edits"}));
+        assert_eq!(st.perm, "acceptEdits");
+
+        let u = prompt_usage(&json!({"inputTokens":2132,"outputTokens":5,"cachedReadTokens":6081,"cachedWriteTokens":0,"thoughtTokens":0,"totalTokens":8218})).unwrap();
+        assert_eq!((u.input_tokens, u.output_tokens, u.cache_read_tokens), (2132, 5, 6081));
+        assert!(prompt_usage(&json!({})).is_none());
+    }
+
+    #[test]
+    fn antigravity_models_levels_and_limit() {
+        let r = json!({
+            "models":{"currentModelId":"gemini-4-argon-medium","availableModels":[
+                {"modelId":"gemini-4-argon-medium"},{"modelId":"gemini-4-argon-high"},{"modelId":"gemini-4-argon-low"},
+                {"modelId":"gemini-4-hydrogen-high"},{"modelId":"gemini-4-hydrogen-xhigh"},{"modelId":"gemini-4-hydrogen-low"},
+                {"modelId":"gemini-4-hydrogen-medium"},{"modelId":"gpt-oss-120b-medium"}]},
+            "configOptions":[
+                {"id":"model","category":"model","currentValue":"gemini-4-argon","options":[
+                    {"value":"gemini-4-argon","name":"Gemini 4 Argon"},{"value":"gemini-4-hydrogen","name":"Gemini 4 Hydrogen"},
+                    {"value":"gpt-oss-120b-medium","name":"GPT-OSS 120B (Medium)"}]},
+                {"id":"thought_level","category":"thought_level","currentValue":"medium","options":[
+                    {"value":"low"},{"value":"medium"},{"value":"high"}]}]});
+        let models = antigravity_models(&r);
+        let ids: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.efforts.join(","))).collect();
+        assert_eq!(ids, [("gemini-4-argon", "low,medium,high".into()), ("gemini-4-hydrogen", "low,medium,high,xhigh".into()), ("gpt-oss-120b-medium", String::new())]);
+        assert_eq!(models[0].default_effort, "medium");
+
+        // The level is set once the tool reports another one, and again after a model switch resets it
+        let mut st = State { session_id: Some("s".into()), agy: AgyState { effort: Some("high".into()), ..Default::default() }, ..Default::default() };
+        read_thought_level(&mut st, &r);
+        let m = next_effort(&mut st).unwrap();
+        assert_eq!((m["params"]["configId"].as_str(), m["params"]["value"].as_str()), (Some("thought_level"), Some("high")));
+        assert!(next_effort(&mut st).is_none());
+        st.pending.clear();
+        read_thought_level(&mut st, &r);
+        assert!(next_effort(&mut st).is_some());
+        st.pending.clear();
+        st.agy.effort = Some("xhigh".into());
+        assert!(next_effort(&mut st).is_none(), "not offered by this model");
+
+        // Switching to a model without thinking levels clears stale thought_levels and never sends thought_level
+        let mut st2 = State {
+            session_id: Some("s".into()),
+            agy: AgyState { enabled: true, effort: Some("medium".into()), models: models.clone(), ..Default::default() },
+            ..Default::default()
+        };
+        read_thought_level(&mut st2, &r);
+        assert_eq!(st2.agy.model.as_deref(), Some("gemini-4-argon"));
+        let _ = set_model(&mut st2, "gpt-oss-120b-medium");
+        assert!(st2.agy.thought_levels.is_empty(), "stale levels from previous model cleared on set_model");
+        st2.pending.clear();
+        st2.agy.model = Some("gpt-oss-120b-medium".into());
+        assert!(next_effort(&mut st2).is_none(), "never send effort after set_model before new configOptions");
+        // Even if configOptions still advertises thought_level while on a model whose availableModels has no levels
+        st2.agy.thought_levels = vec!["low".into(), "medium".into(), "high".into()];
+        st2.agy.thought_current = Some("low".into());
+        assert!(next_effort(&mut st2).is_none(), "model in agy_models has no efforts");
+
+        // Clearing effort to default resets once without sticking st.agy.effort across later model switches
+        let mut st3 = State {
+            session_id: Some("s".into()),
+            agy: AgyState { enabled: true, effort: Some("high".into()), models: models.clone(), ..Default::default() },
+            ..Default::default()
+        };
+        read_thought_level(&mut st3, &r);
+        st3.agy.thought_current = Some("high".into());
+        st3.agy.effort = None;
+        let reset = reset_effort_to_default(&mut st3).unwrap();
+        assert_eq!((reset["params"]["configId"].as_str(), reset["params"]["value"].as_str()), (Some("thought_level"), Some("medium")));
+        st3.pending.clear();
+        assert!(next_effort(&mut st3).is_none(), "default choice is not persisted as an override");
+
+        // Resuming a session with a stale effort when targeting a model without levels drops st.agy.effort
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let mut st4 = State {
+            agy: AgyState { enabled: true, effort: Some("medium".into()), ..Default::default() },
+            ..Default::default()
+        };
+        let mut sp = StartSpec {
+            tool: ToolKind::Antigravity,
+            mode: SessionMode::Structured,
+            cwd: std::path::PathBuf::from("."),
+            resume: Some("agy-1".into()),
+            session_id: None,
+            replay: false,
+            replay_skip: 0,
+            model: Some("gpt-oss-120b-medium".into()),
+            effort: Some("medium".into()),
+            model_config_options: vec![],
+            permission_mode: "default".into(),
+            command: None,
+            program: std::path::PathBuf::new(),
+            extra_args: vec![],
+            mcp_servers: vec![],
+            mcp_fingerprint: String::new(),
+            allow_mcp: vec![],
+            system_notice: false,
+            system_prompt: None,
+            memory_prompt: None,
+            memory_notice: false,
+            cols: 120,
+            rows: 32,
+            tmux: None,
+            env: std::collections::BTreeMap::new(),
+            env_unset: vec![],
+            account_id: None,
+            data_dir: None,
+            auth_method: None,
+            account_handoff: None,
+            fork_session: false,
+            fork_fallback_handoff: None,
+            read_only_review: false,
+        };
+        let req = resume_session(&mut st4, &sp, "agy-1");
+        let outs = handle(&mut st4, &sp, &json!({"id": req["id"], "result": r}), &em).unwrap();
+        assert_eq!(st4.agy.effort, None, "effort cleared when target model offers no levels");
+        assert!(outs.iter().any(|m| m["method"] == "session/set_model" && m["params"]["modelId"] == "gpt-oss-120b-medium"));
+        let set_id = outs.iter().find(|m| m["method"] == "session/set_model").unwrap()["id"].clone();
+        let _ = handle(&mut st4, &sp, &json!({"id": set_id, "result": {}}), &em).unwrap();
+        assert!(next_effort(&mut st4).is_none());
+        sp.model = None;
+        let _ = sp;
+
+        let text = "\n⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h9m8s.\n";
+        assert_eq!(antigravity_limit(text), Some(((4 * 60 + 9) * 60 + 8) * 1000));
+        assert_eq!(antigravity_limit("Quota reached. Resets in 2d3h."), Some((2 * 24 + 3) * 3_600_000));
+        assert_eq!(antigravity_limit("all good"), None);
+    }
+
+    #[test]
+    fn antigravity_subagent_tracking_and_wakeup() {
+        let root = std::env::temp_dir().join(format!("yi-agy-sub-{}", uuid::Uuid::new_v4()));
+        let parent_id = "parent-conv";
+        let sub_id = "sub-conv-1";
+        let write_steps = |conv: &str, lines: &[Value]| {
+            let dir = root.join(conv).join(".system_generated").join("logs");
+            std::fs::create_dir_all(&dir).unwrap();
+            let body = lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            std::fs::write(dir.join("transcript_full.jsonl"), format!("{body}\n")).unwrap();
+        };
+
+        // 1. Test parsing Created subagent id and cleaned output
+        let generic_spawn = "Created At: x\nCompleted At: y\nCreated the following subagent:\n{\n  \"conversationId\":  \"sub-conv-1\",\n  \"logAbsoluteUri\":  \"file:///tmp/x\"\n}\n";
+        assert_eq!(extract_created_subagent_ids(generic_spawn), vec!["sub-conv-1"]);
+        assert!(is_agy_subagent_tool("invoke_subagent", &json!({"Role":"Researcher"})));
+        assert!(is_agy_subagent_tool("send_message", &json!({"Recipient":"sub-conv-1","Message":"hi"})));
+        assert!(!is_agy_subagent_tool("send_message", &json!({"Message":"hi"})));
+
+        let media = vec![json!({"mime_type":"image/png","uri":"file:///tmp/out.png"})];
+        assert_eq!(
+            clean_agy_generic_output("Created At: a\nCompleted At: b\nDone!", Some(&media)),
+            "Done!\n/tmp/out.png"
+        );
+
+        // 2. Simulate parent spawning subagent and going IDLE before subagent finishes
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-sub-1",
+                "kind": "other",
+                "title": "invoke_subagent",
+                "rawInput": {"TypeName":"image-generator","Role":"Image Generator","Prompt":"Draw a cat"}
+            }),
+        );
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-sub-1",
+                "status": "completed"
+            }),
+        );
+        // ToolResult must be deferred while subagent is pending
+        assert!(st.agy.pending_calls.contains_key("tc-sub-1"));
+        assert!(!hub.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(e.body, EventBody::ToolResult { .. })));
+
+        write_steps(
+            parent_id,
+            &[
+                json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Draw a cat"}),
+                json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"image-generator","Role":"Image Generator","Prompt":"Draw a cat"}}]}),
+                json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":generic_spawn}),
+                json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Working on it, please wait."}),
+            ],
+        );
+        write_steps(
+            sub_id,
+            &[
+                json!({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=parent-conv</SYSTEM_MESSAGE>"}),
+                json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"generate_image","args":{"ImageName":"cat.png","Prompt":"cat"}}]}),
+            ],
+        );
+
+        let mut watch = AgyWatch::new(
+            parent_id.into(),
+            root.clone(),
+            0,
+            4,
+            Some("end_turn".into()),
+            std::mem::take(&mut st.agy.pending_calls),
+            HashMap::new(),
+            true,
+        );
+        let spec = agy_test_spec();
+        let mut next_id = 10;
+        let mut pending = HashMap::new();
+
+        watch.detached = true;
+        // First tick: discovers subagent and emits subagent's live generate_image ToolCall
+        assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+        assert_eq!(watch.subagent_order, vec![sub_id]);
+        // Listed as a background task named after the call's role; its own tool calls don't reopen the turn
+        let tasks = hub.info("s").unwrap().background_tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!((tasks[0].id.as_str(), tasks[0].description.as_str()), (sub_id, "Image Generator"));
+        assert!(!watch.reopened);
+
+        // 3. Subagent completes generate_image and sends result back to parent
+        write_steps(
+            sub_id,
+            &[
+                json!({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=parent-conv</SYSTEM_MESSAGE>"}),
+                json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"generate_image","args":{"ImageName":"cat.png","Prompt":"cat"}}]}),
+                json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Created At: x\nCompleted At: y\nSaved cat.png","media":[{"mime_type":"image/png","uri":"file:///tmp/cat.png"}]}),
+                json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":"parent-conv","Message":"Image saved at /tmp/cat.png"}}]}),
+                json!({"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","content":"Message sent to \"parent-conv\"."}),
+                json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+            ],
+        );
+        // Parent wakes up and writes final response
+        write_steps(
+            parent_id,
+            &[
+                json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"Draw a cat"}),
+                json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"image-generator","Role":"Image Generator","Prompt":"Draw a cat"}}]}),
+                json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","content":generic_spawn}),
+                json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Working on it, please wait."}),
+                json!({"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=sub-conv-1 content=Image saved at /tmp/cat.png\n</SYSTEM_MESSAGE>"}),
+                json!({"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Here is your image: ![cat](/tmp/cat.png)"}),
+            ],
+        );
+
+        assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+        let AgyStep::Done(Some(sync)) = step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending) else {
+            panic!("should emit session/resume");
+        };
+        assert_eq!(sync["method"], "session/resume");
+        assert_eq!(sync["params"]["sessionId"], parent_id);
+        // The parent's wakeup reopened the session; the task list is empty again
+        assert!(watch.reopened);
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { name, .. } if name == "generate_image")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id.starts_with("agy-sub:") && output.contains("/tmp/cat.png"))));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "tc-sub-1" && output == "Image saved at /tmp/cat.png")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Here is your image: ![cat](/tmp/cat.png)")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：子 agent Image Generator")));
+        // The finished line comes before the wakeup reply
+        let done = evs.iter().position(|e| matches!(&e.body, EventBody::System { .. })).unwrap();
+        let reply = evs.iter().position(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text.starts_with("Here is"))).unwrap();
+        assert!(done < reply);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_exit_closes_background_calls_without_updating_session_time() {
+
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let root = tempfile::tempdir().unwrap();
+        let watch = AgyWatch::new(
+            "p".into(), root.path().into(), 0, 0, None, HashMap::new(), HashMap::new(), true,
+        )
+        .with_open_bg_calls(VecDeque::from([("tc-bg".into(), "run_command".into())]));
+        let mut st = State { agy: AgyState { watch: Some(watch), ..Default::default() }, ..Default::default() };
+
+        drop_agy_watch(&mut st, &em);
+        em.exited(None);
+
+        assert_eq!(hub.info("s").unwrap().updated_at, 0);
+        let events = hub.backlog("s", 0).unwrap();
+        assert!(matches!(&events[0].body, EventBody::ToolResult { id, .. } if id == "tc-bg"));
+    }
+
+    pub(super) fn agy_test_spec() -> StartSpec {
+        StartSpec {
+            tool: ToolKind::Antigravity,
+            mode: SessionMode::Structured,
+            cwd: "/tmp".into(),
+            resume: None,
+            replay: false,
+            replay_skip: 0,
+            model: None,
+            effort: None,
+            model_config_options: vec![],
+            permission_mode: "default".into(),
+            command: None,
+            program: "agy".into(),
+            extra_args: vec![],
+            mcp_servers: vec![],
+            mcp_fingerprint: String::new(),
+            allow_mcp: vec![],
+            system_prompt: None,
+            system_notice: false,
+            memory_prompt: None,
+            memory_notice: false,
+            cols: 80,
+            rows: 24,
+            tmux: None,
+            session_id: None,
+            env: Default::default(),
+            env_unset: vec![],
+            account_id: None,
+            data_dir: None,
+            auth_method: None,
+            account_handoff: None,
+            fork_session: false,
+            fork_fallback_handoff: None,
+            read_only_review: false,
+        }
+    }
+
+    fn write_agy_steps(root: &std::path::Path, conv: &str, lines: &[Value]) {
+        let dir = root.join(conv).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = lines.iter().map(|v| serde_json::to_string(v).unwrap()).collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.join("transcript_full.jsonl"), format!("{body}\n")).unwrap();
+    }
+
+    #[test]
+    fn antigravity_bypass_skips_permissions() {
+        let mut spec = agy_test_spec();
+        assert!(!build_args(&spec).contains(&"--dangerously-skip-permissions".to_string()));
+        spec.permission_mode = "bypass".into();
+        assert_eq!(build_args(&spec), vec!["acp", "--dangerously-skip-permissions"]);
+    }
+
+    #[test]
+    fn antigravity_background_command_result() {
+        let msg = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=s1/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"s1/task-2\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nSUB-DONE-42\r\n\nLog: file:///tmp/task-2.log\n</SYSTEM_MESSAGE>";
+        assert_eq!(agy_task_finished(msg), Some(("s1/task-2", "SUB-DONE-42".to_string())));
+        assert!(!is_agy_wakeup(&json!({"type":"SYSTEM_MESSAGE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=system priority=MESSAGE_PRIORITY_HIGH content=settings changed\n</SYSTEM_MESSAGE>"})));
+        assert!(is_agy_wakeup(&json!({"type":"SYSTEM_MESSAGE","content":msg})));
+        assert!(!is_agy_wakeup(&json!({
+            "type":"SYSTEM_MESSAGE",
+            "content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[plan review due] Call `enter_plan_mode` now.\n</SYSTEM_MESSAGE>"
+        })));
+        assert!(!is_agy_wakeup(&json!({
+            "type":"SYSTEM_MESSAGE",
+            "content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nPlan mode is on.\n</SYSTEM_MESSAGE>"
+        })));
+        assert_eq!(agy_background_task("Created At: x\nTool is running as a background task with task id: s1/task-2\nTask Description: sleep"), Some("s1/task-2"));
+
+        let root = std::env::temp_dir().join(format!("yi-agy-bg-{}", uuid::Uuid::new_v4()));
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spawn = "Created the following subagent:\n{\"conversationId\": \"s1\"}";
+        let parent = vec![
+            json!({"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"Prompt":"run it"}}]}),
+            json!({"type":"GENERIC","status":"DONE","content":spawn}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting."}),
+        ];
+        write_agy_steps(&root, "p1", &parent);
+        let mut sub = vec![
+            json!({"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p1 content=run it</SYSTEM_MESSAGE>"}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 20; echo SUB-DONE-42"}}]}),
+            json!({"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: s1/task-2\n"}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Running in the background, waiting."}),
+        ];
+        write_agy_steps(&root, "s1", &sub);
+        let calls = HashMap::from([("tc".to_string(), AgyPendingCall { name: "invoke_subagent".into(), target_subagent: None, desc: String::new() })]);
+        let mut watch = AgyWatch::new("p1".into(), root.clone(), 0, 4, Some("end_turn".into()), calls, HashMap::new(), true);
+        let spec = agy_test_spec();
+        let (mut next_id, mut pending) = (1, HashMap::new());
+        // The background command keeps the subagent running, though its last reply has no tool calls
+        assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+        assert!(!watch.subagents["s1"].done);
+        sub.push(json!({"type":"SYSTEM_MESSAGE","status":"DONE","content":msg}));
+        sub.push(json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":"p1","Message":"SUB-DONE-42"}}]}));
+        sub.push(json!({"type":"GENERIC","status":"DONE","content":"Message sent to \"p1\"."}));
+        write_agy_steps(&root, "s1", &sub);
+        assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+        assert!(watch.subagents["s1"].done);
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "agy-sub:s1:1:0" && output == "SUB-DONE-42")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "tc" && output == "SUB-DONE-42")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_subagent_waiting_for_approval() {
+        let root = std::env::temp_dir().join(format!("yi-agy-stall-{}", uuid::Uuid::new_v4()));
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        write_agy_steps(&root, "p1", &[json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":"s1","Message":"run"}}]})]);
+        write_agy_steps(&root, "s1", &[
+            json!({"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p1 content=run</SYSTEM_MESSAGE>"}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo hi"}}]}),
+        ]);
+        let spec = agy_test_spec();
+        let (mut next_id, mut pending) = (1, HashMap::new());
+        let errors = || hub.store.events_since("s", 0, 100).unwrap().iter().filter(|e| matches!(&e.body, EventBody::Error { message } if message.starts_with("子 agent 在等待审批"))).count();
+        for stall_check in [false, true] {
+            let mut watch = AgyWatch::new("p1".into(), root.clone(), 0, 1, None, HashMap::new(), HashMap::from([("s1".to_string(), 0)]), stall_check);
+            watch.detached = true;
+            assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+            // A running subagent is a background task
+            let tasks = hub.info("s").unwrap().background_tasks;
+            assert_eq!(tasks.len(), 1);
+            assert_eq!((tasks[0].id.as_str(), tasks[0].kind.as_str()), ("s1", "local_agent"));
+            // The subagent's transcript hasn't moved for longer than the stall limit: said once, and the watch goes on
+            // (allow-all runs agy with --dangerously-skip-permissions, where waiting means a slow tool)
+            watch.subagents.get_mut("s1").unwrap().transcript.changed_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(31));
+            assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+            assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+            assert_eq!(errors(), stall_check as usize);
+            // Never reopened by the subagent's own events
+            assert!(!watch.reopened);
+            if stall_check {
+                // Stopped from the background task list
+                assert!(watch.stop("s1"));
+                assert!(!watch.stop("s1"));
+                watch.flush_out(&em);
+                assert!(watch.tasks().is_empty());
+                let evs = hub.store.events_since("s", 0, 100).unwrap();
+                assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务已停止：子 agent s1")));
+            }
+        }
+        assert_eq!(count_agy_transcript_steps(&root, "s1"), 2);
+        assert_eq!(count_agy_transcript_steps(&root, "../s1"), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_parent_background_command_and_wakeup() {
+        let root = std::env::temp_dir().join(format!("yi-agy-parent-bg-{}", uuid::Uuid::new_v4()));
+        let parent_id = "p-bg-1";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        let bg_notice = "Created At: 2026-11-16T09:38:36+08:00\nTool is running as a background task with task id: p-bg-1/task-2\nTask Description: npm run build\nTask logs are available at: file:///tmp/task-2.log\nYOU MUST TAKE ONE OF THE FOLLOWING TWO ACTIONS: end turn";
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-cmd-1",
+                "kind": "other",
+                "title": "run_command",
+                "rawInput": {"CommandLine": "npm run build", "toolSummary": "Frontend build"}
+            }),
+        );
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-cmd-1",
+                "status": "completed",
+                "rawOutput": {"output": bg_notice}
+            }),
+        );
+
+        assert_eq!(st.agy.bg_tasks.len(), 1);
+        assert!(!hub.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(e.body, EventBody::ToolResult { .. })));
+        let tasks = hub.info("s").unwrap().background_tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "p-bg-1/task-2");
+        assert_eq!(tasks[0].kind, "local_bash");
+        assert_eq!(tasks[0].description, "Frontend build");
+        assert_eq!(tasks[0].output_file.as_deref(), Some("/tmp/task-2.log"));
+        assert!(tasks[0].unstoppable);
+        assert!(hub.stop_task("s", "p-bg-1/task-2").unwrap_err().to_string().contains("不支持从外部停止"));
+
+        let mut steps = vec![
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"build it"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"npm run build","toolSummary":"Frontend build"}}]}),
+            json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","content":bg_notice}),
+            json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Running build in background."}),
+        ];
+        write_agy_steps(&root, parent_id, &steps);
+
+        let mut watch = AgyWatch::new(parent_id.into(), root.clone(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.adopt_bg(std::mem::take(&mut st.agy.bg_tasks), HashSet::new());
+        watch.detached = true;
+        let spec = agy_test_spec();
+        let (mut next_id, mut pending) = (10, HashMap::new());
+
+        assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+        assert_eq!(hub.info("s").unwrap().background_tasks.len(), 1);
+        assert!(!watch.reopened);
+
+        steps.push(json!({
+            "step_index": 4,
+            "source": "SYSTEM",
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-bg-1/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-bg-1/task-2\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nBUILD-OK\r\n\nLog: file:///tmp/task-2.log\n</SYSTEM_MESSAGE>"
+        }));
+        steps.push(json!({
+            "step_index": 5,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Build finished: BUILD-OK"
+        }));
+        write_agy_steps(&root, parent_id, &steps);
+
+        assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+        let AgyStep::Done(Some(sync)) = step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending) else {
+            panic!("should emit session/resume");
+        };
+        assert_eq!(sync["method"], "session/resume");
+        assert!(watch.reopened);
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "tc-cmd-1" && output == "BUILD-OK" && !is_error)));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：Frontend build")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Build finished: BUILD-OK")));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_schedule_workflow_cancel_and_daemon() {
+        assert_eq!(uri_to_path("file:///root/a.log"), "/root/a.log");
+        assert_eq!(uri_to_path("file:///C:/Users/di3.li/a.log"), "C:/Users/di3.li/a.log");
+
+        let root = std::env::temp_dir().join(format!("yi-agy-other-bg-{}", uuid::Uuid::new_v4()));
+        let parent_id = "p-bg-2";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        // 1. IsDaemon: true must NOT defer ToolResult or enter agy_bg_tasks
+        update(
+            &mut st,
+            &em,
+            &json!({"sessionUpdate": "tool_call", "toolCallId": "tc-daemon", "kind": "other", "title": "run_command", "rawInput": {"CommandLine": "npm run dev", "IsDaemon": true}}),
+        );
+        update(
+            &mut st,
+            &em,
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "tc-daemon", "status": "completed", "rawOutput": {"output": "Created At: x\nTool is running as a background task with task id: p-bg-2/task-1\nTask Description: npm run dev"}}),
+        );
+        assert!(st.agy.bg_tasks.is_empty());
+        assert!(hub.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id == "tc-daemon")));
+
+        // 2. Workflow + Timer with TimerCondition + Canceled command in transcript
+        let wf_notice = "Created At: x\nTool is running as a background task with task id: p-bg-2/task-2\nTask Description: Review files\nTask logs are available at: file:///tmp/task-2.log";
+        let tm_notice = "Created At: x\nTool is running as a background task with task id: p-bg-2/task-3\nTask Description: Timer: 30s, Prompt: Check workflow\nTask logs are available at: file:///tmp/task-3.log";
+        let cmd_notice = "Created At: x\nTool is running as a background task with task id: p-bg-2/task-4\nTask Description: sleep 60\nTask logs are available at: file:///tmp/task-4.log";
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+                {"name":"run_workflow","args":{"Description":"Review workflow"}},
+                {"name":"schedule","args":{"DurationSeconds":"30","Prompt":"\"Check workflow\"","TimerCondition":"\"p-bg-2/task-2\""}},
+                {"name":"run_command","args":{"CommandLine":"sleep 60"}}
+            ]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":wf_notice}),
+            json!({"step_index":3,"type":"GENERIC","status":"RUNNING","content":tm_notice}),
+            json!({"step_index":4,"type":"GENERIC","status":"RUNNING","content":cmd_notice}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Running."}),
+        ];
+        write_agy_steps(&root, parent_id, &steps);
+        assert!(has_pending_agy_async_turn(&root, parent_id, 0));
+
+        let mut watch = AgyWatch::new(parent_id.into(), root.clone(), 0, 6, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        let spec = agy_test_spec();
+        let (mut next_id, mut pending) = (1, HashMap::new());
+
+        assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+        let tasks = hub.info("s").unwrap().background_tasks;
+        assert_eq!(tasks.len(), 3);
+        assert_eq!((tasks[0].kind.as_str(), tasks[0].description.as_str()), ("workflow", "Review workflow"));
+        assert_eq!((tasks[1].kind.as_str(), tasks[2].kind.as_str()), ("timer", "local_bash"));
+
+        // Workflow completes -> TimerCondition automatically cancels task-3! Task-4 is cancelled explicitly.
+        steps.push(json!({"step_index":6,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-bg-2/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-bg-2/task-2\" finished with result:\nWorkflow done\nLog: file:///tmp/task-2.log\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":7,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-bg-2/task-4 priority=MESSAGE_PRIORITY_LOW content=Task id \"p-bg-2/task-4\" was canceled with result:\nTool execution was canceled\nLog: file:///tmp/task-4.log\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"All settled."}));
+        write_agy_steps(&root, parent_id, &steps);
+
+        assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
+        assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Done(Some(_))));
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：Review workflow")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务已停止：sleep 60")));
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text.contains("Timer: 30s"))));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_in_progress_background_command_claimed_from_transcript() {
+        let root = std::env::temp_dir().join(format!("yi-agy-inprog-{}", uuid::Uuid::new_v4()));
+        let parent_id = "p-bg-3";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        // Real agy acp 1.5.9 leaves run_command in_progress over ACP when WaitMsBeforeAsync expires
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-live-1",
+                "name": "run_command",
+                "title": "ssh win build",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "ssh win build", "toolSummary": "Sync and build"}
+            }),
+        );
+        assert_eq!(st.agy.open_bg_calls.len(), 1);
+
+        let bg_notice = "Created At: x\nTool is running as a background task with task id: p-bg-3/task-1\nTask Description: ssh win build\nTask logs are available at: file:///tmp/task-1.log";
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"build"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"ssh win build","toolSummary":"Sync and build"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":bg_notice}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting."}),
+        ];
+        write_agy_steps(&root, parent_id, &steps);
+
+        assert!(discover_agy_bg_from_steps(&mut st, &steps));
+        assert!(st.agy.open_bg_calls.is_empty());
+        assert_eq!(st.agy.bg_tasks.len(), 1);
+        assert_eq!(st.agy.bg_tasks[0].tc_id.as_deref(), Some("tc-live-1"));
+
+        // Late empty failed update from agy acp when canceled must defer to SYSTEM_MESSAGE
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-live-1",
+                "status": "failed"
+            }),
+        );
+        assert!(!hub.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(e.body, EventBody::ToolResult { .. })));
+
+        steps.push(json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-bg-3/task-1 priority=MESSAGE_PRIORITY_LOW content=Task id \"p-bg-3/task-1\" was canceled with result:\nTool execution was canceled\nLog: file:///tmp/task-1.log\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(&root, parent_id, &steps);
+        settle_agy_bg_from_steps(&mut st, &steps, &em);
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "tc-live-1" && output == "Tool execution was canceled" && *is_error)));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务已停止：Sync and build")));
+
+        // Even after bg_tasks move into st.agy.watch on TurnEnd, a late empty `{}` completed update must defer to SYSTEM_MESSAGE
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-live-2",
+                "name": "run_command",
+                "title": "echo ok",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "echo ok", "toolSummary": "Watch defer test"}
+            }),
+        );
+        let bg2 = "Created At: x\nTool is running as a background task with task id: p-bg-3/task-2\nTask Description: echo ok\nTask logs are available at: file:///tmp/task-2.log";
+        steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo ok","toolSummary":"Watch defer test"}}]}));
+        steps.push(json!({"step_index":6,"type":"GENERIC","status":"RUNNING","content":bg2}));
+        steps.push(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting 2."}));
+        write_agy_steps(&root, parent_id, &steps);
+        assert!(discover_agy_bg_from_steps(&mut st, &steps));
+        let mut watch = AgyWatch::new(parent_id.into(), root.clone(), 0, 8, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.adopt_bg(std::mem::take(&mut st.agy.bg_tasks), HashSet::new());
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+
+        update(
+            &mut st,
+            &em,
+            &json!({"sessionUpdate": "tool_call_update", "toolCallId": "tc-live-2", "status": "completed", "rawOutput": {}}),
+        );
+        assert!(!hub.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id == "tc-live-2")));
+
+        steps.push(json!({"step_index":8,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-bg-3/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-bg-3/task-2\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nWATCH_DEFER_OK\nLog: file:///tmp/task-2.log\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(&root, parent_id, &steps);
+        let _ = poll_agy_watch(&mut st, &agy_test_spec(), &em);
+        let evs2 = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs2.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "tc-live-2" && output == "WATCH_DEFER_OK" && !*is_error)));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_active_wakeup_survives_past_wakeup_grace() {
+        let root = std::env::temp_dir().join(format!("yi-agy-grace-{}", uuid::Uuid::new_v4()));
+        let parent_id = "p-wake-grace";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let bg1 = "Created At: x\nTool is running as a background task with task id: p-wake-grace/task-1\nTask Description: build\nTask logs are available at: file:///tmp/t1.log";
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 5","toolSummary":"Step 1"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":bg1}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Running step 1."}),
+            // Task 1 finished and woke the parent; the parent ran read_file and now a slow command is still in flight
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-wake-grace/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-wake-grace/task-1\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nok-1\nLog: file:///tmp/t1.log\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Inspecting files","tool_calls":[{"name":"read_file","args":{"Path":"Cargo.toml"}}]}),
+            json!({"step_index":6,"type":"GENERIC","status":"DONE","content":"[workspace]"}),
+            json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"cargo test","toolSummary":"Step 2 test"}}]}),
+            json!({"step_index":8,"type":"GENERIC","status":"RUNNING","content":"waiting 10s..."}),
+        ];
+        write_agy_steps(&root, parent_id, &steps);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.clone(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        watch.add_bg_task(AgyBgTask {
+            id: "p-wake-grace/task-1".into(),
+            kind: "local_bash".into(),
+            description: "Step 1".into(),
+            started_at: 1,
+            output_file: None,
+            tc_id: Some("tc-1".into()),
+            is_daemon: false,
+            timer_cond: None,
+            done: false,
+            announced: false,
+            result: None,
+        });
+        st.agy.watch = Some(watch);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        // Simulate WAKEUP_GRACE (20s) elapsing while the wakeup turn is actively running step 8
+        st.agy.watch.as_mut().unwrap().all_subagents_done_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(25));
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(st.agy.watch.is_some(), "active wakeup turn must not be aborted by WAKEUP_GRACE");
+
+        // Now step 8 spills into background task-2 and the intermediate reply settles
+        steps[8] = json!({"step_index":8,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-wake-grace/task-2\nTask Description: cargo test\nTask logs are available at: file:///tmp/t2.log"});
+        steps.push(json!({"step_index":9,"type":"PLANNER_RESPONSE","status":"DONE","content":"Launched step 2 test in background."}));
+        write_agy_steps(&root, parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        let tasks = hub.info("s").unwrap().background_tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "p-wake-grace/task-2");
+        assert!(!st.agy.watch.as_ref().unwrap().reopened);
+
+        // Task 2 finishes and writes final response
+        steps.push(json!({"step_index":10,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-wake-grace/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-wake-grace/task-2\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nALL PASSED\nLog: file:///tmp/t2.log\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":11,"type":"PLANNER_RESPONSE","status":"DONE","content":"Final result: all passed."}));
+        write_agy_steps(&root, parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        let sync = poll_agy_watch(&mut st, &agy_test_spec(), &em).expect("final wakeup should send session/resume");
+        assert_eq!(sync["method"], "session/resume");
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Launched step 2 test in background.")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "agy-wake:p-wake-grace:7:0" && output == "ALL PASSED" && !*is_error)));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Final result: all passed.")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_late_acp_reply_rearms_watch_and_is_saved_once() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-late-reply";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut steps = vec![
+            json!({"type":"USER_INPUT","status":"DONE","content":"build"}),
+            json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Waiting for the build."}),
+            json!({"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-late-reply/task-1 priority=MESSAGE_PRIORITY_HIGH content=Build finished\n</SYSTEM_MESSAGE>"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, wake_from: agy_prompt_boundary(&steps, 0, "Waiting for the build."), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(st.agy.wake_from, 2, "the wakeup already on disk must be watched");
+        em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+        let mut watch = AgyWatch::new(
+            parent_id.into(), root.path().to_path_buf(), 2, 2, None, HashMap::new(), HashMap::new(), true,
+        );
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+        let spec = agy_test_spec();
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        st.agy.watch.as_mut().unwrap().all_subagents_done_at =
+            Some(tokio::time::Instant::now() - std::time::Duration::from_secs(25));
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(st.agy.watch.is_some(), "a known wakeup may take longer than 20s to respond");
+        assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+
+        // The ACP update also has to recover if no watch is available. Child updates must not do it.
+        st.agy.watch = None;
+        let mut chunk = json!({
+            "sessionId":"a-child",
+            "update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Build passed"}}
+        });
+        assert!(agy_detached_update(&mut st, &chunk, || root.path().to_path_buf()));
+        assert!(st.agy.watch.is_none());
+        chunk["sessionId"] = json!(parent_id);
+        assert!(agy_detached_update(&mut st, &chunk, || root.path().to_path_buf()));
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert_eq!(hub.info("s").unwrap().status, SessionStatus::Running);
+
+        steps.push(json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"RUNNING","content":"Build passed"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert_eq!(st.agy.watch.as_ref().unwrap().preview, Some((3, "Build passed".into())));
+        steps[3]["status"] = json!("DONE");
+        steps[3]["content"] = json!("Build passed, all checks green.");
+        write_agy_steps(root.path(), parent_id, &steps);
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert_eq!(poll_agy_watch(&mut st, &spec, &em).unwrap()["method"], "session/resume");
+        assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+        assert_eq!(st.agy.wake_from, 4);
+
+        assert!(agy_detached_update(&mut st, &chunk, || root.path().to_path_buf()));
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+        let events = hub.store.events_since("s", 0, 100).unwrap();
+        let replies: Vec<_> = events.iter().filter_map(|event| match &event.body {
+            EventBody::AssistantText { id, text } => Some((id.as_str(), text.as_str())),
+            _ => None,
+        }).collect();
+        assert_eq!(replies, [("agy-wake-p-late-reply-a-3", "Build passed, all checks green.")]);
+        assert_eq!(events.iter().filter(|event| matches!(event.body, EventBody::TurnEnd { .. })).count(), 2);
+    }
+
+    #[test]
+    fn antigravity_wakeup_streams_while_other_task_keeps_running() {
+        let root = std::env::temp_dir().join(format!("yi-agy-partial-{}", uuid::Uuid::new_v4()));
+        let parent_id = "p-partial";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let bg_a = "Created At: x\nTool is running as a background task with task id: p-partial/task-a\nTask logs are available at: file:///tmp/ta.log";
+        let bg_b = "Created At: x\nTool is running as a background task with task id: p-partial/task-b\nTask logs are available at: file:///tmp/tb.log";
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"run two"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"a","toolSummary":"Task A"}},{"name":"run_command","args":{"CommandLine":"b","toolSummary":"Task B"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":bg_a}),
+            json!({"step_index":3,"type":"GENERIC","status":"RUNNING","content":bg_b}),
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Both started."}),
+            // Only task-a finishes; task-b keeps running. Wakeup launches task-c and replies
+            json!({"step_index":5,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-partial/task-a priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-partial/task-a\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nA-FAIL\nLog: file:///tmp/ta.log\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"c","toolSummary":"Task C"}}]}),
+            json!({"step_index":7,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-partial/task-c\nTask logs are available at: file:///tmp/tc.log"}),
+            json!({"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"Task A done; Task C started while Task B runs."}),
+        ];
+        write_agy_steps(&root, parent_id, &steps);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.clone(), 0, 5, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        watch.add_bg_task(AgyBgTask { id: "p-partial/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
+        watch.add_bg_task(AgyBgTask { id: "p-partial/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
+        st.agy.watch = Some(watch);
+
+        // Two ticks settle the intermediate CycleEnd without blocking on task-b
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        let tasks: Vec<String> = hub.info("s").unwrap().background_tasks.into_iter().map(|t| t.id).collect();
+        assert_eq!(tasks, vec!["p-partial/task-b", "p-partial/task-c"]);
+        assert!(!st.agy.watch.as_ref().unwrap().reopened);
+
+        let mid_evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(mid_evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Task A done; Task C started while Task B runs.")));
+        assert!(mid_evs.iter().any(|e| matches!(&e.body, EventBody::TurnEnd { .. })));
+
+        // Task B & C finish -> final reply & session/resume
+        steps.push(json!({"step_index":9,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-partial/task-b priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-partial/task-b\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nB-OK\nLog: file:///tmp/tb.log\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":10,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-partial/task-c priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-partial/task-c\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nC-OK\nLog: file:///tmp/tc.log\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":11,"type":"PLANNER_RESPONSE","status":"DONE","content":"All three complete."}));
+        write_agy_steps(&root, parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        let sync = poll_agy_watch(&mut st, &agy_test_spec(), &em).expect("final session/resume");
+        assert_eq!(sync["method"], "session/resume");
+        let end_evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(end_evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "agy-wake:p-partial:6:0" && output == "C-OK")));
+        assert!(end_evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "All three complete.")));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_in_progress_bg_call_handed_to_watch_and_deduped_replay() {
+        // 1. Muted session/load suppresses repeated tool_call ids if emitted later
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State { loading: true, agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call","toolCallId":"tc-muted-1","name":"read_file","status":"completed"}));
+        st.loading = false;
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call","toolCallId":"tc-muted-1","name":"read_file","status":"in_progress"}));
+        assert!(!st.tools.contains_key("tc-muted-1"));
+
+        // 2. Carry + unresumed wakeup prefix suppresses duplicate replay in the next prompt while passing new text
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let mut st2 = State { session_id: Some("p-dedup".into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        st2.agy.carry.unresumed_items.push_back(AgyWakeReplayItem::Thinking("Wake thought".into()));
+        st2.agy.carry.unresumed_items.push_back(AgyWakeReplayItem::Tool { name: "read_file".into(), input: json!({"Path":"a.rs"}) });
+        st2.agy.carry.unresumed_items.push_back(AgyWakeReplayItem::Assistant("Part 1 done".into()));
+        let _ = prompt(&mut st2, &em2, &Prompt { text: "next".into(), images: vec![] });
+
+        // Replayed prefix is dropped silently (including the matched ToolCall's ToolResult)
+        update(&mut st2, &em2, &json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"Wake thought"}}));
+        update(&mut st2, &em2, &json!({"sessionUpdate":"tool_call","toolCallId":"tc-rep-1","name":"read_file","status":"in_progress","rawInput":{"Path":"a.rs"}}));
+        update(&mut st2, &em2, &json!({"sessionUpdate":"tool_call_update","toolCallId":"tc-rep-1","status":"completed","rawOutput":{"output":"file body"}}));
+        update(&mut st2, &em2, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"Part 1 done"}}));
+        // Real agy emits user_message_chunk before starting the live turn
+        update(&mut st2, &em2, &json!({"sessionUpdate":"user_message_chunk","content":{"text":"next"}}));
+        // Now real live turn begins
+        update(&mut st2, &em2, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"Part 2 fresh"}}));
+        flush(&mut st2, &em2);
+
+        let evs = hub2.store.events_since("s", 0, 100).unwrap();
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::Thinking { text, .. } if text == "Wake thought")));
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { id, .. } if id == "tc-rep-1")));
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id == "tc-rep-1")));
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Part 1 done")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Part 2 fresh")));
+
+        // 3. take_agy_open_bg_call handoff works across open_bg_calls
+        let mut open = VecDeque::from([("tc-bg-lag".to_string(), "run_command".to_string())]);
+        let mut watch = AgyWatch::new("p".into(), std::env::temp_dir(), 0, 0, None, HashMap::new(), HashMap::new(), true)
+            .with_open_bg_calls(open.clone());
+        assert_eq!(take_agy_open_bg_call(&mut open, None, Some("run_command"), None).as_deref(), Some("tc-bg-lag"));
+        assert_eq!(take_agy_open_bg_call(&mut watch.open_bg_calls, None, Some("run_command"), None).as_deref(), Some("tc-bg-lag"));
+    }
+
+    #[test]
+    fn antigravity_elicitation_ask_question_and_answers() {
+        assert_eq!(client_capabilities(ToolKind::Antigravity)["elicitation"]["form"], json!({}));
+        assert!(client_capabilities(ToolKind::Cursor).get("elicitation").is_none());
+        assert!(client_capabilities(ToolKind::Kiro).get("elicitation").is_none());
+
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st = State { session_id: Some("agy-s1".into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+
+        // 1. Real 4-question Antigravity ask_question tool_call + elicitation/create (plus multi-select & free-text Other)
+        let raw_input = json!({
+            "questions": [
+                {
+                    "is_multi_select": false,
+                    "options": [
+                        "(Recommended) 基于本地 kong-ref:latest 分别挂载/覆盖 feature-2026.1-release 与当前 feature-2026.3-release 的 kong/ 代码及配置进行 A/B 对比",
+                        "尝试基于本地 gw-builder:latest 或 Dockerfile 重新构建两个版本的完整镜像",
+                        "使用其他指定镜像（请在 Other 中说明镜像名）"
+                    ],
+                    "question": "1. Kong 容器镜像如何准备（用于基线版 2026.1 vs 优化版 2026.3 对比）？"
+                },
+                {
+                    "is_multi_select": true,
+                    "options": ["PG", "Redis", "Kafka"],
+                    "question": "2. 依赖中间件的容器部署范围？"
+                }
+            ]
+        });
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_kong_1",
+                "name": "ask_question",
+                "kind": "other",
+                "title": "Run ask_question",
+                "status": "pending",
+                "rawInput": raw_input,
+            }),
+        );
+        let elicit_req = json!({
+            "jsonrpc": "2.0",
+            "id": "1",
+            "method": "elicitation/create",
+            "params": {
+                "sessionId": "agy-s1",
+                "toolCallId": "call_kong_1",
+                "mode": "form",
+                "message": "The agent has 2 questions.",
+                "requestedSchema": {
+                    "type": "object",
+                    "properties": {
+                        "q1": {
+                            "type": "string",
+                            "title": "1. Kong 容器镜像如何准备（用于基线版 2026.1 vs 优化版 2026.3 对比）？",
+                            "oneOf": [
+                                {"const": "1", "title": "(Recommended) 基于本地 kong-ref:latest 分别挂载/覆盖 feature-2026.1-release 与当前 feature-2026.3-release 的 kong/ 代码及配置进行 A/B 对比"},
+                                {"const": "2", "title": "尝试基于本地 gw-builder:latest 或 Dockerfile 重新构建两个版本的完整镜像"},
+                                {"const": "3", "title": "使用其他指定镜像（请在 Other 中说明镜像名）"}
+                            ]
+                        },
+                        "q1_other": {
+                            "type": "string",
+                            "title": "Other",
+                            "description": "Optional free-form answer to: 1. Kong 容器镜像如何准备（用于基线版 2026.1 vs 优化版 2026.3 对比）？"
+                        },
+                        "q2": {
+                            "type": "array",
+                            "title": "2. 依赖中间件的容器部署范围？",
+                            "items": {
+                                "anyOf": [
+                                    {"const": "1", "title": "PG"},
+                                    {"const": "2", "title": "Redis"},
+                                    {"const": "3", "title": "Kafka"}
+                                ]
+                            }
+                        },
+                        "q2_other": {
+                            "type": "string",
+                            "title": "Other",
+                            "description": "Optional free-form answer to: 2. 依赖中间件的容器部署范围？"
+                        }
+                    }
+                }
+            }
+        });
+        let outs = handle(&mut st, &spec, &elicit_req, &em).unwrap();
+        assert!(outs.is_empty());
+        assert_eq!(st.elicits.len(), 1);
+
+        let evs = hub.store.events_since("s", 0, 50).unwrap();
+        let (rid, title, qs) = evs
+            .iter()
+            .find_map(|e| match &e.body {
+                EventBody::PermissionRequest { request_id, tool_name, title, questions, .. } if tool_name == "ask_question" => {
+                    Some((request_id.clone(), title.clone(), questions.clone()))
+                }
+                _ => None,
+            })
+            .expect("PermissionRequest emitted for elicitation/create");
+        assert_eq!(title, "Antigravity 有问题想问你");
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0].id, "q1");
+        assert!(!qs[0].multi_select);
+        assert!(qs[0].allow_other);
+        assert_eq!(qs[0].options.len(), 3);
+        assert_eq!(qs[1].id, "q2");
+        assert!(qs[1].multi_select);
+        assert!(qs[1].allow_other);
+        assert_eq!(qs[1].options.len(), 3);
+
+        // Answer q1 with free-text Other, and q2 with multi-select + extra Other note
+        let el = st.elicits.remove(&rid).unwrap();
+        let resp = elicit_response(
+            &el,
+            QUESTION_ANSWER,
+            &[
+                QuestionAnswer { question_id: "q1".into(), selected: vec![], text: "kong:3.6-custom".into() },
+                QuestionAnswer { question_id: "q2".into(), selected: vec!["1".into(), "2".into()], text: "plus mock".into() },
+            ],
+        );
+        assert_eq!(resp["id"], "1");
+        assert_eq!(resp["result"]["action"], "accept");
+        assert_eq!(resp["result"]["content"]["q1_other"], "kong:3.6-custom");
+        assert!(resp["result"]["content"].get("q1").is_none());
+        assert_eq!(resp["result"]["content"]["q2"], json!(["1", "2"]));
+        assert_eq!(resp["result"]["content"]["q2_other"], "plus mock");
+
+        // Skip -> decline; interrupt -> cancel
+        assert_eq!(elicit_response(&el, QUESTION_SKIP, &[])["result"], json!({"action": "decline"}));
+        assert_eq!(elicit_response(&el, "cancelled", &[])["result"], json!({"action": "cancel"}));
+
+        // 2. Numeric ordering with >=10 questions (q1..q10 must not put q10 before q2) + 0-option qN_other
+        let mut props = serde_json::Map::new();
+        for i in 1..=10 {
+            props.insert(format!("q{i}_other"), json!({"type": "string", "title": format!("Q{i}")}));
+        }
+        let (qs10, _) = parse_elicitation(&json!({"mode": "form", "requestedSchema": {"properties": props}}), None).unwrap();
+        let ids10: Vec<&str> = qs10.iter().map(|q| q.question.as_str()).collect();
+        assert_eq!(ids10, ["Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "Q9", "Q10"]);
+
+        // 3. Non-form mode declines immediately
+        let url_elicit = json!({"jsonrpc": "2.0", "id": "9", "method": "elicitation/create", "params": {"mode": "url", "url": "https://example.com"}});
+        let url_out = handle(&mut st, &spec, &url_elicit, &em).unwrap();
+        assert_eq!(url_out, vec![json!({"jsonrpc": "2.0", "id": "9", "result": {"action": "decline"}})]);
+    }
+
+    #[test]
+    fn antigravity_prefers_session_resume_and_falls_back_to_load() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = agy_test_spec();
+        spec.resume = Some("agy-existing-1".into());
+        spec.replay = false;
+
+        // 1. When initialize advertises sessionCapabilities.resume and replay=false, use session/resume
+        let mut st = State { native_modes: true, agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let init_id = st.req(Pending::Init, "initialize", json!({}))["id"].as_u64().unwrap();
+        let outs = handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":init_id,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{},"load":{}}}}}),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(outs.len(), 1);
+        assert_eq!(outs[0]["method"], "session/resume");
+        assert_eq!(outs[0]["params"]["sessionId"], "agy-existing-1");
+        assert!(st.loading);
+        assert!(st.resumed);
+
+        // 2. Non-auth error on session/resume falls back cleanly to session/load
+        let resume_id = outs[0]["id"].as_u64().unwrap();
+        let fallback = handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":resume_id,"error":{"code":-32603,"message":"Failed to read session agy-existing-1; retry, or load it with session/load"}}),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0]["method"], "session/load");
+        let load_id = fallback[0]["id"].as_u64().unwrap();
+        let _ = handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":load_id,"result":{"sessionId":"agy-existing-1"}}),
+            &em,
+        )
+        .unwrap();
+        assert!(!st.loading);
+        assert_eq!(st.session_id.as_deref(), Some("agy-existing-1"));
+        assert_eq!(st.agy.last_streamed_steps, 0);
+        assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+
+        // 3. Explicit history import (replay=true) still uses session/load even when session/resume is advertised
+        let mut import_spec = spec.clone();
+        import_spec.replay = true;
+        let mut st_imp = State { native_modes: true, agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let imp_init = st_imp.req(Pending::Init, "initialize", json!({}))["id"].as_u64().unwrap();
+        let imp_outs = handle(
+            &mut st_imp,
+            &import_spec,
+            &json!({"jsonrpc":"2.0","id":imp_init,"result":{"agentCapabilities":{"sessionCapabilities":{"resume":{},"load":{}}}}}),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(imp_outs[0]["method"], "session/load");
+
+        // 4. Auth error on session/resume is surfaced instead of falling back
+        let mut st_auth = State { can_resume: true, agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let req = new_or_load(&mut st_auth, &spec);
+        assert_eq!(req["method"], "session/resume");
+        let rid = req["id"].as_u64().unwrap();
+        let err = handle(
+            &mut st_auth,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":rid,"error":{"code":-32000,"message":"Authentication required"}}),
+            &em,
+        )
+        .unwrap_err();
+        assert!(err.contains("agy acp --login"), "{err}");
+    }
+
+    #[test]
+    fn antigravity_reopen_replay_guard_filters_history_concat_quota_and_preserves_new_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = "agy-reopen-replay";
+        let steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n继续\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nt=1\n</ADDITIONAL_METADATA>"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Thought A from earlier.","tool_calls":[{"name":"read_file","args":{"Path":"a.lua"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"ok"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","thinking":"Thought B from earlier.","content":"12:35 测试总结已完成。"}),
+            json!({"step_index":4,"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n你的后端是怎么mock的\n</USER_REQUEST>"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"14:02 Mock 后端使用 OpenResty。"}),
+            json!({"step_index":6,"type":"ERROR_MESSAGE","status":"DONE","content":"Error: The stream was interrupted. Please continue the task you were working on."}),
+            json!({"step_index":7,"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n继续\n</USER_REQUEST>"}),
+            json!({"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"write_file","args":{"Path":"b.lua"}}]}),
+        ];
+        write_agy_steps(root.path(), sid, &steps);
+
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st = State {
+            session_id: Some(sid.into()),
+            agy: AgyState { enabled: true, last_streamed_steps: 0, ..Default::default() },
+            ..Default::default()
+        };
+
+        // Start a new "继续" turn after resume; agy replays historical steps before echoing this prompt
+        let prompt_req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "继续".into(), images: vec![] }, Some(root.path()));
+        let prompt_id = prompt_req["id"].as_u64().unwrap();
+
+        // Concatenated historical thoughts + historical tool call + concatenated replies + mid-replay "继续" + error + quota banner
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"Thought A from earlier.\nThought B from earlier."}}));
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call","toolCallId":"call-old-1","name":"read_file","status":"in_progress","rawInput":{"Path":"a.lua"}}));
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call_update","toolCallId":"call-old-1","status":"completed","rawOutput":{"output":"old"}}));
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"12:35 测试总结已完成。14:02 Mock 后端使用 OpenResty。"}}));
+        // Mid-replay USER_INPUT("继续") must NOT disarm the guard while steps[8] still follows
+        update(&mut st, &em, &json!({"sessionUpdate":"user_message_chunk","content":{"text":"继续"}}));
+        assert!(st.agy.replay.is_some(), "mid-replay historical user echo must not disarm the guard");
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"⚠ The stream was interrupted. Please continue the task you were working on."}}));
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call","toolCallId":"call-old-2","name":"write_file","status":"completed","rawInput":{"Path":"b.lua"}}));
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"⚠ Individual quota reached. Please upgrade your subscription. Resets in 135h57m45s. ⚠ Individual quota reached. Please upgrade your subscription. Resets in 135h57m45s."}}));
+
+        // Now current prompt echo arrives (after all historical USER_INPUTs) -> disarms guard
+        update(&mut st, &em, &json!({"sessionUpdate":"user_message_chunk","content":{"text":"继续"}}));
+        assert!(st.agy.replay.is_none(), "current prompt echo should disarm the guard");
+
+        // Fresh reply arrives — even if its text matches an earlier reply, it must NOT be dropped
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"14:02 Mock 后端使用 OpenResty。"}}));
+        let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":prompt_id,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(!evs.iter().any(|e| matches!(e.body, EventBody::Thinking { .. })), "replayed thinking leaked");
+        assert!(!evs.iter().any(|e| matches!(e.body, EventBody::ToolCall { .. } | EventBody::ToolResult { .. })), "replayed tool leaked");
+        assert!(!evs.iter().any(|e| matches!(e.body, EventBody::RateLimit { .. })), "replayed quota triggered fake rate_limit");
+        let replies: Vec<&str> = evs.iter().filter_map(|e| match &e.body {
+            EventBody::AssistantText { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(replies, ["14:02 Mock 后端使用 OpenResty。"]);
+
+        // Scenario 2: If session/prompt returns end_turn right after a replayed quota banner with no fresh reply, no fake rate_limit fires
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let mut st2 = State {
+            session_id: Some(sid.into()),
+            agy: AgyState { enabled: true, last_streamed_steps: 0, ..Default::default() },
+            ..Default::default()
+        };
+        let pid2 = prompt_with_brain_dir(&mut st2, &em2, &Prompt { text: "继续".into(), images: vec![] }, Some(root.path()))["id"].as_u64().unwrap();
+        update(&mut st2, &em2, &json!({"sessionUpdate":"tool_call","toolCallId":"call-old-2","name":"write_file","status":"completed","rawInput":{"Path":"b.lua"}}));
+        update(&mut st2, &em2, &json!({"sessionUpdate":"agent_message_chunk","content":{"text":"\n⚠ Individual quota reached. Resets in 135h57m45s."}}));
+        let _ = handle(&mut st2, &spec, &json!({"jsonrpc":"2.0","id":pid2,"result":{"stopReason":"end_turn"}}), &em2).unwrap();
+        let evs2 = hub2.store.events_since("s", 0, 100).unwrap();
+        assert!(!evs2.iter().any(|e| matches!(e.body, EventBody::RateLimit { .. })), "replayed quota banner must not trigger rate_limit");
+        assert!(!evs2.iter().any(|e| matches!(e.body, EventBody::AssistantText { .. })), "replayed quota banner must not be saved");
+    }
+
+    #[test]
+    fn antigravity_cycle_end_then_grace_exit_still_resumes_and_ready_to_prompt_waits() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-cycle-grace";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"run two"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"a"}},{"name":"run_command","args":{"CommandLine":"b"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-cycle-grace/task-a"}),
+            json!({"step_index":3,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-cycle-grace/task-b"}),
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-cycle-grace/task-a priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-cycle-grace/task-a\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nA-OK\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Task A finished while B runs."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        // Tool-only boundary check: trailing wakeup SYSTEM_MESSAGE must not be skipped when last_reply is empty
+        assert_eq!(agy_prompt_boundary(&steps[..5], 0, ""), 4);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
+        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
+        st.agy.watch = Some(watch);
+
+        // Cycle 1 settles via CycleEnd (task-b still running, so watch.wake becomes false)
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(!st.agy.watch.as_ref().unwrap().wake);
+        assert!(!st.agy.watch.as_ref().unwrap().unresumed_items.is_empty());
+
+        // Task B finishes silently (no second wakeup message) and WAKEUP_GRACE expires
+        st.agy.watch.as_mut().unwrap().bg_tasks.iter_mut().for_each(|b| b.done = true);
+        st.agy.watch.as_mut().unwrap().all_subagents_done_at =
+            Some(tokio::time::Instant::now() - std::time::Duration::from_secs(25));
+        let sync = poll_agy_watch(&mut st, &agy_test_spec(), &em)
+            .expect("grace exit after CycleEnd must still send session/resume for cycle 1");
+        assert_eq!(sync["method"], "session/resume");
+
+        // While Pending::AgyResume is inflight, ready_to_prompt() must wait so session/prompt doesn't race it
+        assert!(!st.ready_to_prompt(), "queued prompts must wait for Pending::AgyResume");
+        let sync_id = sync["id"].as_u64().unwrap();
+        let _ = handle(&mut st, &agy_test_spec(), &json!({"jsonrpc":"2.0","id":sync_id,"result":{}}), &em).unwrap();
+        assert!(st.ready_to_prompt());
+        assert!(st.agy.carry.unresumed_items.is_empty());
+        assert_eq!(st.agy.last_streamed_steps, 6);
+        let _ = hub;
+    }
+
+    #[tokio::test]
+    async fn antigravity_deferred_restart_survives_task_end_until_wakeup_finishes() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-bg-restart";
+        let (hub, em, mut rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        crate::hub::test_set_restart_pending(&hub, "s", true);
+
+        let bg_notice = "Created At: x\nTool is running as a background task with task id: p-bg-restart/task-188\nTask Description: run e2e\nTask logs are available at: file:///tmp/task-188.log";
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"run e2e"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"run e2e","toolSummary":"Run isolated E2E"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":bg_notice}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Running E2E in background."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        watch.add_bg_task(AgyBgTask {
+            id: "p-bg-restart/task-188".into(),
+            kind: "local_bash".into(),
+            description: "Run isolated E2E".into(),
+            started_at: 1,
+            output_file: Some("/tmp/task-188.log".into()),
+            tc_id: Some("tc-188".into()),
+            is_daemon: false,
+            timer_cond: None,
+            done: false,
+            announced: false,
+            result: None,
+        });
+        st.agy.watch = Some(watch);
+        let spec = agy_test_spec();
+
+        // Turn ends while task-188 is still running -> watch_active stays true, restart_pending held
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+        assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+        assert_eq!(hub.info("s").unwrap().background_tasks.len(), 1);
+        assert!(crate::hub::test_watch_active(&hub, "s"));
+        assert!(crate::hub::test_restart_pending(&hub, "s"));
+
+        // Task-188 fails and writes SYSTEM_MESSAGE, BEFORE parent writes wakeup PLANNER_RESPONSE
+        steps.push(json!({
+            "step_index": 4,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "content": "<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-bg-restart/task-188 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-bg-restart/task-188\" finished with result:\nCommand exited with code 1.\n\nCommand output:\nTimeout 15000ms exceeded\nLog: file:///tmp/task-188.log\n</SYSTEM_MESSAGE>"
+        }));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        tokio::task::yield_now().await;
+        // background_tasks cleared in UI, but watch_active keeps restart_pending from killing agy mid-wakeup!
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+        assert!(crate::hub::test_watch_active(&hub, "s"));
+        assert!(crate::hub::test_restart_pending(&hub, "s"), "deferred restart must wait for agy wakeup reply");
+        assert!(rx.try_recv().is_err(), "agy process must not be killed before waking up");
+
+        // Parent wakes up and reports the failure
+        steps.push(json!({
+            "step_index": 5,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "E2E timed out; fixing and retrying."
+        }));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert_eq!(hub.info("s").unwrap().status, SessionStatus::Running);
+        let sync = poll_agy_watch(&mut st, &spec, &em).expect("wakeup finished with session/resume");
+        assert_eq!(sync["method"], "session/resume");
+        assert!(!crate::hub::test_watch_active(&hub, "s"));
+        assert!(!crate::hub::test_restart_pending(&hub, "s"), "after_turn should run deferred restart once wakeup finishes");
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务失败：Run isolated E2E")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "E2E timed out; fixing and retrying.")));
+    }
+
+    #[test]
+    fn antigravity_parallel_background_command_discovered_behind_unsettled_step() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            session_id: Some("p-par".into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-sync-1",
+                "name": "run_command",
+                "title": "slow sync",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "sleep 8", "toolSummary": "Slow sync cmd"}
+            }),
+        );
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-bg-2",
+                "name": "run_command",
+                "title": "fast bg",
+                "status": "in_progress",
+                "rawInput": {"CommandLine": "npm run build", "toolSummary": "Parallel bg build"}
+            }),
+        );
+        let steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+                {"name":"run_command","args":{"CommandLine":"sleep 8","toolSummary":"Slow sync cmd"}},
+                {"name":"run_command","args":{"CommandLine":"npm run build","toolSummary":"Parallel bg build"}}
+            ]}),
+            // First command still inside WaitMsBeforeAsync (unsettled GENERIC/RUNNING without background notice)
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nRunning..."}),
+            // Second command already moved to background
+            json!({"step_index":3,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-par/task-3\nTask Description: npm run build\nTask logs are available at: file:///tmp/t3.log"}),
+        ];
+
+        assert!(discover_agy_bg_from_steps(&mut st, &steps));
+        assert_eq!(st.agy.bg_tasks.len(), 1);
+        assert_eq!(st.agy.bg_tasks[0].id, "p-par/task-3");
+        assert_eq!(st.agy.bg_tasks[0].description, "Parallel bg build");
+        assert_eq!(st.agy.bg_tasks[0].tc_id.as_deref(), Some("tc-bg-2"), "must bind the matching parallel toolCallId, not tc-sync-1");
+        assert_eq!(st.agy.open_bg_calls.len(), 1);
+        assert_eq!(st.agy.open_bg_calls[0].0, "tc-sync-1");
+        let _ = hub;
+    }
+
+    #[test]
+    fn antigravity_replay_guard_handles_out_of_order_parallel_tools() {
+        let history = vec![
+            AgyHistoryItem::Tool { name: "manage_task".into(), input: json!({"Action":"status","TaskId":"t1"}) },
+            AgyHistoryItem::Tool { name: "run_command".into(), input: json!({"CommandLine":"git diff"}) },
+            AgyHistoryItem::Tool { name: "manage_task".into(), input: json!({"Action":"status","TaskId":"t2"}) },
+        ];
+        let mut guard = AgyReplayGuard::new("继续", VecDeque::new(), history).unwrap();
+        // agy replays parallel tool calls [0, 2, 1] out of declaration order
+        assert!(guard.consume_tool("manage_task", &json!({"Action":"status","TaskId":"t1"})));
+        assert!(guard.consume_tool("manage_task", &json!({"Action":"status","TaskId":"t2"})));
+        assert!(guard.consume_tool("run_command", &json!({"CommandLine":"git diff"})), "skipped parallel tool must still match once");
+        // Each historical tool can only be consumed once
+        assert!(!guard.consume_tool("run_command", &json!({"CommandLine":"git diff"})));
+    }
+
+    fn write_agy_transcript(brain_dir: &std::path::Path, sid: &str, steps: &[Value]) {
+        let logs = brain_dir.join(sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let body = steps.iter().map(|s| serde_json::to_string(s).unwrap()).collect::<Vec<_>>().join("\n");
+        std::fs::write(logs.join("transcript_full.jsonl"), format!("{body}\n")).unwrap();
+    }
+
+    #[test]
+    fn antigravity_manual_compact_emits_progress_resets_context_and_rearms_memory() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = "agy-compact-manual-bare";
+        let pre = vec![
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nhi\n</USER_REQUEST>"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":12989,"cache_read_tokens":0,"output_tokens":23,"content":"OK"}),
+        ];
+        write_agy_transcript(root.path(), sid, &pre);
+
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let mut spec = agy_test_spec();
+        spec.memory_prompt = Some("<yi-memory>facts</yi-memory>".into());
+        let mut st = State {
+            memory_enabled: true,
+            session_id: Some(sid.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "/compact".into(), images: vec![] }, Some(root.path()));
+        assert_eq!(req["params"]["prompt"][0]["text"], "/compact");
+        assert!(st.agy.compact.is_some());
+
+        // During bare /compact, agy emits usage_update for the summarizer LLM call (pre-compact size)
+        update(&mut st, &em, &json!({"sessionUpdate":"usage_update","used":14474,"size":1048576}));
+        assert!(hub.info("s").unwrap().context_percent.unwrap() > 1.0);
+
+        let mut post = pre.clone();
+        post.push(json!({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/compact\n</USER_REQUEST>"}));
+        post.push(json!({"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","input_tokens":2990,"cache_read_tokens":10932,"output_tokens":552,"content":"# Resuming from a compaction"}));
+        st.agy.parent_transcript.steps = std::sync::Arc::new(post);
+
+        handle(&mut st, &spec, &json!({"id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(st.agy.compact.is_none());
+        assert_eq!(hub.info("s").unwrap().context_percent, Some(0.0), "bare /compact resets stale summarizer context %");
+        assert!(
+            st.memory_notice.as_deref().is_some_and(|n| n.contains("<system-reminder>") && n.contains("<yi-memory")),
+            "memory notice must re-arm: {:?}",
+            st.memory_notice
+        );
+
+        let compacts: Vec<_> = hub.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::Compact { phase, trigger, pre_tokens, post_tokens, duration_ms } => Some((phase, trigger, pre_tokens, post_tokens, duration_ms.is_some())),
+            _ => None,
+        }).collect();
+        assert_eq!(compacts, vec![
+            ("start".into(), Some("manual".into()), None, None, false),
+            ("done".into(), Some("manual".into()), Some(13012), None, true),
+        ]);
+    }
+
+    #[test]
+    fn antigravity_manual_compact_with_instructions_keeps_post_tokens_and_context() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = "agy-compact-manual-extra";
+        let pre = vec![
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nRemember BANANA\n</USER_REQUEST>"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":12996,"cache_read_tokens":0,"output_tokens":25,"content":"OK"}),
+        ];
+        write_agy_transcript(root.path(), sid, &pre);
+
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let spec = agy_test_spec();
+        let mut st = State { session_id: Some(sid.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+
+        let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "/compact keep BANANA".into(), images: vec![] }, Some(root.path()));
+        update(&mut st, &em, &json!({"sessionUpdate":"usage_update","used":14325,"size":1048576}));
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Context compacted."}}));
+        update(&mut st, &em, &json!({"sessionUpdate":"usage_update","used":13440,"size":1048576}));
+
+        let mut post = pre.clone();
+        post.push(json!({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\n/compact keep BANANA\n</USER_REQUEST>"}));
+        post.push(json!({"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","input_tokens":2998,"cache_read_tokens":10939,"output_tokens":388,"content":"# Resuming from a compaction"}));
+        post.push(json!({"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":13371,"cache_read_tokens":0,"output_tokens":69,"content":"Context compacted."}));
+        st.agy.parent_transcript.steps = std::sync::Arc::new(post);
+
+        handle(&mut st, &spec, &json!({"id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        let pct = hub.info("s").unwrap().context_percent.unwrap();
+        assert_eq!(pct, 1.3, "post-checkpoint usage_update must be preserved (13440 / 1048576 -> 1.3%)");
+
+        let compacts: Vec<_> = hub.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::Compact { phase, trigger, pre_tokens, post_tokens, .. } => Some((phase, trigger, pre_tokens, post_tokens)),
+            _ => None,
+        }).collect();
+        assert_eq!(compacts, vec![
+            ("start".into(), Some("manual".into()), None, None),
+            ("done".into(), Some("manual".into()), Some(13021), Some(13371)),
+        ]);
+    }
+
+    #[test]
+    fn antigravity_compact_empty_session_and_failure_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = agy_test_spec();
+
+        // 1. Empty session: no pre-turn history, agy replies normally without writing a CHECKPOINT
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let mut st = State { session_id: Some("agy-empty".into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "/compact".into(), images: vec![] }, Some(root.path()));
+        assert!(st.agy.compact.is_none(), "empty session must not emit a fake compact start");
+        st.agy.parent_transcript.steps = std::sync::Arc::new(vec![
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"/compact"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Nothing to compact yet."}),
+        ]);
+        handle(&mut st, &spec, &json!({"id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(hub.store.events_since("s", 0, 100).unwrap().iter().all(|e| !matches!(e.body, EventBody::Compact { .. })));
+
+        // 2. Non-empty session where /compact fails (error, cancelled, or end_turn with no CHECKPOINT)
+        let sid = "agy-fail";
+        let pre = vec![
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"hi"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":5000,"cache_read_tokens":0,"output_tokens":50,"content":"OK"}),
+        ];
+        write_agy_transcript(root.path(), sid, &pre);
+        for resp in [
+            json!({"error":{"code":-32603,"message":"Internal error"}}),
+            json!({"result":{"stopReason":"cancelled"}}),
+            json!({"result":{"stopReason":"end_turn"}}),
+        ] {
+            let (hub, em, _rx) = crate::hub::test_emitter();
+            crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+            let mut st = State { session_id: Some(sid.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+            let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "/compact".into(), images: vec![] }, Some(root.path()));
+            st.agy.parent_transcript.steps = std::sync::Arc::new(pre.clone());
+            let mut msg = resp.clone();
+            msg["id"] = req["id"].clone();
+            handle(&mut st, &spec, &msg, &em).unwrap();
+            assert!(st.agy.compact.is_none());
+            let compacts: Vec<_> = hub.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+                EventBody::Compact { phase, trigger, pre_tokens, .. } => Some((phase, trigger, pre_tokens)),
+                _ => None,
+            }).collect();
+            assert_eq!(compacts, vec![
+                ("start".into(), Some("manual".into()), None),
+                ("failed".into(), Some("manual".into()), Some(5050)),
+            ], "failed response: {resp}");
+        }
+    }
+
+    #[test]
+    fn antigravity_auto_compaction_in_prompt_and_wakeup() {
+        let root = tempfile::tempdir().unwrap();
+        let mut spec = agy_test_spec();
+        spec.memory_prompt = Some("<yi-memory>memo</yi-memory>".into());
+
+        // 1. Auto-compaction during a normal prompt turn
+        let sid = "agy-auto-prompt";
+        let pre = vec![
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"start"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":180000,"cache_read_tokens":20000,"output_tokens":500,"content":"working"}),
+        ];
+        write_agy_transcript(root.path(), sid, &pre);
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let mut st = State { memory_enabled: true, session_id: Some(sid.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "continue".into(), images: vec![] }, Some(root.path()));
+        let mut post = pre.clone();
+        post.push(json!({"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"continue"}));
+        post.push(json!({"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","input_tokens":5000,"cache_read_tokens":190000,"output_tokens":1200,"content":"# Resuming from a compaction"}));
+        post.push(json!({"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":15000,"cache_read_tokens":9000,"output_tokens":200,"content":"done"}));
+        st.agy.parent_transcript.steps = std::sync::Arc::new(post);
+        handle(&mut st, &spec, &json!({"id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(st.memory_notice.as_deref().is_some_and(|n| n.contains("<system-reminder>") && n.contains("<yi-memory")));
+        let compacts: Vec<_> = hub.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::Compact { phase, trigger, pre_tokens, post_tokens, .. } => Some((phase, trigger, pre_tokens, post_tokens)),
+            _ => None,
+        }).collect();
+        assert_eq!(compacts, vec![("done".into(), Some("auto".into()), Some(200500), Some(24000))]);
+
+        // 2. Auto-compaction during an AgyWatch parent wakeup turn
+        let wsid = "agy-auto-wakeup";
+        let wake_steps = vec![
+            json!({"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":150000,"cache_read_tokens":0,"output_tokens":100,"content":"waiting"}),
+            json!({"step_index":1,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=sub-1 content=finished\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":2,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","input_tokens":4000,"cache_read_tokens":145000,"output_tokens":800,"content":"# Resuming from a compaction"}),
+            json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":22000,"cache_read_tokens":0,"output_tokens":50,"content":"All done."}),
+        ];
+        write_agy_transcript(root.path(), wsid, &wake_steps);
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let mut st = State { memory_enabled: true, session_id: Some(wsid.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(wsid.into(), root.path().to_path_buf(), 0, 1, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+        let _ = poll_agy_watch(&mut st, &spec, &em);
+        assert!(st.memory_notice.as_deref().is_some_and(|n| n.contains("<system-reminder>") && n.contains("<yi-memory")));
+        let compacts: Vec<_> = hub.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::Compact { phase, trigger, pre_tokens, post_tokens, .. } => Some((phase, trigger, pre_tokens, post_tokens)),
+            _ => None,
+        }).collect();
+        assert_eq!(compacts, vec![("done".into(), Some("auto".into()), Some(150100), Some(22000))]);
+    }
+
+    #[test]
+    fn antigravity_long_wakeup_survives_mid_turn_daemon_cancel_system_message() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-daemon-kill";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"build and test"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"mvn package","toolSummary":"Package jar"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-daemon-kill/task-1\nTask Description: mvn package\nTask logs are available at: file:///tmp/t1.log"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Packaging in background."}),
+            // Task 1 finishes -> wakeup starts; parent starts a daemon (not tracked in bg_tasks) and kills it mid-turn
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-daemon-kill/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-daemon-kill/task-1\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nBUILD OK\nLog: file:///tmp/t1.log\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"java -jar app.jar","IsDaemon":true}}]}),
+            json!({"step_index":6,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-daemon-kill/task-2\nTask Description: java -jar app.jar"}),
+            json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"manage_task","args":{"Action":"kill","TaskId":"p-daemon-kill/task-2"}}]}),
+            json!({"step_index":8,"type":"GENERIC","status":"DONE","content":"Task \"p-daemon-kill/task-2\" cancelled."}),
+            json!({"step_index":9,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-daemon-kill/task-2 priority=MESSAGE_PRIORITY_LOW content=Task id \"p-daemon-kill/task-2\" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        watch.add_bg_task(AgyBgTask { id: "p-daemon-kill/task-1".into(), kind: "local_bash".into(), description: "Package jar".into(), started_at: 1, output_file: None, tc_id: Some("tc-1".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
+        st.agy.watch = Some(watch);
+
+        // First poll discovers task-1 completion and streams steps 5..8 before step 10 arrives
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        // Simulate > 300s having elapsed since task-1 finished while the daemon was running
+        st.agy.watch.as_mut().unwrap().all_subagents_done_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(360));
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(st.agy.watch.is_some(), "mid-turn daemon cancel SYSTEM_MESSAGE must not abort active wakeup");
+        assert!(!hub.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(e.body, EventBody::TurnEnd { .. })));
+
+        // Parent continues in the same wakeup: starts a schedule timer and settles an intermediate reply
+        steps.push(json!({"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"schedule","args":{"DurationSeconds":"15","Prompt":"\"Check readiness\""}}]}));
+        steps.push(json!({"step_index":11,"type":"GENERIC","status":"RUNNING","content":"Created At: x\nTool is running as a background task with task id: p-daemon-kill/task-3\nTask Description: Timer: 15s, Prompt: Check readiness\nTask logs are available at: file:///tmp/t3.log"}));
+        steps.push(json!({"step_index":12,"type":"PLANNER_RESPONSE","status":"DONE","content":"Restarting backend with export disabled."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert_eq!(hub.info("s").unwrap().background_tasks.len(), 1);
+        assert!(!st.agy.watch.as_ref().unwrap().reopened);
+
+        // Timer wakes parent -> parent calls mcp_yi_browser_* tools and finishes
+        steps.push(json!({"step_index":13,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-daemon-kill/task-3 priority=MESSAGE_PRIORITY_HIGH content=Check readiness\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":14,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"mcp_yi_browser_browser_open","args":{"action":"reload"}},{"name":"mcp_yi_browser_browser_screenshot","args":{}}]}));
+        steps.push(json!({"step_index":15,"type":"GENERIC","status":"DONE","content":"reloaded"}));
+        steps.push(json!({"step_index":16,"type":"GENERIC","status":"DONE","content":"screenshot saved"}));
+        steps.push(json!({"step_index":17,"type":"PLANNER_RESPONSE","status":"DONE","content":"All E2E verified."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        let sync = poll_agy_watch(&mut st, &agy_test_spec(), &em).expect("final wakeup should send session/resume");
+        assert_eq!(sync["method"], "session/resume");
+
+        let evs = hub.store.events_since("s", 0, 200).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { name, .. } if name == "mcp_yi_browser_browser_open")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { name, .. } if name == "mcp_yi_browser_browser_screenshot")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "All E2E verified.")));
+    }
+
+    #[test]
+    fn antigravity_trailing_low_priority_notice_after_final_reply_uses_short_grace() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-low-trail";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Working."}),
+            json!({"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-low-trail/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-low-trail/task-1\" finished with result:\nok\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 2, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+
+        // Tick 1 sees step 3 final reply
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+
+        // Trailing low-priority notice arrives after final reply without waking parent
+        steps.push(json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-low-trail/task-daemon priority=MESSAGE_PRIORITY_LOW content=Task id \"p-low-trail/task-daemon\" was canceled with result:\nTool execution was canceled\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        // Even with stale all_subagents_done_at (>300s), fresh wakeup_seen_at keeps it alive until WAKEUP_GRACE (20s)
+        st.agy.watch.as_mut().unwrap().all_subagents_done_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(360));
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(st.agy.watch.is_some());
+
+        // Past WAKEUP_GRACE (25s < 300s), low-priority trailing notice settles cleanly without waiting 300s
+        st.agy.watch.as_mut().unwrap().wakeup_seen_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(25));
+        let sync = poll_agy_watch(&mut st, &agy_test_spec(), &em).expect("low-priority trailing notice should exit on short grace");
+        assert_eq!(sync["method"], "session/resume");
+        assert_eq!(st.agy.wake_from, 5);
+        assert!(poll_agy_idle_transcript(&mut st, &agy_test_spec(), &em, || root.path().to_path_buf()).is_none());
+
+        let replies: Vec<_> = hub.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::AssistantText { text, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(replies, vec!["Done."]);
+    }
+
+    #[test]
+    fn antigravity_high_priority_wakeup_after_final_reply_gets_fresh_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-high-trail";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Working."}),
+            json!({"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-high-trail/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-high-trail/task-1\" finished with result:\nok\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Stage 1 done."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 2, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+
+        // High-priority wakeup arrives after step 3 while all_subagents_done_at is already > 300s old
+        steps.push(json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-high-trail/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-high-trail/task-2\" finished with result:\nstage 2 ok\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        st.agy.watch.as_mut().unwrap().all_subagents_done_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(360));
+        st.agy.watch.as_mut().unwrap().wakeup_seen_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(25));
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(st.agy.watch.is_some(), "high-priority wakeup must keep WAKEUP_START_TIMEOUT from fresh wakeup_seen_at");
+
+        steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Stage 2 done."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        let sync = poll_agy_watch(&mut st, &agy_test_spec(), &em).expect("stage 2 should finish with session/resume");
+        assert_eq!(sync["method"], "session/resume");
+
+        let replies: Vec<_> = hub.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::AssistantText { text, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(replies, vec!["Stage 1 done.", "Stage 2 done."]);
+    }
+
+    #[test]
+    fn antigravity_passive_idle_transcript_poll_catches_cron_and_bare_planner_wakeup() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-idle-poll";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"set cron"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Cron scheduled."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, wake_from: 2, ..Default::default() }, ..Default::default() };
+        st.agy.parent_transcript.seed_stamp(root.path(), parent_id);
+        assert!(poll_agy_idle_transcript(&mut st, &spec, &em, || root.path().to_path_buf()).is_none());
+        assert!(st.agy.watch.is_none());
+
+        // Internal sender=system and MESSAGE_PRIORITY_LOW notices without a PLANNER_RESPONSE do not arm the watch
+        steps.push(json!({"step_index":2,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=system priority=MESSAGE_PRIORITY_HIGH content=internal\n</SYSTEM_MESSAGE>"}));
+        steps.push(json!({"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-idle-poll/task-9 priority=MESSAGE_PRIORITY_LOW content=Task id \"p-idle-poll/task-9\" was canceled\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        assert!(poll_agy_idle_transcript(&mut st, &spec, &em, || root.path().to_path_buf()).is_none());
+        assert!(st.agy.watch.is_none());
+
+        // 1. Cron HIGH wakeup arrives while idle -> passive poll arms AgyWatch and streams reply
+        steps.push(json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-idle-poll/cron-1 priority=MESSAGE_PRIORITY_HIGH content=Cron tick\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        assert!(poll_agy_idle_transcript(&mut st, &spec, &em, || root.path().to_path_buf()).is_none());
+        assert!(st.agy.watch.is_some());
+        assert!(!st.agy.watch.as_ref().unwrap().reopened);
+
+        steps.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"mcp_yi_browser_browser_open","args":{"url":"http://127.0.0.1:3000"}}]}));
+        steps.push(json!({"step_index":6,"type":"GENERIC","status":"DONE","content":"opened"}));
+        steps.push(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","content":"Cron ran."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        let sync = poll_agy_watch(&mut st, &spec, &em).expect("cron wakeup should send session/resume");
+        assert_eq!(sync["method"], "session/resume");
+        assert_eq!(st.agy.wake_from, 8);
+        let sync_id = sync["id"].as_u64().unwrap();
+        let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":sync_id,"result":{}}), &em).unwrap();
+
+        // 2. Bare detached PLANNER_RESPONSE (no preceding SYSTEM_MESSAGE at >= agy_wake_from) also streams cleanly
+        steps.push(json!({"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"mcp_yi_browser_browser_snapshot","args":{}}]}));
+        steps.push(json!({"step_index":9,"type":"GENERIC","status":"DONE","content":"snap"}));
+        steps.push(json!({"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","content":"Bare wakeup done."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        assert!(poll_agy_idle_transcript(&mut st, &spec, &em, || root.path().to_path_buf()).is_none());
+        assert!(st.agy.watch.is_some());
+        let sync2 = poll_agy_watch(&mut st, &spec, &em).expect("bare planner wakeup should send session/resume");
+        assert_eq!(sync2["method"], "session/resume");
+        assert_eq!(st.agy.wake_from, 11);
+        let sync2_id = sync2["id"].as_u64().unwrap();
+        let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":sync2_id,"result":{}}), &em).unwrap();
+
+        // 3. Prompt error helper advances agy_wake_from and stamp so failed prompt steps aren't re-emitted
+        steps.push(json!({"step_index":11,"type":"USER_INPUT","status":"DONE","content":"fail me"}));
+        steps.push(json!({"step_index":12,"type":"PLANNER_RESPONSE","status":"ERROR","content":""}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        mark_agy_prompt_error(&mut st, root.path());
+        assert_eq!(st.agy.wake_from, 13);
+        assert!(poll_agy_idle_transcript(&mut st, &spec, &em, || root.path().to_path_buf()).is_none());
+
+        let evs = hub.store.events_since("s", 0, 200).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { name, .. } if name == "mcp_yi_browser_browser_open")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { name, .. } if name == "mcp_yi_browser_browser_snapshot")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Cron ran.")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Bare wakeup done.")));
+    }
+
+    #[test]
+    fn antigravity_idle_poll_skips_late_flushed_prompt_reply() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-late-flush";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub, "s", ToolKind::Antigravity);
+        let spec = agy_test_spec();
+
+        let pre = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"first"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"First answer."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &pre);
+
+        // Case 1: session/prompt finishes while disk still lacks step 2..5 (multi-step turn with tool call)
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let req = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "check status".into(), images: vec![] }, Some(root.path()));
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call","toolCallId":"t1","name":"read_file","kind":"read","title":"Read a.txt"}));
+        update(&mut st, &em, &json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed"}));
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Prompt answer."}}));
+        handle(&mut st, &spec, &json!({"id":req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert_eq!(st.agy.wake_from, 2);
+        assert!(st.agy.pending_flush.is_some());
+
+        // Partial disk flush arrives first (USER_INPUT + intermediate tool PLANNER_RESPONSE + GENERIC): must wait, not replay
+        let mut partial = pre.clone();
+        partial.push(json!({"step_index":2,"type":"USER_INPUT","status":"DONE","content":"check status"}));
+        partial.push(json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"read_file","args":{"Path":"a.txt"}}]}));
+        partial.push(json!({"step_index":4,"type":"GENERIC","status":"DONE","content":"ok"}));
+        write_agy_steps(root.path(), parent_id, &partial);
+        assert!(poll_agy_idle_transcript(&mut st, &spec, &em, || root.path().to_path_buf()).is_none());
+        assert!(st.agy.watch.is_none(), "partial late prompt flush must not arm detached wakeup watch");
+        assert!(st.agy.pending_flush.is_some());
+
+        // Final PLANNER_RESPONSE flushes afterwards -> boundary advances past step 5 with zero replay or extra TurnEnd
+        let mut full = partial;
+        full.push(json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Prompt answer."}));
+        write_agy_steps(root.path(), parent_id, &full);
+        assert!(poll_agy_idle_transcript(&mut st, &spec, &em, || root.path().to_path_buf()).is_none());
+        assert!(st.agy.watch.is_none());
+        assert!(st.agy.pending_flush.is_none());
+        assert_eq!(st.agy.wake_from, 6);
+
+        // Case 2: Late prompt reply + real detached wakeup flush together -> skip prompt reply and emit only the wakeup
+        let req2 = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "second".into(), images: vec![] }, Some(root.path()));
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Second prompt reply."}}));
+        handle(&mut st, &spec, &json!({"id":req2["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert_eq!(st.agy.wake_from, 6);
+
+        let mut with_wake = full;
+        with_wake.push(json!({"step_index":6,"type":"USER_INPUT","status":"DONE","content":"second"}));
+        with_wake.push(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","content":"Second prompt reply."}));
+        with_wake.push(json!({"step_index":8,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-late-flush/cron-1 priority=MESSAGE_PRIORITY_HIGH content=Cron wake\n</SYSTEM_MESSAGE>"}));
+        with_wake.push(json!({"step_index":9,"type":"PLANNER_RESPONSE","status":"DONE","content":"Genuine wakeup reply."}));
+        write_agy_steps(root.path(), parent_id, &with_wake);
+
+        assert!(poll_agy_idle_transcript(&mut st, &spec, &em, || root.path().to_path_buf()).is_none());
+        assert!(st.agy.watch.is_some(), "real wakeup after late prompt flush must still run");
+        let sync = poll_agy_watch(&mut st, &spec, &em).expect("wakeup should settle with session/resume");
+        assert_eq!(sync["method"], "session/resume");
+        assert_eq!(st.agy.wake_from, 10);
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        let replies: Vec<_> = evs.iter().filter_map(|e| match &e.body {
+            EventBody::AssistantText { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(replies, vec!["Prompt answer.", "Second prompt reply.", "Genuine wakeup reply."]);
+        assert_eq!(evs.iter().filter(|e| matches!(e.body, EventBody::TurnEnd { .. })).count(), 3);
+    }
+
+    #[test]
+    fn antigravity_same_tick_bare_planner_and_system_message_keeps_planner_order() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-same-tick";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+
+        // 1. Bare PLANNER_RESPONSE followed by a trailing LOW-priority SYSTEM_MESSAGE arriving in the same poll
+        let steps_low = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Initial."}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Bare wakeup before notice."}),
+            json!({"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-same-tick/daemon-1 priority=MESSAGE_PRIORITY_LOW content=Task id \"p-same-tick/daemon-1\" was canceled\n</SYSTEM_MESSAGE>"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps_low);
+
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 2, 2, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        let w = st.agy.watch.as_mut().unwrap();
+        assert_eq!(w.cycle_start, Some(2), "cycle_start must pick earliest PLANNER_RESPONSE before later SYSTEM_MESSAGE");
+        // Grace expires on trailing low-priority notice without dropping step 2
+        w.all_subagents_done_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(25));
+        w.wakeup_seen_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(25));
+        let sync = poll_agy_watch(&mut st, &spec, &em).expect("grace expiry should send session/resume");
+        assert_eq!(sync["method"], "session/resume");
+        assert_eq!(st.agy.wake_from, 4);
+
+        let replies: Vec<_> = hub.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::AssistantText { text, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(replies, vec!["Bare wakeup before notice."]);
+
+        // 2. Bare PLANNER_RESPONSE + HIGH SYSTEM_MESSAGE together, followed later by another PLANNER_RESPONSE
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let parent_id2 = "p-same-tick-high";
+        let mut steps_high = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Initial."}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"First bare reply."}),
+            json!({"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-same-tick-high/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task finished\n</SYSTEM_MESSAGE>"}),
+        ];
+        write_agy_steps(root.path(), parent_id2, &steps_high);
+
+        let mut st2 = State { session_id: Some(parent_id2.into()), agy: AgyState { enabled: true, wake_from: 2, ..Default::default() }, ..Default::default() };
+        st2.agy.parent_transcript.seed_stamp(root.path(), parent_id2);
+        // Modify file so has_changed sees it (stamp was seeded at same write; clear stamp to simulate unseen tick)
+        st2.agy.parent_transcript.stamp = None;
+        assert!(poll_agy_idle_transcript(&mut st2, &spec, &em2, || root.path().to_path_buf()).is_none());
+        assert_eq!(st2.agy.watch.as_ref().unwrap().cycle_start, Some(2));
+
+        steps_high.push(json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Reply to notice."}));
+        write_agy_steps(root.path(), parent_id2, &steps_high);
+        assert!(poll_agy_watch(&mut st2, &spec, &em2).is_none());
+        let sync2 = poll_agy_watch(&mut st2, &spec, &em2).expect("followup reply should complete watch");
+        assert_eq!(sync2["method"], "session/resume");
+        assert_eq!(st2.agy.wake_from, 5);
+
+        let replies2: Vec<_> = hub2.store.events_since("s", 0, 100).unwrap().into_iter().filter_map(|e| match e.body {
+            EventBody::AssistantText { text, .. } => Some(text),
+            _ => None,
+        }).collect();
+        assert_eq!(replies2, vec!["First bare reply.", "Reply to notice."]);
+    }
+
+    #[test]
+    fn agy_transcript_incremental_prefix_verification_and_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = "agy-inc-1";
+        let logs_dir = root.path().join(sid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        let file = logs_dir.join("transcript_full.jsonl");
+
+        // 1. Two settled steps plus one unsettled RUNNING PLANNER_RESPONSE at tail.
+        let s0 = json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"start working on a sufficiently long prompt to exercise prefix anchors"}).to_string();
+        let s1 = json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"First step completed cleanly with extra padding for 256-byte boundary coverage."}).to_string();
+        let s2_running = json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"RUNNING","content":"working..."}).to_string();
+        let initial = format!("{s0}\n{s1}\n{s2_running}\n");
+        std::fs::write(&file, &initial).unwrap();
+
+        let mut tr = AgyTranscript::default();
+        let steps1 = tr.refresh(root.path(), sid);
+        assert_eq!(steps1.len(), 3);
+        assert_eq!(tr.settled_steps, 2, "only trailing-newline settled steps advance cursor");
+        let settled_offset_1 = tr.settled_offset as usize;
+        assert_eq!(settled_offset_1, s0.len() + 1 + s1.len() + 1);
+
+        // Unchanged call via compute_agy_transcript_delta must short-circuit to Unchanged.
+        assert!(matches!(
+            compute_agy_transcript_delta(&tr.cursor(), root.path(), sid),
+            AgyTranscriptDelta::Unchanged
+        ));
+
+        // 2. Overwrite from settled_offset: step 2 completes, plus a trailing partial JSON line without '\n'.
+        let s2_done = json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"Second step settled!"}).to_string();
+        let partial_s3 = "{\"step_index\":3,\"type\":\"PLANNER_RESPONSE\"";
+        let updated = format!("{s0}\n{s1}\n{s2_done}\n{partial_s3}");
+        std::fs::write(&file, &updated).unwrap();
+
+        let delta = compute_agy_transcript_delta(&tr.cursor(), root.path(), sid);
+        assert!(
+            matches!(delta, AgyTranscriptDelta::Incremental { keep_settled: 2, settled_steps: 3, .. }),
+            "appending past intact settled prefix must take the Incremental path"
+        );
+        assert!(tr.apply_delta(delta, tokio::time::Instant::now()));
+        assert_eq!(tr.steps.len(), 3);
+        assert_eq!(tr.steps[2]["status"], "DONE");
+        assert_eq!(tr.steps[2]["content"], "Second step settled!");
+        assert_eq!(tr.settled_steps, 3);
+        assert_eq!(tr.settled_offset as usize, s0.len() + 1 + s1.len() + 1 + s2_done.len() + 1);
+
+        // Complete the trailing JSON line.
+        let s3_done = json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Final answer"}).to_string();
+        std::fs::write(&file, format!("{s0}\n{s1}\n{s2_done}\n{s3_done}\n")).unwrap();
+        let steps3 = tr.refresh(root.path(), sid);
+        assert_eq!(steps3.len(), 4);
+        assert_eq!(tr.settled_steps, 4);
+        assert_eq!(steps3[3]["content"], "Final answer");
+
+        // 3. Modify the leading settled step in-place (preserving length) -> prefix check must reject Incremental and fall back to Full.
+        let s0_mut = json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"REWRT working on a sufficiently long prompt to exercise prefix anchors"}).to_string();
+        assert_eq!(s0_mut.len(), s0.len());
+        std::fs::write(&file, format!("{s0_mut}\n{s1}\n{s2_done}\n{s3_done}\n")).unwrap();
+        // Force metadata change even if same byte length on coarse-mtime FS by appending a fifth line too
+        let s4_done = json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Rewritten prefix test"}).to_string();
+        std::fs::write(&file, format!("{s0_mut}\n{s1}\n{s2_done}\n{s3_done}\n{s4_done}\n")).unwrap();
+        let fallback_delta = compute_agy_transcript_delta(&tr.cursor(), root.path(), sid);
+        assert!(
+            matches!(fallback_delta, AgyTranscriptDelta::Full { .. }),
+            "prefix byte mismatch must fall back cleanly to Full parse"
+        );
+        assert!(tr.apply_delta(fallback_delta, tokio::time::Instant::now()));
+        assert_eq!(tr.steps.len(), 5);
+        assert!(tr.steps[0]["content"].as_str().unwrap().starts_with("REWRT"));
+
+        // 4. Shrink file below settled_offset -> Full fallback again.
+        std::fs::write(&file, format!("{s0}\n")).unwrap();
+        let shrink_delta = compute_agy_transcript_delta(&tr.cursor(), root.path(), sid);
+        assert!(matches!(shrink_delta, AgyTranscriptDelta::Full { .. }));
+        assert!(tr.apply_delta(shrink_delta, tokio::time::Instant::now()));
+        assert_eq!(tr.steps.len(), 1);
+    }
+
+    #[test]
+    fn has_pending_agy_async_steps_matches_transcript_wrapper() {
+        let root = tempfile::tempdir().unwrap();
+        let sid = "agy-async-steps";
+        let steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"run sub"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"Role":"Helper"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Created subagent sub-1"}),
+        ];
+        write_agy_steps(root.path(), sid, &steps);
+        assert!(has_pending_agy_async_steps(&steps, 0));
+        assert!(has_pending_agy_async_turn(root.path(), sid, 0));
+        assert!(!has_pending_agy_async_steps(&steps, 3));
+        assert!(!has_pending_agy_async_turn(root.path(), sid, 3));
+    }
+}

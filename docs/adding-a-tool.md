@@ -26,7 +26,7 @@ English: [Adding a new AI coding tool](adding-a-tool.en.md)
 | 可执行文件名（按顺序尝试）、各平台的常见安装目录（Windows 的 `%LOCALAPPDATA%`、npm 全局目录等） | `crates/yi-agentd/src/tools.rs` 的 `binary_names`、`resolve`、`detect` |
 | 进 ACP 的参数（子命令还是开关） | `acp.rs` 的 `acp_arg` |
 | 工具徽标（用官方 logo，图形内联在代码里，注明来源和许可） | `app/src/components/Icon.tsx` 的 `ToolBadge` |
-| 工具配色 `--c-<tool>`（亮色、暗色两套都要看） | `app/src/styles.css` 顶部 |
+| 工具配色 `--c-<tool>`（亮色、暗色两套都要看） | `app/src/styles/tokens.css` |
 | 系统设置里的工具列表（路径、额外参数） | `app/src/components/SettingsView.tsx` |
 | 历史页、用量页里的工具列表 | `HistoryView.tsx` 的 `HISTORY_TOOLS`，`StatsView.tsx` 的颜色和 `QUOTA_TOOLS` |
 | 显示名在中英文界面都要对 | 字符串加到 `app/src/locales/zh/*.json` 和 `en/*.json`，代码里用 `getT()` 取 |

@@ -89,15 +89,22 @@ impl Store {
 
     /// Find user messages and assistant replies containing q (case-insensitive), newest first
     pub fn search(&self, q: &str, limit: usize) -> Result<Vec<(String, i64, i64, EventBody)>> {
+        if limit == 0 {
+            return Ok(vec![]);
+        }
         let c = self.conn.lock().unwrap();
         let pat = format!("%{}%", q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let sql_limit = limit.saturating_mul(2).max(limit.saturating_add(16)) as i64;
         let mut st = c.prepare(
-            "SELECT session_id, seq, ts, body FROM events
-             WHERE json_extract(body, '$.kind') IN ('user_message', 'assistant_text')
-               AND body LIKE ?1 ESCAPE '\\'
-             ORDER BY ts DESC LIMIT ?2",
+            "SELECT e.session_id, e.seq, e.ts, e.body
+             FROM events e
+             JOIN sessions s ON s.id = e.session_id
+             WHERE (json_extract(s.info, '$.parentId') IS NULL OR json_extract(s.info, '$.parentId') = '')
+               AND json_extract(e.body, '$.kind') IN ('user_message', 'assistant_text')
+               AND json_extract(e.body, '$.text') LIKE ?1 ESCAPE '\\'
+             ORDER BY e.ts DESC LIMIT ?2",
         )?;
-        let rows = st.query_map(params![pat, (limit * 3) as i64], |r| {
+        let rows = st.query_map(params![pat, sql_limit], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?))
         })?;
         let ql = q.to_lowercase();
@@ -566,6 +573,30 @@ mod tests {
         assert_eq!(s.search("100%", 10).unwrap().len(), 1);
         assert_eq!(s.search("m3", 10).unwrap().len(), 1);
         assert_eq!(s.search("kind", 10).unwrap().len(), 0);
+
+        // Child sessions (parentId set) are excluded inside SQL before LIMIT so they cannot crowd out top-level hits.
+        let mut child = info("child-side");
+        child.parent_id = Some("a".into());
+        child.side_chat = true;
+        s.save_session(&child).unwrap();
+        s.append_event(
+            "child-side",
+            &Event {
+                seq: 1,
+                ts: 10_000,
+                body: EventBody::UserMessage {
+                    text: "nginx child noise".into(),
+                    images: vec![],
+                    origin: None,
+                },
+            },
+        )
+        .unwrap();
+        let top_only = s.search("nginx", 1).unwrap();
+        assert_eq!(top_only.len(), 1);
+        assert_eq!(top_only[0].0, "a");
+
+        s.delete_session("child-side").unwrap();
         s.delete_session("a").unwrap();
         assert_eq!(s.max_seq("a").unwrap(), 0);
     }

@@ -26,7 +26,7 @@ A tool usually needs both modes: **chat mode** (structured; Yi Console draws the
 | Executable names (tried in order) and common install directories per platform (`%LOCALAPPDATA%` on Windows, the npm global directory, etc.) | `binary_names`, `resolve` and `detect` in `crates/yi-agentd/src/tools.rs` |
 | Arguments for entering ACP (subcommand or flag) | `acp_arg` in `acp.rs` |
 | Tool badge (the official logo, inlined as code, with source and license noted) | `ToolBadge` in `app/src/components/Icon.tsx` |
-| Tool color `--c-<tool>` (check both light and dark) | top of `app/src/styles.css` |
+| Tool color `--c-<tool>` (check both light and dark) | `app/src/styles/tokens.css` |
 | Tool list in system settings (path, extra arguments) | `app/src/components/SettingsView.tsx` |
 | Tool lists on the history and usage pages | `HISTORY_TOOLS` in `HistoryView.tsx`; colors and `QUOTA_TOOLS` in `StatsView.tsx` |
 | Display names correct in both the Chinese and English UI | add the strings to `app/src/locales/zh/*.json` and `en/*.json`, use them with `getT()` |

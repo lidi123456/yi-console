@@ -493,5 +493,7 @@
   "navPathNotFound": "未找到目标文件：{{v}}",
   "navNoReferences": "未找到 “{{v}}” 的引用",
   "navLoadingRefs": "正在查找引用…",
-  "openingFile": "正在打开 {{name}}…"
+  "openingFile": "正在打开 {{name}}…",
+  "hostOfflineBanner": "主机已断开，未保存草稿已保留；重连后可继续保存。",
+  "hostOfflineSaveDisabled": "主机未连接，暂无法保存"
 }

@@ -23,6 +23,7 @@ import { openMenu, type MenuItem } from './Overlay';
 import { readClipboard, writeClipboard } from '../clipboard';
 import { editorSearchExtension, editorSearchKeymap } from './EditorSearchPanel';
 import { editorCodeNavExtension, extractNavToken, IS_MAC, isNavMod, triggerNavAtCursor, type NavTrigger } from './EditorCodeNav';
+import { charRangeToUtf16 } from '../gotoCols';
 import { Icon } from './Icon';
 
 const tx = getT('filePanel');
@@ -65,6 +66,8 @@ export interface GotoTarget {
   endLine?: number;
   col?: number;
   len?: number;
+  /** Column unit: CodeMirror uses UTF-16 code units by default; `fs.grep` sends Unicode scalar counts (`'char'`). */
+  colUnit?: 'utf16' | 'char';
   side?: 'a' | 'b' | 'del-file';
   n: number;
 }
@@ -164,6 +167,10 @@ export function applyGoto(v: EditorView, goto: GotoTarget) {
   if (goto.endLine != null && goto.col == null) {
     from = ln.from;
     to = doc.line(Math.max(ln.number, Math.min(doc.lines, goto.endLine))).to;
+  } else if (goto.colUnit === 'char') {
+    const span = charRangeToUtf16(ln.text, goto.col ?? 0, goto.len ?? 0);
+    from = ln.from + span.from;
+    to = ln.from + span.to;
   } else {
     from = Math.min(ln.to, ln.from + (goto.col ?? 0));
     to = Math.min(ln.to, from + (goto.len ?? 0));
@@ -282,6 +289,7 @@ export interface CodeEditorHandle {
   getValue: () => string;
   flush: () => string | undefined;
   isDirty: () => boolean;
+  setValue: (next: string) => void;
 }
 
 export interface CodeEditorProps {
@@ -341,6 +349,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
   const valueRef = useRef(value);
   valueRef.current = value;
   const dirtyRef = useRef(false);
+  const patchingRef = useRef(false);
   const changeTimer = useRef<number | null>(null);
   const chipRaf = useRef(0);
   const committedRef = useRef({ docKey, onChange, readOnly });
@@ -365,6 +374,32 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     return nextVal;
   };
 
+  const setValue = (next: string) => {
+    if (changeTimer.current !== null) {
+      window.clearTimeout(changeTimer.current);
+      changeTimer.current = null;
+    }
+    dirtyRef.current = false;
+    const v = view.current;
+    if (!v || committedRef.current.readOnly) return;
+    const cur = v.state.doc.toString();
+    const normNext = next.replace(/\r\n/g, '\n');
+    if (cur === normNext) return;
+    const max = Math.min(cur.length, normNext.length);
+    let start = 0;
+    while (start < max && cur.charCodeAt(start) === normNext.charCodeAt(start)) start++;
+    let end = 0;
+    while (end < max - start && cur.charCodeAt(cur.length - 1 - end) === normNext.charCodeAt(normNext.length - 1 - end)) end++;
+    patchingRef.current = true;
+    try {
+      v.dispatch({
+        changes: { from: start, to: cur.length - end, insert: normNext.slice(start, normNext.length - end) },
+      });
+    } finally {
+      patchingRef.current = false;
+    }
+  };
+
   useImperativeHandle(
     ref,
     () => ({
@@ -374,6 +409,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
       },
       flush,
       isDirty: () => dirtyRef.current && !committedRef.current.readOnly,
+      setValue,
     }),
     [],
   );
@@ -470,7 +506,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
           c.ro.of([EditorState.readOnly.of(readOnly), EditorView.editable.of(!readOnly)]),
           c.wrap.of(wrap ? EditorView.lineWrapping : []),
           EditorView.updateListener.of((u) => {
-            if (u.docChanged && !committedRef.current.readOnly) {
+            if (!patchingRef.current && u.docChanged && !committedRef.current.readOnly) {
               dirtyRef.current = true;
               if (changeTimer.current !== null) window.clearTimeout(changeTimer.current);
               changeTimer.current = window.setTimeout(() => {

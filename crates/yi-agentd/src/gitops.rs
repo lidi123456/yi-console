@@ -664,8 +664,9 @@ pub fn blob(cwd: &str, path: &str, rev: &str) -> Result<Value> {
     }
     let dir = crate::paths::expand(cwd);
     let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
-    // Backslashes from Windows paths aren't separators in a tree path
-    let spec = format!("{rev}:{}", path.replace('\\', "/"));
+    // Backslashes from Windows paths aren't separators in a tree path, while Unix filenames can contain literal `\`
+    let norm_path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() };
+    let spec = format!("{rev}:{norm_path}");
     let Some(oid) = git_ok(&root, &["rev-parse", "--verify", "-q", &spec]).ok().map(|s| s.trim().to_string()) else {
         return Ok(json!({ "exists": false, "binary": false, "tooLarge": false, "notUtf8": false }));
     };
@@ -749,7 +750,7 @@ pub fn discard(cwd: &str, paths: &[String]) -> Result<()> {
     let mut seen = HashSet::new();
     let mut norm_paths = Vec::with_capacity(paths.len());
     for raw in paths {
-        let p = raw.replace('\\', "/");
+        let p = if cfg!(windows) { raw.replace('\\', "/") } else { raw.to_string() };
         let p = p.trim_end_matches('/').to_string();
         if p.is_empty() {
             continue;
@@ -930,6 +931,155 @@ fn check_commit_cmdline_limits(add_args: Option<&[&str]>, commit_args: &[&str], 
     Ok(())
 }
 
+/// Generate a process-unique temporary index path inside `tmp_dir`.
+fn next_tmp_index_path(tmp_dir: &Path, kind: &str) -> std::path::PathBuf {
+    static TMP_INDEX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_INDEX_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tmp_dir.join(format!("yi-index-{kind}-{}-{seq}.tmp", std::process::id()))
+}
+
+fn normalize_index_key(path: &str) -> String {
+    let p = if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() };
+    p.trim_start_matches("./").trim_end_matches('/').to_string()
+}
+
+struct IndexLockGuard(std::path::PathBuf);
+
+impl Drop for IndexLockGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Acquire Git's `index.lock` protocol lock file (`<real_index>.lock`) with short backoff.
+fn acquire_index_lock(real_index: &Path) -> Result<IndexLockGuard> {
+    let mut lock_os = real_index.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = std::path::PathBuf::from(lock_os);
+    for attempt in 0..10 {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+            Ok(f) => {
+                drop(f);
+                return Ok(IndexLockGuard(lock_path));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 9 => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(e) => bail!("无法锁定 git 索引 ({}): {e}", lock_path.display()),
+        }
+    }
+    unreachable!()
+}
+
+fn retry_rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    for delay_ms in [10u64, 20, 40, 80, 160] {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32) => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    std::fs::rename(from, to)
+}
+
+type IndexEntries = std::collections::BTreeMap<String, Vec<(String, String, String)>>;
+
+fn read_index_entries(root: &Path, index_path: &Path, lit_refs: &[&str]) -> Result<IndexEntries> {
+    let mut map: IndexEntries = std::collections::BTreeMap::new();
+    if lit_refs.is_empty() || !index_path.is_file() {
+        return Ok(map);
+    }
+    let index_str = index_path.to_string_lossy().into_owned();
+    let idx_env = [("GIT_INDEX_FILE", index_str.as_str())];
+    for chunk in chunk_paths(lit_refs) {
+        let mut args = vec!["ls-files", "-s", "-z", "--"];
+        args.extend_from_slice(chunk);
+        let out = git_env(root, &args, &idx_env)?;
+        if !out.status.success() {
+            bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+        }
+        for rec in out.stdout.split(|&b| b == 0) {
+            if rec.is_empty() {
+                continue;
+            }
+            let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let meta = std::str::from_utf8(&rec[..tab]).unwrap_or("");
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(oid), Some(stage)) = (parts.next(), parts.next(), parts.next()) else {
+                continue;
+            };
+            let raw_path = String::from_utf8_lossy(&rec[tab + 1..]);
+            let key = normalize_index_key(&raw_path);
+            map.entry(key)
+                .or_default()
+                .push((mode.to_string(), oid.to_string(), stage.to_string()));
+        }
+    }
+    Ok(map)
+}
+
+fn sync_real_index_after_commit(
+    root: &Path,
+    real_index: &Path,
+    tmp_dir: &Path,
+    paths: &[String],
+    lit_refs: &[&str],
+    pre_entries: &IndexEntries,
+    use_from_file: bool,
+) -> Result<()> {
+    let _lock = acquire_index_lock(real_index)?;
+    let post_entries = read_index_entries(root, real_index, lit_refs)?;
+    // Preserve any committed path whose real-index entries changed concurrently while hooks ran.
+    let mut unchanged_lits: Vec<&str> = Vec::new();
+    for (raw_path, &lit) in paths.iter().zip(lit_refs.iter()) {
+        let key = normalize_index_key(raw_path);
+        if post_entries.get(&key) == pre_entries.get(&key) {
+            unchanged_lits.push(lit);
+        }
+    }
+    if unchanged_lits.is_empty() {
+        return Ok(());
+    }
+    struct SyncGuard(std::path::PathBuf);
+    impl Drop for SyncGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let tmp_sync = next_tmp_index_path(tmp_dir, "sync");
+    let _sync_guard = SyncGuard(tmp_sync.clone());
+    if real_index.is_file() {
+        std::fs::copy(real_index, &tmp_sync)?;
+    } else {
+        let _ = std::fs::remove_file(&tmp_sync);
+    }
+    let tmp_sync_str = tmp_sync.to_string_lossy().into_owned();
+    let sync_env = [("GIT_INDEX_FILE", tmp_sync_str.as_str())];
+    if use_from_file {
+        let payload = nul_pathspec_payload(&unchanged_lits);
+        git_stdin_ok(
+            root,
+            &["reset", "-q", "HEAD", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            &sync_env,
+            &payload,
+        )?;
+    } else {
+        for chunk in chunk_paths(&unchanged_lits) {
+            let mut reset_args = vec!["reset", "-q", "HEAD", "--"];
+            reset_args.extend_from_slice(chunk);
+            git_env_ok(root, &reset_args, &sync_env)?;
+        }
+    }
+    if tmp_sync.is_file() {
+        retry_rename(&tmp_sync, real_index)?;
+    }
+    Ok(())
+}
+
 /// Commit only the selected files (leaving everything else in the index alone)
 pub fn commit(cwd: &str, paths: &[String], message: &str) -> Result<Value> {
     commit_with_options(
@@ -971,24 +1121,7 @@ fn commit_with_options(
         }
     }
     let use_from_file = force_pathspec_from_file.unwrap_or_else(|| supports_pathspec_from_file(&root));
-    if use_from_file {
-        if !to_add.is_empty() {
-            let payload = nul_pathspec_payload(&to_add);
-            git_stdin_ok(
-                &root,
-                &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-                &[],
-                &payload,
-            )?;
-        }
-        let payload = nul_pathspec_payload(&lit_refs);
-        git_stdin_ok(
-            &root,
-            &["commit", "-m", msg, "--pathspec-from-file=-", "--pathspec-file-nul"],
-            &[],
-            &payload,
-        )?;
-    } else {
+    if !use_from_file {
         let add_args = if to_add.is_empty() {
             None
         } else {
@@ -1001,13 +1134,67 @@ fn commit_with_options(
         if let Some(limit) = fallback_cmdline_limit {
             check_commit_cmdline_limits(add_args.as_deref(), &commit_args, limit)?;
         }
-        if let Some(args) = add_args {
-            git_ok(&root, &args)?;
+    }
+
+    let idx_rel = git_ok(&root, &["rev-parse", "--git-path", "index"])?;
+    let idx_rel = idx_rel.trim_end_matches(&['\r', '\n'][..]);
+    let real_index = {
+        let p = Path::new(idx_rel);
+        if p.is_absolute() { p.to_path_buf() } else { root.join(p) }
+    };
+    let tmp_dir = real_index.parent().unwrap_or(&root);
+    std::fs::create_dir_all(tmp_dir)?;
+    let tmp_index = next_tmp_index_path(tmp_dir, "commit");
+    struct TmpIndexGuard(std::path::PathBuf);
+    impl Drop for TmpIndexGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
         }
-        git_ok(&root, &commit_args)?;
+    }
+    let _tmp_guard = TmpIndexGuard(tmp_index.clone());
+    if real_index.is_file() {
+        std::fs::copy(&real_index, &tmp_index)?;
+    } else {
+        let _ = std::fs::remove_file(&tmp_index);
+    }
+    let pre_entries = read_index_entries(&root, &tmp_index, &lit_refs)?;
+    let tmp_index_str = tmp_index.to_string_lossy().into_owned();
+    let idx_env = [("GIT_INDEX_FILE", tmp_index_str.as_str())];
+
+    if use_from_file {
+        if !to_add.is_empty() {
+            let payload = nul_pathspec_payload(&to_add);
+            git_stdin_ok(
+                &root,
+                &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                &idx_env,
+                &payload,
+            )?;
+        }
+        let payload = nul_pathspec_payload(&lit_refs);
+        git_stdin_ok(
+            &root,
+            &["commit", "-m", msg, "--pathspec-from-file=-", "--pathspec-file-nul"],
+            &idx_env,
+            &payload,
+        )?;
+    } else {
+        if !to_add.is_empty() {
+            let mut add_args = vec!["add", "-A", "--"];
+            add_args.extend_from_slice(&to_add);
+            git_env_ok(&root, &add_args, &idx_env)?;
+        }
+        let mut commit_args = vec!["commit", "-m", msg, "--"];
+        commit_args.extend_from_slice(&lit_refs);
+        git_env_ok(&root, &commit_args, &idx_env)?;
     }
     let head = git_ok(&root, &["rev-parse", "--short", "HEAD"])?;
-    Ok(json!({ "commit": head.trim() }))
+    let commit_id = head.trim();
+    if let Err(e) = sync_real_index_after_commit(&root, &real_index, tmp_dir, paths, &lit_refs, &pre_entries, use_from_file) {
+        eprintln!("git commit created {commit_id} but real index sync failed: {e}");
+        return Ok(json!({ "commit": commit_id, "indexSyncWarning": e.to_string() }));
+    }
+    Ok(json!({ "commit": commit_id }))
 }
 
 /// Where new worktrees go (`DaemonSettings::worktree_root`, default `~/.yi-console/worktrees`)
@@ -2671,7 +2858,13 @@ pub fn branch_delete(cwd: &str, branch: &str, force: bool) -> Result<Value> {
         bail!("分支 {branch} 正被 Worktree 占用，请先切换或删除对应 Worktree");
     }
     let flag = if force { "-D" } else { "-d" };
-    git_ok(&root, &["branch", flag, branch])?;
+    if let Err(e) = git_ok(&root, &["branch", flag, branch]) {
+        let msg = e.to_string();
+        if !force && (msg.contains("not fully merged") || msg.contains("git branch -D")) {
+            return Err(yi_proto::AppError::branch_not_merged(msg).into());
+        }
+        return Err(e);
+    }
     Ok(json!({ "branch": branch }))
 }
 
@@ -5469,5 +5662,192 @@ mod tests {
             assert_eq!(files[0]["oldPath"], "old.txt");
             assert!(files[0]["diff"].as_str().unwrap().contains("+more"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discard_and_blob_preserve_literal_backslash_on_unix() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(repo.join("a")).unwrap();
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        std::fs::write(repo.join("a/b.txt"), "slash v1\n").unwrap();
+        std::fs::write(repo.join(r"a\b.txt"), "backslash v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        std::fs::write(repo.join("a/b.txt"), "slash dirty\n").unwrap();
+        std::fs::write(repo.join(r"a\b.txt"), "backslash dirty\n").unwrap();
+        let cwd = repo.to_string_lossy().to_string();
+
+        assert_eq!(blob(&cwd, r"a\b.txt", "HEAD").unwrap()["text"], "backslash v1\n");
+        discard(&cwd, &[r"a\b.txt".into()]).unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join(r"a\b.txt")).unwrap(), "backslash v1\n");
+        assert_eq!(std::fs::read_to_string(repo.join("a/b.txt")).unwrap(), "slash dirty\n");
+    }
+
+    #[test]
+    fn commit_preserves_real_index_on_hook_failure_and_works_on_unborn_and_worktree() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        let hooks_dir = d.path().join("hooks");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let hook_path = hooks_dir.join("pre-commit");
+        std::fs::write(&hook_path, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms).unwrap();
+        }
+
+        let run = |dir: &Path, a: &[&str]| assert!(git(dir, a).unwrap().status.success(), "{a:?}");
+        // 1. Unborn repo: initial commit of one file leaves second untracked file untouched
+        run(&repo, &["init", "-q", "-b", "main"]);
+        run(&repo, &["config", "user.email", "t@t"]);
+        run(&repo, &["config", "user.name", "t"]);
+        run(&repo, &["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join("first.txt"), "one\n").unwrap();
+        std::fs::write(repo.join("untracked.txt"), "later\n").unwrap();
+        let cwd = repo.to_string_lossy().to_string();
+        commit(&cwd, &["first.txt".into()], "initial commit").unwrap();
+        assert_eq!(git_ok(&repo, &["status", "--porcelain"]).unwrap().trim(), "?? untracked.txt");
+
+        // 2. Partial hunk staged + failing pre-commit hook: real index stays untouched
+        std::fs::write(repo.join("partial.txt"), "hunk1\na\nb\nc\nd\ne\nf\n").unwrap();
+        run(&repo, &["add", "partial.txt"]);
+        run(&repo, &["commit", "-qm", "add partial"]);
+        // Stage only line 1 change using `git add -p` style index update: modify line 1, stage, then modify line 7
+        std::fs::write(repo.join("partial.txt"), "hunk1-staged\na\nb\nc\nd\ne\nf\n").unwrap();
+        run(&repo, &["add", "partial.txt"]);
+        std::fs::write(repo.join("partial.txt"), "hunk1-staged\na\nb\nc\nd\ne\nf-unstaged\n").unwrap();
+        let cached_before = git_ok(&repo, &["diff", "--cached", "partial.txt"]).unwrap();
+        assert!(cached_before.contains("+hunk1-staged") && !cached_before.contains("+f-unstaged"));
+
+        let hooks_fwd = hooks_dir.to_string_lossy().replace('\\', "/");
+        run(&repo, &["config", "core.hooksPath", &hooks_fwd]);
+        let err = commit(&cwd, &["partial.txt".into(), "untracked.txt".into()], "should fail").unwrap_err();
+        let _ = err;
+        let cached_after = git_ok(&repo, &["diff", "--cached", "partial.txt"]).unwrap();
+        assert_eq!(cached_after, cached_before);
+        let status_after = git_ok(&repo, &["status", "--porcelain"]).unwrap();
+        assert!(status_after.contains("MM partial.txt"), "{status_after}");
+        assert!(status_after.contains("?? untracked.txt"), "{status_after}");
+
+        // 3. Linked worktree commit succeeds cleanly without touching unrelated staged changes
+        run(&repo, &["config", "--unset", "core.hooksPath"]);
+        let wt = d.path().join("wt-feature");
+        run(&repo, &["worktree", "add", "-q", "-b", "feature", wt.to_str().unwrap()]);
+        std::fs::write(wt.join("wt_keep.txt"), "keep staged\n").unwrap();
+        run(&wt, &["add", "wt_keep.txt"]);
+        std::fs::write(wt.join("wt_commit.txt"), "commit me\n").unwrap();
+        let wt_cwd = wt.to_string_lossy().to_string();
+        commit(&wt_cwd, &["wt_commit.txt".into()], "commit in worktree").unwrap();
+        assert_eq!(git_ok(&wt, &["status", "--porcelain"]).unwrap().trim(), "A  wt_keep.txt");
+        assert_eq!(blob(&wt_cwd, "wt_commit.txt", "HEAD").unwrap()["text"], "commit me\n");
+    }
+
+    #[test]
+    fn commit_preserves_concurrently_staged_changes_during_hook() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        let hooks_dir = d.path().join("hooks");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let run = |dir: &Path, a: &[&str]| assert!(git(dir, a).unwrap().status.success(), "{a:?}");
+        run(&repo, &["init", "-q", "-b", "main"]);
+        run(&repo, &["config", "user.email", "t@t"]);
+        run(&repo, &["config", "user.name", "t"]);
+        run(&repo, &["config", "core.autocrlf", "false"]);
+
+        std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "b1\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), "k1\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "init"]);
+
+        std::fs::write(repo.join("keep.txt"), "k-staged\n").unwrap();
+        run(&repo, &["add", "keep.txt"]);
+        std::fs::write(repo.join("a.txt"), "v2\n").unwrap();
+        std::fs::write(repo.join("b.txt"), "b2\n").unwrap();
+
+        let repo_fwd = repo.to_string_lossy().replace('\\', "/");
+        let a_fwd = repo.join("a.txt").to_string_lossy().replace('\\', "/");
+        let hook_path = hooks_dir.join("pre-commit");
+        std::fs::write(
+            &hook_path,
+            format!(
+                "#!/bin/sh\nunset GIT_INDEX_FILE\nprintf 'v3-concurrent\\n' > \"{a_fwd}\"\ngit -C \"{repo_fwd}\" add a.txt\n"
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms).unwrap();
+        }
+        let hooks_fwd = hooks_dir.to_string_lossy().replace('\\', "/");
+        run(&repo, &["config", "core.hooksPath", &hooks_fwd]);
+
+        let cwd = repo.to_string_lossy().to_string();
+        let res = commit(&cwd, &["a.txt".into(), "b.txt".into()], "commit v2").unwrap();
+        assert!(res["commit"].as_str().is_some_and(|s| !s.is_empty()), "{res}");
+        assert!(res.get("indexSyncWarning").is_none(), "{res}");
+
+        // HEAD received v2 for a.txt and b2 for b.txt; real index preserved v3-concurrent for a.txt and k-staged for keep.txt
+        assert_eq!(blob(&cwd, "a.txt", "HEAD").unwrap()["text"], "v2\n");
+        assert_eq!(blob(&cwd, "b.txt", "HEAD").unwrap()["text"], "b2\n");
+        assert_eq!(git_ok(&repo, &["show", ":a.txt"]).unwrap(), "v3-concurrent\n");
+        assert_eq!(git_ok(&repo, &["show", ":b.txt"]).unwrap(), "b2\n");
+        assert_eq!(git_ok(&repo, &["show", ":keep.txt"]).unwrap(), "k-staged\n");
+    }
+
+    #[test]
+    fn commit_returns_created_commit_when_real_index_is_locked() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        let hooks_dir = d.path().join("hooks");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        let run = |dir: &Path, a: &[&str]| assert!(git(dir, a).unwrap().status.success(), "{a:?}");
+        run(&repo, &["init", "-q", "-b", "main"]);
+        run(&repo, &["config", "user.email", "t@t"]);
+        run(&repo, &["config", "user.name", "t"]);
+        run(&repo, &["config", "core.autocrlf", "false"]);
+
+        std::fs::write(repo.join("f.txt"), "v1\n").unwrap();
+        run(&repo, &["add", "f.txt"]);
+        run(&repo, &["commit", "-qm", "init"]);
+        std::fs::write(repo.join("f.txt"), "v2\n").unwrap();
+
+        let idx_rel = git_ok(&repo, &["rev-parse", "--git-path", "index"]).unwrap();
+        let lock_path = repo.join(format!("{}.lock", idx_rel.trim()));
+        let lock_fwd = lock_path.to_string_lossy().replace('\\', "/");
+        let hook_path = hooks_dir.join("pre-commit");
+        std::fs::write(&hook_path, format!("#!/bin/sh\n: > \"{lock_fwd}\"\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&hook_path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook_path, perms).unwrap();
+        }
+        let hooks_fwd = hooks_dir.to_string_lossy().replace('\\', "/");
+        run(&repo, &["config", "core.hooksPath", &hooks_fwd]);
+
+        let cwd = repo.to_string_lossy().to_string();
+        let res = commit(&cwd, &["f.txt".into()], "commit with lock").unwrap();
+        let _ = std::fs::remove_file(&lock_path);
+        let head = git_ok(&repo, &["rev-parse", "--short", "HEAD"]).unwrap();
+        assert_eq!(res["commit"].as_str(), Some(head.trim()));
+        assert!(res["indexSyncWarning"].as_str().is_some_and(|s| !s.is_empty()), "{res}");
+        assert_eq!(blob(&cwd, "f.txt", "HEAD").unwrap()["text"], "v2\n");
     }
 }

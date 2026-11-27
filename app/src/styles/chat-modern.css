@@ -1,0 +1,665 @@
+/* ---- Compact chat style: steps folded into groups, no timeline dots on the body ---- */
+.chat.modern .chat-inner {
+  /* Body column 768px wide */
+  max-width: calc(768px + 56px);
+  gap: 16px;
+}
+.chat.modern .tl {
+  display: block;
+}
+.chat.modern .tl-dot,
+.chat.modern .tl-elbow {
+  display: none;
+}
+/* Body typography: 14px / 26px line height, 14px between blocks, lists indented 20px with 6px between items, inline code 13px on light grey,
+   Segoe UI for Latin text with Chinese in Microsoft YaHei on Windows (--font-reply). YaHei strokes get cramped at 13px, hence 14px */
+.chat.modern .msg-assistant {
+  font-family: var(--font-reply);
+  font-size: var(--m-fs);
+  line-height: var(--m-lh);
+}
+.chat.modern .msg-assistant .md > * {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.chat.modern .msg-assistant .md > * + * {
+  margin-top: var(--m-gap);
+}
+.chat.modern .msg-assistant .md p,
+.chat.modern .msg-assistant .md li,
+.chat.modern .msg-assistant .md blockquote {
+  font-size: var(--m-fs);
+  line-height: var(--m-lh);
+}
+/* 4px extra after lists and subheadings, 8px after large headings; space above headings by level is 28 / 24 / 20 / 16px */
+.chat.modern .msg-assistant .md > :is(ul, ol, h4, h5, h6) + * {
+  margin-top: calc(var(--m-gap) + 4px);
+}
+.chat.modern .msg-assistant .md > :is(h1, h2, h3) + * {
+  margin-top: calc(var(--m-gap) + 8px);
+}
+.chat.modern .msg-assistant .md > * + h1 {
+  margin-top: 28px;
+}
+.chat.modern .msg-assistant .md > * + h2 {
+  margin-top: 24px;
+}
+.chat.modern .msg-assistant .md > * + h3 {
+  margin-top: 20px;
+}
+.chat.modern .msg-assistant .md > * + :is(h4, h5, h6) {
+  margin-top: 16px;
+}
+.chat.modern .msg-assistant .md :is(h1, h2, h3, h4) {
+  color: var(--text-strong);
+  font-weight: 600;
+}
+.chat.modern .msg-assistant .md :is(ul, ol) {
+  padding-left: 20px;
+}
+.chat.modern .msg-assistant .md li {
+  margin: 0;
+}
+.chat.modern .msg-assistant .md li + li,
+.chat.modern .msg-assistant .md li > :is(ul, ol) {
+  margin-top: 6px;
+}
+.chat.modern .msg-assistant .md li > :is(ul, ol) {
+  margin-bottom: 0;
+}
+.chat.modern .msg-assistant .md li > p {
+  margin: 0;
+}
+.chat.modern .msg-assistant .md li > p + p {
+  margin-top: 4px;
+}
+.chat.modern .msg-assistant .md li::marker {
+  color: inherit;
+}
+.chat.modern .msg-assistant .md strong {
+  font-weight: 600;
+  color: var(--text-strong);
+}
+.chat.modern .msg-assistant .md code {
+  font-family: ui-monospace, SFMono-Regular, 'SF Mono', Consolas, 'Liberation Mono', Menlo, 'Microsoft YaHei UI', monospace;
+}
+.chat.modern .msg-assistant .md :not(pre) > code {
+  background: var(--inline-code-bg);
+  color: var(--text-strong);
+}
+.chat.modern .msg-assistant .md :is(th, td) :not(pre) > code {
+  font-size: max(11px, calc(var(--m-fs) - 2px));
+  line-height: 1.45;
+  padding: 1px 4px;
+}
+.chat.modern .msg-assistant .md pre {
+  font-size: var(--fs-code);
+  line-height: calc(var(--fs-code) + 8px);
+}
+.chat.modern .msg-assistant .md blockquote {
+  border-left-width: 2px;
+}
+.chat.modern .msg-user {
+  max-width: min(752px, 86%);
+}
+.chat.modern .msg-user .bubble {
+  font-size: var(--fs-chat, 14px);
+  line-height: calc(var(--fs-chat, 14px) + 10px);
+  border-radius: 16px;
+  padding: 8px 14px;
+}
+.msg-user-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  margin-top: 2px;
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.msg-user:hover .msg-user-actions,
+.msg-user:focus-within .msg-user-actions {
+  opacity: 1;
+}
+.msg-user-actions.classic {
+  opacity: 1;
+}
+.msg-user-actions.classic .classic-act {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.15s;
+}
+.msg-user:hover .msg-user-actions.classic .classic-act,
+.msg-user:focus-within .msg-user-actions.classic .classic-act {
+  opacity: 1;
+  pointer-events: auto;
+}
+.msg-user-actions .msg-time {
+  margin: 0 2px 0 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.act-group {
+  min-width: 0;
+}
+.ag-head {
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 32px;
+  padding: 6px 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-3);
+  text-align: left;
+  transition: color 0.15s;
+}
+.ag-head:hover,
+.ag-head:focus-visible {
+  color: var(--text-2);
+}
+.ag-box {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  box-shadow: 0 1px 2px rgba(20, 24, 33, 0.06);
+  color: var(--text-3);
+}
+.ag-chev {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  line-height: 1;
+}
+.ag-chev svg {
+  transition: transform 0.15s;
+}
+.ag-box.open .ag-chev svg {
+  transform: rotate(90deg);
+}
+.ag-sum {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ag-dur {
+  font-variant-numeric: tabular-nums;
+}
+.ag-body {
+  margin-left: 10px;
+  padding: 0 0 2px 16px;
+  border-left: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: fade-in 0.15s ease-out;
+}
+
+.mt-row {
+  min-width: 0;
+}
+.mt-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 24px;
+  padding: 2px 0;
+  font-size: 13px;
+  line-height: 20px;
+  text-align: left;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.mt-head:disabled {
+  cursor: default;
+  opacity: 1;
+}
+.mt-icon {
+  flex: none;
+  width: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+}
+.mt-row.err .mt-icon,
+.mt-fail {
+  color: var(--err);
+}
+.ok-icon {
+  display: inline-flex;
+  color: var(--ok);
+}
+/* Tool names are usually short, but Cursor and others use a whole sentence as the name (e.g. "Update TODOs: …"): ellipsize when too long instead of causing a horizontal scrollbar */
+.mt-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* "Subagent" in front of tool calls an Antigravity subagent made (they share the parent's timeline) */
+.mt-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 0.85em;
+  line-height: 1.5;
+  color: var(--text-2);
+  background: var(--bg-3, rgba(127, 127, 127, 0.12));
+}
+/* When space runs out, shrink the description first and only then the tool name (otherwise short labels get squeezed to "..." or vanish) */
+.mt-desc {
+  flex: 0 100000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-3);
+}
+.mt-head:hover .mt-desc {
+  color: var(--text-2);
+}
+.mt-stat {
+  flex: none;
+  display: inline-flex;
+  gap: 4px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.mt-stat .add {
+  color: var(--add-fg);
+}
+.mt-stat .del {
+  color: var(--del-fg);
+}
+.mt-fail {
+  flex: none;
+  font-size: 12px;
+}
+.mt-detail {
+  margin: 2px 0 6px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+.mt-box {
+  border-radius: 6px;
+  background: var(--bg-3);
+  font-size: 11px;
+  line-height: 18px;
+  color: var(--text-3);
+  overflow: hidden;
+}
+.mt-box-label {
+  padding: 4px 8px 0;
+}
+.mt-box pre {
+  margin: 0;
+  max-height: 200px;
+  overflow-y: auto;
+  padding: 0 8px 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font: inherit;
+}
+.mt-box pre.err {
+  color: var(--err);
+}
+.mt-think-box {
+  margin: 2px 0 4px 22px;
+  max-height: 200px;
+  overflow-y: auto;
+}
+.mt-think-box pre {
+  max-height: none;
+  padding: 4px 8px;
+}
+.spinner.mini {
+  width: 11px;
+  height: 11px;
+  border-width: 1.5px;
+  border-top-color: var(--text-2);
+}
+
+.m-waiting {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--text-2);
+}
+.m-waiting-sec {
+  margin-left: -4px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+.dot-matrix {
+  display: grid;
+  grid-template-columns: repeat(3, 2.5px);
+  grid-template-rows: repeat(3, 2.5px);
+  justify-content: space-between;
+  align-content: space-between;
+  width: 12px;
+  height: 12px;
+}
+.dot-matrix i {
+  width: 2.5px;
+  height: 2.5px;
+  border-radius: 0.5px;
+  background: currentColor;
+  opacity: 0.28;
+  animation: dot-matrix 1.4s ease-in-out infinite;
+}
+@keyframes dot-matrix {
+  0%,
+  100% {
+    opacity: 0.24;
+    transform: scale(0.72);
+  }
+  36% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dot-matrix i {
+    animation: none;
+    opacity: 0.56;
+  }
+}
+
+.m-actions {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.m-actions.latest,
+.m-actions:hover,
+.m-actions:focus-within {
+  opacity: 1;
+}
+.m-act-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--text-3);
+}
+.m-act-btn:hover {
+  background: var(--bg-3);
+  color: var(--text);
+}
+.m-act-btn.copied {
+  color: var(--ok);
+}
+.m-act-meta {
+  margin-left: 4px;
+  font-variant-numeric: tabular-nums;
+}
+.m-act-time {
+  margin-left: 8px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-3);
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.m-actions:hover .m-act-time {
+  opacity: 1;
+}
+@media (hover: none) {
+  .m-actions,
+  .msg-user-actions,
+  .msg-user-actions.classic .classic-act,
+  .m-act-time {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+/* ---- AI question card ---- */
+.q-card {
+  border: 1px solid var(--border-2);
+  background: var(--panel);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 1px 3px rgba(20, 24, 33, 0.05);
+}
+.q-card.resolved {
+  border-color: var(--border);
+  background: transparent;
+  box-shadow: none;
+  padding: 8px 12px;
+  gap: 6px;
+  color: var(--text-2);
+}
+.pending-perms .q-card {
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.q-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 13.5px;
+}
+.q-card.resolved .q-head {
+  font-weight: 500;
+  font-size: 13px;
+}
+.q-title {
+  flex: 1;
+  min-width: 0;
+}
+.q-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.q-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.q-question {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 13.5px;
+  line-height: 1.6;
+}
+.q-num {
+  flex: none;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 9px;
+  background: var(--bg-3);
+  color: var(--text-2);
+  font-size: 11px;
+  line-height: 18px;
+  text-align: center;
+  align-self: center;
+}
+.q-header {
+  flex: none;
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--accent-soft);
+  color: var(--text-2);
+  font-size: 11.5px;
+  line-height: 20px;
+}
+.q-options {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.q-opt {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  text-align: left;
+  transition: border-color 0.12s, background 0.12s;
+}
+.q-opt:hover {
+  border-color: var(--border-2);
+  background: var(--bg-2);
+}
+.q-opt.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.q-mark {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin-top: 2px;
+  border: 1.5px solid var(--border-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--bg);
+}
+.q-mark.dot {
+  border-radius: 50%;
+}
+.q-mark.box {
+  border-radius: 4px;
+}
+.q-opt.on .q-mark {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+.q-opt-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.q-opt-label {
+  font-size: 13px;
+  line-height: 20px;
+}
+.q-opt-desc {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--text-3);
+}
+.q-other {
+  width: 100%;
+  font-size: 13px;
+}
+.q-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.q-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12.5px;
+}
+.q-sum-row {
+  display: flex;
+  gap: 10px;
+  min-width: 0;
+}
+.q-sum-row > :first-child {
+  flex: 0 1 auto;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* "Usage" dialog on the session page */
+.usage-btn {
+  font-variant-numeric: tabular-nums;
+}
+.usage-dlg {
+  max-width: 480px;
+}
+.usage-dlg .card-title {
+  margin: 4px 0 8px;
+}
+.usage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 10px 12px;
+  margin-bottom: 8px;
+}
+.usage-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.usage-quota-head {
+  gap: 6px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-top: 14px !important;
+}
+.usage-quota-head:has(+ .usage-quota-sub) {
+  margin-bottom: 5px;
+}
+.usage-quota-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.usage-quota-sub {
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+/* ---- Sidebar: Bots section (BotsSection.tsx), above the hosts ---- */
+.bots-block .bot-block + .bot-block {
+  margin-top: 2px;
+}
+.bot-row .bot-chev {
+  flex: none;
+  display: inline-flex;
+  margin: 0 -2px 0 -6px;
+  color: var(--shell-muted);
+}
+.bot-row .pill {
+  flex: none;
+}
+.bot-tasks {
+  padding-left: 14px;
+}
+.bot-tasks .old-toggle {
+  padding-left: 10px;
+}
+.bot-task-row.s-off .session-title {
+  color: var(--shell-muted);
+}
+

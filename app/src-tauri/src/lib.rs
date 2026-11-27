@@ -66,10 +66,20 @@ use tauri::{Emitter, Manager, State};
 
 struct Hub(Arc<ClientHub>);
 
+#[derive(serde::Serialize)]
+struct HubCallError {
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<i32>,
+}
+
 #[tauri::command]
-async fn hub_call(hub: State<'_, Hub>, cmd: String, args: Value) -> Result<Value, String> {
+async fn hub_call(hub: State<'_, Hub>, cmd: String, args: Value) -> Result<Value, HubCallError> {
     let hub = hub.0.clone();
-    hub.call(&cmd, args).await.map_err(|e| format!("{e:#}"))
+    hub.call(&cmd, args).await.map_err(|e| HubCallError {
+        message: format!("{e:#}"),
+        code: yi_client::error_code(&e),
+    })
 }
 
 /// Show the system "Save as" dialog and write the base64 content to the chosen location; returns false if the user cancels

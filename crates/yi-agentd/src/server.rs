@@ -7,11 +7,40 @@ use base64::Engine;
 use yi_proto::*;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch, Notify};
+
+const RESP_CHAN_CAP: usize = 256;
+const EV_CHAN_CAP: usize = 256;
+const WRITE_TIMEOUT: Duration = Duration::from_secs(45);
+
+async fn wait_dead(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+}
 
 static TOOLS: Mutex<Option<Vec<ToolInfo>>> = Mutex::new(None);
+
+fn to_rpc_error(e: &anyhow::Error) -> RpcError {
+    let code = e
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<AppError>())
+        .map(|app| app.code)
+        .unwrap_or(error_codes::INTERNAL);
+    RpcError {
+        code,
+        message: e.to_string(),
+    }
+}
 
 pub(crate) fn tools(hub: &Hub, refresh: bool) -> Vec<ToolInfo> {
     let mut list = {
@@ -74,7 +103,11 @@ where
             return;
         }
     }
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
+    let (resp_tx, mut resp_rx) = mpsc::channel::<String>(RESP_CHAN_CAP);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<String>(EV_CHAN_CAP);
+    let resync_needed = Arc::new(AtomicBool::new(false));
+    let resync_wake = Arc::new(Notify::new());
+    let (dead_tx, mut dead_rx) = watch::channel(false);
     let subs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     // Live views of AI browsers on this connection; dropping one stops its frames
     let views: Arc<Mutex<std::collections::HashMap<String, crate::browser::View>>> = Arc::default();
@@ -82,22 +115,75 @@ where
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
+    let resync_needed_w = resync_needed.clone();
+    let resync_wake_w = resync_wake.clone();
     let writer = tokio::spawn(async move {
-        while let Some(mut line) = out_rx.recv().await {
+        let mut resp_open = true;
+        let mut ev_open = true;
+        loop {
+            let mut line = if resync_needed_w.load(Ordering::Acquire) {
+                match resp_rx.try_recv() {
+                    Ok(l) => l,
+                    Err(_) => {
+                        resync_needed_w.store(false, Ordering::Release);
+                        serde_json::to_string(&Notification {
+                            method: "resync".into(),
+                            params: json!({}),
+                        })
+                        .unwrap()
+                    }
+                }
+            } else {
+                if !resp_open && !ev_open {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    r = resp_rx.recv(), if resp_open => match r {
+                        Some(l) => l,
+                        None => {
+                            resp_open = false;
+                            continue;
+                        }
+                    },
+                    _ = resync_wake_w.notified(), if resp_open || ev_open => {
+                        if !resync_needed_w.swap(false, Ordering::AcqRel) {
+                            continue;
+                        }
+                        serde_json::to_string(&Notification {
+                            method: "resync".into(),
+                            params: json!({}),
+                        })
+                        .unwrap()
+                    }
+                    e = ev_rx.recv(), if ev_open => match e {
+                        Some(l) => l,
+                        None => {
+                            ev_open = false;
+                            continue;
+                        }
+                    },
+                }
+            };
             line.push('\n');
-            if w.write_all(line.as_bytes()).await.is_err() {
+            if !matches!(tokio::time::timeout(WRITE_TIMEOUT, w.write_all(line.as_bytes())).await, Ok(Ok(()))) {
                 break;
             }
             // Batch where possible: don't flush while more is queued
-            if out_rx.is_empty() && w.flush().await.is_err() {
-                break;
+            if resp_rx.is_empty() && ev_rx.is_empty() && !resync_needed_w.load(Ordering::Acquire) {
+                if !matches!(tokio::time::timeout(WRITE_TIMEOUT, w.flush()).await, Ok(Ok(()))) {
+                    break;
+                }
             }
         }
+        let _ = dead_tx.send(true);
     });
 
     let mut bus = hub.bus.subscribe();
     let subs2 = subs.clone();
-    let tx2 = out_tx.clone();
+    let ev_tx2 = ev_tx.clone();
+    let resync_needed_f = resync_needed.clone();
+    let resync_wake_f = resync_wake.clone();
     let forward = tokio::spawn(async move {
         loop {
             match bus.recv().await {
@@ -111,17 +197,19 @@ where
                         method: ob.method.to_string(),
                         params: ob.params.clone(),
                     };
-                    if tx2.send(serde_json::to_string(&n).unwrap()).is_err() {
-                        break;
+                    match ev_tx2.try_send(serde_json::to_string(&n).unwrap()) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            resync_needed_f.store(true, Ordering::Release);
+                            resync_wake_f.notify_one();
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // The client was too slow and dropped messages: have it resubscribe from lastSeq
-                    let n = Notification {
-                        method: "resync".into(),
-                        params: json!({}),
-                    };
-                    let _ = tx2.send(serde_json::to_string(&n).unwrap());
+                    resync_needed_f.store(true, Ordering::Release);
+                    resync_wake_f.notify_one();
                 }
                 Err(_) => break,
             }
@@ -133,9 +221,13 @@ where
     loop {
         let line = match pending.take() {
             Some(l) => l,
-            None => match lines.next_line().await {
-                Ok(Some(l)) => l,
-                _ => break,
+            None => tokio::select! {
+                biased;
+                _ = wait_dead(&mut dead_rx) => break,
+                res = lines.next_line() => match res {
+                    Ok(Some(l)) => l,
+                    _ => break,
+                },
             },
         };
         if line.trim().is_empty() {
@@ -148,11 +240,50 @@ where
                 continue;
             }
         };
+        let local = peer == "local";
+        if matches!(
+            req.method.as_str(),
+            methods::BROWSER_VIEW_ATTACH | methods::BROWSER_VIEW_DETACH | methods::BROWSER_VIEW_ACK
+        ) {
+            // Execute live-view lifecycle methods inline in the read loop to guarantee strict FIFO ordering.
+            let r = match req.method.as_str() {
+                methods::BROWSER_VIEW_ATTACH => match s(&req.params, "sessionId") {
+                    Ok(sid) => {
+                        let opts = crate::browser::ViewOpts::new(local, &req.params);
+                        hub.browsers.attach(hub.clone(), sid, opts, ev_tx.clone()).map(|view| {
+                            views.lock().unwrap().insert(sid.to_string(), view);
+                            json!({"maxFps": opts.max_fps, "maxWidth": opts.max_width, "quality": opts.quality})
+                        })
+                    }
+                    Err(e) => Err(e),
+                },
+                methods::BROWSER_VIEW_DETACH => s(&req.params, "sessionId").map(|sid| {
+                    views.lock().unwrap().remove(sid);
+                    Value::Null
+                }),
+                _ => s(&req.params, "sessionId").map(|sid| {
+                    if let Some(v) = views.lock().unwrap().get(sid) {
+                        v.ack(req.params["seq"].as_u64().unwrap_or(0));
+                    }
+                    Value::Null
+                }),
+            };
+            let resp = match r {
+                Ok(result) => Response { id: req.id, result: Some(result), error: None },
+                Err(e) => Response {
+                    id: req.id,
+                    result: None,
+                    error: Some(to_rpc_error(&e)),
+                },
+            };
+            if resp_tx.send(serde_json::to_string(&resp).unwrap()).await.is_err() {
+                break;
+            }
+            continue;
+        }
         let hub = hub.clone();
         let subs = subs.clone();
-        let views = views.clone();
-        let tx = out_tx.clone();
-        let local = peer == "local";
+        let tx = resp_tx.clone();
         let peer_pid = crate::transport::PEER_PID.try_with(|pid| *pid).ok().flatten();
         tokio::spawn(async move {
             let id = req.id;
@@ -215,30 +346,6 @@ where
             } else if local && grants_session_read(&req.method, &req.params) && from_tool(peer_pid) {
                 // Same rule as the memory admin RPCs: read grants come from user actions in the client, never from a tool
                 Err(anyhow!("AI 工具启动的进程不能授权或读取其他会话（{}）", req.method))
-            } else if req.method == methods::BROWSER_VIEW_ATTACH {
-                // Frames go only to this connection, never through the hub's broadcast
-                match s(&req.params, "sessionId") {
-                    Ok(sid) => {
-                        let opts = crate::browser::ViewOpts::new(local, &req.params);
-                        hub.browsers.attach(hub.clone(), sid, opts, tx.clone()).map(|view| {
-                            views.lock().unwrap().insert(sid.to_string(), view);
-                            json!({"maxFps": opts.max_fps, "maxWidth": opts.max_width, "quality": opts.quality})
-                        })
-                    }
-                    Err(e) => Err(e),
-                }
-            } else if req.method == methods::BROWSER_VIEW_DETACH {
-                s(&req.params, "sessionId").map(|sid| {
-                    views.lock().unwrap().remove(sid);
-                    Value::Null
-                })
-            } else if req.method == methods::BROWSER_VIEW_ACK {
-                s(&req.params, "sessionId").map(|sid| {
-                    if let Some(v) = views.lock().unwrap().get(sid) {
-                        v.ack(req.params["seq"].as_u64().unwrap_or(0));
-                    }
-                    Value::Null
-                })
             } else if req.method == methods::CLIENT_MCP_PROXY && !local {
                 Err(anyhow!("MCP 代理只接受本机连接"))
             } else if req.method == methods::CLIENT_MCP_PROXY {
@@ -293,10 +400,7 @@ where
                 Err(e) => Response {
                     id,
                     result: None,
-                    error: Some(RpcError {
-                        code: -32000,
-                        message: e.to_string(),
-                    }),
+                    error: Some(to_rpc_error(&e)),
                 },
             };
             let line = if matches!(
@@ -322,7 +426,7 @@ where
                 serde_json::to_string(&resp).unwrap()
             };
             if !line.is_empty() {
-                let _ = tx.send(line);
+                let _ = tx.send(line).await;
             }
         });
     }
@@ -331,7 +435,8 @@ where
     if hub.clients.disconnected(conn_id) {
         clients_changed(&hub);
     }
-    drop(out_tx);
+    drop(resp_tx);
+    drop(ev_tx);
     let _ = writer.await;
     crate::info!("client disconnected ({peer})");
 }
@@ -1693,7 +1798,7 @@ pub async fn dispatch(
         }
         FS_WRITE => {
             let path = s(&p, "path")?.to_string();
-            let content = p["content"].as_str().unwrap_or("").to_string();
+            let content = s(&p, "content")?.to_string();
             let expect_modified = p["expectModified"].as_i64();
             let expect_size = p["expectSize"].as_u64();
             let create_only = p["createOnly"].as_bool().unwrap_or(false);
@@ -1762,12 +1867,31 @@ pub async fn dispatch(
             hub.shutdown.notify_waiters();
             Value::Null
         }
-        _ => return Err(anyhow!("未知方法: {method}")),
+        _ => return Err(AppError::method_not_found(method).into()),
     })
 }
 
 /// Search options shared by fs.grep and fs.replace
 fn grep_opts(p: &Value) -> crate::fsapi::GrepOpts {
+    let overrides = p["overrides"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| {
+                    let text = v.as_str()?;
+                    if k.is_empty()
+                        || k.contains('\0')
+                        || k.split(['/', '\\']).any(|c| c == "..")
+                        || std::path::Path::new(k).is_absolute()
+                        || text.len() > 2 * 1024 * 1024
+                    {
+                        return None;
+                    }
+                    Some((k.clone(), text.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     crate::fsapi::GrepOpts {
         case_sensitive: p["caseSensitive"].as_bool().unwrap_or(false),
         whole_word: p["wholeWord"].as_bool().unwrap_or(false),
@@ -1777,6 +1901,7 @@ fn grep_opts(p: &Value) -> crate::fsapi::GrepOpts {
         paths: p["paths"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()),
         replace: p["replace"].as_str().map(str::to_string),
         preserve_case: p["preserveCase"].as_bool().unwrap_or(false),
+        overrides,
     }
 }
 
@@ -1953,6 +2078,173 @@ mod tests {
         let draft_resp: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(draft_resp["id"], 3);
         assert_eq!(draft_resp["result"]["totalHits"], 3);
+        drop(reader);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fs_write_requires_string_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("keep.txt");
+        std::fs::write(&file, "keep me").unwrap();
+
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        let (client, server) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let mut reader = BufReader::new(client);
+
+        for (id, params) in [
+            (1, json!({ "path": file.display().to_string() })),
+            (2, json!({ "path": file.display().to_string(), "content": Value::Null })),
+            (3, json!({ "path": file.display().to_string(), "content": 123 })),
+        ] {
+            let req = json!({ "id": id, "method": methods::FS_WRITE, "params": params });
+            reader.get_mut().write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(std::time::Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
+            let resp: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(resp["id"], id);
+            assert!(resp["result"].is_null());
+            assert!(resp["error"]["message"].as_str().unwrap_or("").contains("content"));
+        }
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "keep me");
+        drop(reader);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_client_ev_backpressure_emits_resync_without_blocking_rpc() {
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        let (client, server) = tokio::io::duplex(256);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(serve_conn(hub.clone(), r, w, "local"));
+        let mut reader = BufReader::new(client);
+
+        // Complete one warmup RPC so serve_conn has subscribed to hub.bus and spawned forward/writer.
+        let warmup = json!({ "id": 1, "method": methods::SESSION_LIST, "params": {} });
+        reader.get_mut().write_all(format!("{warmup}\n").as_bytes()).await.unwrap();
+        let mut warmup_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut warmup_line))
+            .await
+            .unwrap()
+            .unwrap();
+        let warmup_resp: Value = serde_json::from_str(&warmup_line).unwrap();
+        assert_eq!(warmup_resp["id"], 1);
+
+        // Flood hub.bus past EV_CHAN_CAP without draining the duplex pipe so the event queue overflows.
+        for i in 0..(EV_CHAN_CAP + 80) {
+            let _ = hub.bus.send(Arc::new(crate::hub::Outbound {
+                session_id: None,
+                method: methods::EV_SESSION_UPDATED,
+                params: json!({ "id": format!("s-{i}"), "pad": "x".repeat(256) }),
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let req = json!({ "id": 99, "method": methods::SESSION_LIST, "params": {} });
+        reader.get_mut().write_all(format!("{req}\n").as_bytes()).await.unwrap();
+
+        let mut saw_resync = false;
+        let mut saw_resp = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !(saw_resync && saw_resp) && tokio::time::Instant::now() < deadline {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
+            assert!(n > 0);
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v["method"] == "resync" {
+                saw_resync = true;
+            } else if v["id"] == 99 {
+                saw_resp = true;
+                assert!(v["result"].is_array());
+            }
+        }
+        assert!(saw_resync, "expected resync notification when ev queue overflowed");
+        assert!(saw_resp, "expected RPC response despite event backpressure");
+
+        drop(reader);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn browser_view_lifecycle_preserves_fifo_order() {
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        let (client, server) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let mut reader = BufReader::new(client);
+
+        let batch = format!(
+            "{}\n{}\n",
+            json!({ "id": 1, "method": methods::BROWSER_VIEW_ATTACH, "params": { "sessionId": "missing" } }),
+            json!({ "id": 2, "method": methods::BROWSER_VIEW_DETACH, "params": { "sessionId": "missing" } })
+        );
+        reader.get_mut().write_all(batch.as_bytes()).await.unwrap();
+
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            ids.push(v["id"].as_i64().unwrap());
+        }
+        assert_eq!(ids, vec![1, 2]);
+        drop(reader);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn returns_structured_rpc_error_codes_over_wire() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("conflict.txt");
+        std::fs::write(&file, "v1").unwrap();
+
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        let (client, server) = tokio::io::duplex(4096);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let mut reader = BufReader::new(client);
+
+        let missing = dir.path().join("missing.txt");
+        for (id, method, params, expected_code) in [
+            (1, "no.such.method", json!({}), error_codes::METHOD_NOT_FOUND),
+            (
+                2,
+                methods::FS_WRITE,
+                json!({ "path": file.display().to_string(), "content": "v2", "createOnly": true }),
+                error_codes::ALREADY_EXISTS,
+            ),
+            (
+                3,
+                methods::FS_WRITE,
+                json!({ "path": file.display().to_string(), "content": "v2", "expectModified": 1, "expectSize": 999 }),
+                error_codes::CONFLICT,
+            ),
+            (
+                4,
+                methods::FS_GREP,
+                json!({ "root": missing.display().to_string(), "query": "abc" }),
+                error_codes::NOT_FOUND,
+            ),
+            (
+                5,
+                methods::FS_READ,
+                json!({ "path": missing.display().to_string() }),
+                error_codes::NOT_FOUND,
+            ),
+        ] {
+            let req = json!({ "id": id, "method": method, "params": params });
+            reader.get_mut().write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let resp: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(resp["id"], id);
+            assert_eq!(resp["error"]["code"].as_i64(), Some(expected_code as i64), "resp={resp}");
+        }
         drop(reader);
         task.await.unwrap();
     }

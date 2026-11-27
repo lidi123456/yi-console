@@ -1,4 +1,5 @@
 import { getT, isEn } from '../i18n';
+import { isUnknownMethod } from '../rpcError';
 import { errorToast, getState, loadSession, navigate, openNewSession, panelSessionId, skey, toast } from '../store';
 import { rpc } from '../transport';
 import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
@@ -119,7 +120,7 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
       try {
         digest = await sessionDigest(hostId, info.id);
       } catch (e) {
-        if (!/未知方法|unknown method/i.test(String(e))) throw e;
+        if (!isUnknownMethod(e)) throw e;
         supported = false;
       }
     } else if (handoffViaSessionRead(info) || custom) {
@@ -127,7 +128,7 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
       try {
         await rpc(hostId, 'session.readGrants', { sessionId: info.id });
       } catch (e) {
-        if (!/未知方法|unknown method/i.test(String(e))) throw e;
+        if (!isUnknownMethod(e)) throw e;
         supported = false;
       }
     }

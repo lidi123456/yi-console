@@ -53,6 +53,8 @@ struct HistoryRecord {
     id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     previous_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    after_raw: Option<String>,
     /// For move undo: original location before move
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from_scope: Option<MemoryScope>,
@@ -636,41 +638,64 @@ impl MemoryStore {
             content,
         };
 
-        let previous_raw = if path.is_file() {
-            std::fs::read_to_string(&path).ok()
+        let formatted = format_entry_markdown(&entry);
+        let undo_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
+        let rename_src_path = if let Some(old_id) = prev_id_renamed {
+            let old_path = self.entry_path(input.scope, project_key.as_deref(), old_id)?;
+            old_path.is_file().then(|| (old_id, old_path))
         } else {
             None
         };
-        let undo_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
-        let hist = HistoryRecord {
-            undo_id: undo_id.clone(),
-            kind: if previous_raw.is_some() {
-                "overwrite".into()
+        let hist = if let Some((old_id, ref old_path)) = rename_src_path {
+            let old_raw = std::fs::read_to_string(old_path)?;
+            HistoryRecord {
+                undo_id: undo_id.clone(),
+                kind: "move".into(),
+                scope: input.scope,
+                project_key: project_key.clone(),
+                id: input.id.clone(),
+                previous_raw: None,
+                after_raw: Some(formatted.clone()),
+                from_scope: Some(input.scope),
+                from_project_key: project_key.clone(),
+                from_id: Some(old_id.to_string()),
+                from_raw: Some(old_raw),
+                created_at: now,
+            }
+        } else {
+            let previous_raw = if path.is_file() {
+                Some(std::fs::read_to_string(&path)?)
             } else {
-                "create".into()
-            },
-            scope: input.scope,
-            project_key: project_key.clone(),
-            id: input.id.clone(),
-            previous_raw,
-            from_scope: None,
-            from_project_key: None,
-            from_id: None,
-            from_raw: None,
-            created_at: now,
+                None
+            };
+            HistoryRecord {
+                undo_id: undo_id.clone(),
+                kind: if previous_raw.is_some() {
+                    "overwrite".into()
+                } else {
+                    "create".into()
+                },
+                scope: input.scope,
+                project_key: project_key.clone(),
+                id: input.id.clone(),
+                previous_raw,
+                after_raw: Some(formatted.clone()),
+                from_scope: None,
+                from_project_key: None,
+                from_id: None,
+                from_raw: None,
+                created_at: now,
+            }
         };
         self.write_history(&hist)?;
 
-        let formatted = format_entry_markdown(&entry);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         atomic_write(&path, formatted.as_bytes())?;
 
-        if let Some(old_id) = prev_id_renamed {
-            if let Ok(old_path) = self.entry_path(input.scope, project_key.as_deref(), old_id) {
-                let _ = std::fs::remove_file(old_path);
-            }
+        if let Some((_, old_path)) = rename_src_path {
+            let _ = std::fs::remove_file(old_path);
         }
 
         Ok(SaveOutcome {
@@ -717,6 +742,7 @@ impl MemoryStore {
             project_key: pkey.clone(),
             id: id.to_string(),
             previous_raw: Some(raw),
+            after_raw: None,
             from_scope: None,
             from_project_key: None,
             from_id: None,
@@ -800,6 +826,7 @@ impl MemoryStore {
         entry.meta.project_key = dst_key.clone();
         entry.meta.updated_at = crate::util::now_ms();
 
+        let formatted = format_entry_markdown(&entry);
         let undo_id = uuid::Uuid::new_v4().simple().to_string()[..12].to_string();
         let hist = HistoryRecord {
             undo_id: undo_id.clone(),
@@ -808,6 +835,7 @@ impl MemoryStore {
             project_key: dst_key.clone(),
             id: target_id.to_string(),
             previous_raw: None,
+            after_raw: Some(formatted.clone()),
             from_scope: Some(from_scope),
             from_project_key: from_project_key.map(str::to_string),
             from_id: Some(id.to_string()),
@@ -819,7 +847,7 @@ impl MemoryStore {
         if let Some(parent) = dst_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        atomic_write(&dst_path, format_entry_markdown(&entry).as_bytes())?;
+        atomic_write(&dst_path, formatted.as_bytes())?;
         std::fs::remove_file(&src_path)?;
 
         Ok(SaveOutcome {
@@ -842,31 +870,72 @@ impl MemoryStore {
         let target_path = self.entry_path(rec.scope, rec.project_key.as_deref(), &rec.id)?;
         match rec.kind.as_str() {
             "create" => {
-                if target_path.is_file() {
-                    let _ = std::fs::remove_file(&target_path);
+                if !target_path.is_file() {
+                    bail!("目标记忆已不存在，无法撤销创建");
                 }
-            }
-            "overwrite" | "delete" => {
-                if let Some(raw) = &rec.previous_raw {
-                    if let Some(parent) = target_path.parent() {
-                        std::fs::create_dir_all(parent)?;
+                if let Some(expected) = &rec.after_raw {
+                    let actual = std::fs::read_to_string(&target_path)?;
+                    if actual != *expected {
+                        bail!("目标记忆在创建后已被修改，为防数据丢失已取消撤销");
                     }
-                    atomic_write(&target_path, raw.as_bytes())?;
                 }
+                std::fs::remove_file(&target_path)?;
+            }
+            "overwrite" => {
+                let Some(prev_raw) = &rec.previous_raw else {
+                    bail!("缺少覆写前的历史内容，无法撤销");
+                };
+                if !target_path.is_file() {
+                    bail!("目标记忆已不存在，无法撤销覆写");
+                }
+                if let Some(expected) = &rec.after_raw {
+                    let actual = std::fs::read_to_string(&target_path)?;
+                    if actual != *expected {
+                        bail!("目标记忆在修改后又有新改动，为防覆盖已取消撤销");
+                    }
+                }
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                atomic_write(&target_path, prev_raw.as_bytes())?;
+            }
+            "delete" => {
+                let Some(prev_raw) = &rec.previous_raw else {
+                    bail!("缺少删除前的历史内容，无法撤销");
+                };
+                if target_path.exists() {
+                    bail!("目标位置已重新创建同名记忆，为防覆盖已取消撤销");
+                }
+                if let Some(parent) = target_path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                atomic_write(&target_path, prev_raw.as_bytes())?;
             }
             "move" => {
-                if target_path.is_file() {
-                    let _ = std::fs::remove_file(&target_path);
-                }
-                if let (Some(fs), Some(fid), Some(raw)) =
+                let (Some(fs), Some(fid), Some(raw)) =
                     (rec.from_scope, rec.from_id.as_deref(), rec.from_raw.as_deref())
-                {
-                    let orig = self.entry_path(fs, rec.from_project_key.as_deref(), fid)?;
-                    if let Some(parent) = orig.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    atomic_write(&orig, raw.as_bytes())?;
+                else {
+                    bail!("移动历史记录不完整，无法撤销");
+                };
+                if !target_path.is_file() {
+                    bail!("移动后的记忆已不存在，无法撤销");
                 }
+                if let Some(expected) = &rec.after_raw {
+                    let actual = std::fs::read_to_string(&target_path)?;
+                    if actual != *expected {
+                        bail!("移动后的记忆已被修改，为防覆盖已取消撤销");
+                    }
+                }
+                let orig = self.entry_path(fs, rec.from_project_key.as_deref(), fid)?;
+                if orig.exists() {
+                    bail!("原位置已重新创建同名记忆，为防覆盖已取消撤销");
+                }
+                if let Some(parent) = orig.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                // Write origin first so a crash leaves a recoverable copy rather than losing both.
+                atomic_write(&orig, raw.as_bytes())?;
+                std::fs::remove_file(&target_path)?;
             }
             _ => bail!("不支持的历史记录类型"),
         }
@@ -2411,5 +2480,208 @@ mod tests {
         assert_eq!(rebound.key, p_main.key);
         let resolved_moved = store.resolve_project(&moved_repo).unwrap();
         assert_eq!(resolved_moved.key, p_main.key);
+    }
+
+    #[test]
+    fn save_rename_records_move_history_and_undo_restores_old_id() {
+        let tmp = tempdir().unwrap();
+        let store = MemoryStore::new(Some(tmp.path().join("mem")));
+
+        store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "old-id".into(),
+                prev_id: None,
+                title: Some("Old".into()),
+                description: Some("Old desc".into()),
+                mode: Some(MemoryMode::OnDemand),
+                tags: None,
+                content: "original content".into(),
+            })
+            .unwrap();
+
+        let renamed = store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "new-id".into(),
+                prev_id: Some("old-id".into()),
+                title: Some("New".into()),
+                description: Some("New desc".into()),
+                mode: Some(MemoryMode::OnDemand),
+                tags: None,
+                content: "renamed content".into(),
+            })
+            .unwrap();
+
+        assert!(store.get(MemoryScope::Global, None, None, "old-id").is_err());
+        assert_eq!(
+            store.get(MemoryScope::Global, None, None, "new-id").unwrap().content,
+            "renamed content"
+        );
+
+        let rec_raw = std::fs::read_to_string(
+            store.history_dir().join(format!("{}.json", renamed.undo_id)),
+        )
+        .unwrap();
+        assert!(rec_raw.contains("\"kind\":\"move\"") || rec_raw.contains("\"kind\": \"move\""));
+
+        let out = store.undo(&renamed.undo_id).unwrap();
+        assert_eq!(out.action, "move");
+        assert!(store.get(MemoryScope::Global, None, None, "new-id").is_err());
+        assert_eq!(
+            store.get(MemoryScope::Global, None, None, "old-id").unwrap().content,
+            "original content"
+        );
+    }
+
+    #[test]
+    fn undo_rejects_stale_or_conflicting_operations_and_preserves_history() {
+        let tmp = tempdir().unwrap();
+        let store = MemoryStore::new(Some(tmp.path().join("mem")));
+
+        // 1) Create then modify -> undo create rejected, history kept
+        let created = store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "c1".into(),
+                prev_id: None,
+                title: Some("C1".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "v1".into(),
+            })
+            .unwrap();
+        let ov = store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "c1".into(),
+                prev_id: None,
+                title: Some("C1".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "v2".into(),
+            })
+            .unwrap();
+        assert!(store.undo(&created.undo_id).is_err());
+        assert!(store.history_dir().join(format!("{}.json", created.undo_id)).is_file());
+        assert_eq!(store.get(MemoryScope::Global, None, None, "c1").unwrap().content, "v2");
+
+        // 2) Overwrite then overwrite again -> undo earlier overwrite rejected, history kept
+        store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "c1".into(),
+                prev_id: None,
+                title: Some("C1".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "v3".into(),
+            })
+            .unwrap();
+        assert!(store.undo(&ov.undo_id).is_err());
+        assert!(store.history_dir().join(format!("{}.json", ov.undo_id)).is_file());
+        assert_eq!(store.get(MemoryScope::Global, None, None, "c1").unwrap().content, "v3");
+
+        // 3) Delete then recreate same id -> undo delete rejected, history kept
+        let del = store.delete(MemoryScope::Global, None, None, "c1").unwrap();
+        store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "c1".into(),
+                prev_id: None,
+                title: Some("C1".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "recreated".into(),
+            })
+            .unwrap();
+        assert!(store.undo(&del.undo_id).is_err());
+        assert!(store.history_dir().join(format!("{}.json", del.undo_id)).is_file());
+        assert_eq!(store.get(MemoryScope::Global, None, None, "c1").unwrap().content, "recreated");
+
+        // 4) Move then modify destination -> undo rejected; restore destination and recreate origin -> undo rejected
+        let mv = store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "c1-moved".into(),
+                prev_id: Some("c1".into()),
+                title: Some("C1".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "moved-v1".into(),
+            })
+            .unwrap();
+        store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "c1-moved".into(),
+                prev_id: None,
+                title: Some("C1".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "moved-v2".into(),
+            })
+            .unwrap();
+        assert!(store.undo(&mv.undo_id).is_err());
+        assert!(store.history_dir().join(format!("{}.json", mv.undo_id)).is_file());
+
+        // Also test origin conflict independently
+        let mv2 = store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "dst2".into(),
+                prev_id: Some("c1-moved".into()),
+                title: Some("C1".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "moved-v2".into(),
+            })
+            .unwrap();
+        store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "c1-moved".into(),
+                prev_id: None,
+                title: Some("Conflict".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "conflict-at-origin".into(),
+            })
+            .unwrap();
+        assert!(store.undo(&mv2.undo_id).is_err());
+        assert!(store.history_dir().join(format!("{}.json", mv2.undo_id)).is_file());
+        assert_eq!(store.get(MemoryScope::Global, None, None, "dst2").unwrap().content, "moved-v2");
+        assert_eq!(
+            store.get(MemoryScope::Global, None, None, "c1-moved").unwrap().content,
+            "conflict-at-origin"
+        );
     }
 }

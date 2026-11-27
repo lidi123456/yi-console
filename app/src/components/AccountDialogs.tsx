@@ -2,6 +2,7 @@
 // the API key drawer, import and export. Each tool gets its own options and fields (`TOOL_SPEC`).
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { getT, trErr, useLang } from '../i18n';
+import { isUnknownMethod } from '../rpcError';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
 import { useBack } from '../back';
@@ -773,7 +774,7 @@ export function AccountDrawer({
         cfg = await rpc<ApiKeyConfig>(hostId, 'tools.accounts.reveal', { tool, accountId: acc.id });
       } catch (e) {
         // Older remote daemons lack tools.accounts.reveal: fall back to tools.accounts.export
-        if (String((e as Error)?.message ?? e).includes('未知方法')) {
+        if (isUnknownMethod(e)) {
           const bundle = await rpc<{ account?: { apiConfig?: ApiKeyConfig | null } }>(hostId, 'tools.accounts.export', {
             tool,
             accountId: acc.id,

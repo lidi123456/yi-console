@@ -5,8 +5,202 @@ use anyhow::{anyhow, bail, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 use std::path::Path;
+use std::str::FromStr;
 use std::sync::Mutex;
+
+/// Disposition of an incoming trigger event recorded in `trigger_events`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EventDisposition {
+    Filtered,
+    Held,
+    Observed,
+    #[default]
+    Queued,
+    Delivered,
+    Attached,
+    Ignored,
+    Spawned,
+}
+
+impl EventDisposition {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Filtered => "filtered",
+            Self::Held => "held",
+            Self::Observed => "observed",
+            Self::Queued => "queued",
+            Self::Delivered => "delivered",
+            Self::Attached => "attached",
+            Self::Ignored => "ignored",
+            Self::Spawned => "spawned",
+        }
+    }
+}
+
+impl fmt::Display for EventDisposition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for EventDisposition {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "filtered" => Ok(Self::Filtered),
+            "held" => Ok(Self::Held),
+            "observed" => Ok(Self::Observed),
+            "queued" => Ok(Self::Queued),
+            "delivered" => Ok(Self::Delivered),
+            "attached" => Ok(Self::Attached),
+            "ignored" => Ok(Self::Ignored),
+            "spawned" => Ok(Self::Spawned),
+            _ => bail!("无效的事件状态: {s}"),
+        }
+    }
+}
+
+/// Lifecycle state of a Bot task persisted in `tasks`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TaskState {
+    #[default]
+    Queued,
+    Working,
+    NeedsYou,
+    Reviewing,
+    Ready,
+    Failed,
+    Done,
+    Stopped,
+}
+
+impl TaskState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Working => "working",
+            Self::NeedsYou => "needsYou",
+            Self::Reviewing => "reviewing",
+            Self::Ready => "ready",
+            Self::Failed => "failed",
+            Self::Done => "done",
+            Self::Stopped => "stopped",
+        }
+    }
+
+    pub const fn is_active(self) -> bool {
+        match self {
+            Self::Queued | Self::Working | Self::NeedsYou | Self::Reviewing => true,
+            Self::Ready | Self::Failed | Self::Done | Self::Stopped => false,
+        }
+    }
+
+    pub const fn is_in_flight(self) -> bool {
+        match self {
+            Self::Working | Self::NeedsYou | Self::Reviewing => true,
+            Self::Queued | Self::Ready | Self::Failed | Self::Done | Self::Stopped => false,
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Done | Self::Failed | Self::Stopped => true,
+            Self::Queued | Self::Working | Self::NeedsYou | Self::Reviewing | Self::Ready => false,
+        }
+    }
+
+    pub const fn can_reopen(self) -> bool {
+        match self {
+            Self::Ready | Self::NeedsYou | Self::Reviewing => true,
+            Self::Queued | Self::Working | Self::Failed | Self::Done | Self::Stopped => false,
+        }
+    }
+
+    pub const fn can_bot_close(self) -> bool {
+        match self {
+            Self::Working | Self::NeedsYou | Self::Reviewing | Self::Ready => true,
+            Self::Queued | Self::Failed | Self::Done | Self::Stopped => false,
+        }
+    }
+
+    pub const fn accepts_messages(self) -> bool {
+        match self {
+            Self::Queued | Self::Working | Self::NeedsYou | Self::Reviewing | Self::Ready => true,
+            Self::Failed | Self::Done | Self::Stopped => false,
+        }
+    }
+}
+
+impl fmt::Display for TaskState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskState {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "queued" => Ok(Self::Queued),
+            "working" => Ok(Self::Working),
+            "needsYou" => Ok(Self::NeedsYou),
+            "reviewing" => Ok(Self::Reviewing),
+            "ready" => Ok(Self::Ready),
+            "failed" => Ok(Self::Failed),
+            "done" => Ok(Self::Done),
+            "stopped" => Ok(Self::Stopped),
+            _ => bail!("无效的任务状态: {s}"),
+        }
+    }
+}
+
+/// Decision state of a drafted outgoing approval in `approvals`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ApprovalState {
+    #[default]
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+}
+
+impl ApprovalState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Approved => "approved",
+            Self::Rejected => "rejected",
+            Self::Expired => "expired",
+        }
+    }
+}
+
+impl fmt::Display for ApprovalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ApprovalState {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "approved" => Ok(Self::Approved),
+            "rejected" => Ok(Self::Rejected),
+            "expired" => Ok(Self::Expired),
+            _ => bail!("无效的审批状态: {s}"),
+        }
+    }
+}
 
 pub struct Store {
     db: Mutex<Connection>,
@@ -102,8 +296,8 @@ pub struct EventRow {
     #[serde(default)]
     pub meta: Value,
     pub at: i64,
-    /// filtered / observed / queued / delivered / attached / ignored / spawned
-    pub disposition: String,
+    /// filtered / held / observed / queued / delivered / attached / ignored / spawned
+    pub disposition: EventDisposition,
     #[serde(default)]
     pub task_id: Option<String>,
     /// Why it was filtered / ignored, or what observe mode would have done
@@ -119,8 +313,8 @@ pub struct TaskRow {
     pub host: String,
     #[serde(default)]
     pub session_id: Option<String>,
-    /// queued / working / needsYou / ready / failed / done / stopped
-    pub state: String,
+    /// queued / working / needsYou / reviewing / ready / failed / done / stopped
+    pub state: TaskState,
     pub title: String,
     #[serde(default)]
     pub event_ids: Vec<String>,
@@ -160,7 +354,7 @@ pub struct TaskRow {
 
 impl TaskRow {
     pub fn active(&self) -> bool {
-        matches!(self.state.as_str(), "queued" | "working" | "needsYou" | "reviewing")
+        self.state.is_active()
     }
 
     /// A `kind: connector` task (`spawn_task`): builds a Yi Console connector in a scratch directory
@@ -248,7 +442,7 @@ pub struct ApprovalRow {
     /// reply / tool
     pub kind: String,
     /// pending / approved / rejected / expired
-    pub state: String,
+    pub state: ApprovalState,
     pub instance_id: String,
     /// reply: the event answered, its conversation and message
     #[serde(default)]
@@ -330,7 +524,11 @@ impl Store {
              CREATE TABLE IF NOT EXISTS bot_memories (
                  id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
                  content TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'bot', updated_at INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS bot_memories_bot ON bot_memories (bot_id, scope);",
+             CREATE INDEX IF NOT EXISTS bot_memories_bot ON bot_memories (bot_id, scope);
+             CREATE TABLE IF NOT EXISTS bot_inbox (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, created_at INTEGER NOT NULL,
+                 data TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS bot_inbox_bot ON bot_inbox (bot_id, id);",
         )?;
         Ok(Store { db: Mutex::new(db) })
     }
@@ -394,6 +592,7 @@ impl Store {
             "DELETE FROM routine_runs WHERE bot_id = ?1",
             "DELETE FROM approvals WHERE bot_id = ?1",
             "DELETE FROM outbox WHERE state = 'pending' AND json_extract(data, '$.botId') = ?1",
+            "DELETE FROM bot_inbox WHERE bot_id = ?1",
             // The engine's own counters (tokens) live next to plugin kv
             "DELETE FROM plugin_kv WHERE instance_id = 'bot:' || ?1",
         ] {
@@ -507,7 +706,7 @@ impl Store {
         let n = self.db.lock().unwrap().execute(
             "INSERT OR IGNORE INTO trigger_events (id, instance_id, bot_id, key, at, disposition, task_id, data)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![e.id, e.instance_id, e.bot_id, e.key, e.at, e.disposition, e.task_id, serde_json::to_string(e)?],
+            params![e.id, e.instance_id, e.bot_id, e.key, e.at, e.disposition.as_str(), e.task_id, serde_json::to_string(e)?],
         )?;
         Ok(n > 0)
     }
@@ -528,13 +727,15 @@ impl Store {
     }
 
     /// Newest first; `before` pages back by time, `disposition` keeps only that kind
-    pub fn events(&self, bot_id: &str, before: Option<i64>, limit: usize, disposition: Option<&str>) -> Result<Vec<EventRow>> {
+    pub fn events(&self, bot_id: &str, before: Option<i64>, limit: usize, disposition: Option<EventDisposition>) -> Result<Vec<EventRow>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(
             "SELECT data FROM trigger_events WHERE bot_id = ?1 AND at < ?2 AND (?4 IS NULL OR disposition = ?4)
              ORDER BY at DESC LIMIT ?3",
         )?;
-        let rows = st.query_map(params![bot_id, before.unwrap_or(i64::MAX), limit as i64, disposition], |r| r.get::<_, String>(0))?;
+        let rows = st.query_map(params![bot_id, before.unwrap_or(i64::MAX), limit as i64, disposition.map(EventDisposition::as_str)], |r| {
+            r.get::<_, String>(0)
+        })?;
         let mut out = vec![];
         for r in rows {
             if let Ok(e) = serde_json::from_str(&r?) {
@@ -548,6 +749,48 @@ impl Store {
 
     pub fn save_task(&self, t: &TaskRow) -> Result<()> {
         put_task(&self.db.lock().unwrap(), t)
+    }
+
+    /// Atomically load, mutate, and persist a `TaskRow` inside a single SQLite transaction.
+    /// Returning `Ok(None)` skips writing and leaves the row untouched.
+    pub fn update_task<R>(&self, id: &str, f: impl FnOnce(&mut TaskRow) -> Result<Option<R>>) -> Result<Option<R>> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let data: String = tx
+            .query_row("SELECT data FROM tasks WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow!("任务不存在: {id}"))?;
+        let mut t: TaskRow = serde_json::from_str(&data)?;
+        let out = f(&mut t)?;
+        if out.is_some() {
+            put_task(&tx, &t)?;
+            tx.commit()?;
+        }
+        Ok(out)
+    }
+
+    /// Atomically mark an event as attached and append its thread/id onto the target `TaskRow` in one transaction.
+    pub fn attach_event_to_task(&self, event: &EventRow, task_id: &str) -> Result<TaskRow> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let data: String = tx
+            .query_row("SELECT data FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow!("任务不存在: {task_id}"))?;
+        let mut t: TaskRow = serde_json::from_str(&data)?;
+        if t.bot_id != event.bot_id {
+            bail!("任务不存在");
+        }
+        put_event(&tx, event)?;
+        if !t.threads.contains(&event.thread) {
+            t.threads.push(event.thread.clone());
+        }
+        if !t.event_ids.contains(&event.id) {
+            t.event_ids.push(event.id.clone());
+        }
+        put_task(&tx, &t)?;
+        tx.commit()?;
+        Ok(t)
     }
 
     /// A new task, the events it takes and its acknowledgement in one transaction: a crash can't leave a task whose
@@ -806,7 +1049,7 @@ impl Store {
     pub fn save_approval(&self, a: &ApprovalRow) -> Result<()> {
         self.db.lock().unwrap().execute(
             "INSERT OR REPLACE INTO approvals (id, bot_id, state, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![a.id, a.bot_id, a.state, a.created_at, serde_json::to_string(a)?],
+            params![a.id, a.bot_id, a.state.as_str(), a.created_at, serde_json::to_string(a)?],
         )?;
         Ok(())
     }
@@ -821,13 +1064,13 @@ impl Store {
     }
 
     /// Newest first; filtered by Bot and state when given
-    pub fn approvals(&self, bot_id: Option<&str>, state: Option<&str>, limit: usize) -> Result<Vec<ApprovalRow>> {
+    pub fn approvals(&self, bot_id: Option<&str>, state: Option<ApprovalState>, limit: usize) -> Result<Vec<ApprovalRow>> {
         let db = self.db.lock().unwrap();
         let mut st = db.prepare(
             "SELECT data FROM approvals WHERE (?1 IS NULL OR bot_id = ?1) AND (?2 IS NULL OR state = ?2)
              ORDER BY created_at DESC LIMIT ?3",
         )?;
-        let rows = st.query_map(params![bot_id, state, limit as i64], |r| r.get::<_, String>(0))?;
+        let rows = st.query_map(params![bot_id, state.map(ApprovalState::as_str), limit as i64], |r| r.get::<_, String>(0))?;
         Ok(rows.filter_map(|r| r.ok().and_then(|d| serde_json::from_str(&d).ok())).collect())
     }
 
@@ -995,13 +1238,132 @@ impl Store {
             .execute("DELETE FROM bot_memories WHERE id = ?1 AND bot_id = ?2", params![id, bot_id])?;
         Ok(n > 0)
     }
+
+    // ---------- approvals atomic claim ----------
+
+    /// Atomically claim a pending approval row (`next_state` is `Approved`, `Rejected`, or `Expired`).
+    /// Returns `Ok(None)` when already handled; otherwise returns `(updated_row, edited_reply, original_text)`.
+    pub fn claim_approval(
+        &self,
+        id: &str,
+        next_state: ApprovalState,
+        decided_at: i64,
+        edited_reply_text: Option<&str>,
+    ) -> Result<Option<(ApprovalRow, bool, String)>> {
+        if next_state == ApprovalState::Pending {
+            bail!("Invalid approval transition back to pending");
+        }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let data: String = tx
+            .query_row("SELECT data FROM approvals WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| anyhow!("找不到这条待批准的操作"))?;
+        let mut ap: ApprovalRow = serde_json::from_str(&data)?;
+        if ap.state != ApprovalState::Pending {
+            return Ok(None);
+        }
+        let original = ap.text.clone();
+        let mut edited = false;
+        if next_state == ApprovalState::Approved && ap.kind == "reply" {
+            if let Some(t) = edited_reply_text.map(str::trim).filter(|t| !t.is_empty() && *t != ap.text.trim()) {
+                ap.original_text = Some(original.clone());
+                ap.text = t.to_string();
+                edited = true;
+            }
+        }
+        ap.state = next_state;
+        ap.decided_at = Some(decided_at);
+        let n = tx.execute(
+            "UPDATE approvals SET state = ?2, data = ?3 WHERE id = ?1 AND state = 'pending'",
+            params![id, ap.state.as_str(), serde_json::to_string(&ap)?],
+        )?;
+        tx.commit()?;
+        Ok((n == 1).then_some((ap, edited, original)))
+    }
+
+    pub fn expire_approval(&self, id: &str, now: i64) -> Result<Option<ApprovalRow>> {
+        Ok(self.claim_approval(id, ApprovalState::Expired, now, None)?.map(|(ap, _, _)| ap))
+    }
+
+    // ---------- persisted bot inbox ----------
+
+    pub fn add_inbox(&self, bot_id: &str, now: i64, data: &str) -> Result<i64> {
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "INSERT INTO bot_inbox (bot_id, created_at, data) VALUES (?1, ?2, ?3)",
+            params![bot_id, now, data],
+        )?;
+        Ok(db.last_insert_rowid())
+    }
+
+    /// Insert a trigger event and optionally enqueue its Bot inbox item in one transaction.
+    pub fn add_event_with_inbox(&self, e: &EventRow, inbox_data: Option<&str>, now: i64) -> Result<(bool, Option<i64>)> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO trigger_events (id, instance_id, bot_id, key, at, disposition, task_id, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![e.id, e.instance_id, e.bot_id, e.key, e.at, e.disposition.as_str(), e.task_id, serde_json::to_string(e)?],
+        )?;
+        if n == 0 {
+            tx.commit()?;
+            return Ok((false, None));
+        }
+        let inbox_id = if let Some(data) = inbox_data {
+            tx.execute(
+                "INSERT INTO bot_inbox (bot_id, created_at, data) VALUES (?1, ?2, ?3)",
+                params![e.bot_id, now, data],
+            )?;
+            Some(tx.last_insert_rowid())
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok((true, inbox_id))
+    }
+
+    pub fn update_event_with_inbox(&self, e: &EventRow, inbox_data: &str, now: i64) -> Result<i64> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        put_event(&tx, e)?;
+        tx.execute(
+            "INSERT INTO bot_inbox (bot_id, created_at, data) VALUES (?1, ?2, ?3)",
+            params![e.bot_id, now, inbox_data],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn load_inbox(&self) -> Result<Vec<(i64, String, String)>> {
+        let db = self.db.lock().unwrap();
+        let mut st = db.prepare("SELECT id, bot_id, data FROM bot_inbox ORDER BY id ASC")?;
+        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn delete_inbox(&self, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        for &id in ids {
+            if id > 0 {
+                tx.execute("DELETE FROM bot_inbox WHERE id = ?1", params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn put_task(db: &Connection, t: &TaskRow) -> Result<()> {
     db.execute(
         "INSERT INTO tasks (id, bot_id, state, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(id) DO UPDATE SET state = excluded.state, data = excluded.data",
-        params![t.id, t.bot_id, t.state, t.created_at, serde_json::to_string(t)?],
+        params![t.id, t.bot_id, t.state.as_str(), t.created_at, serde_json::to_string(t)?],
     )?;
     Ok(())
 }
@@ -1009,7 +1371,7 @@ fn put_task(db: &Connection, t: &TaskRow) -> Result<()> {
 fn put_event(db: &Connection, e: &EventRow) -> Result<()> {
     db.execute(
         "UPDATE trigger_events SET disposition = ?2, task_id = ?3, data = ?4 WHERE id = ?1",
-        params![e.id, e.disposition, e.task_id, serde_json::to_string(e)?],
+        params![e.id, e.disposition.as_str(), e.task_id, serde_json::to_string(e)?],
     )?;
     Ok(())
 }
@@ -1045,18 +1407,18 @@ mod tests {
         assert_eq!(s.add_prompt("b1", 1, &Default::default(), &[], "ai", 2).unwrap(), 2);
         assert_eq!(s.prompts("b1").unwrap()[0].origin, "ai");
 
-        let e = EventRow { id: "e1".into(), instance_id: "i".into(), bot_id: "b1".into(), key: "k".into(), at: 5, disposition: "queued".into(), ..Default::default() };
+        let e = EventRow { id: "e1".into(), instance_id: "i".into(), bot_id: "b1".into(), key: "k".into(), at: 5, disposition: EventDisposition::Queued, ..Default::default() };
         assert!(s.add_event(&e).unwrap());
         // Same source key for the same Bot is a duplicate
         assert!(!s.add_event(&EventRow { id: "e2".into(), ..e.clone() }).unwrap());
         assert_eq!(s.events("b1", None, 10, None).unwrap().len(), 1);
-        assert_eq!(s.events("b1", None, 10, Some("queued")).unwrap().len(), 1);
-        assert!(s.events("b1", None, 10, Some("ignored")).unwrap().is_empty());
+        assert_eq!(s.events("b1", None, 10, Some(EventDisposition::Queued)).unwrap().len(), 1);
+        assert!(s.events("b1", None, 10, Some(EventDisposition::Ignored)).unwrap().is_empty());
 
-        let t = TaskRow { id: "t1".into(), bot_id: "b1".into(), state: "working".into(), created_at: 10, ..Default::default() };
+        let t = TaskRow { id: "t1".into(), bot_id: "b1".into(), state: TaskState::Working, created_at: 10, ..Default::default() };
         s.save_task(&t).unwrap();
         assert_eq!(s.active_tasks().unwrap().len(), 1);
-        s.save_task(&TaskRow { state: "done".into(), ..t }).unwrap();
+        s.save_task(&TaskRow { state: TaskState::Done, ..t }).unwrap();
         assert!(s.active_tasks().unwrap().is_empty());
         assert_eq!(s.tasks_since("b1", 0).unwrap(), 1);
         let (ev, ts) = s.activity_since("b1", 0).unwrap();
@@ -1141,7 +1503,7 @@ mod tests {
         assert_eq!(list[0].sections.role, "helper");
 
         // Active tasks include `reviewing`
-        let rt = TaskRow { id: "tr1".into(), bot_id: "b1".into(), state: "reviewing".into(), created_at: 1, ..Default::default() };
+        let rt = TaskRow { id: "tr1".into(), bot_id: "b1".into(), state: TaskState::Reviewing, created_at: 1, ..Default::default() };
         assert!(rt.active());
         s.save_task(&rt).unwrap();
         assert_eq!(s.active_tasks().unwrap().len(), 1);
@@ -1152,15 +1514,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(&d.path().join("bots.db")).unwrap();
         s.save_bot(&bot("b1"), 1).unwrap();
-        let e = EventRow { id: "e1".into(), instance_id: "i".into(), bot_id: "b1".into(), key: "k".into(), at: 5, disposition: "queued".into(), ..Default::default() };
+        let e = EventRow { id: "e1".into(), instance_id: "i".into(), bot_id: "b1".into(), key: "k".into(), at: 5, disposition: EventDisposition::Queued, ..Default::default() };
         s.add_event(&e).unwrap();
-        let t = TaskRow { id: "t1".into(), bot_id: "b1".into(), state: "queued".into(), created_at: 10, ..Default::default() };
-        let spawned = EventRow { disposition: "spawned".into(), task_id: Some("t1".into()), ..e.clone() };
+        let t = TaskRow { id: "t1".into(), bot_id: "b1".into(), state: TaskState::Queued, created_at: 10, ..Default::default() };
+        let spawned = EventRow { disposition: EventDisposition::Spawned, task_id: Some("t1".into()), ..e.clone() };
         let ack = OutboxRow { key: "ack:t1".into(), instance_id: "i".into(), kind: "reply".into(), text: "on it".into(), state: "pending".into(), next_at: 10, created_at: 10, ..Default::default() };
         s.spawn(&t, &[spawned], Some(&ack)).unwrap();
-        assert_eq!(s.task("t1").unwrap().state, "queued");
+        assert_eq!(s.task("t1").unwrap().state, TaskState::Queued);
         let e = s.event("e1").unwrap();
-        assert_eq!((e.disposition.as_str(), e.task_id.as_deref()), ("spawned", Some("t1")));
+        assert_eq!((e.disposition, e.task_id.as_deref()), (EventDisposition::Spawned, Some("t1")));
         assert_eq!(s.outbox_due(10).unwrap().len(), 1);
 
         // A failing write rolls the whole spawn back
@@ -1169,5 +1531,226 @@ mod tests {
         let ack2 = OutboxRow { key: "ack:t2".into(), ..ack };
         assert!(s.spawn(&t2, &[], Some(&ack2)).is_err());
         assert!(s.task("t2").is_err());
+    }
+
+    #[test]
+    fn bot_inbox_roundtrip_and_atomic_event_insert() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("bots.db")).unwrap();
+        s.save_bot(&bot("b1"), 1).unwrap();
+
+        let e1 = EventRow {
+            id: "ev1".into(),
+            instance_id: "inst1".into(),
+            bot_id: "b1".into(),
+            key: "k1".into(),
+            at: 10,
+            disposition: EventDisposition::Queued,
+            ..Default::default()
+        };
+        let (ins, row_id) = s.add_event_with_inbox(&e1, Some("{\"text\":\"hello\"}"), 10).unwrap();
+        assert!(ins);
+        let id1 = row_id.unwrap();
+
+        // Duplicate event key neither inserts a trigger event nor duplicates bot_inbox
+        let (ins2, row_id2) = s.add_event_with_inbox(&EventRow { id: "ev1b".into(), ..e1.clone() }, Some("{\"text\":\"dup\"}"), 11).unwrap();
+        assert!(!ins2);
+        assert!(row_id2.is_none());
+        assert_eq!(s.load_inbox().unwrap().len(), 1);
+
+        // Held event released later transitions event & inserts inbox atomically
+        let mut held = EventRow { id: "ev2".into(), key: "k2".into(), disposition: EventDisposition::Held, ..e1.clone() };
+        assert_eq!(s.add_event_with_inbox(&held, None, 12).unwrap(), (true, None));
+        held.disposition = EventDisposition::Queued;
+        let id2 = s.update_event_with_inbox(&held, "{\"text\":\"released\"}", 13).unwrap();
+        assert_eq!(s.event("ev2").unwrap().disposition, EventDisposition::Queued);
+
+        let rows = s.load_inbox().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].0, id1);
+        assert_eq!(rows[1].0, id2);
+
+        s.delete_inbox(&[id1]).unwrap();
+        assert_eq!(s.load_inbox().unwrap().len(), 1);
+        s.delete_bot("b1").unwrap();
+        assert!(s.load_inbox().unwrap().is_empty());
+    }
+
+    #[test]
+    fn claim_approval_is_single_winner_and_preserves_edit() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("bots.db")).unwrap();
+        s.save_bot(&bot("b1"), 1).unwrap();
+
+        let ap = ApprovalRow {
+            id: "ap1".into(),
+            bot_id: "b1".into(),
+            kind: "reply".into(),
+            state: ApprovalState::Pending,
+            instance_id: "i1".into(),
+            text: "draft reply".into(),
+            created_at: 1,
+            ..Default::default()
+        };
+        s.save_approval(&ap).unwrap();
+
+        let win = s.claim_approval("ap1", ApprovalState::Approved, 50, Some("edited reply")).unwrap().unwrap();
+        assert_eq!(win.0.state, ApprovalState::Approved);
+        assert_eq!(win.0.text, "edited reply");
+        assert_eq!(win.0.original_text.as_deref(), Some("draft reply"));
+        assert!(win.1);
+        assert_eq!(win.2, "draft reply");
+
+        // Second claim and late expiration both lose cleanly
+        assert!(s.claim_approval("ap1", ApprovalState::Approved, 60, None).unwrap().is_none());
+        assert!(s.claim_approval("ap1", ApprovalState::Rejected, 60, None).unwrap().is_none());
+        assert!(s.expire_approval("ap1", 70).unwrap().is_none());
+        assert!(s.claim_approval("ap1", ApprovalState::Pending, 80, None).is_err());
+    }
+
+    #[test]
+    fn state_enums_roundtrip_legacy_json_and_task_predicates() {
+        let dispositions = [
+            (EventDisposition::Filtered, "filtered"),
+            (EventDisposition::Held, "held"),
+            (EventDisposition::Observed, "observed"),
+            (EventDisposition::Queued, "queued"),
+            (EventDisposition::Delivered, "delivered"),
+            (EventDisposition::Attached, "attached"),
+            (EventDisposition::Ignored, "ignored"),
+            (EventDisposition::Spawned, "spawned"),
+        ];
+        for (variant, wire) in dispositions {
+            assert_eq!(variant.as_str(), wire);
+            assert_eq!(variant.to_string(), wire);
+            assert_eq!(wire.parse::<EventDisposition>().unwrap(), variant);
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            assert_eq!(serde_json::from_str::<EventDisposition>(&encoded).unwrap(), variant);
+        }
+        assert!("bogus".parse::<EventDisposition>().is_err());
+
+        let states = [
+            (TaskState::Queued, "queued", true, false, false, false, false, true),
+            (TaskState::Working, "working", true, true, false, false, true, true),
+            (TaskState::NeedsYou, "needsYou", true, true, false, true, true, true),
+            (TaskState::Reviewing, "reviewing", true, true, false, true, true, true),
+            (TaskState::Ready, "ready", false, false, false, true, true, true),
+            (TaskState::Failed, "failed", false, false, true, false, false, false),
+            (TaskState::Done, "done", false, false, true, false, false, false),
+            (TaskState::Stopped, "stopped", false, false, true, false, false, false),
+        ];
+        for (variant, wire, active, in_flight, terminal, reopen, bot_close, accepts) in states {
+            assert_eq!(variant.as_str(), wire);
+            assert_eq!(variant.to_string(), wire);
+            assert_eq!(wire.parse::<TaskState>().unwrap(), variant);
+            assert_eq!(variant.is_active(), active);
+            assert_eq!(variant.is_in_flight(), in_flight);
+            assert_eq!(variant.is_terminal(), terminal);
+            assert_eq!(variant.can_reopen(), reopen);
+            assert_eq!(variant.can_bot_close(), bot_close);
+            assert_eq!(variant.accepts_messages(), accepts);
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            assert_eq!(serde_json::from_str::<TaskState>(&encoded).unwrap(), variant);
+        }
+        assert!("unknown".parse::<TaskState>().is_err());
+
+        let approvals = [
+            (ApprovalState::Pending, "pending"),
+            (ApprovalState::Approved, "approved"),
+            (ApprovalState::Rejected, "rejected"),
+            (ApprovalState::Expired, "expired"),
+        ];
+        for (variant, wire) in approvals {
+            assert_eq!(variant.as_str(), wire);
+            assert_eq!(variant.to_string(), wire);
+            assert_eq!(wire.parse::<ApprovalState>().unwrap(), variant);
+            let encoded = serde_json::to_string(&variant).unwrap();
+            assert_eq!(encoded, format!("\"{wire}\""));
+            assert_eq!(serde_json::from_str::<ApprovalState>(&encoded).unwrap(), variant);
+        }
+        assert!("other".parse::<ApprovalState>().is_err());
+
+        // Legacy JSON produced when these fields were plain strings still deserializes identically
+        let legacy_task: TaskRow = serde_json::from_value(json!({
+            "id": "t-leg",
+            "botId": "b1",
+            "host": "local",
+            "state": "needsYou",
+            "title": "Legacy",
+            "createdAt": 1
+        }))
+        .unwrap();
+        assert_eq!(legacy_task.state, TaskState::NeedsYou);
+        assert!(legacy_task.active());
+    }
+
+    #[test]
+    fn update_task_and_attach_event_are_atomic() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("bots.db")).unwrap();
+        s.save_bot(&bot("b1"), 1).unwrap();
+        s.save_task(&TaskRow { id: "t1".into(), bot_id: "b1".into(), state: TaskState::Working, created_at: 10, ..Default::default() })
+            .unwrap();
+
+        // Missing task returns error
+        assert!(s.update_task("missing", |_| Ok(Some(()))).is_err());
+
+        // Returning Ok(None) skips write
+        let skipped = s
+            .update_task("t1", |t| {
+                t.hold = true;
+                Ok(None::<()>)
+            })
+            .unwrap();
+        assert!(skipped.is_none());
+        assert!(!s.task("t1").unwrap().hold);
+
+        // Returning Ok(Some(_)) persists transactionally
+        let next = s
+            .update_task("t1", |t| {
+                t.state = TaskState::NeedsYou;
+                t.hold = true;
+                Ok(Some(t.state))
+            })
+            .unwrap();
+        assert_eq!(next, Some(TaskState::NeedsYou));
+        let loaded = s.task("t1").unwrap();
+        assert_eq!(loaded.state, TaskState::NeedsYou);
+        assert!(loaded.hold);
+
+        // attach_event_to_task updates trigger_events + tasks together and rolls back on mismatch
+        let mut ev = EventRow {
+            id: "ev1".into(),
+            instance_id: "inst".into(),
+            bot_id: "b1".into(),
+            key: "k1".into(),
+            thread: "th1".into(),
+            at: 20,
+            disposition: EventDisposition::Queued,
+            ..Default::default()
+        };
+        s.add_event(&ev).unwrap();
+        ev.disposition = EventDisposition::Attached;
+        ev.task_id = Some("t1".into());
+        let updated = s.attach_event_to_task(&ev, "t1").unwrap();
+        assert_eq!(updated.threads, vec!["th1".to_string()]);
+        assert_eq!(updated.event_ids, vec!["ev1".to_string()]);
+        assert_eq!(s.event("ev1").unwrap().disposition, EventDisposition::Attached);
+
+        // Mismatched bot_id or missing task fails without overwriting the event
+        let mut bad_ev = EventRow {
+            id: "ev2".into(),
+            bot_id: "b2".into(),
+            key: "k2".into(),
+            disposition: EventDisposition::Queued,
+            ..ev.clone()
+        };
+        s.add_event(&bad_ev).unwrap();
+        bad_ev.disposition = EventDisposition::Attached;
+        assert!(s.attach_event_to_task(&bad_ev, "t1").is_err());
+        assert!(s.attach_event_to_task(&bad_ev, "no-such-task").is_err());
+        assert_eq!(s.event("ev2").unwrap().disposition, EventDisposition::Queued);
     }
 }

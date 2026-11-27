@@ -1,5 +1,6 @@
 // Channel between the frontend and ClientHub: invoke/events in Tauri, yi-web's WebSocket in the browser.
 import { getT } from './i18n';
+import { makeRpcError } from './rpcError';
 
 const t = getT('transport');
 
@@ -78,7 +79,7 @@ function connectWeb(): Promise<void> {
       const p = pending.get(d.id);
       if (!p) return;
       pending.delete(d.id);
-      if (d.error) p.rej(new Error(d.error));
+      if (d.error) p.rej(makeRpcError(d.error, typeof d.errorCode === 'number' ? d.errorCode : undefined));
       else p.res(d.result);
     };
   });
@@ -97,7 +98,7 @@ export async function hubCall<T = any>(cmd: string, args: Record<string, unknown
     try {
       return await invoke<T>('hub_call', { cmd, args });
     } catch (e) {
-      throw new Error(typeof e === 'string' ? e : (e as Error)?.message ?? String(e));
+      throw makeRpcError(e);
     }
   }
   await connectWeb();

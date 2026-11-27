@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getT, trErr, useLang } from '../i18n';
+import { isUnknownMethod } from '../rpcError';
 import { errorToast, setHostTools, setToolJob, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import { TOOL_LABEL, supportsAccountsTool, type ToolInfo, type ToolJob, type ToolLatest } from '../types';
@@ -48,7 +49,7 @@ export function HostTools({ hostId, tools }: { hostId: string; tools: ToolInfo[]
       if (r.info) setHostTools(hostId, r.info);
       for (const [k, j] of Object.entries(r.jobs ?? {})) setToolJob(hostId, k, j);
     } catch (e) {
-      if (/未知方法|Unknown method/.test(String((e as Error).message ?? e))) setLatest(null);
+      if (isUnknownMethod(e)) setLatest(null);
       else errorToast(e);
     } finally {
       setChecking(false);

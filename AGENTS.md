@@ -5,8 +5,8 @@ See [README.md](README.md) for an overview and usage. This file has the project 
 ## Map
 
 - `crates/proto`: the single source of truth for the protocol. To add a method, first add a constant in `methods`, then extend the dispatch in `crates/yi-agentd/src/server.rs`; the frontend types in `app/src/types.ts` are kept in sync by hand.
-- `crates/yi-agentd/src/hub.rs`: the session state machine. Every event goes through `emit()` to be numbered, persisted and broadcast; adapters must not write to the database directly.
-- `crates/yi-agentd/src/adapters/`: one file per tool, all implementing `AdapterCmd` input and `Emitter` output. The ACP tools (Cursor / Kiro / Qoder / CodeBuddy / Antigravity) share `acp.rs`. Adding a tool: [docs/adding-a-tool.en.md](docs/adding-a-tool.en.md).
+- `crates/yi-agentd/src/hub/`: the session state machine (`mod.rs`, `deliver.rs`, `emit.rs`, `worktree.rs`, `models.rs`, `failover.rs`, `terminal.rs`). Every event goes through `emit()` to be numbered, persisted and broadcast; adapters must not write to the database directly.
+- `crates/yi-agentd/src/adapters/`: one file per tool, all implementing `AdapterCmd` input and `Emitter` output. The ACP tools (Cursor / Kiro / Qoder / CodeBuddy / Antigravity) share `adapters/acp/` (`State` in `mod.rs`, per-tool `AgyState` / `CursorState` / `QoderState` / `KiroState` in `antigravity.rs` / `cursor.rs` / `qoder.rs` / `kiro.rs`, form elicitation in `elicitation.rs`, and JSON-RPC dispatch in `dispatch.rs`). Adding a tool: [docs/adding-a-tool.en.md](docs/adding-a-tool.en.md).
 - `crates/client/src/api.rs`: `ClientHub::call` is the complete set of commands the frontend can call. Tauri (`app/src-tauri/src/lib.rs`) and yi-web are thin wrappers around it.
 - `crates/bots`: the Bot engine and connectors, desktop app only; plugs into `ClientHub` through the `Extension` trait (`crates/client/src/ext.rs`).
 - `connectors/`: WASM connector SDK (`yi-connector`), first-party connectors and the packer; a separate cargo workspace built for `wasm32-wasip2`. The interface is `connectors/wit/yi-connector.wit`, implemented by `crates/bots/src/connectors/wasm.rs`; change both together. `github` / `feishu` ship inside the desktop app: run `scripts/bundle-connectors.py` before `tauri build`. Author guide: [docs/connectors.en.md](docs/connectors.en.md).
@@ -35,7 +35,7 @@ See [README.md](README.md) for an overview and usage. This file has the project 
 
 Protocol and backend
 - Event fields are camelCase (`EventBody` uses `rename_all_fields = "camelCase"`). `assistant_delta` / `thinking_delta` are transient (seq 0, not persisted); the final `assistant_message` / `thinking` is authoritative.
-- Permission modes per tool: `permission_modes` in `hub.rs` and `permModes` in `app/src/perm.ts` are synced by hand. Unknown modes reported by a tool are shown by raw name, never dropped.
+- Permission modes per tool: `permission_modes` in `hub/mod.rs` and `permModes` in `app/src/perm.ts` are synced by hand. Unknown modes reported by a tool are shown by raw name, never dropped.
 - Wherever a process would start, check `ToolKind::has_process()` (Files sessions have none).
 - Every git command runs with `GIT_OPTIONAL_LOCKS=0`; git paths are repo-relative, absolute paths and `..` are rejected.
 - yi-agentd never listens on TCP; remote access is only via the SSH bridge or the relay. Local-only methods (`fs.open`, `proxy.setHosts`) are gated by peer in `serve_conn`.
@@ -51,10 +51,9 @@ Frontend
 - Anything new that covers the page (dialog, menu, panel) registers with `useBack(active, close)` so Android back closes it.
 - Links: clicks are handled by `guardLink` in `main.tsx`; nothing may navigate inside the app window.
 - The main window has a CSP (`app.security.csp` in `tauri.conf.json`, reused by yi-web): no inline `<script>`, `on*=` handlers, `eval` / `new Function`, workers or wasm. Loading a new kind of source means extending the policy; details in [frontend-ui.md](docs/internals/frontend-ui.md).
-- Dark-theme CSS variables are written twice (the `prefers-color-scheme` block and `:root[data-theme='dark']`); in JS use `isAppDark()`.
+- Dark-theme CSS variables are written twice (the `prefers-color-scheme` block and `:root[data-theme='dark']`); in JS use `isAppDark()`. `app/tests/styles-layers.test.mjs` enforces dark parity, balanced braces, and clean layer imports across `app/src/styles/`.
 - Text in chat / editor areas uses the font-size variables (`--fs-chat`, `--fs-editor`, …), not fixed px. The only bundled web font is Inter (`@fontsource-variable/inter`); CJK falls back to system fonts.
-- The window background is the `--shell-gradient` on `.app`; chrome over it (title bar, sidebar) stays transparent. Look overrides go in the "Buzz look" section at the end of `styles.css`.
-- Sidebar styles are changed only in the "Sidebar" section at the end of `styles.css`. Host-related entries go into the host row's menu, not new buttons.
+- `app/src/styles.css` is an ordered `@import` manifest over `app/src/styles/*.css`; keep `@import` order intact. Tokens/dark-mode pairs live in `app/src/styles/tokens.css`, shell background rules in `app/src/styles/buzz-look.css`, sidebar overrides in `app/src/styles/sidebar.css`, and refreshed chat/composer overrides in `app/src/styles/chat-refresh.css`. Host-related entries go into the host row's menu, not new buttons.
 - Panel toggles (terminal, file panel) are per session; don't make them global.
 - UI text is bilingual via i18next: add every new key to both `app/src/locales/zh/` and `en/`, one key per whole sentence with placeholders (no concatenation), and include `useLang()`'s lang in `useMemo` deps for translated text. `npm run i18n:check` enforces keys and placeholders. Details in [frontend-ui.md](docs/internals/frontend-ui.md).
 

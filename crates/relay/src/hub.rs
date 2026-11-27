@@ -87,9 +87,9 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(cfg: Config, store: Store) -> Arc<State> {
-        let registered = store.device_keys();
-        Arc::new(State {
+    pub fn new(cfg: Config, store: Store) -> Result<Arc<State>> {
+        let registered = store.device_keys()?;
+        Ok(Arc::new(State {
             cfg,
             store,
             store_lock: Mutex::new(()),
@@ -97,7 +97,7 @@ impl State {
             devices: Mutex::new(HashMap::new()),
             kills: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
-        })
+        }))
     }
 
     fn next_id(&self) -> u64 {
@@ -108,9 +108,16 @@ impl State {
         self.kills.lock().unwrap().entry(device.to_string()).or_insert_with(|| watch::channel(false).0).subscribe()
     }
 
-    /// Reread the registration file; devices no longer in it are disconnected immediately
-    pub fn reload(&self) {
-        let fresh = self.store.device_keys();
+    /// Reread the registration file; devices no longer in it are disconnected immediately.
+    /// Returns `false` on read/parse errors without modifying live registrations (fail-closed).
+    pub fn reload(&self) -> bool {
+        let fresh = match self.store.device_keys() {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("重载设备列表失败（保持现有已登记设备）：{e:#}");
+                return false;
+            }
+        };
         let gone: Vec<String> = {
             let old = self.registered.read().unwrap();
             old.keys().filter(|k| !fresh.contains_key(*k)).cloned().collect()
@@ -123,6 +130,7 @@ impl State {
             }
             self.devices.lock().unwrap().remove(&d);
         }
+        true
     }
 
     fn is_registered(&self, device: &str, key: &[u8; 32]) -> bool {
@@ -132,13 +140,12 @@ impl State {
 
 /// Every 5 seconds, check whether the registration file was changed from the command line
 pub async fn watch_store(state: Arc<State>) {
-    let mut last = state.store.devices_mtime();
+    let mut last = state.store.devices_stamp();
     loop {
         tokio::time::sleep(Duration::from_secs(5)).await;
-        let m = state.store.devices_mtime();
-        if m != last {
+        let m = state.store.devices_stamp();
+        if m != last && state.reload() {
             last = m;
-            state.reload();
         }
     }
 }
@@ -306,25 +313,21 @@ async fn authenticate(state: &Arc<State>, ws: &mut WsIo) -> std::result::Result<
 /// Unregistered device: register with an invite code, or directly in open mode
 fn admit(state: &Arc<State>, req: &AuthRequest) -> std::result::Result<(), AuthErr> {
     let _g = state.store_lock.lock().unwrap();
-    let (via, by) = if !req.invite.is_empty() {
-        match state.store.consume_invite(&req.invite) {
-            Ok(Some(inv)) => (format!("invite:{}", inv.id), if inv.by == "admin" { String::new() } else { inv.by }),
-            Ok(None) if state.cfg.open => ("open".to_string(), String::new()),
-            Ok(None) => return Err(deny(auth::CLOSE_FORBIDDEN, "邀请码无效、已用过或已过期，请向中继运营者要一个新的")),
-            Err(e) => return Err(refuse(auth::CLOSE_FORBIDDEN, &format!("登记失败：{e}"))),
-        }
-    } else if state.cfg.open {
-        ("open".to_string(), String::new())
-    } else {
+    if req.invite.is_empty() && !state.cfg.open {
         return Err(refuse(
             auth::CLOSE_FORBIDDEN,
             "这台电脑还没在中继上登记：需要中继的邀请链接（在中继服务器上运行 yi-relay invite 生成）",
         ));
-    };
-    state
+    }
+    let invite = (!req.invite.is_empty()).then_some(req.invite.as_str());
+    let (via, _by) = match state
         .store
-        .admit(&req.device, &req.pub_key, &via, &by, "")
-        .map_err(|e| refuse(auth::CLOSE_FORBIDDEN, &format!("登记失败：{e}")))?;
+        .admit_with_invite(&req.device, &req.pub_key, invite, state.cfg.open, "")
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err(deny(auth::CLOSE_FORBIDDEN, "邀请码无效、已用过或已过期，请向中继运营者要一个新的")),
+        Err(e) => return Err(refuse(auth::CLOSE_FORBIDDEN, &format!("登记失败：{e}"))),
+    };
     state.registered.write().unwrap().insert(req.device.clone(), req.pub_key);
     eprintln!("device admitted: {} ({via})", req.device);
     Ok(())
@@ -343,7 +346,9 @@ async fn agent(state: Arc<State>, device: String, ws: WsIo) {
     }
     {
         let _g = state.store_lock.lock().unwrap();
-        state.store.touch(&device);
+        if let Err(e) = state.store.touch(&device) {
+            eprintln!("更新设备 {device} 最近在线时间失败: {e:#}");
+        }
     }
     eprintln!("device online: {device}");
     let (mut sink, mut stream) = ws.split();
@@ -541,7 +546,7 @@ mod tests {
     async fn relay(open: bool, device_invites: bool) -> Relay {
         let dir = std::env::temp_dir().join(format!("yi-relay-it-{}", yi_link::random_id()));
         let store = Store::new(&dir).unwrap();
-        let state = State::new(Config { open, device_invites, trusted: vec![] }, store);
+        let state = State::new(Config { open, device_invites, trusted: vec![] }, store).unwrap();
         let limits = Limits::new(1000, 1000);
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", l.local_addr().unwrap());
@@ -715,7 +720,7 @@ mod tests {
         a.out.send(json!({"type": "invite"})).unwrap();
         let code2 = rx.await.unwrap().unwrap();
         let b = agent(&r, &code2, Default::default()).await.unwrap();
-        let devs = r.state.store.devices();
+        let devs = r.state.store.devices().unwrap();
         assert_eq!(devs[&b.link.device()].invited_by, a.link.device());
 
         let r = relay(true, false).await;
@@ -758,5 +763,39 @@ mod tests {
         };
         let e = client_connect(&cred).await.err().unwrap();
         assert!(e.to_string().contains("4004"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn reload_fails_closed_on_corrupt_devices_and_recovers_when_repaired() {
+        let r = relay(true, false).await;
+        let shared: Shared = Default::default();
+        let ok = Identity::generate();
+        shared.lock().unwrap().0.insert(ok.sign_pub());
+        let a = agent(&r, "", shared.clone()).await.unwrap();
+        let dev_id = a.link.device();
+        let cred = Credential {
+            relay: r.url.clone(),
+            fp: String::new(),
+            device: dev_id.clone(),
+            apk: a.link.me.noise_pub(),
+            name: String::new(),
+            me: ok,
+        };
+        drop(echo(&cred).await.unwrap());
+
+        let devices_path = r.state.store.devices_file_path();
+        let valid_json = std::fs::read_to_string(&devices_path).unwrap();
+        std::fs::write(&devices_path, "{corrupt json").unwrap();
+
+        // Reload must fail closed without kicking the live registered device
+        assert!(!r.state.reload());
+        drop(echo(&cred).await.unwrap());
+
+        // Repairing the file lets reload succeed and reflect subsequent revocations
+        std::fs::write(&devices_path, valid_json).unwrap();
+        assert!(r.state.reload());
+        r.state.store.revoke(&dev_id, false).unwrap();
+        assert!(r.state.reload());
+        assert!(client_connect(&cred).await.is_err());
     }
 }

@@ -1223,6 +1223,8 @@ export default interface Resources {
     "hideFileTree": "收起文件树",
     "hideHiddenFiles": "不显示隐藏文件",
     "hideReplace": "收起替换",
+    "hostOfflineBanner": "主机已断开，未保存草稿已保留；重连后可继续保存。",
+    "hostOfflineSaveDisabled": "主机未连接，暂无法保存",
     "ignored": "Git 已忽略",
     "invalidRegex": "正则无效",
     "isNotATextFile": "{{v}} 不是文本文件，不能比较",

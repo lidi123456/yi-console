@@ -16,6 +16,17 @@ export const aiTabSession = (tab: string) => tab.slice(AI_PREFIX.length);
 /** Whether the AI is acting in a session's browser, for the tab bar (fed by the open live view) */
 const busyMap = new Map<string, boolean>();
 const busySubs = new Set<() => void>();
+const viewOps = new Map<string, Promise<void>>();
+/** Serialize attach/detach per session so older remote daemons cannot reorder rapid view lifecycle calls. */
+function enqueueViewOp(key: string, fn: () => Promise<void>): Promise<void> {
+  const prev = viewOps.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  viewOps.set(key, next);
+  next.finally(() => {
+    if (viewOps.get(key) === next) viewOps.delete(key);
+  });
+  return next;
+}
 function setAiBusy(key: string, v: boolean) {
   if ((busyMap.get(key) ?? false) === v) return;
   busyMap.set(key, v);
@@ -151,14 +162,22 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
         void draw();
       }
     });
-    rpc(hostId, 'browser.view.attach', { sessionId, ...(quality ? QUALITY[quality] : {}) }).catch((e) => alive && errorToast(e));
+    const viewKey = `${hostId}/${sessionId}`;
+    void enqueueViewOp(viewKey, async () => {
+      if (!alive) return;
+      try {
+        await rpc(hostId, 'browser.view.attach', { sessionId, ...(quality ? QUALITY[quality] : {}) });
+      } catch (e) {
+        if (alive) errorToast(e);
+      }
+    });
     rpc<{ hasDisplay?: boolean }>(hostId, 'browserUse.status', { sessionId })
       .then((r) => alive && setHasDisplay(!!r.hasDisplay))
       .catch(() => {});
     return () => {
       alive = false;
       off();
-      rpc(hostId, 'browser.view.detach', { sessionId }).catch(() => {});
+      void enqueueViewOp(viewKey, () => rpc(hostId, 'browser.view.detach', { sessionId }).catch(() => {}));
     };
   }, [attached, hostId, sessionId, quality]); // eslint-disable-line react-hooks/exhaustive-deps
 

@@ -5,7 +5,7 @@ import { toast } from '../store';
 import { rpc } from '../transport';
 import type { CommitFile, CommitInfo } from '../types';
 import { lsGet, lsSet, timeAgo } from '../util';
-import { FileIcon, gitMark, gitText, LineStat } from './FilePanel';
+import { FileIcon, gitMark, gitText, LineStat } from './fileIcons';
 import { Icon } from './Icon';
 import { openMenu, type MenuItem } from './Overlay';
 import type { ReviewLaunchPreset } from './ReviewTab';

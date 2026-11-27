@@ -1,0 +1,231 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, test } from 'node:test';
+
+const appDir = path.resolve(import.meta.dirname, '..');
+const stylesEntryPath = path.join(appDir, 'src', 'styles.css');
+const stylesDir = path.join(appDir, 'src', 'styles');
+
+/** Strip block comments while preserving line structure where unneeded. */
+function stripComments(css) {
+  let out = '';
+  let inComment = false;
+  let inStr = null;
+  for (let i = 0; i < css.length; i++) {
+    const ch = css[i];
+    const nxt = css[i + 1] ?? '';
+    if (inComment) {
+      if (ch === '*' && nxt === '/') {
+        inComment = false;
+        i++;
+      }
+      continue;
+    }
+    if (inStr) {
+      out += ch;
+      if (ch === '\\' && i + 1 < css.length) {
+        out += nxt;
+        i++;
+        continue;
+      }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '/' && nxt === '*') {
+      inComment = true;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function splitTopSelectors(hdr) {
+  const out = [];
+  let cur = '';
+  let parens = 0;
+  for (const ch of hdr) {
+    if (ch === '(') parens++;
+    else if (ch === ')') parens--;
+    if (ch === ',' && parens === 0) {
+      const s = cur.trim();
+      if (s) out.push(s);
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  const tail = cur.trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function parseDecls(body) {
+  const decls = {};
+  for (const part of body.split(';')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(':');
+    assert.ok(colon > 0, `Malformed CSS declaration: ${trimmed}`);
+    const prop = trimmed.slice(0, colon).trim();
+    const val = trimmed.slice(colon + 1).trim().replace(/\s+/g, ' ');
+    decls[prop] = val;
+  }
+  return decls;
+}
+
+function parseRules(cleanCss, ctx = [], file = '') {
+  const rules = [];
+  let depth = 0;
+  let hdr = '';
+  let body = '';
+  let inStr = null;
+  for (let i = 0; i < cleanCss.length; i++) {
+    const ch = cleanCss[i];
+    const nxt = cleanCss[i + 1] ?? '';
+    if (inStr) {
+      if (depth > 0) body += ch;
+      else hdr += ch;
+      if (ch === '\\' && i + 1 < cleanCss.length) {
+        if (depth > 0) body += nxt;
+        else hdr += nxt;
+        i++;
+        continue;
+      }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      inStr = ch;
+      if (depth > 0) body += ch;
+      else hdr += ch;
+      continue;
+    }
+    if (depth === 0) {
+      if (ch === '{') {
+        depth = 1;
+        body = '';
+      } else if (ch === ';') {
+        hdr = '';
+      } else if (ch === '}') {
+        assert.fail(`Unexpected closing brace in ${file}`);
+      } else {
+        hdr += ch;
+      }
+    } else {
+      if (ch === '{') {
+        depth++;
+        body += ch;
+      } else if (ch === '}') {
+        depth--;
+        assert.ok(depth >= 0, `Negative brace depth in ${file}`);
+        if (depth === 0) {
+          const normHdr = hdr.replace(/\s+/g, ' ').trim();
+          if (normHdr.startsWith('@media') || normHdr.startsWith('@container') || normHdr.startsWith('@supports')) {
+            rules.push(...parseRules(body, [...ctx, normHdr], file));
+          } else if (!normHdr.startsWith('@keyframes')) {
+            rules.push({ ctx, hdr: normHdr, decls: parseDecls(body), file });
+          }
+          hdr = '';
+          body = '';
+        } else {
+          body += ch;
+        }
+      } else {
+        body += ch;
+      }
+    }
+  }
+  assert.equal(depth, 0, `Unclosed brace in ${file}`);
+  return rules;
+}
+
+function readStyleManifest() {
+  const entry = stripComments(fs.readFileSync(stylesEntryPath, 'utf8'));
+  const statements = entry
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const imports = statements.map((stmt) => {
+    const m = /^\@import\s+['"]\.\/styles\/([^'"]+\.css)['"];$/.exec(stmt);
+    assert.ok(m, `styles.css must only contain ordered @import './styles/<name>.css'; statements (found: ${stmt})`);
+    return m[1];
+  });
+  return imports;
+}
+
+describe('CSS layer structure and cascade guardrails', () => {
+  test('styles.css imports every file in src/styles/ uniquely with balanced braces', () => {
+    const imports = readStyleManifest();
+    assert.ok(imports.length >= 20);
+    assert.equal(new Set(imports).size, imports.length, 'Duplicate @import entries in styles.css');
+
+    const diskFiles = fs.readdirSync(stylesDir).filter((f) => f.endsWith('.css')).sort();
+    assert.deepEqual([...imports].sort(), diskFiles, 'Mismatch between @import manifest and app/src/styles/*.css files');
+
+    for (const file of imports) {
+      const full = path.join(stylesDir, file);
+      const raw = fs.readFileSync(full, 'utf8');
+      parseRules(stripComments(raw), [], file);
+    }
+  });
+
+  test('all prefers-color-scheme: dark rules keep exact parity with :root[data-theme="dark"]', () => {
+    const imports = readStyleManifest();
+    const darkMedia = new Map();
+    const darkAttr = new Map();
+
+    for (const file of imports) {
+      const raw = fs.readFileSync(path.join(stylesDir, file), 'utf8');
+      const rules = parseRules(stripComments(raw), [], file);
+      for (const r of rules) {
+        const isDarkMedia = r.ctx.some((c) => c.includes('prefers-color-scheme: dark'));
+        for (const sel of splitTopSelectors(r.hdr)) {
+          if (isDarkMedia && sel.startsWith(":root:not([data-theme='light'])")) {
+            const norm = sel.replace(":root:not([data-theme='light'])", 'DARK_ROOT');
+            darkMedia.set(norm, { ...(darkMedia.get(norm) ?? {}), ...r.decls });
+          } else if (r.ctx.length === 0 && sel.startsWith(":root[data-theme='dark']")) {
+            const norm = sel.replace(":root[data-theme='dark']", 'DARK_ROOT');
+            darkAttr.set(norm, { ...(darkAttr.get(norm) ?? {}), ...r.decls });
+          }
+        }
+      }
+    }
+
+    assert.ok(darkMedia.size > 0);
+    assert.deepEqual([...darkMedia.keys()].sort(), [...darkAttr.keys()].sort(), 'Dark selector set drift');
+    for (const [sel, mediaDecls] of darkMedia.entries()) {
+      assert.deepEqual(darkAttr.get(sel), mediaDecls, `Dark declaration mismatch for ${sel}`);
+    }
+  });
+
+  test('dead shadowed overrides stay removed in buzz-look, command-overlays, and typography', () => {
+    for (const file of ['buzz-look.css', 'command-overlays.css']) {
+      const raw = fs.readFileSync(path.join(stylesDir, file), 'utf8');
+      const rules = parseRules(stripComments(raw), [], file);
+      for (const r of rules) {
+        if (r.ctx.length !== 0) continue;
+        const sels = splitTopSelectors(r.hdr);
+        assert.ok(!sels.includes('.composer'), `${file} must not reintroduce shadowed top-level .composer`);
+        assert.ok(!sels.includes('.composer:focus-within'), `${file} must not reintroduce shadowed .composer:focus-within`);
+      }
+    }
+
+    const typoRaw = fs.readFileSync(path.join(stylesDir, 'typography.css'), 'utf8');
+    const typoRules = parseRules(stripComments(typoRaw), [], 'typography.css');
+    for (const r of typoRules) {
+      for (const sel of splitTopSelectors(r.hdr)) {
+        if (sel === ':root' || sel === ":root:not([data-theme='light'])" || sel === ":root[data-theme='dark']") {
+          for (const dup of ['--text', '--text-2', '--text-3']) {
+            assert.equal(dup in r.decls, false, `typography.css must not redeclare ${dup} in ${sel}`);
+          }
+        }
+      }
+    }
+  });
+});

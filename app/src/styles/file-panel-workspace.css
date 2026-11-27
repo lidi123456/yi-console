@@ -1,0 +1,2422 @@
+/* ======================================================================
+   Workspace file panel (modeled on the VS Code / Cursor explorer):
+   on desktop it's --panel-w (preview area, or a placeholder when no file is open, plus the tree);
+   the single tree column (--tree-w, 300px by default) is only used on mobile,
+   editor on the left, tree on the right. The chat area keeps at least 420px
+   ====================================================================== */
+@media (min-width: 761px) {
+  .file-panel {
+    max-width: calc(100% - 420px);
+    border-left: 1px solid var(--border);
+  }
+}
+.panel-resizer + .file-panel {
+  border-left: none;
+}
+@media (min-width: 761px) {
+  .file-panel.browse {
+    width: var(--tree-w, 300px);
+    min-width: 240px;
+  }
+}
+.file-panel.browse .wp-side {
+  flex: 1;
+}
+@media (max-width: 1100px) {
+  .file-panel {
+    max-width: calc(100% - 380px);
+  }
+}
+
+/* Top bar: directory name + branch when only the tree is shown; file tabs once a file is open */
+.wp-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  flex: none;
+  padding: 0 6px 0 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-2);
+}
+.wp-top .icon-btn {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  color: var(--text-3);
+}
+.wp-top .icon-btn:hover,
+.wp-top .icon-btn.active {
+  color: var(--text);
+}
+.wp-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+  min-width: 0;
+}
+.wp-branch {
+  font: 11px/18px var(--mono);
+  padding: 0 6px;
+  border-radius: 5px;
+  background: var(--bg-3);
+  color: var(--text-3);
+  max-width: 120px;
+}
+.wp-tabbar {
+  padding-left: 4px;
+  gap: 2px;
+  user-select: none;
+}
+.wp-filetabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.wp-filetabs::-webkit-scrollbar {
+  display: none;
+}
+.wp-filetabs.fade-r {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 16px), transparent);
+}
+.wp-tab-new {
+  margin-left: 2px;
+  margin-right: auto;
+}
+.wp-ftab {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 180px;
+  padding: 0 4px 0 10px;
+  font-size: 12px;
+  color: var(--text-3);
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+  user-select: none;
+}
+.wp-ftab:hover {
+  color: var(--text);
+}
+.wp-ftab.active {
+  color: var(--text);
+  border-bottom-color: var(--accent);
+  /* When the tab bar is narrower than the current tab, shrink the tab to the bar width and ellipsize the name so the whole tab stays visible */
+  max-width: min(180px, 100%);
+}
+.wp-ftab > svg,
+.wp-ftab > .wp-ftab-x {
+  flex: none;
+}
+.wp-ftab > .truncate {
+  min-width: 0;
+}
+.wp-ftab-x {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  visibility: hidden;
+}
+.wp-ftab:hover .wp-ftab-x,
+.wp-ftab.active .wp-ftab-x {
+  visibility: visible;
+}
+.wp-ftab-x:hover {
+  background: var(--side-active);
+  color: var(--text);
+}
+/* Unsaved changes: the close button shows as a dot until hovered */
+.wp-ftab-x.dirty svg {
+  display: none;
+}
+.wp-ftab-x.dirty::before {
+  content: '';
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-2);
+}
+.wp-ftab-x.dirty:hover svg {
+  display: block;
+}
+.wp-ftab-x.dirty:hover::before {
+  display: none;
+}
+
+/* Path row */
+.wp-head {
+  height: 34px;
+  padding: 0 6px 0 10px;
+  gap: 8px;
+}
+.wp-crumb {
+  font-size: 12px;
+  padding: 2px 4px;
+}
+.wp-actions {
+  gap: 6px;
+}
+
+/* File tree column */
+.wp-side {
+  background: var(--bg);
+}
+.wp-side-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 36px;
+  flex: none;
+  padding: 0 6px 0 8px;
+  container-type: inline-size;
+}
+.wp-side-head .icon-btn {
+  width: 24px;
+  height: 24px;
+  color: var(--text-3);
+}
+.wp-side-head .icon-btn:hover {
+  color: var(--text);
+}
+.wp-views {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.wp-views::-webkit-scrollbar {
+  display: none;
+}
+.wp-views button {
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  white-space: nowrap;
+}
+.wp-views button:hover:not(:disabled) {
+  color: var(--text);
+}
+.wp-views button.active {
+  background: var(--bg-3);
+  color: var(--text);
+  font-weight: 500;
+}
+.wp-views button:disabled {
+  opacity: 0.45;
+}
+.wp-count {
+  flex: none;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  line-height: 16px;
+  text-align: center;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-variant-numeric: tabular-nums;
+}
+/* Tighten view tabs & action buttons when the tree column is narrow so English labels and large change counts still fit on one line */
+@container (max-width: 285px) {
+  .wp-views {
+    gap: 1px;
+  }
+  .wp-views button {
+    padding: 0 5px;
+    gap: 3px;
+  }
+  .wp-side-head .icon-btn {
+    width: 22px;
+    height: 22px;
+  }
+}
+.wp-filter {
+  height: 28px;
+  margin: 0 8px 6px;
+  border-radius: 7px;
+  border-color: transparent;
+  background: var(--bg-3);
+}
+.wp-filter:focus-within {
+  background: var(--bg);
+  border-color: var(--border-2);
+}
+.wp-tree {
+  padding: 0 6px 10px;
+}
+.wp-row {
+  height: 26px;
+  gap: 5px;
+  border-radius: 6px;
+  color: var(--text);
+}
+.wp-name {
+  flex: 1;
+  min-width: 0;
+}
+/* git changes: colored file names with a letter on the right; collapsed directories containing changes show a small dot */
+.wp-git {
+  flex: none;
+  width: 14px;
+  text-align: center;
+  font: 600 10.5px/1 var(--mono);
+}
+.wp-row.g-mod .wp-name,
+.wp-row.g-mod .wp-git,
+.wp-ftab.g-mod span {
+  color: var(--warn);
+}
+.wp-row.g-new .wp-name,
+.wp-row.g-new .wp-git,
+.wp-ftab.g-new span {
+  color: var(--ok);
+}
+.wp-row.g-del .wp-name,
+.wp-row.g-del .wp-git {
+  color: var(--err);
+}
+.wp-row.g-del .wp-name {
+  text-decoration: line-through;
+}
+.wp-row.g-ren .wp-name,
+.wp-row.g-ren .wp-git {
+  color: var(--link);
+}
+/* git-ignored files and directories: dimmed text and icons, matching VS Code / Cursor */
+.wp-row.g-ign .wp-name {
+  color: var(--text-3);
+  opacity: 0.9;
+}
+.wp-row.g-ign .wp-ficon,
+.wp-row.g-ign .wp-twist,
+.wp-ftab.g-ign .wp-ficon {
+  opacity: 0.45;
+}
+.wp-ftab.g-ign > .truncate {
+  color: var(--text-3);
+  opacity: 0.85;
+}
+/* Changes view: "+12 −3" on the right of file rows and the totals at the top */
+.wp-stat {
+  flex: none;
+  display: inline-flex;
+  gap: 4px;
+  margin-left: 6px;
+  font: 11px/1 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.wp-stat .add {
+  color: var(--ok);
+}
+.wp-stat .del {
+  color: var(--err);
+}
+.wp-totals {
+  display: flex;
+  align-items: center;
+  padding: 2px 8px 6px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.wp-totals .wp-stat {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+
+.wp-git-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin-right: 4px;
+  border-radius: 50%;
+  background: var(--warn);
+  opacity: 0.8;
+}
+.wp-diff {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px;
+}
+
+/* When the chat area is narrow (file panel open): session header shows icons only, input toolbar doesn't wrap */
+.session-view {
+  container-type: inline-size;
+}
+.session-head > * {
+  flex-shrink: 0;
+}
+.session-head > .session-meta {
+  flex-shrink: 1;
+}
+.perm-btn,
+.composer-tools > * {
+  white-space: nowrap;
+}
+@container (max-width: 640px) {
+  .narrow-hide,
+  .session-head .status-chip {
+    display: none;
+  }
+  .session-meta > .muted.small {
+    display: none;
+  }
+  .session-name {
+    max-width: 100%;
+  }
+}
+@container (max-width: 500px) {
+  .perm-btn .perm-label {
+    display: none;
+  }
+}
+@container (max-width: 480px) {
+  .composer-tools .add-btn {
+    margin-right: 0;
+  }
+  .composer-tools .perm-btn {
+    padding: 0 5px;
+    gap: 2px;
+  }
+  .composer-tools .model-btn {
+    padding: 0 6px;
+  }
+  .composer-tools .send-btn {
+    margin-left: 4px;
+  }
+}
+@container (max-width: 390px) {
+  .composer-tools .model-effort {
+    display: none;
+  }
+}
+/* With a file open, keep at least 220px for the editor when the panel narrows */
+@media (min-width: 761px) {
+  .file-panel:not(.browse) .wp-side {
+    max-width: calc(100% - 220px);
+  }
+}
+
+/* ---- File panel: search, quick open, diff, side by side, preview, drag-and-drop upload ---- */
+/* Quick open must cover the panel; in full screen and on mobile the panel is already absolute and mustn't be overridden */
+.file-panel:not(.full) {
+  position: relative;
+}
+@media (max-width: 760px) {
+  .file-panel:not(.full) {
+    position: absolute;
+  }
+}
+
+/* Content search */
+.grep {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.grep-input {
+  margin-top: 0;
+}
+/* Search + replace boxes with VS Code's toggle on the left */
+.grep-boxes {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  padding-left: 4px;
+}
+.grep-rep-toggle {
+  flex: none;
+  width: 18px;
+  margin-bottom: 6px;
+  border-radius: 4px;
+  color: var(--text-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.grep-rep-toggle:hover {
+  background: var(--side-hover);
+  color: var(--text);
+}
+.grep-inputs {
+  flex: 1;
+  min-width: 0;
+}
+.grep-inputs .wp-filter {
+  margin-left: 0;
+}
+.grep-rep {
+  padding-left: 10px;
+}
+.grep-opt:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+/* Per-row actions (replace / dismiss), shown on hover like VS Code */
+.grep-acts {
+  flex: none;
+  display: none;
+  gap: 2px;
+}
+.grep-acts .icon-btn {
+  width: 20px;
+  height: 20px;
+}
+.grep-head:hover .grep-acts,
+.grep-hit:hover .grep-acts {
+  display: flex;
+}
+.grep-head:hover .grep-n {
+  display: none;
+}
+.grep-text del {
+  background: var(--del-bg);
+  text-decoration: line-through;
+  border-radius: 2px;
+}
+.grep-text ins {
+  background: var(--add-bg);
+  text-decoration: none;
+  border-radius: 2px;
+}
+.grep-opt {
+  flex: none;
+  height: 20px;
+  min-width: 22px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font: 11px/20px var(--mono);
+  color: var(--text-3);
+}
+.grep-opt:hover {
+  color: var(--text);
+}
+.grep-opt.on {
+  background: var(--accent-soft);
+  color: var(--text);
+  box-shadow: inset 0 0 0 1px var(--border-2);
+}
+/* Files to include / exclude: lined up with the search box (toggle 18px + gaps) */
+.grep-scope {
+  flex: none;
+  padding-left: 24px;
+}
+.grep-scope .wp-filter {
+  padding-left: 10px;
+}
+.grep-sum {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 18px;
+  padding: 0 14px 4px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.grep-fold {
+  margin-left: auto;
+  font-size: 11.5px;
+}
+.grep-head .grep-name {
+  flex: none;
+  max-width: 60%;
+}
+.grep-dir {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.grep-n {
+  flex: none;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 8px;
+  font-size: 10.5px;
+  line-height: 16px;
+  text-align: center;
+  background: var(--bg-3);
+  color: var(--text-2);
+}
+.grep-hit {
+  padding-left: 30px !important;
+  height: 24px;
+  color: var(--text-2);
+}
+.grep-line {
+  flex: none;
+  min-width: 28px;
+  font: 10.5px var(--mono);
+  color: var(--text-3);
+  text-align: right;
+  padding-right: 6px;
+}
+.grep-text {
+  flex: 1;
+  min-width: 0;
+  font: 11.5px var(--mono);
+}
+.grep-text mark,
+.qo mark {
+  background: var(--cm-find);
+  color: inherit;
+  border-radius: 2px;
+}
+
+/* Quick open (Ctrl+P): covers the top of the panel */
+.qo-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding-top: 44px;
+  background: rgba(0, 0, 0, 0.06);
+}
+.qo {
+  width: min(560px, calc(100% - 24px));
+  max-height: min(460px, calc(100% - 60px));
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border-2);
+  border-radius: 10px;
+  background: var(--panel);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+.qo-input {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-3);
+}
+.qo-input input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  box-shadow: none !important;
+  padding: 0;
+  font-size: 13px;
+  color: var(--text);
+}
+.qo-modes {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 8px 2px;
+}
+.qo-modes button {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.qo-modes button.active {
+  background: var(--bg-3);
+  color: var(--text);
+}
+.qo-hint {
+  margin-left: auto;
+  padding-right: 4px;
+}
+.qo-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 4px 6px 6px;
+}
+.qo-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 12.5px;
+}
+.qo-item.sel {
+  background: var(--side-active);
+}
+.qo-label {
+  flex: none;
+  max-width: 60%;
+  color: var(--text);
+}
+.qo-detail {
+  flex: 1;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.qo-badge {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: 600 10px/1 var(--mono);
+  background: var(--accent-soft);
+  color: var(--hl-func);
+}
+.qo-empty {
+  padding: 18px 10px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+/* Full-page diff: unified or side by side */
+.wp-diff {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0;
+}
+/* Full-file diff (MergeDiff): fills the column. Side by side, each editor scrolls itself (MergeDiff syncs them, like VS Code),
+   overriding MergeView's default of one outer scroller with editors at full content height, which put the horizontal
+   scrollbars below the last line */
+.wp-diff.wp-diff-full {
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.wp-merge {
+  flex: 1;
+  min-height: 0;
+}
+.wp-merge .cm-mergeView,
+.wp-merge-unified .cm-editor {
+  height: 100%;
+}
+.wp-merge {
+  position: relative;
+  isolation: isolate;
+}
+.wp-merge-host {
+  height: 100%;
+}
+.wp-merge.wp-merge-split .cm-mergeView {
+  overflow: hidden;
+}
+/* Draggable divider between the two panes (left share in --split), like VS Code's diff editor sash */
+.wp-merge.wp-merge-split .cm-mergeViewEditor:first-child {
+  flex: 0 0 calc(var(--split, 0.5) * 100%);
+}
+.wp-merge-sash {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--split, 0.5) * 100% - 2px);
+  width: 4px;
+  z-index: 5;
+  cursor: col-resize;
+  touch-action: none;
+}
+.wp-merge-sash:hover,
+body.resizing .wp-merge-sash {
+  background: var(--link);
+}
+.wp-merge.wp-merge-split .cm-mergeViewEditors,
+.wp-merge.wp-merge-split .cm-mergeViewEditor {
+  height: 100%;
+}
+.wp-merge.wp-merge-split .cm-mergeViewEditor {
+  min-width: 0;
+}
+.wp-merge.wp-merge-split .cm-mergeView .cm-editor {
+  height: 100% !important;
+}
+.wp-merge.wp-merge-split .cm-mergeView .cm-scroller {
+  flex: 1 1 0% !important;
+  min-height: 0 !important;
+  height: auto !important;
+  overflow: auto !important;
+}
+.wp-merge-split .cm-mergeViewEditor + .cm-mergeViewEditor {
+  border-left: 1px solid var(--border);
+}
+.wp-merge-all-del .cm-line {
+  background-color: var(--df-del-line);
+}
+.wp-merge-all-del .cm-all-del-gutter .cm-gutterElement {
+  border-left: 2px solid var(--df-del-mark);
+}
+
+/* Floating action bars on diff hunks and editor text selections */
+.wp-hunk-bar {
+  position: absolute;
+  right: 14px;
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--border-2);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.14);
+}
+.wp-hunk-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-family: var(--font);
+  font-size: 11.5px;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.wp-hunk-btn.primary {
+  color: var(--text);
+  font-weight: 500;
+}
+.wp-hunk-btn:hover {
+  background: var(--bg-3);
+  color: var(--text);
+}
+.cm-sel-act {
+  position: absolute;
+  z-index: 7;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--panel);
+  border: 1px solid var(--border-2);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.16);
+  font-family: var(--font);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+}
+.cm-sel-act:hover {
+  background: var(--bg-3);
+}
+.cm-sel-act kbd {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  font-family: var(--font);
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--text-3);
+}
+
+/* Floating top-right Find & Replace panel inside CodeMirror editors (EditorSearchPanel.ts) */
+.cm-editor .cm-panels.cm-panels-top:has(> .cm-search-host) {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  background: transparent;
+  border-bottom: none;
+  pointer-events: none;
+}
+.cm-panel.cm-search-host {
+  display: flex;
+  justify-content: flex-end;
+  padding: 8px 12px 0;
+  background: transparent;
+  pointer-events: none;
+}
+.ed-find {
+  pointer-events: auto;
+  display: flex;
+  align-items: stretch;
+  gap: 4px;
+  padding: 6px 6px 6px 4px;
+  border-radius: 10px;
+  background: var(--ed-find-bg, var(--panel));
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1px solid var(--border-2);
+  box-shadow: var(--ed-find-shadow, var(--shadow));
+  font-family: var(--font);
+  font-size: 12.5px;
+  color: var(--text);
+  max-width: 100%;
+}
+.ed-find.readonly {
+  padding-left: 6px;
+}
+.ed-find-toggle {
+  flex: none;
+  width: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.ed-find-toggle[hidden] {
+  display: none;
+}
+.ed-find-toggle:hover {
+  background: var(--bg-3);
+  color: var(--text);
+}
+.ed-find-chev {
+  display: inline-flex;
+  transition: transform 0.14s ease;
+}
+.ed-find-chev.open {
+  transform: rotate(90deg);
+}
+.ed-find-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(112px, 268px) auto;
+  gap: 5px 4px;
+  align-items: center;
+  min-width: 0;
+}
+.ed-find-field {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 28px;
+  padding: 0 4px 0 9px;
+  border-radius: 7px;
+  background: var(--ed-find-field, var(--bg-2));
+  border: 1px solid var(--border-2);
+  min-width: 0;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease, background-color 0.12s ease;
+}
+.ed-find-field:focus-within {
+  background: var(--ed-find-field-focus, var(--bg));
+  border-color: var(--text-2);
+  box-shadow: 0 0 0 2.5px var(--focus);
+}
+.ed-find-field.error,
+.ed-find-field.error:focus-within {
+  border-color: var(--err);
+  box-shadow: 0 0 0 2.5px rgba(207, 34, 46, 0.14);
+}
+.ed-find .ed-find-input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+  font-family: var(--font);
+  font-size: 12.5px;
+  line-height: 26px;
+  color: var(--text);
+}
+.ed-find .ed-find-input::placeholder {
+  color: var(--text-3);
+}
+.ed-opt {
+  flex: none;
+  height: 20px;
+  min-width: 22px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 20px;
+  color: var(--text-3);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.ed-opt:hover {
+  background: var(--bg-3);
+  color: var(--text);
+}
+.ed-opt.on {
+  background: var(--ed-find-opt-bg, var(--accent-soft));
+  color: var(--ed-find-opt-fg, var(--link));
+  box-shadow: inset 0 0 0 1px var(--ed-find-opt-ring, var(--border-2));
+  font-weight: 600;
+}
+.ed-find-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.ed-rep-acts {
+  gap: 4px;
+  justify-content: flex-end;
+}
+.ed-rep-cell[hidden] {
+  display: none;
+}
+.ed-count {
+  min-width: 42px;
+  padding: 0 4px;
+  text-align: center;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.ed-count:empty {
+  min-width: 4px;
+  padding: 0;
+}
+.ed-count.empty {
+  color: var(--err);
+  font-weight: 500;
+}
+.ed-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 2px;
+  flex: none;
+}
+.ed-ibtn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  cursor: pointer;
+}
+.ed-ibtn:hover:not(:disabled) {
+  background: var(--bg-3);
+  color: var(--text);
+}
+.ed-ibtn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.ed-rbtn {
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-family: var(--font);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text);
+  background: var(--bg-2);
+  border: 1px solid var(--border-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.ed-rbtn:hover:not(:disabled) {
+  background: var(--bg-3);
+}
+.ed-rbtn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--bg);
+}
+.ed-rbtn.primary:hover:not(:disabled) {
+  opacity: 0.9;
+}
+.ed-rbtn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+@media (hover: none) {
+  .ed-find-field {
+    height: 32px;
+  }
+  .ed-ibtn {
+    width: 28px;
+    height: 28px;
+  }
+  .ed-rbtn {
+    height: 30px;
+  }
+}
+.pd-hunk {
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pd-hunk-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pd-hunk-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex: none;
+}
+.pd {
+  font-family: var(--font-editor);
+  font-size: var(--fs-editor);
+  line-height: 20px;
+  min-width: max-content;
+  padding-bottom: 24px;
+}
+.pd-split {
+  min-width: 0;
+}
+.pd-row {
+  display: flex;
+  white-space: pre;
+}
+.pd-hunk {
+  padding: 2px 12px;
+  margin: 6px 0 2px;
+  color: var(--text-3);
+  background: var(--bg-2);
+  font-size: 11px;
+  position: sticky;
+  left: 0;
+}
+.pd-num {
+  flex: none;
+  width: 44px;
+  padding-right: 8px;
+  text-align: right;
+  color: var(--text-3);
+  user-select: none;
+  opacity: 0.8;
+}
+/* Same look as the chat diff: tint plus a thin bar, no signs */
+.pd-sign {
+  flex: none;
+  width: 8px;
+  user-select: none;
+}
+.pd-text {
+  padding-right: 16px;
+}
+.pd-add,
+.pd-half.pd-add {
+  background: var(--df-add-line);
+}
+.pd-del,
+.pd-half.pd-del {
+  background: var(--df-del-line);
+}
+.pd-add .pd-sign,
+.pd-half.pd-add {
+  box-shadow: inset 2px 0 0 var(--df-add-mark);
+}
+.pd-del .pd-sign,
+.pd-half.pd-del {
+  box-shadow: inset 2px 0 0 var(--df-del-mark);
+}
+.pd-del .pd-text {
+  color: var(--text-3);
+}
+.pd-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+.pd-half {
+  display: flex;
+  min-width: 0;
+  overflow: hidden;
+}
+.pd-half + .pd-half {
+  border-left: 1px solid var(--border);
+}
+.pd-half.pd-empty {
+  background: repeating-linear-gradient(135deg, transparent 0 6px, var(--bg-2) 6px 7px);
+}
+.pd-empty.muted {
+  padding: 24px;
+  text-align: center;
+}
+/* Title of an untitled tab in place of the breadcrumbs */
+.wp-untitled-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.wp-compare-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+.pd-tag {
+  padding: 0 6px;
+  border-radius: 4px;
+  font: 11.5px/18px var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pd-tag.del {
+  background: var(--del-bg);
+  color: var(--del-fg);
+}
+.pd-tag.add {
+  background: var(--add-bg);
+  color: var(--add-fg);
+}
+
+/* Another file opened on the right */
+.wp-panes {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.wp-pane,
+.wp-second {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.wp-second {
+  border-left: 1px solid var(--border);
+}
+.wp-second-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  flex: none;
+  padding: 0 4px 0 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-2);
+  background: var(--bg-2);
+}
+.wp-second-head .icon-btn {
+  width: 22px;
+  height: 22px;
+  color: var(--text-3);
+}
+
+/* PDF, CSV */
+.wp-pdf {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  border: none;
+  background: var(--bg-2);
+}
+.csv {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.csv-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 34px;
+  flex: none;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--border);
+}
+.csv-opt {
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--text-2);
+}
+.csv-filter {
+  width: 160px;
+  height: 24px;
+  font-size: 12px;
+}
+.csv-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+.csv table {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 12px;
+}
+.csv th,
+.csv td {
+  max-width: 280px;
+  padding: 3px 10px;
+  border-right: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: left;
+}
+.csv th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg-2);
+  font-weight: 600;
+}
+.csv tbody tr:hover td {
+  background: var(--side-hover);
+}
+.csv tbody tr.csv-spacer td {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  line-height: 0;
+}
+.csv tbody tr.csv-spacer:hover td {
+  background: transparent;
+}
+.img-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.csv .csv-n {
+  position: sticky;
+  left: 0;
+  min-width: 40px;
+  text-align: right;
+  color: var(--text-3);
+  background: var(--bg-2);
+  font: 11px var(--mono);
+}
+.csv th.csv-n {
+  z-index: 2;
+}
+.csv-more {
+  padding: 8px 12px;
+}
+.wp-empty-acts {
+  gap: 8px;
+  margin-top: 8px;
+  justify-content: center;
+}
+
+/* Drag-and-drop upload */
+.wp-row.drop,
+.wp-tree.drop {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--link);
+}
+.wp-tree.drop {
+  border-radius: 6px;
+}
+.wp-dropbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  margin: 0 8px 8px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--link);
+  background: var(--accent-soft);
+}
+.wp-row[draggable='true'] {
+  -webkit-user-drag: element;
+}
+
+/* Mobile: panel fills the screen, no side-by-side view or split diff, quick open sticks to the top */
+@media (max-width: 760px) {
+  .qo-scrim {
+    padding-top: 8px;
+  }
+  .qo {
+    width: calc(100% - 16px);
+    max-height: 70%;
+  }
+  .qo-item {
+    height: 36px;
+  }
+  .wp-row {
+    height: 34px;
+  }
+  .grep-hit {
+    height: 32px;
+  }
+  .wp-views button {
+    height: 28px;
+    padding: 0 10px;
+  }
+  .wp-ftab {
+    max-width: 140px;
+  }
+  .wp-ftab-x {
+    visibility: visible;
+  }
+  .csv-filter {
+    width: 110px;
+  }
+  .wp-second {
+    display: none;
+  }
+}
+
+/* Long lines in the split diff wrap instead of being cut off */
+.pd-pair .pd-text {
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow: visible;
+  min-width: 0;
+}
+.wp-second-head > span {
+  white-space: nowrap;
+}
+
+/* Align the chat body with the input box below: both 768px wide on the same center.
+   The scrollbar makes the chat area one bar narrower and shifts its center left, so reserve scrollbar space on both sides;
+   code blocks and tables are no longer wider than the body */
+.chat {
+  scrollbar-gutter: stable both-edges;
+}
+@media (min-width: 761px) {
+  .composer-wrap {
+    padding-left: 28px;
+    padding-right: 28px;
+    max-width: calc(768px + 56px);
+  }
+  @container (max-width: 480px) {
+    .composer-wrap {
+      padding-left: 14px;
+      padding-right: 14px;
+    }
+  }
+}
+@media (max-width: 760px) {
+  .chat {
+    scrollbar-gutter: auto;
+  }
+}
+
+/* Mobile: the file panel fills the session area and the tree covers the editor; view tabs don't wrap */
+@media (max-width: 760px) {
+  .file-panel,
+  .file-panel.browse {
+    width: auto;
+    max-width: none;
+  }
+  .wp-side-head .icon-btn {
+    width: 30px;
+    height: 30px;
+  }
+}
+
+/* ---------- Markdown split preview ---------- */
+.wp-md-split {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+.wp-md-half {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.wp-md-half + .wp-md-half {
+  border-left: 1px solid var(--border);
+}
+.wp-md-split .wp-md {
+  padding: 16px 22px 40px;
+}
+.wp-md .md-ln {
+  display: block;
+  height: 0;
+}
+.wp-md img {
+  max-width: 100%;
+}
+.wp-md img.md-img-missing {
+  min-width: 80px;
+  min-height: 24px;
+  padding: 2px 6px;
+  border: 1px dashed var(--border-2);
+  border-radius: 6px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+/* ---------- File panel "Changes": commit history box below the changed files ---------- */
+.wp-tree.shrink {
+  flex: none;
+}
+.wp-hist {
+  flex: none;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-top: 1px solid var(--border);
+  /* Stays at the bottom of the side column even when the tree above shrinks (no changes) and the box is closed */
+  margin-top: auto;
+}
+.wp-hist.open.grow {
+  flex: 1;
+}
+.wp-hist-split {
+  position: absolute;
+  top: -3px;
+  left: 0;
+  right: 0;
+  height: 6px;
+  z-index: 1;
+  cursor: row-resize;
+}
+.wp-hist-split:hover,
+body.resizing-y .wp-hist-split {
+  background: var(--border-2);
+}
+.wp-hist-head {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  flex: none;
+  padding: 0 6px 0 4px;
+}
+.wp-hist-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 24px;
+  padding: 0 6px 0 2px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+.wp-hist-title:hover {
+  color: var(--text);
+}
+.wp-hist-head .icon-btn {
+  width: 22px;
+  height: 22px;
+  color: var(--text-3);
+}
+.wp-hist-list {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 0 6px 8px;
+}
+.wp-commit {
+  padding-left: 4px;
+}
+.wp-commit.open {
+  font-weight: 500;
+}
+.wp-ref {
+  flex: none;
+  max-width: 96px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  font: 10.5px/16px var(--mono);
+  font-weight: 400;
+  background: var(--bg-3);
+  color: var(--link);
+}
+.wp-commit-time {
+  flex: none;
+  margin-left: 4px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-3);
+  white-space: nowrap;
+}
+.wp-commit-review-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0;
+  height: 20px;
+  padding: 0;
+  margin-left: 0;
+  border: none;
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--link) 12%, var(--panel));
+  color: var(--link);
+  opacity: 0;
+  overflow: hidden;
+  transition: opacity 0.12s ease;
+}
+.wp-commit:hover .wp-commit-review-btn,
+.wp-commit:focus-within .wp-commit-review-btn {
+  width: 22px;
+  margin-left: 4px;
+  border: 1px solid color-mix(in srgb, var(--link) 30%, transparent);
+  opacity: 1;
+}
+.wp-commit-review-btn:hover {
+  background: color-mix(in srgb, var(--link) 20%, var(--panel));
+}
+@media (hover: none) {
+  .wp-commit-review-btn {
+    display: none;
+  }
+}
+.wp-commit-file {
+  padding-left: 22px;
+}
+.wp-commit-sub {
+  padding-left: 30px;
+}
+/* Full message, author, time and hash of a commit (under the expanded row, or below a commit tab's title) */
+.wp-commit-info {
+  margin: 2px 6px 6px 30px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--bg-3);
+  font-size: 12px;
+  color: var(--text-2);
+}
+.wp-commit-msg {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+  color: var(--text);
+}
+.wp-commit-msg.clamp {
+  display: -webkit-box;
+  -webkit-line-clamp: 6;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  cursor: pointer;
+}
+.wp-commit-more {
+  margin-top: 2px;
+  font-size: 11.5px;
+}
+.wp-commit-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.wp-commit-msg:empty + .wp-commit-meta,
+.wp-commit-info > .wp-commit-meta:first-child {
+  margin-top: 0;
+}
+.wp-commit-hash {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--bg);
+  color: var(--link);
+  font: 11px var(--mono);
+  cursor: pointer;
+}
+.wp-commit-detail {
+  flex: none;
+  max-height: 40vh;
+  overflow: auto;
+  border-bottom: 1px solid var(--border);
+}
+.wp-commit-detail .wp-commit-info {
+  margin: 6px 10px;
+}
+button.wp-commit-title {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+button.wp-commit-title .chev {
+  flex: none;
+  color: var(--text-3);
+}
+.wp-dir {
+  margin-left: 4px;
+  font-size: 11px;
+  color: var(--text-3) !important;
+  text-decoration: none;
+}
+.wp-ftab-hash {
+  flex: none;
+  font: 10.5px var(--mono);
+  color: var(--text-3);
+}
+.wp-commit-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.wp-commit-title .pd-tag {
+  flex: none;
+  background: var(--bg-3);
+  color: var(--link);
+}
+.wp-commit-title .muted {
+  flex: 0 1 auto;
+}
+
+/* Path row doesn't fit on mobile: only the file name segment stays, scrollable sideways; buttons don't wrap */
+@media (max-width: 760px) {
+  .wp-head {
+    gap: 4px;
+    padding-right: 6px;
+  }
+  .wp-actions {
+    gap: 4px;
+  }
+}
+
+/* Full screen with only the tree: fill the session area (the narrow .browse width rule comes later and must be overridden) */
+.file-panel.full.browse {
+  width: auto;
+  min-width: 0;
+  max-width: none;
+}
+
+/* Full screen: leave a narrow (faded) strip of the chat area on the left; clicking it exits full screen */
+@media (min-width: 761px) {
+  .file-panel.full,
+  .file-panel.full.browse {
+    left: 56px;
+    border-left: 1px solid var(--border);
+    box-shadow: -8px 0 24px rgba(0, 0, 0, 0.08);
+  }
+  .panel-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 14;
+    background: color-mix(in srgb, var(--bg) 55%, transparent);
+    backdrop-filter: blur(2px);
+    cursor: pointer;
+  }
+}
+
+/* Image preview in the file panel: the image is absolutely centered and zoomed, rotated and panned via transform */
+.wp-image.iv {
+  position: relative;
+  overflow: hidden;
+  display: block;
+  padding: 0;
+  cursor: grab;
+  touch-action: none;
+  outline: none;
+}
+.wp-image.iv:active {
+  cursor: grabbing;
+}
+.wp-image.iv img {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  max-width: none;
+  max-height: none;
+  transform-origin: center;
+  transition: transform 0.12s ease-out;
+  user-select: none;
+}
+.wp-image.iv:active img {
+  transition: none;
+}
+.iv-bar {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  cursor: default;
+  white-space: nowrap;
+  max-width: calc(100% - 16px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.iv-bar button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 28px;
+  height: 28px;
+  padding: 0 4px;
+  border-radius: 6px;
+  color: var(--text-2);
+}
+.iv-bar button:hover {
+  background: var(--bg-3);
+  color: var(--text);
+}
+.iv-bar button.on {
+  color: var(--text);
+  background: var(--bg-3);
+}
+.iv-pct {
+  min-width: 52px !important;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.iv-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 4px;
+  background: var(--border);
+}
+.iv-info {
+  margin: 0 4px 0 6px;
+  font-size: 11px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 760px) {
+  .iv-info {
+    display: none;
+  }
+  .iv-bar button {
+    min-width: 34px;
+    height: 34px;
+  }
+}
+.wp-image.iv {
+  container-type: size;
+}
+@container (max-width: 460px) {
+  .iv-info {
+    display: none;
+  }
+}
+
+/* ---------- Port forwarding ---------- */
+.ports-add .row {
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ports-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-2);
+}
+.ports-field input {
+  width: 200px;
+}
+.ports-list {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+  overflow: hidden;
+}
+.ports-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 4px 8px 4px 14px;
+  font-size: 13px;
+}
+.ports-row + .ports-row {
+  border-top: 1px solid var(--border);
+}
+.ports-port {
+  min-width: 52px;
+  font-weight: 600;
+}
+.ports-proc {
+  max-width: 260px;
+}
+.ports-note {
+  min-width: 0;
+  font-size: 12px;
+}
+.ports-err {
+  color: var(--err);
+}
+.ports-none {
+  padding: 4px 2px 8px;
+}
+@media (max-width: 760px) {
+  .ports-field,
+  .ports-field input {
+    width: 100%;
+  }
+  .ports-add .row > .btn {
+    width: 100%;
+  }
+  .ports-proc {
+    max-width: 120px;
+  }
+}
+
+/* ---------- Browser tab in the file panel ---------- */
+.wb {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.wb-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border);
+}
+.wb-addr {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 14px;
+  background: var(--bg-2);
+}
+.wb-addr:focus-within {
+  background: var(--bg);
+  box-shadow: 0 0 0 1px var(--border-2);
+}
+.wb-addr input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  background: transparent;
+  padding: 0;
+  height: 26px;
+  font-size: 12.5px;
+  font-family: var(--mono);
+  outline: none;
+  box-shadow: none;
+}
+.wb-addr .spinner {
+  width: 11px;
+  height: 11px;
+}
+.wb-via {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 6px;
+  background: var(--bg-3);
+  color: var(--text-2);
+  font-size: 11px;
+}
+.wb-tip {
+  flex: none;
+  padding: 3px 12px;
+  font-size: 11.5px;
+  color: var(--text-3);
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+}
+.wb-tip .link-btn {
+  font-size: 11.5px;
+}
+.wb-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+}
+.wb-native {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  background: #fff;
+}
+/* Picture of the page while a modal covers the native view (NativeWeb.tsx) */
+.wb-still {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+}
+.wb-frame {
+  flex: 1;
+  width: 100%;
+  border: none;
+  background: #fff;
+}
+.wb-start {
+  flex: 1;
+  overflow: auto;
+  padding: 28px 28px 40px;
+  background: var(--bg);
+}
+.wb-start-title {
+  font-size: 16px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.wb-ports {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 8px;
+}
+.wb-port {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  text-align: left;
+  font-size: 12.5px;
+}
+.wb-port:hover {
+  border-color: var(--border-2);
+  background: var(--bg-2);
+}
+.wb-port .mono {
+  font-weight: 600;
+}
+
+/* AI browser tab (AiBrowser.tsx): the canvas keeps the page's aspect ratio, centered on a dark backdrop */
+.aiweb-status {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 12px;
+  font-size: 11.5px;
+  color: var(--text-2);
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+}
+.aiweb-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-3);
+}
+.aiweb-status.acting .aiweb-dot {
+  background: #2563eb;
+  animation: aiweb-pulse 1s ease-in-out infinite;
+}
+.aiweb-status.paused .aiweb-dot {
+  background: #d97706;
+}
+.aiweb-title {
+  margin-left: auto;
+  max-width: 45%;
+}
+@keyframes aiweb-pulse {
+  50% {
+    opacity: 0.3;
+  }
+}
+.aiweb-tabs {
+  font-size: 11px;
+  font-weight: 600;
+  min-width: 22px;
+}
+.aiweb-dialog {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 12.5px;
+  background: var(--bg-2);
+  border-bottom: 1px solid var(--border);
+}
+.aiweb-dialog .dlg-actions {
+  margin-top: 0;
+}
+.aiweb-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: var(--bg-3);
+}
+.aiweb-canvas {
+  display: block;
+  background: #fff;
+  box-shadow: 0 0 0 1px var(--border);
+  touch-action: none;
+  cursor: default;
+  outline: none;
+}
+.aiweb-stage {
+  position: relative;
+  line-height: 0;
+}
+.aiweb-stage.hidden {
+  display: none;
+}
+/* While the AI acts: a glowing orange frame round the page, like Claude in Chrome */
+.aiweb-stage::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: 2px;
+  opacity: 0;
+  transition: opacity 0.3s;
+  box-shadow: inset 0 0 0 2px #f97316, inset 0 0 18px 2px rgba(249, 115, 22, 0.55), 0 0 14px 2px rgba(249, 115, 22, 0.45);
+}
+.aiweb-stage.glow::after {
+  opacity: 1;
+  animation: aiweb-glow 2s ease-in-out infinite;
+}
+@keyframes aiweb-glow {
+  50% {
+    opacity: 0.55;
+  }
+}
+.aiweb-acting {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px 5px 12px;
+  border-radius: 999px;
+  background: rgba(24, 24, 27, 0.88);
+  color: #fff;
+  font-size: 12px;
+  line-height: 18px;
+  white-space: nowrap;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+  z-index: 2;
+}
+.aiweb-acting-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #f97316;
+  animation: aiweb-pulse 1s ease-in-out infinite;
+}
+.aiweb-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 10px;
+  border: none;
+  border-radius: 999px;
+  background: #f97316;
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+.aiweb-stop:hover {
+  background: #ea580c;
+}
+.aiweb-tab-icon {
+  position: relative;
+  display: inline-flex;
+}
+.aiweb-tab-icon.busy {
+  color: #ea580c;
+}
+.aiweb-tab-icon.busy::after {
+  content: '';
+  position: absolute;
+  right: -3px;
+  top: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #f97316;
+  animation: aiweb-pulse 1s ease-in-out infinite;
+}
+/* The AI's mouse: its tip sits on the point, it glides between points, a ring pulses on a click */
+.aiweb-cursor {
+  position: absolute;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+  transition: left 0.25s ease-out, top 0.25s ease-out;
+}
+.aiweb-cursor svg {
+  position: absolute;
+  left: -1px;
+  top: -1px;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.35));
+}
+.aiweb-click {
+  position: absolute;
+  left: -14px;
+  top: -14px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid #f97316;
+  opacity: 0;
+  animation: aiweb-click 0.6s ease-out;
+}
+@keyframes aiweb-click {
+  from {
+    transform: scale(0.3);
+    opacity: 0.9;
+  }
+  to {
+    transform: scale(1.4);
+    opacity: 0;
+  }
+}
+/* Takes keyboard and IME input for the page; kept in the layout (not display:none) so it can hold focus */
+.aiweb-keys {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  resize: none;
+  border: none;
+  padding: 0;
+  pointer-events: none;
+}
+.aiweb-empty {
+  position: absolute;
+  inset: 0;
+  gap: 8px;
+}
+
+/* Menu items that are too long (paths in the file dropdown): truncate instead of overflowing; scroll inside the menu when there are many items */
+.ctx-menu {
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ctx-menu button {
+  flex: none;
+  min-width: 0;
+}
+.ctx-menu button > .grow {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctx-menu .ctx-hint {
+  flex-shrink: 1;
+  min-width: 0;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ctx-menu button.active {
+  background: var(--accent-soft, var(--bg-3));
+  color: var(--accent);
+  font-weight: 500;
+}
+
+/* Header side-chats menu with inline quick-delete & in-place confirmation */
+.ctx-menu.side-chats-menu {
+  min-width: min(300px, calc(100vw - 16px));
+  max-width: min(360px, calc(100vw - 16px));
+}
+.scm-row {
+  display: flex;
+  align-items: center;
+  height: 30px;
+  border-radius: 6px;
+  padding: 0 4px 0 0;
+  min-width: 0;
+  transition: background 0.1s;
+}
+.scm-row:hover {
+  background: var(--bg-3);
+}
+.scm-row.confirming,
+.scm-row.confirming:hover {
+  background: color-mix(in srgb, var(--err) 7%, var(--panel));
+}
+.scm-row.deleting {
+  opacity: 0.55;
+  pointer-events: none;
+}
+.ctx-menu.side-chats-menu .scm-main {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0 6px 0 8px;
+  background: transparent;
+}
+.ctx-menu.side-chats-menu .scm-main:hover:not(:disabled) {
+  background: transparent;
+}
+.ctx-menu.side-chats-menu .scm-main .ctx-hint {
+  margin-left: 8px;
+  max-width: 48%;
+  display: inline-flex;
+  align-items: center;
+}
+.ctx-menu.side-chats-menu .ctx-hint.scm-hint-running {
+  color: var(--link);
+}
+.ctx-menu.side-chats-menu .ctx-hint.scm-hint-attn {
+  color: var(--warn);
+}
+.scm-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  margin-right: 4px;
+}
+.scm-dot.running {
+  background: var(--link);
+}
+.scm-dot.attn {
+  background: var(--warn);
+}
+.scm-del-sep {
+  display: none;
+}
+.ctx-menu.side-chats-menu .scm-del {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+  border-radius: 5px;
+  color: var(--text-3);
+  opacity: 0.45;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+.scm-row:hover .scm-del,
+.scm-row:focus-within .scm-del {
+  opacity: 0.88;
+  color: var(--text-2);
+}
+.ctx-menu.side-chats-menu .scm-del:hover:not(:disabled) {
+  opacity: 1;
+  background: var(--err-soft);
+  color: var(--err);
+}
+.scm-row.confirming .ctx-icon {
+  color: var(--err);
+}
+.scm-confirm-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  margin-left: 6px;
+}
+.ctx-menu.side-chats-menu .scm-confirm-btn {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: var(--err);
+  color: #fff;
+  font-size: 11.5px;
+  font-weight: 500;
+  gap: 0;
+  flex: none;
+}
+.ctx-menu.side-chats-menu .scm-confirm-btn:hover:not(:disabled) {
+  background: var(--err);
+  filter: brightness(0.92);
+}
+.ctx-menu.side-chats-menu .scm-cancel-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  justify-content: center;
+  gap: 0;
+  border-radius: 5px;
+  color: var(--text-2);
+  background: var(--bg-3);
+  flex: none;
+}
+.ctx-menu.side-chats-menu .scm-cancel-btn:hover:not(:disabled) {
+  background: var(--border);
+  color: var(--text);
+}
+
+/* Terminal padding goes on .xterm rather than the container: under global border-box, FitAddon reads the container height including padding,
+   overcounts a line or two, and the last line ends up under the status bar; FitAddon does subtract .xterm's own padding */
+.term {
+  padding: 0;
+}
+.term > .xterm {
+  height: 100%;
+  padding: var(--term-pad, 10px 4px 4px 14px);
+}
+

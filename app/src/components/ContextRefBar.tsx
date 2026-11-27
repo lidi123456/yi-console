@@ -4,7 +4,7 @@ import { formatLineRange, type ContextRef } from '../contextRefs';
 import { getT, useLang } from '../i18n';
 import { navigate, toast } from '../store';
 import { basename } from '../util';
-import { FileIcon } from './FilePanel';
+import { FileIcon } from './fileIcons';
 import { commitTab } from './GitHistory';
 import { Icon } from './Icon';
 import { openMenu, type MenuItem } from './Overlay';

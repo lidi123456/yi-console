@@ -1,0 +1,56 @@
+/* ======================================================================
+   Buzz look (after block/buzz's desktop app): one vertical gradient painted on .app (--shell-gradient, olive-yellow to
+   grey-blue in light, olive to navy in dark), transparent title bar and sidebar over it, the main panel as an inset
+   rounded card with a faint edge. Placed last so it wins
+   over the scattered settings above; sidebar-only rules stay in the "Sidebar" section
+   ====================================================================== */
+
+.app {
+  background: var(--shell-gradient);
+  background-color: var(--shell-bg);
+}
+
+.titlebar,
+.sidebar-foot {
+  background: transparent;
+}
+
+.tb-nav button,
+.win-btns button {
+  color: var(--shell-muted);
+}
+
+.main {
+  border-radius: var(--radius);
+}
+
+/* ---- Dialogs, menus, toasts ---- */
+
+.modal-bg {
+  background: rgba(10, 12, 16, 0.4);
+}
+
+.modal,
+.modal.dlg {
+  border-radius: 12px;
+}
+
+.menu,
+.ctx-menu {
+  border-radius: 10px;
+}
+
+.toast {
+  border-radius: 10px;
+}
+
+/* ---- Pages and settings ---- */
+
+.card {
+  border-radius: var(--radius);
+}
+
+.prefs-toc button.active {
+  background: var(--side-active);
+}
+

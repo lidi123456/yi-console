@@ -12,6 +12,9 @@ pub mod frame;
 use frame::Frame;
 
 const MAX_TEXT: usize = 4000;
+const PARTS_TTL_MS: u64 = 60_000;
+const MAX_PARTS_SUM: usize = 64;
+const MAX_PENDING_PARTS: usize = 64;
 
 #[derive(Deserialize, Default, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +47,11 @@ fn config() -> Result<Config, String> {
     Ok(c)
 }
 
+struct PendingParts {
+    updated_at: u64,
+    chunks: Vec<Option<Vec<u8>>>,
+}
+
 #[derive(Default)]
 struct State {
     ws: Option<u32>,
@@ -54,8 +62,49 @@ struct State {
     reconnect_delay: u64,
     token: Option<(String, u64)>,
     bot: Option<String>,
-    /// Multi-part payloads by message id
-    parts: HashMap<String, Vec<Option<Vec<u8>>>>,
+    /// Multi-part payloads by message id (bounded and TTL-expired)
+    parts: HashMap<String, PendingParts>,
+}
+
+fn reassemble_part(
+    parts: &mut HashMap<String, PendingParts>,
+    mid: &str,
+    sum: usize,
+    seq: usize,
+    payload: &[u8],
+    now_ms: u64,
+) -> Option<Vec<u8>> {
+    parts.retain(|_, p| now_ms.saturating_sub(p.updated_at) <= PARTS_TTL_MS);
+    if sum <= 1 {
+        return Some(payload.to_vec());
+    }
+    if mid.is_empty() || sum > MAX_PARTS_SUM || seq >= sum {
+        return None;
+    }
+    if !parts.contains_key(mid) && parts.len() >= MAX_PENDING_PARTS {
+        if let Some(oldest) = parts
+            .iter()
+            .min_by_key(|(k, v)| (v.updated_at, (*k).clone()))
+            .map(|(k, _)| k.clone())
+        {
+            parts.remove(&oldest);
+        }
+    }
+    let entry = parts.entry(mid.to_string()).or_insert_with(|| PendingParts {
+        updated_at: now_ms,
+        chunks: vec![None; sum],
+    });
+    if entry.chunks.len() != sum {
+        return None;
+    }
+    entry.updated_at = now_ms;
+    entry.chunks[seq] = Some(payload.to_vec());
+    if entry.chunks.iter().all(Option::is_some) {
+        let done = parts.remove(mid)?;
+        Some(done.chunks.into_iter().flatten().flatten().collect())
+    } else {
+        None
+    }
 }
 
 thread_local! {
@@ -141,6 +190,7 @@ fn query(url: &str, key: &str) -> Option<String> {
 fn reconnect_later() {
     let delay = st(|s| {
         s.ws = None;
+        s.parts.clear();
         if let Some(t) = s.ping_timer.take() {
             host::clear_timer(t);
         }
@@ -223,22 +273,7 @@ fn on_data(f: &Frame) {
     let sum: usize = get("sum").and_then(|s| s.parse().ok()).unwrap_or(1);
     let seq: usize = get("seq").and_then(|s| s.parse().ok()).unwrap_or(0);
     let mid = get("message_id").unwrap_or_default();
-    let payload = if sum <= 1 {
-        Some(f.payload.clone())
-    } else {
-        st(|s| {
-            let parts = s.parts.entry(mid.clone()).or_insert_with(|| vec![None; sum]);
-            if seq < parts.len() {
-                parts[seq] = Some(f.payload.clone());
-            }
-            if parts.iter().all(Option::is_some) {
-                let all = s.parts.remove(&mid).unwrap_or_default();
-                Some(all.into_iter().flatten().flatten().collect())
-            } else {
-                None
-            }
-        })
-    };
+    let payload = st(|s| reassemble_part(&mut s.parts, &mid, sum, seq, &f.payload, yi_connector::now()));
     // Every data frame is acknowledged, or the server sends it again
     let started = yi_connector::now();
     if let Some(p) = payload {
@@ -298,7 +333,17 @@ impl Connector for Feishu {
     }
 
     fn stop() {
-        if let Some(id) = st(|s| s.ws.take()) {
+        let (ws, ping_t, re_t) = st(|s| {
+            s.parts.clear();
+            (s.ws.take(), s.ping_timer.take(), s.reconnect_timer.take())
+        });
+        if let Some(t) = ping_t {
+            host::clear_timer(t);
+        }
+        if let Some(t) = re_t {
+            host::clear_timer(t);
+        }
+        if let Some(id) = ws {
             host::ws_close(id);
         }
     }
@@ -429,5 +474,31 @@ mod tests {
         let c = json!({"zh_cn": {"title": "T", "content": [[{"tag": "text", "text": "hi "}, {"tag": "at", "user_name": "Bob"}]]}}).to_string();
         assert_eq!(message_text("post", &c, &[]), "T\nhi @Bob");
         assert_eq!(query("wss://x/ws?device_id=1&service_id=33", "service_id").as_deref(), Some("33"));
+    }
+
+    #[test]
+    fn multipart_reassembly_bounds_and_ttl() {
+        let mut parts = HashMap::new();
+        // Reject oversized sum and out-of-range seq
+        assert_eq!(reassemble_part(&mut parts, "m_big", MAX_PARTS_SUM + 1, 0, b"x", 100), None);
+        assert_eq!(reassemble_part(&mut parts, "m_bad", 2, 2, b"x", 100), None);
+        assert!(parts.is_empty());
+
+        // Out-of-order reassembly succeeds
+        assert_eq!(reassemble_part(&mut parts, "m1", 2, 1, b"world", 1000), None);
+        assert_eq!(reassemble_part(&mut parts, "m1", 2, 0, b"hello ", 1005).as_deref(), Some(b"hello world".as_slice()));
+        assert!(parts.is_empty());
+
+        // Stale incomplete message expires after PARTS_TTL_MS
+        assert_eq!(reassemble_part(&mut parts, "m_stale", 2, 0, b"part0", 1000), None);
+        assert_eq!(reassemble_part(&mut parts, "m_fresh", 2, 0, b"x", 1000 + PARTS_TTL_MS + 1), None);
+        assert!(!parts.contains_key("m_stale"));
+        assert!(parts.contains_key("m_fresh"));
+
+        // Map size never exceeds MAX_PENDING_PARTS
+        for i in 0..(MAX_PENDING_PARTS + 10) {
+            assert_eq!(reassemble_part(&mut parts, &format!("id_{i}"), 2, 0, b"p", 70_000 + i as u64), None);
+        }
+        assert_eq!(parts.len(), MAX_PENDING_PARTS);
     }
 }

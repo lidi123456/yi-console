@@ -1,6 +1,7 @@
 import { getComposerSnapshot, setComposerRefs } from './composerState';
 import { nextContextRefId, type ContextRef, type ContextRefInput } from './contextRefs';
 import { getT } from './i18n';
+import { isUnknownMethod } from './rpcError';
 import { errorToast, toast } from './store';
 import { rpc } from './transport';
 import { TOOL_LABEL, type SessionInfo } from './types';
@@ -62,7 +63,7 @@ export function referenceSession(hostId: string, callerId: string, target: Sessi
     .catch((e) => {
       // Older daemons have no session references (no digest, no read grants): drop the pill rather than send a dead pointer
       setComposerRefs(key, (cur) => cur.filter((r) => r.id !== id));
-      if (/未知方法|unknown method/i.test(String(e))) toast(t('sessionRefUnsupported'));
+      if (isUnknownMethod(e)) toast(t('sessionRefUnsupported'));
       else errorToast(e);
     })
     .finally(() => loading.delete(id));

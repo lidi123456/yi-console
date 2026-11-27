@@ -14,10 +14,25 @@ use yi_client::ClientHub;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
+
+const WEB_CHAN_CAP: usize = 256;
+const WEB_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+async fn wait_web_closed(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow_and_update() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow_and_update() {
+            return;
+        }
+    }
+}
 
 struct Args {
     listen: String,
@@ -139,41 +154,93 @@ async fn handle(
 async fn ws(s: TcpStream, hub: Arc<ClientHub>, tx: broadcast::Sender<Value>) -> Result<()> {
     let ws = tokio_tungstenite::accept_async(s).await?;
     let (mut sink, mut stream) = ws.split();
-    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (resp_tx, mut resp_rx) = mpsc::channel::<String>(WEB_CHAN_CAP);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<String>(WEB_CHAN_CAP);
+    let (close_tx, mut close_rx) = watch::channel(false);
     let mut events = tx.subscribe();
-    let o2 = out_tx.clone();
+    let close_tx_f = close_tx.clone();
+    let mut close_rx_f = close_rx.clone();
     let fwd = tokio::spawn(async move {
         loop {
-            match events.recv().await {
-                Ok(v) => {
-                    if o2.send(json!({ "event": v }).to_string()).is_err() {
+            tokio::select! {
+                biased;
+                _ = wait_web_closed(&mut close_rx_f) => break,
+                res = events.recv() => match res {
+                    Ok(v) => {
+                        match ev_tx.try_send(json!({ "event": v }).to_string()) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_))
+                            | Err(mpsc::error::TrySendError::Closed(_)) => {
+                                let _ = close_tx_f.send(true);
+                                break;
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = close_tx_f.send(true);
                         break;
                     }
+                    Err(_) => break,
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(_) => break,
             }
         }
     });
+    let close_tx_w = close_tx.clone();
+    let mut close_rx_w = close_rx.clone();
     let writer = tokio::spawn(async move {
-        while let Some(m) = out_rx.recv().await {
-            if sink.send(Message::Text(m.into())).await.is_err() {
+        let mut resp_open = true;
+        let mut ev_open = true;
+        while resp_open || ev_open {
+            let m = tokio::select! {
+                biased;
+                _ = wait_web_closed(&mut close_rx_w) => break,
+                r = resp_rx.recv(), if resp_open => match r {
+                    Some(m) => m,
+                    None => {
+                        resp_open = false;
+                        continue;
+                    }
+                },
+                e = ev_rx.recv(), if ev_open => match e {
+                    Some(m) => m,
+                    None => {
+                        ev_open = false;
+                        continue;
+                    }
+                },
+            };
+            if !matches!(tokio::time::timeout(WEB_WRITE_TIMEOUT, sink.send(Message::Text(m.into()))).await, Ok(Ok(()))) {
+                let _ = close_tx_w.send(true);
                 break;
             }
         }
     });
-    while let Some(Ok(msg)) = stream.next().await {
+    loop {
+        let msg = tokio::select! {
+            biased;
+            _ = wait_web_closed(&mut close_rx) => break,
+            m = stream.next() => match m {
+                Some(Ok(msg)) => msg,
+                Some(Err(_)) | None => break,
+            },
+        };
         let Message::Text(t) = msg else { continue };
         let Ok(req) = serde_json::from_str::<Value>(&t) else {
             continue;
         };
-        let (hub, out) = (hub.clone(), out_tx.clone());
+        let (hub, out) = (hub.clone(), resp_tx.clone());
         tokio::spawn(async move {
             let id = req["id"].clone();
             let cmd = req["cmd"].as_str().unwrap_or("").to_string();
             let resp = match hub.call(&cmd, req["args"].clone()).await {
                 Ok(r) => json!({ "id": id, "result": r }),
-                Err(e) => json!({ "id": id, "error": format!("{e:#}") }),
+                Err(e) => {
+                    let mut obj = json!({ "id": id, "error": format!("{e:#}") });
+                    if let Some(code) = yi_client::error_code(&e) {
+                        obj["errorCode"] = json!(code);
+                    }
+                    obj
+                }
             };
             let line = if matches!(
                 cmd.as_str(),
@@ -186,10 +253,11 @@ async fn ws(s: TcpStream, hub: Arc<ClientHub>, tx: broadcast::Sender<Value>) -> 
                 resp.to_string()
             };
             if !line.is_empty() {
-                let _ = out.send(line);
+                let _ = out.send(line).await;
             }
         });
     }
+    let _ = close_tx.send(true);
     fwd.abort();
     writer.abort();
     Ok(())

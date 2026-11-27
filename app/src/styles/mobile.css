@@ -1,0 +1,1495 @@
+/* ---------- Mobile and touch improvements ---------- */
+
+/* Disable the browser's default gestures on the lightbox and on draggable scrollbars/dividers */
+.lightbox,
+.tmux-scroll,
+.tmux-thumb,
+.term-panel-resizer {
+  touch-action: none;
+}
+
+/* "More" button on file tree rows, touch screens only (they have no right click and the tree has no long press); with a mouse
+   the context menu has the same actions, like VS Code's explorer */
+.wp-row-more {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+}
+.wp-row-more:hover {
+  background: var(--side-active);
+  color: var(--text);
+}
+
+/* Inline row action buttons (e.g. VS Code-style discard icon on hover in Changes view) */
+.wp-row-act {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+}
+.wp-row:hover .wp-row-act,
+.wp-row:focus-within .wp-row-act,
+.wp-tree:focus .wp-row.kfocus .wp-row-act {
+  display: inline-flex;
+}
+.wp-row-act:hover {
+  background: var(--side-active);
+  color: var(--text);
+}
+.wp-row-act.danger:hover {
+  background: var(--err-soft);
+  color: var(--err);
+}
+
+/* Collapse button for pending approval / AI question cards */
+.card-fold-btn {
+  width: 24px;
+  height: 24px;
+  flex: none;
+  margin-left: auto;
+  color: var(--text-3);
+}
+.q-card.compact .q-head,
+.perm-card.compact:not(.resolved) .perm-head {
+  cursor: pointer;
+}
+.q-card.folded,
+.perm-card.folded {
+  padding: 8px 12px;
+}
+
+@media (hover: none) {
+  .wp-row-more {
+    display: inline-flex;
+  }
+  .wp-row .wp-row-act {
+    display: none !important;
+  }
+  /* Touch screens have no hover, so the close button of an unsaved file shows × in color directly */
+  .wp-ftab-x.dirty svg {
+    display: block;
+    color: var(--warn);
+  }
+  .wp-ftab-x.dirty::before {
+    display: none;
+  }
+}
+
+@media (max-width: 760px) {
+  /* The session page merges the left drawer button into .session-head, saving the separate .mobile-bar row above;
+     when an upgrade status pill is active on mobile, keep only a slim status strip at the top so it stays reachable without overlapping */
+  .main:has(.session-head) > .mobile-bar:not(:has(.tb-pill)),
+  .app.framed .main:has(.session-head) > .mobile-bar {
+    display: none;
+  }
+  .app:not(.framed) .main:has(.session-head) > .mobile-bar:has(.tb-pill) {
+    justify-content: flex-end;
+    padding: calc(5px + env(safe-area-inset-top)) 10px 5px;
+    background: var(--bg-2);
+  }
+  .app:not(.framed) .main:has(.session-head) > .mobile-bar:has(.tb-pill) > .icon-btn,
+  .app:not(.framed) .main:has(.session-head) > .mobile-bar:has(.tb-pill) > .mobile-title {
+    display: none;
+  }
+  .session-head {
+    padding: calc(8px + env(safe-area-inset-top)) 10px 8px;
+    gap: 6px;
+  }
+  .app:not(.framed) .main:has(> .mobile-bar:has(.tb-pill)) .session-head {
+    padding-top: 8px;
+  }
+  .session-nav-btn {
+    position: relative;
+    margin-left: -4px;
+  }
+
+  /* Larger touch targets */
+  .wp-row-more {
+    width: 28px;
+    height: 28px;
+  }
+  .wp-ftab-x,
+  .term-tab-x {
+    width: 22px;
+    height: 22px;
+    opacity: 1;
+  }
+  .attach-x {
+    width: 22px;
+    height: 22px;
+  }
+  .m-act-btn,
+  .turn-copy {
+    width: 28px;
+    height: 28px;
+  }
+  .ctx-menu button {
+    min-height: 36px;
+  }
+  .scm-row {
+    min-height: 38px;
+    height: auto;
+  }
+  .ctx-menu.side-chats-menu .scm-main {
+    min-height: 38px;
+  }
+  .scm-del-sep {
+    display: block;
+    width: 1px;
+    height: 16px;
+    background: var(--border);
+    margin: 0 3px 0 4px;
+    flex: none;
+  }
+  .ctx-menu.side-chats-menu .scm-del {
+    width: 30px;
+    height: 30px;
+    min-height: 30px;
+    opacity: 0.82;
+    color: var(--text-2);
+    border-radius: 7px;
+  }
+  .ctx-menu.side-chats-menu .scm-confirm-btn {
+    height: 28px;
+    min-height: 28px;
+    padding: 0 10px;
+    font-size: 12px;
+  }
+  .ctx-menu.side-chats-menu .scm-cancel-btn {
+    width: 28px;
+    height: 28px;
+    min-height: 28px;
+  }
+  .tmux-scroll {
+    width: 14px;
+  }
+
+  /* Make the drag handle on the bottom terminal panel's top edge visible, with a larger touch target */
+  .term-panel-resizer {
+    top: -6px;
+    height: 14px;
+  }
+  .term-panel-resizer::before {
+    content: '';
+    position: absolute;
+    left: 50%;
+    top: 4px;
+    transform: translateX(-50%);
+    width: 32px;
+    height: 3px;
+    border-radius: 2px;
+    background: var(--border-2);
+  }
+}
+
+/* ---------- Mobile: dialogs ----------
+   A full-screen dialog's .modal-bg is a scrollable flex container, and children with min-height: 100% only stretch to one screen,
+   so with longer content the background doesn't reach the bottom and the sidebar shows through. Make it a plain block so the dialog grows with its content */
+@media (max-width: 760px) {
+  .modal-bg {
+    display: block;
+  }
+}
+
+/* ---------- New session page (NewSession.tsx) ----------
+   The input box is the page: a title, the host / directory / tool / UI chips, then the same composer card as in a session.
+   Centered vertically on desktop; on phones it sits at the bottom, next to the keyboard */
+.page.ns-page {
+  display: flex;
+  flex-direction: column;
+}
+
+.ns-center {
+  container-type: inline-size;
+  width: 100%;
+  max-width: 760px;
+  /* auto margins center it and still let it scroll from the top when taller than the page */
+  margin: auto;
+  padding-bottom: 8vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ns-title {
+  margin: 0 0 10px;
+  font-size: 22px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.ns-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ns-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.ns-chip:hover:not(:disabled) {
+  border-color: var(--border-2);
+  color: var(--text);
+}
+
+.ns-chip:disabled {
+  cursor: default;
+}
+
+.ns-chip .truncate {
+  max-width: 280px;
+}
+
+.ns-composer textarea {
+  min-height: 88px;
+  max-height: 320px;
+}
+
+/* Open button: last in the chip row (Files) or at the end of the one-line command box (shell) */
+.ns-open {
+  height: 30px;
+  padding: 0 14px;
+}
+
+.ns-chips .ns-open {
+  margin-left: 4px;
+}
+
+.composer.ns-shell {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 14px;
+}
+
+.ns-prompt {
+  color: var(--text-3);
+  font-size: var(--fs-input, 14px);
+  user-select: none;
+}
+
+.ns-shell input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  padding: 4px 0;
+  font-size: var(--fs-input, 14px);
+  color: var(--text);
+  box-shadow: none;
+}
+
+.ns-note {
+  margin: 0;
+}
+
+@media (max-width: 760px) {
+  .page.ns-page {
+    padding: 12px 12px calc(12px + env(safe-area-inset-bottom));
+  }
+  .ns-center {
+    margin: auto 0 0;
+    padding-bottom: 0;
+  }
+  .ns-title {
+    font-size: 18px;
+  }
+  .ns-chip,
+  .ns-open {
+    height: 34px;
+  }
+  .ns-chip .truncate {
+    max-width: 55vw;
+  }
+}
+
+/* ---------- Mobile: model picker becomes a bottom sheet ----------
+   The old dropdown was 300px wide and right-aligned to the model button; on phones its right half went off screen and descriptions were cut off */
+.model-sheet-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-end;
+  background: rgba(10, 12, 16, 0.32);
+  animation: fade-in 0.12s ease-out;
+}
+.model-sheet-bg > div {
+  width: 100%;
+}
+.model-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 78vh;
+  padding: 6px 12px calc(12px + env(safe-area-inset-bottom));
+  background: var(--panel);
+  border-radius: 16px 16px 0 0;
+  box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.12);
+  animation: sheet-up 0.18s ease-out;
+}
+@keyframes sheet-up {
+  from {
+    transform: translateY(24px);
+    opacity: 0.6;
+  }
+}
+.model-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 0 2px 6px;
+  font-size: 16px;
+  font-weight: 600;
+}
+.model-sheet-head .icon-btn {
+  width: 40px;
+  height: 40px;
+}
+.model-sheet > input {
+  height: 40px;
+  font-size: 16px;
+  border-radius: 10px;
+}
+.model-sheet .model-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+  gap: 2px;
+}
+.model-sheet .model-list button {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  text-align: left;
+  font-size: 15px;
+  color: var(--text);
+}
+.model-sheet .model-list button .muted {
+  font-size: 13px;
+  line-height: 1.45;
+  white-space: normal;
+}
+.model-sheet .model-list button.active {
+  background: var(--bg-3);
+}
+.model-sheet .effort-row {
+  padding: 10px 2px 0;
+}
+.model-sheet .seg.effort-seg {
+  display: flex;
+  width: 100%;
+  flex-wrap: nowrap;
+}
+.model-sheet .seg.effort-seg button {
+  flex: 1;
+  justify-content: center;
+  min-height: 38px;
+  padding: 0 4px;
+  font-size: 14px;
+}
+.model-sheet .model-name {
+  font-size: 15px;
+  font-weight: 500;
+}
+
+/* QR pairing (QrScanner.tsx): full-screen camera view with a viewfinder in the middle */
+.qr-scan {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  background: #000;
+  color: #fff;
+}
+.qr-scan-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.qr-scan-frame {
+  position: absolute;
+  left: 50%;
+  top: 45%;
+  width: min(68vw, 68vh, 320px);
+  aspect-ratio: 1;
+  transform: translate(-50%, -50%);
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  border-radius: 16px;
+  /* Darken outside the frame */
+  box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.45);
+}
+.qr-scan-frame.waiting {
+  border-color: rgba(255, 255, 255, 0.35);
+}
+.qr-scan-bar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  padding: calc(env(safe-area-inset-top) + 8px) 8px 8px;
+  display: flex;
+}
+.qr-scan-close {
+  width: 44px;
+  height: 44px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.4);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.qr-scan-tip {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: calc(env(safe-area-inset-bottom) + 15vh);
+  text-align: center;
+  font-size: 15px;
+  line-height: 1.5;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+}
+
+/* Notice while fetching the session log from the host on open: centered when there's no content yet, pinned to the top when there is (reload) */
+.chat-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 40px 0;
+  color: var(--text-3);
+  font-size: 13px;
+}
+.chat-loading.top {
+  padding: 8px 0;
+}
+.chat-loading .spinner {
+  width: 13px;
+  height: 13px;
+}
+/* Dropdowns on the right of settings rows size to content instead of filling the row */
+.pref-row > select {
+  flex: none;
+  width: auto;
+  min-width: 96px;
+}
+/* Preferences: table of contents on the left, all sections in one scroll on the right (like VS Code's settings editor) */
+.page.prefs {
+  padding-left: max(28px, calc((100% - 1060px) / 2));
+  padding-right: max(28px, calc((100% - 1060px) / 2));
+}
+.prefs-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 28px;
+}
+.prefs-toc {
+  position: sticky;
+  top: 8px;
+  flex: none;
+  width: 148px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 6px;
+}
+.prefs-toc button {
+  text-align: left;
+  padding: 6px 10px;
+  border-radius: 6px;
+  color: var(--text-2);
+  background: none;
+  border: none;
+}
+.prefs-toc button:hover {
+  background: var(--bg-2);
+  color: var(--text);
+}
+.prefs-toc button.active {
+  background: var(--bg-3);
+  color: var(--text);
+  font-weight: 600;
+}
+.prefs-main {
+  flex: 1;
+  min-width: 0;
+}
+.prefs-main section {
+  scroll-margin-top: 8px;
+}
+.prefs-sec-title {
+  margin: 18px 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+}
+.prefs-main section:first-child .prefs-sec-title {
+  margin-top: 6px;
+}
+@media (max-width: 760px) {
+  .prefs-toc {
+    display: none;
+  }
+}
+/* Font name inputs in the font card */
+.pref-row > .font-input {
+  flex: 0 1 240px;
+  min-width: 140px;
+}
+@media (max-width: 760px) {
+  .pref-row:has(> .font-input) {
+    flex-wrap: wrap;
+  }
+  .pref-row > .font-input {
+    flex: 1 1 100%;
+  }
+}
+/* "Resume session" bar above the input box after the tool process exited abnormally */
+.session-recover {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+  padding: 6px 6px 6px 12px;
+  border-radius: 8px;
+  background: var(--err-soft);
+  color: var(--err);
+  font-size: 13px;
+}
+.session-recover-text {
+  flex: 1;
+  min-width: 0;
+}
+.session-recover .btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.session-recover .spinner {
+  width: 12px;
+  height: 12px;
+}
+
+/* "Background task finished / failed" in the chat: a left-aligned row like tool rows; the command is monospace, single-line ellipsized, and wraps in full when expanded */
+.bgdone {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 0;
+  text-align: left;
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+.bgdone-icon {
+  flex: none;
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--bg-2);
+  color: var(--text-3);
+}
+.bgdone-done .bgdone-icon {
+  color: var(--ok, #1a7f37);
+}
+.bgdone-failed .bgdone-icon,
+.bgdone-failed .bgdone-label {
+  color: var(--err);
+}
+.bgdone-label {
+  flex: none;
+  color: var(--text-2);
+}
+.bgdone-what {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 12px;
+  background: none;
+  padding: 0;
+  color: var(--text-3);
+}
+.bgdone.open .bgdone-what {
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.bgdone:hover .bgdone-what {
+  color: var(--text-2);
+}
+.bgdone.open .bgdone-icon {
+  align-self: flex-start;
+}
+
+/* Usage limit: timeline line and the countdown bar above the input box */
+.limit-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.limit-note > svg {
+  flex: none;
+}
+.limit-note-warn {
+  color: var(--warn);
+}
+/* Continue with another tool: where the work went / came from */
+.handoff-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+.handoff-note > svg {
+  flex: none;
+}
+.limit-dock-box {
+  container: limit-dock / inline-size;
+  margin-bottom: 8px;
+}
+.limit-dock {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 6px 6px 12px;
+  border-radius: 8px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 13px;
+}
+.limit-dock > svg,
+.limit-dock .btn {
+  flex: none;
+}
+.limit-dock-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 8px;
+}
+.limit-dock-when {
+  font-variant-numeric: tabular-nums;
+}
+.limit-dock-actions {
+  display: contents;
+}
+.limit-dock .lbl-short {
+  display: none;
+}
+/* Narrow chat area (file panel or pinned prompt outline open, phones): text on the first row, buttons on a second row
+   aligned with the text. Breakpoints are on the dock's own width (at most 768px) and fit the longer English labels;
+   744px / 460px match the earlier 800px / 480px session widths minus the composer padding. */
+@container limit-dock (max-width: 744px) {
+  .limit-dock {
+    flex-wrap: wrap;
+    align-items: flex-start;
+    row-gap: 8px;
+    padding: 8px 8px 8px 12px;
+  }
+  .limit-dock > svg {
+    margin-top: 2px;
+  }
+  .limit-dock-text {
+    line-height: 18px;
+  }
+  .limit-dock-actions {
+    display: flex;
+    flex-basis: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-left: 22px;
+  }
+}
+@container limit-dock (max-width: 460px) {
+  .limit-dock .lbl-long {
+    display: none;
+  }
+  .limit-dock .lbl-short {
+    display: inline;
+  }
+}
+.row-wait {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--warn);
+}
+@media (max-width: 760px) {
+  /* Wrapped lines read better left-aligned, with the icon next to the first line */
+  .limit-note {
+    align-items: flex-start;
+    justify-content: flex-start;
+    text-align: left;
+  }
+  .limit-note > svg {
+    margin-top: 3px;
+  }
+  .m-act-time {
+    white-space: nowrap;
+  }
+}
+.m-actions > .attn-text {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* Files session: the file panel fills the session page below the header (desktop and mobile), above the bottom terminal panel */
+.file-panel.standalone,
+.file-panel.standalone.browse,
+.file-panel.standalone:not(.full) {
+  position: relative;
+  inset: auto;
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  max-width: none;
+  min-height: 0;
+  z-index: auto;
+  padding-top: 0;
+  border-left: none;
+  border-top: 1px solid var(--border);
+}
+/* Files session on desktop with no file open: placeholder where the preview goes */
+.wp-empty {
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--text-3);
+  font-size: 13px;
+  user-select: none;
+}
+
+/* Directory layout: sessions sit one step in from their directory heading (row highlight stays full width) */
+.dir-group .session-row {
+  padding-left: 18px;
+}
+
+/* "Show more": a chevron in the icon column (down, up once expanded), text lined up with the session titles */
+.old-toggle {
+  gap: 8px;
+  padding-left: 8px;
+}
+
+.dir-group .old-toggle {
+  padding-left: 18px;
+}
+
+.old-toggle-icon {
+  flex: none;
+  width: 16px;
+  display: inline-flex;
+  justify-content: center;
+  transform: rotate(90deg);
+  transition: transform 0.15s;
+}
+
+.old-toggle-icon.up {
+  transform: rotate(-90deg);
+}
+
+/* Diagrams in chat replies. SVGs are displayed as images to isolate their styles and links. */
+.mermaid-block {
+  margin: 0.75em 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  font-family: var(--font-chat);
+  font-size: var(--fs-chat, 14px);
+}
+.mermaid-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg);
+}
+.mermaid-toolbar > span:first-child {
+  margin-right: auto;
+}
+.mermaid-toolbar button {
+  font: inherit;
+  font-size: var(--fs-ui, 12px);
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  background: var(--bg);
+  cursor: pointer;
+}
+.mermaid-toolbar button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+/* Keep inline diagram actions secondary to the reply, like a code block header. */
+.mermaid-toolbar-inline {
+  flex-wrap: nowrap;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 3px 6px;
+  color: var(--text-2);
+  background: var(--code-bg);
+}
+.mermaid-tabs,
+.mermaid-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.mermaid-toolbar-inline button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 7px;
+  border: 0;
+  color: var(--text-2);
+  background: transparent;
+  font-size: max(11px, calc(var(--fs-chat, 14px) - 2px));
+  white-space: nowrap;
+}
+.mermaid-toolbar-inline button:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--focus);
+}
+.mermaid-tabs button[aria-pressed='true'] {
+  color: var(--text);
+  background: var(--bg);
+  box-shadow: 0 0 0 1px var(--border);
+}
+.mermaid-actions button {
+  width: 24px;
+  padding: 0;
+}
+.mermaid-toolbar-inline button:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: -2px;
+}
+@media (pointer: coarse) {
+  .mermaid-toolbar-inline {
+    min-height: 40px;
+  }
+  .mermaid-toolbar-inline button {
+    height: 32px;
+    min-width: 32px;
+  }
+}
+.mermaid-status {
+  padding: 10px;
+  color: var(--text-2);
+}
+.mermaid-status.busy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.mermaid-scroll {
+  overflow: auto;
+  max-height: 70vh;
+  padding: 12px;
+}
+.md .mermaid-scroll img {
+  display: block;
+  max-height: none;
+  cursor: zoom-in;
+  margin: 0 auto;
+}
+.md .mermaid-block pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  max-height: 60vh;
+  overflow: auto;
+}
+.diagram-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-chat);
+  font-size: var(--fs-chat, 14px);
+}
+.diagram-viewport {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: grab;
+}
+.diagram-viewport:active {
+  cursor: grabbing;
+}
+.diagram-viewport img {
+  flex: none;
+  max-width: none;
+  max-height: none;
+  user-select: none;
+  pointer-events: none;
+  transform-origin: center;
+}
+
+/* Session-scoped desktop control and checkpoint images. */
+.computer-use-bar { display: inline-flex; align-items: center; gap: 4px; flex: none; }
+.computer-use-btn { display: inline-flex; align-items: center; justify-content: center; padding: 0; }
+/* On: green icon, tint, ring and a corner dot, so it reads as "the AI can use this computer" at a glance */
+.computer-use-btn { position: relative; }
+.computer-use-btn.active,
+.computer-use-btn.active:hover {
+  color: var(--ok);
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ok) 55%, transparent);
+}
+.computer-use-btn.active::after {
+  content: '';
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 2px var(--panel);
+}
+.computer-use-target { max-width: 140px; font-size: var(--fs-ui); }
+@media (max-width: 760px) { .computer-use-target { display: none; } }
+/* Rendered inside the composer toolbar, which is nowrap: let the dialog text wrap again */
+.computer-use-setup { width: min(560px, calc(100vw - 32px)); padding: 20px; white-space: normal; text-align: left; }
+.computer-use-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.computer-use-grants { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; padding: 12px; border: 1px solid var(--border); border-radius: 8px; }
+.computer-use-grants p { margin: 0; }
+.computer-use-grant { display: flex; align-items: center; gap: 12px; min-height: 28px; }
+.computer-use-grant > span:first-child { flex: 1; }
+.computer-use-grant .ok { color: var(--ok); }
+.computer-use-action { margin: 8px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: var(--fs-chat, 14px); }
+.computer-use-action-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.computer-use-images { margin-top: 8px; display: flex; gap: 8px; flex-wrap: wrap; }
+.computer-use-images .msg-img { width: min(420px, 100%); height: auto; max-height: 320px; }
+.computer-use-images .msg-img img { display: block; width: 100%; height: auto; max-height: 320px; object-fit: contain; }
+
+
+/* Host-owned MCP definitions. */
+.mcp-server-row { gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); flex-wrap: wrap; }
+.mcp-editor { width: min(620px, calc(100vw - 32px)); padding: 20px; max-height: 90vh; overflow: auto; }
+.mcp-editor > .row:first-child { margin-bottom: 12px; }
+.mcp-editor textarea { width: 100%; box-sizing: border-box; resize: vertical; font-family: var(--mono); }
+.mcp-tool-scopes { display: flex; gap: 12px; flex-wrap: wrap; }
+
+@media (max-width: 760px) {
+  /* Full-screen like every other .modal on phones: the desktop width and padding above would leave a strip of the page showing */
+  /* The daemon upgrade dialog only shows progress: a centred card, not a blank full-screen page */
+  .modal-bg.upgrade-bg {
+    display: flex;
+    align-items: center;
+    padding: 16px;
+  }
+  .modal.upgrade-modal {
+    min-height: 0;
+    border-radius: 14px;
+    border: 1px solid var(--border);
+    padding: 16px 18px 18px;
+  }
+  .upgrade-actions .btn {
+    min-height: 36px;
+    padding: 0 16px;
+  }
+  .computer-use-setup,
+  .mcp-editor {
+    width: auto;
+    max-height: none;
+    padding: calc(16px + env(safe-area-inset-top)) 18px calc(18px + env(safe-area-inset-bottom));
+  }
+}
+
+/* ---------- Chat block copy buttons & mobile text selection ---------- */
+
+.md-code-wrap {
+  position: relative;
+  margin: 1em 0;
+}
+.md-code-wrap > pre {
+  margin: 0;
+}
+.md-table-wrap {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  margin: 20px 0 14px;
+}
+.md > .md-table-wrap:first-child {
+  margin-top: 20px;
+}
+/* Straddles the top border at rest so header text is never covered, and sticks 4px below the top edge when scrolling a tall table */
+.md-table-wrap > .copy-float-anchor {
+  top: 18px;
+  padding: 0 8px 0 0;
+}
+.md-table-wrap .table-actions {
+  transform: translateY(-14px);
+}
+.md-table-scroll {
+  overflow-x: auto;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg);
+}
+.md-table-scroll > table {
+  margin: 0;
+  border: none;
+  border-radius: 0;
+  max-width: none;
+  width: max-content;
+  min-width: 100%;
+}
+.md-table-scroll > table thead tr:first-child > th:first-child,
+.md-table-scroll > table thead tr:first-child > th:last-child {
+  border-radius: 0;
+}
+.md-table-wrap.has-scroll-left::before,
+.md-table-wrap.has-scroll-right::after {
+  content: '';
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  width: 24px;
+  pointer-events: none;
+  z-index: 1;
+}
+.md-table-wrap.has-scroll-left::before {
+  left: 1px;
+  border-radius: 9px 0 0 9px;
+  background: linear-gradient(to left, transparent, color-mix(in srgb, var(--bg) 88%, transparent));
+}
+.md-table-wrap.has-scroll-right::after {
+  right: 1px;
+  border-radius: 0 9px 9px 0;
+  background: linear-gradient(to right, transparent, color-mix(in srgb, var(--bg) 88%, transparent));
+}
+
+/* Offscreen single-table measurement probe used by tableEnhance.ts */
+.md-table-probe {
+  position: fixed;
+  left: -99999px;
+  top: 0;
+  visibility: hidden;
+  pointer-events: none;
+  width: auto;
+  max-width: none;
+}
+.md-table-probe > table.yi-probe-nowrap {
+  width: max-content !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  table-layout: auto !important;
+  margin: 0 !important;
+}
+.md-table-probe > table.yi-probe-nowrap th,
+.md-table-probe > table.yi-probe-nowrap td {
+  white-space: nowrap !important;
+}
+.md-table-probe > table.yi-probe-min {
+  width: 1px !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  table-layout: auto !important;
+  margin: 0 !important;
+}
+.md-table-probe > table.yi-probe-min th,
+.md-table-probe > table.yi-probe-min td {
+  white-space: normal !important;
+  word-break: normal !important;
+  overflow-wrap: normal !important;
+}
+.md-table-probe > table.yi-probe-min code.md-code-nowrap {
+  white-space: nowrap !important;
+}
+.streaming .md > .md-code-wrap:last-child::after {
+  content: none;
+}
+.streaming .md > .md-code-wrap:last-child > pre::after {
+  content: '▍';
+  color: var(--accent);
+  animation: pulse 1s infinite;
+}
+
+/* Sticky anchor inside `.md-code-wrap`: stays in the top-right while scrolling a tall block without protruding past its bottom */
+.copy-float-anchor {
+  position: sticky;
+  top: 0;
+  height: 36px;
+  margin-bottom: -36px;
+  padding: 5px 6px 0 0;
+  display: flex;
+  justify-content: flex-end;
+  align-items: flex-start;
+  z-index: 2;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.copy-float-btn {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  backdrop-filter: blur(4px);
+  color: var(--text-2);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s, border-color 0.15s, background 0.15s;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.copy-pre-wrap {
+  position: relative;
+}
+/* Sticky pill inside `.md-table-wrap > .copy-float-anchor`: stays reachable while scrolling tall tables without scrolling sideways */
+.table-actions {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  backdrop-filter: blur(4px);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
+  opacity: 0;
+  transition: opacity 0.15s;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.table-actions .copy-float-btn {
+  opacity: 1;
+  width: 24px;
+  height: 24px;
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+.table-actions .copy-float-btn:hover {
+  background: var(--bg-2);
+}
+.copy-pre-wrap > .copy-float-btn {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  z-index: 2;
+}
+.md-code-wrap:hover .copy-float-btn,
+.md-code-wrap:focus-within .copy-float-btn,
+.md-table-wrap:hover .table-actions,
+.md-table-wrap:focus-within .table-actions,
+.table-actions:has(.copied),
+.copy-pre-wrap:hover > .copy-float-btn,
+.copy-pre-wrap:focus-within > .copy-float-btn,
+.copy-float-btn.copied {
+  opacity: 1;
+}
+.copy-float-btn:hover {
+  background: var(--bg);
+  border-color: var(--border-2);
+  color: var(--text);
+}
+.copy-float-btn:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--link);
+  outline-offset: -2px;
+}
+.copy-float-btn.copied,
+.inline-copy-btn.copied {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+}
+
+.mt-sec + .mt-sec {
+  border-top: 1px solid var(--border);
+}
+.mt-box-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 6px 1px 8px;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.mt-box-head .mt-box-label {
+  padding: 0;
+}
+.mt-box-head .inline-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  color: var(--text-3);
+  opacity: 0;
+  transition: opacity 0.15s, color 0.15s, background 0.15s;
+}
+.mt-sec:hover .mt-box-head .inline-copy-btn,
+.mt-sec:focus-within .mt-box-head .inline-copy-btn,
+.mt-box-head .inline-copy-btn.copied {
+  opacity: 1;
+}
+.mt-box-head .inline-copy-btn:hover {
+  background: var(--bg-2);
+  color: var(--text);
+}
+.mt-box-head .inline-copy-btn.copied {
+  color: var(--ok);
+}
+
+@media (hover: none) {
+  .copy-float-btn,
+  .table-actions,
+  .mt-box-head .inline-copy-btn {
+    opacity: 1;
+  }
+  .md-table-wrap:has(.table-actions) > .md-table-scroll > table thead th:last-child {
+    padding-right: 74px;
+  }
+}
+@media (pointer: coarse) {
+  .copy-float-anchor {
+    height: 40px;
+    margin-bottom: -40px;
+  }
+  .md-table-wrap > .copy-float-anchor {
+    top: 20px;
+  }
+  .md-table-wrap .table-actions {
+    transform: translateY(-16px);
+  }
+  .copy-float-btn {
+    width: 30px;
+    height: 30px;
+  }
+  .table-actions .copy-float-btn {
+    width: 30px;
+    height: 30px;
+  }
+  .mt-box-head .inline-copy-btn {
+    width: 28px;
+    height: 28px;
+  }
+}
+
+/* Keep chat chrome out of drag-selections so touch selection handles only grab message text */
+.turn-foot,
+.m-actions,
+.msg-time,
+.msg-user-actions,
+.tl-head,
+.tl-fold,
+.mt-head,
+.mt-box-label,
+.ag-head,
+.table-actions {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Mobile-only plain-text selection sheet */
+.mobile-select-btn {
+  display: none;
+}
+@media (max-width: 760px) {
+  .mobile-select-btn {
+    display: inline-flex;
+  }
+}
+.select-text-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-chat);
+}
+.select-text-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-2);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.select-text-titles {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.3;
+}
+.select-text-titles strong {
+  font-size: var(--fs-chat, 14px);
+  font-weight: 600;
+}
+.select-text-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 16px calc(24px + env(safe-area-inset-bottom));
+  font-size: calc(var(--fs-chat, 14px) + 1px);
+  line-height: 1.75;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* Fullscreen Markdown table viewer modal */
+.table-viewer-bg {
+  position: fixed;
+  inset: 0;
+  z-index: 1500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(10, 12, 16, 0.45);
+}
+.table-viewer-card {
+  display: flex;
+  flex-direction: column;
+  width: min(1320px, 100%);
+  max-height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
+  font-family: var(--font-chat);
+}
+.table-viewer-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-2);
+  user-select: none;
+  -webkit-user-select: none;
+}
+.table-viewer-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.table-viewer-head .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.table-viewer-head .btn.copied {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 45%, var(--border));
+}
+.table-viewer-head .icon-btn {
+  width: 28px;
+  height: 28px;
+}
+.table-viewer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 16px 20px 20px;
+}
+.table-viewer-body .md-table-wrap {
+  margin: 0;
+}
+@media (max-width: 760px) {
+  .table-viewer-bg {
+    padding: 0;
+    background: var(--bg);
+  }
+  .table-viewer-card {
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .table-viewer-head {
+    padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+  }
+  .table-viewer-head .icon-btn {
+    width: 34px;
+    height: 34px;
+  }
+  .table-viewer-body {
+    padding: 12px 12px calc(16px + env(safe-area-inset-bottom));
+  }
+}
+

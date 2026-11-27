@@ -4,7 +4,7 @@ import { getT } from '../i18n';
 import { KIND_LABEL } from '../outline';
 import type { NavLocation, NavReferenceHit, NavReferencesResult } from '../types';
 import type { NavCoords } from './EditorCodeNav';
-import { FileIcon } from './FilePanel';
+import { FileIcon } from './fileIcons';
 import { Icon } from './Icon';
 
 const tx = getT('filePanel');

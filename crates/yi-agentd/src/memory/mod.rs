@@ -14,10 +14,10 @@
 pub mod store;
 
 use crate::computer_use::{process, proxy_access, ProxyAccess};
+use crate::mcp::{run_stdio_proxy, tool_error, tool_ok, write_ticket_file, StdioProxyConfig};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use store::{detect_secret, MemoryStore, SaveInput};
@@ -752,48 +752,8 @@ fn parse_scope_opt(s: Option<&str>) -> Option<MemoryScope> {
     }
 }
 
-fn write_ticket_file(path: &Path, ticket: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    std::fs::write(path, serde_json::to_vec(&json!({"ticket": ticket}))?)?;
-    crate::util::restrict_file(path);
-    Ok(())
-}
-
 fn proxy_args(home: Option<std::ffi::OsString>, sid: &str, ticket_path: &Path) -> Vec<String> {
-    let mut args = vec![];
-    if let Some(h) = home.filter(|v| !v.is_empty()) {
-        args.extend(["--home".into(), h.to_string_lossy().into_owned()]);
-    }
-    args.extend([
-        "memory-mcp".into(),
-        "--session".into(),
-        sid.into(),
-        "--ticket-file".into(),
-        ticket_path.to_string_lossy().into_owned(),
-    ]);
-    args
-}
-
-fn tool_ok(text: &str, structured: Value) -> Value {
-    json!({
-        "content": [{"type": "text", "text": text}],
-        "structuredContent": structured,
-        "isError": false,
-    })
-}
-
-fn tool_error(msg: &str) -> Value {
-    json!({
-        "content": [{"type": "text", "text": msg}],
-        "isError": true,
-    })
+    crate::mcp::proxy_args(home, "memory-mcp", sid, &[], ticket_path)
 }
 
 fn tool_schemas(allow_write: bool) -> Vec<Value> {
@@ -886,54 +846,16 @@ fn tool_schemas(allow_write: bool) -> Vec<Value> {
 
 /// Entry point for `yi-agentd memory-mcp --session <sid> --ticket-file <path>`.
 pub fn proxy_main(args: &[String]) -> Result<()> {
-    let arg = |key: &str| {
-        args.iter()
-            .position(|a| a == key)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-    };
-    let sid = arg("--session").ok_or_else(|| anyhow!("缺少会话标识"))?;
-    let path = arg("--ticket-file").ok_or_else(|| anyhow!("缺少记忆连接凭据"))?;
-    let value: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    let ticket = value["ticket"]
-        .as_str()
-        .ok_or_else(|| anyhow!("记忆连接凭据无效"))?
-        .to_string();
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.len() > 1024 * 1024 {
-            bail!("MCP 请求过大");
-        }
-        let Ok(packet) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if packet.get("id").is_none() {
-            continue;
-        }
-        let id = packet["id"].clone();
-        // Never spawn a fresh daemon from here: a new daemon would not have this session's grant
-        let result = crate::daemon_request(
-            yi_proto::methods::MEMORY_MCP,
-            json!({"sessionId": sid, "ticket": ticket, "packet": packet}),
-            false,
-            30,
-        );
-        let response = match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err(e) if packet["method"] == "tools/call" => {
-                json!({"jsonrpc": "2.0", "id": id, "result": tool_error(&e.to_string())})
-            }
-            Err(e) => {
-                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.to_string()}})
-            }
-        };
-        serde_json::to_writer(&mut stdout, &response)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
-    }
-    Ok(())
+    run_stdio_proxy(
+        args,
+        StdioProxyConfig {
+            method: yi_proto::methods::MEMORY_MCP,
+            timeout_secs: 30,
+            missing_ticket_err: "缺少记忆连接凭据",
+            invalid_ticket_err: "记忆连接凭据无效",
+            require_server: false,
+        },
+    )
 }
 
 /// True when `extra_args` carries the injected `yi_memory` MCP server (Claude / Codex).

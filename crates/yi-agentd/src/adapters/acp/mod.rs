@@ -1,0 +1,1077 @@
+//! ACP (Agent Client Protocol) adapter, for `cursor-agent acp`, `kiro-cli acp`, `qodercli --acp`, `codebuddy --acp`.
+//! Protocol: JSON-RPC 2.0 over stdio; session/update notifications push content, session/request_permission asks for approval.
+
+mod antigravity;
+mod cursor;
+mod dispatch;
+mod elicitation;
+mod kiro;
+mod qoder;
+#[cfg(test)]
+mod tests;
+
+pub use antigravity::antigravity_models;
+pub(crate) use cursor::config_params;
+pub use cursor::is_compact_command;
+
+use super::{qoder_tasks, AdapterCmd, JsonProc, Prompt, StartSpec};
+use crate::hub::Emitter;
+use crate::util::now_ms;
+use antigravity::{
+    agy_brain_dir, agy_last_step_tokens, antigravity_mode, carry_agy_watch,
+    count_agy_transcript_steps, drop_agy_watch, extract_agy_history, next_effort,
+    poll_agy_idle_transcript_with_change, poll_agy_prompt_bg_loaded, poll_agy_watch,
+    poll_agy_watch_with_cache, reset_effort_to_default, run_agy_refresh, snapshot_agy_refresh,
+    stop_agy_subagent, AgyCompact, AgyRefreshBatch, AgyRefreshKind, AgyReplayAction,
+    AgyReplayGuard, AgyState, AgyWatch,
+};
+use cursor::{base_model, config_pending, next_config, retry_failed_model, split_compact, cursor_compact_start, CursorState};
+use dispatch::handle;
+use elicitation::{elicit_response, PendingElicit};
+use kiro::KiroState;
+use qoder::{qoder_wake_settle, QoderState};
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use tokio::sync::mpsc;
+use yi_proto::*;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pending {
+    Init,
+    Auth,
+    Session,
+    /// session/resume: attach to an existing Antigravity session without replaying history; falls back to session/load
+    Resume,
+    /// session/load: switch to session/new when the tool can't find this session
+    Load,
+    Prompt,
+    SetModel,
+    SetConfig,
+    /// Antigravity's `thought_level` option
+    SetEffort,
+    AgyResume,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Seg {
+    Agent,
+    Thought,
+    User,
+}
+
+#[derive(Default, Clone)]
+struct ToolState {
+    name: String,
+    kind: String,
+    title: String,
+    input: Value,
+    diffs: Vec<FileDiff>,
+    done: bool,
+    /// Outside an Antigravity prompt, the transcript watch publishes this call
+    agy_detached: bool,
+}
+
+
+/// Per-process ACP adapter state, with tool-specific fields isolated into per-tool sub-structs.
+#[derive(Default)]
+struct State {
+    qoder: QoderState,
+    agy: AgyState,
+    cursor: CursorState,
+    kiro: KiroState,
+    /// The computer use notice still has to go out with the next prompt (once per launch)
+    desktop_notice: bool,
+    /// The same for the AI browser (yi_browser)
+    browser_notice: bool,
+    /// The session's appended system prompt still has to go out with the next prompt (new tool session or changed)
+    system_notice: Option<String>,
+    /// Host personal memory L0 snapshot still to go out with the next prompt (new tool session or after compaction)
+    memory_notice: Option<String>,
+    /// True when this launch carries `yi_memory` (so compaction / load fallback should re-arm `memory_notice`)
+    memory_enabled: bool,
+    /// Compact cross-account handoff summary injected if `session/load` fell back to a fresh ACP session
+    account_handoff: Option<String>,
+    next_id: u64,
+    pending: HashMap<u64, Pending>,
+    session_id: Option<String>,
+    prompting: bool,
+    queue: Vec<Prompt>,
+    /// initialize declared support for image input
+    image_ok: bool,
+    /// initialize declared support for session/resume (attach without history replay)
+    can_resume: bool,
+    /// Model switch requested before the session was created
+    want_model: Option<String>,
+    /// Target of the `session/set_model` in flight. One at a time, so answers can't arrive out of order
+    switching: Option<String>,
+    /// The latest pick made while a switch was in flight; sent once that one answers (earlier picks are skipped)
+    queued_model: Option<String>,
+    /// The model the tool confirmed it is on (`session/new`, then each successful `session/set_model`); a failed
+    /// switch puts the session back on it. Cursor's parameterized sessions use `cursor.config_model` instead
+    model_current: Option<String>,
+    seg: Option<(Seg, String, String)>,
+    seg_n: u64,
+    tools: HashMap<String, ToolState>,
+    perms: HashMap<String, Value>,
+    /// During session/load replay
+    loading: bool,
+    record_replay: bool,
+    /// During replay, skip this many leading user messages, and how far the replay has got
+    replay_skip: usize,
+    replay_users: usize,
+    plan_mode: Option<String>,
+    /// The tool's mode when the session was created (not the plan one); switched back to when leaving read-only planning
+    base_mode: Option<String>,
+    /// Current permission mode; can change during the session
+    perm: String,
+    /// The tool has an ACP mode for every permission mode (Antigravity), so each one is set with session/set_mode
+    native_modes: bool,
+    /// The tool's current ACP mode id, when `native_modes`
+    native_mode: Option<String>,
+    /// ACP `elicitation/create` form requests (Antigravity's `ask_question` and MCP form elicitations)
+    elicits: HashMap<String, PendingElicit>,
+    elicit_seq: u64,
+    /// Auth methods returned by initialize. We don't call authenticate up front (cursor_login opens a browser,
+    /// and with CURSOR_API_KEY set it isn't needed at all). Cursor authentication failures must be
+    /// surfaced instead of starting a browser login on a headless host; other tools retry once.
+    auth_method: Option<String>,
+    auth_tried: bool,
+    /// This run continues an existing session (session/load was sent) rather than a new one; reset to false when load fails and we fall back to a new session
+    resumed: bool,
+    /// Kiro compacts in the background after its /compact turn has ended, and a prompt sent meanwhile never gets
+    /// an answer. Between `_kiro.dev/compaction/status` started and completed, messages wait in `queue`
+    compacting: Option<i64>,
+    /// The last prompt we sent was /compact, so the next compaction is manual
+    compact_manual: bool,
+    /// Tool call ids suppressed during muted `session/load` replay (never re-emit if flushed afterwards)
+    muted_tools: HashSet<String>,
+    /// Strictly read-only code review side chat guard
+    read_only_review: bool,
+}
+
+impl State {
+    fn req(&mut self, kind: Pending, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        self.pending.insert(self.next_id, kind);
+        json!({"jsonrpc":"2.0","id": self.next_id, "method": method, "params": params})
+    }
+
+    /// A turn ended: a subagent call the tool never reported as finished mustn't swallow the next turn
+    fn end_subagents(&mut self) {
+        self.qoder.subagents.clear();
+        self.qoder.hidden.clear();
+    }
+
+    /// Answering a wakeup's approval/question means work is about to resume: reset the quiet window so a long
+    /// wait for the user doesn't let the next settle tick close the turn before the tool starts output again
+    fn resume_wake_after_approval(&mut self) {
+        if let Some(w) = self.qoder.wake.as_mut() {
+            w.last = now_ms();
+            w.trailing_text = false;
+        }
+    }
+
+    /// When replaying history that doesn't need recording, drop content events
+    fn muted(&self) -> bool {
+        self.loading && (!self.record_replay || (self.replay_skip > 0 && self.replay_users <= self.replay_skip))
+    }
+
+    fn ready_to_prompt(&self) -> bool {
+        self.session_id.is_some()
+            && !config_pending(self)
+            && !self.prompting
+            && !self.loading
+            && self.compacting.is_none()
+            && !self.pending.values().any(|p| matches!(p, Pending::AgyResume))
+            && self.agy.watch.as_ref().is_none_or(|watch| !watch.reopened)
+    }
+}
+
+/// Arguments for entering ACP mode: a subcommand for Cursor and Kiro, a flag for Qoder and CodeBuddy
+pub fn acp_arg(tool: ToolKind) -> &'static str {
+    match tool {
+        ToolKind::Qoder | ToolKind::Codebuddy => "--acp",
+        _ => "acp",
+    }
+}
+
+pub fn build_args(spec: &StartSpec) -> Vec<String> {
+    let mut a = vec![acp_arg(spec.tool).to_string()];
+    if spec.tool == ToolKind::Kiro {
+        if spec.permission_mode == "bypass" {
+            a.push("--trust-all-tools".into());
+        }
+        if let Some(m) = spec.model.as_ref().filter(|m| !m.is_empty()) {
+            a.push("--model".into());
+            a.push(m.clone());
+        }
+    }
+    // Allow-all: agy never sends its subagents' approval requests over ACP, so only this flag lets them run commands
+    if spec.tool == ToolKind::Antigravity && spec.permission_mode == "bypass" {
+        a.push("--dangerously-skip-permissions".into());
+    }
+    a.extend(spec.extra_args.iter().cloned());
+    if spec.tool == ToolKind::Kiro && spec.permission_mode != "bypass" {
+        // Trust only the gateway servers the user turned on; their live grants still gate every call
+        let has = |name: &str| spec.mcp_servers.iter().any(|server| server["name"] == name);
+        let mut rules = vec![];
+        if has(crate::mcp::DESKTOP_SERVER) {
+            rules.extend(crate::computer_use::tool_names().map(|name| format!("@{}/{name}", crate::mcp::DESKTOP_SERVER)));
+        }
+        if has(crate::mcp::BROWSER_SERVER) {
+            rules.extend(yi_browser::tool_names().map(|name| format!("@{}/{name}", crate::mcp::BROWSER_SERVER)));
+        }
+        if has(crate::mcp::MEMORY_SERVER) {
+            rules.extend(crate::memory::tool_names().map(|name| format!("@{}/{name}", crate::mcp::MEMORY_SERVER)));
+        }
+        if has(crate::mcp::SESSION_SERVER) {
+            rules.extend(crate::session_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::SESSION_SERVER)));
+        }
+        if has(crate::mcp::REVIEW_SERVER) {
+            rules.extend(crate::review_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::REVIEW_SERVER)));
+        }
+        if !rules.is_empty() {
+            let rules = rules.join(",");
+            if let Some(index) = a.iter().rposition(|arg| arg == "--trust-tools" || arg.starts_with("--trust-tools=")) {
+                if a[index].contains('=') { a[index].push(','); a[index].push_str(&rules); }
+                else if let Some(value) = a.get_mut(index + 1) { value.push(','); value.push_str(&rules); }
+            } else { a.extend(["--trust-tools".into(), rules]); }
+        }
+    }
+    a
+}
+
+pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<AdapterCmd>) {
+    let args = build_args(&spec);
+    let mut p = match JsonProc::spawn_with_env(&spec.program, &args, &spec.cwd, &spec.env, &spec.env_unset) {
+        Ok(p) => p,
+        Err(e) => return em.exited(Some(format!("启动 {} 失败: {e}", spec.tool.as_str()))),
+    };
+    let mut st = State {
+            perm: spec.permission_mode.clone(),
+            native_modes: spec.tool == ToolKind::Antigravity,
+            desktop_notice: spec.mcp_servers.iter().any(|server| server["name"] == crate::mcp::DESKTOP_SERVER),
+            browser_notice: spec.mcp_servers.iter().any(|server| server["name"] == crate::mcp::BROWSER_SERVER),
+            system_notice: super::acp_system_notice(&spec),
+            memory_notice: super::acp_memory_notice(&spec),
+            memory_enabled: spec.memory_prompt.is_some()
+            || spec.mcp_servers.iter().any(|server| server["name"] == crate::mcp::MEMORY_SERVER),
+            read_only_review: spec.read_only_review,
+            agy: AgyState { enabled: spec.tool == ToolKind::Antigravity, effort: spec.effort.clone().filter(|e| !e.is_empty() && spec.tool == ToolKind::Antigravity), ..Default::default() },
+            cursor: CursorState { enabled: spec.tool == ToolKind::Cursor, ..Default::default() },
+            qoder: QoderState { config_dir: (spec.tool == ToolKind::Qoder).then(|| qoder_tasks::config_dir(&spec.cwd, &spec.env, &spec.env_unset)), ..Default::default() },
+            ..Default::default()
+        };
+    let init = st.req(
+        Pending::Init,
+        "initialize",
+        json!({"protocolVersion":1,
+               "clientCapabilities":client_capabilities(spec.tool),
+               "clientInfo":{"name":"yi-console","version":DAEMON_VERSION}}),
+    );
+    let _ = p.send(&init).await;
+
+    let mut killed = false;
+    let mut fatal: Option<String> = None;
+    let mut agy_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    agy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut agy_idle_tick = tokio::time::interval(std::time::Duration::from_millis(500));
+    agy_idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut agy_refresh: Option<tokio::task::JoinHandle<AgyRefreshBatch>> = None;
+    let mut qoder_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    qoder_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let startup_timeout = tokio::time::sleep(std::time::Duration::from_secs(60));
+    tokio::pin!(startup_timeout);
+    loop {
+        tokio::select! {
+            _ = &mut startup_timeout, if spec.tool == ToolKind::Cursor && st.session_id.is_none() => {
+                fatal = Some("Cursor 启动超时（60 秒未创建会话），请检查账号登录状态和网络后重试".into());
+                killed = true;
+                break;
+            }
+            line = p.stdout.next_line() => {
+                let Ok(Some(line)) = line else { break };
+                let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                match handle(&mut st, &spec, &v, &em) {
+                    Ok(outs) => for out in outs { let _ = p.send(&out).await; },
+                    Err(msg) => { fatal = Some(msg); killed = true; break; }
+                }
+                if let Some(m) = next_model(&mut st) { let _ = p.send(&m).await; }
+                if let Some(m) = next_config(&mut st) { let _ = p.send(&m).await; }
+                if let Some(m) = next_effort(&mut st) { let _ = p.send(&m).await; }
+                drain_queued_prompt(&mut st, &em, &mut p).await;
+            }
+            _ = agy_tick.tick(), if agy_refresh.is_none() && (st.agy.watch.is_some() || (st.agy.enabled && (!st.agy.open_bg_calls.is_empty() || !st.agy.bg_tasks.is_empty() || !st.agy.carry.bg_tasks.is_empty()))) => {
+                if let Some(req) = snapshot_agy_refresh(&st, false) {
+                    agy_refresh = Some(tokio::task::spawn_blocking(move || run_agy_refresh(req)));
+                } else if st.agy.watch.is_some() {
+                    if let Some(m) = poll_agy_watch(&mut st, &spec, &em) {
+                        let _ = p.send(&m).await;
+                    }
+                    drain_queued_prompt(&mut st, &em, &mut p).await;
+                }
+            }
+            _ = agy_idle_tick.tick(), if agy_refresh.is_none() && st.agy.enabled && st.session_id.is_some() && !st.loading && !st.prompting && st.agy.watch.is_none() && st.queue.is_empty() => {
+                if let Some(req) = snapshot_agy_refresh(&st, true) {
+                    agy_refresh = Some(tokio::task::spawn_blocking(move || run_agy_refresh(req)));
+                }
+            }
+            res = async { agy_refresh.as_mut().unwrap().await }, if agy_refresh.is_some() => {
+                agy_refresh = None;
+                if let Ok(batch) = res {
+                    if st.session_id.as_deref() == Some(batch.parent_sid.as_str()) {
+                        match batch.kind {
+                            AgyRefreshKind::Watch => {
+                                let now = tokio::time::Instant::now();
+                                let mut preloaded_subs = HashSet::new();
+                                if let Some(watch) = st.agy.watch.as_mut() {
+                                    watch.parent.apply_delta(batch.parent, now);
+                                    for (sub_id, delta) in batch.subs {
+                                        if let Some(tracker) = watch.subagents.get_mut(&sub_id) {
+                                            tracker.transcript.apply_delta(delta, now);
+                                            preloaded_subs.insert(sub_id);
+                                        }
+                                    }
+                                }
+                                if st.agy.watch.is_some() {
+                                    if let Some(m) = poll_agy_watch_with_cache(&mut st, &spec, &em, true, Some(&preloaded_subs)) {
+                                        let _ = p.send(&m).await;
+                                    }
+                                    drain_queued_prompt(&mut st, &em, &mut p).await;
+                                }
+                            }
+                            AgyRefreshKind::PromptBg => {
+                                let now = tokio::time::Instant::now();
+                                st.agy.parent_transcript.apply_delta(batch.parent, now);
+                                poll_agy_prompt_bg_loaded(&mut st, &em);
+                                drain_queued_prompt(&mut st, &em, &mut p).await;
+                            }
+                            AgyRefreshKind::Idle => {
+                                let now = tokio::time::Instant::now();
+                                let changed = st.agy.parent_transcript.apply_delta(batch.parent, now);
+                                if let Some(m) = poll_agy_idle_transcript_with_change(&mut st, &spec, &em, &batch.brain_dir, changed) {
+                                    let _ = p.send(&m).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Task notifications can wake Qoder after the ACP prompt has returned. Its task files still change.
+            _ = qoder_tick.tick(), if st.qoder.config_dir.is_some() && st.session_id.is_some() && !st.loading => {
+                if let Some(dir) = &st.qoder.config_dir {
+                    em.sync_qoder_plan(dir);
+                }
+                qoder_wake_settle(&mut st, &em);
+            }
+            cmd = rx.recv() => match cmd {
+                Some(AdapterCmd::Send(next)) => {
+                    em.status(SessionStatus::Running, None);
+                    if retry_failed_model(&mut st) {
+                        if let Some(m) = next_config(&mut st) { let _ = p.send(&m).await; }
+                    }
+                    st.queue.push(next);
+                    drain_queued_prompt(&mut st, &em, &mut p).await;
+                }
+                Some(AdapterCmd::SetModel(model)) => {
+                    // Parameters chosen for the previous model don't carry over
+                    st.cursor.wanted.clear();
+                    st.cursor.config_queue.clear();
+                    st.cursor.model_failed = None;
+                    st.cursor.model_retried = false;
+                    if st.agy.enabled {
+                        if let Some(opt) = st.agy.models.iter().find(|m| m.id == model) {
+                            if st.agy.effort.as_deref().is_some_and(|e| !opt.efforts.iter().any(|l| l == e)) {
+                                st.agy.effort = None;
+                            }
+                        }
+                    }
+                    if st.session_id.is_some() {
+                        if st.cursor.parameterized {
+                            st.cursor.config_queue.push(("model".into(), base_model(&model).into()));
+                            if let Some(m) = next_config(&mut st) { let _ = p.send(&m).await; }
+                        } else if let Some(m) = request_model(&mut st, model) {
+                            let _ = p.send(&m).await;
+                        }
+                    } else {
+                        st.want_model = Some(model);
+                        st.cursor.spec_params_stale = true;
+                    }
+                }
+                Some(AdapterCmd::SetModelConfig { id, value }) => {
+                    st.cursor.wanted.retain(|(k, _)| *k != id);
+                    st.cursor.wanted.push((id.clone(), value.clone()));
+                    st.cursor.config_queue.push((id, value));
+                    if let Some(m) = next_config(&mut st) { let _ = p.send(&m).await; }
+                }
+                Some(AdapterCmd::SetEffort(effort)) if spec.tool == ToolKind::Antigravity => {
+                    if effort.is_empty() {
+                        // Back to "default": clear the override and reset the current model once if it offers a default level
+                        st.agy.effort = None;
+                        if let Some(m) = reset_effort_to_default(&mut st) { let _ = p.send(&m).await; }
+                    } else {
+                        st.agy.effort = Some(effort);
+                        if let Some(m) = next_effort(&mut st) { let _ = p.send(&m).await; }
+                    }
+                }
+                Some(AdapterCmd::SetPermissionMode(mode)) => {
+                    let was_plan = st.perm == "plan";
+                    st.perm = mode;
+                    if let Some(m) = apply_mode(&mut st, was_plan) {
+                        let _ = p.send(&m).await;
+                    }
+                }
+                Some(AdapterCmd::Interrupt) => {
+                    // Messages held during a compaction have no turn to cancel: drop them and end the wait here
+                    if st.compacting.is_some() && !st.prompting && !st.queue.is_empty() {
+                        st.queue.clear();
+                        em.event(EventBody::TurnEnd { stop_reason: Some("cancelled".into()), model: None });
+                    }
+                    // The watch's turn is only open while the parent's wakeup runs. Interrupting that stops the parent;
+                    // subagents still running stay background tasks (stopped one by one from the list)
+                    if st.agy.watch.as_ref().is_some_and(|w| w.reopened) {
+                        carry_agy_watch(&mut st, &em);
+                        if let Some(sid) = st.session_id.as_deref() {
+                            let dir = agy_brain_dir();
+                            st.agy.parent_transcript.seed_stamp(&dir, sid);
+                            st.agy.wake_from = count_agy_transcript_steps(&dir, sid);
+                        }
+                        st.agy.pending_flush = None;
+                        st.prompting = false;
+                        st.end_subagents();
+                        let keep_watch = !st.agy.carry.is_empty() && st.session_id.is_some();
+                        if keep_watch {
+                            if let Some(sid) = st.session_id.clone() {
+                                let steps = st.agy.wake_from;
+                                let mut w = AgyWatch::new(sid, agy_brain_dir(), steps, steps, None, HashMap::new(), HashMap::new(), st.perm != "bypass");
+                                w.adopt(std::mem::take(&mut st.agy.carry));
+                                w.detached = true;
+                                st.agy.watch = Some(w);
+                            }
+                        }
+                        em.watch_active(keep_watch);
+                        em.event(EventBody::TurnEnd { stop_reason: Some("cancelled".into()), model: None });
+                    }
+                    // A Qoder wakeup has no prompt in flight to cancel: close the reopened turn here
+                    if st.qoder.wake.take().is_some() {
+                        st.end_subagents();
+                        flush(&mut st, &em);
+                        em.watch_active(false);
+                        em.event(EventBody::TurnEnd { stop_reason: Some("cancelled".into()), model: None });
+                    }
+                    if let Some(sid) = st.session_id.clone() {
+                        for (rid, rpc_id) in st.perms.drain().chain(st.cursor.asks.drain()) {
+                            let _ = p.send(&json!({"jsonrpc":"2.0","id":rpc_id,
+                                "result":{"outcome":{"outcome":"cancelled"}}})).await;
+                            em.event(EventBody::PermissionResolved { request_id: rid, option_id: "cancelled".into(), answers: vec![] });
+                        }
+                        for (rid, el) in st.elicits.drain() {
+                            let _ = p.send(&elicit_response(&el, "cancelled", &[])).await;
+                            em.event(EventBody::PermissionResolved { request_id: rid, option_id: "cancelled".into(), answers: vec![] });
+                        }
+                        let _ = p.send(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":sid}})).await;
+                    }
+                }
+                Some(AdapterCmd::Permission { request_id, option_id, answers }) => {
+                    let resolved = st.elicits.contains_key(&request_id)
+                        || st.cursor.asks.contains_key(&request_id)
+                        || st.perms.contains_key(&request_id);
+                    if let Some(el) = st.elicits.remove(&request_id) {
+                        let _ = p.send(&elicit_response(&el, &option_id, &answers)).await;
+                        let resolved_answers = if option_id == "cancelled" { vec![] } else { answers };
+                        em.event(EventBody::PermissionResolved { request_id, option_id, answers: resolved_answers });
+                    } else if let Some(rpc_id) = st.cursor.asks.remove(&request_id) {
+                        let outcome = match option_id.as_str() {
+                            QUESTION_ANSWER => json!({"outcome":"answered","answers":answers.iter()
+                                .filter(|a| !a.selected.is_empty())
+                                .map(|a| json!({"questionId":a.question_id,"selectedOptionIds":a.selected}))
+                                .collect::<Vec<_>>()}),
+                            "cancelled" => json!({"outcome":"cancelled"}),
+                            _ => json!({"outcome":"skipped","reason":"User skipped questions"}),
+                        };
+                        let _ = p.send(&json!({"jsonrpc":"2.0","id":rpc_id,"result":{"outcome":outcome}})).await;
+                        em.event(EventBody::PermissionResolved { request_id, option_id, answers });
+                    } else if let Some(rpc_id) = st.perms.remove(&request_id) {
+                        let outcome = if option_id == "cancelled" {
+                            json!({"outcome":"cancelled"})
+                        } else {
+                            json!({"outcome":"selected","optionId":option_id})
+                        };
+                        let _ = p.send(&json!({"jsonrpc":"2.0","id":rpc_id,"result":{"outcome":outcome}})).await;
+                        em.event(EventBody::PermissionResolved { request_id, option_id, answers: vec![] });
+                    }
+                    // Answering a wakeup's approval means work is about to resume: reset the quiet window so a long
+                    // wait for the user doesn't let the next tick settle before the tool starts output again
+                    if resolved {
+                        st.resume_wake_after_approval();
+                    }
+                }
+                Some(AdapterCmd::StopTask(task)) if st.agy.enabled => {
+                    // Background task ids are subagent conversation ids
+                    if let Some(m) = stop_agy_subagent(&mut st, &em, &task) {
+                        let _ = p.send(&m).await;
+                    }
+                }
+                Some(AdapterCmd::Kill) | None => { killed = true; break; }
+                Some(_) => {}
+            }
+        }
+    }
+    drop_agy_watch(&mut st, &em);
+    flush(&mut st, &em);
+    let msg = p.finish(killed).await;
+    em.exited(fatal.or(msg));
+}
+
+async fn drain_queued_prompt(st: &mut State, em: &Emitter, p: &mut JsonProc) -> bool {
+    if st.ready_to_prompt() && !st.queue.is_empty() {
+        let next = st.queue.remove(0);
+        em.status(SessionStatus::Running, None);
+        let m = prompt(st, em, &next);
+        let _ = p.send(&m).await;
+        true
+    } else {
+        false
+    }
+}
+
+/// Cursor only exposes individual model parameters when `parameterizedModelPicker` is declared;
+/// Antigravity only sends `elicitation/create` for `ask_question` when `elicitation.form` is declared.
+pub fn client_capabilities(tool: ToolKind) -> Value {
+    let mut caps = json!({"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false});
+    if tool == ToolKind::Cursor { caps["_meta"] = json!({"parameterizedModelPicker":true}); }
+    if tool == ToolKind::Antigravity { caps["elicitation"] = json!({"form":{}}); }
+    caps
+}
+
+
+fn prompt(st: &mut State, em: &Emitter, p: &Prompt) -> Value {
+    let brain_dir = st.agy.enabled.then(agy_brain_dir);
+    prompt_with_brain_dir(st, em, p, brain_dir.as_deref())
+}
+
+fn prompt_with_brain_dir(st: &mut State, em: &Emitter, p: &Prompt, brain_dir: Option<&std::path::Path>) -> Value {
+    st.prompting = true;
+    // A real prompt now owns the turn: drop any reopened wakeup so it doesn't add a stray TurnEnd later
+    if st.qoder.wake.take().is_some() {
+        flush(st, em);
+        em.watch_active(false);
+        // The wake's foreground Agent / Task calls never reported a terminal status; left in `subagents` they
+        // would swallow this prompt's reply and hide its tool calls. Keep `hidden` so their late updates stay filtered.
+        st.qoder.subagents.clear();
+    }
+    st.agy.last_reply.clear();
+    st.compact_manual = is_compact_command(&p.text);
+    st.agy.compact = None;
+    st.kiro.turn_credits = 0.0;
+    st.agy.pending_calls.clear();
+    st.agy.send_baselines.clear();
+    st.agy.open_bg_calls.clear();
+    st.agy.bg_tasks.clear();
+    st.agy.seen_system_steps.clear();
+    // The watch can't run during a prompt (the parent's own steps would look like a wakeup): its running subagents
+    // wait in agy_carry for this prompt's watch. A report arriving meanwhile is handed to this turn by agy itself
+    carry_agy_watch(st, em);
+    if st.agy.enabled {
+        st.tools.retain(|_, tool| !tool.agy_detached);
+    }
+    st.agy.replay_hidden.clear();
+    let unresumed = std::mem::take(&mut st.agy.carry.unresumed_items);
+    let pre_steps = match (st.session_id.as_deref(), brain_dir) {
+        (Some(sid), Some(dir)) if st.agy.enabled => st.agy.parent_transcript.refresh(dir, sid),
+        _ => std::sync::Arc::new(vec![]),
+    };
+    st.agy.pre_turn_steps = pre_steps.len();
+    st.agy.wake_from = st.agy.pre_turn_steps;
+    st.agy.pending_flush = None;
+    st.agy.replay = if st.agy.enabled {
+        let history = if st.agy.last_streamed_steps < pre_steps.len() {
+            extract_agy_history(&pre_steps[st.agy.last_streamed_steps..])
+        } else {
+            vec![]
+        };
+        AgyReplayGuard::new(&p.text, unresumed, history)
+    } else {
+        None
+    };
+    let sid = st.session_id.clone().unwrap_or_default();
+    if st.cursor.enabled {
+        if let Some((prior, extra)) = split_compact(&p.text) {
+            return cursor_compact_start(st, em, &prior, extra);
+        }
+    }
+    if st.agy.enabled && st.compact_manual && !pre_steps.is_empty() {
+        let pre_tokens = agy_last_step_tokens(&pre_steps).or(st.agy.context_tokens);
+        st.agy.compact = Some(AgyCompact { started: now_ms(), pre_tokens });
+        em.event(EventBody::Compact {
+            phase: "start".into(),
+            trigger: Some("manual".into()),
+            pre_tokens: None,
+            post_tokens: None,
+            duration_ms: None,
+        });
+    }
+    let mut blocks = vec![];
+    if !p.images.is_empty() {
+        if st.image_ok {
+            for i in &p.images {
+                blocks.push(json!({"type":"image","mimeType":i.mime_type,"data":i.data}));
+            }
+        } else {
+            em.event(EventBody::Error {
+                message: "这个工具不支持图片输入，图片没有发送".into(),
+            });
+        }
+    }
+    // Slash commands must stay the first block for the tool to recognize them; the notice waits for a real prompt
+    if !p.text.trim_start().starts_with('/') {
+        if let Some(mem) = st.memory_notice.take() {
+            blocks.push(json!({"type":"text","text":mem}));
+        }
+        if let Some(notice) = st.system_notice.take() {
+            blocks.push(json!({"type":"text","text":notice}));
+        }
+        if let Some(handoff) = st.account_handoff.take() {
+            blocks.push(json!({"type":"text","text":handoff}));
+        }
+    }
+    if st.desktop_notice && !p.text.trim_start().starts_with('/') {
+        st.desktop_notice = false;
+        blocks.push(json!({"type":"text","text":crate::computer_use::acp_notice()}));
+    }
+    if st.browser_notice && !p.text.trim_start().starts_with('/') {
+        st.browser_notice = false;
+        blocks.push(json!({"type":"text","text":crate::browser::acp_notice()}));
+    }
+    if !p.text.trim().is_empty() || blocks.is_empty() {
+        blocks.push(json!({"type":"text","text":p.text}));
+    }
+    st.req(
+        Pending::Prompt,
+        "session/prompt",
+        json!({"sessionId":sid,"prompt":blocks}),
+    )
+}
+
+/// Of the permission modes, only read-only planning needs the tool's cooperation (ACP session mode); the rest we handle at approval time
+fn apply_mode(st: &mut State, was_plan: bool) -> Option<Value> {
+    let sid = st.session_id.clone()?;
+    if st.native_modes {
+        let target = antigravity_mode(&st.perm);
+        if st.native_mode.as_deref() == Some(target) {
+            return None;
+        }
+        st.native_mode = Some(target.to_string());
+        return Some(st.req(Pending::Other, "session/set_mode", json!({"sessionId":sid,"modeId":target})));
+    }
+    let target = if st.perm == "plan" {
+        st.plan_mode.clone()?
+    } else if was_plan {
+        st.base_mode.clone()?
+    } else {
+        return None;
+    };
+    Some(st.req(Pending::Other, "session/set_mode", json!({"sessionId":sid,"modeId":target})))
+}
+
+
+fn set_model(st: &mut State, model: &str) -> Value {
+    let sid = st.session_id.clone().unwrap_or_default();
+    st.switching = Some(model.to_string());
+    // Clear the previous model's thinking levels so next_effort waits for the new model's configOptions
+    st.agy.thought_levels.clear();
+    st.agy.thought_current = None;
+    st.req(
+        Pending::SetModel,
+        "session/set_model",
+        json!({"sessionId":sid,"modelId":model}),
+    )
+}
+
+/// A model picked by the user: sent now, or after the switch in flight answers (only the latest pick is kept)
+fn request_model(st: &mut State, model: String) -> Option<Value> {
+    if st.switching.is_some() {
+        st.queued_model = Some(model);
+        return None;
+    }
+    st.queued_model = None;
+    Some(set_model(st, &model))
+}
+
+/// The pick that waited for the previous switch to answer
+fn next_model(st: &mut State) -> Option<Value> {
+    if st.switching.is_some() || st.session_id.is_none() {
+        return None;
+    }
+    let model = st.queued_model.take()?;
+    Some(set_model(st, &model))
+}
+
+
+fn flush(st: &mut State, em: &Emitter) {
+    let Some((seg, id, mut text)) = st.seg.take() else {
+        return;
+    };
+    if st.loading && seg == Seg::User && !text.trim().is_empty() {
+        st.replay_users += 1;
+    }
+    if text.trim().is_empty() || st.muted() {
+        return;
+    }
+    if st.agy.enabled && !st.loading && seg != Seg::User {
+        if let Some(guard) = st.agy.replay.as_mut() {
+            match guard.consume_text(seg, &text) {
+                AgyReplayAction::Drop => return,
+                AgyReplayAction::StripPrefix(rest) => {
+                    st.agy.replay = None;
+                    text = rest;
+                }
+                AgyReplayAction::Pass => {
+                    st.agy.replay = None;
+                }
+            }
+        }
+    }
+    if seg == Seg::Agent && !st.loading {
+        st.agy.last_reply = text.clone();
+    }
+    em.event(match seg {
+        Seg::Agent => EventBody::AssistantText { id, text },
+        Seg::Thought => EventBody::Thinking { id, text },
+        Seg::User => EventBody::UserMessage { text, images: vec![], origin: None },
+    });
+}
+
+fn chunk(st: &mut State, em: &Emitter, seg: Seg, text: &str) {
+    // Antigravity echoes the prompt as user_message_chunk in a live turn too; the hub already recorded it.
+    // Flush any preceding segment first so a replayed reply before the prompt echo can't concatenate with the new turn.
+    if seg == Seg::User && !st.loading {
+        flush(st, em);
+        if st.agy.enabled {
+            if let Some(guard) = st.agy.replay.as_mut() {
+                if guard.on_user_chunk(text) {
+                    st.agy.replay = None;
+                }
+            }
+        }
+        return;
+    }
+    if seg != Seg::User && !st.loading && !st.qoder.subagents.is_empty() {
+        return;
+    }
+    // The emulated /compact's summary is handed to the next session, not shown as a reply
+    if !st.loading {
+        if let Some(c) = st.cursor.compact.as_mut().filter(|c| !c.replacing) {
+            if seg == Seg::Agent {
+                c.summary.push_str(text);
+            }
+            return;
+        }
+    }
+    let same = matches!(&st.seg, Some((s, _, _)) if *s == seg);
+    if !same {
+        flush(st, em);
+        st.seg_n += 1;
+        st.seg = Some((seg, format!("{}-{}", em.session_id(), st.seg_n), String::new()));
+    }
+    if let Some((_, id, buf)) = st.seg.as_mut() {
+        buf.push_str(text);
+        if !st.loading {
+            if st.agy.enabled {
+                if let Some(guard) = st.agy.replay.as_mut() {
+                    guard.clear_user_buf();
+                    if guard.might_match_prefix(seg, buf) {
+                        return;
+                    }
+                    // Diverged from pre-turn history: disarm guard and emit the buffered text as the first delta.
+                    st.agy.replay = None;
+                    match seg {
+                        Seg::Agent => em.event(EventBody::AssistantDelta { id: id.clone(), delta: buf.clone() }),
+                        Seg::Thought => em.event(EventBody::ThinkingDelta { id: id.clone(), delta: buf.clone() }),
+                        Seg::User => {}
+                    }
+                    return;
+                }
+            }
+            match seg {
+                Seg::Agent => em.event(EventBody::AssistantDelta {
+                    id: id.clone(),
+                    delta: text.to_string(),
+                }),
+                Seg::Thought => em.event(EventBody::ThinkingDelta {
+                    id: id.clone(),
+                    delta: text.to_string(),
+                }),
+                Seg::User => {}
+            }
+        }
+    }
+}
+
+fn content_text(c: &Value) -> String {
+    if let Some(t) = c["text"].as_str() {
+        return t.to_string();
+    }
+    String::new()
+}
+
+/// When cursor-agent creates a file it stuffs the diff header into the body: oldText is "-- /dev/null",
+/// and the first line of newText is "++ b/<path>". Strip these and treat it as a new file.
+fn clean_diff_texts(old: Option<&str>, new: Option<&str>) -> (Option<String>, Option<String>) {
+    let is_header = |l: &str| l.starts_with("++ b/") || l.starts_with("+++ b/") || l.starts_with("+++ /");
+    let old = old.filter(|o| !matches!(o.trim(), "-- /dev/null" | "--- /dev/null"));
+    let new = new.map(|n| match n.split_once('\n') {
+        Some((first, rest)) if old.is_none() && is_header(first) => rest,
+        None if old.is_none() && is_header(n) => "",
+        _ => n,
+    });
+    (old.map(str::to_string), new.map(str::to_string))
+}
+
+
+/// The `mcp__<server>__<tool>` name of a permission request for a built-in gateway tool (`yi_browser`, `yi_memory`,
+/// `yi_session`, `yi_review`). Exact forms only, never a substring of free input or a display title on a non-MCP tool:
+/// Claude/Qoder/CodeBuddy use `mcp__<server>__<tool>`, Antigravity uses `mcp_<server>_<tool>`, Qoder titles
+/// `<tool> (<server>)`, and CodeBuddy wraps calls in `DeferExecuteTool` with `toolName` in the input.
+fn gateway_tool(name: &str, kind: Option<&str>, title: &str, input: &Value) -> Option<String> {
+    let kind_low = kind.unwrap_or("").trim().to_ascii_lowercase();
+    if matches!(kind_low.as_str(), "execute" | "edit" | "delete" | "move") {
+        return None;
+    }
+    let trimmed_name = name.trim();
+    let generic_name = trimmed_name.is_empty()
+        || trimmed_name.eq_ignore_ascii_case("tool")
+        || trimmed_name.eq_ignore_ascii_case("other");
+    let allow_title_fallback = generic_name && (kind_low.is_empty() || kind_low == "other");
+    let check_server = |server: &str, is_known: &dyn Fn(&str) -> bool| -> Option<String> {
+        let double_prefix = format!("mcp__{server}__");
+        let single_prefix = format!("mcp_{server}_");
+        let known = |n: &str| {
+            n.strip_prefix(&double_prefix)
+                .or_else(|| n.strip_prefix(&single_prefix))
+                .filter(|t| is_known(t))
+                .map(|t| format!("{double_prefix}{t}"))
+        };
+        if let Some(n) = known(trimmed_name) {
+            return Some(n);
+        }
+        if trimmed_name == "DeferExecuteTool" {
+            if let Some(n) = input["toolName"].as_str().and_then(known) {
+                return Some(n);
+            }
+        }
+        if !allow_title_fallback {
+            return None;
+        }
+        if let Some(n) = known(title) {
+            return Some(n);
+        }
+        let suffix = format!(" ({server})");
+        title.strip_suffix(&suffix).filter(|t| is_known(t)).map(|t| format!("{double_prefix}{t}"))
+    };
+    check_server(crate::mcp::BROWSER_SERVER, &|t| yi_browser::tool_names().any(|x| x == t))
+        .or_else(|| check_server(crate::mcp::MEMORY_SERVER, &|t| crate::memory::tool_names().any(|x| x == t)))
+        .or_else(|| check_server(crate::mcp::SESSION_SERVER, &|t| crate::session_mcp::tool_names().any(|x| x == t)))
+        .or_else(|| check_server(crate::mcp::REVIEW_SERVER, &|t| crate::review_mcp::tool_names().any(|x| x == t)))
+}
+
+fn new_or_load(st: &mut State, spec: &StartSpec) -> Value {
+    match &spec.resume {
+        Some(sid) if st.agy.enabled && !spec.replay && st.can_resume => resume_session(st, spec, sid),
+        Some(sid) => load_session(st, spec, sid),
+        None => new_session(st, spec),
+    }
+}
+
+fn resume_session(st: &mut State, spec: &StartSpec, sid: &str) -> Value {
+    let cwd = spec.cwd.display().to_string();
+    st.loading = true;
+    st.record_replay = false;
+    st.replay_skip = 0;
+    st.replay_users = 0;
+    st.resumed = true;
+    st.req(
+        Pending::Resume,
+        "session/resume",
+        json!({"sessionId":sid,"cwd":cwd,"mcpServers":spec.mcp_servers}),
+    )
+}
+
+fn load_session(st: &mut State, spec: &StartSpec, sid: &str) -> Value {
+    let cwd = spec.cwd.display().to_string();
+    st.loading = true;
+    st.record_replay = spec.replay;
+    st.replay_skip = spec.replay_skip;
+    st.replay_users = 0;
+    st.resumed = true;
+    st.req(
+        Pending::Load,
+        "session/load",
+        json!({"sessionId":sid,"cwd":cwd,"mcpServers":spec.mcp_servers}),
+    )
+}
+
+fn new_session(st: &mut State, spec: &StartSpec) -> Value {
+    let cwd = spec.cwd.display().to_string();
+    st.req(Pending::Session, "session/new", json!({"cwd":cwd,"mcpServers":spec.mcp_servers}))
+}
+
+
+/// session/load reports the session doesn't exist (Cursor: `Session "<id>" not found`)
+fn is_missing_session(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    m.contains("no such session") || (m.contains("session") && (m.contains("not found") || m.contains("does not exist")))
+}
+
+/// models in the session/new and session/load results
+/// Cursor fills `availableModels` from a server request of its own, and when that fails lists none or only the
+/// current model; the values of its `model` option are complete, so the longer of the two is used
+pub fn parse_models(r: &Value) -> Vec<ModelOption> {
+    let listed = listed_models(r);
+    let options: Vec<ModelOption> = r["configOptions"].as_array().into_iter().flatten()
+        .filter(|o| o["id"] == "model")
+        .flat_map(|o| o["options"].as_array().into_iter().flatten())
+        // Grouped options hold their values one level down
+        .flat_map(|v| if v["options"].is_array() { v["options"].as_array().unwrap().clone() } else { vec![v.clone()] })
+        .filter_map(|v| {
+            let id = v["value"].as_str()?.to_string();
+            Some(ModelOption {
+                name: v["name"].as_str().unwrap_or(&id).to_string(),
+                description: v["description"].as_str().unwrap_or("").to_string(),
+                resolved: String::new(),
+                efforts: vec![],
+                default_effort: String::new(),
+                id,
+            })
+        })
+        .collect();
+    if options.len() > listed.len() { options } else { listed }
+}
+
+fn listed_models(r: &Value) -> Vec<ModelOption> {
+    r["models"]["availableModels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let id = m["modelId"].as_str()?.to_string();
+            Some(ModelOption {
+                name: m["name"].as_str().unwrap_or(&id).to_string(),
+                description: m["description"].as_str().unwrap_or("").to_string(),
+                resolved: String::new(),
+                efforts: vec![],
+                default_effort: String::new(),
+                id,
+            })
+        })
+        .collect()
+}
+
+/// CodeBuddy turn failures don't use JSON-RPC errors: stopReason is refusal and the error goes in `_meta["codebuddy.ai/errorMessage"]` (a JSON string)
+fn meta_error(r: &Value) -> Option<String> {
+    let raw = r["_meta"].as_object()?.iter().find(|(k, _)| k.ends_with("errorMessage"))?.1.as_str()?;
+    let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        return Some(raw.to_string());
+    };
+    let msg = v["data"]["details"].as_str().or(v["message"].as_str()).unwrap_or(raw);
+    Some(msg.to_string())
+}
+
+/// The tool's original tool name (Bash, Write…): Kiro and Qoder put it in `_meta.<tool>.toolName`
+fn meta_tool_name(u: &Value) -> Option<&str> {
+    let m = u["_meta"].as_object()?;
+    m.values().find_map(|v| v["toolName"].as_str()).or_else(|| {
+        m.iter().find(|(k, _)| k.ends_with("toolName")).and_then(|(_, v)| v.as_str())
+    })
+}
+
+fn is_auth_error(msg: &str) -> bool {
+    let lower = msg.to_lowercase();
+    lower.contains("auth") || lower.contains("login") || msg.contains("401") || msg.contains("403")
+}
+
+fn login_hint(spec: &StartSpec, msg: &str) -> String {
+    if is_auth_error(msg) {
+        let cmd = match spec.tool {
+            ToolKind::Cursor => "cursor-agent login",
+            ToolKind::Kiro => "kiro-cli login",
+            ToolKind::Qoder => "qodercli login",
+            ToolKind::Codebuddy => "codebuddy`，在里面输入 `/login",
+            ToolKind::Antigravity => "agy acp --login",
+            _ => "登录命令",
+        };
+        format!("{msg}\n请先在这台机器上执行 `{cmd}` 完成登录")
+    } else {
+        msg.to_string()
+    }
+}
+
+/// Kiro's rawOutput looks like {"items":[{"Json":{"stdout":..,"stderr":..}}]}; extract readable text where possible
+fn raw_output_text(v: &Value) -> String {
+    if let Some(s) = v.as_str() {
+        return s.to_string();
+    }
+    // CodeBuddy: {"type":"text","text":"Command: dir\nStdout: …\nStderr: …\nExit Code: 0\nSignal: (none)"}
+    if let Some(t) = v["text"].as_str() {
+        return codebuddy_bash_text(t).unwrap_or_else(|| t.to_string());
+    }
+    let mut parts = vec![];
+    for item in v["items"].as_array().into_iter().flatten() {
+        let j = if item["Json"].is_null() { item } else { &item["Json"] };
+        for k in ["stdout", "stderr"] {
+            if let Some(s) = j[k].as_str().filter(|s| !s.is_empty()) {
+                parts.push(s.to_string());
+            }
+        }
+        if let Some(s) = item["Text"].as_str() {
+            parts.push(s.to_string());
+        }
+        if parts.is_empty() {
+            if let Some(s) = j["exit_status"].as_str() {
+                parts.push(s.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        v.to_string()
+    } else {
+        parts.join("\n")
+    }
+}
+
+/// ACP `usage` in a session/prompt result. Antigravity's totalTokens is inputTokens + cachedReadTokens + outputTokens
+/// (inputTokens excludes cache hits; outputTokens includes thinking)
+fn prompt_usage(u: &Value) -> Option<Usage> {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    let usage = Usage {
+        input_tokens: n("inputTokens"),
+        output_tokens: n("outputTokens"),
+        cache_read_tokens: n("cachedReadTokens"),
+        cache_write_tokens: n("cachedWriteTokens"),
+        ..Default::default()
+    };
+    (usage.input_tokens + usage.output_tokens + usage.cache_read_tokens > 0).then_some(usage)
+}
+
+/// CodeBuddy command results are a "Command / Stdout / Stderr / Exit Code / Signal" text block; keep only the output,
+/// and add an "exit code: N" line when the exit code isn't 0 (the frontend marks it failed based on that)
+fn codebuddy_bash_text(t: &str) -> Option<String> {
+    if !t.starts_with("Command:") {
+        return None;
+    }
+    let field = |name: &str, next: &[&str]| -> Option<String> {
+        let i = t.find(&format!("\n{name}:"))? + name.len() + 2;
+        let rest = &t[i..];
+        let end = next.iter().filter_map(|n| rest.find(&format!("\n{n}:"))).min().unwrap_or(rest.len());
+        let v = rest[..end].trim();
+        (!v.is_empty() && v != "(empty)" && v != "(none)").then(|| v.to_string())
+    };
+    let tail = ["Stderr", "Exit Code", "Signal", "Error", "Background PIDs", "Process Group PGID"];
+    let mut parts: Vec<String> = [field("Stdout", &tail), field("Stderr", &tail[1..])].into_iter().flatten().collect();
+    if let Some(c) = field("Exit Code", &tail[2..]).filter(|c| c != "0") {
+        parts.push(format!("exit code: {c}"));
+    }
+    Some(parts.join("\n"))
+}
+

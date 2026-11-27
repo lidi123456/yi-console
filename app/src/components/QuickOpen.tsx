@@ -3,7 +3,7 @@ import { getT, useLang } from '../i18n';
 import { rpc } from '../transport';
 import { fuzzyScore } from '../util';
 import { KIND_LABEL, outline } from '../outline';
-import { FileIcon } from './FilePanel';
+import { FileIcon } from './fileIcons';
 import { Icon } from './Icon';
 
 const t = getT('quickOpen');

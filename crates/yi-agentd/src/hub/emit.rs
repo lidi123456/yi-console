@@ -1,0 +1,1147 @@
+use super::models::{is_effort_alias, legacy_params, sanitize_effort};
+use super::terminal::norm_cwd;
+use super::*;
+
+/// Activity-only `session.updated` broadcasts go out at most this often per session
+const ACTIVITY_PUSH_MS: i64 = 5000;
+
+/// Handle adapters use to report events to the hub
+#[derive(Clone)]
+pub struct Emitter {
+    pub(super) hub: Arc<Hub>,
+    pub(super) sid: String,
+    pub(super) gen: u64,
+}
+
+impl Emitter {
+    pub(crate) fn sync_qoder_plan(&self, config_dir: &Path) -> bool {
+        self.hub.sync_qoder_plan(&self.sid, self.gen, config_dir)
+    }
+
+    /// A yi_browser tool may run without asking: the browser is on and not paused (ACP permission requests)
+    pub fn browser_tool_allowed(&self, name: &str) -> bool {
+        self.hub.browsers.authorizes(&self.sid, name)
+    }
+
+    /// A yi_memory tool may run without CLI prompts; the gateway enforces plan mode, write policy and bot read-only
+    pub fn memory_tool_allowed(&self, name: &str) -> bool {
+        self.hub.memories.authorizes(&self.sid, name)
+    }
+
+    /// A yi_session tool may run without CLI prompts; the gateway is strictly read-only and family-scoped
+    pub fn session_tool_allowed(&self, name: &str) -> bool {
+        self.hub.session_mcp.authorizes(&self.sid, name)
+    }
+
+    /// A yi_review tool may run without CLI prompts; the gateway is strictly read-only
+    pub fn review_tool_allowed(&self, name: &str) -> bool {
+        self.hub.review_mcp.authorizes(&self.sid, name)
+    }
+
+    /// Build a fresh L0 memory snapshot for this session (used after ACP compaction or load fallback)
+    pub fn memory_prompt_snapshot(&self) -> Option<String> {
+        let info = self.hub.info(&self.sid).ok()?;
+        let settings = self.hub.settings.read().unwrap().clone();
+        if info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) || !settings.memory.enabled {
+            return None;
+        }
+        self.hub
+            .memories
+            .build_l0_prompt(Path::new(&info.cwd), &settings, info.bot.is_some())
+    }
+
+    pub fn desktop_tool_allowed(&self, name: &str) -> bool {
+        self.hub.desktop.authorizes(&self.sid, name)
+            || self.hub.browsers.authorizes(&self.sid, name)
+            || self.hub.memories.authorizes(&self.sid, name)
+            || self.hub.session_mcp.authorizes(&self.sid, name)
+            || self.hub.review_mcp.authorizes(&self.sid, name)
+    }
+
+    pub fn event(&self, body: EventBody) {
+        let end = match &body {
+            EventBody::TurnEnd { stop_reason, .. } => Some(stop_reason.clone()),
+            _ => None,
+        };
+        let hit = match &body {
+            EventBody::RateLimit { phase, resets_at, limit, .. } if phase == "hit" => Some((*resets_at, limit.clone())),
+            _ => None,
+        };
+        self.hub.emit(&self.sid, self.gen, body);
+        if let Some((resets_at, limit)) = hit {
+            self.hub.limit_hit(&self.sid, self.gen, resets_at, limit);
+        }
+        if let Some(r) = end {
+            self.hub.sync_worktree_branch_async(&self.sid);
+            self.hub.after_turn(&self.sid, self.gen, r.as_deref());
+        }
+    }
+
+    /// Slash commands reported by the tool
+    pub fn commands(&self, list: Vec<SlashCommand>) {
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
+            return;
+        };
+        let tool = rt.info.lock().unwrap().tool;
+        if !list.is_empty() {
+            self.hub
+                .tool_commands
+                .lock()
+                .unwrap()
+                .insert(tool.as_str().to_string(), list.clone());
+        }
+        rt.proc.lock().unwrap().commands = list;
+    }
+
+    /// The tool changed its permission mode itself (e.g. Claude leaving plan after planning).
+    /// Unrecognized modes are recorded as is and the UI shows the raw name, so it never disagrees with the tool's actual state
+    pub fn permission_mode(&self, mode: &str) {
+        let m = mode.to_string();
+        if m.is_empty() {
+            return;
+        }
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            if i.permission_mode.as_deref().unwrap_or("default") == m {
+                return false;
+            }
+            i.permission_mode = Some(m);
+            true
+        });
+    }
+
+    pub fn status(&self, status: SessionStatus, message: Option<String>) {
+        self.event(EventBody::Status { status, message });
+    }
+
+    pub fn external_id(&self, id: &str) {
+        let id = id.to_string();
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            if i.external_id.as_deref() == Some(id.as_str()) {
+                return false;
+            }
+            i.external_id = Some(id);
+            true
+        });
+    }
+
+    pub fn model(&self, model: &str) {
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
+            return;
+        };
+        let models = self.hub.models_for(&rt);
+        let m = model.to_string();
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            let next_effort = sanitize_effort(i.tool, Some(m.as_str()), i.effort.clone(), &models);
+            if i.model.as_deref() == Some(m.as_str()) && i.effort == next_effort {
+                return false;
+            }
+            i.model = Some(m);
+            i.effort = next_effort;
+            true
+        });
+    }
+
+    /// A switch to `expected` ended with the process on `model` (`expected` itself once confirmed, the previous model
+    /// when rejected). Recorded only while the session still names `expected`: the hub records a pick before the
+    /// adapter sees it, so another name is a newer pick on its way. Returns whether it was recorded
+    pub fn model_replaced(&self, expected: &str, model: &str) -> bool {
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
+            return false;
+        };
+        let models = self.hub.models_for(&rt);
+        let mut applied = false;
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            if i.model.as_deref().unwrap_or("") != expected {
+                return false;
+            }
+            applied = true;
+            let next = Some(model.to_string()).filter(|m| !m.is_empty());
+            let next_effort = sanitize_effort(i.tool, next.as_deref(), i.effort.clone(), &models);
+            if i.model == next && i.effort == next_effort {
+                return false;
+            }
+            i.model = next;
+            i.effort = next_effort;
+            true
+        });
+        applied
+    }
+
+    /// Models the tool reported
+    pub fn models(&self, models: Vec<ModelOption>) {
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
+            return;
+        };
+        // A process that outlives an account switch (it ends after its turn) still reports for the account it
+        // started on: saved there, and kept off the session, which now belongs to another account
+        // The account the launch environment was built from (`StartSpec.account_id`, `None` = the system login)
+        let launched = rt.proc.lock().unwrap().launched_account.clone();
+        let (tool, current) = {
+            let i = rt.info.lock().unwrap();
+            (i.tool, i.account_id.clone())
+        };
+        let effective = if self.hub.remember_models_for(tool, launched.as_deref(), &models) {
+            models
+        } else {
+            // A cut-short Cursor list: the account's saved one stays in effect
+            self.hub.saved_models(tool, launched.as_deref()).filter(|_| tool == ToolKind::Cursor).unwrap_or(models)
+        };
+        rt.proc.lock().unwrap().models = SessionModels { account: launched.clone(), list: effective.clone() };
+        if self.hub.model_account(tool, current.as_deref()) != launched {
+            return;
+        }
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            let next_effort = sanitize_effort(i.tool, i.model.as_deref(), i.effort.clone(), &effective);
+            if i.effort == next_effort {
+                return false;
+            }
+            i.effort = next_effort;
+            true
+        });
+    }
+
+    /// Cursor answered a `session/set_config_option`: its model and that model's full parameter list. This is the
+    /// only source of the cache. The user's choices win over the reported values (they are queued to be sent);
+    /// an answer for another model (a late one, after the user picked again) only fills the cache
+    pub fn model_config_confirmed(&self, model: &str, options: Vec<ModelConfigOption>) {
+        if self.hub.alive(&self.sid, self.gen).is_none() { return; }
+        self.hub.save_config(model, &options);
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            if i.model.as_deref().filter(|m| !m.is_empty()).map(base_model).is_some_and(|t| t != model) { return false; }
+            // An old `model[k=v,…]` string: its values count as the user's, and the session keeps just the model
+            let legacy = i.model.as_deref().map(legacy_params).unwrap_or_default();
+            let merged: Vec<_> = options.into_iter().map(|mut o| {
+                let mine = i.model_config_options.iter().find(|m| m.id == o.id).map(|m| m.current_value.clone()).filter(|v| !v.is_empty())
+                    .or_else(|| legacy.iter().find(|(k, _)| *k == o.id || is_effort_alias(k) && o.category == "thought_level").map(|(_, v)| v.clone()));
+                if let Some(mine) = mine.filter(|v| o.options.iter().any(|c| &c.value == v)) {
+                    o.current_value = mine;
+                }
+                o
+            }).collect();
+            let legacy_name = i.model.as_deref().is_some_and(|m| m.contains('['));
+            if i.model.is_some() && !legacy_name && i.model_config_options == merged && !i.model_config_pending { return false; }
+            if i.model.as_deref().map_or(true, str::is_empty) || legacy_name { i.model = Some(model.into()); }
+            i.model_config_options = merged;
+            i.model_config_pending = false;
+            true
+        });
+        self.hub.model_config_known(model, None);
+    }
+
+    /// Cursor rejected a switch: the session goes back to the model it is on, with the values Cursor reported for
+    /// it (not merged with the session's, which were chosen for the rejected model)
+    /// Only while the session still names `failed`: the hub records a pick before the adapter sees it, so another
+    /// name is a newer pick on its way. Returns whether the session went back
+    pub fn model_config_restored(&self, failed: &str, model: &str, options: Vec<ModelConfigOption>) -> bool {
+        if self.hub.alive(&self.sid, self.gen).is_none() { return false; }
+        // No values reported (session/new may list only the model) is not "this model has no parameters": nothing
+        // is cached, and the session shows what the cache already knows
+        let options = if options.is_empty() {
+            self.hub.stored_config(model).unwrap_or_default()
+        } else {
+            self.hub.save_config(model, &options);
+            options
+        };
+        let mut applied = false;
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            if i.model.as_deref().map(base_model) != Some(failed) { return false; }
+            applied = true;
+            i.model = Some(model.to_string());
+            i.model_config_options = options;
+            i.model_config_pending = false;
+            true
+        });
+        self.hub.model_config_known(model, None);
+        applied
+    }
+
+    /// No parameters are coming (switch failed, or this Cursor has no parameterized picker)
+    pub fn model_config_settled(&self) {
+        self.hub.set_info(&self.sid, self.gen, |i| std::mem::take(&mut i.model_config_pending));
+    }
+
+    /// Cursor refused a parameter value: show the value it actually runs with
+    pub fn model_config_value(&self, id: &str, value: &str) {
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            let Some(o) = i.model_config_options.iter_mut().find(|o| o.id == id) else { return false };
+            if o.current_value == value { return false; }
+            o.current_value = value.into();
+            true
+        });
+    }
+
+    /// Context usage percentage
+    pub fn context(&self, percent: f64) {
+        let p = (percent.clamp(0.0, 100.0) * 10.0).round() / 10.0;
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            if i.context_percent == Some(p) {
+                return false;
+            }
+            i.context_percent = Some(p);
+            true
+        });
+    }
+
+    pub fn background_tasks(&self, tasks: Vec<BackgroundTask>) {
+        let ended = tasks.is_empty();
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            if i.background_tasks == tasks {
+                return false;
+            }
+            i.background_tasks = tasks;
+            true
+        });
+        if ended {
+            self.hub.restart_when_settled(&self.sid, self.gen);
+        }
+    }
+
+    /// Track whether an adapter watch (Antigravity's `AgyWatch`) is still active waiting for background task
+    /// discovery or a reactive parent wakeup turn. Deferred restarts, idle release, and host-account switches wait
+    /// until both `background_tasks` is empty and `watch_active` is false.
+    pub fn watch_active(&self, active: bool) {
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
+            return;
+        };
+        let prev = rt.watch_active.swap(active, std::sync::atomic::Ordering::Relaxed);
+        if prev && !active {
+            self.hub.restart_when_settled(&self.sid, self.gen);
+        }
+    }
+
+    /// Close a reopened Qoder wakeup atomically. A real user turn that opened (`begin_turn`, same info lock)
+    /// owns the session: abort without a TurnEnd or `after_turn`, leaving the wake for that prompt to take over.
+    /// Returns whether the closing TurnEnd was committed.
+    pub fn end_wake_turn(&self) -> bool {
+        let seq = self.hub.emit_inner(
+            &self.sid,
+            self.gen,
+            EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None },
+            true,
+            true,
+        );
+        if seq == 0 {
+            return false;
+        }
+        self.hub.sync_worktree_branch_async(&self.sid);
+        self.hub.after_turn(&self.sid, self.gen, Some("end_turn"));
+        true
+    }
+
+    pub fn title_if_empty(&self, title: &str) {
+        let t = truncate(title, 80);
+        let mut rename_wt = false;
+        self.hub.set_info(&self.sid, self.gen, |i| {
+            if !i.title.trim().is_empty() || t.trim().is_empty() {
+                return false;
+            }
+            i.title = t.clone();
+            rename_wt = i.worktree.as_ref().is_some_and(|w| w.temporary_branch);
+            true
+        });
+        if rename_wt {
+            self.hub.maybe_auto_rename_worktree(&self.sid, title);
+        }
+    }
+
+    pub fn pty_output(&self, data: &[u8]) {
+        self.hub.term_output(&self.sid, self.gen, data);
+    }
+
+    pub fn exited(&self, message: Option<String>) {
+        self.hub.exited(&self.sid, self.gen, message);
+    }
+
+    /// Record the events produced while cleaning up a process that is exiting.
+    pub(crate) fn exit_cleanup_event(&self, body: EventBody) {
+        self.hub.emit_inner(&self.sid, self.gen, body, false, false);
+    }
+
+    /// Pids in the process tree of a terminal-mode run (for matching Kiro's .lock files)
+    pub fn tool_pids(&self, pids: Vec<u32>) {
+        self.hub.note_pids(&self.sid, self.gen, pids);
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.sid
+    }
+
+    /// Notify hub that resuming an account's native tool session failed and fell back to a fresh thread/session
+    pub fn resume_fallback(&self) {
+        self.hub.resume_fallback(&self.sid, self.gen);
+    }
+
+    pub fn fork_fallback(&self, handoff: Option<String>) {
+        self.hub.fork_fallback(&self.sid, self.gen, handoff);
+    }
+
+    /// Context put before the next delivered message, replacing any pending hand-off (Cursor's emulated /compact
+    /// hands its summary to the fresh tool session this way). Kept by the hub, so it survives an adapter restart
+    pub fn pending_context(&self, text: String) {
+        if let Some(rt) = self.hub.alive(&self.sid, self.gen) {
+            rt.turn.lock().unwrap().pending_handoff = Some(text);
+        }
+    }
+}
+
+impl Hub {
+    /// Broadcast a turn activity change, at most once per `ACTIVITY_PUSH_MS` per session. A change inside the window
+    /// schedules one trailing broadcast, so the latest activity (often a long command) still shows up
+    pub(super) fn push_activity(&self, rt: &Arc<SessionRt>, ts: i64) {
+        let wait = {
+            let mut p = rt.activity_push.lock().unwrap();
+            if ts - p.0 >= ACTIVITY_PUSH_MS {
+                p.0 = ts;
+                None
+            } else if p.1 {
+                return;
+            } else {
+                p.1 = true;
+                Some(ACTIVITY_PUSH_MS - (ts - p.0))
+            }
+        };
+        let Some(wait) = wait else {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                return;
+            }
+            let info = rt.info.lock().unwrap().clone();
+            self.broadcast_updated(&info);
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            rt.activity_push.lock().unwrap().1 = false;
+            return;
+        };
+        let (bus, rt) = (self.bus.clone(), rt.clone());
+        handle.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(wait.max(0) as u64)).await;
+            {
+                let mut p = rt.activity_push.lock().unwrap();
+                p.1 = false;
+                p.0 = now_ms();
+            }
+            let _persist = rt.persist_lock.lock().unwrap();
+            // Do not resurrect or emit for a deleted session even if extra Arc refs remain
+            if rt.deleted.load(Ordering::Acquire) {
+                return;
+            }
+            let info = rt.info.lock().unwrap().clone();
+            let _ = bus.send(Arc::new(Outbound {
+                session_id: None,
+                method: methods::EV_SESSION_UPDATED,
+                params: serde_json::to_value(&info).unwrap_or(Value::Null),
+            }));
+        });
+    }
+
+    /// Number, update session state, persist, broadcast. gen=0 means emitted by the hub itself (generation not checked)
+    pub fn emit(&self, sid: &str, gen: u64, body: EventBody) {
+        let _ = self.emit_inner(sid, gen, body, true, false);
+    }
+
+    #[cfg(test)]
+    pub(super) fn emit_returning_seq(&self, sid: &str, gen: u64, body: EventBody) -> i64 {
+        self.emit_inner(sid, gen, body, true, false)
+    }
+
+    pub(super) fn emit_user_message(
+        &self,
+        sid: &str,
+        text: String,
+        images: Vec<ImageRef>,
+        origin: Option<String>,
+    ) -> (i64, Option<TurnInfo>, bool) {
+        self.emit_inner_impl(
+            sid,
+            0,
+            EventBody::UserMessage { text, images, origin },
+            true,
+            false,
+            true,
+        )
+    }
+
+    pub(super) fn emit_inner(&self, sid: &str, gen: u64, body: EventBody, update_activity_time: bool, wake: bool) -> i64 {
+        self.emit_inner_impl(sid, gen, body, update_activity_time, wake, false).0
+    }
+
+    fn emit_inner_impl(
+        &self,
+        sid: &str,
+        gen: u64,
+        mut body: EventBody,
+        mut update_activity_time: bool,
+        wake: bool,
+        start_turn: bool,
+    ) -> (i64, Option<TurnInfo>, bool) {
+        let Some(rt) = self.alive(sid, gen) else {
+            return (0, None, false);
+        };
+        if let EventBody::TurnEnd { model, .. } = &mut body {
+            if model.is_none() {
+                *model = rt.info.lock().unwrap().model.clone().filter(|m| !m.is_empty());
+            }
+        }
+        let ts = now_ms();
+        if let EventBody::AssistantDelta { id, delta } = &body {
+            if !delta.is_empty() {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                let total_bytes: usize = turn_rt.live_text.iter().map(|(_, s)| s.len()).sum();
+                if total_bytes < 32 * 1024 {
+                    if let Some((_, buf)) = turn_rt.live_text.iter_mut().find(|(k, _)| k == id) {
+                        buf.push_str(delta);
+                    } else {
+                        turn_rt.live_text.push((id.clone(), delta.clone()));
+                    }
+                }
+            }
+        }
+        if body.is_ephemeral() {
+            self.publish(
+                Some(sid.to_string()),
+                methods::EV_SESSION_EVENT,
+                json!({ "sessionId": sid, "event": Event { seq: 0, ts, body } }),
+            );
+            return (0, None, false);
+        }
+
+        let kind_turn_end = matches!(body, EventBody::TurnEnd { .. });
+        let _delivery = kind_turn_end.then(|| rt.delivery_lock.lock().unwrap());
+        let Some(rt) = self.alive(sid, gen) else {
+            return (0, None, false);
+        };
+        // Check wake TurnEnd guard BEFORE consuming active_checkpoint so an active user turn never loses its checkpoint.
+        if wake && kind_turn_end && rt.info.lock().unwrap().turn.as_ref().is_some_and(|t| t.ended_at.is_none()) {
+            return (0, None, false);
+        }
+        let prepared_ckpt = if kind_turn_end {
+            // Take under a separate binding so `rt.turn` drops before `prepare_turn_checkpoint` locks `turn_files`.
+            let active = rt.turn.lock().unwrap().active_checkpoint.take();
+            active.and_then(|a| self.prepare_turn_checkpoint(&rt, a))
+        } else {
+            None
+        };
+
+        let mut notify: Option<(String, String)> = None;
+        let mut limit_notice: Option<Value> = None;
+        // Only the turn's activity changed: broadcast (throttled) without saving
+        let mut activity = false;
+        let mut trimmed_refs = Vec::new();
+        let _persist = rt.persist_lock.lock().unwrap();
+        if self.alive(sid, gen).is_none() {
+            drop(_persist);
+            drop(_delivery);
+            if let Some(ckpt) = prepared_ckpt {
+                crate::gitops::delete_refs(&ckpt.cwd, &[ckpt.base_ref, ckpt.end_ref]);
+            }
+            return (0, None, false);
+        }
+        let (prev_info, prev_turn, started_new_turn, ev, info, changed) = {
+            let mut info = rt.info.lock().unwrap();
+            let prev_info = info.clone();
+            let prev_turn = prev_info.turn.clone();
+            let started_new_turn = if start_turn {
+                // A turn starts with a message delivered to the tool (history imported on a mode switch starts none);
+                // persisted under the same `persist_lock` as UserMessage so append_event failure rolls back atomically.
+                begin_turn(&rt, &mut info, ts)
+            } else {
+                false
+            };
+            let mut changed = started_new_turn;
+            match &body {
+                EventBody::Status { status, .. } => {
+                    if info.status != *status {
+                        info.status = *status;
+                        changed = true;
+                    }
+                    // The process is gone: so is the turn it was running (the next message starts a new one)
+                    if matches!(status, SessionStatus::Exited | SessionStatus::Error) {
+                        rt.turn.lock().unwrap().live_text.clear();
+                        update_activity_time = false;
+                        if *status == SessionStatus::Error {
+                            info.last_process_error_at = Some(ts);
+                            changed = true;
+                        }
+                        if let Some(t) = info.turn.as_mut().filter(|t| t.activity.is_some() || t.ended_at.is_none()) {
+                            t.activity = None;
+                            t.ended_at.get_or_insert(ts);
+                            changed = true;
+                        }
+                    }
+                }
+                EventBody::PermissionRequest {
+                    request_id, tool_name, title, input, options, questions,
+                } => {
+                    {
+                        let mut turn_rt = rt.turn.lock().unwrap();
+                        turn_rt.pending_briefs.retain(|x| x.request_id != *request_id);
+                        turn_rt.pending_briefs.push(pending_brief(
+                            request_id,
+                            tool_name,
+                            title,
+                            input,
+                            options,
+                            !questions.is_empty(),
+                            ts,
+                        ));
+                        info.pending = turn_rt.pending_briefs.first().cloned();
+                        turn_rt.pending.insert(request_id.clone());
+                        info.pending_permissions = turn_rt.pending.len() as u32;
+                    }
+                    info.status = SessionStatus::WaitingPermission;
+                    changed = true;
+                    notify = Some(if questions.is_empty() {
+                        (format!("{} 等待审批", display_name(&info)), title.clone())
+                    } else {
+                        (format!("{} 在等你回答", display_name(&info)), questions[0].question.clone())
+                    });
+                }
+                EventBody::PermissionResolved { request_id, option_id, .. } => {
+                    {
+                        let mut turn_rt = rt.turn.lock().unwrap();
+                        // A reject option chosen (cancellations on interrupt and skipped questions don't count)
+                        let rejected = turn_rt
+                            .pending_briefs
+                            .iter()
+                            .find(|x| x.request_id == *request_id)
+                            .filter(|x| x.options.iter().any(|o| o.id == *option_id && o.kind.starts_with("reject")));
+                        if let (Some(x), Some(t)) = (rejected, info.turn.as_mut().filter(|t| t.ended_at.is_none())) {
+                            t.rejected = Some(x.detail.clone().unwrap_or_else(|| x.title.clone()));
+                        }
+                        turn_rt.pending_briefs.retain(|x| x.request_id != *request_id);
+                        info.pending = turn_rt.pending_briefs.first().cloned();
+                        turn_rt.pending.remove(request_id);
+                        info.pending_permissions = turn_rt.pending.len() as u32;
+                        if turn_rt.pending.is_empty() && info.status == SessionStatus::WaitingPermission {
+                            info.status = SessionStatus::Running;
+                        }
+                    }
+                    changed = true;
+                }
+                EventBody::Usage { usage } => {
+                    info.usage.add(usage);
+                    let _ = self
+                        .store
+                        .log_usage(sid, info.tool.as_str(), ts, usage);
+                    changed = true;
+                }
+                EventBody::UserMessage { text, .. } => {
+                    if info.title.trim().is_empty() {
+                        info.title = truncate(text.lines().next().unwrap_or(""), 80);
+                    }
+                    if info.status == SessionStatus::Idle {
+                        info.status = SessionStatus::Running;
+                    }
+                    changed = true;
+                }
+                // Only inside a turn that `deliver` started: imported history goes through here too
+                EventBody::ToolCall { name, title, diffs, .. } if info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()) => {
+                    let t = info.turn.as_mut().unwrap();
+                    let files_len = {
+                        let mut turn_rt = rt.turn.lock().unwrap();
+                        turn_rt.turn_files.extend(diffs.iter().filter(|d| !d.path.is_empty()).map(|d| d.path.clone()));
+                        turn_rt.turn_files.len() as u32
+                    };
+                    t.files_changed = files_len;
+                    t.activity = Some(TurnActivity { name: name.clone(), title: one_line(title, 160), at: ts });
+                    activity = true;
+                }
+                EventBody::AssistantText { id, text } => {
+                    let mut turn_rt = rt.turn.lock().unwrap();
+                    turn_rt.live_text.retain(|(k, _)| k != id);
+                    if !text.trim().is_empty() {
+                        turn_rt.last_text = text.clone();
+                    }
+                }
+                // Doesn't block the turn, so no pending or status change; only tell the user someone is waiting
+                EventBody::AsyncQuestion { questions, .. } if info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()) => {
+                    if let Some(q) = questions.first() {
+                        notify = Some((format!("{} 在等你回答", display_name(&info)), q.question.clone()));
+                    }
+                }
+                EventBody::TurnEnd { stop_reason, .. } => {
+                    // A synthetic wakeup TurnEnd must not end a real user turn: begin_turn holds this same lock,
+                    // so checking here serializes the wake's settle with a prompt opening a turn (no check-then-emit gap)
+                    if wake && info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()) {
+                        return (0, None, false);
+                    }
+                    let (reply, is_limited, failover_pending, limit_probing) = {
+                        let mut turn_rt = rt.turn.lock().unwrap();
+                        turn_rt.live_text.clear();
+                        (
+                            turn_rt.last_text.clone(),
+                            turn_rt.limited,
+                            turn_rt.pending_failover.is_some(),
+                            turn_rt.limit_probing,
+                        )
+                    };
+                    if !matches!(info.status, SessionStatus::Exited | SessionStatus::Error) {
+                        info.status = SessionStatus::Idle;
+                    }
+                    if let Some(t) = &mut info.turn {
+                        t.ended_at.get_or_insert(ts);
+                        t.activity = None;
+                    }
+                    changed = true;
+                    let what = match stop_reason.as_deref() {
+                        Some("error" | "failed") => "出错了",
+                        Some("interrupted" | "cancelled") => "已中断",
+                        _ => "回复完成",
+                    };
+                    let title = if info.title.trim().is_empty() {
+                        format!("{} {what}", display_name(&info))
+                    } else {
+                        format!("{} {what}：{}", display_name(&info), snippet(&info.title, 60))
+                    };
+                    if is_limited {
+                        if !failover_pending {
+                            // The client builds the text in its own language from these fields
+                            let at = info.auto_resume.as_ref().map(|a| a.at);
+                            let probing = limit_probing && self.settings.read().unwrap().auto_resume.unwrap_or(true);
+                            notify = Some((
+                                format!("{} 额度已用完", display_name(&info)),
+                                if at.is_some() || probing { "额度恢复后会自动继续".into() } else { "不会自动继续".into() },
+                            ));
+                            limit_notice = Some(json!({ "name": display_name(&info), "tool": info.tool, "resumeAt": at, "probing": probing }));
+                        }
+                    } else {
+                        notify = Some((title, snippet(&reply, 240)));
+                    }
+                }
+                EventBody::AccountSwitched { .. } => {
+                    update_activity_time = false;
+                }
+                _ => {}
+            }
+            info.last_seq += 1;
+            if update_activity_time {
+                info.updated_at = ts;
+            }
+            if let Some(ref ckpt) = prepared_ckpt {
+                let turn_end_seq = info.last_seq;
+                info.checkpoints.push(yi_proto::TurnCheckpoint {
+                    turn: ckpt.turn,
+                    user_seq: ckpt.user_seq,
+                    turn_end_seq: Some(turn_end_seq),
+                    base_ref: ckpt.base_ref.clone(),
+                    end_ref: Some(ckpt.end_ref.clone()),
+                    files_changed: ckpt.files_changed,
+                    added: ckpt.added,
+                    deleted: ckpt.deleted,
+                    paths: ckpt.paths.clone(),
+                });
+                const MAX_CHECKPOINTS: usize = 200;
+                if info.checkpoints.len() > MAX_CHECKPOINTS {
+                    let drop_n = info.checkpoints.len() - MAX_CHECKPOINTS;
+                    for old in info.checkpoints.drain(0..drop_n) {
+                        trimmed_refs.push(old.base_ref);
+                        if let Some(er) = old.end_ref {
+                            trimmed_refs.push(er);
+                        }
+                    }
+                }
+                changed = true;
+            }
+            let ev = Event {
+                seq: info.last_seq,
+                ts,
+                body,
+            };
+            (prev_info, prev_turn, started_new_turn, ev, info.clone(), changed)
+        };
+
+        if let Err(e) = self.store.append_event(sid, &ev) {
+            crate::warn!("落库失败 {sid}: {e}");
+            *rt.info.lock().unwrap() = prev_info;
+            drop(_persist);
+            drop(_delivery);
+            if let Some(ckpt) = prepared_ckpt {
+                crate::gitops::delete_refs(&ckpt.cwd, &[ckpt.base_ref, ckpt.end_ref]);
+            }
+            return (0, None, false);
+        }
+        if prepared_ckpt.is_some() || kind_turn_end {
+            let mut turn_rt = rt.turn.lock().unwrap();
+            if let Some(ref ckpt) = prepared_ckpt {
+                turn_rt.next_checkpoint_turn = turn_rt.next_checkpoint_turn.max(ckpt.turn);
+            }
+            if kind_turn_end {
+                turn_rt.last_text.clear();
+            }
+        }
+        if changed {
+            if let Err(e) = self.store.save_session(&info) {
+                crate::warn!("保存会话 {sid} 状态失败: {e}");
+            }
+        }
+        self.publish(
+            Some(sid.to_string()),
+            methods::EV_SESSION_EVENT,
+            json!({ "sessionId": sid, "event": ev }),
+        );
+        if changed {
+            rt.activity_push.lock().unwrap().0 = ts;
+            self.broadcast_updated(&info);
+        }
+        drop(_persist);
+        drop(_delivery);
+        if !changed && activity {
+            self.push_activity(&rt, ts);
+        }
+        if !trimmed_refs.is_empty() {
+            if let Some(ref ckpt) = prepared_ckpt {
+                crate::gitops::delete_refs(&ckpt.cwd, &trimmed_refs);
+            }
+        }
+        // In-app notifications: the client decides whether to show them based on its own preferences
+        if let Some((title, body)) = notify {
+            let mut p = json!({ "sessionId": sid, "title": title, "body": body,
+                        "kind": if kind_turn_end { "turn_end" } else { "permission" } });
+            if let Some(pid) = &info.parent_id {
+                p["parentId"] = json!(pid);
+            }
+            if info.side_chat {
+                p["sideChat"] = json!(true);
+            }
+            if info.review.is_some() {
+                p["review"] = json!(true);
+            }
+            if let Some(n) = limit_notice {
+                p["kind"] = json!("rate_limit");
+                p["limit"] = n;
+            }
+            self.publish(None, methods::EV_NOTIFY, p);
+        }
+        (ev.seq, prev_turn, started_new_turn)
+    }
+
+    /// Capture the post-turn hidden git snapshot and compute per-turn diff stats before persisting `TurnEnd`.
+    fn prepare_turn_checkpoint(&self, rt: &Arc<SessionRt>, active: ActiveCheckpoint) -> Option<PreparedCheckpoint> {
+        let (sid, cwd) = {
+            let i = rt.info.lock().unwrap();
+            (i.id.clone(), i.cwd.clone())
+        };
+        let end_ref = active
+            .base_ref
+            .strip_suffix("-base")
+            .map(|p| format!("{p}-end"))
+            .unwrap_or_else(|| format!("{}{sid}/t{}-end", crate::gitops::CHECKPOINT_PREFIX, active.turn));
+        let Ok(Some(end_tree)) = crate::gitops::capture_checkpoint(&cwd, &end_ref) else {
+            crate::gitops::delete_ref(&cwd, &active.base_ref);
+            return None;
+        };
+        let concurrent = active.shared_concurrent || self.has_concurrent_turn_in_cwd(&sid, &active.worktree_key);
+        let mut rel_paths: Vec<String> = Vec::new();
+        let changed = if end_tree == active.base_tree {
+            None
+        } else if concurrent {
+            let mut seen = std::collections::BTreeSet::new();
+            for raw in rt.turn.lock().unwrap().turn_files.iter() {
+                if let Some(rel) = crate::gitops::normalize_repo_rel(&cwd, raw) {
+                    seen.insert(rel);
+                }
+            }
+            rel_paths = seen.into_iter().collect();
+            if rel_paths.is_empty() {
+                None
+            } else {
+                match crate::gitops::diff_stat_refs_filtered(&cwd, &active.base_ref, &end_ref, Some(&rel_paths)) {
+                    Ok((fc, a, d)) if fc > 0 => Some((fc, a, d)),
+                    _ => None,
+                }
+            }
+        } else {
+            match crate::gitops::diff_stat_refs(&cwd, &active.base_ref, &end_ref) {
+                Ok((fc, a, d)) if fc > 0 => Some((fc, a, d)),
+                _ => None,
+            }
+        };
+        let Some((files_changed, added, deleted)) = changed else {
+            crate::gitops::delete_refs(&cwd, &[active.base_ref, end_ref]);
+            return None;
+        };
+        Some(PreparedCheckpoint {
+            turn: active.turn,
+            user_seq: active.user_seq,
+            base_ref: active.base_ref,
+            end_ref,
+            cwd,
+            files_changed,
+            added,
+            deleted,
+            paths: rel_paths,
+        })
+    }
+
+    /// Detect concurrent active turns sharing the same Git worktree root and mark both checkpoints as concurrent so stats never mix
+    pub(super) fn mark_concurrent_checkpoints(&self, sid: &str, target_key: &str) -> bool {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let mut hit = false;
+        for other in list {
+            let (eligible, other_cwd, is_busy) = {
+                let i = other.info.lock().unwrap();
+                let eligible = i.id != sid && i.parent_id.is_none() && i.tool.has_process();
+                let is_busy = matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                    || i.turn.as_ref().is_some_and(|t| t.ended_at.is_none());
+                (eligible, i.cwd.clone(), is_busy)
+            };
+            if !eligible {
+                continue;
+            }
+            {
+                let mut turn_rt = other.turn.lock().unwrap();
+                if let Some(ref mut ckpt) = turn_rt.active_checkpoint {
+                    if ckpt.worktree_key == target_key {
+                        ckpt.shared_concurrent = true;
+                        hit = true;
+                    }
+                    continue;
+                }
+            }
+            if is_busy && checkpoint_worktree_key(&other_cwd) == target_key {
+                hit = true;
+                let mut turn_rt = other.turn.lock().unwrap();
+                if let Some(ref mut ckpt) = turn_rt.active_checkpoint {
+                    if ckpt.worktree_key == target_key {
+                        ckpt.shared_concurrent = true;
+                    }
+                }
+            }
+        }
+        hit
+    }
+
+    fn has_concurrent_turn_in_cwd(&self, sid: &str, target_key: &str) -> bool {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        list.into_iter().any(|other| {
+            let (eligible, other_cwd, is_busy) = {
+                let i = other.info.lock().unwrap();
+                let eligible = i.id != sid && i.parent_id.is_none() && i.tool.has_process();
+                let is_busy = matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                    || i.turn.as_ref().is_some_and(|t| t.ended_at.is_none());
+                (eligible, i.cwd.clone(), is_busy)
+            };
+            if !eligible {
+                return false;
+            }
+            if let Some(ref ckpt) = other.turn.lock().unwrap().active_checkpoint {
+                return ckpt.worktree_key == target_key;
+            }
+            is_busy && checkpoint_worktree_key(&other_cwd) == target_key
+        })
+    }
+
+    pub(super) fn persist_info(&self, rt: &SessionRt, f: impl FnOnce(&mut SessionInfo) -> bool) -> Result<Option<SessionInfo>> {
+        let _persist = rt.persist_lock.lock().unwrap();
+        if rt.deleted.load(Ordering::Acquire) {
+            bail!("会话已删除");
+        }
+        let info = {
+            let mut i = rt.info.lock().unwrap();
+            if !f(&mut i) {
+                return Ok(None);
+            }
+            i.clone()
+        };
+        self.store.save_session(&info)?;
+        self.broadcast_updated(&info);
+        Ok(Some(info))
+    }
+
+    pub(super) fn persist_info_best_effort(&self, rt: &SessionRt, f: impl FnOnce(&mut SessionInfo) -> bool) -> Option<SessionInfo> {
+        let _persist = rt.persist_lock.lock().unwrap();
+        if rt.deleted.load(Ordering::Acquire) {
+            return None;
+        }
+        let info = {
+            let mut i = rt.info.lock().unwrap();
+            if !f(&mut i) {
+                return None;
+            }
+            i.clone()
+        };
+        if let Err(e) = self.store.save_session(&info) {
+            crate::warn!("保存会话 {} 状态失败: {e}", info.id);
+        }
+        self.broadcast_updated(&info);
+        Some(info)
+    }
+
+    /// set_info for the hub's own changes, which don't belong to one process
+    pub(super) fn set_info_any(&self, rt: &SessionRt, f: impl FnOnce(&mut SessionInfo) -> bool) {
+        let _ = self.persist_info_best_effort(rt, f);
+    }
+
+    pub(super) fn set_info(&self, sid: &str, gen: u64, f: impl FnOnce(&mut SessionInfo) -> bool) {
+        let Some(rt) = self.alive(sid, gen) else {
+            return;
+        };
+        let _persist = rt.persist_lock.lock().unwrap();
+        if self.alive(sid, gen).is_none() {
+            return;
+        }
+        let info = {
+            let mut i = rt.info.lock().unwrap();
+            if !f(&mut i) {
+                return;
+            }
+            i.clone()
+        };
+        if let Err(e) = self.store.save_session(&info) {
+            crate::warn!("保存会话 {sid} 状态失败: {e}");
+        }
+        self.broadcast_updated(&info);
+    }
+
+    pub(super) fn term_output(&self, sid: &str, gen: u64, data: &[u8]) {
+        let Some(rt) = self.alive(sid, gen) else {
+            return;
+        };
+        {
+            let mut t = rt.term.lock().unwrap();
+            t.extend(data);
+            if t.len() > TERM_BUF_MAX {
+                let drop = t.len() - TERM_BUF_MAX;
+                t.drain(..drop);
+            }
+        }
+        use base64::Engine;
+        self.publish(
+            Some(sid.to_string()),
+            methods::EV_PTY_OUTPUT,
+            json!({ "sessionId": sid,
+                    "data": base64::engine::general_purpose::STANDARD.encode(data) }),
+        );
+    }
+
+    /// Adapter exited: clear pending approvals and mark exited
+    pub(super) fn exited(&self, sid: &str, gen: u64, message: Option<String>) {
+        // Close the run even for an old generation (a process swap invalidates it before the old process exits)
+        if let Ok(rt) = self.get(sid) {
+            if let Some(r) = rt.proc.lock().unwrap().runs.iter_mut().find(|r| r.gen == gen && r.end.is_none()) {
+                r.end = Some(now_ms());
+            }
+        }
+        let Some(rt) = self.alive(sid, gen) else {
+            return;
+        };
+        let pending: Vec<String> = rt.turn.lock().unwrap().pending.drain().collect();
+        for request_id in pending {
+            self.emit_inner(
+                sid,
+                gen,
+                EventBody::PermissionResolved {
+                    request_id,
+                    option_id: "cancelled".into(),
+                    answers: vec![],
+                },
+                false,
+                false,
+            );
+        }
+        // The process is gone, and so are its background tasks and watches
+        rt.watch_active.store(false, std::sync::atomic::Ordering::Relaxed);
+        self.set_info(sid, gen, |i| {
+            let changed = i.model_config_pending || !i.background_tasks.is_empty();
+            i.model_config_pending = false;
+            i.background_tasks.clear();
+            changed
+        });
+        let failed = message.is_some();
+        if let Some(m) = &message {
+            let tool = rt.info.lock().unwrap().tool;
+            crate::warn!("{} 会话 {sid} 出错退出: {m}", tool.as_str());
+            self.emit_inner(sid, gen, EventBody::Error { message: m.clone() }, false, false);
+        }
+        self.emit(
+            sid,
+            gen,
+            EventBody::Status {
+                status: if failed {
+                    SessionStatus::Error
+                } else {
+                    SessionStatus::Exited
+                },
+                message,
+            },
+        );
+        // A failure still allows sending another message to trigger a restart, so after Error everything falls back to Exited semantics, handled by send
+        rt.proc.lock().unwrap().cmd = None;
+    }
+}
+
+/// Start a new turn unless one is open (returns true when a new turn was opened)
+fn begin_turn(rt: &SessionRt, info: &mut SessionInfo, ts: i64) -> bool {
+    if info.turn.as_ref().map_or(true, |t| t.ended_at.is_some()) {
+        rt.turn.lock().unwrap().turn_files.clear();
+        info.turn = Some(TurnInfo { started_at: ts, ..Default::default() });
+        true
+    } else {
+        false
+    }
+}
+
+/// First non-empty line, trimmed and truncated
+fn one_line(text: &str, max: usize) -> String {
+    truncate(text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or(""), max)
+}
+
+/// The concrete thing an approval is about, from the request input: a command, else a file path, else a URL / pattern
+fn pending_detail(input: &Value) -> Option<(String, &'static str)> {
+    let cmd = match &input["command"] {
+        Value::String(c) => Some(c.clone()),
+        Value::Array(a) => Some(a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ")),
+        _ => None,
+    };
+    if let Some(c) = cmd.map(|c| crate::adapters::codex::strip_shell_wrapper(c.trim())).filter(|c| !c.trim().is_empty()) {
+        return Some((truncate(c.trim(), 300), "command"));
+    }
+    let first = |keys: &[&str]| keys.iter().find_map(|k| input[*k].as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string));
+    if let Some(p) = first(&["file_path", "path", "notebook_path"]) {
+        return Some((truncate(&p, 300), "file"));
+    }
+    first(&["url", "pattern", "query"]).map(|v| (truncate(&v, 300), "other"))
+}
+
+fn pending_brief(
+    request_id: &str,
+    tool_name: &str,
+    title: &str,
+    input: &Value,
+    options: &[PermissionOption],
+    question: bool,
+    at: i64,
+) -> PendingBrief {
+    let detail = if question { None } else { pending_detail(input) };
+    PendingBrief {
+        request_id: request_id.to_string(),
+        tool_name: tool_name.to_string(),
+        title: one_line(title, 200),
+        detail_kind: detail.as_ref().map(|d| d.1.to_string()),
+        detail: detail.map(|d| d.0),
+        at,
+        question,
+        options: if question { vec![] } else { options.to_vec() },
+    }
+}
+
+/// Notification body: strip Markdown markup, flatten into one line, truncate to max characters
+fn snippet(text: &str, max: usize) -> String {
+    let one: String = text
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['#', '>', '-', '*']).trim())
+        .filter(|l| !l.is_empty() && !l.starts_with("```"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace("**", "")
+        .replace('`', "");
+    truncate(&one, max)
+}
+
+pub(super) fn checkpoint_worktree_key(cwd: &str) -> String {
+    let dir = crate::paths::expand(cwd);
+    let base = crate::gitops::repo_root(&dir).unwrap_or(dir);
+    let canon = base.canonicalize().unwrap_or(base);
+    norm_cwd(&canon.to_string_lossy())
+}

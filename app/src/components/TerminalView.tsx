@@ -7,6 +7,7 @@ import { useEffect, useRef, useState } from 'react';
 import { readClipboard, writeClipboard } from '../clipboard';
 import { getT } from '../i18n';
 import { getSession, loadSession, skey } from '../store';
+import { drainTermBacklog } from '../sessionStream';
 import { rpc } from '../transport';
 import { lsGet, lsSet, toB64 } from '../util';
 import { Icon } from './Icon';
@@ -302,8 +303,7 @@ export function TerminalView({
       replaying++;
       term.write(data, () => replaying--);
     };
-    for (const chunk of d.termBacklog) replay(chunk);
-    d.termBacklog = [];
+    for (const chunk of drainTermBacklog(d)) replay(chunk);
     // Opened before: the old terminal content was destroyed with the component, so resubscribe to get a screen snapshot
     if (d.loaded) loadSession(hostId, sessionId, true).catch(() => {});
     d.term = (data, reset) => {

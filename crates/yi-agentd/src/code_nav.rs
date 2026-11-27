@@ -2873,7 +2873,25 @@ fn resolve_js_reexport_chain(
     None
 }
 
-fn find_rust_use_targets(root_dir: &Path, from_rel: &str, text: &str, symbol: &str, container: Option<&str>) -> Vec<String> {
+fn strip_rust_pub_prefix(stmt: &str) -> &str {
+    let s = stmt.trim();
+    let Some(rest) = s.strip_prefix("pub") else {
+        return s;
+    };
+    let rest = rest.trim_start();
+    if let Some(after_paren) = rest.strip_prefix('(') {
+        if let Some(close) = after_paren.find(')') {
+            return after_paren[close + 1..].trim_start();
+        }
+    }
+    if rest.starts_with("use ") {
+        rest
+    } else {
+        s
+    }
+}
+
+fn find_rust_use_targets(root_dir: &Path, from_rel: &str, text: &str, symbol: &str, container: Option<&str>) -> Vec<(String, String)> {
     let mut targets = Vec::new();
     // Collapse multi-line `use ...;` statements
     let mut stmts = Vec::new();
@@ -2882,7 +2900,7 @@ fn find_rust_use_targets(root_dir: &Path, from_rel: &str, text: &str, symbol: &s
     for raw in text.lines() {
         let t = raw.trim();
         if !collecting {
-            if t.starts_with("use ") || t.starts_with("pub use ") {
+            if strip_rust_pub_prefix(t).starts_with("use ") {
                 buf.clear();
                 buf.push_str(t);
                 if t.ends_with(';') {
@@ -2902,45 +2920,90 @@ fn find_rust_use_targets(root_dir: &Path, from_rel: &str, text: &str, symbol: &s
     }
 
     for stmt in stmts {
-        let body = stmt.trim_start_matches("pub ").trim_start_matches("use ").trim_end_matches(';').trim();
+        let after_pub = strip_rust_pub_prefix(&stmt);
+        let body = after_pub.strip_prefix("use ").unwrap_or(after_pub).trim_end_matches(';').trim();
         if let Some(brace) = body.find('{') {
             let prefix = body[..brace].trim().trim_end_matches("::");
             let inner = body[brace + 1..].trim_end_matches('}');
+            let prefix_segs: Vec<&str> = prefix.split("::").filter(|s| !s.is_empty()).collect();
             for part in inner.split(',') {
                 let p = part.trim();
-                let (orig, alias) = p.split_once(" as ").map(|(a, b)| (a.trim(), b.trim())).unwrap_or((p, p));
-                if alias == symbol || container == Some(alias) {
-                    let mut segs: Vec<&str> = prefix.split("::").filter(|s| !s.is_empty()).collect();
-                    if orig == "self" {
-                        // module itself
-                    } else if alias == symbol && !segs.is_empty() {
-                        // Look inside prefix module (or prefix/orig if orig is a module)
-                        if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &segs) {
-                            targets.push(r);
-                        }
-                        segs.push(orig);
-                    } else {
-                        segs.push(orig);
+                if p.is_empty() {
+                    continue;
+                }
+                let (orig, alias) = p
+                    .split_once(" as ")
+                    .map(|(a, b)| (a.trim(), b.trim()))
+                    .unwrap_or((p, p.rsplit("::").next().unwrap_or(p)));
+                if orig == "*" {
+                    if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &prefix_segs) {
+                        targets.push((r, symbol.to_string()));
                     }
-                    if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &segs) {
-                        targets.push(r);
+                    continue;
+                }
+                let orig_segs: Vec<&str> = orig.split("::").filter(|s| !s.is_empty()).collect();
+                if orig == "self" {
+                    let mod_name = prefix_segs.last().copied().unwrap_or(symbol);
+                    if alias == symbol || container == Some(alias) {
+                        if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &prefix_segs) {
+                            let target_sym = if container == Some(alias) { symbol } else { mod_name };
+                            targets.push((r, target_sym.to_string()));
+                        }
+                        if alias == symbol && prefix_segs.len() >= 2 {
+                            if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &prefix_segs[..prefix_segs.len() - 1]) {
+                                targets.push((r, mod_name.to_string()));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let mut full_segs = prefix_segs.clone();
+                full_segs.extend_from_slice(&orig_segs);
+                let Some(&orig_sym) = full_segs.last() else { continue };
+                if alias == symbol {
+                    if full_segs.len() >= 2 {
+                        if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &full_segs[..full_segs.len() - 1]) {
+                            targets.push((r, orig_sym.to_string()));
+                        }
+                    }
+                    if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &full_segs) {
+                        targets.push((r, orig_sym.to_string()));
+                    }
+                } else if container == Some(alias) {
+                    if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &full_segs) {
+                        targets.push((r, symbol.to_string()));
+                    } else if full_segs.len() >= 2 {
+                        if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &full_segs[..full_segs.len() - 1]) {
+                            targets.push((r, symbol.to_string()));
+                        }
                     }
                 }
             }
         } else {
-            let (path_part, alias) = body.split_once(" as ").map(|(a, b)| (a.trim(), b.trim())).unwrap_or((body, body.rsplit("::").next().unwrap_or(body)));
+            let (path_part, alias) = body
+                .split_once(" as ")
+                .map(|(a, b)| (a.trim(), b.trim()))
+                .unwrap_or((body, body.rsplit("::").next().unwrap_or(body)));
             let segs: Vec<&str> = path_part.split("::").filter(|s| !s.is_empty()).collect();
             if alias == "*" && segs.len() >= 2 {
                 if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &segs[..segs.len() - 1]) {
-                    targets.push(r);
+                    targets.push((r, symbol.to_string()));
                 }
             } else if alias == symbol && segs.len() >= 2 {
+                let orig_sym = *segs.last().unwrap();
                 if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &segs[..segs.len() - 1]) {
-                    targets.push(r);
+                    targets.push((r, orig_sym.to_string()));
+                }
+                if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &segs) {
+                    targets.push((r, orig_sym.to_string()));
                 }
             } else if container == Some(alias) {
                 if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &segs) {
-                    targets.push(r);
+                    targets.push((r, symbol.to_string()));
+                } else if segs.len() >= 2 {
+                    if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &segs[..segs.len() - 1]) {
+                        targets.push((r, symbol.to_string()));
+                    }
                 }
             }
         }
@@ -2948,7 +3011,7 @@ fn find_rust_use_targets(root_dir: &Path, from_rel: &str, text: &str, symbol: &s
     if let Some(cont) = container {
         // Direct sibling module: `mod_name::symbol`
         if let Some(r) = resolve_rust_mod_path(root_dir, from_rel, &[cont]) {
-            targets.push(r);
+            targets.push((r, symbol.to_string()));
         }
     }
     targets
@@ -3185,9 +3248,9 @@ fn resolve_definition(provider: &str, req: &DefRequest) -> Result<NavDefinitionR
                 }
             }
             LangFamily::Rust => {
-                for target_rel in find_rust_use_targets(&root_dir, &cur_rel, &cur_text, symbol, req.container.as_deref()) {
+                for (target_rel, orig_sym) in find_rust_use_targets(&root_dir, &cur_rel, &cur_text, symbol, req.container.as_deref()) {
                     if let Some(t) = read_target(&target_rel) {
-                        for def in extract_definitions(LangFamily::Rust, &t).into_iter().filter(|d| d.name == symbol) {
+                        for def in extract_definitions(LangFamily::Rust, &t).into_iter().filter(|d| d.name == orig_sym) {
                             record_loc(NavLocation {
                                 abs_path: join_abs(&root_dir, &target_rel),
                                 path: target_rel.clone(),
@@ -4235,5 +4298,99 @@ mod tests {
         assert_eq!(bs_hits[0].0, r"src/a\b.ts");
         assert_eq!(decoy_hits.len(), 1);
         assert_eq!(decoy_hits[0].0, "src/a/b.ts");
+    }
+
+    #[test]
+    fn rust_use_alias_resolves_original_symbol_and_module_aliases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = canon_clean(tmp.path()).unwrap();
+        std::fs::create_dir_all(root.join("src/helpers")).unwrap();
+        std::fs::write(
+            root.join("src/helpers/mod.rs"),
+            "pub mod sub;\npub fn compute_metric() -> i32 { 1 }\npub struct MetricType;\nimpl MetricType {\n    pub fn build() -> Self { Self }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/helpers/sub.rs"),
+            "pub fn inner_helper() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/decoy.rs"),
+            "pub fn metric_alias() {}\npub fn mod_alias() {}\n",
+        )
+        .unwrap();
+        let main_rs = concat!(
+            "use crate::helpers::compute_metric as metric_alias;\n",
+            "use crate::helpers::{MetricType as MT, sub as mod_alias};\n",
+            "fn run() {\n",
+            "    let _ = metric_alias();\n",
+            "    let _ = MT::build();\n",
+            "    let _ = mod_alias::inner_helper();\n",
+            "}\n",
+        );
+        std::fs::write(root.join("src/main.rs"), main_rs).unwrap();
+        update_workspace_index(&root);
+
+        let prov = BuiltinNavProvider;
+        // Direct symbol alias: `metric_alias` must jump to `compute_metric` in `src/helpers/mod.rs` first
+        let res = prov
+            .definition(&DefRequest {
+                root: root.display().to_string(),
+                path: "src/main.rs".into(),
+                line: 4,
+                col: 12,
+                symbol: Some("metric_alias".into()),
+                kind: None,
+                path_text: None,
+                container: None,
+                content: Some(main_rs.into()),
+                limit: 30,
+            })
+            .unwrap();
+        assert!(!res.locations.is_empty());
+        assert_eq!(res.locations[0].path, "src/helpers/mod.rs");
+        assert_eq!(res.locations[0].symbol, "compute_metric");
+        assert_eq!(res.locations[0].source, "import");
+
+        // Braced module alias: `mod_alias::inner_helper` must resolve `inner_helper` in `src/helpers/sub.rs`
+        let res_sub = prov
+            .definition(&DefRequest {
+                root: root.display().to_string(),
+                path: "src/main.rs".into(),
+                line: 6,
+                col: 23,
+                symbol: Some("inner_helper".into()),
+                kind: None,
+                path_text: None,
+                container: Some("mod_alias".into()),
+                content: Some(main_rs.into()),
+                limit: 30,
+            })
+            .unwrap();
+        assert!(!res_sub.locations.is_empty());
+        assert_eq!(res_sub.locations[0].path, "src/helpers/sub.rs");
+        assert_eq!(res_sub.locations[0].symbol, "inner_helper");
+        assert_eq!(res_sub.locations[0].source, "import");
+
+        // Direct type alias member: `MT::build` must resolve `build` in `src/helpers/mod.rs`
+        let res_mt = prov
+            .definition(&DefRequest {
+                root: root.display().to_string(),
+                path: "src/main.rs".into(),
+                line: 5,
+                col: 16,
+                symbol: Some("build".into()),
+                kind: None,
+                path_text: None,
+                container: Some("MT".into()),
+                content: Some(main_rs.into()),
+                limit: 30,
+            })
+            .unwrap();
+        assert!(!res_mt.locations.is_empty());
+        assert_eq!(res_mt.locations[0].path, "src/helpers/mod.rs");
+        assert_eq!(res_mt.locations[0].symbol, "build");
+        assert_eq!(res_mt.locations[0].source, "import");
     }
 }

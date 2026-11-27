@@ -493,5 +493,7 @@
   "navPathNotFound": "Target file not found: {{v}}",
   "navNoReferences": "No references found for \"{{v}}\"",
   "navLoadingRefs": "Finding references…",
-  "openingFile": "Opening {{name}}…"
+  "openingFile": "Opening {{name}}…",
+  "hostOfflineBanner": "Host disconnected. Unsaved drafts are kept; reconnect to save.",
+  "hostOfflineSaveDisabled": "Host is disconnected; cannot save right now"
 }

@@ -1,0 +1,1109 @@
+use super::antigravity::{
+    agy_bg_meta, agy_brain_dir, agy_detached_permission, agy_detached_update,
+    agy_model_supports_effort, agy_recipient, agy_task_desc, agy_wake_end,
+    antigravity_command_text, antigravity_limit, antigravity_models, count_agy_transcript_steps,
+    current_agy_tasks, has_pending_agy_async_steps, is_agy_subagent_tool, is_agy_wakeup,
+    mark_agy_prompt_error, mark_watch_settled, parse_agy_bg_task, poll_agy_prompt_bg,
+    read_thought_level, record_agy_prompt_end, remember_agy_wake_progress, settle_agy_compactions,
+    settle_agy_prompt_bg, step_agy_watch, AgyBgTask, AgyPendingCall, AgyStep, AgyWatch,
+};
+use super::cursor::{
+    apply_config_options, base_model, config_params, cursor_compact_done, cursor_compact_fail,
+    cursor_compact_summarized, cursor_context, publish_config,
+};
+use super::elicitation::{elicit_title, parse_elicitation, PendingElicit};
+use super::kiro::{compaction_status, kiro_lock_holder, kiro_mcp_identity};
+use super::qoder::{qoder_context, qoder_wake_touch};
+use super::{
+    apply_mode, chunk, clean_diff_texts, content_text, flush, gateway_tool, is_auth_error,
+    is_missing_session, load_session, login_hint, meta_error, meta_tool_name, new_or_load,
+    new_session, parse_models, prompt_usage, raw_output_text, set_model, Pending, Seg, State,
+};
+use crate::adapters::StartSpec;
+use crate::hub::Emitter;
+use crate::util::now_ms;
+use serde_json::{json, Value};
+use yi_proto::*;
+
+/// Dispatches one parsed JSON-RPC frame from the ACP child process into response, request, or notification handlers.
+pub(super) fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Result<Vec<Value>, String> {
+    let method = v["method"].as_str();
+    if method.is_none() {
+        let Some(id) = v["id"].as_u64() else {
+            return Ok(vec![]);
+        };
+        let kind = st.pending.remove(&id).unwrap_or(Pending::Other);
+        if let Some(err) = v.get("error") {
+            return handle_error(st, spec, em, kind, err);
+        }
+        return handle_result(st, spec, em, kind, &v["result"]);
+    }
+
+    let method = method.unwrap_or("");
+    let params = &v["params"];
+    if !v["id"].is_null() {
+        return handle_request(st, spec, v, method, params, em);
+    }
+
+    handle_notification(st, em, method, params);
+    Ok(vec![])
+}
+
+fn handle_error(
+    st: &mut State,
+    spec: &StartSpec,
+    em: &Emitter,
+    kind: Pending,
+    err: &Value,
+) -> Result<Vec<Value>, String> {
+    let mut out = vec![];
+    let msg = err["data"]["message"]
+        .as_str()
+        .or(err["message"].as_str())
+        .unwrap_or("ACP 错误")
+        .to_string();
+    // Kiro won't let two processes open a session at once; when it's taken, load only reports "Internal error", so check its lock file to explain
+    if matches!(kind, Pending::Load) && spec.tool == ToolKind::Kiro {
+        if let Some(pid) = spec.resume.as_deref().and_then(kiro_lock_holder) {
+            return Err(format!(
+                "这个会话正在另一个 Kiro 里打开（进程 {pid}），Kiro 不允许同时打开同一个会话。\
+                 先退出那个 Kiro（比如关掉运行 kiro-cli 的终端窗口），再恢复会话"
+            ));
+        }
+    }
+    if st.cursor.compact.is_some() && matches!(kind, Pending::Prompt | Pending::Session) {
+        let msg = if kind == Pending::Session { format!("压缩上下文时创建新会话失败: {msg}") } else { msg };
+        cursor_compact_fail(st, em, Some(msg), "error");
+        return Ok(out);
+    }
+    return match kind {
+        // Antigravity's session/resume can fail when the session needs session/load (or on older agy builds).
+        Pending::Resume if !is_auth_error(&msg) => {
+            if let Some(sid) = spec.resume.as_deref() {
+                out.push(load_session(st, spec, sid));
+                Ok(out)
+            } else {
+                Err(login_hint(spec, &msg))
+            }
+        }
+        // If the process went away after the session was created but before anything was said, some tools (Cursor) never saved the session and load reports not found.
+        // Also if resuming across switched accounts fails for a non-auth reason (e.g. team/model mismatch), start a fresh session with the handoff digest.
+        Pending::Load if is_missing_session(&msg) || (spec.account_handoff.is_some() && !is_auth_error(&msg)) => {
+            st.loading = false;
+            st.resumed = false;
+            // Fresh ACP session has not seen the memory snapshot yet
+            if st.memory_enabled {
+                st.memory_notice = em
+                    .memory_prompt_snapshot()
+                    .map(|p| format!("<system-reminder>\n{p}\n</system-reminder>"))
+                    .or_else(|| crate::adapters::acp_memory_reminder(spec));
+            }
+            if spec.account_handoff.is_some() {
+                st.account_handoff = spec.account_handoff.clone();
+                em.resume_fallback();
+            }
+            out.push(new_session(st, spec));
+            Ok(out)
+        }
+        Pending::Session | Pending::Load | Pending::Resume if spec.tool != ToolKind::Cursor && !st.auth_tried && st.auth_method.is_some() => {
+            st.auth_tried = true;
+            let mid = st.auth_method.clone().unwrap_or_default();
+            out.push(st.req(Pending::Auth, "authenticate", json!({"methodId": mid})));
+            Ok(out)
+        }
+        Pending::Auth | Pending::Session | Pending::Load | Pending::Resume | Pending::Init => Err(login_hint(spec, &msg)),
+        Pending::Prompt => {
+            st.prompting = false;
+            st.end_subagents();
+            flush(st, em);
+            st.agy.replay = None;
+            st.agy.replay_hidden.clear();
+            mark_agy_prompt_error(st, &agy_brain_dir());
+            if let Some(m) = st.agy.compact.take() {
+                st.compact_manual = false;
+                let duration_ms = u64::try_from((now_ms() - m.started).max(0)).ok();
+                em.event(EventBody::Compact {
+                    phase: "failed".into(),
+                    trigger: Some("manual".into()),
+                    pre_tokens: m.pre_tokens,
+                    post_tokens: None,
+                    duration_ms,
+                });
+            }
+            em.event(EventBody::Error { message: msg });
+            em.event(EventBody::TurnEnd {
+                stop_reason: Some("error".into()),
+                model: None,
+            });
+            Ok(out)
+        }
+        Pending::SetModel => {
+            let target = st.switching.take().unwrap_or_default();
+            // The user picked again meanwhile: that pick goes next and decides the model
+            if st.queued_model.is_some() {
+                return Ok(out);
+            }
+            if spec.tool == ToolKind::Cursor { em.model_config_settled(); }
+            // The process stays on its model: show that one again, the session would otherwise claim the new
+            // one. Only while the session still names the rejected model: a newer pick may be on its way here
+            let message = match st.model_current.clone().filter(|c| *c != target) {
+                Some(current) if em.model_replaced(&target, &current) => {
+                    format!("切换模型失败，仍在使用 {current}（刚刷新出的模型可能要停止进程后再发消息才能用）: {msg}")
+                }
+                _ => format!("切换模型失败: {msg}"),
+            };
+            em.event(EventBody::Error { message });
+            Ok(out)
+        }
+        Pending::SetEffort => {
+            // Don't try again on every option update
+            st.agy.effort = None;
+            st.agy.thought_current = None;
+            em.event(EventBody::Error { message: format!("设置思考等级失败: {msg}") });
+            Ok(out)
+        }
+        Pending::SetConfig => {
+            let (id, value) = st.cursor.config_inflight.take().unwrap_or_default();
+            if id == "model" {
+                // The user picked again meanwhile (`SetModel` queued that pick): this one is simply dropped
+                if st.cursor.config_queue.iter().any(|(k, _)| k == "model") {
+                    st.cursor.model_retried = false;
+                    return Ok(out);
+                }
+                // Cursor asks its server for the model list on every switch and reports a failed request as
+                // "Invalid model value", so one retry usually goes through
+                if !st.cursor.model_retried {
+                    st.cursor.model_retried = true;
+                    st.cursor.config_queue.insert(0, (id, value));
+                    return Ok(out);
+                }
+                st.cursor.model_retried = false;
+                // The queued parameters were for that model; they go again with the next attempt
+                st.cursor.config_queue.retain(|(k, _)| k == "model");
+                match st.cursor.config_model.clone().filter(|c| *c != value) {
+                    // Cursor stays on another model: the session goes back to it, with its parameters, and
+                    // nothing is retried behind the user's back (the session no longer names the new model)
+                    Some(current) => {
+                        st.cursor.config_queue.clear();
+                        st.cursor.wanted.clear();
+                        // Cursor's own values for its model: the session's were picked for the rejected one.
+                        // Not when the session names another model by now: that pick is on its way here
+                        let message = if em.model_config_restored(&value, &current, st.cursor.config_options.clone()) {
+                            format!("切换模型失败，仍在使用 {current}（刚刷新出的模型可能要停止进程后再发消息才能用）: {msg}")
+                        } else {
+                            format!("切换模型失败: {msg}")
+                        };
+                        em.event(EventBody::Error { message });
+                    }
+                    // Switching to the model Cursor is already on only reads its parameters: try again later
+                    None => {
+                        em.model_config_settled();
+                        st.cursor.model_failed = Some(value);
+                        em.event(EventBody::Error { message: format!("切换模型失败，发下一条消息时会再试: {msg}") });
+                    }
+                }
+            } else {
+                st.cursor.wanted.retain(|(k, _)| *k != id);
+                let actual = st.cursor.config_options.iter().find(|o| o.id == id).map(|o| o.current_value.clone()).unwrap_or_default();
+                em.model_config_value(&id, &actual);
+                em.event(EventBody::Error { message: format!("切换模型参数失败: {msg}") });
+            }
+            Ok(out)
+        }
+        Pending::AgyResume | Pending::Other => Ok(out),
+    };
+}
+
+fn handle_result(
+    st: &mut State,
+    spec: &StartSpec,
+    em: &Emitter,
+    kind: Pending,
+    r: &Value,
+) -> Result<Vec<Value>, String> {
+    let mut out = vec![];
+    match kind {
+        Pending::Init => {
+            if spec.mcp_servers.iter().any(|server| server["type"] == "http") && r["agentCapabilities"]["mcpCapabilities"]["http"] != true {
+                return Err("该工具未声明支持 HTTP MCP，请改用 stdio 或调整服务的工具范围".into());
+            }
+            st.image_ok = r["agentCapabilities"]["promptCapabilities"]["image"]
+                .as_bool()
+                .unwrap_or(false);
+            st.can_resume = r["agentCapabilities"]["sessionCapabilities"]["resume"].is_object();
+            // If an explicit auth_method (e.g. "gemini-api-key") is selected for the session,
+            // authenticate upfront before session/new so it wins over host cached OAuth.
+            if let Some(explicit) = &spec.auth_method {
+                st.auth_method = Some(explicit.clone());
+                st.auth_tried = true;
+                out.push(st.req(Pending::Auth, "authenticate", json!({"methodId": explicit})));
+            } else {
+                // Antigravity's first method is a browser sign-in on the host; leave it to `agy acp --login`
+                st.auth_method = r["authMethods"]
+                    .as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|m| m["id"].as_str())
+                    .filter(|_| spec.tool != ToolKind::Antigravity)
+                    .map(str::to_string);
+                out.push(new_or_load(st, spec));
+            }
+        }
+        Pending::Auth => out.push(new_or_load(st, spec)),
+        Pending::Session | Pending::Load | Pending::Resume => {
+            // The fresh session that replaces the compacted one
+            let compacted = match &st.cursor.compact {
+                Some(c) if c.replacing && kind == Pending::Session => st.cursor.compact.take(),
+                _ => None,
+            };
+            if let Some(c) = &compacted {
+                // Sent after the model switch below, like the parameters restored on a resume
+                st.cursor.config_queue = c.saved.clone();
+                st.cursor.wanted = c.saved.clone();
+            }
+            if let Some(sid) = r["sessionId"].as_str() {
+                st.session_id = Some(sid.to_string());
+                em.external_id(sid);
+            } else if let (true, Some(sid)) = (st.resumed, &spec.resume) {
+                st.session_id = Some(sid.clone());
+            }
+            flush(st, em);
+            st.loading = false;
+            if st.agy.enabled {
+                if let Some(sid) = st.session_id.as_deref() {
+                    let dir = agy_brain_dir();
+                    st.agy.parent_transcript.seed_stamp(&dir, sid);
+                    st.agy.wake_from = count_agy_transcript_steps(&dir, sid);
+                }
+                st.agy.pending_flush = None;
+                if matches!(kind, Pending::Load | Pending::Resume) {
+                    // Guard the first prompt after resume against any pre-turn history agy may still replay.
+                    st.agy.last_streamed_steps = 0;
+                }
+            }
+            if st.resumed {
+                let ctx = match spec.tool {
+                    ToolKind::Cursor => st.session_id.as_deref().and_then(cursor_context),
+                    ToolKind::Qoder => st.session_id.as_deref().and_then(qoder_context),
+                    _ => None,
+                };
+                if let Some(p) = ctx {
+                    em.context(p);
+                }
+            }
+            let agy = spec.tool == ToolKind::Antigravity;
+            let models = if agy { antigravity_models(r) } else { parse_models(r) };
+            if agy { read_thought_level(st, r); }
+            st.cursor.parameterized = spec.tool == ToolKind::Cursor && r["configOptions"].is_array();
+            if st.cursor.parameterized { apply_config_options(st, r); }
+            else if spec.tool == ToolKind::Cursor { em.model_config_settled(); }
+            // Antigravity's currentModelId is a model+level variant; its `model` option holds the model itself
+            let current = if agy { config_params(r).and_then(|(m, _)| m) } else { None }
+                .or_else(|| r["models"]["currentModelId"].as_str().map(str::to_string));
+            // If the model recorded on the session (picked at creation or switched later) differs from the tool's current one, switch to it
+            let queued_config = std::mem::take(&mut st.cursor.config_queue);
+            let want = st
+                .want_model
+                .take()
+                .or(spec.model.clone())
+                .map(|m| if st.cursor.parameterized { base_model(&m).to_string() } else { m })
+                .filter(|m| !m.is_empty());
+            let listed = |m: &str| models.len() <= 1 || models.iter().any(|o| o.id == m);
+            if st.cursor.parameterized {
+                let use_spec = !st.cursor.spec_params_stale && want.as_deref().is_some_and(|w| listed(w));
+                // Always switch, even to the model Cursor is already on: only that answer lists the model's parameters
+                let target = match (&want, &current) {
+                    (Some(w), _) if listed(w) => Some(w.clone()),
+                    (Some(w), Some(c)) => {
+                        em.event(EventBody::Error { message: format!("Cursor 没有模型 {w}，改用 {c}") });
+                        em.model(c);
+                        Some(c.clone())
+                    }
+                    (None, Some(c)) => {
+                        em.model(c);
+                        Some(c.clone())
+                    }
+                    _ => None,
+                };
+                match target {
+                    Some(t) => st.cursor.config_queue.insert(0, ("model".into(), t)),
+                    None => em.model_config_settled(),
+                }
+                if use_spec {
+                    // Old sessions saved the parameters in the model string; `reasoning_effort` was later split into per-model ids
+                    if let Some(params) = spec.model.as_deref().and_then(|m| m.split_once('[')).map(|(_, p)| p.trim_end_matches(']')) {
+                        for param in params.split(',') {
+                            if let Some((id, value)) = param.split_once('=') {
+                                st.cursor.wanted.push((id.trim().into(), value.trim().into()));
+                            }
+                        }
+                    }
+                    // Restore after the model switch, before any queued user prompt.
+                    for o in spec.model_config_options.iter().filter(|o| !o.current_value.is_empty()) {
+                        st.cursor.wanted.retain(|(k, _)| *k != o.id);
+                        st.cursor.wanted.push((o.id.clone(), o.current_value.clone()));
+                    }
+                    let wanted = st.cursor.wanted.clone();
+                    st.cursor.config_queue.extend(wanted);
+                }
+            } else {
+                if agy {
+                    st.agy.models = models.clone();
+                    st.agy.model = current.clone();
+                    let active = want.as_deref().filter(|w| listed(w)).or(current.as_deref());
+                    if let Some(m) = active.and_then(|id| st.agy.models.iter().find(|o| o.id == id)) {
+                        if st.agy.effort.as_deref().is_some_and(|e| !m.efforts.iter().any(|l| l == e)) {
+                            st.agy.effort = None;
+                        }
+                    }
+                }
+                st.model_current = current.clone();
+                match (want.filter(|w| listed(w)), &current) {
+                    (Some(w), c) if c.as_deref() != Some(w.as_str()) => out.push(set_model(st, &w)),
+                    (_, Some(c)) => em.model(c),
+                    _ => {}
+                }
+            }
+            st.cursor.config_queue.extend(queued_config);
+            em.models(models);
+            let modes = r["modes"]["availableModes"].as_array().cloned().unwrap_or_default();
+            st.plan_mode = modes
+                .iter()
+                .filter_map(|m| m["id"].as_str())
+                .find(|id| id.contains("plan"))
+                .map(str::to_string);
+            st.base_mode = r["modes"]["currentModeId"]
+                .as_str()
+                .filter(|m| !m.contains("plan"))
+                .map(str::to_string)
+                .or_else(|| {
+                    modes
+                        .iter()
+                        .filter_map(|m| m["id"].as_str())
+                        .find(|id| !id.contains("plan"))
+                        .map(str::to_string)
+                });
+            if st.native_modes {
+                st.native_mode = r["modes"]["currentModeId"].as_str().map(str::to_string);
+            }
+            if st.perm == "plan" || st.native_modes {
+                if let Some(m) = apply_mode(st, false) {
+                    out.push(m);
+                }
+            }
+            if let Some(c) = compacted {
+                cursor_compact_done(st, spec, em, c);
+            } else if st.queue.is_empty() {
+                em.status(SessionStatus::Idle, None);
+            }
+        }
+        Pending::Prompt if st.cursor.compact.is_some() => {
+            out.extend(cursor_compact_summarized(st, spec, em, r));
+        }
+        Pending::Prompt => {
+            flush(st, em);
+            let meta_err = meta_error(r);
+            if let Some(msg) = meta_err.as_ref() {
+                em.event(EventBody::Error { message: login_hint(spec, msg) });
+            }
+            if st.kiro.turn_credits > 0.0 {
+                em.event(EventBody::Usage {
+                    usage: Usage {
+                        credits: st.kiro.turn_credits,
+                        ..Default::default()
+                    },
+                });
+                st.kiro.turn_credits = 0.0;
+            }
+            // Antigravity reports the turn's tokens in the prompt result (and keeps no usage log of its own)
+            if spec.tool == ToolKind::Antigravity {
+                if let Some(usage) = prompt_usage(&r["usage"]) {
+                    em.event(EventBody::Usage { usage });
+                }
+            }
+            let ctx = match spec.tool {
+                ToolKind::Cursor => st.session_id.as_deref().and_then(cursor_context),
+                ToolKind::Qoder => st.session_id.as_deref().and_then(qoder_context),
+                _ => None,
+            };
+            if let Some(p) = ctx {
+                em.context(p);
+            }
+            let limit_left = (spec.tool == ToolKind::Antigravity).then(|| antigravity_limit(&st.agy.last_reply)).flatten();
+            if let Some(left) = limit_left {
+                // Which window ran out isn't said; one resetting within 5 hours is the 5-hour one
+                let limit = if left <= 5 * 3_600_000 { "five_hour" } else { "seven_day" };
+                em.event(crate::adapters::limit_hit(Some(crate::util::now_ms() + left), Some(limit.into())));
+            }
+            let stop_reason = r["stopReason"].as_str().map(str::to_string);
+            let has_pending_bg = st.agy.bg_tasks.iter().any(|t| !t.done && !t.is_daemon);
+            let mut steps_ref: Option<std::sync::Arc<Vec<Value>>> = None;
+            let wake_already_in_log = if st.agy.enabled {
+                st.agy.replay = None;
+                st.agy.replay_hidden.clear();
+                settle_agy_prompt_bg(st, em);
+                let steps = st.agy.parent_transcript.steps.clone();
+                settle_agy_compactions(st, spec, em, &steps);
+                record_agy_prompt_end(st, &steps);
+                let has_wake = steps.iter().skip(st.agy.wake_from).any(is_agy_wakeup);
+                steps_ref = Some(steps);
+                has_wake
+            } else {
+                false
+            };
+            let should_watch = st.agy.enabled
+                && (!st.agy.carry.is_empty()
+                    || (meta_err.is_none()
+                        && limit_left.is_none()
+                        && stop_reason.as_deref() != Some("cancelled")
+                        && (!st.agy.pending_calls.is_empty()
+                            || !st.agy.open_bg_calls.is_empty()
+                            || has_pending_bg
+                            || wake_already_in_log
+                            || steps_ref
+                                .as_deref()
+                                .is_some_and(|steps| has_pending_agy_async_steps(steps, st.agy.pre_turn_steps)))));
+            if should_watch {
+                if let Some(sid) = st.session_id.clone() {
+                    let mut watch = AgyWatch::new(
+                        sid,
+                        agy_brain_dir(),
+                        st.agy.pre_turn_steps,
+                        st.agy.wake_from,
+                        stop_reason,
+                        std::mem::take(&mut st.agy.pending_calls),
+                        std::mem::take(&mut st.agy.send_baselines),
+                        st.perm != "bypass",
+                    )
+                    .with_open_bg_calls(std::mem::take(&mut st.agy.open_bg_calls))
+                    .with_pending_flush(st.agy.pending_flush.take())
+                    .with_parent_transcript(st.agy.parent_transcript.clone());
+                    watch.adopt(std::mem::take(&mut st.agy.carry));
+                    watch.adopt_bg(std::mem::take(&mut st.agy.bg_tasks), std::mem::take(&mut st.agy.seen_system_steps));
+                    // The turn ends now; subagents and background tasks go on in the background
+                    watch.detached = true;
+                    // One pass right away, so tasks that already finished are picked up without waiting for a tick
+                    let step = step_agy_watch(&mut watch, spec, em, &mut st.next_id, &mut st.pending);
+                    mark_watch_settled(st, Some(spec), em, &mut watch);
+                    st.prompting = false;
+                    st.end_subagents();
+                    // A wakeup already seen in this pass reopened the turn: that one ends it
+                    let reopened = watch.reopened;
+                    if !reopened {
+                        em.event(EventBody::TurnEnd { stop_reason: watch.stop_reason.clone(), model: None });
+                    }
+                    match step {
+                        AgyStep::Done(req) => {
+                            remember_agy_wake_progress(st, &watch);
+                            st.agy.parent_transcript = std::mem::take(&mut watch.parent);
+                            st.agy.carry.unresumed_items.append(&mut watch.unresumed_items);
+                            out.extend(req);
+                            if reopened {
+                                em.event(agy_wake_end(&watch));
+                            }
+                        }
+                        AgyStep::CycleEnd => {
+                            remember_agy_wake_progress(st, &watch);
+                            if reopened {
+                                watch.reopened = false;
+                                em.event(agy_wake_end(&watch));
+                            }
+                            watch.wake = false;
+                            watch.wake_failed = false;
+                            st.agy.watch = Some(watch);
+                        }
+                        AgyStep::Wait => st.agy.watch = Some(watch),
+                    }
+                    return Ok(out);
+                }
+            }
+            for (id, _) in st.agy.pending_calls.drain() {
+                em.event(EventBody::ToolResult {
+                    id,
+                    output: String::new(),
+                    is_error: false,
+                });
+            }
+            for mut t in st.agy.bg_tasks.drain(..) {
+                if !t.done {
+                    if let Some(id) = t.tc_id.take() {
+                        if let Some(tool) = st.tools.get_mut(&id) {
+                            tool.done = true;
+                        }
+                        em.event(EventBody::ToolResult {
+                            id,
+                            output: String::new(),
+                            is_error: false,
+                        });
+                    }
+                }
+            }
+            st.agy.open_bg_calls.clear();
+            st.agy.seen_system_steps.clear();
+            if st.agy.enabled {
+                em.background_tasks(current_agy_tasks(st));
+            }
+            st.prompting = false;
+            st.end_subagents();
+            em.event(EventBody::TurnEnd {
+                stop_reason,
+                model: None,
+            });
+        }
+        Pending::SetModel => {
+            if let Some(m) = st.switching.take() {
+                st.model_current = Some(m.clone());
+                if st.agy.enabled {
+                    st.agy.model = Some(m.clone());
+                    read_thought_level(st, r);
+                    if st.agy.effort.as_deref().is_some_and(|e| !agy_model_supports_effort(st, e)) {
+                        st.agy.effort = None;
+                    }
+                }
+                // The session already names it (the hub records a pick before sending it); a newer pick, queued
+                // here or still on its way, keeps the session on that one
+                if st.queued_model.is_none() {
+                    em.model_replaced(&m, &m);
+                }
+            }
+            if spec.tool == ToolKind::Cursor { em.model_config_settled(); }
+        }
+        Pending::SetConfig => {
+            if st.cursor.config_inflight.take().is_some_and(|(id, _)| id == "model") { st.cursor.model_retried = false; }
+            apply_config_options(st, r);
+            publish_config(st, em);
+        }
+        Pending::SetEffort => read_thought_level(st, r),
+        Pending::AgyResume => {
+            st.agy.carry.unresumed_items.clear();
+            st.agy.last_streamed_steps = st.agy.last_streamed_steps.max(st.agy.wake_from);
+        }
+        Pending::Other => {}
+    }
+    Ok(out)
+}
+
+fn handle_request(
+    st: &mut State,
+    spec: &StartSpec,
+    v: &Value,
+    method: &str,
+    params: &Value,
+    em: &Emitter,
+) -> Result<Vec<Value>, String> {
+    let mut out = vec![];
+    if method == "session/request_permission" {
+        flush(st, em);
+        let rid = v["id"].to_string();
+        let tc = &params["toolCall"];
+        let tc_id = tc["toolCallId"].as_str().unwrap_or("");
+        let known = st.tools.get(tc_id).cloned().unwrap_or_default();
+        let req_kind = tc["kind"]
+            .as_str()
+            .filter(|k| !k.is_empty())
+            .or((!known.kind.is_empty()).then_some(known.kind.as_str()));
+        let req_name = meta_tool_name(tc)
+            .or(tc["name"].as_str())
+            .filter(|n| !n.is_empty() && !matches!(*n, "tool" | "other"))
+            .unwrap_or(known.name.as_str());
+        let title = tc["title"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or(known.title.clone());
+        // Kiro names MCP tools bare (`review_scope`, title `Running: @yi_review/review_scope`) but attaches the
+        // structured identity; its plan agent ignores `--trust-tools`, so gateway calls must be recognized here
+        let mcp_name = kiro_mcp_identity(params);
+        let guard_name = mcp_name.as_deref().unwrap_or(req_name);
+        let options: Vec<PermissionOption> = params["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|o| PermissionOption {
+                id: o["optionId"].as_str().unwrap_or("").to_string(),
+                label: o["name"].as_str().unwrap_or("").to_string(),
+                kind: o["kind"].as_str().unwrap_or("").to_string(),
+            })
+            .collect();
+        // Allow everything, or accept-edits mode and this is a file edit
+        let is_edit = req_kind == Some("edit") || req_name == "edit" || !known.diffs.is_empty();
+        // Antigravity asks the user questions through request_permission with an `interaction_` id; the options are answers
+        let question = tc_id.starts_with("interaction_");
+        if !question && (st.perm == "bypass" || (st.perm == "acceptEdits" && is_edit)) {
+            // Prefer "allow once": choosing "allow for this session" in Qoder also switches it into accept-edits mode
+            let once = options.iter().find(|o| o.kind == "allow_once");
+            if let Some(o) = once.or_else(|| options.iter().find(|o| o.kind.starts_with("allow"))) {
+                out.push(json!({"jsonrpc":"2.0","id":v["id"],
+                    "result":{"outcome":{"outcome":"selected","optionId":o.id}}}));
+                return Ok(out);
+            }
+        }
+        // A yi_browser, yi_memory, yi_session or yi_review call: the gateway enforces plan mode, write policy, family scope and secret checks
+        if !question && known.diffs.is_empty() {
+            if let Some(name) = gateway_tool(guard_name, req_kind, &title, &tc["rawInput"]) {
+                if em.browser_tool_allowed(&name)
+                    || em.memory_tool_allowed(&name)
+                    || em.session_tool_allowed(&name)
+                    || em.review_tool_allowed(&name)
+                {
+                    if let Some(o) = options.iter().find(|o| o.kind == "allow_once").or_else(|| options.iter().find(|o| o.kind.starts_with("allow"))) {
+                        out.push(json!({"jsonrpc":"2.0","id":v["id"],
+                            "result":{"outcome":{"outcome":"selected","optionId":o.id}}}));
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        if !question && st.read_only_review {
+            match crate::adapters::review_guard::classify_review_action(
+                guard_name,
+                req_kind,
+                &title,
+                &tc["rawInput"],
+            ) {
+                crate::adapters::review_guard::ReviewGuardDecision::Allow => {
+                    if let Some(o) = options.iter().find(|o| o.kind == "allow_once").or_else(|| options.iter().find(|o| o.kind.starts_with("allow"))) {
+                        out.push(json!({"jsonrpc":"2.0","id":v["id"],
+                            "result":{"outcome":{"outcome":"selected","optionId":o.id}}}));
+                        return Ok(out);
+                    }
+                }
+                crate::adapters::review_guard::ReviewGuardDecision::Deny(_) => {
+                    let outcome = if let Some(o) = options.iter().find(|o| o.kind == "reject_once").or_else(|| options.iter().find(|o| o.kind.starts_with("reject"))) {
+                        json!({"outcome":"selected","optionId":o.id})
+                    } else {
+                        json!({"outcome":"cancelled"})
+                    };
+                    out.push(json!({"jsonrpc":"2.0","id":v["id"],"result":{"outcome":outcome}}));
+                    return Ok(out);
+                }
+                crate::adapters::review_guard::ReviewGuardDecision::Ask => {}
+            }
+        }
+        st.perms.insert(rid.clone(), v["id"].clone());
+        agy_detached_permission(st, params);
+        if st.agy.watch.is_some() {
+            em.watch_active(true);
+        }
+        em.event(EventBody::PermissionRequest {
+            request_id: rid,
+            tool_name: if req_name.is_empty() {
+                "tool".into()
+            } else {
+                req_name.to_string()
+            },
+            title,
+            input: tc["rawInput"].clone(),
+            options,
+            questions: vec![],
+        });
+    } else if method == "cursor/ask_question" {
+        // Cursor's question extension: {toolCallId, title, questions: [{id, prompt, options: [{id, label}], allowMultiple}]},
+        // options only, no free text. When this method isn't supported, it falls back to one request_permission per question
+        flush(st, em);
+        let rid = v["id"].to_string();
+        let questions: Vec<Question> = params["questions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|q| Question {
+                id: q["id"].as_str().unwrap_or("").to_string(),
+                header: String::new(),
+                question: q["prompt"].as_str().unwrap_or("").to_string(),
+                options: q["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|o| QuestionOption {
+                        id: o["id"].as_str().unwrap_or("").to_string(),
+                        label: o["label"].as_str().unwrap_or("").to_string(),
+                        description: String::new(),
+                    })
+                    .collect(),
+                multi_select: q["allowMultiple"].as_bool().unwrap_or(false),
+                allow_other: false,
+                secret: false,
+            })
+            .collect();
+        st.cursor.asks.insert(rid.clone(), v["id"].clone());
+        em.event(EventBody::PermissionRequest {
+            request_id: rid,
+            tool_name: "ask_question".into(),
+            title: params["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("Cursor 有问题想问你").to_string(),
+            input: params.clone(),
+            options: crate::adapters::question_options(),
+            questions,
+        });
+    } else if method == "elicitation/create" {
+        // ACP form elicitation (Antigravity's `ask_question` and MCP form elicitations):
+        // {sessionId, toolCallId?, mode: "form", message, requestedSchema: {type: "object", properties: {...}}}
+        flush(st, em);
+        let tc_id = params["toolCallId"].as_str().unwrap_or("");
+        let fallback_input = (!tc_id.is_empty()).then(|| st.tools.get(tc_id).map(|t| &t.input)).flatten();
+        if let Some((questions, fields)) = parse_elicitation(params, fallback_input) {
+            st.elicit_seq += 1;
+            let rid = if tc_id.is_empty() {
+                format!("elicit:{}", st.elicit_seq)
+            } else {
+                format!("elicit:{tc_id}:{}", st.elicit_seq)
+            };
+            let input = fallback_input
+                .filter(|inp| !inp.is_null() && *inp != &json!({}))
+                .cloned()
+                .unwrap_or_else(|| params.clone());
+            st.elicits.insert(rid.clone(), PendingElicit { rpc_id: v["id"].clone(), fields });
+            agy_detached_permission(st, params);
+            if st.agy.watch.is_some() {
+                em.watch_active(true);
+            }
+            em.event(EventBody::PermissionRequest {
+                request_id: rid,
+                tool_name: "ask_question".into(),
+                title: elicit_title(spec.tool, params["message"].as_str()),
+                input,
+                options: crate::adapters::question_options(),
+                questions,
+            });
+        } else {
+            out.push(json!({"jsonrpc":"2.0","id":v["id"],"result":{"action":"decline"}}));
+        }
+    } else {
+        out.push(json!({"jsonrpc":"2.0","id":v["id"],
+            "error":{"code":-32601,"message":"not supported by yi-console"}}));
+    }
+    Ok(out)
+}
+
+fn handle_notification(st: &mut State, em: &Emitter, method: &str, params: &Value) {
+    match method {
+        "session/update" => {
+            if agy_detached_update(st, params, agy_brain_dir) {
+                if st.agy.watch.is_some() {
+                    em.watch_active(true);
+                }
+            } else {
+                qoder_wake_touch(st, em, &params["update"]);
+                update(st, em, &params["update"]);
+            }
+        }
+        "_kiro.dev/compaction/status" => compaction_status(st, em, &params["status"]["type"]),
+        "_kiro.dev/metadata" => {
+            if let Some(p) = params["contextUsagePercentage"].as_f64() {
+                em.context(p);
+            }
+            for m in params["meteringUsage"].as_array().into_iter().flatten() {
+                if m["unit"] == "credit" {
+                    st.kiro.turn_credits += m["value"].as_f64().unwrap_or(0.0);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
+    match u["sessionUpdate"].as_str().unwrap_or("") {
+        "config_option_update" if st.cursor.parameterized => apply_config_options(st, u),
+        "config_option_update" => read_thought_level(st, u),
+        "available_commands_update" => {
+            let list = u["availableCommands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| {
+                    Some(SlashCommand {
+                        name: c["name"].as_str()?.trim_start_matches('/').to_string(),
+                        description: crate::util::truncate(c["description"].as_str().unwrap_or(""), 200),
+                        hint: c["input"]["hint"].as_str().unwrap_or("").to_string(),
+                    })
+                })
+                .collect();
+            em.commands(list);
+        }
+        "current_mode_update" if st.native_modes => {
+            // Antigravity switched modes itself (Shift+Tab equivalents, leaving plan)
+            if let Some(m) = u["currentModeId"].as_str() {
+                st.native_mode = Some(m.to_string());
+                let perm = match m {
+                    "accept-edits" => "acceptEdits",
+                    "auto" => "auto",
+                    "plan" => "plan",
+                    "default" if st.perm == "bypass" => "bypass",
+                    "default" => "default",
+                    other => other,
+                };
+                if perm != st.perm {
+                    st.perm = perm.to_string();
+                    em.permission_mode(&st.perm);
+                }
+            }
+        }
+        "current_mode_update" => {
+            // The tool switched modes itself (e.g. leaving plan after planning)
+            if let Some(m) = u["currentModeId"].as_str() {
+                let plan = m.contains("plan");
+                if plan != (st.perm == "plan") {
+                    st.perm = if plan { "plan".into() } else { "default".into() };
+                    em.permission_mode(&st.perm);
+                }
+            }
+        }
+        // Standard ACP context usage (CodeBuddy and Antigravity send it, with this turn's credit cost in cost.amount)
+        "usage_update" => {
+            if let (Some(used), Some(size)) = (u["used"].as_f64(), u["size"].as_f64().filter(|s| *s > 0.0)) {
+                if used > 0.0 {
+                    if st.agy.enabled {
+                        st.agy.context_tokens = Some(used.round() as u64);
+                    }
+                    em.context(used / size * 100.0);
+                }
+            }
+            if !st.loading {
+                if let Some(c) = u["cost"]["amount"].as_f64().filter(|c| *c > 0.0) {
+                    st.kiro.turn_credits += c;
+                }
+            }
+        }
+        "session_info_update" => {
+            if let Some(t) = u["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
+                em.title_if_empty(t);
+            }
+        }
+        "agent_message_chunk" => chunk(st, em, Seg::Agent, &content_text(&u["content"])),
+        "agent_thought_chunk" => chunk(st, em, Seg::Thought, &content_text(&u["content"])),
+        "user_message_chunk" => chunk(st, em, Seg::User, &content_text(&u["content"])),
+        "tool_call" | "tool_call_update" => {
+            flush(st, em);
+            let id = u["toolCallId"].as_str().unwrap_or("").to_string();
+            if st.muted() {
+                if !id.is_empty() {
+                    st.muted_tools.insert(id);
+                }
+                return;
+            }
+            if st.qoder.hidden.contains(&id) || st.muted_tools.contains(&id) || st.agy.replay_hidden.contains(&id) {
+                return;
+            }
+            let known = st.tools.contains_key(&id);
+            let mut t = st.tools.get(&id).cloned().unwrap_or_default();
+            let before = (t.title.clone(), t.diffs.len(), t.input.clone());
+            if let Some(title) = u["title"].as_str() {
+                t.title = title.to_string();
+            }
+            if let Some(kind) = u["kind"].as_str().filter(|k| !k.is_empty()) {
+                t.kind = kind.to_string();
+            }
+            if t.name.is_empty() {
+                // Antigravity puts its tool name (run_command, write_file…) at the top level
+                t.name = meta_tool_name(u)
+                    .or(u["name"].as_str())
+                    .or(u["kind"].as_str())
+                    .unwrap_or("tool")
+                    .to_string();
+            }
+            if !u["rawInput"].is_null() {
+                t.input = u["rawInput"].clone();
+            }
+            if !known && st.agy.enabled && !st.loading && u["sessionUpdate"] == "tool_call" {
+                if let Some(guard) = st.agy.replay.as_mut() {
+                    let agy_name = if t.name == "other" || t.name.is_empty() { t.title.as_str() } else { t.name.as_str() };
+                    if guard.consume_tool(agy_name, &t.input) {
+                        if !id.is_empty() {
+                            st.agy.replay_hidden.insert(id);
+                        }
+                        return;
+                    }
+                    // An unmatched new tool call means the live turn has started.
+                    st.agy.replay = None;
+                }
+            }
+            let is_agent = matches!(t.name.as_str(), "Agent" | "Task");
+            if !known && !st.loading && !is_agent && !st.qoder.subagents.is_empty() {
+                st.qoder.hidden.insert(id);
+                return;
+            }
+            // Background subagents return at once, and the parent keeps talking while they run
+            if is_agent && !t.done && !st.loading && t.input["run_in_background"] != json!(true) {
+                st.qoder.subagents.insert(id.clone());
+            }
+            let mut texts = vec![];
+            // An Antigravity command result was recognized (its output may be empty)
+            let mut command_text = false;
+            for c in u["content"].as_array().into_iter().flatten() {
+                match c["type"].as_str().unwrap_or("") {
+                    "diff" => {
+                        let (old_text, new_text) = clean_diff_texts(
+                            c["oldText"].as_str(),
+                            c["newText"].as_str(),
+                        );
+                        let d = FileDiff {
+                            path: c["path"].as_str().unwrap_or("").to_string(),
+                            old_text,
+                            new_text,
+                            unified: None,
+                        };
+                        if !t.diffs.contains(&d) {
+                            t.diffs.push(d);
+                        }
+                    }
+                    "content" => {
+                        let text = content_text(&c["content"]);
+                        match antigravity_command_text(&text) {
+                            Some(out) => {
+                                command_text = true;
+                                texts.push(out);
+                            }
+                            None => texts.push(text),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let after = (t.title.clone(), t.diffs.len(), t.input.clone());
+            if (u["sessionUpdate"] == "tool_call" && !known) || (!t.done && before != after) {
+                em.event(EventBody::ToolCall {
+                    id: id.clone(),
+                    name: t.name.clone(),
+                    title: t.title.clone(),
+                    input: t.input.clone(),
+                    diffs: t.diffs.clone(),
+                });
+            }
+            if st.agy.enabled && !st.loading {
+                let agy_tool = if t.name == "other" || t.name.is_empty() { t.title.as_str() } else { t.name.as_str() };
+                if is_agy_subagent_tool(agy_tool, &t.input) {
+                    let target = agy_recipient(&t.input).map(str::to_string);
+                    if agy_tool.eq_ignore_ascii_case("send_message") {
+                        if let Some(recip) = target.as_deref() {
+                            st.agy.send_baselines
+                                .entry(recip.to_string())
+                                .or_insert_with(|| count_agy_transcript_steps(&agy_brain_dir(), recip));
+                        }
+                    }
+                    st.agy.pending_calls.insert(id.clone(), AgyPendingCall { name: agy_tool.to_string(), target_subagent: target, desc: agy_task_desc(&t.input) });
+                } else if !t.done
+                    && matches!(agy_tool.to_ascii_lowercase().as_str(), "run_command" | "run_workflow" | "schedule")
+                    && !st.agy.open_bg_calls.iter().any(|(x, _)| x == &id)
+                {
+                    st.agy.open_bg_calls.push_back((id.clone(), agy_tool.to_string()));
+                }
+            }
+            let status = u["status"].as_str().unwrap_or("");
+            if (status == "completed" || status == "failed") && !t.done {
+                t.done = true;
+                st.qoder.subagents.remove(&id);
+                let mut output = texts.join("\n");
+                if output.is_empty() && !command_text && u["rawOutput"]["output"].is_string() {
+                    let raw = u["rawOutput"]["output"].as_str().unwrap_or("");
+                    match antigravity_command_text(raw) {
+                        Some(out) => {
+                            command_text = true;
+                            output = out;
+                        }
+                        None => output = raw.to_string(),
+                    }
+                }
+                if output.is_empty() && !command_text && !u["rawOutput"].is_null() {
+                    output = raw_output_text(&crate::computer_use::display_value(&u["rawOutput"]));
+                }
+                // `agy acp` reports invoke_subagent / send_message completed immediately after spawning, with empty output,
+                // and background run_command / schedule / run_workflow with a "Tool is running as a background task" notice.
+                // Hold the ToolResult until the background work finishes and produces its real result.
+                let agy_tool = if t.name == "other" || t.name.is_empty() { t.title.as_str() } else { t.name.as_str() };
+                let bg_parsed = (st.agy.enabled && !st.loading && status == "completed" && !command_text)
+                    .then(|| parse_agy_bg_task(&output))
+                    .flatten();
+                let mut already_settled = false;
+                if st.agy.enabled
+                    && !st.loading
+                    && bg_parsed.is_none()
+                    && !command_text
+                    && (output.is_empty() || output == "{}")
+                    && matches!(agy_tool.to_ascii_lowercase().as_str(), "run_command" | "run_workflow" | "schedule")
+                    && !st.agy.open_bg_calls.is_empty()
+                {
+                    poll_agy_prompt_bg(st, em);
+                    already_settled = st.tools.get(&id).is_some_and(|existing| existing.done);
+                }
+                st.agy.open_bg_calls.retain(|(x, _)| x != &id);
+                let mut defer_agy = already_settled
+                    || (st.agy.enabled
+                        && !st.loading
+                        && status == "completed"
+                        && output.is_empty()
+                        && st.agy.pending_calls.contains_key(&id));
+                if let Some(parsed) = bg_parsed {
+                    let (kind, is_daemon, timer_cond, meta_desc) = agy_bg_meta(agy_tool, &t.input, &parsed.description);
+                    if !is_daemon {
+                        defer_agy = true;
+                        if let Some(existing) = st.agy.bg_tasks.iter_mut().find(|b| b.id == parsed.id) {
+                            if !existing.done {
+                                existing.tc_id.get_or_insert_with(|| id.clone());
+                            }
+                        } else {
+                            let desc = if !meta_desc.is_empty() { meta_desc } else { parsed.id.clone() };
+                            st.agy.bg_tasks.push(AgyBgTask {
+                                id: parsed.id,
+                                kind,
+                                description: desc,
+                                started_at: now_ms(),
+                                output_file: parsed.output_file,
+                                tc_id: Some(id.clone()),
+                                is_daemon: false,
+                                timer_cond,
+                                done: false,
+                                announced: false,
+                                result: None,
+                            });
+                            em.background_tasks(current_agy_tasks(st));
+                        }
+                    }
+                } else if st.agy.enabled
+                    && !st.loading
+                    && (status == "failed" || status == "completed")
+                    && (output.is_empty() || output == "{}")
+                    && st
+                        .agy.bg_tasks
+                        .iter()
+                        .chain(&st.agy.carry.bg_tasks)
+                        .chain(st.agy.watch.as_ref().into_iter().flat_map(|w| w.bg_tasks.iter()))
+                        .any(|b| !b.done && b.tc_id.as_deref() == Some(id.as_str()))
+                {
+                    defer_agy = true;
+                }
+                if !defer_agy {
+                    st.agy.pending_calls.remove(&id);
+                    for b in st.agy.bg_tasks.iter_mut().chain(st.agy.carry.bg_tasks.iter_mut()) {
+                        if b.tc_id.as_deref() == Some(id.as_str()) {
+                            b.tc_id = None;
+                        }
+                    }
+                    em.event(EventBody::ToolResult {
+                        id: id.clone(),
+                        output: crate::util::truncate(&output, 64 * 1024),
+                        is_error: status == "failed",
+                    });
+                }
+            }
+            st.tools.insert(id, t);
+        }
+        "plan" => {
+            flush(st, em);
+            if st.muted() {
+                return;
+            }
+            if st.qoder.config_dir.as_ref().is_some_and(|dir| em.sync_qoder_plan(dir)) {
+                return;
+            }
+            let entries = u["entries"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|e| PlanEntry {
+                    content: e["content"].as_str().unwrap_or("").to_string(),
+                    status: e["status"].as_str().unwrap_or("pending").to_string(),
+                })
+                .collect();
+            em.event(EventBody::Plan { entries, session_scoped: false });
+        }
+        _ => {}
+    }
+}

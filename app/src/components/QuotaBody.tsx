@@ -1,4 +1,5 @@
 import { getT, isEn, trErr } from '../i18n';
+import { isUnknownMethod } from '../rpcError';
 import type { Quota } from '../types';
 
 const tx = getT('statsView');
@@ -6,7 +7,7 @@ const usage = getT('usageDialog');
 
 export const quotaErrText = (e: unknown) => {
   const m = String((e as Error)?.message ?? e);
-  return m.includes('未知方法') ? tx('thisHostSDaemonIs') : trErr(m);
+  return isUnknownMethod(e) ? tx('thisHostSDaemonIs') : trErr(m);
 };
 
 export const fmtQuotaReset = (v: number | string | null | undefined) => {

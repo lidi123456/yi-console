@@ -1,0 +1,740 @@
+/* ---------- Sessions ---------- */
+
+.session-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.session-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.session-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.session-name {
+  font-weight: 500;
+  font-size: 13.5px;
+}
+
+.menu-wrap {
+  position: relative;
+}
+
+.menu {
+  position: absolute;
+  right: 0;
+  top: 34px;
+  z-index: 20;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  box-shadow: var(--shadow);
+  padding: 4px;
+  min-width: 170px;
+  display: flex;
+  flex-direction: column;
+}
+
+.menu button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-radius: 6px;
+  text-align: left;
+}
+
+.menu button:hover {
+  background: var(--bg-3);
+}
+
+.menu button.danger {
+  color: var(--err);
+}
+
+/* No horizontal scrolling: with only overflow-y set, x becomes auto and any overly wide line brings up a horizontal scrollbar.
+   Code blocks, tables and diffs each scroll horizontally on their own */
+.chat {
+  flex: 1;
+  font-family: var(--font-chat);
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-height: 0;
+}
+
+.chat-inner {
+  max-width: 800px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.msg-user {
+  align-self: flex-end;
+  max-width: 82%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+}
+
+.msg-user .bubble {
+  background: var(--bubble);
+  padding: 10px 14px;
+  border-radius: 14px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.msg-time {
+  margin-top: 2px;
+}
+
+.msg-assistant {
+  word-break: break-word;
+  line-height: 24px;
+}
+
+.md strong {
+  font-weight: 600;
+}
+
+.md li {
+  margin: 4px 0;
+}
+
+.md > :first-child {
+  margin-top: 0;
+}
+
+.md > :last-child {
+  margin-bottom: 0;
+}
+
+.md p {
+  margin: 12px 0;
+}
+
+.md pre {
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-x: auto;
+  font-size: var(--fs-code);
+  line-height: 1.6;
+}
+
+.md code {
+  font-family: var(--font-editor);
+  background: var(--bg-3);
+  border-radius: 4px;
+}
+
+.md pre code {
+  background: none;
+  padding: 0;
+}
+
+.md a {
+  color: var(--link);
+}
+
+.streaming .md > :last-child::after {
+  content: '▍';
+  color: var(--accent);
+  animation: pulse 1s infinite;
+}
+
+/* Timeline: AI text, tool calls and thinking share a column of dots on the left, like Claude Code */
+.tl {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  column-gap: 6px;
+  align-items: start;
+}
+
+.tl-dot {
+  width: 7px;
+  height: 7px;
+  margin: 8px 0 0 3px;
+  border-radius: 50%;
+  background: var(--text);
+}
+
+.tl-text .tl-dot {
+  margin-top: calc((var(--lh-body) * var(--fs-body) - 7px) / 2);
+}
+
+.tl-tool.ok .tl-dot {
+  background: var(--ok);
+}
+
+.tl-tool.err .tl-dot {
+  background: var(--err);
+}
+
+.tl-tool.idle .tl-dot {
+  background: transparent;
+  border: 1.5px solid var(--text-3);
+}
+
+.tl-tool.run .tl-dot {
+  background: var(--text-2);
+  animation: pulse 1s infinite;
+}
+
+.tl-main {
+  min-width: 0;
+}
+
+.tl-head {
+  display: flex;
+  align-items: baseline;
+  gap: 2px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0;
+  font-size: 13px;
+  line-height: 22px;
+  text-align: left;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+/* When space runs out, shrink the argument first and only then the tool name (otherwise Bash gets squeezed to "B.."); Cursor-style whole-sentence names are ellipsized as usual */
+.tl-name {
+  font-weight: 600;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tl-arg {
+  flex: 0 100000 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.tl-head:hover .tl-arg {
+  color: var(--text);
+}
+
+.tl-res {
+  display: flex;
+  gap: 6px;
+  font-size: 12.5px;
+  line-height: 19px;
+  color: var(--text-2);
+}
+
+/* Draw ⎿ with borders: the glyph has the wrong shape in many fonts */
+.tl-elbow {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  margin: 1px 2px 0 3px;
+  border-left: 1.5px solid var(--border-2);
+  border-bottom: 1.5px solid var(--border-2);
+  border-bottom-left-radius: 3px;
+}
+
+.tl-res-body {
+  min-width: 0;
+  flex: 1;
+}
+
+.tl-out {
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.tl-err {
+  color: var(--err);
+  word-break: break-all;
+}
+
+.tl-diff {
+  margin-top: 3px;
+  font-size: 12px;
+  border-radius: 6px;
+  overflow: hidden;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+.dl-num {
+  width: 36px;
+  flex: none;
+  padding-right: 6px;
+  text-align: right;
+  color: var(--text-3);
+  user-select: none;
+}
+
+.tl-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 6px;
+}
+
+.tl-detail pre {
+  margin: 0;
+  max-height: 420px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--code-bg);
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+}
+
+.tl-think {
+  color: var(--text-3);
+}
+
+.tl-star {
+  text-align: center;
+  font-size: 12px;
+  line-height: 22px;
+  color: var(--c-claude);
+}
+
+.tl-think .tl-head {
+  gap: 8px;
+  color: var(--text-2);
+  font-style: italic;
+}
+
+.tl-think .tl-arg {
+  font-family: inherit;
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+
+.tl-think.live .tl-star {
+  animation: pulse 1s infinite;
+}
+
+.thinking-body {
+  white-space: pre-wrap;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+  padding: 4px 0 4px 12px;
+  border-left: 2px solid var(--border-2);
+  margin: 2px 0 4px;
+}
+
+.tl-fold {
+  margin-left: 22px;
+  font-size: 12.5px;
+  color: var(--text-3);
+  text-align: left;
+}
+
+.tl-fold:hover {
+  color: var(--text);
+}
+
+.chev-box {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--border-2);
+  border-radius: 6px;
+  color: var(--text-3);
+}
+
+.chev-box svg {
+  transition: transform 0.15s;
+}
+
+.chev-box.open svg {
+  transform: rotate(90deg);
+}
+
+.label {
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.tool-diffs {
+  padding: 0 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diff {
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+  background: var(--bg);
+}
+
+.diff-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-2);
+}
+
+.diff-stat {
+  margin-left: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.diff-stat .add {
+  color: var(--add-fg);
+}
+
+.diff-stat .del {
+  color: var(--del-fg);
+}
+
+.diff-body {
+  max-height: 360px;
+  overflow: auto;
+  padding: 2px 0;
+}
+
+.dl {
+  display: flex;
+  white-space: pre;
+  min-width: max-content;
+  line-height: 1.5;
+}
+
+/* Changed lines, as in Cursor: a faint tint and a thin bar on the left, no +/- signs; removed text is dimmed */
+.dl-sign {
+  width: 10px;
+  flex: none;
+  user-select: none;
+}
+
+.dl-text {
+  padding-right: 12px;
+}
+
+.dl-add {
+  background: var(--df-add-line);
+}
+
+.dl-add .dl-sign {
+  box-shadow: inset 2px 0 0 var(--df-add-mark);
+}
+
+.dl-del {
+  background: var(--df-del-line);
+  color: var(--text-3);
+}
+
+.dl-del .dl-sign {
+  box-shadow: inset 2px 0 0 var(--df-del-mark);
+}
+
+.dl-hunk {
+  color: var(--text-3);
+  background: var(--bg-2);
+}
+
+.plan-item {
+  display: flex;
+  gap: 8px;
+  font-size: 13px;
+  padding: 1px 0;
+}
+
+.plan-item.completed {
+  color: var(--text-3);
+  text-decoration: line-through;
+}
+
+.plan-item.in_progress {
+  font-weight: 600;
+}
+
+.plan-box {
+  flex: none;
+  width: 14px;
+  text-align: center;
+  color: var(--text-3);
+}
+
+.plan-head {
+  gap: 6px;
+  align-items: center;
+}
+
+.plan-head .chev {
+  flex: none;
+  color: var(--text-3);
+}
+
+.plan-title {
+  min-width: 0;
+  color: var(--text-2);
+}
+
+.plan-dock-icon {
+  flex: none;
+  width: 11px;
+  font-size: 12px;
+  line-height: 1;
+  color: var(--text-3);
+}
+
+.plan-dock .plan-dock-cur {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.plan-dock-list {
+  max-height: 40vh;
+  overflow: auto;
+  border-top: 1px solid var(--border);
+  padding: 6px 12px 8px;
+}
+
+.plan-dock-title {
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.note {
+  font-size: 12.5px;
+  text-align: center;
+  padding: 2px 0;
+}
+
+.note-muted {
+  color: var(--text-3);
+}
+
+.note-err {
+  color: var(--err);
+  background: var(--err-soft);
+  border-radius: 8px;
+  padding: 8px 12px;
+  text-align: left;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.perm-card {
+  border: 1px solid var(--warn);
+  background: var(--warn-soft);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.perm-card.resolved {
+  border-color: var(--border);
+  background: transparent;
+  padding: 6px 10px;
+  color: var(--text-2);
+}
+
+.perm-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.perm-title {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+  font-weight: 500;
+}
+
+.perm-cmd {
+  margin: 0;
+  background: var(--code-bg);
+  padding: 6px 9px;
+  border-radius: 6px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  max-height: 160px;
+  overflow: auto;
+}
+
+.perm-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.typing {
+  display: flex;
+  gap: 4px;
+  padding: 6px 0;
+}
+
+.typing span {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-3);
+  animation: pulse 1.2s infinite;
+}
+
+.typing span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.typing span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+.typing {
+  align-items: center;
+}
+
+.typing-wait {
+  margin-left: 8px;
+  font-style: normal;
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.composer-wrap {
+  padding: 8px 24px calc(16px + env(safe-area-inset-bottom));
+  max-width: 816px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+/* Background task bar above the input box */
+.bg-tasks {
+  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel);
+  font-size: 13px;
+  color: var(--text-2);
+}
+
+.bg-tasks-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 12px;
+  text-align: left;
+  color: var(--text-2);
+}
+
+.bg-tasks-count {
+  flex: none;
+  white-space: nowrap;
+  color: var(--text);
+}
+
+.bg-tasks-sum {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.bg-tasks-time {
+  flex: none;
+  color: var(--text-3);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.bg-tasks-head .chev {
+  flex: none;
+  margin-left: auto;
+  color: var(--text-3);
+}
+
+.bg-tasks-head .spinner {
+  flex: none;
+  width: 11px;
+  height: 11px;
+}
+
+.bg-task {
+  border-top: 1px solid var(--border);
+  padding: 6px 12px;
+}
+
+.bg-task-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bg-task-kind {
+  flex: none;
+  color: var(--text);
+}
+
+.bg-task-desc {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.bg-task-row > svg,
+.bg-task-row > .muted,
+.bg-task-row > .btn {
+  flex: none;
+}
+
+.bg-output {
+  margin: 6px 0 2px;
+  max-height: 260px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--code-bg);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.pending-perms {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+  max-height: 45vh;
+  overflow-y: auto;
+}
+

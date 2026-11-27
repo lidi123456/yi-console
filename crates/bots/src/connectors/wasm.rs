@@ -68,7 +68,14 @@ impl Wasm {
         std::fs::create_dir_all(dir)?;
         let w = Arc::new(Wasm { engine, dir: dir.to_path_buf(), connectors: Mutex::new(HashMap::new()), rt: tokio::runtime::Handle::current() });
         let connector_dirs = |d: &Path| -> Vec<PathBuf> {
-            let mut v: Vec<PathBuf> = std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.join("connector.json").is_file()).collect();
+            let mut v: Vec<PathBuf> = std::fs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                .map(|e| e.path())
+                .filter(|p| p.join("connector.json").is_file())
+                .collect();
             v.sort();
             v
         };
@@ -111,6 +118,19 @@ impl Wasm {
         let mut m = read_manifest(dir)?;
         m.bundled = bundled;
         self.connectors.lock().unwrap().insert(m.id.clone(), Installed { manifest: m.clone(), dir: dir.to_path_buf(), component: None });
+        Ok(m)
+    }
+
+    /// Read, compile, and link-check a connector directory before registering it
+    pub fn load_verified(&self, dir: &Path) -> Result<Manifest> {
+        let mut m = read_manifest(dir)?;
+        m.bundled = false;
+        let main = m.main.clone().unwrap_or_else(|| "connector.wasm".into());
+        let bytes = std::fs::read(dir.join(&main)).with_context(|| format!("读取 {main} 失败"))?;
+        let c = Component::new(&self.engine, &bytes).map_err(|e| anyhow!("连接器不是有效的 WASM 组件: {e:?}"))?;
+        let pre = linker(&self.engine)?.instantiate_pre(&c).map_err(|e| anyhow!("连接器需要 App 不提供的接口: {e:?}"))?;
+        YiConnectorPre::new(pre).map_err(|e| anyhow!("连接器没有实现 yi:connector 接口: {e:?}"))?;
+        self.connectors.lock().unwrap().insert(m.id.clone(), Installed { manifest: m.clone(), dir: dir.to_path_buf(), component: Some(c) });
         Ok(m)
     }
 
@@ -922,6 +942,31 @@ mod tests {
         assert!(w.installed("mine").is_some());
         assert!(!installed.path().join("github").exists(), "the installed copy is removed");
         assert!(shipped.path().join("github").exists());
+    }
+
+    #[test]
+    fn wasm_new_skips_dot_temp_dirs_and_load_verified_rejects_corrupt_component() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _g = rt.enter();
+        let write = |dir: &Path, sub: &str, id: &str, ver: &str| {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+            let json = format!(r#"{{"id":"{id}","version":"{ver}","api":"0.1","runtime":"wasm","name":{{"zh":"x","en":"x"}},"capabilities":["trigger"]}}"#);
+            std::fs::write(dir.join(sub).join("connector.json"), json).unwrap();
+        };
+        let installed = tempfile::tempdir().unwrap();
+        write(installed.path(), "demo", "demo", "1.0.0");
+        write(installed.path(), ".demo.new", "demo-new", "2.0.0");
+        write(installed.path(), ".demo.old", "demo-old", "0.9.0");
+        let w = Wasm::new(installed.path(), None).unwrap();
+        assert_eq!(w.installed("demo").unwrap().version, "1.0.0");
+        assert!(w.installed("demo-new").is_none());
+        assert!(w.installed("demo-old").is_none());
+
+        let corrupt = tempfile::tempdir().unwrap();
+        write(corrupt.path(), "demo", "demo", "2.0.0");
+        std::fs::write(corrupt.path().join("demo").join("connector.wasm"), b"not-wasm").unwrap();
+        assert!(w.load_verified(&corrupt.path().join("demo")).is_err());
+        assert_eq!(w.installed("demo").unwrap().version, "1.0.0");
     }
 
     struct TestHost {

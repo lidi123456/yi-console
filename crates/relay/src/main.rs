@@ -173,7 +173,7 @@ fn fmt_left(t: u64) -> String {
 
 /// Invite link: address and fingerprint come from relay-meta.json written by the running relay
 fn invite_link(store: &Store, code: &str) -> Option<String> {
-    let m = store.meta();
+    let m = store.meta().ok()?;
     if m.public_url.is_empty() {
         return None;
     }
@@ -223,7 +223,7 @@ fn admin(cmd: &str, argv: &[String]) -> Result<()> {
                 }
                 return Ok(());
             }
-            let list = store.invites();
+            let list = store.invites()?;
             if list.is_empty() {
                 println!("没有有效的邀请");
             }
@@ -233,7 +233,7 @@ fn admin(cmd: &str, argv: &[String]) -> Result<()> {
             }
         }
         "devices" => {
-            let list = store.devices();
+            let list = store.devices()?;
             if list.is_empty() {
                 println!("还没有登记的电脑");
             }
@@ -295,7 +295,7 @@ async fn main() -> Result<()> {
         None => (None, String::new()),
     };
     let pin = link_pin(&args, fp);
-    let mut meta = store.meta();
+    let mut meta = store.meta()?;
     if !args.public_url.is_empty() {
         meta.public_url = args.public_url.clone();
     }
@@ -303,7 +303,7 @@ async fn main() -> Result<()> {
     store.save_meta(&meta)?;
 
     // First start: with no computers and no invites yet, generate one so there's a way in
-    if !args.open && store.devices().is_empty() && store.invites().is_empty() {
+    if !args.open && store.devices()?.is_empty() && store.invites()?.is_empty() {
         let (rec, code) = store.create_invite(parse_ttl(ADMIN_INVITE_TTL)?, 1, "首次启动自动生成", "admin")?;
         eprintln!("还没有登记的电脑，已生成一个邀请：");
         print_invite(&store, &rec, &code);
@@ -312,7 +312,7 @@ async fn main() -> Result<()> {
     let state = hub::State::new(
         hub::Config { open: args.open, device_invites: args.device_invites, trusted: args.trusted.clone() },
         store,
-    );
+    )?;
     tokio::spawn(hub::watch_store(state.clone()));
     let limits = limits::Limits::new(args.max_conns, args.max_per_ip);
     let listener = TcpListener::bind(&args.listen).await?;

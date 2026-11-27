@@ -1,0 +1,831 @@
+use super::*;
+
+impl Hub {
+    // ---- Automatic continue after a usage limit (chat mode; the adapter reports `RateLimit { phase: "hit" }` before TurnEnd) ----
+
+    /// The tool's turn failed on the usage limit
+    pub(super) fn limit_hit(self: &Arc<Self>, sid: &str, gen: u64, resets_at: Option<i64>, limit: Option<String>) {
+        let Some(rt) = self.alive(sid, gen) else {
+            return;
+        };
+        rt.turn.lock().unwrap().limited = true;
+        let (tool, mode, account_id) = {
+            let mut i = rt.info.lock().unwrap();
+            i.limit_hits += 1;
+            (i.tool, i.mode, i.account_id.clone())
+        };
+        if let Some(aid) = &account_id {
+            self.accounts.set_runtime_state(
+                tool,
+                aid,
+                AccountState::Limited,
+                limit.clone().or_else(|| Some("rate_limit".into())),
+            );
+            {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                if !turn_rt.failover_tried.iter().any(|x| x == aid) {
+                    turn_rt.failover_tried.push(aid.clone());
+                }
+            }
+            self.publish_accounts_updated(tool, None);
+        }
+        if mode == SessionMode::Structured && tool.supports_accounts() {
+            let mut tried = rt.turn.lock().unwrap().failover_tried.clone();
+            loop {
+                let Some(cand) = self
+                    .accounts
+                    .next_failover_candidate(tool, account_id.as_deref(), &tried)
+                else {
+                    break;
+                };
+                if crate::accounts::AccountManager::effective_isolation(tool, cand.auth_kind)
+                    == AccountIsolation::HostActive
+                    && self.has_busy_other_host_session(tool, sid)
+                {
+                    tried.push(cand.id.clone());
+                    continue;
+                }
+                let mut turn_rt = rt.turn.lock().unwrap();
+                turn_rt.failover_tried.push(cand.id.clone());
+                turn_rt.pending_failover = Some((cand.id, resets_at, limit));
+                return;
+            }
+        }
+        self.fallback_plan_resume(sid, resets_at, limit);
+    }
+
+    pub(super) fn fallback_plan_resume(self: &Arc<Self>, sid: &str, resets_at: Option<i64>, limit: Option<String>) {
+        let Ok(rt) = self.get(sid) else {
+            return;
+        };
+        let (tool, account_id) = {
+            let i = rt.info.lock().unwrap();
+            (i.tool, i.account_id.clone())
+        };
+        if let Some(r) = resets_at {
+            return self.plan_resume(sid, r, limit, false);
+        }
+        // The tool didn't say when it resets: ask the quota probe for the exhausted window
+        rt.turn.lock().unwrap().limit_probing = true;
+        let hub = self.clone();
+        let sid = sid.to_string();
+        tokio::spawn(async move {
+            let settings = hub.settings.read().unwrap().clone();
+            let reset = crate::probe::quota(&hub, tool, &settings, account_id.as_deref(), true)
+                .await
+                .ok()
+                .and_then(|q| exhausted_reset(&q, now_ms()));
+            rt.turn.lock().unwrap().limit_probing = false;
+            match reset {
+                Some(r) => hub.plan_resume(&sid, r, limit, true),
+                None => hub.emit(&sid, 0, limit_event("skipped", None, limit, None, Some("unknown"))),
+            }
+        });
+    }
+
+    /// Decide whether to continue automatically and arm the timer. `late`: decided after the turn already ended (via the probe),
+    /// so if the user has carried on meanwhile, leave it alone
+    fn plan_resume(self: &Arc<Self>, sid: &str, resets_at: i64, limit: Option<String>, late: bool) {
+        let Ok(rt) = self.get(sid) else {
+            return;
+        };
+        let enabled = self.settings.read().unwrap().auto_resume.unwrap_or(true);
+        let decision = {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                return;
+            }
+            let (info, decision) = {
+                let mut i = rt.info.lock().unwrap();
+                if i.mode != SessionMode::Structured
+                    || late && matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                {
+                    return;
+                }
+                let d = resume_decision(enabled, resets_at, i.limit_hits, now_ms());
+                if let Ok(at) = d {
+                    i.auto_resume = Some(AutoResume { at, resets_at, limit: limit.clone() });
+                }
+                (i.clone(), d)
+            };
+            if decision.is_ok() {
+                let _ = self.store.save_session(&info);
+                self.broadcast_updated(&info);
+            }
+            decision
+        };
+        match decision {
+            Ok(at) => {
+                self.emit(sid, 0, limit_event("scheduled", Some(resets_at), limit, Some(at), None));
+                self.arm_resume(sid);
+            }
+            Err(why) => self.emit(sid, 0, limit_event("skipped", Some(resets_at), limit, None, Some(why))),
+        }
+    }
+
+    /// Start the timer for the session's pending automatic continue. Sleeps in short steps against the wall clock,
+    /// because the monotonic clock stops while the computer is suspended
+    fn arm_resume(self: &Arc<Self>, sid: &str) {
+        let Ok(rt) = self.get(sid) else {
+            return;
+        };
+        let Some(at) = rt.info.lock().unwrap().auto_resume.as_ref().map(|a| a.at) else {
+            return;
+        };
+        let token = {
+            let mut turn_rt = rt.turn.lock().unwrap();
+            turn_rt.resume_token += 1;
+            turn_rt.resume_token
+        };
+        let hub = self.clone();
+        let sid = sid.to_string();
+        tokio::spawn(async move {
+            loop {
+                let left = at - now_ms();
+                if left <= 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(left.min(30_000) as u64)).await;
+                if rt.turn.lock().unwrap().resume_token != token {
+                    return;
+                }
+            }
+            if let Err(e) = hub.fire_resume(&sid, Some(token), "auto") {
+                hub.emit(&sid, 0, EventBody::Error { message: format!("自动继续失败: {e}") });
+            }
+        });
+    }
+
+    /// Re-arm pending automatic continues after a daemon restart (ones already due fire right away)
+    pub fn arm_pending_resumes(self: &Arc<Self>) {
+        let ids: Vec<String> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|rt| {
+                let i = rt.info.lock().unwrap();
+                i.auto_resume.is_some().then(|| i.id.clone())
+            })
+            .collect();
+        for id in ids {
+            self.arm_resume(&id);
+        }
+    }
+
+    /// Send the continue message. `token` is the timer's (None: the user clicked "Continue now")
+    fn fire_resume(self: &Arc<Self>, sid: &str, token: Option<u64>, reason: &str) -> Result<()> {
+        let rt = self.get(sid)?;
+        let (info, pending) = {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                bail!("会话已删除");
+            }
+            {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                if token.is_some_and(|tk| tk != turn_rt.resume_token) {
+                    return Ok(());
+                }
+                turn_rt.resume_token += 1;
+            }
+            let (info, pending) = {
+                let mut i = rt.info.lock().unwrap();
+                let p = i.auto_resume.take();
+                (i.clone(), p)
+            };
+            let Some(pending) = pending else {
+                if token.is_some() {
+                    return Ok(());
+                }
+                bail!("这个会话没有在等待额度恢复");
+            };
+            let _ = self.store.save_session(&info);
+            self.broadcast_updated(&info);
+            (info, pending)
+        };
+        let cancel = |why: &str| {
+            self.emit(sid, 0, limit_event("cancelled", Some(pending.resets_at), pending.limit.clone(), None, Some(why)));
+        };
+        if token.is_some() && !self.settings.read().unwrap().auto_resume.unwrap_or(true) {
+            cancel("off");
+            return Ok(());
+        }
+        if matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission) {
+            cancel("busy");
+            return Ok(());
+        }
+        self.emit(sid, 0, limit_event("resumed", Some(pending.resets_at), pending.limit, None, Some(reason)));
+        self.send(sid, &self.continue_text(&info), vec![], false, None)
+    }
+
+    /// Drop the pending automatic continue; returns whether there was one
+    pub fn cancel_resume(&self, sid: &str, reason: &str) -> bool {
+        let Ok(rt) = self.get(sid) else {
+            return false;
+        };
+        let pending = {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                return false;
+            }
+            let (info, pending) = {
+                let mut i = rt.info.lock().unwrap();
+                let Some(p) = i.auto_resume.take() else {
+                    return false;
+                };
+                (i.clone(), p)
+            };
+            rt.turn.lock().unwrap().resume_token += 1;
+            let _ = self.store.save_session(&info);
+            self.broadcast_updated(&info);
+            pending
+        };
+        self.emit(sid, 0, limit_event("cancelled", Some(pending.resets_at), pending.limit, None, Some(reason)));
+        true
+    }
+
+    /// `session.autoResume`: cancel / now
+    pub fn auto_resume_action(self: &Arc<Self>, sid: &str, action: &str) -> Result<()> {
+        match action {
+            "cancel" => {
+                if !self.cancel_resume(sid, "user") {
+                    bail!("这个会话没有在等待额度恢复");
+                }
+                Ok(())
+            }
+            "now" => self.fire_resume(sid, None, "now"),
+            _ => bail!("未知操作: {action}"),
+        }
+    }
+
+    pub fn has_running_host_session(&self, tool: ToolKind) -> bool {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for rt in list {
+            if self.running_tx(&rt).is_none() {
+                continue;
+            }
+            let info = rt.info.lock().unwrap().clone();
+            if info.tool != tool || !self.session_uses_host_isolation(&info) {
+                continue;
+            }
+            if info.mode == SessionMode::Terminal
+                || matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting)
+                || !info.background_tasks.is_empty()
+                || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn has_busy_other_host_session(&self, tool: ToolKind, exclude_sid: &str) -> bool {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for rt in list {
+            let info = rt.info.lock().unwrap().clone();
+            if info.tool != tool || info.id == exclude_sid || self.running_tx(&rt).is_none() {
+                continue;
+            }
+            if !self.session_uses_host_isolation(&info) {
+                continue;
+            }
+            if info.mode == SessionMode::Terminal
+                || matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting)
+                || !info.background_tasks.is_empty()
+                || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn session_uses_host_isolation(&self, info: &SessionInfo) -> bool {
+        match info.account_id.as_deref() {
+            Some(aid) => self
+                .accounts
+                .get_stored(info.tool, aid)
+                .is_some_and(|a| crate::accounts::AccountManager::effective_isolation(info.tool, a.auth_kind) == AccountIsolation::HostActive),
+            None => crate::accounts::AccountManager::capability(info.tool).oauth_isolation == AccountIsolation::HostActive,
+        }
+    }
+
+    pub fn account_in_use_counts(&self) -> HashMap<(ToolKind, String), usize> {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let mut counts = HashMap::new();
+        for rt in list {
+            let live = self.running_tx(&rt).is_some();
+            let i = rt.info.lock().unwrap();
+            if !live && !matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting) {
+                continue;
+            }
+            if let Some(aid) = &i.account_id {
+                *counts.entry((i.tool, aid.clone())).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    pub fn publish_accounts_updated(&self, tool: ToolKind, active_account_id: Option<String>) {
+        let active = active_account_id.or_else(|| self.accounts.active_account_id(tool));
+        self.publish(
+            None,
+            methods::EV_ACCOUNTS_UPDATED,
+            json!({
+                "tool": tool,
+                "activeAccountId": active,
+            }),
+        );
+    }
+
+    pub fn on_account_deleted(&self, tool: ToolKind, account_id: &str) {
+        let next_active = if crate::accounts::AccountManager::capability(tool).oauth_isolation == AccountIsolation::HostActive {
+            self.accounts
+                .active_account_id(tool)
+                .and_then(|aid| self.accounts.get_stored(tool, &aid))
+        } else {
+            None
+        };
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for rt in list {
+            let matches_deleted = {
+                let i = rt.info.lock().unwrap();
+                i.tool == tool && i.account_id.as_deref() == Some(account_id)
+            };
+            if !matches_deleted {
+                continue;
+            }
+            if let Some(acc) = &next_active {
+                self.apply_account_switch(&rt, acc, "account_deleted", true, true);
+            } else {
+                let (sid, is_term, busy) = {
+                    let i = rt.info.lock().unwrap();
+                    (
+                        i.id.clone(),
+                        i.mode == SessionMode::Terminal,
+                        i.mode == SessionMode::Structured
+                            && (matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                                || !i.background_tasks.is_empty()
+                                || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)),
+                    )
+                };
+                if !busy {
+                    let retired_tx = rt.proc.lock().unwrap().retire_cmd();
+                    if let Some(tx) = retired_tx {
+                        let _ = tx.send(AdapterCmd::Kill);
+                    }
+                    if is_term {
+                        crate::tmux::kill(&crate::tmux::session_name(&sid));
+                    }
+                } else {
+                    rt.proc.lock().unwrap().restart_pending = true;
+                }
+                self.set_info_any(&rt, |i| {
+                    i.account_id = None;
+                    i.account_label = None;
+                    if !busy {
+                        i.status = SessionStatus::Exited;
+                        i.background_tasks.clear();
+                    }
+                    true
+                });
+            }
+        }
+        self.publish_accounts_updated(tool, next_active.map(|a| a.id));
+    }
+
+    pub fn on_account_updated(&self, tool: ToolKind, acc: &AccountProfileView) {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for rt in list {
+            let matches_acc = {
+                let i = rt.info.lock().unwrap();
+                i.tool == tool && i.account_id.as_deref() == Some(acc.id.as_str())
+            };
+            if !matches_acc {
+                continue;
+            }
+            self.set_info_any(&rt, |i| {
+                if i.account_label.as_deref() == Some(acc.label.as_str()) {
+                    return false;
+                }
+                i.account_label = Some(acc.label.clone());
+                true
+            });
+            let info = rt.info.lock().unwrap().clone();
+            if self.running_tx(&rt).is_some() {
+                let desktop = info.computer_use && self.desktop.mcp_config(&info.id).is_some();
+                let resolved = self.accounts.resolve(info.tool, info.account_id.as_deref());
+                let expected = self.session_launch_fingerprint(&self.settings.read().unwrap(), &info, desktop, resolved.as_ref());
+                let fingerprint_changed = rt.proc.lock().unwrap().mcp_fingerprint != expected;
+                if fingerprint_changed {
+                    if matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                        || !info.background_tasks.is_empty()
+                        || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        rt.proc.lock().unwrap().restart_pending = true;
+                    } else {
+                        // Drop the proc mutex before set_info_any acquires persist_lock, keeping
+                        // lock order consistent with event emission (persist_lock -> proc).
+                        let retired_tx = rt.proc.lock().unwrap().retire_cmd();
+                        if let Some(tx) = retired_tx {
+                            let _ = tx.send(AdapterCmd::Kill);
+                            self.set_info_any(&rt, |i| {
+                                i.status = SessionStatus::Exited;
+                                i.background_tasks.clear();
+                                true
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn on_host_account_activated(&self, tool: ToolKind, account_id: &str, reason: Option<&str>) {
+        if let Some(stored) = self.accounts.get_stored(tool, account_id) {
+            self.sync_other_host_sessions(tool, None, &stored, reason.unwrap_or("host_switched"));
+        }
+        self.publish_accounts_updated(tool, Some(account_id.to_string()));
+    }
+
+    pub(super) fn sync_other_host_sessions(
+        &self,
+        tool: ToolKind,
+        exclude_sid: Option<&str>,
+        to_acc: &crate::accounts::StoredAccount,
+        reason: &str,
+    ) {
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        for rt in list {
+            let info = rt.info.lock().unwrap().clone();
+            if info.tool != tool || exclude_sid == Some(info.id.as_str()) {
+                continue;
+            }
+            if !self.session_uses_host_isolation(&info) {
+                continue;
+            }
+            if info.account_id.as_deref() == Some(to_acc.id.as_str()) {
+                if info.account_label.as_deref() != Some(to_acc.label.as_str()) {
+                    self.set_info_any(&rt, |i| {
+                        i.account_label = Some(to_acc.label.clone());
+                        true
+                    });
+                }
+                continue;
+            }
+            self.apply_account_switch(&rt, to_acc, reason, true, true);
+        }
+    }
+
+    pub async fn switch_session_account_async(
+        self: &Arc<Self>,
+        sid: &str,
+        account_id: &str,
+        auto_continue: bool,
+    ) -> Result<SessionInfo> {
+        let rt = self.get(sid)?;
+        let (tool, mode, cur_account_id) = {
+            let i = rt.info.lock().unwrap();
+            (i.tool, i.mode, i.account_id.clone())
+        };
+        if !tool.supports_accounts() {
+            bail!("{} 不支持多账号切换", tool.as_str());
+        }
+        let target = self
+            .accounts
+            .get_stored(tool, account_id)
+            .ok_or_else(|| anyhow!("目标账号不存在: {account_id}"))?;
+        if target.tool == ToolKind::Cursor
+            && target.auth_kind == AccountAuthKind::Oauth
+            && !self.accounts.has_clean_cursor_oauth_snapshot(&target.id)
+        {
+            bail!("当前 Cursor 授权账号保存的凭据实际为 API Key 而非网页授权登录，请在账号管理中点击「重新登录」完成授权");
+        }
+
+        let switched = cur_account_id.as_deref() != Some(account_id);
+        let is_terminal = mode == SessionMode::Terminal;
+        let mut was_live_terminal = false;
+        if is_terminal && switched {
+            self.guess_terminal_session(sid).await;
+            let has_tx = self.running_tx(&rt).is_some();
+            let tmux_name = crate::tmux::session_name(sid);
+            was_live_terminal = has_tx || crate::tmux::alive(&tmux_name);
+            if was_live_terminal {
+                let retired_tx = rt.proc.lock().unwrap().retire_cmd();
+                if let Some(tx) = retired_tx {
+                    let _ = tx.send(AdapterCmd::Kill);
+                }
+                if !crate::tmux::kill_and_wait(&tmux_name).await {
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                }
+            }
+        }
+
+        let hub2 = self.clone();
+        let sid_owned = sid.to_string();
+        let aid_owned = account_id.to_string();
+        let updated = tokio::task::spawn_blocking(move || {
+            let switched_info = hub2.switch_session_account(&sid_owned, &aid_owned, Some("manual"), false)?;
+            if auto_continue && switched && mode == SessionMode::Structured {
+                hub2.continue_after_manual_switch(&sid_owned, &switched_info);
+                return Ok::<_, anyhow::Error>(hub2.info(&sid_owned).unwrap_or(switched_info));
+            }
+            Ok(switched_info)
+        })
+        .await??;
+
+        if was_live_terminal {
+            rt.term.lock().unwrap().clear();
+            let (cols, rows) = rt.proc.lock().unwrap().term_size.unwrap_or((120, 32));
+            let hub3 = self.clone();
+            let sid_resume = sid.to_string();
+            let _ = tokio::task::spawn_blocking(move || hub3.resume(&sid_resume, cols, rows)).await?;
+            return Ok(rt.info.lock().unwrap().clone());
+        }
+
+        Ok(updated)
+    }
+
+    pub fn switch_session_account(
+        self: &Arc<Self>,
+        sid: &str,
+        account_id: &str,
+        reason: Option<&str>,
+        is_failover: bool,
+    ) -> Result<SessionInfo> {
+        let rt = self.get(sid)?;
+        let info = rt.info.lock().unwrap().clone();
+        if !info.tool.supports_accounts() {
+            bail!("{} 不支持多账号切换", info.tool.as_str());
+        }
+        if info.mode == SessionMode::Structured
+            && !is_failover
+            && matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+        {
+            bail!("请先停止当前回复，再切换账号");
+        }
+        let to_acc = self
+            .accounts
+            .get_stored(info.tool, account_id)
+            .ok_or_else(|| anyhow!("目标账号不存在: {account_id}"))?;
+        let iso = crate::accounts::AccountManager::effective_isolation(info.tool, to_acc.auth_kind);
+
+        if info.account_id.as_deref() == Some(account_id) {
+            if iso == AccountIsolation::HostActive {
+                let outcome = self.accounts.activate(info.tool, &to_acc.id)?;
+                if outcome.host_switched {
+                    self.sync_other_host_sessions(info.tool, Some(sid), &to_acc, "host_switched");
+                }
+                self.publish_accounts_updated(info.tool, Some(to_acc.id.clone()));
+            }
+            return Ok(rt.info.lock().unwrap().clone());
+        }
+
+        let cancel_reason = if is_failover || reason == Some("rate_limit_failover") {
+            "rate_limit_failover"
+        } else {
+            "account_switched"
+        };
+        self.cancel_resume(sid, cancel_reason);
+
+        if iso == AccountIsolation::HostActive {
+            let outcome = self.accounts.activate(info.tool, &to_acc.id)?;
+            let updated = self.apply_account_switch(
+                &rt,
+                &to_acc,
+                reason.unwrap_or(if is_failover { "auto_failover" } else { "manual" }),
+                true,
+                false,
+            );
+            if outcome.host_switched {
+                self.sync_other_host_sessions(info.tool, Some(sid), &to_acc, "host_switched");
+            }
+            self.publish_accounts_updated(info.tool, Some(to_acc.id.clone()));
+            return Ok(updated);
+        }
+
+        let updated = self.apply_account_switch(
+            &rt,
+            &to_acc,
+            reason.unwrap_or(if is_failover { "auto_failover" } else { "manual" }),
+            true,
+            false,
+        );
+        self.publish_accounts_updated(info.tool, None);
+        Ok(updated)
+    }
+
+    pub(super) fn apply_account_switch(
+        &self,
+        rt: &Arc<SessionRt>,
+        to_acc: &crate::accounts::StoredAccount,
+        reason: &str,
+        retire_running: bool,
+        silent_if_inactive: bool,
+    ) -> SessionInfo {
+        let cur = rt.info.lock().unwrap().clone();
+        let copied = if let Some(ext) = cur.external_id.as_deref() {
+            if matches!(cur.tool, ToolKind::Codex | ToolKind::Claude | ToolKind::Qoder) {
+                match self
+                    .accounts
+                    .copy_session_history_for_switch(cur.tool, cur.account_id.as_deref(), &to_acc.id, ext)
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        crate::warn!("切换账号时复制会话 {} 历史失败: {e:#}", cur.id);
+                        false
+                    }
+                }
+            } else if cur.tool == ToolKind::Cursor {
+                crate::history::cursor_session_exists(ext, cur.mode == SessionMode::Terminal)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let is_terminal = cur.mode == SessionMode::Terminal;
+        // Passive host-wide syncs should not wake or append timeline markers on already-exited sessions;
+        // Level-2 handoff digests are built lazily on next launch in `spec_for`.
+        let silent = silent_if_inactive
+            && matches!(cur.status, SessionStatus::Exited | SessionStatus::Error)
+            && self.running_tx(rt).is_none()
+            && cur.background_tasks.is_empty()
+            && !rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+            && (!is_terminal || !crate::tmux::alive(&crate::tmux::session_name(&cur.id)));
+        if silent {
+            {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                if copied || turn_rt.pending_handoff.as_deref().is_some_and(|h| h.starts_with("<yi-account-handoff>")) {
+                    turn_rt.pending_handoff = None;
+                }
+            }
+            self.set_info_any(rt, |i| {
+                i.account_id = Some(to_acc.id.clone());
+                i.account_label = Some(to_acc.label.clone());
+                if !copied {
+                    i.external_id = None;
+                    i.synced_users = None;
+                }
+                true
+            });
+            return rt.info.lock().unwrap().clone();
+        }
+        let has_history = cur.external_id.is_some()
+            || self.store.count_user_messages(&cur.id).unwrap_or(0) > 0;
+        let preserved_context = !has_history || copied;
+
+        if preserved_context {
+            rt.turn.lock().unwrap().pending_handoff = None;
+        } else if cur.mode == SessionMode::Structured {
+            let digest = self.handoff_digest(&cur.id);
+            let has_handoff = digest.is_some();
+            rt.turn.lock().unwrap().pending_handoff = digest;
+            return self.finish_apply_account_switch(rt, &cur, to_acc, reason, retire_running, copied, preserved_context, has_handoff);
+        }
+        self.finish_apply_account_switch(rt, &cur, to_acc, reason, retire_running, copied, preserved_context, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_apply_account_switch(
+        &self,
+        rt: &Arc<SessionRt>,
+        cur: &SessionInfo,
+        to_acc: &crate::accounts::StoredAccount,
+        reason: &str,
+        retire_running: bool,
+        copied: bool,
+        _preserved_context: bool,
+        has_handoff: bool,
+    ) -> SessionInfo {
+        let is_terminal = cur.mode == SessionMode::Terminal;
+        let busy = cur.mode == SessionMode::Structured
+            && (matches!(cur.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                || !cur.background_tasks.is_empty()
+                || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed));
+        if retire_running && !busy {
+            let retired_tx = rt.proc.lock().unwrap().retire_cmd();
+            if let Some(tx) = retired_tx {
+                let _ = tx.send(AdapterCmd::Kill);
+            }
+            if is_terminal {
+                crate::tmux::kill(&crate::tmux::session_name(&cur.id));
+            }
+        } else if self.running_tx(rt).is_some() {
+            rt.proc.lock().unwrap().restart_pending = true;
+        }
+
+        let from_id = cur.account_id.clone();
+        let from_label = cur.account_label.clone();
+        let retired = retire_running && !busy && self.running_tx(rt).is_none();
+        self.set_info_any(rt, |i| {
+            i.account_id = Some(to_acc.id.clone());
+            i.account_label = Some(to_acc.label.clone());
+            if !copied {
+                i.external_id = None;
+                i.synced_users = None;
+            }
+            if retired
+                && (is_terminal || matches!(i.status, SessionStatus::Idle | SessionStatus::Starting))
+            {
+                i.status = SessionStatus::Exited;
+                i.pending_permissions = 0;
+                i.pending = None;
+                i.background_tasks.clear();
+                i.model_config_pending = false;
+                if let Some(t) = &mut i.turn {
+                    t.activity = None;
+                    t.ended_at.get_or_insert(now_ms());
+                }
+            }
+            true
+        });
+
+        let context_carried = if copied {
+            "native_resume".to_string()
+        } else if cur.mode == SessionMode::Structured && has_handoff {
+            "summary_injected".to_string()
+        } else {
+            "fresh".to_string()
+        };
+        self.emit(
+            &cur.id,
+            0,
+            EventBody::AccountSwitched {
+                from_id,
+                from_label,
+                to_id: to_acc.id.clone(),
+                to_label: to_acc.label.clone(),
+                reason: if reason == "rate_limit_failover" {
+                    "rate_limit".to_string()
+                } else if reason == "host_switched" {
+                    "host_active".to_string()
+                } else {
+                    reason.to_string()
+                },
+                context_carried,
+            },
+        );
+        rt.info.lock().unwrap().clone()
+    }
+
+    pub(super) fn failover_continue_text(&self, info: &SessionInfo) -> String {
+        if self.continue_text(info) == CONTINUE_ZH {
+            FAILOVER_CONTINUE_ZH
+        } else {
+            FAILOVER_CONTINUE_EN
+        }
+        .to_string()
+    }
+
+    pub(super) fn manual_switch_continue_text(&self, info: &SessionInfo) -> String {
+        if self.continue_text(info) == CONTINUE_ZH {
+            SWITCH_CONTINUE_ZH
+        } else {
+            SWITCH_CONTINUE_EN
+        }
+        .to_string()
+    }
+
+    fn continue_after_manual_switch(self: &Arc<Self>, sid: &str, info: &SessionInfo) {
+        let text = self.manual_switch_continue_text(info);
+        if let Err(e) = self.send(sid, &text, vec![], false, None) {
+            self.emit(
+                sid,
+                0,
+                EventBody::Error {
+                    message: format!("切换备用账号后自动继续失败: {e}"),
+                },
+            );
+        }
+    }
+}
+
+fn limit_event(phase: &str, resets_at: Option<i64>, limit: Option<String>, resume_at: Option<i64>, reason: Option<&str>) -> EventBody {
+    EventBody::RateLimit { phase: phase.into(), resets_at, limit, resume_at, reason: reason.map(str::to_string) }
+}
+
+/// When to send the continue message, or why not: off (turned off in settings) / repeated (hit again right after continuing
+/// `MAX_AUTO_RESUMES` times) / far (resets more than a day out)
+pub(super) fn resume_decision(enabled: bool, resets_at: i64, hits: u32, now: i64) -> Result<i64, &'static str> {
+    if !enabled {
+        Err("off")
+    } else if hits > MAX_AUTO_RESUMES {
+        Err("repeated")
+    } else if resets_at - now > AUTO_RESUME_HORIZON_MS {
+        Err("far")
+    } else {
+        Ok(resets_at.max(now) + AUTO_RESUME_DELAY_MS)
+    }
+}
+
+/// From a `tools.quota` result: when the exhausted window (usedPercent ≥ 100) resets, in ms. resetsAt is ms or an ISO string
+pub(super) fn exhausted_reset(q: &Value, now: i64) -> Option<i64> {
+    q["windows"]
+        .as_array()?
+        .iter()
+        .filter(|w| w["usedPercent"].as_f64().is_some_and(|p| p >= 100.0))
+        .filter_map(|w| w["resetsAt"].as_i64().or_else(|| w["resetsAt"].as_str().and_then(crate::util::parse_iso)))
+        .filter(|&r| r > now)
+        .max()
+}

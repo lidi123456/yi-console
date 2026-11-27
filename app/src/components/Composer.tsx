@@ -55,7 +55,7 @@ import { openImage } from './Lightbox';
 import { imageMenu } from './ImageMenu';
 import { Icon } from './Icon';
 import { askText, openMenu } from './Overlay';
-import { copiedRef, INSERT_COMPOSER, toB64 } from './FilePanel';
+import { getCopiedRef, INSERT_COMPOSER, toB64 } from '../composerBridge';
 import { permLabel, permModes } from '../perm';
 import { nextPerm, PermPicker } from './PermPicker';
 import { ModelPicker, OPEN_MODEL } from './ModelPicker';
@@ -1139,9 +1139,10 @@ export function Composer({
               }
               // Files copied from the file panel: paste as an @reference
               const plain = e.clipboardData.getData('text/plain');
-              if (copiedRef && plain === copiedRef.plain) {
+              const copied = getCopiedRef();
+              if (copied && plain === copied.plain) {
                 e.preventDefault();
-                insertAtCaret(copiedRef.ref);
+                insertAtCaret(copied.ref);
               }
             }}
             onKeyDown={onKeyDown}

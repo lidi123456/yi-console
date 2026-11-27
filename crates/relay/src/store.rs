@@ -61,35 +61,134 @@ pub struct Meta {
 
 pub struct Store {
     dir: PathBuf,
+    lock: std::sync::Mutex<()>,
 }
 
-fn read_json<T: for<'de> Deserialize<'de> + Default>(p: &Path) -> T {
-    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+struct StoreLockGuard<'a> {
+    _mem: std::sync::MutexGuard<'a, ()>,
+    file: std::fs::File,
+}
+
+impl Drop for StoreLockGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn open_lock_file(dir: &Path) -> Result<std::fs::File> {
+    let p = dir.join("relay.lock");
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&p)
+    }
+    .with_context(|| format!("打开锁文件 {} 失败", p.display()))?;
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&p)
+        .with_context(|| format!("打开锁文件 {} 失败", p.display()))?;
+    Ok(file)
+}
+
+fn read_json<T: for<'de> Deserialize<'de> + Default>(p: &Path) -> Result<T> {
+    match std::fs::read_to_string(p) {
+        Ok(s) => serde_json::from_str(&s).with_context(|| format!("解析 {} 失败", p.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(e).with_context(|| format!("读取 {} 失败", p.display())),
+    }
 }
 
 fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
-    let tmp = p.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(v)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    use std::io::Write;
+    let name = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("无效路径：{}", p.display()))?;
+    let tmp = p.with_file_name(format!(".{name}.tmp.{}", yi_link::random_id()));
+    let data = serde_json::to_string_pretty(v)?;
+    let res = (|| -> Result<()> {
+        #[cfg(unix)]
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&tmp)?
+        };
+        #[cfg(not(unix))]
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(data.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, p).with_context(|| format!("写入 {} 失败", p.display()))?;
+        #[cfg(unix)]
+        if let Some(parent) = p.parent() {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, p).with_context(|| format!("写入 {} 失败", p.display()))
+    res
 }
 
-fn mtime(p: &Path) -> Option<SystemTime> {
-    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+fn mtime_and_len(p: &Path) -> Option<(SystemTime, u64)> {
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len()))
 }
 
 impl Store {
     pub fn new(dir: &Path) -> Result<Store> {
         std::fs::create_dir_all(dir).with_context(|| format!("创建数据目录 {} 失败", dir.display()))?;
-        Ok(Store { dir: dir.to_path_buf() })
+        Ok(Store {
+            dir: dir.to_path_buf(),
+            lock: std::sync::Mutex::new(()),
+        })
+    }
+
+    fn lock_shared(&self) -> Result<StoreLockGuard<'_>> {
+        let mem = self.lock.lock().unwrap();
+        let file = open_lock_file(&self.dir)?;
+        file.lock_shared()
+            .with_context(|| format!("加共享锁 {} 失败", self.dir.join("relay.lock").display()))?;
+        Ok(StoreLockGuard { _mem: mem, file })
+    }
+
+    fn lock_exclusive(&self) -> Result<StoreLockGuard<'_>> {
+        let mem = self.lock.lock().unwrap();
+        let file = open_lock_file(&self.dir)?;
+        file.lock()
+            .with_context(|| format!("加排他锁 {} 失败", self.dir.join("relay.lock").display()))?;
+        Ok(StoreLockGuard { _mem: mem, file })
     }
 
     fn devices_path(&self) -> PathBuf {
         self.dir.join("relay-devices.json")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn devices_file_path(&self) -> PathBuf {
+        self.devices_path()
     }
 
     fn invites_path(&self) -> PathBuf {
@@ -100,34 +199,43 @@ impl Store {
         self.dir.join("relay-meta.json")
     }
 
-    pub fn devices(&self) -> BTreeMap<String, DeviceRec> {
+    fn invites_unlocked(&self) -> Result<Vec<InviteRec>> {
+        let mut v: Vec<InviteRec> = read_json(&self.invites_path())?;
+        let t = now();
+        v.retain(|i| i.expires_at > t && i.uses_left > 0);
+        Ok(v)
+    }
+
+    pub fn devices(&self) -> Result<BTreeMap<String, DeviceRec>> {
+        let _g = self.lock_shared()?;
         read_json(&self.devices_path())
     }
 
-    pub fn devices_mtime(&self) -> Option<SystemTime> {
-        mtime(&self.devices_path())
+    pub fn devices_stamp(&self) -> Option<(SystemTime, u64)> {
+        mtime_and_len(&self.devices_path())
     }
 
     /// device id -> signing public key
-    pub fn device_keys(&self) -> BTreeMap<String, [u8; 32]> {
-        self.devices()
+    pub fn device_keys(&self) -> Result<BTreeMap<String, [u8; 32]>> {
+        Ok(self
+            .devices()?
             .into_iter()
             .filter_map(|(id, d)| Some((id, unb64_32(&d.pub_key).ok()?)))
-            .collect()
+            .collect())
     }
 
-    pub fn invites(&self) -> Vec<InviteRec> {
-        let mut v: Vec<InviteRec> = read_json(&self.invites_path());
-        let t = now();
-        v.retain(|i| i.expires_at > t && i.uses_left > 0);
-        v
+    pub fn invites(&self) -> Result<Vec<InviteRec>> {
+        let _g = self.lock_shared()?;
+        self.invites_unlocked()
     }
 
-    pub fn meta(&self) -> Meta {
+    pub fn meta(&self) -> Result<Meta> {
+        let _g = self.lock_shared()?;
         read_json(&self.meta_path())
     }
 
     pub fn save_meta(&self, m: &Meta) -> Result<()> {
+        let _g = self.lock_exclusive()?;
         write_json(&self.meta_path(), m)
     }
 
@@ -136,6 +244,7 @@ impl Store {
         if uses == 0 {
             bail!("可用次数至少为 1");
         }
+        let _g = self.lock_exclusive()?;
         let code = yi_link::hex(&yi_link::random_bytes::<16>());
         let t = now();
         let rec = InviteRec {
@@ -147,7 +256,7 @@ impl Store {
             note: note.to_string(),
             by: by.to_string(),
         };
-        let mut all = self.invites();
+        let mut all = self.invites_unlocked()?;
         all.push(rec.clone());
         write_json(&self.invites_path(), &all)?;
         Ok((rec, code))
@@ -155,8 +264,9 @@ impl Store {
 
     /// Use up one invite; returns None if invalid, expired or used up
     pub fn consume_invite(&self, code: &str) -> Result<Option<InviteRec>> {
+        let _g = self.lock_exclusive()?;
         let h = auth::invite_hash(code);
-        let mut all = self.invites();
+        let mut all = self.invites_unlocked()?;
         let mut found = None;
         for (i, rec) in all.iter().enumerate() {
             if unb64_32(&rec.hash).map(|x| yi_link::ct_eq(&x, &h)).unwrap_or(false) {
@@ -172,15 +282,19 @@ impl Store {
     }
 
     pub fn revoke_invite(&self, id: &str) -> Result<bool> {
-        let mut all = self.invites();
+        let _g = self.lock_exclusive()?;
+        let mut all = self.invites_unlocked()?;
         let n = all.len();
         all.retain(|r| r.id != id);
+        if all.len() == n {
+            return Ok(false);
+        }
         write_json(&self.invites_path(), &all)?;
-        Ok(all.len() != n)
+        Ok(true)
     }
 
-    pub fn admit(&self, device: &str, pub_key: &[u8; 32], via: &str, invited_by: &str, note: &str) -> Result<()> {
-        let mut all = self.devices();
+    fn admit_unlocked(&self, device: &str, pub_key: &[u8; 32], via: &str, invited_by: &str, note: &str) -> Result<()> {
+        let mut all: BTreeMap<String, DeviceRec> = read_json(&self.devices_path())?;
         let t = now();
         all.insert(
             device.to_string(),
@@ -196,17 +310,70 @@ impl Store {
         write_json(&self.devices_path(), &all)
     }
 
-    pub fn touch(&self, device: &str) {
-        let mut all = self.devices();
+    /// Atomically admit a device and consume any supplied invite under a single store lock.
+    /// Reads both stores and persists `devices.json` before mutating `invites.json` so a
+    /// device-store failure never burns an invite.
+    pub fn admit_with_invite(
+        &self,
+        device: &str,
+        pub_key: &[u8; 32],
+        invite: Option<&str>,
+        open: bool,
+        note: &str,
+    ) -> Result<Option<(String, String)>> {
+        let _g = self.lock_exclusive()?;
+        let mut all_invites = self.invites_unlocked()?;
+        let mut found_idx = None;
+        let (via, invited_by) = match invite {
+            Some(code) if !code.is_empty() => {
+                let h = auth::invite_hash(code);
+                for (i, rec) in all_invites.iter().enumerate() {
+                    if unb64_32(&rec.hash).map(|x| yi_link::ct_eq(&x, &h)).unwrap_or(false) {
+                        found_idx = Some(i);
+                    }
+                }
+                if let Some(i) = found_idx {
+                    let rec = &all_invites[i];
+                    let by = if rec.by == "admin" { String::new() } else { rec.by.clone() };
+                    (format!("invite:{}", rec.id), by)
+                } else if open {
+                    ("open".to_string(), String::new())
+                } else {
+                    return Ok(None);
+                }
+            }
+            _ if open => ("open".to_string(), String::new()),
+            _ => return Ok(None),
+        };
+
+        self.admit_unlocked(device, pub_key, &via, &invited_by, note)?;
+        if let Some(i) = found_idx {
+            all_invites[i].uses_left -= 1;
+            all_invites.retain(|r| r.uses_left > 0);
+            write_json(&self.invites_path(), &all_invites)?;
+        }
+        Ok(Some((via, invited_by)))
+    }
+
+    pub fn admit(&self, device: &str, pub_key: &[u8; 32], via: &str, invited_by: &str, note: &str) -> Result<()> {
+        let _g = self.lock_exclusive()?;
+        self.admit_unlocked(device, pub_key, via, invited_by, note)
+    }
+
+    pub fn touch(&self, device: &str) -> Result<()> {
+        let _g = self.lock_exclusive()?;
+        let mut all: BTreeMap<String, DeviceRec> = read_json(&self.devices_path())?;
         if let Some(d) = all.get_mut(device) {
             d.last_seen = now();
-            let _ = write_json(&self.devices_path(), &all);
+            write_json(&self.devices_path(), &all)?;
         }
+        Ok(())
     }
 
     /// Revoke a device; with `cascade`, also devices registered through invites it issued (recursively). Returns the revoked ids
     pub fn revoke(&self, device: &str, cascade: bool) -> Result<Vec<String>> {
-        let mut all = self.devices();
+        let _g = self.lock_exclusive()?;
+        let mut all: BTreeMap<String, DeviceRec> = read_json(&self.devices_path())?;
         if !all.contains_key(device) {
             return Err(anyhow!("没有这台设备：{device}"));
         }
@@ -224,7 +391,7 @@ impl Store {
         all.retain(|id, _| !gone.contains(id));
         write_json(&self.devices_path(), &all)?;
         // Unused invites issued by revoked devices are voided too
-        let mut inv = self.invites();
+        let mut inv = self.invites_unlocked()?;
         inv.retain(|r| !gone.contains(&r.by));
         write_json(&self.invites_path(), &inv)?;
         Ok(gone)
@@ -289,8 +456,8 @@ mod tests {
         let mut gone = s.revoke("a", true).unwrap();
         gone.sort();
         assert_eq!(gone, vec!["a", "b", "c"]);
-        assert_eq!(s.devices().keys().cloned().collect::<Vec<_>>(), vec!["d"]);
-        assert!(s.invites().is_empty());
+        assert_eq!(s.devices().unwrap().keys().cloned().collect::<Vec<_>>(), vec!["d"]);
+        assert!(s.invites().unwrap().is_empty());
         assert!(s.revoke("zzz", false).is_err());
     }
 
@@ -300,5 +467,70 @@ mod tests {
         assert_eq!(parse_ttl("10m").unwrap(), 600);
         assert_eq!(parse_ttl("90").unwrap(), 90);
         assert!(parse_ttl("1y").is_err());
+    }
+
+    #[test]
+    fn concurrent_store_mutations_do_not_lose_updates() {
+        let d = std::env::temp_dir().join(format!("yi-relay-conc-{}", yi_link::random_id()));
+        let threads = 6usize;
+        let per_thread = 6usize;
+        std::thread::scope(|scope| {
+            for t in 0..threads {
+                let dir = d.clone();
+                scope.spawn(move || {
+                    let s = Store::new(&dir).unwrap();
+                    for j in 0..per_thread {
+                        let id = format!("dev-{t}-{j}");
+                        s.admit(&id, &[((t * 16 + j) as u8); 32], "open", "", "").unwrap();
+                        s.create_invite(600, 1, &id, "admin").unwrap();
+                        s.touch(&id).unwrap();
+                    }
+                });
+            }
+        });
+        let s = Store::new(&d).unwrap();
+        assert_eq!(s.devices().unwrap().len(), threads * per_thread);
+        assert_eq!(s.invites().unwrap().len(), threads * per_thread);
+        let leftovers: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn corrupted_devices_json_fails_closed() {
+        let s = tmp();
+        s.admit("dev-ok", &[7; 32], "open", "", "").unwrap();
+        let broken = "{broken json";
+        std::fs::write(s.devices_path(), broken).unwrap();
+        assert!(s.devices().is_err());
+        assert!(s.device_keys().is_err());
+        assert!(s.admit("dev-new", &[8; 32], "open", "", "").is_err());
+        assert!(s.touch("dev-ok").is_err());
+        assert_eq!(std::fs::read_to_string(s.devices_path()).unwrap(), broken);
+    }
+
+    #[test]
+    fn admit_with_invite_preserves_invite_when_devices_file_corrupt() {
+        let s = tmp();
+        let (rec, code) = s.create_invite(600, 1, "one-shot", "admin").unwrap();
+        let broken = "{broken json";
+        std::fs::write(s.devices_path(), broken).unwrap();
+
+        assert!(s.admit_with_invite("dev-new", &[9; 32], Some(&code), false, "").is_err());
+        let invites = s.invites().unwrap();
+        assert_eq!(invites.len(), 1);
+        assert_eq!(invites[0].id, rec.id);
+        assert_eq!(invites[0].uses_left, 1);
+
+        // Once devices.json is healthy again, the unconsumed invite still admits the device once.
+        std::fs::write(s.devices_path(), "{}").unwrap();
+        let res = s.admit_with_invite("dev-new", &[9; 32], Some(&code), false, "").unwrap();
+        assert_eq!(res, Some((format!("invite:{}", rec.id), String::new())));
+        assert!(s.invites().unwrap().is_empty());
+        assert!(s.devices().unwrap().contains_key("dev-new"));
     }
 }

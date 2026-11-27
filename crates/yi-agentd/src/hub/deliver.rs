@@ -1,0 +1,1123 @@
+use super::*;
+
+impl Hub {
+    /// Send a user message; resumes automatically if the process has exited.
+    /// With `queue` true and the turn still running: Claude and Codex get it directly and read it after their next tool call
+    /// (anything that misses that is handled by the tool after the turn ends); other tools queue it and send in order after the turn
+    pub fn send(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        images: Vec<IncomingImage>,
+        queue: bool,
+        origin: Option<String>,
+    ) -> Result<()> {
+        self.send_with_reads(id, text, images, queue, origin, vec![])
+    }
+
+    /// `send` with the sessions the message references (`readSessions`): see `Queued::reads`
+    pub fn send_with_reads(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        images: Vec<IncomingImage>,
+        queue: bool,
+        origin: Option<String>,
+        reads: Vec<String>,
+    ) -> Result<()> {
+        let rt = self.get(id)?;
+        if let Some(msg) = rt.busy_transition_error() {
+            bail!("{msg}");
+        }
+        {
+            let info = rt.info.lock().unwrap();
+            if !info.tool.has_process() {
+                bail!("文件会话不能发送消息");
+            }
+            if info.mode == SessionMode::Terminal && !images.is_empty() {
+                bail!("终端模式不支持发送图片");
+            }
+        }
+        // Validate and save images first, so a failure doesn't start the process
+        let (refs, prompt_images) = self.save_images(id, images)?;
+        let _delivery = rt.delivery_lock.lock().unwrap();
+        if let Some(msg) = rt.busy_transition_error() {
+            self.remove_images(id, &refs);
+            bail!("{msg}");
+        }
+        let info = rt.info.lock().unwrap().clone();
+        if !info.tool.has_process() {
+            self.remove_images(id, &refs);
+            bail!("文件会话不能发送消息");
+        }
+        if info.mode == SessionMode::Terminal && !refs.is_empty() {
+            self.remove_images(id, &refs);
+            bail!("终端模式不支持发送图片");
+        }
+        // The user carried on by hand: the automatic continue is no longer needed
+        self.cancel_resume(id, "manual");
+        self.desktop.resume_if_paused(id);
+        self.browsers.resume_if_paused(id);
+        let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission);
+        if info.tool == ToolKind::Cursor {
+            if let Some(res) = self.accounts.resolve(ToolKind::Cursor, info.account_id.as_deref()) {
+                if res.auth_kind == AccountAuthKind::Oauth {
+                    if let Err(e) = self.accounts.ensure_cursor_oauth_host_clean(&res.id) {
+                        self.remove_images(id, &refs);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if !busy && info.mode == SessionMode::Structured && self.running_tx(&rt).is_some() {
+            // Turning computer use off reloads the tool here without its MCP entry, as OpenBot reloads the session
+            let desktop = info.computer_use && self.desktop.mcp_config(id).is_some();
+            let resolved = self.accounts.resolve(info.tool, info.account_id.as_deref());
+            let expected = self.session_launch_fingerprint(&self.settings.read().unwrap(), &info, desktop, resolved.as_ref());
+            if rt.proc.lock().unwrap().mcp_fingerprint != expected {
+                if let Err(e) = self.relaunch(&rt) {
+                    self.remove_images(id, &refs);
+                    return Err(e);
+                }
+            }
+        }
+        // If the process must restart at turn end (permission mode change), messages the tool hasn't read would be lost with it, so queue in that case too
+        let queue_empty = rt.queue.lock().unwrap().is_empty();
+        let restart_pending = rt.proc.lock().unwrap().restart_pending;
+        let steer = matches!(info.tool, ToolKind::Claude | ToolKind::Codex)
+            && queue_empty
+            && !restart_pending;
+        if queue && busy && !steer && info.mode == SessionMode::Structured && self.running_tx(&rt).is_some() {
+            rt.queue.lock().unwrap().push_back(Queued {
+                id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+                text: text.to_string(),
+                images: refs,
+                now: false,
+                origin,
+                reads,
+            });
+            self.sync_queue(&rt);
+            return Ok(());
+        }
+        self.deliver_with_reads_tracked(&rt, &info, text, refs, prompt_images, origin, &reads)
+            .map_err(DeliverError::into_anyhow)
+    }
+
+    /// Grant the referenced sessions, deliver, and take back only the grants this call added if delivery fails.
+    /// A target that no longer exists (or can't be granted) is skipped; the message still goes out
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_with_reads_tracked(
+        self: &Arc<Self>,
+        rt: &Arc<SessionRt>,
+        info: &SessionInfo,
+        text: &str,
+        refs: Vec<ImageRef>,
+        prompt_images: Vec<PromptImage>,
+        origin: Option<String>,
+        reads: &[String],
+    ) -> std::result::Result<(), DeliverError> {
+        let mut added = vec![];
+        for t in reads {
+            if self.store.has_session_read(&info.id, t).unwrap_or(false) {
+                continue;
+            }
+            match crate::session_mcp::grant(self, &info.id, t) {
+                Ok(()) => added.push(t.clone()),
+                Err(e) => crate::warn!("会话读取授权失败 {} -> {t}: {e}", info.id),
+            }
+        }
+        let r = self.deliver_tracked(rt, info, text, refs, prompt_images, origin);
+        if r.is_err() {
+            for t in &added {
+                let _ = self.store.revoke_session_read(&info.id, t);
+            }
+        }
+        r
+    }
+
+    fn requeue_front_locked(&self, rt: &SessionRt, item: Queued, pause_why: Option<&str>) {
+        if rt.clearing.load(Ordering::Acquire)
+            || rt.transitioning.load(Ordering::Acquire)
+            || rt.deleted.load(Ordering::Acquire)
+        {
+            return;
+        }
+        rt.queue.lock().unwrap().push_front(Queued { now: false, ..item });
+        if let Some(why) = pause_why {
+            self.set_queue_paused(rt, Some(why));
+        }
+        self.sync_queue(rt);
+    }
+
+    /// Deliver a popped queued item while holding `rt.delivery_lock`.
+    pub(super) fn send_queued_locked(
+        self: &Arc<Self>,
+        rt: &Arc<SessionRt>,
+        item: Queued,
+        pause_on_error: Option<&str>,
+    ) -> Result<()> {
+        if let Some(msg) = rt.busy_transition_error() {
+            self.requeue_front_locked(rt, item, pause_on_error);
+            bail!("{msg}");
+        }
+        let id = rt.info.lock().unwrap().id.clone();
+        let prompt_images = match self.load_images(&id, &item.images) {
+            Ok(imgs) => imgs,
+            Err(e) => {
+                self.requeue_front_locked(rt, item, pause_on_error);
+                return Err(e);
+            }
+        };
+        self.cancel_resume(&id, "manual");
+        let info = rt.info.lock().unwrap().clone();
+        match self.deliver_with_reads_tracked(
+            rt,
+            &info,
+            &item.text,
+            item.images.clone(),
+            prompt_images,
+            item.origin.clone(),
+            &item.reads,
+        ) {
+            Ok(()) => Ok(()),
+            Err(DeliverError::BeforeCommit(e)) => {
+                self.requeue_front_locked(rt, item, pause_on_error);
+                Err(e)
+            }
+            Err(DeliverError::AfterCommit(e)) => {
+                if let Some(why) = pause_on_error {
+                    self.set_queue_paused(rt, Some(why));
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn send_queued(self: &Arc<Self>, id: &str, item: Queued) -> Result<()> {
+        let rt = self.get(id)?;
+        let _delivery = rt.delivery_lock.lock().unwrap();
+        self.send_queued_locked(&rt, item, None)
+    }
+
+    #[cfg(test)]
+    pub(super) fn deliver(
+        self: &Arc<Self>,
+        rt: &Arc<SessionRt>,
+        info: &SessionInfo,
+        text: &str,
+        refs: Vec<ImageRef>,
+        prompt_images: Vec<PromptImage>,
+        origin: Option<String>,
+    ) -> Result<()> {
+        self.deliver_tracked(rt, info, text, refs, prompt_images, origin)
+            .map_err(DeliverError::into_anyhow)
+    }
+
+    /// Hand a message to the tool, starting its process if it has exited
+    fn deliver_tracked(
+        self: &Arc<Self>,
+        rt: &Arc<SessionRt>,
+        info: &SessionInfo,
+        text: &str,
+        refs: Vec<ImageRef>,
+        prompt_images: Vec<PromptImage>,
+        origin: Option<String>,
+    ) -> std::result::Result<(), DeliverError> {
+        let id = info.id.as_str();
+        let slash = text.trim_start().starts_with('/');
+        let will_start_turn = info.mode == SessionMode::Structured
+            && rt.info.lock().unwrap().turn.as_ref().map_or(true, |t| t.ended_at.is_some());
+
+        let mut tx = match self.running_tx(rt) {
+            Some(tx) => tx,
+            None => {
+                let spec = self.spec_for(info, false, 120, 32).map_err(DeliverError::BeforeCommit)?;
+                self.launch_if_stopped(rt, spec).map_err(DeliverError::BeforeCommit)?
+            }
+        };
+
+        // Capture the hidden pre-turn git snapshot BEFORE committing UserMessage/turn so failures leave turn & event log clean.
+        let track_ckpt = !slash
+            && info.mode == SessionMode::Structured
+            && info.tool.has_process()
+            && info.tool != ToolKind::Shell
+            && info.parent_id.is_none()
+            && safe_sid(id);
+        let pre_ckpt = if track_ckpt && will_start_turn {
+            let last = rt.info.lock().unwrap().checkpoints.last().map(|c| c.turn).unwrap_or(0);
+            let (turn, ref_seq) = {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                let turn = last.max(turn_rt.next_checkpoint_turn).saturating_add(1);
+                turn_rt.next_checkpoint_ref = turn_rt.next_checkpoint_ref.saturating_add(1);
+                (turn, turn_rt.next_checkpoint_ref)
+            };
+            let base_ref = format!("{}{id}/t{turn}-{ref_seq}-base", crate::gitops::CHECKPOINT_PREFIX);
+            let wt_key = super::emit::checkpoint_worktree_key(&info.cwd);
+            match crate::gitops::capture_checkpoint(&info.cwd, &base_ref) {
+                Ok(Some(base_tree)) => Some((turn, base_ref, base_tree, wt_key)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let cleanup_pre_ckpt = |ckpt: &Option<(u32, String, String, String)>| {
+            if let Some((_, base_ref, _, _)) = ckpt {
+                crate::gitops::delete_ref(&info.cwd, base_ref);
+            }
+        };
+
+        if tx.is_closed() {
+            let spec = match self.spec_for(info, false, 120, 32) {
+                Ok(s) => s,
+                Err(e) => {
+                    cleanup_pre_ckpt(&pre_ckpt);
+                    return Err(DeliverError::BeforeCommit(e));
+                }
+            };
+            tx = match self.launch_if_stopped(rt, spec) {
+                Ok(tx2) => tx2,
+                Err(e) => {
+                    cleanup_pre_ckpt(&pre_ckpt);
+                    return Err(DeliverError::BeforeCommit(e));
+                }
+            };
+        }
+
+        self.clear_interrupted(rt);
+        if info.mode == SessionMode::Terminal {
+            // Typed into the terminal by the pty adapter, held until the program has finished starting
+            let prompt = Prompt { text: text.to_string(), images: vec![] };
+            if tx.send(AdapterCmd::Send(prompt.clone())).is_err() {
+                let spec = self.spec_for(info, false, 120, 32).map_err(DeliverError::BeforeCommit)?;
+                let tx2 = self.launch_if_stopped(rt, spec).map_err(DeliverError::BeforeCommit)?;
+                if tx2.send(AdapterCmd::Send(prompt)).is_err() {
+                    return Err(DeliverError::BeforeCommit(anyhow!("会话已结束")));
+                }
+            }
+            return Ok(());
+        }
+
+        // A slash command must stay first for the tool to recognize it, so the hand-off waits for the next message.
+        // Cursor's /compact is emulated in `acp.rs`, which folds the pending context into its summary
+        if !slash && info.side_chat && info.review.is_none() {
+            if let Some(pid) = info.parent_id.as_deref() {
+                let need_digest = {
+                    let mut turn_rt = rt.turn.lock().unwrap();
+                    std::mem::take(&mut turn_rt.side_context_pending) && turn_rt.pending_handoff.is_none()
+                };
+                if need_digest {
+                    let digest = self.side_context_digest(pid);
+                    let mut turn_rt = rt.turn.lock().unwrap();
+                    if turn_rt.pending_handoff.is_none() {
+                        turn_rt.pending_handoff = Some(digest);
+                    }
+                }
+            }
+        }
+        let handoff = if slash && !(info.tool == ToolKind::Cursor && crate::adapters::acp::is_compact_command(text)) {
+            None
+        } else {
+            rt.turn.lock().unwrap().pending_handoff.take()
+        };
+        let adapter_text = match &handoff {
+            Some(h) if !h.is_empty() => format!("{h}\n\n{text}"),
+            _ => text.to_string(),
+        };
+
+        let (user_seq, prev_turn, started_new_turn) =
+            self.emit_user_message(id, text.to_string(), refs, origin);
+        if user_seq == 0 {
+            if handoff.is_some() {
+                rt.turn.lock().unwrap().pending_handoff = handoff;
+            }
+            cleanup_pre_ckpt(&pre_ckpt);
+            return Err(DeliverError::BeforeCommit(anyhow!("写入会话消息失败")));
+        }
+
+        let installed_ckpt = if let Some((turn, base_ref, base_tree, worktree_key)) = pre_ckpt {
+            let prev = rt.turn.lock().unwrap().active_checkpoint.take();
+            if let Some(prev) = prev {
+                crate::gitops::delete_ref(&info.cwd, &prev.base_ref);
+            }
+            let shared_concurrent = self.mark_concurrent_checkpoints(id, &worktree_key);
+            rt.turn.lock().unwrap().active_checkpoint = Some(ActiveCheckpoint {
+                turn,
+                user_seq,
+                base_ref,
+                base_tree,
+                worktree_key,
+                shared_concurrent,
+            });
+            true
+        } else {
+            false
+        };
+
+        let prompt = Prompt {
+            text: adapter_text,
+            images: prompt_images,
+        };
+        #[cfg(test)]
+        {
+            let hook = self.after_user_emit_hook.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook(id);
+            }
+        }
+        if tx.send(AdapterCmd::Send(prompt.clone())).is_err() {
+            // Tiny race: adapter exited right after running_tx; relaunch once before rolling back turn state.
+            let info_now = rt.info.lock().unwrap().clone();
+            let recovered = self
+                .spec_for(&info_now, false, 120, 32)
+                .and_then(|spec| self.launch_if_stopped(rt, spec))
+                .is_ok_and(|tx2| tx2.send(AdapterCmd::Send(prompt)).is_ok());
+            if !recovered {
+                let aborted = {
+                    let mut turn_rt = rt.turn.lock().unwrap();
+                    if handoff.is_some() {
+                        turn_rt.pending_handoff = handoff;
+                    }
+                    if installed_ckpt {
+                        turn_rt.active_checkpoint.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(aborted) = aborted {
+                    crate::gitops::delete_ref(&info.cwd, &aborted.base_ref);
+                }
+                if started_new_turn {
+                    self.persist_info_best_effort(rt, |i| {
+                        i.turn = prev_turn;
+                        if i.status == SessionStatus::Running {
+                            i.status = SessionStatus::Exited;
+                        }
+                        true
+                    });
+                }
+                return Err(DeliverError::AfterCommit(anyhow!("会话已结束")));
+            }
+        }
+        if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) && !slash {
+            let clean = strip_handoff_prefix(text);
+            if !clean.is_empty() {
+                self.maybe_auto_rename_worktree(id, clean);
+            }
+        }
+        Ok(())
+    }
+
+    fn save_images(&self, sid: &str, images: Vec<IncomingImage>) -> Result<(Vec<ImageRef>, Vec<PromptImage>)> {
+        use base64::Engine;
+        let mut refs = vec![];
+        let mut out = vec![];
+        if images.is_empty() {
+            return Ok((refs, out));
+        }
+        let dir = uploads_dir(sid);
+        std::fs::create_dir_all(&dir)?;
+        for img in images {
+            let ext = image_ext(&img.mime_type)
+                .ok_or_else(|| anyhow!("不支持的图片格式 {}，请用 PNG / JPEG / GIF / WebP", img.mime_type))?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(img.data.as_bytes())
+                .map_err(|_| anyhow!("图片数据无效"))?;
+            if bytes.len() > IMAGE_MAX {
+                bail!("图片超过 5MB（{:.1}MB），请压缩后再发", bytes.len() as f64 / 1048576.0);
+            }
+            let iid = uuid::Uuid::new_v4().simple().to_string();
+            let path = dir.join(format!("{iid}.{ext}"));
+            std::fs::write(&path, &bytes)?;
+            refs.push(ImageRef {
+                id: format!("{iid}.{ext}"),
+                mime_type: img.mime_type.clone(),
+            });
+            out.push(PromptImage {
+                mime_type: img.mime_type,
+                path,
+                data: img.data,
+            });
+        }
+        Ok((refs, out))
+    }
+
+    /// Images of a queued message, read back from the upload directory
+    fn load_images(&self, sid: &str, refs: &[ImageRef]) -> Result<Vec<PromptImage>> {
+        use base64::Engine;
+        refs.iter()
+            .map(|r| {
+                let path = uploads_dir(sid).join(&r.id);
+                let bytes = std::fs::read(&path).map_err(|_| anyhow!("排队消息里的图片已经不在了"))?;
+                Ok(PromptImage {
+                    mime_type: r.mime_type.clone(),
+                    data: base64::engine::general_purpose::STANDARD.encode(bytes),
+                    path,
+                })
+            })
+            .collect()
+    }
+
+    /// Delete the saved images of queued messages that won't be sent
+    fn remove_images(&self, sid: &str, refs: &[ImageRef]) {
+        for r in refs {
+            let _ = std::fs::remove_file(uploads_dir(sid).join(&r.id));
+        }
+    }
+
+    /// Read an image from a user message
+    pub fn image(&self, sid: &str, image_id: &str) -> Result<Value> {
+        use base64::Engine;
+        self.get(sid)?;
+        // Generated attachment and desktop checkpoint ids contain only letters, digits, dots and hyphens.
+        let ok = !image_id.is_empty()
+            && image_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            && !image_id.starts_with('.');
+        if !ok {
+            bail!("图片 id 无效");
+        }
+        let ext = image_id.rsplit('.').next().unwrap_or("");
+        let mime = match ext {
+            "png" => "image/png",
+            "jpg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => bail!("图片 id 无效"),
+        };
+        let bytes = std::fs::read(uploads_dir(sid).join(image_id)).map_err(|_| anyhow!("图片不存在"))?;
+        Ok(json!({
+            "mimeType": mime,
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }))
+    }
+
+    /// Save the queue and sync it onto the session info so clients can show it. An empty queue is no longer held
+    pub(super) fn sync_queue(&self, rt: &SessionRt) {
+        let _persist = rt.persist_lock.lock().unwrap();
+        if rt.deleted.load(Ordering::Acquire) {
+            return;
+        }
+        let (list, items) = {
+            let q = rt.queue.lock().unwrap();
+            (q.iter().map(Queued::view).collect::<Vec<_>>(), serde_json::to_string(&*q).unwrap_or_else(|_| "[]".into()))
+        };
+        let sid = rt.info.lock().unwrap().id.clone();
+        if let Err(e) = self.store.save_queue(&sid, &items) {
+            crate::warn!("保存会话 {sid} 的排队消息失败: {e}");
+        }
+        let info = {
+            let mut i = rt.info.lock().unwrap();
+            let paused = if list.is_empty() { None } else { i.queue_paused.clone() };
+            if i.queued == list && i.queue_paused == paused {
+                return;
+            }
+            i.queued = list;
+            i.queue_paused = paused;
+            i.clone()
+        };
+        self.broadcast_updated(&info);
+    }
+
+    /// Hold the queue (`why`: restart / interrupt / user / handoff) or let it go again (None). Only a non-empty queue is held
+    pub(super) fn set_queue_paused(&self, rt: &SessionRt, why: Option<&str>) {
+        let _persist = rt.persist_lock.lock().unwrap();
+        if rt.deleted.load(Ordering::Acquire) {
+            return;
+        }
+        let empty = rt.queue.lock().unwrap().is_empty();
+        let info = {
+            let mut i = rt.info.lock().unwrap();
+            let v = why.filter(|_| !empty).map(String::from);
+            if i.queue_paused == v {
+                return;
+            }
+            i.queue_paused = v;
+            i.clone()
+        };
+        // Kept with the session, so a restart doesn't lose why it was held
+        let _ = self.store.save_session(&info);
+        self.broadcast_updated(&info);
+    }
+
+    /// `session.queue`. On one message (`id`): remove recalls it (returns the text; the client puts it back in the input
+    /// box), sendNow interrupts the current turn and sends it, edit {text}, move {to}. On the whole queue: pause, resume
+    /// (an idle session sends the next message at once), clear
+    pub fn queue_action(self: &Arc<Self>, id: &str, p: &Value) -> Result<Value> {
+        let rt = self.get(id)?;
+        let action = p["action"].as_str().unwrap_or("");
+        match action {
+            "pause" => {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                if let Some(msg) = rt.busy_transition_error() {
+                    bail!("{msg}");
+                }
+                self.set_queue_paused(&rt, Some("user"));
+                return Ok(Value::Null);
+            }
+            "resume" => {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                if let Some(msg) = rt.busy_transition_error() {
+                    bail!("{msg}");
+                }
+                self.set_queue_paused(&rt, None);
+                // The turn the restart cut off goes first; the queue follows once it ends
+                if rt.info.lock().unwrap().restart_interrupted {
+                    drop(_delivery);
+                    self.interrupted_action(id, "continue")?;
+                    return Ok(Value::Null);
+                }
+                let status = rt.info.lock().unwrap().status;
+                let busy = matches!(status, SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting);
+                if !busy {
+                    let next = rt.queue.lock().unwrap().pop_front();
+                    if let Some(item) = next {
+                        self.sync_queue(&rt);
+                        self.send_queued_locked(&rt, item, None)?;
+                    }
+                }
+                return Ok(Value::Null);
+            }
+            "clear" => {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                if let Some(msg) = rt.busy_transition_error() {
+                    bail!("{msg}");
+                }
+                let items: Vec<Queued> = rt.queue.lock().unwrap().drain(..).collect();
+                self.sync_queue(&rt);
+                for it in items {
+                    self.remove_images(id, &it.images);
+                }
+                return Ok(Value::Null);
+            }
+            _ => {}
+        }
+        let qid = p["id"].as_str().ok_or_else(|| anyhow!("缺少参数 id"))?;
+        let gone = || anyhow!("这条消息已经发出去了");
+        let _delivery = rt.delivery_lock.lock().unwrap();
+        if let Some(msg) = rt.busy_transition_error() {
+            bail!("{msg}");
+        }
+        match action {
+            "edit" => {
+                let text = p["text"].as_str().unwrap_or("");
+                {
+                    let mut q = rt.queue.lock().unwrap();
+                    let item = q.iter_mut().find(|x| x.id == qid).ok_or_else(gone)?;
+                    if text.trim().is_empty() && item.images.is_empty() {
+                        bail!("消息不能为空");
+                    }
+                    item.text = text.to_string();
+                }
+                self.sync_queue(&rt);
+                return Ok(Value::Null);
+            }
+            "move" => {
+                let to = p["to"].as_u64().ok_or_else(|| anyhow!("缺少参数 to"))? as usize;
+                {
+                    let mut q = rt.queue.lock().unwrap();
+                    let pos = q.iter().position(|x| x.id == qid).ok_or_else(gone)?;
+                    let item = q.remove(pos).unwrap();
+                    let to = to.min(q.len());
+                    q.insert(to, item);
+                }
+                self.sync_queue(&rt);
+                return Ok(Value::Null);
+            }
+            "remove" | "sendNow" => {}
+            _ => bail!("未知操作: {action}"),
+        }
+        let item = {
+            let mut q = rt.queue.lock().unwrap();
+            let pos = q.iter().position(|x| x.id == qid).ok_or_else(gone)?;
+            q.remove(pos).unwrap()
+        };
+        let text = item.text.clone();
+        if action == "remove" {
+            self.remove_images(id, &item.images);
+            self.sync_queue(&rt);
+            return Ok(json!({ "text": text }));
+        }
+        let status = rt.info.lock().unwrap().status;
+        let busy = matches!(status, SessionStatus::Running | SessionStatus::WaitingPermission);
+        match self.running_tx(&rt) {
+            Some(tx) if busy => {
+                rt.queue.lock().unwrap().push_front(Queued { now: true, ..item });
+                rt.turn.lock().unwrap().interrupted = true;
+                let _ = tx.send(AdapterCmd::Interrupt);
+                self.sync_queue(&rt);
+                Ok(json!({ "text": text }))
+            }
+            _ => {
+                self.sync_queue(&rt);
+                self.send_queued_locked(&rt, item, None)?;
+                Ok(json!({ "text": text }))
+            }
+        }
+    }
+
+    /// Turn ended: restart the process first if needed (permission mode change), execute queued account failover,
+    /// or send the next queued message.
+    pub(super) fn after_turn(self: &Arc<Self>, sid: &str, gen: u64, stop_reason: Option<&str>) {
+        let Some(rt) = self.alive(sid, gen) else {
+            return;
+        };
+        let (was_interrupted, limited) = {
+            let mut turn_rt = rt.turn.lock().unwrap();
+            (
+                std::mem::take(&mut turn_rt.interrupted)
+                    || matches!(stop_reason, Some("interrupted" | "cancelled")),
+                std::mem::take(&mut turn_rt.limited),
+            )
+        };
+        if !limited && !was_interrupted {
+            self.set_info(sid, gen, |i| std::mem::take(&mut i.limit_hits) > 0);
+            rt.turn.lock().unwrap().failover_tried.clear();
+            let (tool, aid) = {
+                let i = rt.info.lock().unwrap();
+                (i.tool, i.account_id.clone())
+            };
+            if let Some(aid) = aid {
+                if self.accounts.clear_limited_state(tool, &aid) {
+                    self.publish_accounts_updated(tool, None);
+                }
+            }
+        }
+        if !was_interrupted {
+            let pending_failover = rt.turn.lock().unwrap().pending_failover.take();
+            if let Some((target_id, resets_at, limit)) = pending_failover {
+                match self.switch_session_account(sid, &target_id, Some("rate_limit_failover"), true) {
+                    Ok(switched) => {
+                        let text = self.failover_continue_text(&switched);
+                        if let Err(e) = self.send(sid, &text, vec![], false, None) {
+                            self.emit(sid, 0, EventBody::Error { message: format!("切换备用账号后自动继续失败: {e}") });
+                        }
+                        return;
+                    }
+                    Err(e) => {
+                        self.emit(sid, 0, EventBody::Error { message: format!("自动切换备用账号失败: {e}") });
+                        self.fallback_plan_resume(sid, resets_at, limit);
+                    }
+                }
+            }
+        } else {
+            rt.turn.lock().unwrap().pending_failover = None;
+        }
+        // A restart would also end the background tasks (Claude's shells, subagents) or an active wakeup watch; it waits until they finish
+        let tasks_left = !rt.info.lock().unwrap().background_tasks.is_empty()
+            || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed);
+        if !tasks_left && std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
+            if let Err(e) = self.relaunch(&rt) {
+                self.emit(sid, 0, EventBody::Error { message: format!("重启会话失败: {e}") });
+            }
+        }
+        let err = {
+            let _delivery = rt.delivery_lock.lock().unwrap();
+            if self.alive(sid, gen).is_none() || rt.busy_transition_error().is_some() {
+                return;
+            }
+            let paused = rt.info.lock().unwrap().queue_paused.is_some();
+            let (next, hold) = {
+                let mut q = rt.queue.lock().unwrap();
+                match q.front() {
+                    // Queued messages would only hit the limit again; they go after the automatic continue (or the user's next message)
+                    _ if limited => (None, false),
+                    // "Send now" goes even while the queue is held
+                    Some(f) if f.now => (q.pop_front(), false),
+                    Some(_) if paused => (None, false),
+                    // The user interrupted: hold the rest until they resume it
+                    Some(_) if was_interrupted => (None, true),
+                    Some(_) => (q.pop_front(), false),
+                    None => (None, false),
+                }
+            };
+            if hold {
+                self.set_queue_paused(&rt, Some("interrupt"));
+            }
+            self.sync_queue(&rt);
+            next.and_then(|item| self.send_queued_locked(&rt, item, Some("error")).err())
+        };
+        if let Some(e) = err {
+            self.emit(sid, 0, EventBody::Error { message: format!("发送排队消息失败: {e}") });
+        }
+    }
+
+    pub(super) fn resume_fallback(&self, sid: &str, gen: u64) {
+        let Some(rt) = self.alive(sid, gen) else {
+            return;
+        };
+        let tool = {
+            let mut tool = ToolKind::Claude;
+            self.persist_info_best_effort(&rt, |i| {
+                tool = i.tool;
+                let a = i.external_id.take().is_some();
+                let b = i.synced_users.take().is_some();
+                a || b
+            });
+            tool
+        };
+        if matches!(tool, ToolKind::Claude | ToolKind::Codex) {
+            if rt.turn.lock().unwrap().pending_handoff.is_none() {
+                if let Some(digest) = self.handoff_digest(sid) {
+                    let mut turn_rt = rt.turn.lock().unwrap();
+                    if turn_rt.pending_handoff.is_none() {
+                        turn_rt.pending_handoff = Some(digest);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn fork_fallback(&self, sid: &str, gen: u64, handoff: Option<String>) {
+        let Some(rt) = self.alive(sid, gen) else {
+            return;
+        };
+        // Release MCP proxy bindings so an in-place restarted child (Claude fallback) can rebind cleanly.
+        self.desktop.release_proxy(sid);
+        self.browsers.release_proxy(sid);
+        self.memories.release_proxy(sid);
+        self.session_mcp.release_proxy(sid);
+        self.review_mcp.release_proxy(sid);
+        self.clients.release_proxies(sid);
+        if let Some(h) = handoff {
+            let mut turn_rt = rt.turn.lock().unwrap();
+            turn_rt.pending_handoff = Some(h);
+            turn_rt.side_context_pending = false;
+        }
+    }
+
+    /// Snapshot of currently streaming (unfinalized) assistant text for a running session
+    pub(crate) fn live_text_snapshot(&self, sid: &str) -> String {
+        let Ok(rt) = self.get(sid) else {
+            return String::new();
+        };
+        let turn_rt = rt.turn.lock().unwrap();
+        if turn_rt.live_text.is_empty() {
+            return String::new();
+        }
+        let parts: Vec<&str> = turn_rt
+            .live_text
+            .iter()
+            .map(|(_, s)| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        parts.join("\n\n")
+    }
+
+    /// True when a side chat can safely use a provider-native fork (`claude --fork-session` / Codex `thread/fork`)
+    /// from its parent session: same provider & account, strong native session id, and parent is currently idle.
+    pub(super) fn can_native_fork_side(&self, info: &SessionInfo) -> Option<(String, String)> {
+        if !info.side_chat
+            || info.review.is_some()
+            || info.mode != SessionMode::Structured
+            || info.external_id.is_some()
+        {
+            return None;
+        }
+        if !matches!(info.tool, ToolKind::Claude | ToolKind::Codex) {
+            return None;
+        }
+        let pid = info.parent_id.as_deref()?;
+        let parent_rt = self.get(pid).ok()?;
+        if parent_rt.watch_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        let parent = parent_rt.info.lock().unwrap().clone();
+        if parent.mode != SessionMode::Structured
+            || parent.tool != info.tool
+            || parent.account_id != info.account_id
+            || !parent.background_tasks.is_empty()
+            || matches!(parent.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+        {
+            return None;
+        }
+        let parent_ext = parent.external_id.filter(|s| !s.trim().is_empty())?;
+        Some((pid.to_string(), parent_ext))
+    }
+
+    /// Concise framing guardrail sent on the first turn of a natively forked side chat (history is already in the fork)
+    pub(super) fn side_chat_native_framing(&self, parent_id: &str) -> String {
+        let parent_meta = self.info(parent_id).ok();
+        let mut out = String::from(
+            "<yi-side-context>\nYou are in a side chat beside the main conversation sharing the same workspace.\nThe main conversation may still be running in parallel. Answer the user's questions concisely; do NOT continue, finish, or redo the main conversation's task, and do NOT edit, write, or commit workspace files unless the user explicitly asks you to and permission allows it.\nYour conversation starts from a fork of the main conversation.",
+        );
+        if let Some(ref info) = parent_meta {
+            if !info.title.trim().is_empty() {
+                out.push_str(&format!(
+                    "\nMain session: \"{}\" (id={}, status={:?}).",
+                    truncate(info.title.trim(), 120),
+                    parent_id,
+                    info.status
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\nMain session id={} (status={:?}).",
+                    parent_id, info.status
+                ));
+            }
+            if let Some(act) = info
+                .turn
+                .as_ref()
+                .filter(|t| t.ended_at.is_none())
+                .and_then(|t| t.activity.as_ref())
+            {
+                out.push_str(&format!(
+                    "\nMain session live activity: {} — {}",
+                    act.name,
+                    truncate(&act.title, 180)
+                ));
+            }
+        }
+        out.push_str(&format!(
+            "\nUse session_read({{\"sessionId\":\"{parent_id}\"}}) from yi_session if you need the main conversation's latest live state.\n</yi-side-context>"
+        ));
+        out
+    }
+
+    /// Portable side-chat context: framing guardrail + budgeted intact-message selection (T3 Code priority:
+    /// live streaming output -> latest user -> latest assistant -> original first user -> newest-to-oldest fill)
+    /// + omitted seq pointers for on-demand recovery via `yi_session` `session_read`.
+    pub(super) fn side_context_digest(&self, parent_id: &str) -> String {
+        const TOTAL_BUDGET: usize = 16_000;
+        const ITEM_MAX_CHARS: usize = 6_000;
+        const LIVE_MAX_CHARS: usize = 4_000;
+        const MAX_OMITTED_SEQS: usize = 20;
+
+        #[derive(Clone)]
+        struct Entry {
+            seq: i64,
+            is_user: bool,
+            is_assistant: bool,
+            rendered: String,
+            chars: usize,
+        }
+
+        let parent_meta = self.info(parent_id).ok();
+        let (evs, has_older) = self.store.events_tail(parent_id, None, 300).unwrap_or_default();
+        let mut entries: Vec<Entry> = Vec::new();
+        for ev in evs {
+            let (is_user, is_assistant, label, body) = match ev.body {
+                EventBody::UserMessage { text, .. } => {
+                    let clean = strip_handoff_prefix(&text).trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    (true, false, "User", truncate_for_side(clean, ITEM_MAX_CHARS, parent_id, ev.seq))
+                }
+                EventBody::AssistantText { text, .. } => {
+                    let clean = text.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    (false, true, "Assistant", truncate_for_side(clean, ITEM_MAX_CHARS, parent_id, ev.seq))
+                }
+                EventBody::Plan { entries: plan, .. } => {
+                    if plan.is_empty() {
+                        continue;
+                    }
+                    let text = plan
+                        .iter()
+                        .map(|p| format!("[{}] {}", p.status, p.content))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    (false, false, "Plan", truncate(&text, 600))
+                }
+                EventBody::ToolCall { name, title, .. } => {
+                    (false, false, "Tool", format!("{name}: {}", truncate(title.trim(), 240)))
+                }
+                EventBody::Error { message } => {
+                    let clean = message.trim();
+                    if clean.is_empty() {
+                        continue;
+                    }
+                    (false, false, "Error", truncate(clean, 240))
+                }
+                _ => continue,
+            };
+            let rendered = format!("[seq={} {label}]\n{body}", ev.seq);
+            let chars = rendered.chars().count();
+            entries.push(Entry {
+                seq: ev.seq,
+                is_user,
+                is_assistant,
+                rendered,
+                chars,
+            });
+        }
+
+        let live_raw = self.live_text_snapshot(parent_id);
+        let live_section = if live_raw.is_empty() {
+            None
+        } else {
+            let trimmed = truncate(&live_raw, LIVE_MAX_CHARS);
+            Some(format!("[in-progress assistant output (streaming)]\n{trimmed}"))
+        };
+
+        let mut out = String::from(
+            "<yi-side-context>\nYou are in a side chat beside the main conversation sharing the same workspace.\nThe main conversation may still be running in parallel. Answer the user's questions concisely; do NOT continue, finish, or redo the main conversation's task, and do NOT edit, write, or commit workspace files unless the user explicitly asks you to and permission allows it.",
+        );
+        if let Some(ref info) = parent_meta {
+            if !info.title.trim().is_empty() {
+                out.push_str(&format!(
+                    "\nMain session: \"{}\" (id={}, tool={}, status={:?}).",
+                    truncate(info.title.trim(), 120),
+                    parent_id,
+                    info.tool.as_str(),
+                    info.status
+                ));
+            } else {
+                out.push_str(&format!(
+                    "\nMain session id={} (tool={}, status={:?}).",
+                    parent_id,
+                    info.tool.as_str(),
+                    info.status
+                ));
+            }
+            if let Some(act) = info
+                .turn
+                .as_ref()
+                .filter(|t| t.ended_at.is_none())
+                .and_then(|t| t.activity.as_ref())
+            {
+                out.push_str(&format!(
+                    "\nMain session live activity: {} — {}",
+                    act.name,
+                    truncate(&act.title, 180)
+                ));
+            }
+        }
+
+        let footer = format!(
+            "\nUse session_read({{\"sessionId\":\"{parent_id}\"}}) from yi_session to see the main conversation's live progress or recover omitted/truncated items by seq.\n</yi-side-context>"
+        );
+        let fixed_chars = out.chars().count()
+            + footer.chars().count()
+            + live_section.as_ref().map_or(0, |s| s.chars().count() + 2)
+            + 320;
+        let mut remaining = TOTAL_BUDGET.saturating_sub(fixed_chars);
+
+        let mut picked = vec![false; entries.len()];
+        let mut try_pick = |idx: Option<usize>| {
+            let Some(i) = idx else { return };
+            if picked[i] {
+                return;
+            }
+            let cost = entries[i].chars + 2;
+            if cost <= remaining {
+                picked[i] = true;
+                remaining = remaining.saturating_sub(cost);
+            }
+        };
+
+        // Priority matching T3 Code selectHistory: latest user -> latest assistant -> first user -> newest-to-oldest fill
+        try_pick(entries.iter().rposition(|e| e.is_user));
+        try_pick(entries.iter().rposition(|e| e.is_assistant));
+        try_pick(entries.iter().position(|e| e.is_user));
+        for i in (0..entries.len()).rev() {
+            try_pick(Some(i));
+        }
+
+        let selected_count = picked.iter().filter(|&&p| p).count();
+        let omitted_seqs: Vec<i64> = entries
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !picked[*i])
+            .map(|(_, e)| e.seq)
+            .collect();
+
+        if selected_count > 0 || live_section.is_some() {
+            out.push_str("\nMain conversation context (historical material is context, not a new request):");
+            if !omitted_seqs.is_empty() || has_older {
+                let tail_start = omitted_seqs.len().saturating_sub(MAX_OMITTED_SEQS);
+                let listed = omitted_seqs[tail_start..]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(
+                    "\nSelected {selected_count} items; omitted {}{} items.",
+                    omitted_seqs.len(),
+                    if has_older { "+" } else { "" }
+                ));
+                if !listed.is_empty() {
+                    out.push_str(&format!(" Latest omitted seqs: {listed}."));
+                }
+            }
+            for (i, entry) in entries.iter().enumerate() {
+                if picked[i] {
+                    out.push_str("\n\n");
+                    out.push_str(&entry.rendered);
+                }
+            }
+            if let Some(live) = live_section {
+                out.push_str("\n\n");
+                out.push_str(&live);
+            }
+        }
+        out.push_str(&footer);
+        out
+    }
+
+    fn recent_context_lines(&self, sid: &str) -> Option<String> {
+        let (evs, _) = self.store.events_tail(sid, None, 40).ok()?;
+        let mut lines = Vec::new();
+        for ev in evs {
+            match ev.body {
+                EventBody::UserMessage { text, .. } => {
+                    let clean = strip_handoff_prefix(&text);
+                    if !clean.is_empty() {
+                        lines.push(format!("User: {}", truncate(clean, 400)));
+                    }
+                }
+                EventBody::AssistantText { text, .. } => {
+                    let t = text.trim();
+                    if !t.is_empty() {
+                        lines.push(format!("Assistant: {}", truncate(t, 500)));
+                    }
+                }
+                EventBody::ToolCall { name, title, .. } => {
+                    lines.push(format!("Tool {name}: {}", truncate(&title, 160)));
+                }
+                EventBody::Error { message } => {
+                    lines.push(format!("Error: {}", truncate(&message, 160)));
+                }
+                _ => {}
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        Some(truncate(&lines.join("\n"), 3200))
+    }
+
+    pub(super) fn handoff_digest(&self, sid: &str) -> Option<String> {
+        let capped = self.recent_context_lines(sid)?;
+        Some(format!(
+            "<yi-account-handoff>\nThis session switched accounts in place; native tool history was not available on the new account. Continue seamlessly from this recent context without repeating completed work:\n{capped}\n</yi-account-handoff>"
+        ))
+    }
+
+    pub(super) fn workspace_handoff_digest(&self, sid: &str, note: &str) -> Option<String> {
+        let capped = self.recent_context_lines(sid)?;
+        Some(format!(
+            "<yi-workspace-handoff>\n{note}\nRecent conversation context (continue seamlessly without repeating completed work):\n{capped}\n</yi-workspace-handoff>"
+        ))
+    }
+}
+
+fn truncate_for_side(text: &str, max_chars: usize, parent_id: &str, seq: i64) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max_chars).collect();
+    format!("{kept}\n... [truncated; call session_read({{\"sessionId\":\"{parent_id}\",\"seq\":{seq},\"textOffset\":{max_chars}}}) for remainder]")
+}
+
+pub(crate) fn strip_handoff_prefix(text: &str) -> &str {
+    let mut t = text.trim();
+    for tag in ["</yi-account-handoff>", "</yi-workspace-handoff>", "</yi-side-context>"] {
+        if let Some(idx) = t.find(tag) {
+            t = t[idx + tag.len()..].trim();
+        }
+    }
+    t
+}

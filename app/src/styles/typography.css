@@ -1,0 +1,404 @@
+/* ======================================================================
+   Typography: body 14px / line height 1.75, secondary info 12px grey, subheadings bold but not larger.
+   Visual tweaks only, no layout changes. Placed last to override the scattered settings above in one place
+   ====================================================================== */
+
+:root {
+  --fs-body: 14px;
+  /* Code blocks in replies, and the editor (CodeMirror, diffs, Markdown preview); set per device in fontPrefs.ts */
+  --fs-code: 12px;
+  --fs-editor: 12px;
+  --lh-editor: 20px;
+  --lh-body: 1.75;
+  --fs-ui: 13px;
+  --fs-aux: 12px;
+  --fs-meta: 11.5px;
+  --text-strong: #1f2328;
+  --inline-code-bg: #eff2f5;
+  /* Chat dialog refresh tokens */
+  --chat-prose: rgba(24, 28, 34, 0.92);
+  --chat-bubble-bg: #eef1f5;
+  --chat-bubble-border: rgba(31, 35, 40, 0.07);
+  --chat-bubble-text: #16191e;
+  --chat-act-bg: #f8f9fb;
+  --chat-act-sep: #edf0f4;
+  --chat-comp-bg: #ffffff;
+  --chat-comp-border: #d5dce4;
+  --chat-comp-shadow: 0 4px 18px rgba(15, 23, 42, 0.06);
+  --chat-sheet-bg: #f6f8fa;
+  --chat-head-sep: rgba(31, 35, 40, 0.06);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --text-strong: #f0f3f6;
+    --inline-code-bg: #2a2a2a;
+    --chat-prose: rgba(238, 241, 245, 0.9);
+    --chat-bubble-bg: #2b2d31;
+    --chat-bubble-border: rgba(255, 255, 255, 0.07);
+    --chat-bubble-text: #f0f2f5;
+    --chat-act-bg: #202124;
+    --chat-act-sep: #292a2f;
+    --chat-comp-bg: #222327;
+    --chat-comp-border: #35373e;
+    --chat-comp-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+    --chat-sheet-bg: #212226;
+    --chat-head-sep: rgba(255, 255, 255, 0.06);
+  }
+}
+
+/* Dark chosen manually (also applies when the system is light) */
+:root[data-theme='dark'] {
+  --text-strong: #f0f3f6;
+  --inline-code-bg: #2a2a2a;
+  --chat-prose: rgba(238, 241, 245, 0.9);
+  --chat-bubble-bg: #2b2d31;
+  --chat-bubble-border: rgba(255, 255, 255, 0.07);
+  --chat-bubble-text: #f0f2f5;
+  --chat-act-bg: #202124;
+  --chat-act-sep: #292a2f;
+  --chat-comp-bg: #222327;
+  --chat-comp-border: #35373e;
+  --chat-comp-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+  --chat-sheet-bg: #212226;
+  --chat-head-sep: rgba(255, 255, 255, 0.06);
+}
+
+
+/* ---- Chat body ---- */
+
+.chat-inner {
+  padding: 18px 28px 12px;
+  gap: 10px;
+}
+
+.msg-assistant {
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  color: var(--text);
+}
+
+.msg-user .bubble {
+  font-size: var(--fs-body);
+  line-height: 1.65;
+  padding: 6px 12px;
+  border-radius: 12px;
+}
+
+.msg-time,
+.turn-foot {
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+}
+
+.note {
+  font-size: 13px;
+}
+
+/* ---- Markdown ---- */
+
+.md p {
+  margin: 0.6em 0;
+}
+
+.md h1,
+.md h2,
+.md h3,
+.md h4 {
+  font-weight: 600;
+  line-height: 1.45;
+  margin: 1.1em 0 0.4em;
+  color: var(--text);
+}
+
+.md h1 {
+  font-size: calc(var(--fs-chat, 14px) + 3px);
+}
+
+.md h2 {
+  font-size: calc(var(--fs-chat, 14px) + 1px);
+}
+
+.md h3 {
+  font-size: var(--fs-chat, 14px);
+}
+
+.md h4 {
+  font-size: calc(var(--fs-chat, 14px) - 1px);
+}
+
+.md ul,
+.md ol {
+  margin: 0.5em 0;
+  padding-left: 1.5em;
+}
+
+.md li {
+  margin: 0.2em 0;
+}
+
+.md li > p {
+  margin: 0.3em 0;
+}
+
+.md li::marker {
+  color: var(--text-3);
+}
+
+.md blockquote {
+  margin: 1em 0;
+  padding: 4px 0 4px 14px;
+  border-left: 3px solid var(--border-2);
+  color: var(--text-2);
+}
+
+.md blockquote > :first-child {
+  margin-top: 0;
+}
+
+.md blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.md pre {
+  margin: 1em 0;
+  padding: 12px 14px;
+  font-size: var(--fs-code);
+  line-height: 1.6;
+  border-radius: 10px;
+}
+
+.md code {
+  font-size: 0.9em;
+  padding: 1.5px 5px;
+}
+
+/* Tables: rounded border around the outside, only horizontal lines inside */
+.md table {
+  display: table;
+  overflow: visible;
+  margin: 1em 0;
+  font-size: calc(var(--fs-chat, 14px) - 1px);
+  line-height: 1.55;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  border-collapse: separate;
+  border-spacing: 0;
+  width: max-content;
+  max-width: 100%;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.md th,
+.md td {
+  padding: 8px 12px;
+  border: none;
+  border-top: 1px solid var(--border);
+  vertical-align: top;
+  text-align: left;
+}
+
+.md tr:first-child > th,
+.md tr:first-child > td {
+  border-top: none;
+}
+
+.md th {
+  background: var(--bg-2);
+  font-weight: 600;
+  color: var(--text-strong);
+}
+
+.md tbody tr:hover td {
+  background: color-mix(in srgb, var(--bg-2) 55%, transparent);
+}
+
+.md th code,
+.md td code {
+  font-size: max(11px, calc(var(--fs-chat, 14px) - 2px));
+  line-height: 1.45;
+  padding: 1px 4px;
+}
+
+.md th code.md-code-nowrap,
+.md td code.md-code-nowrap {
+  white-space: nowrap;
+}
+
+.md thead tr:first-child > th:first-child {
+  border-top-left-radius: 9px;
+}
+
+.md thead tr:first-child > th:last-child {
+  border-top-right-radius: 9px;
+}
+
+@media (max-width: 760px) {
+  .md th,
+  .md td {
+    padding: 7px 10px;
+  }
+}
+
+.md hr {
+  border: none;
+  border-top: 1px solid var(--border);
+  margin: 1.6em 0;
+}
+
+
+/* ---- Secondary info: session header, status line, tokens ---- */
+
+/* The session header is a single line: title followed by grey tool, directory and context */
+.session-head {
+  padding: 4px 12px 4px 20px;
+}
+
+.session-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.session-name {
+  flex: none;
+  max-width: 50%;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+@media (max-width: 760px) {
+  /* Needs stretch when stacked vertically, otherwise children size to content and long directories push onto the right-side buttons instead of truncating */
+  .session-meta {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+  }
+
+  .session-name {
+    max-width: 100%;
+  }
+}
+
+.session-meta .muted.small,
+.status-line {
+  font-size: var(--fs-meta);
+  color: var(--text-3);
+}
+
+/* Buttons on the right of the session header (usage, interrupt, terminal mode) have no border; like icon buttons, they only get a background on hover */
+.session-head .btn.small {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-2);
+  box-shadow: none;
+}
+
+.session-head .btn.small:hover {
+  background: var(--bg-2);
+  color: var(--text);
+}
+
+/* Status only stands out when running / awaiting approval / errored; idle and exited are just grey text */
+.session-head .status-chip.st-idle,
+.session-head .status-chip.st-exited {
+  background: transparent;
+  color: var(--text-3);
+  padding: 0 4px;
+}
+
+.session-row .muted.small {
+  font-size: var(--fs-meta);
+}
+
+/* ---- Input box: about three lines tall, 14px text, toolbar inside the bottom of the box, round send button ---- */
+
+.composer {
+  gap: 6px;
+}
+
+.composer textarea {
+  font-family: var(--font-chat);
+  font-size: var(--fs-input, 14px);
+  line-height: calc(var(--fs-input, 14px) + 8px);
+}
+
+/* Left group: add, permissions, /, @; right group is model and send */
+.composer-tools .add-btn {
+  margin-right: 4px;
+}
+
+.send-btn {
+  border-radius: 50%;
+}
+
+/* "Allow everything" no longer gets a full red background: neutral text, only the shield icon is red */
+.composer-tools .perm-btn.perm-bypass {
+  color: var(--text-2);
+  background: transparent;
+}
+
+.composer-tools .perm-btn.perm-bypass > svg:first-child {
+  color: var(--err);
+}
+
+.composer-tools .perm-btn.perm-bypass:hover {
+  background: var(--bg-3);
+}
+
+.send-btn:disabled {
+  background: var(--bg-3);
+  color: var(--text-3);
+}
+
+/* The stats row under each reply is faint until hovered */
+.turn-foot {
+  opacity: 0.55;
+  transition: opacity 0.15s;
+}
+
+.turn-foot:hover {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .turn-foot {
+    opacity: 1;
+  }
+}
+
+@media (max-width: 760px) {
+  /* 13px is too small on mobile; bump body text and the input box up a size */
+  :root {
+    --fs-body: 14.5px;
+    --lh-body: 1.75;
+  }
+
+  .composer textarea {
+    font-size: var(--fs-input, 15px);
+  }
+
+  .chat-inner {
+    padding: 16px 14px 12px;
+  }
+
+  /* Tighter input box on mobile: one line tall when empty, smaller tool buttons, still grows with long content */
+  .composer {
+    gap: 4px;
+  }
+
+  .composer textarea {
+    line-height: max(24px, calc(var(--fs-input, 15px) + 9px));
+  }
+
+  .composer-tools .send-btn {
+    width: 30px;
+    height: 30px;
+  }
+
+  .composer-wrap {
+    padding-top: 4px;
+  }
+}
+

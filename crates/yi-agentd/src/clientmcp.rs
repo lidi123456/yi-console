@@ -10,10 +10,10 @@
 //! tool that started it), so the model's own shell can't open a second MCP client with it.
 
 use crate::computer_use::{process, proxy_access, ProxyAccess};
+use crate::mcp::{run_stdio_proxy, tool_error, write_ticket_file, StdioProxyConfig};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -25,7 +25,7 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 struct ClientConn {
     conn: u64,
-    tx: mpsc::UnboundedSender<String>,
+    tx: mpsc::Sender<String>,
     kind: String,
     name: String,
     /// Came in over local IPC (`bridge --local` or the app itself), not SSH or the relay
@@ -97,7 +97,7 @@ pub fn validate(list: &[ClientMcp], settings: &yi_proto::DaemonSettings) -> Resu
 
 impl Clients {
     /// `client.hello` on connection `conn`. Returns whether the set of desktop apps on this machine changed
-    pub fn hello(&self, conn: u64, tx: mpsc::UnboundedSender<String>, local: bool, p: &Value) -> Result<bool> {
+    pub fn hello(&self, conn: u64, tx: mpsc::Sender<String>, local: bool, p: &Value) -> Result<bool> {
         let id = p["clientId"].as_str().filter(|s| !s.is_empty() && s.len() <= 128).ok_or_else(|| anyhow!("缺少参数 clientId"))?;
         let kind = p["kind"].as_str().unwrap_or("desktop").to_string();
         let name = p["name"].as_str().unwrap_or("").chars().take(128).collect();
@@ -200,17 +200,18 @@ impl Clients {
     async fn call(&self, client_id: &str, method: &str, params: Value) -> std::result::Result<Value, Option<String>> {
         let call_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
-        {
+        let (conn_tx, payload) = {
             let conns = self.conns.lock().unwrap();
             let c = conns.get(client_id).filter(|c| !c.tx.is_closed()).ok_or(None)?;
             let mut params = params;
             params["callId"] = json!(call_id);
             let n = Notification { method: method.into(), params };
             self.calls.lock().unwrap().insert(call_id.clone(), (c.conn, tx));
-            if c.tx.send(serde_json::to_string(&n).unwrap()).is_err() {
-                self.calls.lock().unwrap().remove(&call_id);
-                return Err(None);
-            }
+            (c.tx.clone(), serde_json::to_string(&n).unwrap())
+        };
+        if !matches!(tokio::time::timeout(Duration::from_secs(5), conn_tx.send(payload)).await, Ok(Ok(()))) {
+            self.calls.lock().unwrap().remove(&call_id);
+            return Err(None);
         }
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
@@ -236,13 +237,7 @@ impl Clients {
             let fresh = !tickets.contains_key(&key) || !path.exists();
             if fresh {
                 let t = uuid::Uuid::new_v4().to_string();
-                std::fs::create_dir_all(path.parent().unwrap())?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(path.parent().unwrap(), std::fs::Permissions::from_mode(0o700))?;
-                }
-                std::fs::write(&path, serde_json::to_vec(&json!({"ticket": t}))?)?;
+                write_ticket_file(&path, &t)?;
                 tickets.insert(key, Ticket { ticket: t, proxy: None });
             }
         }
@@ -351,59 +346,23 @@ fn call_result(v: Value) -> Value {
     json!({"content": [{"type": "text", "text": text}]})
 }
 
-fn tool_error(msg: &str) -> Value {
-    json!({"isError": true, "content": [{"type": "text", "text": msg}]})
-}
-
 /// Same rule as the computer-use proxy: pass --home only when the daemon itself runs with YI_CONSOLE_HOME
 fn proxy_args(home: Option<std::ffi::OsString>, sid: &str, server: &str, ticket: &std::path::Path) -> Vec<String> {
-    let mut args = vec![];
-    if let Some(home) = home.filter(|v| !v.is_empty()) {
-        args.extend(["--home".to_string(), home.to_string_lossy().into_owned()]);
-    }
-    args.extend(["client-mcp", "--session", sid, "--server", server, "--ticket-file"].map(String::from));
-    args.push(ticket.to_string_lossy().into_owned());
-    args
+    crate::mcp::proxy_args(home, "client-mcp", sid, &[("--server", server)], ticket)
 }
 
 /// `yi-agentd client-mcp`: the stdio MCP server the AI tool starts
 pub fn proxy_main(args: &[String]) -> Result<()> {
-    let arg = |key: &str| args.iter().position(|a| a == key).and_then(|i| args.get(i + 1)).cloned();
-    let sid = arg("--session").ok_or_else(|| anyhow!("缺少会话标识"))?;
-    let server = arg("--server").ok_or_else(|| anyhow!("缺少 MCP 名称"))?;
-    let path = arg("--ticket-file").ok_or_else(|| anyhow!("缺少 MCP 凭据"))?;
-    let value: Value = serde_json::from_slice(&std::fs::read(path)?)?;
-    let ticket = value["ticket"].as_str().ok_or_else(|| anyhow!("MCP 凭据无效"))?.to_string();
-    let stdin = std::io::stdin();
-    let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line?;
-        if line.len() > 1024 * 1024 {
-            bail!("MCP 请求过大");
-        }
-        let Ok(packet) = serde_json::from_str::<Value>(&line) else { continue };
-        if packet.get("id").is_none() {
-            continue;
-        }
-        let id = packet["id"].clone();
-        let result = crate::daemon_request(
-            methods::CLIENT_MCP_PROXY,
-            json!({"sessionId": sid, "server": server, "ticket": ticket, "packet": packet}),
-            false,
-            CALL_TIMEOUT.as_secs() + 30,
-        );
-        let response = match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err(e) if packet["method"] == "tools/call" => {
-                json!({"jsonrpc": "2.0", "id": id, "result": tool_error(&e.to_string())})
-            }
-            Err(e) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": e.to_string()}}),
-        };
-        serde_json::to_writer(&mut stdout, &response)?;
-        stdout.write_all(b"\n")?;
-        stdout.flush()?;
-    }
-    Ok(())
+    run_stdio_proxy(
+        args,
+        StdioProxyConfig {
+            method: methods::CLIENT_MCP_PROXY,
+            timeout_secs: CALL_TIMEOUT.as_secs() + 30,
+            missing_ticket_err: "缺少 MCP 凭据",
+            invalid_ticket_err: "MCP 凭据无效",
+            require_server: true,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -429,7 +388,7 @@ mod tests {
     #[tokio::test]
     async fn calls_reach_the_registered_client_and_only_it_may_answer() {
         let clients = std::sync::Arc::new(Clients::default());
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(32);
         clients.hello(7, tx, true, &json!({"clientId": "c1", "kind": "desktop"})).unwrap();
         assert!(clients.online("c1"));
         let c2 = clients.clone();
@@ -456,10 +415,10 @@ mod tests {
     #[tokio::test]
     async fn remote_control_reaches_only_local_desktops() {
         let clients = std::sync::Arc::new(Clients::default());
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = mpsc::channel(32);
         assert!(clients.hello(1, tx, true, &json!({"clientId": "desk", "kind": "desktop", "name": "PC"})).unwrap());
         // A desktop app that registered over SSH (for the client MCP bridge) is not controllable here
-        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let (tx2, _rx2) = mpsc::channel(32);
         assert!(!clients.hello(2, tx2, false, &json!({"clientId": "far", "kind": "desktop"})).unwrap());
         assert_eq!(clients.desktops(), json!([{"clientId": "desk", "name": "PC"}]));
         assert!(clients.remote_call(&json!({"clientId": "far", "cmd": "bots.list"})).await.is_err());

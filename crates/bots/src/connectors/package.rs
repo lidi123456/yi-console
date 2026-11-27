@@ -113,25 +113,106 @@ pub fn download(url: &str) -> Result<Vec<u8>> {
     resp.body_mut().with_config().limit(MAX_PACKAGE).read_to_vec().map_err(|e| anyhow!("下载失败: {e}"))
 }
 
+/// Retry short-lived filesystem operations that hit transient file locks (e.g. Windows Defender/indexer)
+fn retry_fs<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    const BACKOFFS_MS: &[u64] = &[15, 30, 60, 120, 200];
+    for &delay_ms in BACKOFFS_MS {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || e.raw_os_error() == Some(32) =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    op()
+}
+
+/// Installed package awaiting final verification before deleting its backup
+#[derive(Debug)]
+pub struct PendingInstall {
+    pub dest: PathBuf,
+    pub backup: Option<PathBuf>,
+    tmp: PathBuf,
+}
+
+impl PendingInstall {
+    /// Commit the upgrade by removing the backed-up previous version
+    pub fn commit(self) {
+        if let Some(old) = self.backup {
+            let _ = retry_fs(|| std::fs::remove_dir_all(&old));
+        }
+    }
+
+    /// Restore the previous version on failure and remove broken staging/target dirs
+    pub fn rollback(self) -> Result<()> {
+        let _ = retry_fs(|| std::fs::remove_dir_all(&self.tmp));
+        if self.dest.exists() {
+            retry_fs(|| std::fs::remove_dir_all(&self.dest))?;
+        }
+        if let Some(old) = self.backup {
+            retry_fs(|| std::fs::rename(&old, &self.dest))?;
+        }
+        Ok(())
+    }
+}
+
+static INSTALL_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Unpack staged files into a unique temporary staging directory without disturbing other upgrades
+pub fn stage_dir(s: &Staged, connectors: &Path) -> Result<PathBuf> {
+    std::fs::create_dir_all(connectors)?;
+    let seq = INSTALL_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = connectors.join(format!(".{}.new-{}-{seq}", s.manifest.id, std::process::id()));
+    let _ = retry_fs(|| std::fs::remove_dir_all(&tmp));
+    let write_res: Result<()> = (|| {
+        for (rel, bytes) in &s.files {
+            let p = tmp.join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&p, bytes)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = retry_fs(|| std::fs::remove_dir_all(&tmp));
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+/// Swap a staged dir into `<connectors>/<id>/`, moving any existing install to a unique backup dir for rollback
+pub fn swap_staged(tmp: PathBuf, id: &str, connectors: &Path) -> Result<PendingInstall> {
+    let seq = INSTALL_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dest = connectors.join(id);
+    let old = connectors.join(format!(".{id}.old-{}-{seq}", std::process::id()));
+    let backup = if dest.exists() {
+        let _ = retry_fs(|| std::fs::remove_dir_all(&old));
+        retry_fs(|| std::fs::rename(&dest, &old))?;
+        Some(old)
+    } else {
+        None
+    };
+    if let Err(e) = retry_fs(|| std::fs::rename(&tmp, &dest)) {
+        if let Some(ref b) = backup {
+            let _ = retry_fs(|| std::fs::rename(b, &dest));
+        }
+        let _ = retry_fs(|| std::fs::remove_dir_all(&tmp));
+        return Err(e.into());
+    }
+    Ok(PendingInstall { dest, backup, tmp })
+}
+
 /// Write a staged package to `<plugins>/<id>/`, replacing an installed version
 pub fn install(s: &Staged, connectors: &Path) -> Result<PathBuf> {
-    let dest = connectors.join(&s.manifest.id);
-    let tmp = connectors.join(format!(".{}.new", s.manifest.id));
-    let _ = std::fs::remove_dir_all(&tmp);
-    for (rel, bytes) in &s.files {
-        let p = tmp.join(rel);
-        if let Some(parent) = p.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&p, bytes)?;
-    }
-    if dest.exists() {
-        let old = connectors.join(format!(".{}.old", s.manifest.id));
-        let _ = std::fs::remove_dir_all(&old);
-        std::fs::rename(&dest, &old)?;
-        let _ = std::fs::remove_dir_all(&old);
-    }
-    std::fs::rename(&tmp, &dest)?;
+    let tmp = stage_dir(s, connectors)?;
+    let pending = swap_staged(tmp, &s.manifest.id, connectors)?;
+    let dest = pending.dest.clone();
+    pending.commit();
     Ok(dest)
 }
 
@@ -176,6 +257,36 @@ mod tests {
         install(&s, dir.path()).unwrap();
         let again = from_dir(&p).unwrap();
         assert_eq!(again.manifest.permissions.net, vec!["api.example.com".to_string()]);
+    }
+
+    #[test]
+    fn pending_install_rolls_back_previous_version_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let v1_manifest = br#"{"id":"demo","version":"1.0.0","api":"0.1","runtime":"wasm","name":{"zh":"demo","en":"Demo"},"capabilities":["trigger"]}"#.to_vec();
+        let v2_manifest = br#"{"id":"demo","version":"2.0.0","api":"0.1","runtime":"wasm","name":{"zh":"demo","en":"Demo"},"capabilities":["trigger"]}"#.to_vec();
+        let v1 = from_zip(&pack(&[("connector.json".into(), v1_manifest), ("connector.wasm".into(), b"v1".to_vec())]).unwrap()).unwrap();
+        let v2 = from_zip(&pack(&[("connector.json".into(), v2_manifest), ("connector.wasm".into(), b"v2-broken".to_vec())]).unwrap()).unwrap();
+
+        let dest = install(&v1, dir.path()).unwrap();
+        assert_eq!(std::fs::read(dest.join("connector.wasm")).unwrap(), b"v1");
+
+        let tmp = stage_dir(&v2, dir.path()).unwrap();
+        let pending = swap_staged(tmp, "demo", dir.path()).unwrap();
+        assert_eq!(std::fs::read(dest.join("connector.wasm")).unwrap(), b"v2-broken");
+        assert!(pending.backup.as_ref().unwrap().exists());
+
+        pending.rollback().unwrap();
+        assert_eq!(std::fs::read(dest.join("connector.wasm")).unwrap(), b"v1");
+        assert_eq!(from_dir(&dest).unwrap().manifest.version, "1.0.0");
+        assert!(!dir.path().join(".demo.old").exists());
+        assert!(!dir.path().join(".demo.new").exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".demo.old") || n.starts_with(".demo.new"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

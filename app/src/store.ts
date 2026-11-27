@@ -1,11 +1,22 @@
 import { lsGet, lsSet } from './util';
 import { clearComposerState, dismissComposerReedit } from './composerState';
+import { clearDirtyDraftsForHost } from './draftCache';
+import {
+  applyEventsToStream,
+  applySnapshotToStream,
+  createSessionStream,
+  isStaleHistoryResponse,
+  mergeUserMessages,
+  pushTermChunk,
+  type SessionStreamState,
+} from './sessionStream';
 // Global state: hosts, session list and the current view live in one small store;
 // each session's event stream is stored separately (large, changes often) and subscribers are notified per session.
 
 import { useSyncExternalStore } from 'react';
 import { getLang, getT, onLangChange, trErr } from './i18n';
 import { fmtAt } from './limit';
+import { isUnknownMethod } from './rpcError';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { markSeen, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
 import { dropRemoteHost, findBot, mapHost, refreshBots, refreshRemote, refreshRemoteHost, remoteKey, sourceOf } from './bots';
@@ -144,33 +155,7 @@ export function useStore<T>(sel: (s: State) => T): T {
 
 // ---------- Session event streams ----------
 
-export interface SessionData {
-  events: HubEvent[];
-  seqs: Set<number>;
-  /** Lightweight index of all user messages in the session (for prompt outline navigation) */
-  userMessages: UserMessageSummary[];
-  userMessagesLoaded: boolean;
-  userMessagesLoading: boolean;
-  /** Older remote yi-agentd lacks session.userMessages; fall back to loaded events */
-  userMessagesUnsupported: boolean;
-  /** Latest cleared event seq so in-flight RPCs don't reintroduce pre-clear prompts */
-  clearSeq: number;
-  /** Streaming assistant text: id -> text received so far */
-  live: Map<string, string>;
-  /** Streaming thinking */
-  liveThinking: Map<string, string>;
-  loaded: boolean;
-  loading: boolean;
-  /** Opening only fetched the most recent part; older events are still on yi-agentd */
-  hasMore: boolean;
-  loadingOlder: boolean;
-  version: number;
-  /** Incremented only when diff-bearing events (tool_call diffs, cleared, force reload) change */
-  diffVersion: number;
-  /** Consumer of terminal output (attached by TerminalView); reset=true means clear the screen before writing the snapshot */
-  term?: (data: Uint8Array, reset: boolean) => void;
-  termBacklog: Uint8Array[];
-}
+export type SessionData = SessionStreamState;
 
 const sessionData = new Map<string, SessionData>();
 const sessionSubs = new Map<string, Set<() => void>>();
@@ -180,38 +165,10 @@ export const skey = (hostId: string, sid: string) => `${hostId}::${sid}`;
 export function getSession(key: string): SessionData {
   let d = sessionData.get(key);
   if (!d) {
-    d = {
-      events: [],
-      seqs: new Set(),
-      userMessages: [],
-      userMessagesLoaded: false,
-      userMessagesLoading: false,
-      userMessagesUnsupported: false,
-      clearSeq: 0,
-      live: new Map(),
-      liveThinking: new Map(),
-      loaded: false,
-      loading: false,
-      hasMore: false,
-      loadingOlder: false,
-      version: 0,
-      diffVersion: 0,
-      termBacklog: [],
-    };
+    d = createSessionStream();
     sessionData.set(key, d);
   }
   return d;
-}
-
-function mergeUserMessages(cur: UserMessageSummary[], incoming: UserMessageSummary[], clearSeq: number): UserMessageSummary[] {
-  const bySeq = new Map<number, UserMessageSummary>();
-  for (const m of cur) {
-    if (m.seq > clearSeq) bySeq.set(m.seq, m);
-  }
-  for (const m of incoming) {
-    if (m.seq > clearSeq) bySeq.set(m.seq, m);
-  }
-  return [...bySeq.values()].sort((a, b) => a.seq - b.seq);
 }
 
 function bump(key: string) {
@@ -220,20 +177,26 @@ function bump(key: string) {
   for (const f of sessionSubs.get(key) ?? []) f();
 }
 
-export function useSessionData(key: string): SessionData {
+const EMPTY_SESSION_DATA: SessionData = createSessionStream();
+const EMPTY_EVENTS: HubEvent[] = [];
+
+export function useSessionData(key: string, enabled = true): SessionData {
+  const active = enabled && !!key;
   useSyncExternalStore(
     (cb) => {
+      if (!active) return () => {};
       let s = sessionSubs.get(key);
       if (!s) sessionSubs.set(key, (s = new Set()));
       s.add(cb);
-      return () => s!.delete(cb);
+      return () => {
+        s!.delete(cb);
+        if (s!.size === 0) sessionSubs.delete(key);
+      };
     },
-    () => getSession(key).version,
+    () => (active ? getSession(key).version : -1),
   );
-  return getSession(key);
+  return active ? getSession(key) : EMPTY_SESSION_DATA;
 }
-
-const EMPTY_EVENTS: HubEvent[] = [];
 
 /** Subscribe only to session diff-bearing events / clears (avoids streaming text delta re-renders) */
 export function useSessionDiffEvents(key: string, enabled: boolean): HubEvent[] {
@@ -243,94 +206,43 @@ export function useSessionDiffEvents(key: string, enabled: boolean): HubEvent[] 
       let s = sessionSubs.get(key);
       if (!s) sessionSubs.set(key, (s = new Set()));
       s.add(cb);
-      return () => s!.delete(cb);
+      return () => {
+        s!.delete(cb);
+        if (s!.size === 0) sessionSubs.delete(key);
+      };
     },
     () => (enabled && key ? getSession(key).diffVersion : -1),
   );
   return enabled && key ? getSession(key).events : EMPTY_EVENTS;
 }
 
-function addEvents(key: string, evs: HubEvent[]) {
+function addEvents(
+  key: string,
+  evs: HubEvent[],
+  opts?: { authoritative?: boolean; sinceSeq?: number; reset?: boolean },
+): { gapDetected: boolean } {
   const d = getSession(key);
-  let changed = false;
-  let diffChanged = false;
-  const addedUsers: UserMessageSummary[] = [];
-  for (const e of evs) {
-    if (e.kind === 'assistant_delta') {
-      d.live.set(e.id, (d.live.get(e.id) ?? '') + e.delta);
-      changed = true;
-      continue;
-    }
-    if (e.kind === 'thinking_delta') {
-      d.liveThinking.set(e.id, (d.liveThinking.get(e.id) ?? '') + e.delta);
-      changed = true;
-      continue;
-    }
-    if (e.seq > 0) {
-      if (d.seqs.has(e.seq)) continue;
-      d.seqs.add(e.seq);
-    }
-    // The final text arrived, clear the matching streaming buffer (claude block ids are "messageId:index")
-    if (e.kind === 'assistant_text' || e.kind === 'thinking') {
-      const m = e.kind === 'thinking' ? d.liveThinking : d.live;
-      for (const id of [...m.keys()]) {
-        if (e.id === id || e.id.startsWith(id + ':')) m.delete(id);
-      }
-    }
-    // Once thinking ends and the reply body starts, streaming thinking is over too
-    if (e.kind === 'assistant_text' || e.kind === 'tool_call') d.liveThinking.clear();
-    if (e.kind === 'turn_end' || (e.kind === 'status' && (e.status === 'exited' || e.status === 'error'))) {
-      d.live.clear();
-      d.liveThinking.clear();
-    }
-    if (e.kind === 'user_message' && e.seq > 0 && e.seq > d.clearSeq) {
-      addedUsers.push({
-        seq: e.seq,
-        ts: e.ts,
-        text: e.text,
-        images: e.images?.length || 0,
-        origin: e.origin,
-      });
-    }
-    if (e.kind === 'tool_call' && e.diffs?.length) diffChanged = true;
-    d.events.push(e);
-    changed = true;
-  }
-  if (changed) {
-    // Backlog and live events may arrive interleaved, so sort by seq
-    d.events.sort((a, b) => a.seq - b.seq);
-    // Everything before /clear has been deleted: keep only what's after the last clear, and there's no need to page further back
-    let cut = -1;
-    for (let i = d.events.length - 1; i >= 0; i--) if (d.events[i].kind === 'cleared') { cut = i; break; }
-    if (cut >= 0) {
-      diffChanged = true;
-      const clearedAt = d.events[cut].seq;
-      d.clearSeq = Math.max(d.clearSeq, clearedAt);
-      for (const e of d.events.slice(0, cut + 1)) d.seqs.delete(e.seq);
-      d.seqs.add(clearedAt);
-      d.events = d.events.slice(cut + 1);
-      d.hasMore = false;
-      d.userMessages = d.userMessages.filter((m) => m.seq > d.clearSeq);
-      d.userMessagesLoaded = true;
-      d.live.clear();
-      d.liveThinking.clear();
-      dismissComposerReedit(key);
-    }
-    if (addedUsers.length > 0) {
-      d.userMessages = mergeUserMessages(d.userMessages, addedUsers, d.clearSeq);
-    }
-    if (diffChanged) d.diffVersion++;
-    bump(key);
-  }
+  const res = applyEventsToStream(d, evs, { ...opts, onClear: () => dismissComposerReedit(key) });
+  if (res.diffChanged) d.diffVersion++;
+  if (res.changed) bump(key);
+  return { gapDetected: res.gapDetected };
+}
+
+function addSnapshotEvents(
+  key: string,
+  evs: HubEvent[],
+  opts: { authoritative: boolean; sinceSeq: number; reset: boolean; clearHistoryBeforeApply?: boolean },
+): { gapDetected: boolean } {
+  const d = getSession(key);
+  const res = applySnapshotToStream(d, evs, { ...opts, onClear: () => dismissComposerReedit(key) });
+  if (res.diffChanged) d.diffVersion++;
+  if (res.changed) bump(key);
+  return { gapDetected: res.gapDetected };
 }
 
 function writeTerm(key: string, data: Uint8Array, reset: boolean) {
   const d = getSession(key);
-  if (d.term) d.term(data, reset);
-  else {
-    if (reset) d.termBacklog = [];
-    d.termBacklog.push(data);
-  }
+  pushTermChunk(d, data, reset);
 }
 
 function b64(s: string): Uint8Array {
@@ -383,8 +295,7 @@ export async function loadUserMessages(hostId: string, sid: string, force = fals
     d.userMessagesLoaded = true;
     d.userMessagesUnsupported = false;
   } catch (e) {
-    const msg = errText(e).toLowerCase();
-    if (msg.includes('未知方法') || msg.includes('unknown method') || msg.includes('method not found')) {
+    if (isUnknownMethod(e)) {
       d.userMessagesUnsupported = true;
     }
   } finally {
@@ -400,6 +311,8 @@ export async function loadOlder(hostId: string, sid: string, targetSeq?: number)
   if (!d.hasMore || d.loadingOlder) return;
   d.loadingOlder = true;
   bump(key);
+  const clearBefore = d.clearSeq;
+  const epochBefore = d.resetEpoch;
   try {
     const first = d.events.find((e) => e.seq > 0)?.seq;
     const limit =
@@ -407,11 +320,12 @@ export async function loadOlder(hostId: string, sid: string, targetSeq?: number)
         ? Math.min(20000, Math.max(historyTail(), first - targetSeq + 80))
         : historyTail();
     const r = await rpc(hostId, 'session.history', { sessionId: sid, beforeSeq: first, limit });
+    if (sessionData.get(key) !== d || isStaleHistoryResponse(d, clearBefore, epochBefore)) return;
     d.hasMore = !!r.hasMore;
     addEvents(key, r.events);
   } finally {
     d.loadingOlder = false;
-    bump(key);
+    if (sessionData.get(key) === d) bump(key);
   }
 }
 
@@ -421,24 +335,28 @@ export async function loadSession(hostId: string, sid: string, force = false) {
   if ((d.loaded || d.loading) && !force) return;
   d.loading = true;
   bump(key);
+  const clearBefore = d.clearSeq;
   try {
-    let since = 0;
-    if (!force) for (const x of d.seqs) if (x > since) since = x;
+    // Unloaded sessions (and forced reloads) always fetch a fresh tail window from sinceSeq=0 so gaps never persist.
+    const since = 0;
     // The first open only fetches the latest historyTail() events (200 by default), so long sessions (lots of tool output) open quickly even over SSH/relay; older ones are fetched when paging back
-    const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since, ...(since === 0 ? { tail: historyTail() } : {}) });
-    if (since === 0) d.hasMore = !!r.hasMore;
-    if (force) {
-      d.events = [];
-      d.seqs.clear();
+    const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since, tail: historyTail() });
+    if (sessionData.get(key) !== d) return;
+    const clearedDuringLoad = d.clearSeq > clearBefore;
+    const clearHistoryBeforeApply = (force || r.reset || !d.loaded) && !clearedDuringLoad;
+    if (force && !clearedDuringLoad) {
       d.userMessages = [];
       d.userMessagesLoaded = false;
       d.userMessagesUnsupported = false;
       d.clearSeq = 0;
-      d.live.clear();
-      d.liveThinking.clear();
-      d.diffVersion++;
     }
-    addEvents(key, r.events);
+    d.hasMore = clearedDuringLoad ? false : !!r.hasMore;
+    addSnapshotEvents(key, r.events ?? [], {
+      authoritative: !clearedDuringLoad,
+      sinceSeq: since,
+      reset: true,
+      clearHistoryBeforeApply,
+    });
     if (r.terminal !== undefined) writeTerm(key, b64(r.terminal), true);
     upsertSession(hostId, r.info);
     d.loaded = true;
@@ -449,21 +367,20 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     }
   } finally {
     d.loading = false;
-    bump(key);
+    if (sessionData.get(key) === d) {
+      bump(key);
+      if (d.loaded && d.maxSeq > d.contiguousSeq) {
+        void catchUp(hostId, sid);
+      }
+    }
   }
-}
-
-function maxSeq(d: SessionData) {
-  let m = 0;
-  for (const x of d.seqs) if (x > m) m = x;
-  return m;
 }
 
 const catching = new Set<string>();
 const lastCatch = new Map<string, number>();
 
 /**
- * Catch up the opened sessions from the largest seq actually in the UI. ClientHub also catches up on reconnect, but it counts from the seq it received itself:
+ * Catch up the opened sessions from the highest contiguous seq confirmed on the client. ClientHub also catches up on reconnect, but it counts from the seq it received itself:
  * when the WebView is paused while the phone is in the background, events reach Rust but not the UI, or a failed catch-up on reconnect makes it drop the subscription, leaving the session stuck on old content.
  * On failure, mark it unloaded so it reloads next time it's opened (or on the session page currently being viewed)
  */
@@ -473,13 +390,29 @@ async function catchUp(hostId: string, sid: string) {
   if (!d || !d.loaded || d.loading || catching.has(key)) return;
   catching.add(key);
   lastCatch.set(key, Date.now());
+  const since = d.contiguousSeq;
+  const clearBefore = d.clearSeq;
   try {
-    const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: maxSeq(d) });
-    addEvents(key, r.events ?? []);
+    const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since });
+    if (sessionData.get(key) !== d) return;
+    const sameClear = d.clearSeq === clearBefore;
+    const clearHistoryBeforeApply = !!r.reset && sameClear;
+    if (clearHistoryBeforeApply) {
+      d.hasMore = !!r.hasMore;
+    }
+    addSnapshotEvents(key, r.events ?? [], {
+      authoritative: sameClear,
+      sinceSeq: since,
+      reset: !!r.reset,
+      clearHistoryBeforeApply,
+    });
+    if (r.terminal !== undefined) writeTerm(key, b64(r.terminal), true);
     if (r.info) upsertSession(hostId, r.info);
   } catch {
-    d.loaded = false;
-    bump(key);
+    if (sessionData.get(key) === d) {
+      d.loaded = false;
+      bump(key);
+    }
   } finally {
     catching.delete(key);
   }
@@ -487,7 +420,12 @@ async function catchUp(hostId: string, sid: string) {
 
 function catchUpHost(hostId: string) {
   const prefix = `${hostId}::`;
-  for (const key of sessionData.keys()) if (key.startsWith(prefix)) catchUp(hostId, key.slice(prefix.length));
+  for (const [key, d] of [...sessionData.entries()]) {
+    if (!key.startsWith(prefix)) continue;
+    const sid = key.slice(prefix.length);
+    if (d.loaded) catchUp(hostId, sid);
+    else if (!d.loading && (sessionSubs.get(key)?.size ?? 0) > 0) loadSession(hostId, sid).catch(() => {});
+  }
 }
 
 // Catch up once when returning to the foreground (phone back from background, desktop restored from minimized)
@@ -500,9 +438,57 @@ if (typeof document !== 'undefined') {
 
 // ---------- Hosts and session list ----------
 
+function evictSession(hostId: string, sid: string) {
+  const key = skey(hostId, sid);
+  clearComposerState(key);
+  sessionData.delete(key);
+  sessionSubs.delete(key);
+  lastCatch.delete(key);
+  catching.delete(key);
+  pendingFiles.delete(key);
+}
+
+function evictHost(hostId: string) {
+  const prefix = `${hostId}::`;
+  for (const key of [...sessionData.keys()]) {
+    if (key.startsWith(prefix)) evictSession(hostId, key.slice(prefix.length));
+  }
+  for (const key of [...sessionSubs.keys()]) {
+    if (key.startsWith(prefix)) sessionSubs.delete(key);
+  }
+  for (const key of [...lastCatch.keys()]) {
+    if (key.startsWith(prefix)) lastCatch.delete(key);
+  }
+  for (const key of [...catching]) {
+    if (key.startsWith(prefix)) catching.delete(key);
+  }
+  for (const key of [...pendingFiles.keys()]) {
+    if (key.startsWith(prefix)) pendingFiles.delete(key);
+  }
+  clearDirtyDraftsForHost(hostId);
+  snippetCache.delete(hostId);
+  dropRemoteHost(hostId);
+  setState((s) => {
+    const sessions = { ...s.sessions };
+    const deploy = { ...s.deploy };
+    const upgrades = { ...s.upgrades };
+    const toolJobs = { ...s.toolJobs };
+    delete sessions[hostId];
+    delete deploy[hostId];
+    delete upgrades[hostId];
+    delete toolJobs[hostId];
+    return { sessions, deploy, upgrades, toolJobs };
+  });
+}
+
 export async function refreshHosts() {
+  const prevIds = state.hosts.map((h) => h.config.id);
   const r = await hubCall<{ hosts: HostEntry[]; localSupported: boolean }>('hosts.list');
   const hosts = r.hosts.map((h) => ({ ...h, status: h.status ?? { status: 'disconnected' as const } }));
+  const nextIds = new Set(hosts.map((h) => h.config.id));
+  for (const id of prevIds) {
+    if (!nextIds.has(id)) evictHost(id);
+  }
   setState({ hosts, localSupported: r.localSupported });
   for (const h of hosts) if (h.status.status === 'connected') {
     refreshSessions(h.config.id);
@@ -999,7 +985,11 @@ export function startEventLoop() {
       case 'transport':
         setState({ transport: ev.status });
         if (ev.status === 'open') {
-          refreshHosts().catch(() => {});
+          refreshHosts()
+            .then((hosts) => {
+              for (const h of hosts) if (h.status.status === 'connected') catchUpHost(h.config.id);
+            })
+            .catch(() => {});
           loadClientSettings();
           refreshBots();
         }
@@ -1175,26 +1165,39 @@ function onNotification(hostId: string, method: string, p: any) {
       upsertSession(hostId, p);
       break;
     case 'session.removed':
-      clearComposerState(skey(hostId, p.sessionId));
+      evictSession(hostId, p.sessionId);
       setState((s) => ({
         sessions: { ...s.sessions, [hostId]: (s.sessions[hostId] ?? []).filter((x) => x.id !== p.sessionId) },
       }));
       break;
     case 'session.event': {
       const key = skey(hostId, p.sessionId);
-      const d = sessionData.get(key);
-      const before = d?.loaded ? maxSeq(d) : 0;
-      addEvents(key, [p.event]);
-      // seq is consecutive within each session: a gap means something was missed, so catch up once (not again within 5 s)
-      const seq = p.event?.seq ?? 0;
-      if (before > 0 && seq > before + 1 && Date.now() - (lastCatch.get(key) ?? 0) > 5000) catchUp(hostId, p.sessionId);
+      const { gapDetected } = addEvents(key, [p.event]);
+      if (gapDetected && Date.now() - (lastCatch.get(key) ?? 0) > 5000) catchUp(hostId, p.sessionId);
       break;
     }
     case 'session.backlog': {
       const key = skey(hostId, p.sessionId);
-      addEvents(key, p.events ?? []);
+      const d = getSession(key);
+      if (p.reset) {
+        d.events = [];
+        d.seqs.clear();
+        d.maxSeq = 0;
+        d.contiguousSeq = 0;
+        d.live.clear();
+        d.liveThinking.clear();
+        d.resetEpoch++;
+        d.hasMore = !!p.hasMore;
+        d.diffVersion++;
+      }
+      addEvents(key, p.events ?? [], {
+        authoritative: true,
+        sinceSeq: typeof p.sinceSeq === 'number' ? p.sinceSeq : undefined,
+        reset: !!p.reset,
+      });
       if (p.terminal !== undefined) writeTerm(key, b64(p.terminal), true);
       if (p.info) upsertSession(hostId, p.info);
+      if (p.reset) bump(key);
       break;
     }
     case 'pty.output':

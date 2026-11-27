@@ -3,19 +3,29 @@
 use anyhow::{bail, Result};
 use yi_proto::DirEntry;
 use serde_json::{json, Value};
-use std::io::{Read, Seek, SeekFrom};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 const MAX_READ: u64 = 1024 * 1024;
 /// Size limit for image previews in the file panel
 const MAX_IMAGE: u64 = 10 * 1024 * 1024;
 
+fn map_not_found(e: std::io::Error) -> anyhow::Error {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        yi_proto::AppError::not_found(e.to_string()).into()
+    } else {
+        e.into()
+    }
+}
+
 pub fn list(path: &str, show_hidden: bool) -> Result<Value> {
     let dir = crate::paths::expand(path);
     // Strip the \\?\ prefix canonicalize adds before listing, otherwise every child path carries it and the frontend can't match it against the root and git paths
     let dir = dir.canonicalize().map(|p| std::path::PathBuf::from(strip_verbatim(&p.display().to_string()))).unwrap_or(dir);
     let mut entries = vec![];
-    for e in std::fs::read_dir(&dir)?.flatten() {
+    for e in std::fs::read_dir(&dir).map_err(map_not_found)?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !show_hidden && name.starts_with('.') {
             continue;
@@ -61,7 +71,7 @@ pub fn read(path: &str, tail: bool) -> Result<Value> {
 /// Conditional variant of `read`: returns `{"unchanged": true, ...}` when `(modified, size)` still matches disk.
 pub fn read_if_changed(path: &str, tail: bool, if_unchanged: Option<(i64, u64)>) -> Result<Value> {
     let p = crate::paths::expand(path);
-    let meta = std::fs::metadata(&p)?;
+    let meta = std::fs::metadata(&p).map_err(map_not_found)?;
     if meta.is_dir() {
         bail!("这是一个目录");
     }
@@ -79,16 +89,21 @@ pub fn read_if_changed(path: &str, tail: bool, if_unchanged: Option<(i64, u64)>)
     if tail && meta.len() > MAX_READ {
         f.seek(SeekFrom::End(-(MAX_READ as i64)))?;
     }
-    f.take(MAX_READ).read_to_end(&mut buf)?;
+    f.take(MAX_READ + 1).read_to_end(&mut buf)?;
+    let hit_limit = buf.len() as u64 > MAX_READ;
+    if hit_limit {
+        buf.truncate(MAX_READ as usize);
+    }
+    let truncated = hit_limit || meta.len() > MAX_READ;
     let binary = buf.iter().take(8000).any(|&b| b == 0);
     // Not valid UTF-8 (GBK and the like): shown lossily, so saving would write U+FFFD over the original bytes.
-    // An incomplete sequence at the very end only means the 1MB cut fell inside a character
-    let not_utf8 = !binary && std::str::from_utf8(&buf).is_err_and(|e| e.error_len().is_some());
+    // An incomplete trailing sequence is only expected when a non-tail read actually cut off at MAX_READ
+    let not_utf8 = !binary && std::str::from_utf8(&buf).is_err_and(|e| !(hit_limit && !tail) || e.error_len().is_some());
     Ok(json!({
         "path": p.display().to_string(),
         "size": meta.len(),
         "modified": mod_ms,
-        "truncated": meta.len() > MAX_READ,
+        "truncated": truncated,
         "binary": binary,
         "notUtf8": not_utf8,
         "content": if binary { String::new() } else { String::from_utf8_lossy(&buf).to_string() },
@@ -107,7 +122,7 @@ pub fn read_image(path: &str, strict: bool, probe: bool) -> Result<Value> {
 pub fn read_image_if_changed(path: &str, strict: bool, probe: bool, if_unchanged: Option<(i64, u64)>) -> Result<Value> {
     use base64::Engine;
     let p = crate::paths::expand(path);
-    let meta = std::fs::metadata(&p)?;
+    let meta = std::fs::metadata(&p).map_err(map_not_found)?;
     if meta.is_dir() {
         bail!("这是一个目录");
     }
@@ -205,7 +220,7 @@ pub fn read_raw_if_changed(path: &str, root: Option<&str>, if_unchanged: Option<
         // Read the resolved path, so swapping the link after the check doesn't help
         p = real;
     }
-    let meta = std::fs::metadata(&p)?;
+    let meta = std::fs::metadata(&p).map_err(map_not_found)?;
     if meta.is_dir() {
         bail!("这是一个目录");
     }
@@ -239,7 +254,7 @@ pub fn upload(path: &str, data: &str, overwrite: bool) -> Result<Value> {
             bail!("已经有同名文件夹");
         }
         if !overwrite {
-            bail!("已经存在同名文件");
+            return Err(yi_proto::AppError::already_exists("已经存在同名文件").into());
         }
     }
     let bytes = base64::engine::general_purpose::STANDARD
@@ -260,7 +275,7 @@ pub fn upload(path: &str, data: &str, overwrite: bool) -> Result<Value> {
 pub fn open_native(path: &str, reveal: bool) -> Result<Value> {
     let p = crate::paths::expand(path);
     if !p.exists() {
-        bail!("文件不存在: {}", p.display());
+        return Err(yi_proto::AppError::not_found(format!("文件不存在: {}", p.display())).into());
     }
     let mut cmd;
     #[cfg(windows)]
@@ -309,6 +324,8 @@ pub struct GrepOpts {
     /// Replacement text: grep then also returns what each match would become
     pub replace: Option<String>,
     pub preserve_case: bool,
+    /// Optional unsaved draft overrides keyed by repo-relative /-separated path
+    pub overrides: HashMap<String, String>,
 }
 
 /// Turn "a, b" into one regex over /-separated relative paths, following VS Code's search globs: `*` `?` stay
@@ -420,34 +437,29 @@ impl Matcher {
         Ok(Self { re, whole_word: o.whole_word, replace, preserve_case: o.preserve_case })
     }
 
-    /// Non-empty matches in one line (a pattern like `a*` matches the empty string everywhere). Whole word: the
-    /// characters next to the match must not be letters, digits or _ (checked here, since the regex crate has no lookaround)
-    fn find<'a>(&self, line: &'a str) -> Vec<regex::Captures<'a>> {
+    /// Streaming non-empty matches in one line (a pattern like `a*` matches the empty string everywhere). Whole word:
+    /// the characters next to the match must not be letters, digits or _ (checked here, since regex has no lookaround)
+    fn iter_captures<'a>(&'a self, line: &'a str) -> impl Iterator<Item = regex::Captures<'a>> + 'a {
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        self.re
-            .captures_iter(line)
-            .filter(|c| {
-                let m = c.get(0).unwrap();
-                !m.is_empty()
-                    && (!self.whole_word
-                        || (!line[..m.start()].chars().next_back().is_some_and(is_word) && !line[m.end()..].chars().next().is_some_and(is_word)))
-            })
-            .collect()
+        self.re.captures_iter(line).filter(move |c| {
+            let m = c.get(0).unwrap();
+            !m.is_empty()
+                && (!self.whole_word
+                    || (!line[..m.start()].chars().next_back().is_some_and(is_word)
+                        && !line[m.end()..].chars().next().is_some_and(is_word)))
+        })
     }
 
-    /// Fast match byte ranges without capture allocation when replacement templates aren't used
-    fn find_ranges(&self, line: &str) -> Vec<(usize, usize)> {
+    /// Streaming match byte ranges without capture allocation when replacement templates aren't used
+    fn iter_ranges<'a>(&'a self, line: &'a str) -> impl Iterator<Item = (usize, usize)> + 'a {
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        self.re
-            .find_iter(line)
-            .filter_map(|m| {
-                (!m.is_empty()
-                    && (!self.whole_word
-                        || (!line[..m.start()].chars().next_back().is_some_and(is_word)
-                            && !line[m.end()..].chars().next().is_some_and(is_word))))
-                .then_some((m.start(), m.end()))
-            })
-            .collect()
+        self.re.find_iter(line).filter_map(move |m| {
+            (!m.is_empty()
+                && (!self.whole_word
+                    || (!line[..m.start()].chars().next_back().is_some_and(is_word)
+                        && !line[m.end()..].chars().next().is_some_and(is_word))))
+            .then_some((m.start(), m.end()))
+        })
     }
 
     fn replacement(&self, c: &regex::Captures) -> String {
@@ -630,7 +642,7 @@ fn files_in(dir: &Path, o: &GrepOpts) -> Result<Vec<String>> {
 pub fn grep(root: &str, query: &str, o: &GrepOpts, limit: usize) -> Result<Value> {
     let dir = crate::paths::expand(root);
     if !dir.is_dir() {
-        bail!("目录不存在: {}", dir.display());
+        return Err(yi_proto::AppError::not_found(format!("目录不存在: {}", dir.display())).into());
     }
     if query.is_empty() {
         return Ok(json!({ "hits": [], "truncated": false, "files": 0 }));
@@ -648,70 +660,128 @@ pub fn grep(root: &str, query: &str, o: &GrepOpts, limit: usize) -> Result<Value
             truncated = true;
             break;
         }
-        let full = dir.join(rel);
-        let Ok(meta) = std::fs::metadata(&full) else { continue };
-        if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
-            continue;
+        let meta_owned;
+        let text_owned: Cow<'_, str>;
+        if let Some(ov) = o.overrides.get(rel.as_str()) {
+            meta_owned = None;
+            text_owned = Cow::Borrowed(ov.as_str());
+        } else {
+            let full = dir.join(rel);
+            let Ok(meta) = std::fs::metadata(&full) else { continue };
+            if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
+                continue;
+            }
+            let Ok(buf) = std::fs::read(&full) else { continue };
+            if buf.iter().take(8000).any(|&b| b == 0) {
+                continue;
+            }
+            meta_owned = Some(meta);
+            text_owned = Cow::Owned(String::from_utf8_lossy(&buf).into_owned());
         }
-        let Ok(buf) = std::fs::read(&full) else { continue };
-        if buf.iter().take(8000).any(|&b| b == 0) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&buf);
+        let text: &str = &text_owned;
         // Only prefilter literal queries against the whole buffer: regex queries use per-line ^/$ after stripping \r
-        if !o.regex && !m.re.is_match(&text) {
+        if !o.regex && !m.re.is_match(text) {
             continue;
         }
         let mut any = false;
-        for (i, (_, line)) in line_spans(&text).enumerate() {
-            let char_col = |b: usize| line[..b].chars().count();
-            let (first_start, first_end, list): (usize, usize, Vec<Value>) = if m.replace.is_some() {
-                let caps = m.find(line);
-                let Some(first) = caps.first() else { continue };
-                let g0 = first.get(0).unwrap();
-                let list = caps
-                    .iter()
-                    .map(|c| {
-                        let g = c.get(0).unwrap();
-                        json!([char_col(g.start()), g.as_str().chars().count(), g.as_str(), m.replacement(c)])
-                    })
-                    .collect();
-                (g0.start(), g0.end(), list)
+        for (i, (_, line)) in line_spans(text).enumerate() {
+            if (i & 255) == 0 && started.elapsed() > std::time::Duration::from_secs(8) {
+                truncated = true;
+                if any {
+                    if let Some(meta) = meta_owned.as_ref() {
+                        stat.insert(rel.clone(), json!([mtime(meta), meta.len()]));
+                    }
+                }
+                break 'files;
+            }
+            let mut list: Vec<Value> = vec![];
+            let mut first: Option<(usize, usize)> = None;
+            let mut prev_byte = 0usize;
+            let mut prev_char = 0usize;
+            let mut hit_budget = false;
+            if m.replace.is_some() {
+                for (idx, c) in m.iter_captures(line).enumerate() {
+                    if (idx & 1023) == 1023 && started.elapsed() > std::time::Duration::from_secs(8) {
+                        truncated = true;
+                        hit_budget = true;
+                        break;
+                    }
+                    let g = c.get(0).unwrap();
+                    let col = prev_char + line[prev_byte..g.start()].chars().count();
+                    let mlen = g.as_str().chars().count();
+                    prev_byte = g.end();
+                    prev_char = col + mlen;
+                    if first.is_none() {
+                        first = Some((col, mlen));
+                    }
+                    list.push(json!([col, mlen, g.as_str(), m.replacement(&c)]));
+                    count += 1;
+                    if count >= limit {
+                        truncated = true;
+                        hit_budget = true;
+                        break;
+                    }
+                }
             } else {
-                let ranges = m.find_ranges(line);
-                let Some(&(fs, fe)) = ranges.first() else { continue };
-                let list = ranges
-                    .iter()
-                    .map(|&(s, e)| {
-                        let slice = &line[s..e];
-                        json!([char_col(s), slice.chars().count(), slice])
-                    })
-                    .collect();
-                (fs, fe, list)
+                for (idx, (s, e)) in m.iter_ranges(line).enumerate() {
+                    if (idx & 1023) == 1023 && started.elapsed() > std::time::Duration::from_secs(8) {
+                        truncated = true;
+                        hit_budget = true;
+                        break;
+                    }
+                    let slice = &line[s..e];
+                    let col = prev_char + line[prev_byte..s].chars().count();
+                    let mlen = slice.chars().count();
+                    prev_byte = e;
+                    prev_char = col + mlen;
+                    if first.is_none() {
+                        first = Some((col, mlen));
+                    }
+                    list.push(json!([col, mlen, slice]));
+                    count += 1;
+                    if count >= limit {
+                        truncated = true;
+                        hit_budget = true;
+                        break;
+                    }
+                }
+            }
+            let Some((ch, first_len)) = first else {
+                if hit_budget {
+                    if any {
+                        if let Some(meta) = meta_owned.as_ref() {
+                            stat.insert(rel.clone(), json!([mtime(meta), meta.len()]));
+                        }
+                    }
+                    break 'files;
+                }
+                continue;
             };
-            let ch = char_col(first_start);
             // When the match is far into the line, cut off the beginning so the match stays visible
             let start = ch.saturating_sub(60);
             let shown: String = line.chars().skip(start).take(300).collect();
-            count += list.len();
             hits.push(json!({
                 "path": rel,
                 "line": i + 1,
                 "col": ch - start,
-                "len": line[first_start..first_end].chars().count().min(300usize.saturating_sub(ch - start)),
+                "len": first_len.min(300usize.saturating_sub(ch - start)),
                 "offset": start,
                 "text": shown,
                 "matches": list,
             }));
             any = true;
-            if count >= limit {
+            if hit_budget || count >= limit {
                 truncated = true;
-                stat.insert(rel.clone(), json!([mtime(&meta), meta.len()]));
+                if let Some(meta) = meta_owned.as_ref() {
+                    stat.insert(rel.clone(), json!([mtime(meta), meta.len()]));
+                }
                 break 'files;
             }
         }
         if any {
-            stat.insert(rel.clone(), json!([mtime(&meta), meta.len()]));
+            if let Some(meta) = meta_owned.as_ref() {
+                stat.insert(rel.clone(), json!([mtime(meta), meta.len()]));
+            }
         }
     }
     let files = stat.len();
@@ -737,7 +807,7 @@ pub struct ReplaceFile {
 pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry_run: bool) -> Result<Value> {
     let dir = crate::paths::expand(root);
     if !dir.is_dir() {
-        bail!("目录不存在: {}", dir.display());
+        return Err(yi_proto::AppError::not_found(format!("目录不存在: {}", dir.display())).into());
     }
     if query.is_empty() || o.replace.is_none() {
         bail!("缺少搜索词或替换内容");
@@ -779,14 +849,19 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
                 }
             }
         };
+        let only_set: Option<HashSet<(usize, usize)>> = f.only.as_ref().map(|v| v.iter().copied().collect());
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
         let mut count = 0;
         for (i, (at, line)) in line_spans(&text).enumerate() {
-            for c in m.find(line) {
+            let mut prev_byte = 0usize;
+            let mut prev_char = 0usize;
+            for c in m.iter_captures(line) {
                 let g = c.get(0).unwrap();
-                if let Some(only) = &f.only {
-                    let col = line[..g.start()].chars().count();
+                if let Some(only) = &only_set {
+                    let col = prev_char + line[prev_byte..g.start()].chars().count();
+                    prev_byte = g.start();
+                    prev_char = col;
                     if !only.contains(&(i + 1, col)) {
                         continue;
                     }
@@ -798,8 +873,8 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
             }
         }
         out.push_str(&text[last..]);
-        // Asked-for matches that are no longer there: the file changed in a way mtime didn't show
-        if f.only.as_ref().is_some_and(|o| o.len() != count) && f.content.is_none() {
+        // Asked-for matches that are no longer there: the file or draft changed since search
+        if only_set.as_ref().is_some_and(|o| o.len() != count) {
             skip(&f.path, "搜索之后文件被修改过");
             continue;
         }
@@ -848,19 +923,49 @@ pub fn write(
     create_only: bool,
 ) -> Result<Value> {
     let p = crate::paths::expand(path);
-    match std::fs::metadata(&p) {
-        Ok(m) if m.is_dir() => bail!("这是一个目录"),
-        Ok(_) if create_only => bail!("已经存在同名文件"),
-        Ok(m) => {
-            let changed = expect_modified.is_some_and(|t| mtime(&m) != t)
-                || expect_size.is_some_and(|n| m.len() != n);
-            if changed {
-                bail!("文件在打开后被修改过，请重新加载再改");
-            }
+    if create_only {
+        if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
+            bail!("这是一个目录");
         }
-        Err(_) => {}
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(mut f) => {
+                f.write_all(content.as_bytes())?;
+                drop(f);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
+                    bail!("这是一个目录");
+                }
+                return Err(yi_proto::AppError::already_exists("已经存在同名文件").into());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    } else {
+        match std::fs::metadata(&p) {
+            Ok(m) if m.is_dir() => bail!("这是一个目录"),
+            Ok(_) => {
+                let mut f = std::fs::OpenOptions::new().write(true).open(&p)?;
+                let m = f.metadata()?;
+                let changed = expect_modified.is_some_and(|t| mtime(&m) != t)
+                    || expect_size.is_some_and(|n| m.len() != n);
+                if changed {
+                    return Err(yi_proto::AppError::conflict("文件在打开后被修改过，请重新加载再改").into());
+                }
+                f.set_len(0)?;
+                f.write_all(content.as_bytes())?;
+                drop(f);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if expect_modified.is_some() || expect_size.is_some() {
+                    return Err(yi_proto::AppError::conflict("文件在打开后被修改过，请重新加载再改").into());
+                }
+                let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&p)?;
+                f.write_all(content.as_bytes())?;
+                drop(f);
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    std::fs::write(&p, content)?;
     let m = std::fs::metadata(&p)?;
     Ok(json!({ "path": p.display().to_string(), "size": m.len(), "modified": mtime(&m) }))
 }
@@ -887,7 +992,7 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 pub fn mkdir(path: &str) -> Result<Value> {
     let p = crate::paths::expand(path);
     if p.exists() {
-        bail!("已经存在同名文件或文件夹");
+        return Err(yi_proto::AppError::already_exists("已经存在同名文件或文件夹").into());
     }
     std::fs::create_dir_all(&p)?;
     Ok(json!({ "path": p.display().to_string() }))
@@ -1248,7 +1353,7 @@ fn score(path: &str, q: &str) -> Option<i64> {
 pub fn search(root: &str, query: &str, limit: usize) -> Result<Value> {
     let dir = crate::paths::expand(root);
     if !dir.is_dir() {
-        bail!("目录不存在: {}", dir.display());
+        return Err(yi_proto::AppError::not_found(format!("目录不存在: {}", dir.display())).into());
     }
     let files = file_list(&dir);
     let q = query.trim().to_lowercase().replace('\\', "/");
@@ -1637,6 +1742,118 @@ mod tests {
         let changed = read_if_changed(&ps, false, Some((modified, size))).unwrap();
         assert!(changed.get("unchanged").is_none());
         assert_eq!(changed["content"], "hello world!\n");
+    }
+
+    #[test]
+    fn read_flags_trailing_incomplete_utf8_when_not_truncated() {
+        let d = tempfile::tempdir().unwrap();
+        let latin = d.path().join("latin1.txt");
+        std::fs::write(&latin, b"caf\xe9").unwrap();
+        let r = read(&latin.display().to_string(), false).unwrap();
+        assert_eq!(r["truncated"], false);
+        assert_eq!(r["binary"], false);
+        assert_eq!(r["notUtf8"], true);
+
+        let cut_seq = d.path().join("cut.txt");
+        std::fs::write(&cut_seq, b"hello\xe4\xb8").unwrap();
+        let r2 = read(&cut_seq.display().to_string(), false).unwrap();
+        assert_eq!(r2["truncated"], false);
+        assert_eq!(r2["notUtf8"], true);
+
+        // Large valid UTF-8 file where MAX_READ lands mid-character: truncated=true, notUtf8=false
+        let big_valid = d.path().join("big-utf8.txt");
+        let mut bytes = vec![b'a'; (MAX_READ as usize) - 1];
+        bytes.extend_from_slice("中".as_bytes());
+        bytes.extend_from_slice(b"tail");
+        std::fs::write(&big_valid, &bytes).unwrap();
+        let r3 = read(&big_valid.display().to_string(), false).unwrap();
+        assert_eq!(r3["truncated"], true);
+        assert_eq!(r3["notUtf8"], false);
+
+        // Large file ending in invalid trailing UTF-8 read with tail=true: truncated=true, notUtf8=true
+        let big_bad_tail = d.path().join("big-bad-tail.txt");
+        let mut tail_bytes = vec![b'a'; (MAX_READ as usize) + 16];
+        tail_bytes.extend_from_slice(b"\xe9");
+        std::fs::write(&big_bad_tail, &tail_bytes).unwrap();
+        let r4 = read(&big_bad_tail.display().to_string(), true).unwrap();
+        assert_eq!(r4["truncated"], true);
+        assert_eq!(r4["notUtf8"], true);
+    }
+
+    #[test]
+    fn write_create_only_and_deleted_conflict_checks() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("item.txt");
+        let p = f.to_str().unwrap();
+
+        let created = write(p, "v1", None, None, true).unwrap();
+        let m1 = created["modified"].as_i64().unwrap();
+        let s1 = created["size"].as_u64().unwrap();
+        assert!(write(p, "v2", None, None, true).is_err());
+
+        // External deletion must reject expected conflict write, but allow unconditional overwrite
+        std::fs::remove_file(&f).unwrap();
+        let err = write(p, "resurrect", Some(m1), Some(s1), false).unwrap_err();
+        assert!(err.to_string().contains("被修改过"), "{err}");
+        assert!(!f.exists());
+
+        write(p, "overwrite", None, None, false).unwrap();
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "overwrite");
+
+        #[cfg(unix)]
+        {
+            let target = d.path().join("missing-target.txt");
+            let link = d.path().join("dangling.txt");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(write(link.to_str().unwrap(), "x", None, None, true).is_err());
+            assert!(!target.exists());
+        }
+    }
+
+    #[test]
+    fn grep_long_line_respects_limit_and_overrides_support_single_match_replace() {
+        let d = tempfile::tempdir().unwrap();
+        let long_line = "a ".repeat(50_000);
+        std::fs::write(d.path().join("min.js"), &long_line).unwrap();
+        std::fs::write(d.path().join("draft.txt"), "disk line\n").unwrap();
+        let root = d.path().display().to_string();
+
+        let started = std::time::Instant::now();
+        let r = grep(&root, "a", &GrepOpts::default(), 25).unwrap();
+        assert!(started.elapsed().as_secs() < 2);
+        assert_eq!(r["truncated"], true);
+        let hits = r["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["matches"].as_array().unwrap().len(), 25);
+
+        let mut overrides = HashMap::new();
+        overrides.insert("draft.txt".to_string(), "alpha foo\nbeta foo\ngamma foo\n".to_string());
+        let o = GrepOpts { replace: Some("BAR".into()), overrides, ..Default::default() };
+        let gr = grep(&root, "foo", &o, 50).unwrap();
+        let draft_hits = gr["hits"].as_array().unwrap();
+        assert_eq!(draft_hits.len(), 3);
+        assert!(gr["stat"].get("draft.txt").is_none());
+
+        let draft = ReplaceFile {
+            path: "draft.txt".into(),
+            stat: None,
+            only: Some(vec![(2, 5)]),
+            content: Some("alpha foo\nbeta foo\ngamma foo\n".into()),
+        };
+        let out = replace(&root, "foo", &GrepOpts { replace: Some("BAR".into()), ..Default::default() }, &[draft], true).unwrap();
+        assert_eq!(out["files"][0]["count"], 1);
+        assert_eq!(out["files"][0]["after"], "alpha foo\nbeta BAR\ngamma foo\n");
+
+        // Stale coordinate against draft must skip rather than mis-replace
+        let stale = ReplaceFile {
+            path: "draft.txt".into(),
+            stat: None,
+            only: Some(vec![(2, 99)]),
+            content: Some("alpha foo\nbeta foo\ngamma foo\n".into()),
+        };
+        let stale_out = replace(&root, "foo", &GrepOpts { replace: Some("BAR".into()), ..Default::default() }, &[stale], true).unwrap();
+        assert_eq!(stale_out["files"].as_array().unwrap().len(), 0);
+        assert_eq!(stale_out["skipped"][0]["reason"], "搜索之后文件被修改过");
     }
 }
 

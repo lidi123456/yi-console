@@ -176,11 +176,6 @@ fn daemon_call(method: &str, params: serde_json::Value) -> Result<serde_json::Va
     daemon_request(method, params, true, 30)
 }
 
-/// Like daemon_call, but fails instead of starting a daemon when none is running
-fn daemon_call_running(method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
-    daemon_request(method, params, false, 30)
-}
-
 fn daemon_request(method: &str, params: serde_json::Value, start: bool, timeout_secs: u64) -> Result<serde_json::Value> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;

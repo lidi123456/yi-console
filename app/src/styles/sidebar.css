@@ -1,0 +1,593 @@
+/* ======================================================================
+   Sidebar: placed last to override sidebar settings elsewhere. Make sidebar changes here.
+   Two-level structure: host header (icon tile + name + connection status, slightly bolder) → directory subheading (small light-grey text) → sessions.
+   Session row: tool icon in its own color, grey title (darker on hover / selection), time on the right; status only shown when running / awaiting approval / errored,
+   on hover the time is replaced by pin and "…". Width 244px, row height 32px, font --fs-side 13px, text about 14px from the left.
+   The sidebar is transparent over the window gradient (--shell-gradient on .app, Buzz style): hover 4% / selected 7% tint,
+   directory headings, times and secondary actions use --shell-muted, hosts are separated by space rather than lines
+   ====================================================================== */
+
+:root {
+  --fs-side: 13px;
+  --fs-side-aux: 12px;
+  --side-row-h: 32px;
+}
+
+@media (min-width: 761px) {
+  .sidebar {
+    width: var(--side-w, 244px);
+    position: relative;
+  }
+}
+
+/* Drag the sidebar's right edge to resize: hugs the main panel's left side, invisible until hovered */
+.side-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  right: -4px;
+  width: 8px;
+  z-index: 5;
+  cursor: col-resize;
+}
+.side-resizer::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 2px;
+  border-radius: 1px;
+  transition: background 0.12s;
+}
+.side-resizer:hover::after,
+body.resizing .side-resizer::after {
+  background: var(--border-2);
+}
+
+.side-top {
+  padding: 6px 0 4px;
+}
+
+.nav-item {
+  height: var(--side-row-h);
+  padding: 0 8px;
+  margin: 0 6px 1px;
+  width: calc(100% - 12px);
+  gap: 8px;
+  border-radius: 7px;
+  font-size: var(--fs-side);
+  color: var(--text);
+}
+
+.nav-item .nav-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+}
+
+/* Count of sessions waiting for the user, on the Overview entry; same pill as a session row's approvals */
+.nav-item .nav-count {
+  line-height: 16px;
+  padding: 0 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.nav-item.active,
+.session-row.active,
+.add-host.active {
+  background: var(--side-active);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.side-search {
+  height: var(--side-row-h);
+  margin: 5px 6px 6px;
+  padding: 0 8px;
+  border-radius: 7px;
+  background: var(--side-search-bg);
+  border: 1px solid var(--side-search-border);
+}
+
+.side-search:focus-within {
+  background: var(--side-search-focus-bg);
+  border-color: var(--side-search-focus-border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.side-search > svg,
+.side-search input::placeholder {
+  color: var(--shell-muted);
+}
+
+.side-search input {
+  font-size: var(--fs-side);
+}
+
+.side-search .icon-btn {
+  width: 22px;
+  height: 22px;
+  margin-right: -3px;
+}
+
+.kbd-btn {
+  border: none;
+  padding: 0 2px;
+  color: var(--shell-muted);
+}
+
+.kbd-btn:hover {
+  color: var(--text);
+}
+
+.search-msgs {
+  color: var(--text-2);
+}
+
+.kbd-hint {
+  margin-left: auto;
+  font: 10.5px/16px var(--mono);
+  color: var(--shell-muted);
+}
+
+/* The sidebar scrolls but shows no scrollbar (the system scrollbar is thick and covers content on the right) */
+.hosts-scroll {
+  padding: 4px 0 8px;
+  scrollbar-width: none;
+}
+
+.hosts-scroll::-webkit-scrollbar {
+  display: none;
+}
+
+/* ---- Hosts ---- */
+.host-block {
+  margin: 0;
+  padding: 6px 0 8px;
+}
+
+.host-block + .host-block {
+  margin-top: 6px;
+}
+
+.host-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  height: 30px;
+  padding: 0 6px;
+}
+
+.host-name {
+  flex: 1;
+  height: 28px;
+  padding: 0 6px 0 8px;
+  gap: 8px;
+  border-radius: 7px;
+  font-size: var(--fs-side);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.host-name:hover {
+  background: var(--side-hover);
+}
+
+.host-head.off .host-name {
+  color: var(--text-2);
+}
+
+/* Host icon in a small tile, connection status at the bottom right */
+.host-icon {
+  position: relative;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--side-active);
+  color: var(--text-2);
+}
+
+.host-icon .dot {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 7px;
+  height: 7px;
+  box-shadow: 0 0 0 1.5px var(--shell-bg);
+}
+
+.host-name .chev {
+  margin-left: auto;
+  opacity: 0;
+  transition: opacity 0.12s, transform 0.15s;
+}
+
+.host-name:hover .chev,
+.host-name .chev:not(.open) {
+  opacity: 1;
+}
+
+.host-name .project-count {
+  margin-left: auto;
+  font-weight: 400;
+  color: var(--text-3);
+}
+
+.host-name .project-count + .chev {
+  margin-left: 4px;
+}
+
+.host-act {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+}
+
+.host-act:hover {
+  background: var(--side-active);
+  color: var(--text);
+}
+
+.host-connect {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: var(--fs-side-aux);
+  color: var(--text);
+  border: 1px solid var(--border-2);
+}
+
+.host-connect:hover {
+  background: var(--side-hover);
+}
+
+.host-error {
+  margin: 2px 14px 4px;
+  font-size: var(--fs-side-aux);
+}
+
+/* ---- Directory subheadings ---- */
+.project-name,
+.project-toggle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 6px 12px 0 14px;
+  font-size: var(--fs-side-aux);
+  color: var(--shell-muted);
+}
+
+.project-toggle .chev {
+  opacity: 0;
+}
+
+.project-toggle:hover .chev,
+.project-toggle .chev:not(.open) {
+  opacity: 1;
+}
+
+.project-count {
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- Session rows ---- */
+.session-row {
+  height: var(--side-row-h);
+  padding: 0 8px;
+  margin: 0 6px 1px;
+  width: calc(100% - 12px);
+  gap: 8px;
+  border-radius: 7px;
+  color: var(--text);
+}
+
+/* Titles are grey normally and darker on hover and selection; tool icons keep their colors, and the time or status still shows on the right */
+.session-row .session-title {
+  color: var(--text-2);
+}
+
+.session-row-wrap:hover .session-title,
+.session-row.active .session-title {
+  color: var(--text);
+}
+
+.session-title {
+  font-size: var(--fs-side);
+}
+
+.row-dir {
+  color: var(--text-3);
+}
+
+/* Worktree sessions expand to two lines: Line 1 keeps full title width, Line 2 shows a borderless branch subtitle */
+.session-row.row-wt {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  height: auto;
+  min-height: 45px;
+  padding-top: 5px;
+  padding-bottom: 5px;
+  gap: 2px;
+}
+
+.row-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  width: 100%;
+  height: 20px;
+}
+
+.row-wt-line {
+  display: flex;
+  align-items: center;
+  padding-left: 24px;
+  min-width: 0;
+  width: 100%;
+}
+
+.row-wt-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  font-size: 11px;
+  line-height: 15px;
+  font-family: var(--mono);
+  color: color-mix(in srgb, var(--ok) 84%, var(--text-2));
+}
+
+.row-wt-sub > svg {
+  flex: none;
+  opacity: 0.9;
+}
+
+.row-wt-sub > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.row-wt-sub.is-temp {
+  color: var(--shell-muted);
+}
+
+/* Tool icons no longer grey out with status; terminal mode adds a small badge at the bottom right */
+.row-badge {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+.row-badge-term {
+  position: absolute;
+  right: -4px;
+  bottom: -3px;
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--text-2);
+  color: var(--shell-bg);
+  box-shadow: 0 0 0 1.5px var(--shell-bg);
+}
+
+.row-end {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  min-width: 14px;
+}
+
+/* Side chat active dot in the parent row's status slot: crisp halo matching the top-bar side dot */
+.sdot-side.sdot-busy {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--unread) 24%, transparent);
+}
+
+.sdot-side.sdot-attn {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--warn) 26%, transparent);
+}
+
+.sdot-side.sdot-err {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--err) 24%, transparent);
+}
+
+.session-row .pill-side {
+  box-shadow: 0 0 0 1.5px var(--shell-bg);
+}
+
+.row-time {
+  font-size: 11px;
+  color: var(--shell-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.session-row .pill {
+  line-height: 16px;
+  padding: 0 5px;
+  font-size: 10.5px;
+}
+
+.row-actions {
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: none;
+  gap: 1px;
+}
+
+.session-row-wrap.has-wt .row-actions {
+  top: 15px;
+}
+
+.row-act {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+}
+
+.row-act:hover,
+.row-act.on {
+  color: var(--text);
+}
+
+.row-act:hover {
+  background: var(--side-active);
+}
+
+.session-row-wrap:hover .row-actions {
+  display: flex;
+}
+
+.session-row-wrap:hover .row-end {
+  visibility: hidden;
+}
+
+/* Hover buttons take 46px; the title makes room for them */
+.session-row-wrap:hover .session-title {
+  margin-right: 30px;
+}
+
+.add-host {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  margin: 6px 6px 0;
+  width: calc(100% - 12px);
+  border-radius: 7px;
+  font-size: var(--fs-side-aux);
+  color: var(--text-3);
+}
+
+.add-host {
+  color: var(--shell-muted);
+}
+
+.add-host:hover {
+  background: var(--side-hover);
+  color: var(--text);
+}
+
+.sidebar-foot .brand {
+  font-size: var(--fs-side);
+}
+
+/* "New session in this directory" on the right of directory rows: appears on hover, always shown on mobile */
+.project-head {
+  position: relative;
+}
+
+.project-add {
+  position: absolute;
+  right: 10px;
+  bottom: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  z-index: 1;
+}
+
+.project-add:hover {
+  background: var(--side-active);
+  color: var(--text);
+}
+
+.project-head:hover .project-add:not(.hidden) {
+  display: flex;
+}
+
+.project-head:hover .project-count {
+  visibility: hidden;
+}
+
+@media (max-width: 760px) {
+  .sidebar {
+    --side-row-h: 38px;
+    background: var(--shell-gradient);
+  }
+  .session-row.row-wt {
+    min-height: 50px;
+    padding-top: 7px;
+    padding-bottom: 7px;
+    gap: 3px;
+  }
+  .host-head {
+    height: 36px;
+  }
+  .host-name {
+    height: 34px;
+  }
+  .host-act {
+    width: 30px;
+    height: 30px;
+  }
+  .project-name,
+  .project-toggle {
+    height: 30px;
+  }
+  .project-add {
+    width: 26px;
+    height: 26px;
+    bottom: 2px;
+  }
+  .kbd-hint {
+    display: none;
+  }
+  .project-add:not(.hidden) {
+    display: inline-flex;
+  }
+  .row-actions {
+    display: none !important;
+  }
+  .session-row-wrap:hover .row-end {
+    visibility: visible;
+  }
+}
+
+/* Context compaction row: spinner and text side by side, centered */
+.compact-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.compact-note .spinner {
+  width: 11px;
+  height: 11px;
+}
+

@@ -39,6 +39,65 @@ pub struct RpcError {
     pub message: String,
 }
 
+pub mod error_codes {
+    pub const METHOD_NOT_FOUND: i32 = -32601;
+    pub const INVALID_PARAMS: i32 = -32602;
+    pub const INTERNAL: i32 = -32000;
+    pub const CONFLICT: i32 = -32001;
+    pub const ALREADY_EXISTS: i32 = -32002;
+    pub const NOT_FOUND: i32 = -32003;
+    pub const PAIRING_INVALID: i32 = -32004;
+    pub const BRANCH_NOT_MERGED: i32 = -32005;
+}
+
+/// Typed application error carried across JSON-RPC (`RpcError.code`) and client layers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl AppError {
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn method_not_found(method: &str) -> Self {
+        Self::new(error_codes::METHOD_NOT_FOUND, format!("未知方法: {method}"))
+    }
+
+    pub fn invalid_params(message: impl Into<String>) -> Self {
+        Self::new(error_codes::INVALID_PARAMS, message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(error_codes::CONFLICT, message)
+    }
+
+    pub fn already_exists(message: impl Into<String>) -> Self {
+        Self::new(error_codes::ALREADY_EXISTS, message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(error_codes::NOT_FOUND, message)
+    }
+
+    pub fn branch_not_merged(message: impl Into<String>) -> Self {
+        Self::new(error_codes::BRANCH_NOT_MERGED, message)
+    }
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for AppError {}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Notification {
     pub method: String,

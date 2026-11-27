@@ -1799,11 +1799,11 @@ impl AccountManager {
                     }
                     // Never hard-link Codex rollouts: rewriting provider metadata or appending
                     // later turns in one account must not mutate the source account's rollout.
-                    let _ = std::fs::remove_file(&dst_file);
-                    std::fs::copy(&src_file, &dst_file)?;
-                    crate::util::restrict_file(&dst_file);
+                    atomic_copy_restricted(&src_file, &dst_file)?;
                 }
-                let _ = self.sync_codex_rollout_provider(Some(&dst_home), external_id);
+                if let Err(e) = self.sync_codex_rollout_provider(Some(&dst_home), external_id) {
+                    crate::warn!("同步 Codex 会话提供商失败 {external_id}: {e:#}");
+                }
                 Ok(true)
             }
             // Qoder's `<config dir>/projects/<dir>/<id>.jsonl` is laid out like Claude's
@@ -1826,9 +1826,10 @@ impl AccountManager {
                 }
                 if !dst_file.exists() {
                     if std::fs::hard_link(&src_file, &dst_file).is_err() {
-                        std::fs::copy(&src_file, &dst_file)?;
+                        atomic_copy_restricted(&src_file, &dst_file)?;
+                    } else {
+                        crate::util::restrict_file(&dst_file);
                     }
-                    crate::util::restrict_file(&dst_file);
                 }
                 Ok(true)
             }
@@ -1900,10 +1901,9 @@ impl AccountManager {
             if raw.ends_with('\n') && !out.ends_with('\n') {
                 out.push('\n');
             }
-            // Unlink before writing so a previously hard-linked file never mutates another account.
-            let _ = std::fs::remove_file(&rollout_file);
-            std::fs::write(&rollout_file, out)?;
-            crate::util::restrict_file(&rollout_file);
+            // Atomic rename over the target replaces the directory entry, breaking any hard link
+            // without risking a truncated/missing rollout file on write or disk-full error.
+            atomic_write_restricted(&rollout_file, out.as_bytes())?;
         }
 
         let mut sqlite_cleared = false;
@@ -3213,6 +3213,57 @@ fn is_safe_rel(rel: &str) -> bool {
     !p.is_absolute()
         && p.components()
             .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+fn temp_sibling_path(path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("无效的文件路径: {}", path.display()))?;
+    Ok(path.with_file_name(format!(".{name}.tmp.{}", uuid::Uuid::new_v4().simple())))
+}
+
+fn atomic_write_restricted(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = temp_sibling_path(path)?;
+    let res = (|| -> Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        crate::util::restrict_file(&tmp);
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+fn atomic_copy_restricted(src: &Path, dst: &Path) -> Result<()> {
+    let tmp = temp_sibling_path(dst)?;
+    let res = (|| -> Result<()> {
+        let mut reader = std::fs::File::open(src)?;
+        let mut writer = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        std::io::copy(&mut reader, &mut writer)?;
+        drop(reader);
+        writer.sync_all()?;
+        drop(writer);
+        crate::util::restrict_file(&tmp);
+        std::fs::rename(&tmp, dst)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 fn is_hard_linked(path: &Path) -> bool {
@@ -4752,6 +4803,91 @@ mod tests {
         assert!(oauth_text.contains("\"model_provider\":\"openai\""), "{oauth_text}");
         assert!(oauth_text.contains("\"model_provider_id\":\"openai\""), "{oauth_text}");
         assert!(oauth_text.contains("\"type\":\"extra\""), "{oauth_text}");
+    }
+
+    #[test]
+    fn atomic_codex_rollout_copy_and_provider_sync_breaks_hardlink_without_leaving_tmp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = AccountManager::with_dirs(tmp.path().join("base"), tmp.path().join("home"));
+        let a1 = mgr
+            .save(SaveAccountRequest {
+                tool: ToolKind::Codex,
+                id: None,
+                label: Some("Alpha".into()),
+                auth_kind: Some(AccountAuthKind::ApiKey),
+                allow_auto_failover: Some(true),
+                priority: Some(10),
+                api_config: Some(ApiKeyConfig {
+                    api_key: "sk-alpha".into(),
+                    base_url: "https://gw1.example/v1".into(),
+                    provider_name: "alpha".into(),
+                    ..Default::default()
+                }),
+                verified_identity: None,
+                activate: true,
+            })
+            .unwrap();
+        let a2 = mgr
+            .save(SaveAccountRequest {
+                tool: ToolKind::Codex,
+                id: None,
+                label: Some("Turing".into()),
+                auth_kind: Some(AccountAuthKind::ApiKey),
+                allow_auto_failover: Some(true),
+                priority: Some(5),
+                api_config: Some(ApiKeyConfig {
+                    api_key: "sk-test".into(),
+                    base_url: "https://example.invalid/v1".into(),
+                    provider_name: "turing".into(),
+                    ..Default::default()
+                }),
+                verified_identity: None,
+                activate: false,
+            })
+            .unwrap();
+
+        let tid = "tid-atomic-1";
+        let src_dir = mgr.profile_home(ToolKind::Codex, &a1.id).join("sessions/2026/11");
+        let dst_dir = mgr.profile_home(ToolKind::Codex, &a2.id).join("sessions/2026/11");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let src_rollout = src_dir.join(format!("rollout-{tid}.jsonl"));
+        let dst_rollout = dst_dir.join(format!("rollout-{tid}.jsonl"));
+        let original = "{\"type\":\"session_meta\",\"payload\":{\"model_provider\":\"alpha\"}}\n";
+        std::fs::write(&src_rollout, original).unwrap();
+        std::fs::hard_link(&src_rollout, &dst_rollout).unwrap();
+
+        assert!(mgr
+            .copy_session_history_for_switch(ToolKind::Codex, Some(&a1.id), &a2.id, tid)
+            .unwrap());
+
+        let dst_text = std::fs::read_to_string(&dst_rollout).unwrap();
+        assert!(dst_text.contains("\"model_provider\":\"turing\""), "{dst_text}");
+        assert_eq!(std::fs::read_to_string(&src_rollout).unwrap(), original);
+
+        // Even if a target file is manually hard-linked again before sync_codex_rollout_provider, atomic rename breaks it
+        let _ = std::fs::remove_file(&dst_rollout);
+        std::fs::hard_link(&src_rollout, &dst_rollout).unwrap();
+        assert!(mgr
+            .sync_codex_rollout_provider(Some(&mgr.profile_home(ToolKind::Codex, &a2.id)), tid)
+            .unwrap());
+        assert_eq!(std::fs::read_to_string(&src_rollout).unwrap(), original);
+        assert!(std::fs::read_to_string(&dst_rollout)
+            .unwrap()
+            .contains("\"model_provider\":\"turing\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(std::fs::metadata(&src_rollout).unwrap().nlink(), 1);
+            assert_eq!(std::fs::metadata(&dst_rollout).unwrap().nlink(), 1);
+        }
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dst_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
     }
 }
 

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { getT } from '../i18n';
+import { isUnknownMethod } from '../rpcError';
 import { navigate, useStore } from '../store';
 import { rpc } from '../transport';
 import { TOOL_LABEL, type SearchHit } from '../types';
@@ -58,7 +59,7 @@ export function SearchView({ initial }: { initial?: string }) {
         rpc<SearchHit[]>(h.config.id, 'search.messages', { query: query.trim(), limit: 100 })
           .then((hits) => ({ h, hits }))
           .catch((e) => {
-            errs.push(`${h.config.name}: ${String(e?.message ?? e).includes('未知方法') ? t('daemonIsTooOldRestart') : e?.message ?? e}`);
+            errs.push(`${h.config.name}: ${isUnknownMethod(e) ? t('daemonIsTooOldRestart') : e?.message ?? e}`);
             return { h, hits: [] as SearchHit[] };
           }),
       ),

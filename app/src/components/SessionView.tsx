@@ -58,9 +58,10 @@ function useNarrowViewport() {
 
 export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessionId: string; seq?: number }) {
   const key = skey(hostId, sessionId);
-  const data = useSessionData(key);
   const hostSessions = useStore((s) => s.sessions[hostId]);
   const info = useMemo(() => hostSessions?.find((x) => x.id === sessionId), [hostSessions, sessionId]);
+  const hasInfo = !!info;
+  const data = useSessionData(key, hasInfo);
   const parentExists = !!info?.parentId && !!hostSessions?.some((x) => x.id === info.parentId);
   useEffect(() => {
     if (!info?.parentId || !parentExists) return;
@@ -82,6 +83,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const liveSideCount = sideChats.filter((x) => x.status === 'running' || x.status === 'starting').length;
   const attnSideCount = sideChats.filter((x) => x.pendingPermissions > 0 || x.status === 'waiting-permission').length;
   const connected = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
+  const everConnectedKeyRef = useRef('');
+  if (connected) everConnectedKeyRef.current = key;
+  const everConnected = everConnectedKeyRef.current === key;
   const hostKind = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.config.kind);
   const [chatDrag, setChatDrag] = useState(false);
   useEffect(() => {
@@ -243,9 +247,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   };
 
   useEffect(() => {
-    if (connected) loadSession(hostId, sessionId).catch(errorToast);
+    if (connected && hasInfo) loadSession(hostId, sessionId).catch(errorToast);
     // data.loaded: when a catch-up fetch failed and was marked unloaded, reload the session being viewed too
-  }, [hostId, sessionId, connected, data.loaded]);
+  }, [hostId, sessionId, connected, hasInfo, data.loaded]);
 
   const pending = useMemo(() => {
     const open = new Map<string, any>();
@@ -832,7 +836,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
       {info.bot && <SessionBotBar info={info} />}
 
       {filesOnly ? (
-        connected ? (
+        connected || everConnected ? (
           <FilePanel
             key={`${hostId}/${sessionId}/${activeFileCwd}`}
             hostId={hostId}
@@ -1058,9 +1062,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
       )}
       {term && connected && info.tool !== 'shell' && <TermPanel key={key} hostId={hostId} info={info} onClose={toggleTerm} />}
     </div>
-      {!filesOnly && files && connected && full && <div className="panel-scrim hide-mobile" onClick={() => setFull(false)} title={t('exitFullscreen')} />}
-      {!filesOnly && files && connected && !full && fileOpen && <div className="panel-resizer hide-mobile" onPointerDown={dragPanel} title={t('dragToResize')} />}
-      {!filesOnly && filesMounted && connected && (
+      {!filesOnly && files && full && <div className="panel-scrim hide-mobile" onClick={() => setFull(false)} title={t('exitFullscreen')} />}
+      {!filesOnly && files && !full && fileOpen && <div className="panel-resizer hide-mobile" onPointerDown={dragPanel} title={t('dragToResize')} />}
+      {!filesOnly && filesMounted && (
         <FilePanel
           key={`${hostId}/${sessionId}/${activeFileCwd}`}
           visible={files}
