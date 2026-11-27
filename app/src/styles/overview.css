@@ -933,6 +933,620 @@
   border-radius: 2px;
 }
 
+.ov-stats-h {
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.ov-panel-h .ov-week-ctrl {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ov-panel-h .ov-week-ctrl .ov-panel-lnk:first-of-type {
+  margin-left: 0;
+}
+
+.ov-week-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--bg-3);
+  gap: 1px;
+}
+
+.ov-week-seg button {
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+}
+
+.ov-week-seg button:hover {
+  color: var(--text);
+}
+
+.ov-week-seg button.on {
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.ov-week-views button {
+  padding: 0 6px;
+}
+
+.ov-range-chip {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  font-size: 11.5px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.ov-range-chip:hover {
+  border-color: var(--border-2);
+  color: var(--text);
+}
+
+.ov-week-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- New Session Bento Insights Card & Shared Stats Widgets ---- */
+
+.ns-hero,
+.ns-bottom {
+  display: contents;
+}
+
+.ns-center.ns-with-stats {
+  min-height: 100%;
+  margin: 0 auto;
+  padding: 20px 0 18px;
+  gap: 0;
+}
+
+.ns-center.ns-with-stats .ns-hero {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+}
+
+.ns-center.ns-with-stats .ns-bottom {
+  margin-top: auto;
+  padding-top: 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.ns-center.ns-with-stats .ns-composer textarea {
+  min-height: 48px;
+}
+
+.ns-title-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  align-self: center;
+  margin: 0;
+  padding: 2px 8px;
+  border-radius: 7px;
+  font-size: 19px;
+  font-weight: 600;
+  text-align: center;
+  color: var(--text);
+}
+
+.ns-title-toggle:hover {
+  background: var(--bg-3);
+}
+
+.ns-title-toggle .icon {
+  color: var(--text-3);
+}
+
+.ns-stats-card {
+  width: 100%;
+  max-width: 520px;
+  align-self: center;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--panel);
+  padding: 9px 11px;
+  box-shadow: 0 1px 3px rgba(31, 35, 40, 0.05);
+}
+
+.ns-stats-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.ns-stats-bar .seg button {
+  padding: 2px 7px;
+  font-size: 11.5px;
+}
+
+.ns-stats-proj {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  max-width: 132px;
+  min-width: 0;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-2);
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.ns-stats-proj:hover {
+  border-color: var(--border-2);
+  color: var(--text);
+}
+
+.ns-stats-r {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.ns-stats-ref {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  color: var(--text-2);
+}
+
+.ns-stats-ref:hover {
+  background: var(--bg-3);
+  color: var(--text);
+}
+
+.ns-stats-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ns-stats-empty {
+  padding: 18px 8px;
+  text-align: center;
+}
+
+.ns-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ns-kpi {
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 6px 9px;
+  min-width: 0;
+}
+
+.ns-kpi-lbl {
+  font-size: 10.5px;
+  line-height: 1.25;
+  color: var(--text-2);
+  margin-bottom: 2px;
+}
+
+.ns-kpi-val {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+
+.ns-kpi-model {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  min-height: 19px;
+}
+
+.ns-kpi-sub {
+  display: flex;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-3);
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ns-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 195px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.ns-model-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  margin-bottom: 4px;
+  min-width: 0;
+}
+
+.ns-model-name {
+  font-weight: 500;
+  color: var(--text);
+}
+
+.ns-model-tool {
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.ns-model-val {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ns-model-pct {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  min-width: 42px;
+  text-align: right;
+}
+
+.ns-model-track {
+  height: 5px;
+  border-radius: 99px;
+  background: var(--bg-3);
+  overflow: hidden;
+}
+
+.ns-model-track i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+}
+
+.ns-quota-wrap {
+  max-height: 230px;
+  overflow-y: auto;
+}
+
+.ns-quota-hosts {
+  margin-bottom: 4px;
+}
+
+.ns-quota-wrap .card {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.ns-quota-wrap .quota-list {
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 10px 14px;
+}
+
+.ns-stats-card .hm-wrap {
+  gap: 3px;
+}
+
+.ns-stats-card .hm-months {
+  gap: 2.5px;
+  font-size: 10px;
+  min-height: 12px;
+}
+
+.ns-stats-card .hm-grid {
+  gap: 2.5px;
+}
+
+.ns-stats-card .hm-cell {
+  border-radius: 2px;
+}
+
+.ns-stats-card .hm-foot {
+  min-height: 14px;
+  font-size: 10.5px;
+}
+
+.ns-stats-card .hm-sw {
+  width: 8px;
+  height: 8px;
+}
+
+.hm-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hm-months {
+  display: grid;
+  gap: 3px;
+  font-size: 10.5px;
+  color: var(--text-3);
+  line-height: 1.2;
+  min-height: 13px;
+}
+
+.hm-months span {
+  white-space: nowrap;
+}
+
+.hm-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-rows: repeat(7, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.hm-cell {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  border-radius: 2.5px;
+  background: var(--hm-0);
+  cursor: default;
+}
+
+.hm-cell[data-out='1'] {
+  background: var(--hm-out);
+  opacity: 0.65;
+}
+
+.hm-cell[data-level='1'] {
+  background: var(--hm-1);
+}
+
+.hm-cell[data-level='2'] {
+  background: var(--hm-2);
+}
+
+.hm-cell[data-level='3'] {
+  background: var(--hm-3);
+}
+
+.hm-cell[data-level='4'] {
+  background: var(--hm-4);
+}
+
+.hm-cell[data-level='future'] {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.hm-cell:hover:not([data-level='future']),
+.hm-cell:focus-visible:not([data-level='future']) {
+  outline: 1.5px solid var(--text-2);
+  outline-offset: -1px;
+}
+
+.hm-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 16px;
+  font-size: 11px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.hm-readout {
+  min-width: 0;
+}
+
+.hm-scale {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-3);
+  flex: none;
+}
+
+.hm-sw {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  background: var(--hm-0);
+}
+
+.hm-sw[data-level='1'] {
+  background: var(--hm-1);
+}
+
+.hm-sw[data-level='2'] {
+  background: var(--hm-2);
+}
+
+.hm-sw[data-level='3'] {
+  background: var(--hm-3);
+}
+
+.hm-sw[data-level='4'] {
+  background: var(--hm-4);
+}
+
+.dr-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+}
+
+.dr-pop {
+  position: fixed;
+  width: 292px;
+  max-width: calc(100vw - 16px);
+  padding: 12px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dr-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.dr-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.dr-qbtn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--bg-3);
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.dr-qbtn:hover {
+  background: var(--border);
+  color: var(--text);
+}
+
+.dr-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.dr-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+
+.dr-field input {
+  width: 100%;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border-2);
+  background: var(--bg-2);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.dr-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.chart-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.chart-card-title {
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.stats-summary-line {
+  margin: 0 0 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+@container (max-width: 460px) {
+  .ns-kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ns-stats-r {
+    margin-left: 0;
+  }
+}
+
+@media (max-width: 760px) {
+  .ns-center.ns-with-stats {
+    min-height: 0;
+    margin: auto 0 0;
+    padding: 0;
+    gap: 10px;
+  }
+
+  .ns-center.ns-with-stats .ns-hero {
+    margin-top: 0;
+  }
+
+  .ns-center.ns-with-stats .ns-bottom {
+    margin-top: 0;
+    padding-top: 0;
+  }
+
+  .ns-stats-card {
+    max-width: 100%;
+  }
+
+  .ns-title-toggle {
+    font-size: 17px;
+  }
+}
+
 /* ---- Quota dialog ---- */
 
 /* Fit the window (.modal-bg padding is 8vh top, 16px bottom) and scroll the

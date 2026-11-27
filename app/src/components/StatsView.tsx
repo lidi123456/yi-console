@@ -1,37 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../i18n';
+import {
+  buildChartBuckets,
+  buildHeatmapGrid,
+  buildStatsRpcParams,
+  fmtTokens,
+  formatRangeShort,
+  mergeHostStats,
+  normalizeHostStats,
+  resolveRangeBounds,
+  tokensOf,
+  TOOL_VAR,
+  type HostStatsData,
+  type StatsRange,
+  type StatsRangePreset,
+} from '../stats';
 import { onAccountsUpdated, useStore } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type ToolInfo, type ToolKind, type ToolQuotasGroup, type ToolsQuotasResponse, type Usage } from '../types';
-import { fmtTokens } from '../util';
+import { TOOL_LABEL, type ToolInfo, type ToolKind, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
 import { openAccountManager } from './AccountManagerModal';
-import { ToolBadge } from './Icon';
+import { Icon, ToolBadge } from './Icon';
 import { QuotaBody, quotaErrText } from './QuotaBody';
+import { DateRangePopover, UsageBarChart, UsageHeatmap } from './StatsWidgets';
 
-export { QuotaBody };
+export { QuotaBody, TOOL_VAR };
 export const errText = quotaErrText;
 
 const tx = getT('statsView');
-
-interface Stats {
-  daily: { day: string; tool: string; usage: Usage }[];
-  totals: Record<string, Usage>;
-  /** Tokens per model for each tool (from the tool's own logs) */
-  models?: Record<string, Record<string, number>>;
-  /** Which tools' tokens come from local logs (older daemons don't send this field) */
-  fromLogs?: string[];
-}
-
-export const TOOL_VAR: Record<string, string> = {
-  claude: 'var(--c-claude)',
-  codex: 'var(--c-codex)',
-  cursor: 'var(--c-cursor)',
-  kiro: 'var(--c-kiro)',
-  qoder: 'var(--c-qoder)',
-  codebuddy: 'var(--c-codebuddy)',
-  antigravity: 'var(--c-antigravity)',
-  shell: 'var(--c-shell)',
-};
 
 const QUOTA_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'];
 
@@ -169,63 +164,89 @@ function ToolQuotaCard({ hostId, tool, state }: { hostId: string; tool: ToolKind
   );
 }
 
-const tokensOf = (u: Usage) => u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
-
 export function StatsView({ hostId }: { hostId: string }) {
-  const [days, setDays] = useState(30);
+  const [, lang] = useLang();
+  const [range, setRange] = useState<StatsRange>({ preset: '30d' });
   const [metric, setMetric] = useState<'tokens' | 'credits' | 'cost'>('tokens');
-  const [data, setData] = useState<Stats | null>(null);
+  const [chartView, setChartView] = useState<'bars' | 'heatmap'>('bars');
+  const [data, setData] = useState<HostStatsData | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
-  const [hover, setHover] = useState<string | null>(null);
+  const [pickerAnchor, setPickerAnchor] = useState<DOMRect | null>(null);
+  const customBtnRef = useRef<HTMLButtonElement>(null);
+
+  const bounds = resolveRangeBounds(range);
+  const rangeKey = bounds.key;
 
   useEffect(() => {
     let live = true;
     setLoading(true);
     setError('');
-    rpc<Stats>(hostId, 'stats.usage', { days, tzOffset: -new Date().getTimezoneOffset() })
-      .then((d) => live && setData(d))
+    rpc<HostStatsData>(hostId, 'stats.usage', buildStatsRpcParams(range))
+      .then((d) => live && setData(normalizeHostStats(d, range)))
       .catch((e) => live && setError(errText(e)))
       .finally(() => live && setLoading(false));
     return () => {
       live = false;
     };
-  }, [hostId, days]);
-
-  const val = (u: Usage) => (metric === 'tokens' ? tokensOf(u) : metric === 'credits' ? u.credits : u.costUsd);
-
-  const chart = useMemo(() => {
-    const dayList: string[] = [];
-    for (let i = days - 1; i >= 0; i--) {
-      const d = new Date(Date.now() - i * 86400000);
-      dayList.push(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
-    }
-    const by: Record<string, Record<string, number>> = {};
-    for (const r of data?.daily ?? []) {
-      (by[r.day] ??= {})[r.tool] = val(r.usage);
-    }
-    const max = Math.max(1e-9, ...dayList.map((d) => Object.values(by[d] ?? {}).reduce((a, b) => a + b, 0)));
-    return { dayList, by, max };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data, days, metric]);
+  }, [hostId, rangeKey]);
+
+  const merged = useMemo(
+    () => (data ? mergeHostStats([{ hostId, hostName: '', data }], range) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [data, hostId, rangeKey],
+  );
+
+  const chart = useMemo(
+    () => (merged ? buildChartBuckets(merged, range, metric) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [merged, rangeKey, metric],
+  );
+
+  const heatGrid = useMemo(
+    () => (merged ? buildHeatmapGrid(merged, range, 26) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [merged, rangeKey, lang],
+  );
+
+  const setPreset = (preset: StatsRangePreset) => {
+    if (preset === 'custom') {
+      setPickerAnchor(customBtnRef.current?.getBoundingClientRect() ?? null);
+      return;
+    }
+    setRange({ preset });
+  };
 
   const tools = Object.keys(data?.totals ?? {}) as ToolKind[];
-  const fmt = (v: number) => (metric === 'tokens' ? fmtTokens(v) : metric === 'credits' ? `${v.toFixed(2)} credits` : `$${v.toFixed(2)}`);
-  const W = 640,
-    H = 180,
-    bw = W / chart.dayList.length;
+  const customShort = formatRangeShort(range);
+  const cacheStr = merged?.cacheHitRate != null ? `${(merged.cacheHitRate * 100).toFixed(1)}%` : '—';
 
   return (
     <div className="page">
       <div className="page-head">
         <h2>{tx('usage')}</h2>
         <div className="row">
-          <div className="seg">
-            {[7, 30, 90].map((d) => (
-              <button key={d} className={days === d ? 'active' : ''} onClick={() => setDays(d)}>
+          <div className="seg wrap">
+            {([
+              ['7d', 7],
+              ['30d', 30],
+              ['90d', 90],
+            ] as const).map(([preset, d]) => (
+              <button key={preset} className={range.preset === preset ? 'active' : ''} onClick={() => setPreset(preset)}>
                 {tx('d', { d })}
               </button>
             ))}
+            <button className={range.preset === 'all' ? 'active' : ''} onClick={() => setPreset('all')}>
+              {tx('all')}
+            </button>
+            <button
+              ref={customBtnRef}
+              className={range.preset === 'custom' ? 'active' : ''}
+              onClick={() => setPreset('custom')}
+            >
+              {range.preset === 'custom' && customShort ? customShort : tx('custom')}
+            </button>
           </div>
           <div className="seg">
             <button className={metric === 'tokens' ? 'active' : ''} onClick={() => setMetric('tokens')}>
@@ -248,6 +269,21 @@ export function StatsView({ hostId }: { hostId: string }) {
       </p>
       {data && !data.fromLogs && (
         <div className="muted small">{tx('thisHostSDaemonIs2')}</div>
+      )}
+      {merged && tools.length > 0 && (
+        <div className="stats-summary-line muted small">
+          {merged.sessions != null && merged.messages != null
+            ? tx('summaryLine', {
+                sessions: merged.sessions,
+                messages: merged.messages,
+                days: merged.activeDays,
+                cache: cacheStr,
+              })
+            : tx('summaryLineBasic', {
+                days: merged.activeDays,
+                cache: cacheStr,
+              })}
+        </div>
       )}
       <div className="stat-tiles">
         {loading && !data && <div className="muted">{tx('calculatingTheFirstReadOf')}</div>}
@@ -290,58 +326,34 @@ export function StatsView({ hostId }: { hostId: string }) {
       </div>
       {tools.length > 0 && (
         <div className="card chart-card">
-          <svg viewBox={`0 0 ${W} ${H + 22}`} className="chart" role="img" aria-label={tx('dailyUsage')}>
-            {[0.25, 0.5, 0.75, 1].map((f) => (
-              <line key={f} x1={0} x2={W} y1={H - H * f} y2={H - H * f} className="grid" />
-            ))}
-            {chart.dayList.map((d, i) => {
-              let y = H;
-              const segs = tools.map((t) => {
-                const v = chart.by[d]?.[t] ?? 0;
-                const h = (v / chart.max) * (H - 6);
-                y -= h;
-                return v > 0 ? (
-                  <rect key={t} x={i * bw + bw * 0.15} y={y} width={bw * 0.7} height={Math.max(h - 1, 0.5)} fill={TOOL_VAR[t]} rx={1.5} />
-                ) : null;
-              });
-              return (
-                <g key={d} onMouseEnter={() => setHover(d)} onMouseLeave={() => setHover(null)}>
-                  <rect x={i * bw} y={0} width={bw} height={H} fill="transparent" />
-                  {segs}
-                  {(chart.dayList.length - 1 - i) % Math.ceil(chart.dayList.length / 8) === 0 && (
-                    <text
-                      x={i === 0 ? 0 : i === chart.dayList.length - 1 ? (i + 1) * bw : i * bw + bw / 2}
-                      y={H + 15}
-                      className="axis"
-                      textAnchor={i === 0 ? 'start' : i === chart.dayList.length - 1 ? 'end' : 'middle'}
-                    >
-                      {d.slice(5)}
-                    </text>
-                  )}
-                </g>
-              );
-            })}
-          </svg>
-          <div className="chart-foot small">
-            {hover ? (
-              <>
-                <b>{hover}</b>{' '}
-                {tools.map((t) => (
-                  <span key={t} className="legend">
-                    <i style={{ background: TOOL_VAR[t] }} /> {TOOL_LABEL[t] ?? t} {fmt(chart.by[hover]?.[t] ?? 0)}
-                  </span>
-                ))}
-              </>
-            ) : (
-              tools.map((t) => (
-                <span key={t} className="legend">
-                  <i style={{ background: TOOL_VAR[t] }} /> {TOOL_LABEL[t] ?? t}
-                </span>
-              ))
-            )}
+          <div className="chart-card-head">
+            <span className="chart-card-title">{tx('dailyUsage')}</span>
+            <div className="seg">
+              <button type="button" className={chartView === 'bars' ? 'active' : ''} onClick={() => setChartView('bars')}>
+                <Icon name="chart" size={13} />
+                {tx('barChart')}
+              </button>
+              <button type="button" className={chartView === 'heatmap' ? 'active' : ''} onClick={() => setChartView('heatmap')}>
+                <Icon name="heatmap" size={13} />
+                {tx('heatmap')}
+              </button>
+            </div>
           </div>
+          {chartView === 'bars' && chart ? (
+            <UsageBarChart buckets={chart.buckets} max={chart.max} tools={tools} metric={metric} />
+          ) : heatGrid ? (
+            <UsageHeatmap grid={heatGrid} useCost={metric === 'cost'} />
+          ) : null}
         </div>
       )}
+      <DateRangePopover
+        open={!!pickerAnchor}
+        anchor={pickerAnchor}
+        from={bounds.from ?? range.from ?? bounds.to}
+        to={bounds.to}
+        onApply={(from, to) => setRange({ preset: 'custom', from, to })}
+        onClose={() => setPickerAnchor(null)}
+      />
     </div>
   );
 }

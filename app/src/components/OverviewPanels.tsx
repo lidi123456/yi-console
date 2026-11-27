@@ -11,8 +11,20 @@ import { errorToast, navigate, openNewSession, toast, useStore, type HostEntry }
 import { setComposerText } from '../composerState';
 import { sideChatTitle } from '../sideChat';
 import { rpc } from '../transport';
-import { isHostSession, sessionProjectDir, TOOL_LABEL, type GitStatus, type SessionInfo, type ToolKind, type Usage } from '../types';
-import { basename, clock, fmtTokens, isMobile, lsGet, lsSet, shortPath, timeAgo } from '../util';
+import { isHostSession, sessionProjectDir, TOOL_LABEL, type GitStatus, type SessionInfo, type ToolKind } from '../types';
+import {
+  buildChartBuckets,
+  buildHeatmapGrid,
+  dayKey,
+  fmtTokens,
+  formatRangeShort,
+  resolveRangeBounds,
+  tokensOf,
+  useMultiHostStats,
+  type StatsRange,
+  type StatsRangePreset,
+} from '../stats';
+import { basename, clock, isMobile, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { type Attached, FILE_MAX, IMAGE_TYPES, localPaths, readImage, refOf, uploadChunked } from './Composer';
 import type { Item } from './Home';
 import { Icon, ToolBadge } from './Icon';
@@ -20,7 +32,8 @@ import { openImage } from './Lightbox';
 import { DirPicker, PREFS_KEY, prefModel, recentDirs, rememberDir, type ToolPrefs } from './NewSession';
 import { openMenu, type MenuItem } from './Overlay';
 import { showChanges } from './SessionActions';
-import { QuotaCard, quotaToolsFor, TOOL_VAR } from './StatsView';
+import { QuotaCard, quotaToolsFor } from './StatsView';
+import { DateRangePopover, UsageBarChart, UsageHeatmap } from './StatsWidgets';
 import { useWorktreeChoice } from './WorktreePicker';
 
 const t = getT('home');
@@ -30,7 +43,6 @@ const tc = getT('composer');
 const PROJ_MAX = 6;
 /** git.status / stats.usage answers are reused this long (git also refreshes when a turn in that directory ends) */
 const GIT_TTL = 10 * 60_000;
-const STATS_TTL = 10 * 60_000;
 const FEED_SHOWN = 6;
 const DIR_MENU_MAX = 10;
 
@@ -766,113 +778,188 @@ export function FeedPanel({ items }: { items: Item[]; now: number }) {
   );
 }
 
-// ---------- Last 7 days ----------
+// ---------- Usage stats (custom range, bar chart / heatmap) ----------
 
-interface Stats {
-  daily: { day: string; tool: string; usage: Usage }[];
+const OV_RANGE_KEY = 'ov-stats-range';
+const OV_VIEW_KEY = 'ov-stats-view';
+const tw = getT('statsWidgets');
+
+function loadOvRange(): StatsRange {
+  const saved = lsGet<StatsRange | null>(OV_RANGE_KEY, null);
+  if (saved && ['7d', '30d', 'all', 'custom'].includes(saved.preset)) return saved;
+  return { preset: '7d' };
 }
-
-const statsCache = new Map<string, { at: number; v: Stats | null }>();
-const statsInflight = new Set<string>();
-const tokensOf = (u: Usage) => u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
-const dayKey = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 
 export function WeekPanel({ hosts }: { hosts: HostEntry[] }) {
   const [, lang] = useLang();
   const ref = useRef<HTMLElement>(null);
   const inView = useInView(ref);
-  const visible = usePageVisible();
-  const [, setTick] = useState(0);
+  const [range, setRange] = useState<StatsRange>(loadOvRange);
+  const [view, setView] = useState<'bars' | 'heatmap'>(() => (lsGet<string>(OV_VIEW_KEY, 'bars') === 'heatmap' ? 'heatmap' : 'bars'));
   const [force, setForce] = useState(0);
-  const ids = hosts.map((h) => h.config.id);
+  const [pickerAnchor, setPickerAnchor] = useState<DOMRect | null>(null);
+  const customBtnRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
-    if (!inView || !visible) return;
-    for (const id of ids) {
-      const c = statsCache.get(id);
-      if ((c && Date.now() - c.at < STATS_TTL && !(force && c.at < force)) || statsInflight.has(id)) continue;
-      statsInflight.add(id);
-      const done = (v: Stats | null) => {
-        statsCache.set(id, { at: Date.now(), v });
-        statsInflight.delete(id);
-        setTick((n) => n + 1);
-      };
-      rpc<Stats>(id, 'stats.usage', { days: 7, tzOffset: -new Date().getTimezoneOffset() }).then(done, () => done(null));
+  const { merged, loading } = useMultiHostStats({
+    hosts,
+    range,
+    projectKey: null,
+    enabled: inView,
+    force,
+  });
+
+  const setPreset = (preset: StatsRangePreset) => {
+    if (preset === 'custom') {
+      setPickerAnchor(customBtnRef.current?.getBoundingClientRect() ?? null);
+      return;
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ids.join(), inView, visible, force]);
+    const next: StatsRange = { preset };
+    setRange(next);
+    lsSet(OV_RANGE_KEY, next);
+  };
 
-  const loaded = ids.filter((id) => statsCache.get(id)?.v);
-  const days: string[] = [];
-  for (let i = 6; i >= 0; i--) days.push(dayKey(new Date(Date.now() - i * 86400000)));
-  const recs = loaded.flatMap((id) => statsCache.get(id)!.v!.daily.filter((r) => days.includes(r.day)));
+  const applyCustom = (from: string, to: string) => {
+    const next: StatsRange = { preset: 'custom', from, to };
+    setRange(next);
+    lsSet(OV_RANGE_KEY, next);
+  };
+
+  const pickView = (v: 'bars' | 'heatmap') => {
+    setView(v);
+    lsSet(OV_VIEW_KEY, v);
+  };
+
   // Cost only when every record has one: a mix (API-priced and subscription tools) would leave most bars empty
-  const useCost = recs.some((r) => r.usage.costUsd > 0) && recs.every((r) => r.usage.costUsd > 0 || !tokensOf(r.usage));
-  const val = (u: Usage) => (useCost ? u.costUsd : tokensOf(u));
-  const by: Record<string, Record<string, number>> = {};
-  const toolSet = new Set<string>();
-  for (const r of recs) {
-    (by[r.day] ??= {})[r.tool] = (by[r.day][r.tool] ?? 0) + val(r.usage);
-    toolSet.add(r.tool);
-  }
-  const sum = (d: string) => Object.values(by[d] ?? {}).reduce((a, b) => a + b, 0);
-  const max = Math.max(1e-9, ...days.map(sum));
-  const total = days.reduce((a, d) => a + sum(d), 0);
-  const tokensTotal = recs.reduce((a, r) => a + tokensOf(r.usage), 0);
-  const fmt = (v: number) => (useCost ? `$${v.toFixed(2)}` : fmtTokens(v));
-  const tools = [...toolSet];
-  const locale = lang === 'en' ? 'en-US' : 'zh-CN';
+  const useCost =
+    !!merged &&
+    merged.daily.some((r) => r.usage.costUsd > 0) &&
+    merged.daily.every((r) => r.usage.costUsd > 0 || !tokensOf(r.usage));
+  const useCreditsOnly = !!merged && !useCost && merged.totalTokens === 0 && merged.totalCredits > 0;
+  const metric: 'tokens' | 'credits' | 'cost' = useCost ? 'cost' : useCreditsOnly ? 'credits' : 'tokens';
+
+  const chart = useMemo(
+    () => (merged ? buildChartBuckets(merged, range, metric) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [merged, range, metric, lang],
+  );
+  const heatGrid = useMemo(
+    () => (merged ? buildHeatmapGrid(merged, range, 18) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [merged, range, lang],
+  );
+
+  const bounds = resolveRangeBounds(range);
+  const customShort = formatRangeShort(range);
+  const todayStr = dayKey(new Date());
+  const todayInRange = bounds.all || (bounds.from !== null && todayStr >= bounds.from && todayStr <= bounds.to);
+  const todaySum = Object.values(merged?.byDayTool[todayStr] ?? {}).reduce(
+    (a, u) => a + (useCost ? u.costUsd : useCreditsOnly ? u.credits : tokensOf(u)),
+    0,
+  );
+  const totalVal = merged ? (useCost ? merged.totalCostUsd : useCreditsOnly ? merged.totalCredits : merged.totalTokens) : 0;
+  const fmt = (v: number) =>
+    useCost ? `$${v.toFixed(2)}` : useCreditsOnly ? tw('creditsVal', { v: v.toFixed(2) }) : fmtTokens(v);
+  const fmtTotal = (v: number) =>
+    useCost ? `$${v.toFixed(2)}` : useCreditsOnly ? tw('creditsVal', { v: v.toFixed(2) }) : `${fmtTokens(v)} tokens`;
 
   return (
     <section className="ov-panel" ref={ref}>
-      <div className="ov-panel-h">
-        {t('last7Days')}
-        <button className="ov-panel-lnk" onClick={() => setForce(Date.now())} title={t('refresh')}>
-          <Icon name="refresh" size={13} />
-        </button>
-        {hosts[0] && (
-          <button className="ov-panel-lnk" onClick={() => navigate({ kind: 'stats', hostId: hosts[0].config.id })}>
-            {t('stats')}
+      <div className="ov-panel-h ov-stats-h">
+        <span>{t('usageStats')}</span>
+        <div className="ov-week-ctrl">
+          <div className="ov-week-seg">
+            <button type="button" className={range.preset === '7d' ? 'on' : ''} onClick={() => setPreset('7d')}>
+              {tw('preset7d')}
+            </button>
+            <button type="button" className={range.preset === '30d' ? 'on' : ''} onClick={() => setPreset('30d')}>
+              {tw('preset30d')}
+            </button>
+            <button type="button" className={range.preset === 'all' ? 'on' : ''} onClick={() => setPreset('all')}>
+              {tw('presetAll')}
+            </button>
+            <button
+              ref={customBtnRef}
+              type="button"
+              className={range.preset === 'custom' ? 'on' : ''}
+              onClick={() => setPreset('custom')}
+            >
+              {tw('presetCustom')}
+            </button>
+          </div>
+          <div className="ov-week-seg ov-week-views">
+            <button
+              type="button"
+              className={view === 'bars' ? 'on' : ''}
+              title={t('viewBars')}
+              aria-label={t('viewBars')}
+              onClick={() => pickView('bars')}
+            >
+              <Icon name="chart" size={12} />
+            </button>
+            <button
+              type="button"
+              className={view === 'heatmap' ? 'on' : ''}
+              title={t('viewHeatmap')}
+              aria-label={t('viewHeatmap')}
+              onClick={() => pickView('heatmap')}
+            >
+              <Icon name="heatmap" size={12} />
+            </button>
+          </div>
+          <button className="ov-panel-lnk" onClick={() => setForce(Date.now())} title={t('refresh')}>
+            <Icon name="refresh" size={13} />
           </button>
-        )}
+          {hosts[0] && (
+            <button className="ov-panel-lnk" onClick={() => navigate({ kind: 'stats', hostId: hosts[0].config.id })}>
+              {t('stats')}
+            </button>
+          )}
+        </div>
       </div>
       <div className="ov-week">
-        {loaded.length === 0 ? (
-          <div className="muted small">{ids.every((id) => statsCache.has(id)) ? t('noUsage') : t('loading')}</div>
+        {range.preset === 'custom' && customShort && (
+          <button
+            type="button"
+            className="ov-range-chip"
+            onClick={(e) => setPickerAnchor(e.currentTarget.getBoundingClientRect())}
+          >
+            <Icon name="calendar" size={12} />
+            <span>{customShort}</span>
+          </button>
+        )}
+        {!merged ? (
+          <div className="muted small">{loading ? t('loading') : t('noUsage')}</div>
         ) : (
           <>
             <div className="ov-week-top">
-              <span className="ov-big">{fmt(total)}</span>
-              <span className="muted small">
-                {useCost && `${fmtTokens(tokensTotal)} tokens · `}
-                {t('today', { v: fmt(sum(days[6])) })}
-              </span>
+              <span className="ov-big">{fmtTotal(totalVal)}</span>
+              <div className="ov-week-meta muted small">
+                {useCost && merged.totalTokens > 0 && <span>{`${fmtTokens(merged.totalTokens)} tokens`}</span>}
+                <span>{t('activeDaysShort', { n: merged.activeDays })}</span>
+                {merged.cacheHitRate != null && (
+                  <span>{t('cacheHitShort', { v: (merged.cacheHitRate * 100).toFixed(1) })}</span>
+                )}
+                {todayInRange && <span>{t('today', { v: fmt(todaySum) })}</span>}
+              </div>
             </div>
-            <div className="ov-week-bars">
-              {days.map((d) => (
-                <div key={d} className="ov-week-d" style={{ height: `${(sum(d) / max) * 100}%` }} title={`${d} · ${fmt(sum(d))}`}>
-                  {tools.map((k) =>
-                    by[d]?.[k] ? <i key={k} style={{ flexGrow: by[d][k], background: TOOL_VAR[k] ?? 'var(--text-3)' }} /> : null,
-                  )}
-                </div>
-              ))}
-            </div>
-            <div className="ov-week-lbl">
-              {days.map((d, i) => (
-                <span key={d}>{i === 6 ? t('todayLabel') : new Date(`${d}T12:00:00`).toLocaleDateString(locale, { weekday: 'short' })}</span>
-              ))}
-            </div>
-            <div className="ov-legend">
-              {tools.map((k) => (
-                <span key={k}>
-                  <i style={{ background: TOOL_VAR[k] ?? 'var(--text-3)' }} />
-                  {TOOL_LABEL[k as ToolKind] ?? k}
-                </span>
-              ))}
-            </div>
+            {merged.tools.length === 0 ? (
+              <div className="muted small">{t('noUsage')}</div>
+            ) : view === 'bars' && chart ? (
+              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={merged.tools} metric={metric} compact />
+            ) : heatGrid ? (
+              <UsageHeatmap grid={heatGrid} compact useCost={useCost} />
+            ) : null}
           </>
         )}
       </div>
+      <DateRangePopover
+        open={!!pickerAnchor}
+        anchor={pickerAnchor}
+        from={bounds.from ?? range.from ?? bounds.to}
+        to={bounds.to}
+        onApply={applyCustom}
+        onClose={() => setPickerAnchor(null)}
+      />
     </section>
   );
 }

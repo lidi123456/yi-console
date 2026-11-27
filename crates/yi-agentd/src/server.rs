@@ -1822,8 +1822,15 @@ pub async fn dispatch(
         STATS_USAGE => {
             // The first time requires scanning Claude / Codex logs, so do it on a blocking thread
             let h = hub.clone();
-            let (days, tz) = (p["days"].as_i64().unwrap_or(30), p["tzOffset"].as_i64().unwrap_or(0));
-            tokio::task::spawn_blocking(move || crate::stats::usage(&h.store, days, tz)).await??
+            let q = crate::stats::UsageQuery {
+                days: p["days"].as_i64(),
+                from: p["from"].as_str().map(str::to_string),
+                to: p["to"].as_str().map(str::to_string),
+                all: p["all"].as_bool().unwrap_or(false),
+                cwd: p["cwd"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+                tz_offset_min: p["tzOffset"].as_i64().unwrap_or(0),
+            };
+            tokio::task::spawn_blocking(move || crate::stats::usage(&h.store, &q)).await??
         }
         SETTINGS_GET => serde_json::to_value(crate::mcp::redact(hub.settings.read().unwrap().clone()))?,
         SETTINGS_SET => {

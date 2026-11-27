@@ -22,5 +22,11 @@
   "dailyUsage": "Daily usage",
   "probeAll": "Check all account quotas",
   "manageAccounts": "Manage",
-  "activeAccount": "Default"
+  "activeAccount": "Default",
+  "all": "All",
+  "custom": "Custom",
+  "barChart": "Bar chart",
+  "heatmap": "Heatmap",
+  "summaryLine": "{{sessions}} sessions · {{messages}} messages · {{days}} active days · {{cache}} cache hit",
+  "summaryLineBasic": "{{days}} active days · {{cache}} cache hit"
 }

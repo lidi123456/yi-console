@@ -52,6 +52,7 @@ import zhSessionView from './zh/sessionView.json';
 import zhSettingsView from './zh/settingsView.json';
 import zhSidebar from './zh/sidebar.json';
 import zhStatsView from './zh/statsView.json';
+import zhStatsWidgets from './zh/statsWidgets.json';
 import zhStatusLine from './zh/statusLine.json';
 import zhStore from './zh/store.json';
 import zhTermPanel from './zh/termPanel.json';
@@ -110,6 +111,7 @@ import enSessionView from './en/sessionView.json';
 import enSettingsView from './en/settingsView.json';
 import enSidebar from './en/sidebar.json';
 import enStatsView from './en/statsView.json';
+import enStatsWidgets from './en/statsWidgets.json';
 import enStatusLine from './en/statusLine.json';
 import enStore from './en/store.json';
 import enTermPanel from './en/termPanel.json';
@@ -171,6 +173,7 @@ export const resources = {
     settingsView: zhSettingsView,
     sidebar: zhSidebar,
     statsView: zhStatsView,
+    statsWidgets: zhStatsWidgets,
     statusLine: zhStatusLine,
     store: zhStore,
     termPanel: zhTermPanel,
@@ -231,6 +234,7 @@ export const resources = {
     settingsView: enSettingsView,
     sidebar: enSidebar,
     statsView: enStatsView,
+    statsWidgets: enStatsWidgets,
     statusLine: enStatusLine,
     store: enStore,
     termPanel: enTermPanel,

@@ -16,8 +16,34 @@ pub fn now_rfc3339() -> String {
 
 /// Millisecond timestamp -> "YYYY-MM-DD" (with the given timezone offset in minutes)
 pub fn day_of(ms: i64, tz_offset_min: i64) -> String {
-    let (y, mo, d, ..) = civil(ms / 1000 + tz_offset_min * 60);
+    let (y, mo, d, ..) = civil(ms.div_euclid(1000) + tz_offset_min * 60);
     format!("{y:04}-{mo:02}-{d:02}")
+}
+
+/// Start-of-day UTC millisecond timestamp for a "YYYY-MM-DD" calendar date in the given timezone offset
+pub fn day_start_ms(day: &str, tz_offset_min: i64) -> Option<i64> {
+    let b = day.as_bytes();
+    if b.len() != 10 || !day.is_ascii() || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let y: i64 = day[0..4].parse().ok()?;
+    let mo: i64 = day[5..7].parse().ok()?;
+    let d: i64 = day[8..10].parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+        return None;
+    }
+    let m = if mo <= 2 { mo + 9 } else { mo - 3 };
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let (cy, cmo, cd, ..) = civil(days * 86400);
+    if cy != y || cmo as i64 != mo || cd as i64 != d {
+        return None;
+    }
+    Some((days * 86400 - tz_offset_min * 60) * 1000)
 }
 
 fn civil(secs: i64) -> (i64, u32, u32, u32, u32, u32) {
@@ -120,6 +146,25 @@ mod tests {
         );
         assert_eq!(day_of(1793104684012, 0), "2026-10-27");
         assert_eq!(day_of(1793104684012, 12 * 60), "2026-10-28");
+    }
+
+    #[test]
+    fn day_start_roundtrip() {
+        for tz in [-420, 0, 480] {
+            for day in ["2024-02-29", "2026-01-01", "2026-11-27", "2026-12-31"] {
+                let start = day_start_ms(day, tz).unwrap();
+                assert_eq!(day_of(start, tz), day);
+                assert_eq!(day_of(start + 86_399_999, tz), day);
+                assert_ne!(day_of(start - 1, tz), day);
+                assert_ne!(day_of(start + 86_400_000, tz), day);
+            }
+        }
+        assert_eq!(day_start_ms("2026-02-29", 0), None);
+        assert_eq!(day_start_ms("2026-02-31", 480), None);
+        assert_eq!(day_start_ms("2026-04-31", 0), None);
+        assert_eq!(day_start_ms("2026-13-01", 0), None);
+        assert_eq!(day_start_ms("2026/11/27", 0), None);
+        assert_eq!(day_start_ms("bad", 0), None);
     }
 
     #[test]

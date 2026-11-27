@@ -97,6 +97,8 @@ const paths: Record<string, string> = {
   sideChatPlus: 'M7 5v12M7 10c0-3 3-4 6-4h4M14 3l3 3-3 3M9 17a2 2 0 1 1-4 0 2 2 0 0 1 4 0zM16.5 14v5M14 16.5h5',
   panelRight: 'M4 5h16v14H4zM15 5v14',
   panelBottom: 'M4 5h16v14H4zM4 14h16',
+  calendar: 'M4 6h16v14H4zM4 10h16M8 3v4M16 3v4',
+  heatmap: 'M4 4h4v4H4zM10 4h4v4h-4zM16 4h4v4h-4zM4 10h4v4H4zM10 10h4v4h-4zM16 10h4v4h-4zM4 16h4v4H4zM10 16h4v4h-4zM16 16h4v4h-4z',
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof paths | string; size?: number }) {

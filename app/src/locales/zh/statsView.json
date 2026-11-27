@@ -22,5 +22,11 @@
   "dailyUsage": "每日用量",
   "probeAll": "检查全部账号额度",
   "manageAccounts": "管理",
-  "activeAccount": "默认"
+  "activeAccount": "默认",
+  "all": "全部",
+  "custom": "自定义",
+  "barChart": "柱状图",
+  "heatmap": "热力图",
+  "summaryLine": "会话 {{sessions}} · 消息 {{messages}} · 活跃 {{days}} 天 · 缓存命中 {{cache}}",
+  "summaryLineBasic": "活跃 {{days}} 天 · 缓存命中 {{cache}}"
 }

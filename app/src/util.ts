@@ -2,7 +2,10 @@ import DOMPurify from 'dompurify';
 import { Marked, marked, type MarkedExtension, type Tokens } from 'marked';
 import { formatLineRange, parseContextMessage } from './contextRefs';
 import { getT, isEn } from './i18n';
+import { fmtTokens } from './statsCore';
 import type { HubEvent, SessionInfo, SessionStatus, Usage } from './types';
+
+export { fmtTokens };
 
 const tx = getT('util');
 
@@ -218,12 +221,6 @@ export function clock(ms: number): string {
   if (!ms) return '';
   const t = new Date(ms);
   return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
-}
-
-export function fmtTokens(n: number): string {
-  if (n >= 1e6) return (n / 1e6).toFixed(1) + 'M';
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
-  return String(n);
 }
 
 export function fmtUsage(u?: Usage): string {

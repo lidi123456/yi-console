@@ -3,8 +3,19 @@
 use anyhow::Result;
 use yi_proto::{Event, EventBody, ModelConfigOption, SessionInfo, Usage, UserMessageSummary};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+
+#[derive(Debug, Clone)]
+pub struct UsageRow {
+    pub ts: i64,
+    pub session_id: String,
+    pub tool: String,
+    pub cwd: String,
+    pub model: String,
+    pub usage: Usage,
+}
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -423,26 +434,109 @@ impl Store {
 
     /// Returns (ts, tool, usage) records for daily aggregation in stats
     pub fn usage_rows(&self, since_ms: i64) -> Result<Vec<(i64, String, Usage)>> {
+        Ok(self
+            .usage_rows_range(since_ms, None)?
+            .into_iter()
+            .map(|r| (r.ts, r.tool, r.usage))
+            .collect())
+    }
+
+    /// Returns usage rows joined with session cwd/repoRoot and model within [since_ms, until_ms)
+    pub fn usage_rows_range(&self, since_ms: i64, until_ms: Option<i64>) -> Result<Vec<UsageRow>> {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(
-            "SELECT ts, tool, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
-                    cost_usd, credits FROM usage_log WHERE ts >= ?1 ORDER BY ts",
+            "SELECT u.ts, u.session_id, u.tool,
+                    COALESCE(NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), ''),
+                    COALESCE(json_extract(s.info, '$.model'), ''),
+                    u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens,
+                    u.cost_usd, u.credits
+             FROM usage_log u
+             LEFT JOIN sessions s ON s.id = u.session_id
+             WHERE u.ts >= ?1 AND (?2 IS NULL OR u.ts < ?2)
+             ORDER BY u.ts",
         )?;
-        let rows = st.query_map(params![since_ms], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                Usage {
-                    input_tokens: r.get::<_, i64>(2)? as u64,
-                    output_tokens: r.get::<_, i64>(3)? as u64,
-                    cache_read_tokens: r.get::<_, i64>(4)? as u64,
-                    cache_write_tokens: r.get::<_, i64>(5)? as u64,
-                    cost_usd: r.get(6)?,
-                    credits: r.get(7)?,
+        let rows = st.query_map(params![since_ms, until_ms], |r| {
+            Ok(UsageRow {
+                ts: r.get(0)?,
+                session_id: r.get(1)?,
+                tool: r.get(2)?,
+                cwd: r.get(3)?,
+                model: r.get(4)?,
+                usage: Usage {
+                    input_tokens: r.get::<_, i64>(5)? as u64,
+                    output_tokens: r.get::<_, i64>(6)? as u64,
+                    cache_read_tokens: r.get::<_, i64>(7)? as u64,
+                    cache_write_tokens: r.get::<_, i64>(8)? as u64,
+                    cost_usd: r.get(9)?,
+                    credits: r.get(10)?,
                 },
-            ))
+            })
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Map managed worktree directories (session cwd) to their parent repository root
+    pub fn worktree_roots(&self) -> Result<HashMap<String, String>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT json_extract(info, '$.cwd'), json_extract(info, '$.worktree.repoRoot')
+             FROM sessions
+             WHERE json_extract(info, '$.worktree.repoRoot') IS NOT NULL
+               AND json_extract(info, '$.worktree.repoRoot') != ''
+               AND json_extract(info, '$.cwd') IS NOT NULL
+               AND json_extract(info, '$.cwd') != ''",
+        )?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = HashMap::new();
+        for r in rows.flatten() {
+            out.insert(r.0, r.1);
+        }
+        Ok(out)
+    }
+
+    /// Count user_message + assistant_text events per session within [since_ms, until_ms)
+    pub fn message_counts_by_session(
+        &self,
+        since_ms: i64,
+        until_ms: Option<i64>,
+        session_ids: &[String],
+    ) -> Result<HashMap<String, u64>> {
+        let mut out = HashMap::new();
+        if session_ids.is_empty() {
+            return Ok(out);
+        }
+        let c = self.conn.lock().unwrap();
+        for chunk in session_ids.chunks(200) {
+            let placeholders = std::iter::repeat_n("?", chunk.len()).collect::<Vec<_>>().join(",");
+            let since_idx = chunk.len() + 1;
+            let until_idx = chunk.len() + 2;
+            let sql = format!(
+                "SELECT session_id, COUNT(*)
+                 FROM events
+                 WHERE session_id IN ({placeholders})
+                   AND ts >= ?{since_idx}
+                   AND (?{until_idx} IS NULL OR ts < ?{until_idx})
+                   AND json_extract(body, '$.kind') IN ('user_message', 'assistant_text')
+                 GROUP BY session_id"
+            );
+            let mut st = c.prepare(&sql)?;
+            let mut bind_vals: Vec<rusqlite::types::Value> = chunk
+                .iter()
+                .map(|s| rusqlite::types::Value::Text(s.clone()))
+                .collect();
+            bind_vals.push(rusqlite::types::Value::Integer(since_ms));
+            bind_vals.push(match until_ms {
+                Some(v) => rusqlite::types::Value::Integer(v),
+                None => rusqlite::types::Value::Null,
+            });
+            let rows = st.query_map(rusqlite::params_from_iter(bind_vals), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64))
+            })?;
+            for r in rows.flatten() {
+                out.insert(r.0, r.1);
+            }
+        }
+        Ok(out)
     }
 
     /// Inspect the latest rate-limit episode before any subsequent user turn, handoff, account switch, or clear.

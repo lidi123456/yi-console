@@ -15,6 +15,7 @@ import { useDrives } from './FilesView';
 import { Icon, ToolBadge } from './Icon';
 import { openImage } from './Lightbox';
 import { ModelMenu } from './ModelPicker';
+import { NewSessionStats } from './NewSessionStats';
 import { askText, openMenu, type MenuItem } from './Overlay';
 import { nextPerm, PermPicker } from './PermPicker';
 import { useWorktreeChoice } from './WorktreePicker';
@@ -294,6 +295,9 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [models, setModels] = useState<ModelOption[] | null>(null);
   const [permOpen, setPermOpen] = useState(false);
   const [drag, setDrag] = useState(false);
+  const [statsOpen, setStatsOpen] = useState(() =>
+    isMobile() ? lsGet<boolean>('ns-stats-open-mobile', false) : lsGet<boolean>('ns-stats-open', true),
+  );
   const ta = useRef<HTMLTextAreaElement>(null);
   const cmdInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -678,18 +682,35 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         ? tx('open')
         : tx('create');
   const canGo = !busy && !!cwd.trim() && !handoffBlocked && connected && (!bot || (aiTool && !!text.trim()));
+  const showStats = !bot && !ns.resumeId && !ns.handoff && aiTool && connectedHosts.length > 0;
+  const toggleStats = () => {
+    const next = !statsOpen;
+    setStatsOpen(next);
+    lsSet(isMobile() ? 'ns-stats-open-mobile' : 'ns-stats-open', next);
+  };
 
   return (
     <div className="page ns-page">
-      <div className="ns-center">
-        {wt.autoSelected && (
-          <div className="ns-wt-auto-hint" role="status">
-            <Icon name="git-branch" size={13} />
-            <span>{tx('worktreeAutoSelectedHint')}</span>
-          </div>
-        )}
-        <h2 className="ns-title">{title}</h2>
-        <div className="ns-chips">
+      <div className={`ns-center${showStats ? ' ns-with-stats' : ''}`}>
+        <div className="ns-hero">
+          {wt.autoSelected && (
+            <div className="ns-wt-auto-hint" role="status">
+              <Icon name="git-branch" size={13} />
+              <span>{tx('worktreeAutoSelectedHint')}</span>
+            </div>
+          )}
+          {showStats ? (
+            <button type="button" className="ns-title ns-title-toggle" aria-expanded={statsOpen} onClick={toggleStats}>
+              <Icon name={statsOpen ? 'up' : 'down'} size={14} />
+              <span>{title}</span>
+            </button>
+          ) : (
+            <h2 className="ns-title">{title}</h2>
+          )}
+          {showStats && <NewSessionStats hosts={connectedHosts} currentHostId={hostId} collapsed={!statsOpen} />}
+        </div>
+        <div className="ns-bottom">
+          <div className="ns-chips">
           <button
             type="button"
             className="ns-chip"
@@ -1007,6 +1028,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         )}
         {handoffBlocked && tools.length > 0 && <p className="muted small ns-note">{tx('noOtherToolIsInstalled')}</p>}
         {bot && <p className="muted small ns-note ns-bot-note">{tb('newBotNote')}</p>}
+        </div>
       </div>
       {picking && (
         <div className="modal-bg" onClick={() => setPicking(false)}>

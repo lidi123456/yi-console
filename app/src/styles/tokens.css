@@ -52,6 +52,12 @@
   --c-codebuddy: #6c4dff;
   --c-antigravity: #3186ff;
   --c-shell: #8a8f98;
+  --hm-0: #eef1f4;
+  --hm-1: #cde2ff;
+  --hm-2: #8bb8fa;
+  --hm-3: #3b82f6;
+  --hm-4: #1d4ed8;
+  --hm-out: rgba(31, 35, 40, 0.04);
   --shadow: 0 12px 32px rgba(31, 35, 40, 0.14), 0 0 0 1px rgba(31, 35, 40, 0.06);
   --panel-shadow: -1px -1px 0 0 rgba(31, 35, 40, 0.07), 0 0 4px 0 rgba(0, 0, 0, 0.07);
   --radius: 10px;
@@ -119,6 +125,12 @@
     --df-del-mark: #f85149;
     --df-diag: rgba(204, 204, 204, 0.2);
     --code-bg: #141414;
+    --hm-0: #25282e;
+    --hm-1: #1d3b66;
+    --hm-2: #25579c;
+    --hm-3: #2d72d2;
+    --hm-4: #4493f8;
+    --hm-out: rgba(255, 255, 255, 0.03);
     --shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.07);
     --sb-thumb: rgba(255, 255, 255, 0.16);
     --sb-thumb-hover: rgba(255, 255, 255, 0.28);
@@ -173,6 +185,12 @@
   --df-del-mark: #f85149;
   --df-diag: rgba(204, 204, 204, 0.2);
   --code-bg: #141414;
+  --hm-0: #25282e;
+  --hm-1: #1d3b66;
+  --hm-2: #25579c;
+  --hm-3: #2d72d2;
+  --hm-4: #4493f8;
+  --hm-out: rgba(255, 255, 255, 0.03);
   --shadow: 0 12px 32px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.07);
   --sb-thumb: rgba(255, 255, 255, 0.16);
   --sb-thumb-hover: rgba(255, 255, 255, 0.28);
