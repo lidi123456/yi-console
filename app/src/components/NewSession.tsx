@@ -9,6 +9,7 @@ import { botCall, unmapHost } from '../bots';
 import { localHost } from './BotsSection';
 import { openAccountManager } from './AccountManagerModal';
 import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
+import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
 import { type Attached, FILE_MAX, IMAGE_TYPES, localPaths, readImage, refOf, uploadChunked } from './Composer';
 import { useDrives } from './FilesView';
@@ -231,21 +232,24 @@ export function rememberDir(hostId: string, dir: string) {
   lsSet(RECENT_KEY, all);
 }
 
+function toolContext(ns: NewSessionParams): NewSessionToolContext {
+  return {
+    resumeId: ns.resumeId,
+    resumeTool: ns.tool as ToolKind | undefined,
+    handoffFrom: ns.handoff?.from,
+    handoffAvoid: ns.handoff?.avoid,
+    isBot: !!ns.bot,
+  };
+}
+
 /** The tool selected when the page opens */
 function initialTool(ns: NewSessionParams): ToolKind {
-  // Continue with another tool: default to the last tool used; if that's the original tool, pick the other of claude / codex first (switched below if not installed)
-  const last = lsGet<ToolKind>('last-tool', 'claude');
-  const from = ns.handoff?.from;
-  let pick = (ns.tool as ToolKind) ?? (from && (last === from || last === 'shell' || last === 'files') ? (from === 'claude' ? 'codex' : 'claude') : last);
-  const avoid = ns.handoff?.avoid ?? [];
-  if (ns.handoff && avoid.includes(pick)) {
-    // Waiting for its own limit to reset: the first installed tool that isn't, if any
-    const alt = hostStatus(ns.hostId).hello?.tools.find(
-      (t) => t.available && t.kind !== from && t.kind !== 'shell' && t.kind !== 'files' && !avoid.includes(t.kind),
-    );
-    if (alt) pick = alt.kind;
-  }
-  return pick;
+  return resolveInitialTool({
+    explicitTool: ns.tool as ToolKind | undefined,
+    lastTool: lsGet<ToolKind>('last-tool', 'claude'),
+    tools: hostStatus(ns.hostId).hello?.tools,
+    ctx: toolContext(ns),
+  });
 }
 
 /** A file added to the first message: images are sent with it in chat mode, everything else is uploaded after the session exists */
@@ -311,13 +315,20 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   // A new Bot: the first message is its role; it runs in chat mode on a host its desktop app reaches
   const bot = ns.bot;
   const connectedHosts = hosts.filter((h) => h.status.status === 'connected' && (!bot || unmapHost(bot.src, h.config.id) !== null));
+  const ctx = useMemo(() => toolContext(ns), [ns]);
+  const visibleTools = useMemo(() => selectableTools(tools, ctx), [tools, ctx]);
+  const noUsableTool = !ns.resumeId && tools.length > 0 && visibleTools.length === 0;
+  const toolReady = !!ns.resumeId || (tools.length > 0 && visibleTools.some((t) => t.kind === tool));
   // Terminal and Files sessions don't talk to an AI tool: no UI choice, permission mode, model or first message
-  const aiTool = tool !== 'shell' && tool !== 'files';
-  const effectiveMode: SessionMode = tool === 'shell' ? 'terminal' : tool === 'files' ? 'structured' : bot ? 'structured' : mode;
-  // Continue with another tool: the selection must be an installed tool other than the original (if only the original is installed, it stays on a greyed-out chip)
-  const handoffBlocked = !!ns.handoff && (tool === ns.handoff.from || !aiTool || !tools.some((t) => t.kind === tool && t.available));
+  const aiTool = !noUsableTool && isAiTool(tool);
+  const isFilesMode = !noUsableTool && !bot && !ns.handoff && tool === 'files';
+  const isShellMode = !noUsableTool && !bot && !ns.handoff && tool === 'shell';
+  const effectiveMode: SessionMode = isShellMode ? 'terminal' : isFilesMode ? 'structured' : bot ? 'structured' : mode;
+  // Continue with another tool / Bot: require a selectable installed AI tool
+  const handoffBlocked = !!ns.handoff && !toolReady;
+  const botBlocked = !!bot && noUsableTool;
   // Continuing a history session keeps it as it was: no first message
-  const hasInput = tool !== 'files' && !ns.resumeId;
+  const hasInput = !isFilesMode && !ns.resumeId;
   const canAttach = hasInput && aiTool && !bot;
 
   // Fit the textarea to its wrapped content (up to 320 px for hand-off / Bot, 240 px otherwise)
@@ -345,7 +356,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   useEffect(() => {
     setAccountSummary(null);
     setAccountId('');
-    if (!hostId || !connected || bot || !supportsAccountsTool(tool)) return;
+    if (!hostId || !connected || bot || !toolReady || !supportsAccountsTool(tool)) return;
     let alive = true;
     const loadAccs = () => {
       rpc<{ tools: ToolAccountsSummary[] }>(hostId, 'tools.accounts.list', { tool, checkNative: false })
@@ -368,14 +379,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       alive = false;
       off();
     };
-  }, [hostId, tool, connected, bot]);
+  }, [hostId, tool, connected, bot, toolReady]);
 
   // The tool's available models on the chosen account: returned directly if yi-agentd has them saved, otherwise it
   // starts the tool once to ask (a few seconds)
   const modelAccount = !bot && accountId ? accountId : undefined;
   useEffect(() => {
     setModels(null);
-    if (!hostId || !aiTool || !connected) return;
+    if (!hostId || !aiTool || !connected || !toolReady) return;
     let alive = true;
     rpc<ModelOption[]>(hostId, 'tools.models', { tool, accountId: modelAccount })
       .then((m) => alive && setModels(m))
@@ -383,13 +394,13 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     return () => {
       alive = false;
     };
-  }, [hostId, tool, aiTool, connected, modelAccount]);
+  }, [hostId, tool, aiTool, connected, toolReady, modelAccount]);
 
   // Cursor model parameters: cached by the host, else read from Cursor once (a few seconds). The directory only helps
   // Cursor start, so changing it doesn't ask again
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
-  const cursorModel = tool === 'cursor' && connected && mode === 'structured' ? model : '';
+  const cursorModel = tool === 'cursor' && connected && toolReady && mode === 'structured' ? model : '';
   useEffect(() => {
     setCfgOptions(null);
     if (!hostId || !cursorModel) return;
@@ -425,14 +436,11 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     setConfig(p.config ?? {});
   }, [ns, tool]);
 
-  // The default tool (last used, or claude) isn't installed on this host: pick the first installed one instead of leaving a greyed-out chip selected
+  // Keep the selected tool aligned with installed and mode-allowed tools (defaulting to Files when no AI tool is installed)
   useEffect(() => {
-    if (ns.resumeId || !tools.length) return;
-    const usable = (k: ToolKind) => (!ns.handoff && !ns.bot) || (k !== ns.handoff?.from && k !== 'shell' && k !== 'files');
-    if (usable(tool) && tools.some((t) => t.kind === tool && t.available)) return;
-    const first = tools.find((t) => t.available && usable(t.kind));
-    if (first) setTool(first.kind);
-  }, [ns, hostId, tools, tool]);
+    const next = reconcileSelectedTool(tool, tools, ctx);
+    if (next !== tool) setTool(next);
+  }, [ctx, hostId, tools, tool]);
 
   useEffect(() => {
     if (isMobile()) return;
@@ -465,7 +473,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     return [...new Set([...recentDirs(hostId), ...fromSessions])].slice(0, DIR_MENU_MAX);
   }, [hostId, hostSessions]);
 
-  const wtEnabled = connected && aiTool && !bot && !ns.resumeId && effectiveMode === 'structured';
+  const wtEnabled = connected && aiTool && toolReady && !bot && !ns.resumeId && effectiveMode === 'structured';
   const wt = useWorktreeChoice({
     hostId,
     connected,
@@ -528,7 +536,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const createBot = async (src: string) => {
     const role = text.trim();
     const target = unmapHost(src, hostId);
-    if (busy || !role || !cwd.trim() || !connected || !aiTool || !target) return;
+    if (busy || !role || !cwd.trim() || !connected || !aiTool || !toolReady || !target) return;
     setBusy(true);
     try {
       const r = await botCall<{ botId: string; host: string; sessionId: string }>(
@@ -551,7 +559,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
 
   const create = async () => {
     if (bot) return createBot(bot.src);
-    if (busy || !cwd.trim() || handoffBlocked || !connected) return;
+    if (busy || !cwd.trim() || handoffBlocked || !toolReady || !connected) return;
     setBusy(true);
     const chat = aiTool && effectiveMode === 'structured';
     const prompt = hasInput && aiTool ? text.trim() : '';
@@ -580,7 +588,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         model: aiTool ? model || undefined : undefined,
         effort: aiTool ? sendEffort || undefined : undefined,
         modelConfig: cursorModel ? pickConfig(cfgOptions, config) : undefined,
-        command: tool === 'shell' ? text.trim() || undefined : undefined,
+        command: isShellMode ? text.trim() || undefined : undefined,
         resumeId: ns.resumeId,
         handoffFrom: ns.handoff?.fromId,
         title: ns.title,
@@ -637,14 +645,9 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     }
   };
 
-  const toolDisabled = (k: ToolKind, available: boolean) =>
-    !available ||
-    (!!ns.resumeId && k !== ns.tool) ||
-    (!!ns.handoff && (k === ns.handoff.from || k === 'shell' || k === 'files')) ||
-    (!!bot && (k === 'shell' || k === 'files'));
   const hostLocked = !!ns.resumeId || !!ns.handoff || connectedHosts.length < 2;
   const toolLocked = !!ns.resumeId;
-  const curTool = tools.find((t) => t.kind === tool);
+  const curTool = noUsableTool ? undefined : tools.find((t) => t.kind === tool);
 
   const title = bot
     ? tb('newBotTitle')
@@ -652,16 +655,16 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     ? tx('resumeSession')
     : ns.handoff
       ? tx('continueInAnotherTool')
-      : tool === 'shell'
+      : isShellMode
         ? tx('titleShell')
-        : tool === 'files'
+        : isFilesMode
           ? tx('titleFiles')
           : tx('whatShouldItDo');
   const placeholder = !connected
     ? tx('hostNotConnected')
     : bot
       ? tb('newBotPlaceholder')
-      : tool === 'shell'
+      : isShellMode
       ? tx('commandLeaveEmptyForDefault')
       : effectiveMode === 'terminal'
         ? tx('firstMessageTerminal')
@@ -673,15 +676,15 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       ? tx('creating')
       : tb('createBot')
     : busy
-    ? aiTool || tool === 'shell'
+    ? aiTool || isShellMode
       ? tx('starting')
       : tx('creating')
     : ns.resumeId
       ? tx('resume')
-      : tool === 'files' || tool === 'shell'
+      : isFilesMode || isShellMode
         ? tx('open')
         : tx('create');
-  const canGo = !busy && !!cwd.trim() && !handoffBlocked && connected && (!bot || (aiTool && !!text.trim()));
+  const canGo = !busy && !!cwd.trim() && !handoffBlocked && !botBlocked && toolReady && connected && (!bot || (aiTool && !!text.trim()));
   const showStats = !bot && !ns.resumeId && !ns.handoff && aiTool && connectedHosts.length > 0;
   const toggleStats = () => {
     const next = !statsOpen;
@@ -772,14 +775,13 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             type="button"
             className="ns-chip"
             disabled={toolLocked}
-            title={curTool?.version ?? curTool?.path ?? tx('tool')}
+            title={noUsableTool ? tx('noAvailableTool') : (curTool?.version ?? curTool?.path ?? tx('tool'))}
             onClick={(e) =>
               menuUnder(e, [
-                ...tools.map((t) => ({
-                  label: t.available ? TOOL_LABEL[t.kind] : tx('toolNotInstalled', { tool: TOOL_LABEL[t.kind] }),
+                ...visibleTools.map((t) => ({
+                  label: TOOL_LABEL[t.kind],
                   tool: t.kind,
                   active: t.kind === tool,
-                  disabled: toolDisabled(t.kind, t.available),
                   run: () => setTool(t.kind),
                 })),
                 '-',
@@ -787,8 +789,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               ])
             }
           >
-            <ToolBadge tool={tool} size={14} />
-            <span className="truncate">{TOOL_LABEL[tool]}</span>
+            {noUsableTool ? <Icon name="alert" size={14} /> : <ToolBadge tool={tool} size={14} />}
+            <span className="truncate">{noUsableTool ? tx('noAvailableTool') : TOOL_LABEL[tool]}</span>
             {detecting && <span className="spinner mini" />}
             {!toolLocked && <Icon name="down" size={11} />}
           </button>
@@ -839,13 +841,13 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               <Icon name="down" size={11} />
             </button>
           )}
-          {tool === 'files' && (
+          {isFilesMode && (
             <button type="button" className="btn primary ns-open" disabled={!canGo} onClick={create}>
               {goLabel}
             </button>
           )}
         </div>
-        {tool === 'files' ? null : tool === 'shell' ? (
+        {isFilesMode ? null : isShellMode ? (
           // A command is one line: a prompt, the command and an Open button
           <div className="composer ns-composer ns-shell">
             <span className="ns-prompt mono" aria-hidden="true">
@@ -1026,7 +1028,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             </div>
           </div>
         )}
-        {handoffBlocked && tools.length > 0 && <p className="muted small ns-note">{tx('noOtherToolIsInstalled')}</p>}
+        {!!ns.handoff && noUsableTool && <p className="muted small ns-note">{tx('noOtherToolIsInstalled')}</p>}
+        {botBlocked && <p className="muted small ns-note">{tx('noAiToolIsInstalled')}</p>}
         {bot && <p className="muted small ns-note ns-bot-note">{tb('newBotNote')}</p>}
         </div>
       </div>
