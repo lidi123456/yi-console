@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from 'react';
 import { getT, useLang } from '../i18n';
+import { fmtAt, fmtLeft, limitName, limitResumeAt } from '../limit';
 import { findSideChatParent, markSeen, needsAttention, projKey, relPath, unseenTurn, useNow, useSeenVersion } from '../overview';
 import { permLabel } from '../perm';
 import { sideChatTitle } from '../sideChat';
@@ -116,6 +117,14 @@ async function interrupted(x: Item, action: 'continue' | 'dismiss') {
   }
 }
 
+async function autoResumeAct(x: Item, action: 'restore' | 'dismiss') {
+  try {
+    await rpc(x.hostId, 'session.autoResume', { sessionId: x.s.id, action });
+  } catch (e) {
+    errorToast(e);
+  }
+}
+
 /** Card shell: the whole card opens the session; buttons inside stop the click */
 function Card({ x, edge, children, multi }: { x: Item; edge: string; children: React.ReactNode; multi: boolean }) {
   const s = x.s;
@@ -174,7 +183,26 @@ const stop = (e: React.SyntheticEvent) => e.stopPropagation();
 const AttnCard = memo(function AttnCard({ x, multi }: { x: Item; multi: boolean }) {
   const s = x.s;
   const p = s.pending;
-  const err = s.status === 'error' && !s.pendingPermissions && !s.restartInterrupted;
+  const paused = !s.pendingPermissions && !s.restartInterrupted ? s.autoResumePaused : undefined;
+  const err = s.status === 'error' && !s.pendingPermissions && !s.restartInterrupted && !paused;
+  const pausedNow = useNow(10_000, !!paused);
+  const pausedResumeAt = paused ? limitResumeAt(paused.resetsAt) : null;
+  const pausedReady = pausedResumeAt != null && pausedNow >= pausedResumeAt;
+  const pausedSub = paused
+    ? [
+        limitName(paused.limit),
+        paused.resetsAt != null
+          ? pausedReady
+            ? t('pausedShouldBeReady', { v: fmtAt(paused.resetsAt) })
+            : t('pausedResetsAtIn', {
+                v: fmtAt(paused.resetsAt),
+                v2: fmtLeft((pausedNow < paused.resetsAt ? paused.resetsAt : pausedResumeAt!) - pausedNow),
+              })
+          : '',
+      ]
+        .filter(Boolean)
+        .join(' · ')
+    : '';
   const allow = p?.options?.find((o) => o.kind === 'allow_once') ?? p?.options?.find((o) => o.kind.startsWith('allow'));
   const reject = p?.options?.find((o) => o.kind === 'reject_once') ?? p?.options?.find((o) => o.kind.startsWith('reject'));
   // Answer from the card only when this is the only request, a plain approval, and not a read-only AI review side chat
@@ -198,6 +226,15 @@ const AttnCard = memo(function AttnCard({ x, multi }: { x: Item; multi: boolean 
         </div>
       )}
       {s.restartInterrupted && !s.pendingPermissions && <div className="ov-tags"><span className="ov-chip warn">{t('cutOffByRestart')}</span></div>}
+      {paused && (
+        <>
+          <div className="ov-tags">
+            <span className="ov-chip warn">{t('autoResumePaused')}</span>
+            <span className="ov-chip">{t('consecutiveLimitHits', { n: paused.hits })}</span>
+          </div>
+          {pausedSub && <div className="ov-limit-sub">{pausedSub}</div>}
+        </>
+      )}
       {err && <div className="ov-tags"><span className="ov-chip err">{t('exitedWithError')}</span></div>}
       <div className="ov-acts" onClick={stop}>
         {inline ? (
@@ -223,6 +260,15 @@ const AttnCard = memo(function AttnCard({ x, multi }: { x: Item; multi: boolean 
             </button>
             <button className="btn small primary" onClick={() => interrupted(x, 'continue')}>
               {t('continueTurn')}
+            </button>
+          </>
+        ) : paused ? (
+          <>
+            <button className="btn small" onClick={() => autoResumeAct(x, 'dismiss')}>
+              {t('dismiss')}
+            </button>
+            <button className="btn small primary" onClick={() => autoResumeAct(x, 'restore')}>
+              {pausedReady ? t('restoreAndContinue') : t('restoreAutoResume')}
             </button>
           </>
         ) : (
@@ -502,7 +548,7 @@ export function Home() {
   const now = useNow(cols.run.length ? 30_000 : 300_000);
   const connected = hosts.filter((h) => h.status.status === 'connected');
   const multi = hosts.length > 1;
-  const limited = all.some((x) => x.s.autoResume || (x.s.limitHits ?? 0) > 0);
+  const limited = all.some((x) => x.s.autoResume || x.s.autoResumePaused || (x.s.limitHits ?? 0) > 0);
   const shownTab = tab ?? COLS.find((c) => cols[c].length > 0) ?? 'attn';
   const filterName = useMemo(() => {
     if (!filter) return '';

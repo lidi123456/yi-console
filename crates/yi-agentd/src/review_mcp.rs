@@ -832,6 +832,7 @@ mod tests {
             side_chat: true,
             synced_users: None,
             auto_resume: None,
+            auto_resume_paused: None,
             limit_hits: 0,
             computer_use: false,
             browser_use: false,

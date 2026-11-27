@@ -18,6 +18,7 @@ import { TOOL_LABEL, type QuestionAnswer, type SessionInfo, type ToolKind } from
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { Composer, startReeditToComposer } from './Composer';
 import { Icon, ToolBadge } from './Icon';
+import { LimitDock } from './LimitDock';
 import { askConfirm, askText } from './Overlay';
 import { deleteReviewMeta, getReviewMeta, ReviewSidePane } from './ReviewTab';
 import { StatusLine } from './StatusLine';
@@ -586,6 +587,7 @@ function RegularSideChatPane({
       )}
 
       <div className="composer-wrap wp-side-composer">
+        <LimitDock hostId={hostId} info={info} connected={connected} />
         <Composer
           hostId={hostId}
           info={info}

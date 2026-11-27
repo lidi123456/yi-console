@@ -14,5 +14,19 @@
   "switchBackupAccountTitle": "在当前会话原地切换到其他账号或 API Key，并立即继续",
   "switchedBackupAccount": "已将当前会话切换至「{{label}}」",
   "switchedBackupAccountContinuing": "已切换至「{{label}}」，正在继续",
-  "manageAccounts": "管理账号…"
+  "manageAccounts": "管理账号…",
+  "pausedTitle": "连续 {{n}} 次触发额度上限，已暂停自动续跑",
+  "pausedTitleNamed": "连续 {{n}} 次触发额度上限（{{name}}），已暂停自动续跑",
+  "pausedResetsIn": "预计 {{v}} 恢复 · 还有 {{v2}}",
+  "pausedResetsSoon": "即将恢复 · 还有 {{v}}",
+  "pausedShouldBeReady": "原定 {{v}} 恢复，额度应已可用",
+  "pausedUnknownReset": "可重新开启自动续跑并查询恢复时间",
+  "restoreAutoResume": "恢复自动续跑",
+  "restoreShort": "恢复续跑",
+  "restoreAndContinue": "恢复续跑并继续",
+  "restoreAndContinueShort": "恢复并继续",
+  "restoreAutoResumeTitle": "重置连续触限计数，并重新等待额度恢复后自动继续",
+  "restoreAndContinueTitle": "重置连续触限计数并立即发送“继续”，后续触限将继续自动续跑",
+  "dismiss": "忽略",
+  "autoResumeRestored": "已恢复自动续跑"
 }

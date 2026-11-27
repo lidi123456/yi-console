@@ -1219,6 +1219,7 @@ impl Hub {
             side_chat,
             synced_users: None,
             auto_resume: None,
+            auto_resume_paused: None,
             limit_hits: 0,
             computer_use: p.computer_use,
             browser_use: p.browser_use,
@@ -1336,6 +1337,7 @@ impl Hub {
     /// to the new session (held there, since its first turn only reports back), and it records where the work went
     fn hand_over(self: &Arc<Self>, from: &str, frt: &Arc<SessionRt>, to: &SessionInfo) {
         self.cancel_resume(from, "handoff");
+        self.clear_auto_resume_paused(from);
         let items: Vec<Queued> = frt.queue.lock().unwrap().drain(..).collect();
         self.sync_queue(frt);
         if let (false, Ok(rt)) = (items.is_empty(), self.get(&to.id)) {
@@ -1755,6 +1757,7 @@ impl Hub {
                     i.restart_interrupted = false;
                     i.background_tasks.clear();
                     i.auto_resume = None;
+                    i.auto_resume_paused = None;
                     i.limit_hits = 0;
                     i.pending = None;
                     i.turn = None;
@@ -1865,6 +1868,7 @@ impl Hub {
         self.revoke_desktop(id);
         // Automatic continue only works in chat mode
         self.cancel_resume(id, "mode");
+        self.clear_auto_resume_paused(id);
         // Codex / Cursor / Kiro in the terminal that haven't recorded a tool session id yet: look it up in the tool history first
         self.guess_terminal_session(id).await;
         // End the current process. Invalidate the generation first so the old process's exit status and code aren't recorded on the session
@@ -2577,6 +2581,9 @@ impl Hub {
         }
         if p.get("uiLang").is_none() {
             new.ui_lang = old.ui_lang.clone();
+        }
+        if p.get("autoResumeMaxHits").is_none() {
+            new.auto_resume_max_hits = old.auto_resume_max_hits;
         }
         new.memory.write_policy = new.memory.normalized_policy().into();
         crate::mcp::keep_secrets(&mut new, &old)?;

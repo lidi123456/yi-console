@@ -117,5 +117,11 @@
   "viewBots": "Bots",
   "sideChatBadge": "Side",
   "reviewBadge": "AI Review",
-  "reviewTagShort": "Review"
+  "reviewTagShort": "Review",
+  "autoResumePaused": "Auto-continue paused",
+  "consecutiveLimitHits": "{{n}} limit hits",
+  "restoreAutoResume": "Restore auto-continue",
+  "restoreAndContinue": "Restore & continue",
+  "pausedResetsAtIn": "Resets around {{v}} (in {{v2}})",
+  "pausedShouldBeReady": "Reset at {{v}} passed, quota should be ready"
 }

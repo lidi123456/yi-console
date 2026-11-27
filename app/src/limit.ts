@@ -6,6 +6,12 @@ import { clock } from './util';
 
 const t = getT('limit');
 
+export const AUTO_RESUME_DELAY_MS = 60_000;
+
+export function limitResumeAt(resetsAt?: number | null): number | null {
+  return resetsAt != null ? resetsAt + AUTO_RESUME_DELAY_MS : null;
+}
+
 export type LimitEvent = HubEvent & { kind: 'rate_limit' };
 
 /** five_hour / seven_day / … as reported by the tool */
@@ -59,7 +65,9 @@ export function limitOutcome(e: LimitEvent, live: boolean): string {
     case 'hit':
       return live ? t('lookingUpWhenItResets') : '';
     case 'scheduled':
-      return e.resumeAt ? t('willContinueAutomaticallyAt', { v: fmtAt(e.resumeAt) }) : '';
+      return e.resumeAt
+        ? t(e.reason === 'restored' ? 'restoredWillContinueAt' : 'willContinueAutomaticallyAt', { v: fmtAt(e.resumeAt) })
+        : '';
     case 'skipped':
       switch (e.reason) {
         case 'off':
@@ -74,7 +82,11 @@ export function limitOutcome(e: LimitEvent, live: boolean): string {
           return t('wonTContinueAutomatically');
       }
     case 'resumed':
-      return e.reason === 'now' ? t('continuedNowByHand') : t('limitResetSentContinueAutomatically');
+      return e.reason === 'restored'
+        ? t('restoredAndContinuedNow')
+        : e.reason === 'now'
+          ? t('continuedNowByHand')
+          : t('limitResetSentContinueAutomatically');
     case 'cancelled':
       switch (e.reason) {
         case 'user':

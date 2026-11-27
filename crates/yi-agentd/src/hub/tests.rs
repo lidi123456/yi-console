@@ -636,6 +636,7 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         side_chat: false,
         synced_users: None,
         auto_resume: None,
+        auto_resume_paused: None,
         limit_hits: 0,
         computer_use: false,
         browser_use: false,
@@ -660,12 +661,14 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
 #[test]
 fn resume_decisions() {
     let now = 1_000_000_000;
-    assert_eq!(resume_decision(true, now + 5000, 1, now), Ok(now + 5000 + AUTO_RESUME_DELAY_MS));
+    assert_eq!(resume_decision(true, now + 5000, 1, MAX_AUTO_RESUMES, now), Ok(now + 5000 + AUTO_RESUME_DELAY_MS));
     // Reset time already passed: continue shortly
-    assert_eq!(resume_decision(true, now - 5000, 1, now), Ok(now + AUTO_RESUME_DELAY_MS));
-    assert_eq!(resume_decision(false, now + 5000, 1, now), Err("off"));
-    assert_eq!(resume_decision(true, now + AUTO_RESUME_HORIZON_MS + 1, 1, now), Err("far"));
-    assert_eq!(resume_decision(true, now + 5000, MAX_AUTO_RESUMES + 1, now), Err("repeated"));
+    assert_eq!(resume_decision(true, now - 5000, 1, MAX_AUTO_RESUMES, now), Ok(now + AUTO_RESUME_DELAY_MS));
+    assert_eq!(resume_decision(false, now + 5000, 1, MAX_AUTO_RESUMES, now), Err("off"));
+    assert_eq!(resume_decision(true, now + AUTO_RESUME_HORIZON_MS + 1, MAX_AUTO_RESUMES + 1, MAX_AUTO_RESUMES, now), Err("far"));
+    assert_eq!(resume_decision(true, now + 5000, MAX_AUTO_RESUMES + 1, MAX_AUTO_RESUMES, now), Err("repeated"));
+    // 0 means unlimited consecutive hits
+    assert_eq!(resume_decision(true, now + 5000, MAX_AUTO_RESUMES + 50, 0, now), Ok(now + 5000 + AUTO_RESUME_DELAY_MS));
 }
 
 #[test]
@@ -2406,6 +2409,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         side_chat: false,
         synced_users: None,
         auto_resume: None,
+        auto_resume_paused: None,
         limit_hits: 0,
         computer_use: false,
         browser_use: false,
@@ -3822,4 +3826,226 @@ fn on_account_updated_releases_proc_lock_before_persisting_info() {
         assert_eq!(hub.get(&sid).unwrap().info.lock().unwrap().status, SessionStatus::Exited);
         assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Kill)));
     }
+}
+
+#[tokio::test]
+async fn auto_resume_paused_restore_and_dismiss_flow() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let mut rx = live(&hub, "s-pause", SessionMode::Structured, SessionStatus::Running, 0);
+    let em = Emitter { hub: hub.clone(), sid: "s-pause".into(), gen: 0 };
+
+    // Exceed MAX_AUTO_RESUMES: pauses and persists auto_resume_paused
+    let resets_future = now_ms() + 3_600_000;
+    for _ in 0..=MAX_AUTO_RESUMES {
+        em.event(crate::adapters::limit_hit(Some(resets_future), Some("five_hour".into())));
+        em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    }
+    let paused_info = hub.info("s-pause").unwrap();
+    assert!(paused_info.auto_resume.is_none());
+    assert_eq!(paused_info.limit_hits, MAX_AUTO_RESUMES + 1);
+    assert_eq!(
+        paused_info.auto_resume_paused,
+        Some(yi_proto::AutoResumePaused {
+            resets_at: Some(resets_future),
+            limit: Some("five_hour".into()),
+            reason: "repeated".into(),
+            hits: MAX_AUTO_RESUMES + 1,
+        })
+    );
+    let loaded = hub.store.load_sessions().unwrap();
+    assert_eq!(
+        loaded.iter().find(|x| x.id == "s-pause").unwrap().auto_resume_paused,
+        paused_info.auto_resume_paused
+    );
+
+    // Restore while reset is still in the future: resets limit_hits and re-arms countdown
+    hub.auto_resume_action("s-pause", "restore").unwrap();
+    let restored = hub.info("s-pause").unwrap();
+    assert_eq!(restored.limit_hits, 0);
+    assert!(restored.auto_resume_paused.is_none());
+    assert_eq!(restored.auto_resume.as_ref().map(|a| a.at), Some(resets_future + AUTO_RESUME_DELAY_MS));
+    assert_eq!(limit_phases(&hub, "s-pause").last().map(String::as_str), Some("scheduled:restored"));
+
+    // Trip again with the 4th hit already past the reset window -> restore sends continue immediately
+    hub.cancel_resume("s-pause", "user");
+    for _ in 0..MAX_AUTO_RESUMES {
+        em.event(crate::adapters::limit_hit(Some(resets_future), None));
+        em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    }
+    let resets_past = now_ms() - AUTO_RESUME_DELAY_MS - 10_000;
+    em.event(crate::adapters::limit_hit(Some(resets_past), Some("five_hour".into())));
+    em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    assert!(hub.info("s-pause").unwrap().auto_resume_paused.is_some());
+
+    hub.auto_resume_action("s-pause", "restore").unwrap();
+    let sent_now = hub.info("s-pause").unwrap();
+    assert_eq!(sent_now.limit_hits, 0);
+    assert!(sent_now.auto_resume.is_none());
+    assert!(sent_now.auto_resume_paused.is_none());
+    assert_eq!(limit_phases(&hub, "s-pause").last().map(String::as_str), Some("resumed:restored"));
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == CONTINUE_EN));
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    // Dismiss hides the banner, while timeline restore still recovers via the store's rate-limit history
+    for _ in 0..=MAX_AUTO_RESUMES {
+        em.event(crate::adapters::limit_hit(Some(resets_future), Some("seven_day".into())));
+        em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    }
+    assert!(hub.info("s-pause").unwrap().auto_resume_paused.is_some());
+    hub.auto_resume_action("s-pause", "dismiss").unwrap();
+    let dismissed = hub.info("s-pause").unwrap();
+    assert!(dismissed.auto_resume_paused.is_none());
+    assert_eq!(dismissed.limit_hits, MAX_AUTO_RESUMES + 1);
+
+    hub.auto_resume_action("s-pause", "restore").unwrap();
+    let after_dismiss_restore = hub.info("s-pause").unwrap();
+    assert_eq!(after_dismiss_restore.limit_hits, 0);
+    assert_eq!(
+        after_dismiss_restore.auto_resume.as_ref().and_then(|a| a.limit.as_deref()),
+        Some("seven_day")
+    );
+
+    // "now" also works directly from the paused state
+    hub.cancel_resume("s-pause", "user");
+    for _ in 0..=MAX_AUTO_RESUMES {
+        em.event(crate::adapters::limit_hit(Some(resets_future), None));
+        em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    }
+    assert!(hub.info("s-pause").unwrap().auto_resume_paused.is_some());
+    hub.auto_resume_action("s-pause", "now").unwrap();
+    let after_now = hub.info("s-pause").unwrap();
+    assert_eq!(after_now.limit_hits, 0);
+    assert!(after_now.auto_resume_paused.is_none());
+    assert_eq!(limit_phases(&hub, "s-pause").last().map(String::as_str), Some("resumed:now"));
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == CONTINUE_EN));
+}
+
+#[tokio::test]
+async fn auto_resume_restore_after_user_cancel_and_manual_send_clears_tripped() {
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let mut rx = live(&hub, "s-cancel", SessionMode::Structured, SessionStatus::Running, 0);
+    let em = Emitter { hub: hub.clone(), sid: "s-cancel".into(), gen: 0 };
+
+    let resets = now_ms() + 3_600_000;
+    em.event(crate::adapters::limit_hit(Some(resets), Some("five_hour".into())));
+    em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    hub.auto_resume_action("s-cancel", "cancel").unwrap();
+    assert_eq!(limit_phases(&hub, "s-cancel").last().map(String::as_str), Some("cancelled:user"));
+    assert!(hub.info("s-cancel").unwrap().auto_resume.is_none());
+
+    // Restore after manual cancellation re-arms countdown
+    hub.auto_resume_action("s-cancel", "restore").unwrap();
+    assert!(hub.info("s-cancel").unwrap().auto_resume.is_some());
+    assert_eq!(limit_phases(&hub, "s-cancel").last().map(String::as_str), Some("scheduled:restored"));
+
+    // Sending a manual message after cancelling makes that earlier episode non-recoverable
+    hub.auto_resume_action("s-cancel", "cancel").unwrap();
+    hub.send("s-cancel", "carry on", vec![], false, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "carry on"));
+    assert!(hub.auto_resume_action("s-cancel", "restore").is_err());
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    // Once tripped past MAX_AUTO_RESUMES, a manual user message resets limit_hits so future hits auto-resume
+    for _ in 0..=MAX_AUTO_RESUMES {
+        em.event(crate::adapters::limit_hit(Some(resets), None));
+        em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    }
+    assert!(hub.info("s-cancel").unwrap().auto_resume_paused.is_some());
+    assert_eq!(hub.info("s-cancel").unwrap().limit_hits, MAX_AUTO_RESUMES + 1);
+
+    hub.send("s-cancel", "manual nudge", vec![], false, None).unwrap();
+    assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "manual nudge"));
+    let cleared = hub.info("s-cancel").unwrap();
+    assert!(cleared.auto_resume_paused.is_none());
+    assert_eq!(cleared.limit_hits, 0);
+
+    em.event(crate::adapters::limit_hit(Some(resets), None));
+    em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    assert!(hub.info("s-cancel").unwrap().auto_resume.is_some());
+}
+
+#[tokio::test]
+async fn auto_resume_max_hits_setting_and_account_switch_reset() {
+    let settings = DaemonSettings {
+        auto_resume_max_hits: Some(5),
+        ..Default::default()
+    };
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+    let _rx = live(&hub, "s-thresh", SessionMode::Structured, SessionStatus::Running, 0);
+    let em = Emitter { hub: hub.clone(), sid: "s-thresh".into(), gen: 0 };
+    let resets = now_ms() + 3_600_000;
+
+    // 5 hits schedule normally; 6th hit pauses
+    for i in 1..=5 {
+        em.event(crate::adapters::limit_hit(Some(resets), None));
+        em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+        let info = hub.info("s-thresh").unwrap();
+        assert_eq!(info.limit_hits, i);
+        assert!(info.auto_resume.is_some(), "hit {i} should still schedule");
+        assert!(info.auto_resume_paused.is_none());
+    }
+    em.event(crate::adapters::limit_hit(Some(resets), None));
+    em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    assert!(hub.info("s-thresh").unwrap().auto_resume.is_none());
+    assert_eq!(hub.info("s-thresh").unwrap().auto_resume_paused.as_ref().map(|p| p.hits), Some(6));
+
+    // Preserved when update_settings_with omits autoResumeMaxHits, and 0 disables repeated pause
+    let (old, new) = hub
+        .update_settings_with(json!({ "autoResume": true }), |_| Ok(()))
+        .unwrap();
+    assert_eq!(old.auto_resume_max_hits, Some(5));
+    assert_eq!(new.auto_resume_max_hits, Some(5));
+
+    hub.update_settings_with(json!({ "autoResume": true, "autoResumeMaxHits": 0 }), |_| Ok(()))
+        .unwrap();
+    em.event(crate::adapters::limit_hit(Some(resets), None));
+    em.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    assert!(hub.info("s-thresh").unwrap().auto_resume.is_some());
+    assert!(hub.info("s-thresh").unwrap().auto_resume_paused.is_none());
+
+    // Switching accounts clears auto_resume_paused and resets limit_hits
+    let (ahub, accounts, _tmp) = claude_key_hub();
+    let acc_a = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            tool: ToolKind::Claude,
+            id: None,
+            label: Some("Key A".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: Some(false),
+            priority: None,
+            api_config: Some(ApiKeyConfig { api_key: "sk-ant-a".into(), ..Default::default() }),
+            verified_identity: None,
+            activate: false,
+        })
+        .unwrap();
+    let acc_b = accounts
+        .save(crate::accounts::SaveAccountRequest {
+            tool: ToolKind::Claude,
+            id: None,
+            label: Some("Key B".into()),
+            auth_kind: Some(AccountAuthKind::ApiKey),
+            allow_auto_failover: Some(false),
+            priority: None,
+            api_config: Some(ApiKeyConfig { api_key: "sk-ant-b".into(), ..Default::default() }),
+            verified_identity: None,
+            activate: false,
+        })
+        .unwrap();
+    let _arx = live(&ahub, "s-acc", SessionMode::Structured, SessionStatus::Running, 0);
+    {
+        let rt = ahub.get("s-acc").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.account_id = Some(acc_a.id.clone());
+        i.account_label = Some(acc_a.label.clone());
+    }
+    let aem = Emitter { hub: ahub.clone(), sid: "s-acc".into(), gen: 0 };
+    for _ in 0..=MAX_AUTO_RESUMES {
+        aem.event(crate::adapters::limit_hit(Some(resets), None));
+        aem.event(EventBody::TurnEnd { stop_reason: Some("error".into()), model: None });
+    }
+    assert!(ahub.info("s-acc").unwrap().auto_resume_paused.is_some());
+    let switched = ahub.switch_session_account("s-acc", &acc_b.id, Some("manual"), false).unwrap();
+    assert!(switched.auto_resume_paused.is_none());
+    assert_eq!(switched.limit_hits, 0);
 }

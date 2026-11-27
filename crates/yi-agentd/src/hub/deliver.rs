@@ -56,6 +56,7 @@ impl Hub {
         }
         // The user carried on by hand: the automatic continue is no longer needed
         self.cancel_resume(id, "manual");
+        self.clear_auto_resume_paused_and_tripped(id);
         self.desktop.resume_if_paused(id);
         self.browsers.resume_if_paused(id);
         let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission);
@@ -169,6 +170,7 @@ impl Hub {
             }
         };
         self.cancel_resume(&id, "manual");
+        self.clear_auto_resume_paused_and_tripped(&id);
         let info = rt.info.lock().unwrap().clone();
         match self.deliver_with_reads_tracked(
             rt,
@@ -670,7 +672,11 @@ impl Hub {
             )
         };
         if !limited && !was_interrupted {
-            self.set_info(sid, gen, |i| std::mem::take(&mut i.limit_hits) > 0);
+            self.set_info(sid, gen, |i| {
+                let h = std::mem::take(&mut i.limit_hits) > 0;
+                let p = i.auto_resume_paused.take().is_some();
+                h || p
+            });
             rt.turn.lock().unwrap().failover_tried.clear();
             let (tool, aid) = {
                 let i = rt.info.lock().unwrap();

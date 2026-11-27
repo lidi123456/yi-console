@@ -111,6 +111,21 @@ export function SettingsView({ hostId }: { hostId: string }) {
             />
             {t('continueAfterUsageLimitsWhen')}
           </label>
+          <label className={s.autoResume === false ? 'muted' : undefined}>
+            {t('autoResumeMaxHits')}
+            <select
+              disabled={s.autoResume === false}
+              value={s.autoResumeMaxHits ?? 3}
+              onChange={(e) => setS({ ...s, autoResumeMaxHits: Number(e.target.value) })}
+            >
+              {[3, 5, 10, 0].map((n) => (
+                <option key={n} value={n}>
+                  {n === 0 ? t('unlimited') : t('autoResumeHitsCount', { n })}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="muted small">{t('autoResumeMaxHitsHint')}</p>
           <label>
             {t('worktreeRoot')}
             <input

@@ -159,7 +159,7 @@ export async function handoffSession(hostId: string, info: SessionInfo, opts: { 
     }
     // From a usage limit: don't default to a tool that is itself waiting for its limit to reset on this host
     const avoid = opts.limit
-      ? [...new Set((getState().sessions[hostId] ?? []).filter((s) => s.autoResume).map((s) => s.tool))]
+      ? [...new Set((getState().sessions[hostId] ?? []).filter((s) => s.autoResume || s.autoResumePaused).map((s) => s.tool))]
       : undefined;
     openNewSession({
       hostId,

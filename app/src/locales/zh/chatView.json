@@ -81,6 +81,8 @@
   "sendAnswer": "发送回答",
   "sendAMessageToStart": "发送一条消息开始",
   "jumpToBottom": "回到底部",
+  "restoreAutoResume": "恢复自动续跑",
+  "restoreAndContinue": "恢复续跑并继续",
   "continueInAnotherTool": "换工具继续",
   "handedOffTo": "已交给 {{tool}} 继续",
   "tookOverFrom": "从 {{tool}} 的会话接手",

@@ -490,6 +490,12 @@
   color: var(--unread);
 }
 
+.ov-limit-sub {
+  font-size: 12px;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
 .ov-ask {
   display: flex;
   flex-direction: column;

@@ -296,7 +296,10 @@ pub struct SessionInfo {
     /// The tool hit its usage limit; "continue" goes out automatically at `at` (chat mode, Claude / Codex). Persisted, so it survives daemon restarts
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<AutoResume>,
-    /// Usage limit hits in a row since the last turn that ended normally; past `MAX_AUTO_RESUMES` no more automatic continues
+    /// Automatic continue stopped automatically (e.g. repeated limit hits); user can restore or dismiss it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume_paused: Option<AutoResumePaused>,
+    /// Usage limit hits in a row since the last turn that ended normally; past the configured threshold no more automatic continues
     #[serde(default, skip_serializing_if = "is_zero")]
     pub limit_hits: u32,
     /// Optional desktop control; disabled again after daemon restart.
@@ -521,6 +524,23 @@ pub struct AutoResume {
     /// Which limit was hit (five_hour / seven_day / …), if the tool says
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<String>,
+}
+
+/// Persisted when automatic continue stops automatically (e.g. consecutive limit hits exceeded threshold),
+/// so the UI can show a recovery dock and restore auto-continue on demand.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoResumePaused {
+    /// When the tool says the limit resets (ms), if known
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<i64>,
+    /// Which limit was hit (five_hour / seven_day / …), if known
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
+    /// Why automatic continue paused (currently "repeated")
+    pub reason: String,
+    /// Consecutive usage limit hits recorded when paused
+    pub hits: u32,
 }
 
 /// Automatic continues in a row before giving up (the limit keeps coming back right after it resets)
@@ -1195,6 +1215,9 @@ pub struct DaemonSettings {
     /// After a usage limit, send "continue" automatically once it resets (chat mode, Claude / Codex); on if unset
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_resume: Option<bool>,
+    /// Consecutive usage limit hits before pausing automatic continue; `MAX_AUTO_RESUMES` (3) if unset, 0 means unlimited
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_resume_max_hits: Option<u32>,
     /// UI language last reported by a client (zh / en), used for the automatic continue message
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_lang: Option<String>,

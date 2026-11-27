@@ -21,7 +21,7 @@ import { imageMenu } from './ImageMenu';
 import { Icon } from './Icon';
 import { asyncAnswer, asyncAnswers, QuestionCard } from './QuestionCard';
 import { isPlanTool, PlanTracker, viewEntries, type PlanState } from '../plan';
-import { limitHead, limitOutcome, type LimitEvent } from '../limit';
+import { limitHead, limitOutcome, limitResumeAt, type LimitEvent } from '../limit';
 import {
   applyGatewayEvent,
   browserToolName,
@@ -1092,9 +1092,33 @@ const ktok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 
 
 /** Usage limit line in the timeline; the countdown and buttons live in `LimitDock` above the input box */
 function LimitNote({ it, live, hostId, info }: { it: Extract<Item, { k: 'limit' }>; live: boolean; hostId?: string; info?: SessionInfo }) {
+  useLang();
+  const connected = useStore((s) => !!hostId && s.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
+  const [busy, setBusy] = useState(false);
   const resets = it.last.resetsAt ?? it.hit?.resetsAt;
   const tail = limitOutcome(it.last, live);
   const ok = it.last.phase === 'resumed';
+  const isPausedRepeated = it.last.phase === 'skipped' && it.last.reason === 'repeated';
+  const isCancelledUser = it.last.phase === 'cancelled' && it.last.reason === 'user';
+  const watchTime = live && !!info && !info.autoResume && (isPausedRepeated || isCancelledUser);
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    if (!watchTime) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 10_000);
+    return () => clearInterval(timer);
+  }, [watchTime, resets]);
+  const busySession = info && (info.status === 'running' || info.status === 'starting' || info.status === 'waiting-permission');
+  const resumeAt = limitResumeAt(resets);
+  const alreadyReset = resumeAt != null && now >= resumeAt;
+  const canRestore =
+    live &&
+    !!hostId &&
+    !!info &&
+    !info.autoResume &&
+    !busySession &&
+    info.mode === 'structured' &&
+    (isPausedRepeated || (isCancelledUser && resumeAt != null && now < resumeAt));
   // The latest limit with no automatic continue pending (that one has the button in LimitDock): offer another tool.
   // Not after it was handed off already, or the user carried on in this session
   const settled =
@@ -1105,6 +1129,17 @@ function LimitNote({ it, live, hostId, info }: { it: Extract<Item, { k: 'limit' 
         it.last.reason === 'account_switched' ||
         it.last.reason === 'rate_limit_failover'));
   const offer = live && !settled && !!hostId && !!info && !info.autoResume && info.mode === 'structured';
+  const restore = async () => {
+    if (!hostId || !info) return;
+    setBusy(true);
+    try {
+      await rpc(hostId, 'session.autoResume', { sessionId: info.id, action: 'restore' });
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setBusy(false);
+    }
+  };
   return (
     <div className={`note limit-note ${ok ? 'note-muted' : 'limit-note-warn'}`}>
       <Icon name="clock" size={13} />
@@ -1112,6 +1147,11 @@ function LimitNote({ it, live, hostId, info }: { it: Extract<Item, { k: 'limit' 
         {limitHead(it.hit ?? it.last, resets)}
         {tail && (isEn() ? `; ${tail}` : `，${tail}`)}
       </span>
+      {canRestore && (
+        <button className="btn small" disabled={!connected || busy} onClick={restore}>
+          {isPausedRepeated && alreadyReset ? t('restoreAndContinue') : t('restoreAutoResume')}
+        </button>
+      )}
       {offer && (
         <button className="btn small" onClick={() => handoffSession(hostId!, info!, { limit: true })}>
           {t('continueInAnotherTool')}
@@ -2141,7 +2181,11 @@ export const ChatView = memo(function ChatView({
   }, [items, limit, modern]);
   // Only tools in the last turn (which has no turn end yet) can still be running
   const lastLimitKey = useMemo(() => {
-    for (let i = items.length - 1; i >= 0; i--) if (items[i].k === 'limit') return items[i].key;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const k = items[i].k;
+      if (k === 'limit') return items[i].key;
+      if (k === 'user' || k === 'handoff' || k === 'account_switched') return null;
+    }
     return null;
   }, [items]);
   const lastTurnEnd = useMemo(() => shown.map((x) => x.k).lastIndexOf('turn'), [shown]);

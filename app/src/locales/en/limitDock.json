@@ -14,5 +14,19 @@
   "switchBackupAccountTitle": "Switch this session in-place to another account or API Key and continue",
   "switchedBackupAccount": "Switched this session to \"{{label}}\"",
   "switchedBackupAccountContinuing": "Switched to \"{{label}}\", continuing",
-  "manageAccounts": "Manage Accounts…"
+  "manageAccounts": "Manage Accounts…",
+  "pausedTitle": "Hit usage limit {{n}} times in a row, auto-continue paused",
+  "pausedTitleNamed": "Hit usage limit {{n}} times in a row ({{name}}), auto-continue paused",
+  "pausedResetsIn": "resets around {{v}} · in {{v2}}",
+  "pausedResetsSoon": "resets shortly · in {{v}}",
+  "pausedShouldBeReady": "scheduled reset at {{v}} has passed, quota should be ready",
+  "pausedUnknownReset": "restore auto-continue to check reset time",
+  "restoreAutoResume": "Restore auto-continue",
+  "restoreShort": "Restore",
+  "restoreAndContinue": "Restore & continue",
+  "restoreAndContinueShort": "Resume",
+  "restoreAutoResumeTitle": "Reset the consecutive limit counter and resume waiting for quota reset",
+  "restoreAndContinueTitle": "Reset the limit counter and send \"continue\" now; future limits will auto-continue again",
+  "dismiss": "Dismiss",
+  "autoResumeRestored": "Auto-continue restored"
 }

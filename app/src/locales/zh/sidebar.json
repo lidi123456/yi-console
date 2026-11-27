@@ -71,5 +71,8 @@
   "sideChatTooltipLine": "旁路：{{title}}（{{status}}）",
   "reviewSideTooltipLine": "AI 审阅：{{title}}（{{status}}）",
   "sideChatWaitingLimit": "额度用尽，{{v}} 自动继续",
-  "sideChatRestartInterrupted": "重启中断"
+  "sideChatRestartInterrupted": "重启中断",
+  "autoResumePausedShort": "续跑暂停",
+  "autoResumePausedTooltip": "连续多次触发额度上限，自动续跑已暂停",
+  "sideChatAutoResumePaused": "自动续跑已暂停"
 }

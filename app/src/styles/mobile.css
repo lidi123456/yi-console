@@ -661,6 +661,7 @@
 /* Usage limit: timeline line and the countdown bar above the input box */
 .limit-note {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 6px;
@@ -694,6 +695,12 @@
   background: var(--warn-soft);
   color: var(--warn);
   font-size: 13px;
+}
+.limit-dock-paused {
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+}
+.limit-dock-dismiss {
+  padding: 0 7px;
 }
 .limit-dock > svg,
 .limit-dock .btn {

@@ -83,32 +83,91 @@ impl Hub {
         });
     }
 
+    fn auto_resume_max_hits(&self) -> u32 {
+        self.settings
+            .read()
+            .unwrap()
+            .auto_resume_max_hits
+            .unwrap_or(MAX_AUTO_RESUMES)
+    }
+
+    pub(super) fn clear_auto_resume_paused(&self, sid: &str) -> bool {
+        let Ok(rt) = self.get(sid) else {
+            return false;
+        };
+        self.persist_info_best_effort(&rt, |i| i.auto_resume_paused.take().is_some())
+            .is_some()
+    }
+
+    /// Clear any paused auto-resume banner and, if the session was paused or tripped past the threshold,
+    /// reset `limit_hits` so future quota hits can schedule auto-resume again.
+    pub(super) fn clear_auto_resume_paused_and_tripped(&self, sid: &str) {
+        let Ok(rt) = self.get(sid) else {
+            return;
+        };
+        let max_hits = self.auto_resume_max_hits();
+        self.persist_info_best_effort(&rt, |i| {
+            let had_paused = i.auto_resume_paused.take().is_some();
+            let tripped = max_hits > 0 && i.limit_hits > max_hits;
+            if (had_paused || tripped) && i.limit_hits > 0 {
+                i.limit_hits = 0;
+                return true;
+            }
+            had_paused
+        });
+    }
+
     /// Decide whether to continue automatically and arm the timer. `late`: decided after the turn already ended (via the probe),
     /// so if the user has carried on meanwhile, leave it alone
     fn plan_resume(self: &Arc<Self>, sid: &str, resets_at: i64, limit: Option<String>, late: bool) {
         let Ok(rt) = self.get(sid) else {
             return;
         };
-        let enabled = self.settings.read().unwrap().auto_resume.unwrap_or(true);
+        let (enabled, max_hits) = {
+            let s = self.settings.read().unwrap();
+            (
+                s.auto_resume.unwrap_or(true),
+                s.auto_resume_max_hits.unwrap_or(MAX_AUTO_RESUMES),
+            )
+        };
         let decision = {
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
                 return;
             }
-            let (info, decision) = {
+            let (info, decision, changed) = {
                 let mut i = rt.info.lock().unwrap();
                 if i.mode != SessionMode::Structured
                     || late && matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
                 {
                     return;
                 }
-                let d = resume_decision(enabled, resets_at, i.limit_hits, now_ms());
-                if let Ok(at) = d {
-                    i.auto_resume = Some(AutoResume { at, resets_at, limit: limit.clone() });
-                }
-                (i.clone(), d)
+                let d = resume_decision(enabled, resets_at, i.limit_hits, max_hits, now_ms());
+                let changed = match d {
+                    Ok(at) => {
+                        i.auto_resume = Some(AutoResume {
+                            at,
+                            resets_at,
+                            limit: limit.clone(),
+                        });
+                        i.auto_resume_paused = None;
+                        true
+                    }
+                    Err("repeated") => {
+                        i.auto_resume = None;
+                        i.auto_resume_paused = Some(AutoResumePaused {
+                            resets_at: Some(resets_at),
+                            limit: limit.clone(),
+                            reason: "repeated".into(),
+                            hits: i.limit_hits,
+                        });
+                        true
+                    }
+                    Err(_) => i.auto_resume_paused.take().is_some(),
+                };
+                (i.clone(), d, changed)
             };
-            if decision.is_ok() {
+            if changed {
                 let _ = self.store.save_session(&info);
                 self.broadcast_updated(&info);
             }
@@ -173,10 +232,14 @@ impl Hub {
         }
     }
 
-    /// Send the continue message. `token` is the timer's (None: the user clicked "Continue now")
+    /// Send the continue message. `token` is the timer's (`None`: the user clicked "Continue now")
     fn fire_resume(self: &Arc<Self>, sid: &str, token: Option<u64>, reason: &str) -> Result<()> {
         let rt = self.get(sid)?;
-        let (info, pending) = {
+        enum Trigger {
+            Active(AutoResume),
+            Paused(AutoResumePaused),
+        }
+        let (info, trigger) = {
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
                 bail!("会话已删除");
@@ -188,12 +251,25 @@ impl Hub {
                 }
                 turn_rt.resume_token += 1;
             }
-            let (info, pending) = {
+            let (info, trigger) = {
                 let mut i = rt.info.lock().unwrap();
-                let p = i.auto_resume.take();
-                (i.clone(), p)
+                if let Some(p) = i.auto_resume.take() {
+                    if token.is_none() {
+                        i.auto_resume_paused = None;
+                    }
+                    (i.clone(), Some(Trigger::Active(p)))
+                } else if token.is_none() {
+                    if let Some(p) = i.auto_resume_paused.take() {
+                        i.limit_hits = 0;
+                        (i.clone(), Some(Trigger::Paused(p)))
+                    } else {
+                        (i.clone(), None)
+                    }
+                } else {
+                    (i.clone(), None)
+                }
             };
-            let Some(pending) = pending else {
+            let Some(trigger) = trigger else {
                 if token.is_some() {
                     return Ok(());
                 }
@@ -201,20 +277,27 @@ impl Hub {
             };
             let _ = self.store.save_session(&info);
             self.broadcast_updated(&info);
-            (info, pending)
+            (info, trigger)
+        };
+        let (resets_at, limit) = match trigger {
+            Trigger::Active(p) => (Some(p.resets_at), p.limit),
+            Trigger::Paused(p) => (p.resets_at, p.limit),
         };
         let cancel = |why: &str| {
-            self.emit(sid, 0, limit_event("cancelled", Some(pending.resets_at), pending.limit.clone(), None, Some(why)));
+            self.emit(sid, 0, limit_event("cancelled", resets_at, limit.clone(), None, Some(why)));
         };
         if token.is_some() && !self.settings.read().unwrap().auto_resume.unwrap_or(true) {
             cancel("off");
             return Ok(());
         }
-        if matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission) {
+        if matches!(
+            info.status,
+            SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting
+        ) {
             cancel("busy");
             return Ok(());
         }
-        self.emit(sid, 0, limit_event("resumed", Some(pending.resets_at), pending.limit, None, Some(reason)));
+        self.emit(sid, 0, limit_event("resumed", resets_at, limit, None, Some(reason)));
         self.send(sid, &self.continue_text(&info), vec![], false, None)
     }
 
@@ -244,7 +327,151 @@ impl Hub {
         true
     }
 
-    /// `session.autoResume`: cancel / now
+    /// Restore automatic continue after a repeated-limit pause or manual user cancellation.
+    fn restore_resume(self: &Arc<Self>, sid: &str) -> Result<()> {
+        let rt = self.get(sid)?;
+        if let Some(msg) = rt.busy_transition_error() {
+            bail!("{msg}");
+        }
+        if !self.settings.read().unwrap().auto_resume.unwrap_or(true) {
+            bail!("自动继续已在设置中关闭，请先在主机设置中开启");
+        }
+        enum RestoreOutcome {
+            AlreadyScheduled,
+            Scheduled {
+                at: i64,
+                resets_at: i64,
+                limit: Option<String>,
+            },
+            SendNow {
+                info: SessionInfo,
+                resets_at: i64,
+                limit: Option<String>,
+            },
+            Probe {
+                limit: Option<String>,
+            },
+        }
+        let outcome = {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                bail!("会话已删除");
+            }
+            let cur = rt.info.lock().unwrap().clone();
+            if !cur.tool.has_process() || cur.mode != SessionMode::Structured {
+                bail!("自动续跑仅支持对话模式");
+            }
+            if matches!(
+                cur.status,
+                SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting
+            ) {
+                bail!("会话正在运行中");
+            }
+            if cur.auto_resume.is_some() {
+                RestoreOutcome::AlreadyScheduled
+            } else {
+                let (resets_at, limit) = if let Some(p) = cur.auto_resume_paused.clone() {
+                    (p.resets_at, p.limit)
+                } else if let Some((r, l, _)) = self.store.last_recoverable_rate_limit(sid)? {
+                    (r, l)
+                } else {
+                    bail!("这个会话没有可恢复的自动续跑");
+                };
+                let now = now_ms();
+                if let Some(r) = resets_at {
+                    if r - now > AUTO_RESUME_HORIZON_MS {
+                        bail!("额度恢复时间超过一天，无法开启自动继续");
+                    }
+                    let at = r.max(now) + AUTO_RESUME_DELAY_MS;
+                    if now >= r + AUTO_RESUME_DELAY_MS {
+                        rt.turn.lock().unwrap().resume_token += 1;
+                        let info = {
+                            let mut i = rt.info.lock().unwrap();
+                            i.limit_hits = 0;
+                            i.auto_resume_paused = None;
+                            i.clone()
+                        };
+                        self.store.save_session(&info)?;
+                        self.broadcast_updated(&info);
+                        RestoreOutcome::SendNow {
+                            info,
+                            resets_at: r,
+                            limit,
+                        }
+                    } else {
+                        let info = {
+                            let mut i = rt.info.lock().unwrap();
+                            i.limit_hits = 0;
+                            i.auto_resume_paused = None;
+                            i.auto_resume = Some(AutoResume {
+                                at,
+                                resets_at: r,
+                                limit: limit.clone(),
+                            });
+                            i.clone()
+                        };
+                        self.store.save_session(&info)?;
+                        self.broadcast_updated(&info);
+                        RestoreOutcome::Scheduled {
+                            at,
+                            resets_at: r,
+                            limit,
+                        }
+                    }
+                } else {
+                    let info = {
+                        let mut i = rt.info.lock().unwrap();
+                        i.limit_hits = 0;
+                        i.auto_resume_paused = None;
+                        i.clone()
+                    };
+                    self.store.save_session(&info)?;
+                    self.broadcast_updated(&info);
+                    RestoreOutcome::Probe { limit }
+                }
+            }
+        };
+        match outcome {
+            RestoreOutcome::AlreadyScheduled => Ok(()),
+            RestoreOutcome::Scheduled {
+                at,
+                resets_at,
+                limit,
+            } => {
+                self.emit(
+                    sid,
+                    0,
+                    limit_event("scheduled", Some(resets_at), limit, Some(at), Some("restored")),
+                );
+                self.arm_resume(sid);
+                Ok(())
+            }
+            RestoreOutcome::SendNow {
+                info,
+                resets_at,
+                limit,
+            } => {
+                self.emit(
+                    sid,
+                    0,
+                    limit_event("resumed", Some(resets_at), limit, None, Some("restored")),
+                );
+                self.send(sid, &self.continue_text(&info), vec![], false, None)
+            }
+            RestoreOutcome::Probe { limit } => {
+                self.fallback_plan_resume(sid, None, limit);
+                Ok(())
+            }
+        }
+    }
+
+    fn dismiss_paused_resume(&self, sid: &str) -> Result<()> {
+        let _ = self.get(sid)?;
+        self.clear_auto_resume_paused(sid);
+        Ok(())
+    }
+
+    /// `session.autoResume`: cancel / now / restore / dismiss
     pub fn auto_resume_action(self: &Arc<Self>, sid: &str, action: &str) -> Result<()> {
         match action {
             "cancel" => {
@@ -254,6 +481,8 @@ impl Hub {
                 Ok(())
             }
             "now" => self.fire_resume(sid, None, "now"),
+            "restore" => self.restore_resume(sid),
+            "dismiss" => self.dismiss_paused_resume(sid),
             _ => bail!("未知操作: {action}"),
         }
     }
@@ -663,6 +892,8 @@ impl Hub {
             self.set_info_any(rt, |i| {
                 i.account_id = Some(to_acc.id.clone());
                 i.account_label = Some(to_acc.label.clone());
+                i.auto_resume_paused = None;
+                i.limit_hits = 0;
                 if !copied {
                     i.external_id = None;
                     i.synced_users = None;
@@ -721,6 +952,8 @@ impl Hub {
         self.set_info_any(rt, |i| {
             i.account_id = Some(to_acc.id.clone());
             i.account_label = Some(to_acc.label.clone());
+            i.auto_resume_paused = None;
+            i.limit_hits = 0;
             if !copied {
                 i.external_id = None;
                 i.synced_users = None;
@@ -805,15 +1038,15 @@ fn limit_event(phase: &str, resets_at: Option<i64>, limit: Option<String>, resum
     EventBody::RateLimit { phase: phase.into(), resets_at, limit, resume_at, reason: reason.map(str::to_string) }
 }
 
-/// When to send the continue message, or why not: off (turned off in settings) / repeated (hit again right after continuing
-/// `MAX_AUTO_RESUMES` times) / far (resets more than a day out)
-pub(super) fn resume_decision(enabled: bool, resets_at: i64, hits: u32, now: i64) -> Result<i64, &'static str> {
+/// When to send the continue message, or why not: off (turned off in settings) / far (resets more than a day out) /
+/// repeated (hit again right after continuing more than `max_hits` times; 0 means unlimited)
+pub(super) fn resume_decision(enabled: bool, resets_at: i64, hits: u32, max_hits: u32, now: i64) -> Result<i64, &'static str> {
     if !enabled {
         Err("off")
-    } else if hits > MAX_AUTO_RESUMES {
-        Err("repeated")
     } else if resets_at - now > AUTO_RESUME_HORIZON_MS {
         Err("far")
+    } else if max_hits > 0 && hits > max_hits {
+        Err("repeated")
     } else {
         Ok(resets_at.max(now) + AUTO_RESUME_DELAY_MS)
     }

@@ -444,6 +444,66 @@ impl Store {
         })?;
         Ok(rows.filter_map(|r| r.ok()).collect())
     }
+
+    /// Inspect the latest rate-limit episode before any subsequent user turn, handoff, account switch, or clear.
+    /// Returns `Some((resets_at, limit, source_reason))` when that episode stopped via `skipped:repeated`
+    /// or `cancelled:user` and can therefore be restored on demand.
+    pub fn last_recoverable_rate_limit(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(Option<i64>, Option<String>, String)>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare("SELECT body FROM events WHERE session_id = ?1 ORDER BY seq DESC")?;
+        let mut rows = st.query(params![session_id])?;
+        let mut candidate: Option<(Option<i64>, Option<String>, String)> = None;
+
+        while let Some(row) = rows.next()? {
+            let raw: String = row.get(0)?;
+            let Ok(body) = serde_json::from_str::<EventBody>(&raw) else {
+                continue;
+            };
+            match body {
+                EventBody::UserMessage { .. }
+                | EventBody::Handoff { .. }
+                | EventBody::AccountSwitched { .. }
+                | EventBody::Cleared { .. } => break,
+                EventBody::RateLimit {
+                    phase,
+                    resets_at,
+                    limit,
+                    reason,
+                    ..
+                } => {
+                    if let Some((ref mut c_resets, ref mut c_limit, _)) = candidate {
+                        if phase == "hit" {
+                            if c_resets.is_none() {
+                                *c_resets = resets_at;
+                            }
+                            if c_limit.is_none() {
+                                *c_limit = limit;
+                            }
+                            break;
+                        }
+                        break;
+                    }
+                    let src = match (phase.as_str(), reason.as_deref()) {
+                        ("skipped", Some("repeated")) => "repeated",
+                        ("cancelled", Some("user")) => "cancelled_user",
+                        _ => return Ok(None),
+                    };
+                    candidate = Some((resets_at, limit, src.to_string()));
+                    if candidate
+                        .as_ref()
+                        .is_some_and(|(r, l, _)| r.is_some() && l.is_some())
+                    {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(candidate)
+    }
 }
 
 #[cfg(test)]
@@ -493,6 +553,7 @@ mod tests {
             side_chat: false,
             synced_users: None,
             auto_resume: None,
+            auto_resume_paused: None,
             limit_hits: 0,
             computer_use: false,
             browser_use: false,

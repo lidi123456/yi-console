@@ -81,6 +81,8 @@
   "sendAnswer": "Send answer",
   "sendAMessageToStart": "Send a message to start",
   "jumpToBottom": "Jump to bottom",
+  "restoreAutoResume": "Restore auto-continue",
+  "restoreAndContinue": "Restore & continue",
   "continueInAnotherTool": "Continue in another tool",
   "handedOffTo": "Handed off to {{tool}}",
   "tookOverFrom": "Took over from a {{tool}} session",

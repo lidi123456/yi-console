@@ -114,5 +114,11 @@
   "viewBots": "按 Bot",
   "sideChatBadge": "旁路",
   "reviewBadge": "AI 审阅",
-  "reviewTagShort": "审阅"
+  "reviewTagShort": "审阅",
+  "autoResumePaused": "自动续跑已暂停",
+  "consecutiveLimitHits": "连续 {{n}} 次触限",
+  "restoreAutoResume": "恢复自动续跑",
+  "restoreAndContinue": "恢复并继续",
+  "pausedResetsAtIn": "预计 {{v}} 恢复（还有 {{v2}}）",
+  "pausedShouldBeReady": "原定 {{v}} 恢复，额度应已可用"
 }

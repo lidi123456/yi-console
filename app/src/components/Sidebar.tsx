@@ -109,9 +109,13 @@ function summarizeActiveSides(sides: readonly SessionInfo[] | undefined, now: nu
 function sideStatusLabel(s: SessionInfo, kind: SideActiveKind): string {
   switch (kind) {
     case 'attn':
-      return s.restartInterrupted && !s.pendingPermissions && s.status !== 'waiting-permission'
-        ? tx('sideChatRestartInterrupted')
-        : tx('waitingForApproval');
+      return s.pendingPermissions > 0 || s.status === 'waiting-permission'
+        ? tx('waitingForApproval')
+        : s.restartInterrupted
+          ? tx('sideChatRestartInterrupted')
+          : s.autoResumePaused
+            ? tx('sideChatAutoResumePaused')
+            : tx('waitingForApproval');
     case 'busy':
       return tx('running');
     case 'err':
@@ -175,6 +179,11 @@ function SessionRow({
         <Icon name="clock" size={11} />
         {clock(s.autoResume.at)}
       </span>
+    ) : s.autoResumePaused ? (
+      <span className="row-time row-wait row-paused">
+        <Icon name="pause" size={11} />
+        {tx('autoResumePausedShort')}
+      </span>
     ) : null;
   const sideStatus =
     side.pending > 0 ? (
@@ -228,7 +237,7 @@ function SessionRow({
             renameSession(hostId, s);
           }
         }}
-        title={`${s.title || tx('newSession')}\n${s.cwd}\n${s.tool === 'files' ? tx('files') : s.autoResume ? tx('usageLimitReachedContinuesAt', { v: clock(s.autoResume.at) }) : statusText(cls)}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`}
+        title={`${s.title || tx('newSession')}\n${s.cwd}\n${s.tool === 'files' ? tx('files') : s.autoResume ? tx('usageLimitReachedContinuesAt', { v: clock(s.autoResume.at) }) : s.autoResumePaused ? tx('autoResumePausedTooltip') : statusText(cls)}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`}
       >
         {wt ? (
           <>

@@ -55,6 +55,8 @@ export interface SessionInfo {
   syncedUsers?: number;
   /** The tool hit its usage limit; "continue" is sent automatically at `at` (chat mode, Claude / Codex) */
   autoResume?: AutoResume;
+  /** Automatic continue paused automatically (e.g. repeated limit hits); user can restore or dismiss it */
+  autoResumePaused?: AutoResumePaused;
   /** Usage limit hits in a row since the last normal turn end */
   limitHits?: number;
   computerUse?: boolean;
@@ -189,6 +191,13 @@ export interface AutoResume {
   resetsAt: number;
   /** five_hour / seven_day / … when the tool says */
   limit?: string;
+}
+
+export interface AutoResumePaused {
+  resetsAt?: number;
+  limit?: string;
+  reason: 'repeated' | string;
+  hits: number;
 }
 
 export interface BackgroundTask {
@@ -688,6 +697,8 @@ export interface DaemonSettings {
   terminalTmux?: boolean;
   /** Send "continue" automatically after a usage limit resets; on if unset */
   autoResume?: boolean;
+  /** Consecutive usage limit hits before pausing auto-continue; 3 if unset, 0 means unlimited */
+  autoResumeMaxHits?: number;
   /** UI language last reported by a client (zh / en) */
   uiLang?: string;
   /** Where `git.worktreeAdd` puts worktrees (Bot tasks); `~/.yi-console/worktrees` if unset */

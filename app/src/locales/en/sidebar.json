@@ -71,5 +71,8 @@
   "sideChatTooltipLine": "Side chat: {{title}} ({{status}})",
   "reviewSideTooltipLine": "AI review: {{title}} ({{status}})",
   "sideChatWaitingLimit": "usage limit reached, continues at {{v}}",
-  "sideChatRestartInterrupted": "cut off by restart"
+  "sideChatRestartInterrupted": "cut off by restart",
+  "autoResumePausedShort": "Paused",
+  "autoResumePausedTooltip": "Hit usage limit repeatedly, auto-continue paused",
+  "sideChatAutoResumePaused": "auto-continue paused"
 }
