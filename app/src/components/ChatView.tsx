@@ -12,7 +12,15 @@ import { rpc } from '../transport';
 import { TOOL_LABEL, type FileDiff, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
 import { clock, fmtTokens, isMobile, lsGet, lsSet } from '../util';
 import { writeClipboard } from '../clipboard';
-import { errorToast, navigate, toast, useStore } from '../store';
+import {
+  captureChatScrollSnapshot,
+  deleteChatScrollState,
+  getChatScrollState,
+  resolveRestoredScrollTop,
+  setChatScrollState,
+  type ChatScrollSnapshot,
+} from '../chatScrollState';
+import { errorToast, navigate, skey, toast, useStore } from '../store';
 import { handoffSession } from './SessionActions';
 import { MemoryEditorModal, type MemoryEditorInit } from './MemoryView';
 import { DiffView, diffLines } from './DiffView';
@@ -2167,9 +2175,26 @@ export const ChatView = memo(function ChatView({
     }
     return byEnd;
   }, [info?.checkpoints]);
-  const [limit, setLimit] = useState(PAGE);
+  const scrollKey = hostId && info?.id ? skey(hostId, info.id) : null;
+  const initialScrollRef = useRef<ChatScrollSnapshot | null | undefined>(undefined);
+  if (initialScrollRef.current === undefined) {
+    initialScrollRef.current = scrollKey && focusSeq == null ? getChatScrollState(scrollKey) : null;
+  }
+  const [limit, setLimit] = useState(() => Math.max(PAGE, initialScrollRef.current?.limit ?? PAGE));
   const ref = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
+  const stick = useRef(initialScrollRef.current ? initialScrollRef.current.stick : true);
+  const pendingRestoreRef = useRef<ChatScrollSnapshot | null>(
+    initialScrollRef.current && !initialScrollRef.current.stick ? initialScrollRef.current : null,
+  );
+  const restoringScrollRef = useRef(false);
+  const restoredTargetTopRef = useRef(0);
+  const restoreRafRef = useRef<number | null>(null);
+  const prevScrollKeyRef = useRef<string | null>(scrollKey);
+  const limitRef = useRef(limit);
+  limitRef.current = limit;
+  const itemsLenRef = useRef(items.length);
+  itemsLenRef.current = items.length;
+  const prevEventsStateRef = useRef<{ key: string | null; len: number }>({ key: scrollKey, len: events.length });
   const liveText = [...live.values()].join('').replace(INVISIBLE, '');
   const liveThought = [...(liveThinking?.values() ?? [])].join('');
   const shown = useMemo(() => items.slice(Math.max(0, items.length - limit)), [items, limit]);
@@ -2293,20 +2318,41 @@ export const ChatView = memo(function ChatView({
   useEffect(
     () => () => {
       if (promptRaf.current != null) cancelAnimationFrame(promptRaf.current);
+      if (restoreRafRef.current != null) cancelAnimationFrame(restoreRafRef.current);
     },
     [],
   );
 
+  const saveScrollSnapshot = () => {
+    if (!scrollKey || !ref.current || pendingRestoreRef.current != null || itemsLenRef.current === 0) return;
+    setChatScrollState(scrollKey, captureChatScrollSnapshot(ref.current, limitRef.current, stick.current));
+  };
+  const saveScrollSnapshotRef = useRef(saveScrollSnapshot);
+  saveScrollSnapshotRef.current = saveScrollSnapshot;
+
   const toBottom = (smooth = false) => {
     const el = ref.current;
     if (!el) return;
+    pendingRestoreRef.current = null;
+    restoringScrollRef.current = false;
     stick.current = true;
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
+    if (scrollKey && itemsLenRef.current > 0) {
+      setChatScrollState(scrollKey, { stick: true, scrollTop: el.scrollHeight, limit: limitRef.current });
+    }
     schedulePromptScroll();
   };
   const onScroll = () => {
     const el = ref.current;
     if (!el) return;
+    if (pendingRestoreRef.current != null) return;
+    if (restoringScrollRef.current) {
+      restoringScrollRef.current = false;
+      if (Math.abs(el.scrollTop - restoredTargetTopRef.current) <= 2) {
+        schedulePromptScroll();
+        return;
+      }
+    }
     // While older messages are loading, the layout effect restores keepFrom on every render
     // (streaming deltas, prompt-state updates, `away` toggles). Track the user's own scrolling
     // here, otherwise each render snaps the view back to where paging started until the
@@ -2317,15 +2363,48 @@ export const ChatView = memo(function ChatView({
     const far = gap > el.clientHeight * 0.6;
     if (far !== away) setAway(far);
     if (el.scrollTop < 40 && canOlder && !loadingOlder && keepFrom.current == null) older();
+    saveScrollSnapshot();
     schedulePromptScroll();
   };
 
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    const pendingRestore = pendingRestoreRef.current;
+    if (pendingRestore != null) {
+      if (items.length === 0) {
+        if (!loading) {
+          pendingRestoreRef.current = null;
+          stick.current = true;
+          if (scrollKey) deleteChatScrollState(scrollKey);
+        }
+        return;
+      }
+      if (limit < pendingRestore.limit && items.length > shown.length) {
+        setLimit(pendingRestore.limit);
+        return;
+      }
+      const targetTop = resolveRestoredScrollTop(el, pendingRestore);
+      restoringScrollRef.current = true;
+      restoredTargetTopRef.current = targetTop;
+      el.scrollTop = targetTop;
+      stick.current = false;
+      const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const far = gap > el.clientHeight * 0.6;
+      if (far !== away) setAway(far);
+      pendingRestoreRef.current = null;
+      if (restoreRafRef.current != null) cancelAnimationFrame(restoreRafRef.current);
+      restoreRafRef.current = requestAnimationFrame(() => {
+        restoreRafRef.current = null;
+        restoringScrollRef.current = false;
+      });
+      schedulePromptScroll();
+      return;
+    }
     if (keepFrom.current != null) {
       el.scrollTop = el.scrollHeight - keepFrom.current;
       if (!loadingOlder) keepFrom.current = null;
+      saveScrollSnapshot();
     } else if (stick.current && !selectingIn(el, false)) el.scrollTop = el.scrollHeight;
   });
 
@@ -2333,17 +2412,17 @@ export const ChatView = memo(function ChatView({
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => {
+    const onBoxResize = () => {
       if (stick.current && keepFrom.current == null && !selectingIn(el, false)) el.scrollTop = el.scrollHeight;
-      schedulePromptScroll();
-    });
-    ro.observe(el);
-    const diagramResize = () => {
-      if (stick.current && keepFrom.current == null && !selectingIn(el, false)) el.scrollTop = el.scrollHeight;
+      else if (!stick.current && pendingRestoreRef.current == null && !restoringScrollRef.current) {
+        saveScrollSnapshotRef.current();
+      }
       schedulePromptScroll();
     };
-    el.addEventListener('yi-diagram-resize', diagramResize);
-    return () => { ro.disconnect(); el.removeEventListener('yi-diagram-resize', diagramResize); };
+    const ro = new ResizeObserver(onBoxResize);
+    ro.observe(el);
+    el.addEventListener('yi-diagram-resize', onBoxResize);
+    return () => { ro.disconnect(); el.removeEventListener('yi-diagram-resize', onBoxResize); };
   }, []);
 
   // A message we just sent: go back to the bottom wherever we are
@@ -2351,43 +2430,69 @@ export const ChatView = memo(function ChatView({
     for (let i = items.length - 1; i >= 0; i--) if (items[i].k === 'user') return items[i].key;
     return '';
   }, [items]);
-  const seenUser = useRef(lastUser);
+  const seenUser = useRef<{ key: string | null; user: string }>({ key: scrollKey, user: lastUser });
   useEffect(() => {
-    if (lastUser && seenUser.current && lastUser !== seenUser.current) toBottom();
-    seenUser.current = lastUser;
-  }, [lastUser]);
+    if (seenUser.current.key === scrollKey && lastUser && seenUser.current.user && lastUser !== seenUser.current.user) {
+      toBottom();
+    }
+    seenUser.current = { key: scrollKey, user: lastUser };
+  }, [lastUser, scrollKey]);
 
   const seenJumpNonce = useRef(0);
   const handledJumpNonce = useRef(0);
   const jumpStartedLoaded = useRef(true);
+  const focused = useRef<number | null>(null);
 
   useEffect(() => {
-    stick.current = true;
-    setLimit(PAGE);
+    if (prevScrollKeyRef.current === scrollKey) return;
+    prevScrollKeyRef.current = scrollKey;
+    const nextSaved = scrollKey && focusSeq == null ? getChatScrollState(scrollKey) : null;
+    stick.current = nextSaved ? nextSaved.stick : true;
+    pendingRestoreRef.current = nextSaved && !nextSaved.stick ? nextSaved : null;
+    restoringScrollRef.current = false;
+    setLimit(Math.max(PAGE, nextSaved?.limit ?? PAGE));
+    setAway(false);
     setSelectingText(null);
+    focused.current = null;
     seenJumpNonce.current = 0;
     handledJumpNonce.current = 0;
     jumpStartedLoaded.current = true;
     stickyShownRef.current = false;
     lastPromptReport.current = { activeSeq: null, stickyVisible: false };
     onPromptScrollState?.({ activeSeq: null, stickyVisible: false });
-  }, [info?.id]);
+  }, [scrollKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Reset scroll state if the active session is cleared (/clear) while mounted
+  useEffect(() => {
+    const prev = prevEventsStateRef.current;
+    if (prev.key === scrollKey && prev.len > 0 && events.length === 0 && !loading) {
+      pendingRestoreRef.current = null;
+      restoringScrollRef.current = false;
+      stick.current = true;
+      setLimit(PAGE);
+      setAway(false);
+      if (scrollKey) deleteChatScrollState(scrollKey);
+    }
+    prevEventsStateRef.current = { key: scrollKey, len: events.length };
+  }, [events.length, loading, scrollKey]);
 
   useEffect(() => {
     schedulePromptScroll();
   }, [blocks, promptSeqs, info?.id]);
 
   // Jump to a given message: if it isn't loaded yet, keep fetching older ones until we find it or reach the start
-  const focused = useRef<number | null>(null);
   useEffect(() => {
     if (focusSeq == null || focused.current === focusSeq) return;
     const el = ref.current?.querySelector(`[data-key="e${focusSeq}"]`);
     if (el) {
       focused.current = focusSeq;
+      pendingRestoreRef.current = null;
+      restoringScrollRef.current = false;
       stick.current = false;
       el.scrollIntoView({ block: 'center' });
       el.classList.add('flash');
       setTimeout(() => el.classList.remove('flash'), 2400);
+      saveScrollSnapshot();
       return;
     }
     const first = events.find((e) => e.seq > 0)?.seq ?? Infinity;
@@ -2405,6 +2510,8 @@ export const ChatView = memo(function ChatView({
       jumpStartedLoaded.current = !!ref.current?.querySelector(`[data-key="e${jumpReq.seq}"]`);
     }
     if (handledJumpNonce.current === jumpReq.nonce) return;
+    pendingRestoreRef.current = null;
+    restoringScrollRef.current = false;
     stick.current = false;
     keepFrom.current = null;
     const box = ref.current;
@@ -2412,7 +2519,9 @@ export const ChatView = memo(function ChatView({
     if (el && box) {
       handledJumpNonce.current = jumpReq.nonce;
       const top = el.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop - 18;
-      box.scrollTo({ top: Math.max(0, top), behavior: jumpStartedLoaded.current ? 'smooth' : 'auto' });
+      const smooth = jumpStartedLoaded.current;
+      box.scrollTo({ top: Math.max(0, top), behavior: smooth ? 'smooth' : 'auto' });
+      if (!smooth) saveScrollSnapshot();
       el.classList.remove('flash');
       void el.offsetWidth;
       el.classList.add('flash');

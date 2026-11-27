@@ -1,4 +1,10 @@
 import { lsGet, lsSet } from './util';
+import {
+  clearChatScrollStateForHost,
+  clearReviewPaneStateForHost,
+  deleteChatScrollState,
+  deleteReviewPaneState,
+} from './chatScrollState';
 import { clearComposerState, dismissComposerReedit } from './composerState';
 import { clearDirtyDraftsForHost } from './draftCache';
 import {
@@ -222,7 +228,14 @@ function addEvents(
   opts?: { authoritative?: boolean; sinceSeq?: number; reset?: boolean },
 ): { gapDetected: boolean } {
   const d = getSession(key);
-  const res = applyEventsToStream(d, evs, { ...opts, onClear: () => dismissComposerReedit(key) });
+  const res = applyEventsToStream(d, evs, {
+    ...opts,
+    onClear: () => {
+      dismissComposerReedit(key);
+      deleteChatScrollState(key);
+      deleteReviewPaneState(key);
+    },
+  });
   if (res.diffChanged) d.diffVersion++;
   if (res.changed) bump(key);
   return { gapDetected: res.gapDetected };
@@ -234,7 +247,14 @@ function addSnapshotEvents(
   opts: { authoritative: boolean; sinceSeq: number; reset: boolean; clearHistoryBeforeApply?: boolean },
 ): { gapDetected: boolean } {
   const d = getSession(key);
-  const res = applySnapshotToStream(d, evs, { ...opts, onClear: () => dismissComposerReedit(key) });
+  const res = applySnapshotToStream(d, evs, {
+    ...opts,
+    onClear: () => {
+      dismissComposerReedit(key);
+      deleteChatScrollState(key);
+      deleteReviewPaneState(key);
+    },
+  });
   if (res.diffChanged) d.diffVersion++;
   if (res.changed) bump(key);
   return { gapDetected: res.gapDetected };
@@ -441,6 +461,8 @@ if (typeof document !== 'undefined') {
 function evictSession(hostId: string, sid: string) {
   const key = skey(hostId, sid);
   clearComposerState(key);
+  deleteChatScrollState(key);
+  deleteReviewPaneState(key);
   sessionData.delete(key);
   sessionSubs.delete(key);
   lastCatch.delete(key);
@@ -466,6 +488,8 @@ function evictHost(hostId: string) {
     if (key.startsWith(prefix)) pendingFiles.delete(key);
   }
   clearDirtyDraftsForHost(hostId);
+  clearChatScrollStateForHost(hostId);
+  clearReviewPaneStateForHost(hostId);
   snippetCache.delete(hostId);
   dropRemoteHost(hostId);
   setState((s) => {

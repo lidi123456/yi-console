@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
+import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState';
 import { getT, useLang } from '../i18n';
 import { getActiveReviewId, setActiveReviewId } from '../reviewState';
 import {
@@ -40,6 +41,9 @@ export async function deleteSideChatSession(
     errorToast(err);
     return false;
   }
+  const sk = skey(hostId, info.id);
+  deleteChatScrollState(sk);
+  deleteReviewPaneState(sk);
   if (info.review || getReviewMeta(info.id)) {
     deleteReviewMeta(info.id);
     if (getActiveReviewId(hostId, parentSessionId) === info.id) {
@@ -375,6 +379,7 @@ export function SideChatPane({
   parentSessionId,
   sideSessionId,
   visible = true,
+  navBtns,
   onOpenFile,
   onDeleted,
 }: {
@@ -382,6 +387,7 @@ export function SideChatPane({
   parentSessionId: string;
   sideSessionId: string;
   visible?: boolean;
+  navBtns?: ReactNode;
   onOpenFile?: (relPath: string, line?: number) => void;
   onDeleted: () => void;
 }) {
@@ -395,6 +401,7 @@ export function SideChatPane({
         reviewSessionId={sideSessionId}
         parentSessionId={parentSessionId}
         visible={visible}
+        navBtns={navBtns}
         onOpenFile={onOpenFile}
         onDeleted={onDeleted}
       />
@@ -407,6 +414,7 @@ export function SideChatPane({
       parentSessionId={parentSessionId}
       sideSessionId={sideSessionId}
       visible={visible}
+      navBtns={navBtns}
       onDeleted={onDeleted}
     />
   );
@@ -417,12 +425,14 @@ function RegularSideChatPane({
   parentSessionId,
   sideSessionId,
   visible = true,
+  navBtns,
   onDeleted,
 }: {
   hostId: string;
   parentSessionId: string;
   sideSessionId: string;
   visible?: boolean;
+  navBtns?: ReactNode;
   onDeleted: () => void;
 }) {
   useLang();
@@ -521,6 +531,7 @@ function RegularSideChatPane({
   return (
     <div className="wp-side-pane">
       <div className="wp-head wp-side-chat-head">
+        {navBtns}
         <div className="wp-side-head-left">
           <ToolBadge tool={info.tool} size={15} />
           <button

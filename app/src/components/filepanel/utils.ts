@@ -1,4 +1,5 @@
 import { getT } from '../../i18n';
+import type { PanelNavPoint } from '../../panelNavHistory';
 import type { DirEntry } from '../../types';
 import { parseCommitTab } from '../GitHistory';
 
@@ -171,15 +172,7 @@ export interface TreeRow {
   loading?: boolean;
 }
 
-export type NavPoint = {
-  path: string;
-  line: number;
-  col: number;
-  diff?: boolean;
-  side?: 'a' | 'b' | 'del-file';
-  comparePath?: string;
-  rev?: string;
-};
+export type NavPoint = PanelNavPoint;
 
 /** Whether `absPath` (file or directory) is ignored by git or sits inside an ignored directory */
 export function isGitIgnored(git: GitInfo | null | undefined, absPath: string): boolean {

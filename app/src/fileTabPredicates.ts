@@ -239,6 +239,17 @@ export function isNavigableFileTab<T extends OpenFileFlags>(f: T | null | undefi
   return !f.web && !f.review && !f.side;
 }
 
+/** Any tab that participates in FilePanel Back/Forward controls, shortcuts, and mouse side buttons (everything except web tabs). */
+export function isPanelNavTab(f: OpenFile | null | undefined): f is Exclude<OpenFile, OpenWebTab>;
+export function isPanelNavTab<T extends OpenFileFlags>(f: T | null | undefined): f is T;
+export function isPanelNavTab<T extends OpenFileFlags>(f: T | null | undefined): f is T {
+  if (!f) return false;
+  if (f.kind !== undefined) {
+    return f.kind !== 'web';
+  }
+  return !f.web;
+}
+
 /** Plain UTF-8 text content that can be edited in CodeEditor / MergeDiff (excludes deleted/truncated/non-UTF-8/binary). */
 export function isEditableTextContent(f: OpenFile | null | undefined): f is OpenEditableFile;
 export function isEditableTextContent<T extends OpenFileFlags>(f: T | null | undefined): f is T;

@@ -11,6 +11,7 @@ import {
   isDraftRestorableFile,
   isEditableTextContent,
   isNavigableFileTab,
+  isPanelNavTab,
   isReloadableTextDiskTab,
   isWorkspaceFileTab,
   openFileFromFsRead,
@@ -201,6 +202,12 @@ describe('fileTabPredicates (#37)', () => {
       [1, 3, 4, 5, 2, 6, 7, 8, 9, 10, 11, 12],
     );
     assert.deepEqual(
+      all.filter(isPanelNavTab).map((f) => f.rev),
+      [1, 3, 4, 5, 2, 6, 7, 8, 9, 10, 11, 12, 14, 15],
+    );
+    assert.equal(isPanelNavTab(null), false);
+    assert.equal(isPanelNavTab(undefined), false);
+    assert.deepEqual(
       all.filter(isEditableTextContent).map((f) => f.rev),
       [1, 3, 10, 11],
     );
@@ -224,6 +231,9 @@ describe('fileTabPredicates (#37)', () => {
     assert.equal(isDiskFileTab({ deleted: true }), false);
     assert.equal(isNavigableFileTab({ commit: { hash: 'abc' } }), true);
     assert.equal(isNavigableFileTab({ side: true }), false);
+    assert.equal(isPanelNavTab({ side: true }), true);
+    assert.equal(isPanelNavTab({ review: true }), true);
+    assert.equal(isPanelNavTab({ web: true }), false);
     assert.equal(isEditableTextContent({}), true);
     assert.equal(isEditableTextContent({ notUtf8: true }), false);
     assert.equal(isEditableTextContent({ truncated: true }), false);

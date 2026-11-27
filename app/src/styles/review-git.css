@@ -2042,7 +2042,7 @@
 }
 .wp-side-chat-head {
   gap: 8px;
-  padding: 0 10px 0 12px;
+  padding: 0 10px;
 }
 .wp-side-head-left {
   display: flex;

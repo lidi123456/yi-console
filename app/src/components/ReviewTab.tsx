@@ -1,5 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useBack } from '../back';
+import {
+  deleteChatScrollState,
+  deleteReviewPaneState,
+  getReviewPaneState,
+  setReviewPaneState,
+} from '../chatScrollState';
 import { addContextRefToChat, removeReviewContextRef } from '../contextRefs';
 import { getT, isEn, trErr, useLang } from '../i18n';
 import { permModes } from '../perm';
@@ -1636,6 +1642,7 @@ export function ReviewSidePane({
   reviewSessionId,
   parentSessionId,
   visible = true,
+  navBtns,
   onOpenFile,
   onDeleted,
 }: {
@@ -1643,6 +1650,7 @@ export function ReviewSidePane({
   reviewSessionId: string;
   parentSessionId: string;
   visible?: boolean;
+  navBtns?: ReactNode;
   onOpenFile?: (relPath: string, line?: number) => void;
   onDeleted?: () => void;
 }) {
@@ -1656,10 +1664,33 @@ export function ReviewSidePane({
   const inMemMeta = getReviewMeta(reviewSessionId);
   const meta = resolveReviewMeta(info, inMemMeta);
 
-  const [viewMode, setViewMode] = useState<'issues' | 'process'>('issues');
-  const [sevFilter, setSevFilter] = useState<'all' | ReviewSeverity>('all');
-  const [showDismissed, setShowDismissed] = useState(false);
+  const initialUiRef = useRef<ReturnType<typeof getReviewPaneState> | undefined>(undefined);
+  if (initialUiRef.current === undefined) initialUiRef.current = getReviewPaneState(key);
+  const [viewMode, setViewMode] = useState<'issues' | 'process'>(() => initialUiRef.current?.viewMode ?? 'issues');
+  const [sevFilter, setSevFilter] = useState<'all' | ReviewSeverity>(() => initialUiRef.current?.sevFilter ?? 'all');
+  const [showDismissed, setShowDismissed] = useState(() => initialUiRef.current?.showDismissed ?? false);
   const [focusedFinding, setFocusedFinding] = useState<ReviewIssue | null>(null);
+  const issuesBodyRef = useRef<HTMLDivElement>(null);
+  const pendingIssuesScrollRef = useRef<number | null>(
+    initialUiRef.current && initialUiRef.current.issuesScrollTop > 0 ? initialUiRef.current.issuesScrollTop : null,
+  );
+  const prevPaneKeyRef = useRef(key);
+  const prevViewModeRef = useRef(viewMode);
+
+  useEffect(() => {
+    if (prevPaneKeyRef.current === key) return;
+    prevPaneKeyRef.current = key;
+    const nextUi = getReviewPaneState(key);
+    setViewMode(nextUi?.viewMode ?? 'issues');
+    setSevFilter(nextUi?.sevFilter ?? 'all');
+    setShowDismissed(nextUi?.showDismissed ?? false);
+    setFocusedFinding(null);
+    pendingIssuesScrollRef.current = nextUi && nextUi.issuesScrollTop > 0 ? nextUi.issuesScrollTop : null;
+  }, [key]);
+
+  useEffect(() => {
+    setReviewPaneState(key, { viewMode, sevFilter, showDismissed });
+  }, [key, viewMode, sevFilter, showDismissed]);
 
   useEffect(() => {
     if (connected && hasInfo) loadSession(hostId, reviewSessionId).catch(errorToast);
@@ -1674,6 +1705,22 @@ export function ReviewSidePane({
   const busy = info?.status === 'running' || info?.status === 'starting';
   const tool: ToolKind = inMemMeta?.tool ?? info?.tool ?? 'claude';
   const effCwd = info?.cwd ?? inMemMeta?.cwd;
+
+  useLayoutEffect(() => {
+    if (prevViewModeRef.current !== 'issues' && viewMode === 'issues') {
+      const savedTop = getReviewPaneState(key)?.issuesScrollTop ?? 0;
+      pendingIssuesScrollRef.current = savedTop > 0 ? savedTop : null;
+    }
+    prevViewModeRef.current = viewMode;
+    const target = pendingIssuesScrollRef.current;
+    const el = issuesBodyRef.current;
+    if (viewMode !== 'issues' || target == null || !el) return;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (maxScroll >= target || (!data.loading && !busy)) {
+      el.scrollTop = Math.min(target, maxScroll);
+      pendingIssuesScrollRef.current = null;
+    }
+  });
 
   const liveStream = useMemo(() => [...data.live.values()].join('\n').trim(), [data.live, data.version]);
 
@@ -1760,6 +1807,8 @@ export function ReviewSidePane({
       return;
     }
     deleteReviewMeta(reviewSessionId);
+    deleteChatScrollState(key);
+    deleteReviewPaneState(key);
     if (getActiveReviewId(hostId, parentSessionId) === reviewSessionId) {
       setActiveReviewId(hostId, parentSessionId, null);
     }
@@ -1873,6 +1922,7 @@ export function ReviewSidePane({
   return (
     <div className="wp-side-pane wp-review-pane">
       <div className="wp-head wp-side-chat-head">
+        {navBtns}
         <div className="wp-side-head-left">
           <ToolBadge tool={tool} size={15} />
           <button
@@ -1990,7 +2040,14 @@ export function ReviewSidePane({
             onReedit={(msg) => startReeditToComposer(hostId, reviewSessionId, msg)}
           />
         ) : (
-          <div className="wp-review-body">
+          <div
+            className="wp-review-body"
+            ref={issuesBodyRef}
+            onScroll={(e) => {
+              if (pendingIssuesScrollRef.current != null) return;
+              setReviewPaneState(key, { issuesScrollTop: e.currentTarget.scrollTop });
+            }}
+          >
             {busy && (
               <div className="wp-review-live-banner">
                 <span className="spinner mini" />

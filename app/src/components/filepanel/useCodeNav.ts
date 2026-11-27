@@ -2,21 +2,25 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { OpenFile } from '../../fileTabPredicates';
 import { getT } from '../../i18n';
 import { outline } from '../../outline';
+import {
+  isNavTrackablePath,
+  isSideOrReviewNavPath,
+  pruneNavHistoryState,
+  recordNavJumpState,
+  type PanelNavHistoryState,
+} from '../../panelNavHistory';
 import { isUnknownMethod } from '../../rpcError';
 import { errorToast } from '../../store';
 import { rpc } from '../../transport';
 import type { NavDefinitionResult, NavLocation, NavReferenceHit, NavReferencesResult } from '../../types';
-import { isReviewTab } from '../ReviewTab';
-import { isSideTab } from '../SideChatTab';
-import { isWebTab } from '../Browser';
 import type { GotoTarget } from '../CodeEditor';
 import type { NavCoords, NavTrigger } from '../EditorCodeNav';
 import { openUrl } from '../PortsView';
-import { baseName, isUntitled, join, norm, sepOf, type NavPoint } from './utils';
+import { baseName, join, norm, sepOf, type NavPoint } from './utils';
 
 const tx = getT('filePanel');
 
-export const isNavTrackable = (p: string) => !isWebTab(p) && !isReviewTab(p) && !isSideTab(p) && !isUntitled(p);
+export const isNavTrackable = isNavTrackablePath;
 
 /** Code navigation state, 50-entry Back/Forward history stack, definition picker and peek references. */
 export function useCodeNav({
@@ -29,6 +33,7 @@ export function useCodeNav({
   showDiffRef,
   compareRef,
   openFileInternalRef,
+  isPathAvailableRef,
 }: {
   hostId: string;
   cwd: string;
@@ -46,8 +51,9 @@ export function useCodeNav({
       opts?: { skipHistory?: boolean; comparePath?: string; quiet?: boolean },
     ) => Promise<'opened' | 'cancelled' | 'failed'>
   >;
+  isPathAvailableRef?: React.MutableRefObject<(path: string) => boolean>;
 }) {
-  const navHistRef = useRef<{ entries: NavPoint[]; index: number }>({ entries: [], index: -1 });
+  const navHistRef = useRef<PanelNavHistoryState>({ entries: [], index: -1 });
   const [navState, setNavState] = useState({ canBack: false, canForward: false });
   const curPosRef = useRef<{ path: string; line: number; col: number; side?: 'a' | 'b' | 'del-file' }>({ path: '', line: 1, col: 0 });
   const navSteppingRef = useRef(false);
@@ -93,26 +99,26 @@ export function useCodeNav({
 
   const recordNavJump = useCallback(
     (from: NavPoint | null, to: NavPoint) => {
-      if (!isNavTrackable(to.path)) return;
-      const h = navHistRef.current;
-      let entries = h.entries.slice(0, h.index + 1);
-      const samePoint = (a?: NavPoint, b?: NavPoint) =>
-        !!a &&
-        !!b &&
-        norm(a.path) === norm(b.path) &&
-        a.line === b.line &&
-        !!a.diff === !!b.diff &&
-        (a.side ?? 'b') === (b.side ?? 'b') &&
-        (a.comparePath ?? '') === (b.comparePath ?? '') &&
-        (a.rev ?? '') === (b.rev ?? '');
-      if (from && isNavTrackable(from.path) && !samePoint(entries[entries.length - 1], from)) {
-        entries.push(from);
-      }
-      if (!samePoint(entries[entries.length - 1], to)) {
-        entries.push(to);
-      }
-      if (entries.length > 50) entries = entries.slice(entries.length - 50);
-      navHistRef.current = { entries, index: entries.length - 1 };
+      const prev = navHistRef.current;
+      const next = recordNavJumpState(prev, from, to);
+      if (next === prev) return;
+      navHistRef.current = next;
+      syncNavState();
+    },
+    [syncNavState],
+  );
+
+  const pruneNavHistory = useCallback(
+    (keep: (path: string) => boolean) => {
+      const prev = navHistRef.current;
+      if (prev.entries.length === 0) return;
+      const next = pruneNavHistoryState(prev, keep);
+      const unchanged =
+        next.index === prev.index &&
+        next.entries.length === prev.entries.length &&
+        next.entries.every((e, i) => e === prev.entries[i]);
+      if (unchanged) return;
+      navHistRef.current = next;
       syncNavState();
     },
     [syncNavState],
@@ -127,15 +133,30 @@ export function useCodeNav({
   const stepHistory = useCallback(
     (delta: -1 | 1) => {
       navStepChainRef.current = navStepChainRef.current.then(async () => {
+        const avail = isPathAvailableRef?.current;
+        if (avail && navHistRef.current.entries.some((e) => !avail(e.path))) {
+          navHistRef.current = pruneNavHistoryState(navHistRef.current, avail);
+          syncNavState();
+        }
         const h = navHistRef.current;
         if (h.index < 0) return;
         const entriesSnapshot = h.entries;
         const prevIdx = h.index;
-        const nextIdx = prevIdx + delta;
-        if (nextIdx < 0 || nextIdx >= h.entries.length) return;
         const curFile = fileRef.current;
+        const curWasPruned =
+          !!curFile &&
+          !!avail &&
+          !avail(curFile.path) &&
+          norm(h.entries[prevIdx].path) !== norm(curFile.path);
+        const nextIdx = curWasPruned ? prevIdx : prevIdx + delta;
+        if (nextIdx < 0 || nextIdx >= h.entries.length) return;
         let updatedPrev: NavPoint | null = null;
-        if (curFile && h.entries[prevIdx] && norm(h.entries[prevIdx].path) === norm(curFile.path)) {
+        if (
+          curFile &&
+          !isSideOrReviewNavPath(curFile.path) &&
+          h.entries[prevIdx] &&
+          norm(h.entries[prevIdx].path) === norm(curFile.path)
+        ) {
           if (norm(curPosRef.current.path) === norm(curFile.path)) {
             updatedPrev = {
               ...h.entries[prevIdx],
@@ -146,15 +167,16 @@ export function useCodeNav({
           }
         }
         const target = h.entries[nextIdx];
+        const isSideTarget = isSideOrReviewNavPath(target.path);
         cancelPendingNav();
         navSteppingRef.current = true;
         let res: 'opened' | 'cancelled' | 'failed' = 'failed';
         try {
           res = await openFileInternalRef.current(
             target.path,
-            !!target.diff,
-            { line: target.line, col: target.col, side: target.side },
-            { skipHistory: true, comparePath: target.comparePath },
+            isSideTarget ? false : !!target.diff,
+            isSideTarget ? undefined : { line: target.line, col: target.col, side: target.side },
+            { skipHistory: true, comparePath: isSideTarget ? undefined : target.comparePath },
           );
         } finally {
           navSteppingRef.current = false;
@@ -167,7 +189,7 @@ export function useCodeNav({
       });
       return navStepChainRef.current;
     },
-    [cancelPendingNav, syncNavState, fileRef, openFileInternalRef],
+    [cancelPendingNav, syncNavState, fileRef, openFileInternalRef, isPathAvailableRef],
   );
   const stepHistoryRef = useRef(stepHistory);
   stepHistoryRef.current = stepHistory;
@@ -429,6 +451,7 @@ export function useCodeNav({
     cancelPendingNav,
     syncNavState,
     recordNavJump,
+    pruneNavHistory,
     stepHistory,
     stepHistoryRef,
     jumpToNavTarget,

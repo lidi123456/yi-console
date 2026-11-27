@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
+import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState';
 import { deleteDirtyDraft, getDirtyDraft, setDirtyDraft } from '../draftCache';
 import { getT, trErr, useLang } from '../i18n';
 import { usePageVisible } from '../overview';
@@ -75,7 +76,7 @@ import {
   isDirtyOpenFile,
   isDraftRestorableFile,
   isEditableTextContent,
-  isNavigableFileTab,
+  isPanelNavTab,
   isReloadableTextDiskTab,
   isWorkspaceFileTab,
   openFileFromFsRead,
@@ -370,7 +371,14 @@ export function FilePanel({
   >(async () => 'failed');
   const fileRef = useRef(file);
   fileRef.current = file;
+  const isNavPathAvailableRef = useRef<(path: string) => boolean>(() => true);
+  isNavPathAvailableRef.current = (p: string) => {
+    if (isSideTab(p)) return !rawHostSessions || hostSessions.some((s) => s.id === sideTabSession(p));
+    if (isReviewTab(p)) return !rawHostSessions || hostSessions.some((s) => s.id === reviewTabSession(p)) || !!getReviewMeta(reviewTabSession(p));
+    return true;
+  };
   const {
+    navHistRef,
     navState,
     curPosRef,
     navSteppingRef,
@@ -379,6 +387,7 @@ export function FilePanel({
     navNotice,
     cancelPendingNav,
     recordNavJump,
+    pruneNavHistory,
     stepHistory,
     stepHistoryRef,
     jumpToNavTarget,
@@ -393,6 +402,7 @@ export function FilePanel({
     showDiffRef,
     compareRef,
     openFileInternalRef,
+    isPathAvailableRef: isNavPathAvailableRef,
   });
   // Commit file tab: the title toggles the full commit details (there's no hover tooltip on phones)
   const [commitInfo, setCommitInfo] = useState(false);
@@ -1151,16 +1161,18 @@ export function FilePanel({
     const jump = () => at && setGoto({ ...at, n: Date.now() });
     const cur = fileRef.current;
     const prevPoint =
-      cur && cur.kind !== 'web' && cur.kind !== 'review' && cur.kind !== 'side' && cur.kind !== 'untitled'
-        ? {
-            path: cur.path,
-            line: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.line : 1,
-            col: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.col : 0,
-            diff: showDiffRef.current || cur.kind === 'commit' || !!compareRef.current,
-            side: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.side : undefined,
-            comparePath: compareRef.current && !compareRef.current.replace ? compareRef.current.path : undefined,
-          }
-        : null;
+      cur && (cur.kind === 'side' || cur.kind === 'review')
+        ? { path: cur.path, line: 1, col: 0, diff: false }
+        : cur && cur.kind !== 'web' && cur.kind !== 'untitled'
+          ? {
+              path: cur.path,
+              line: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.line : 1,
+              col: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.col : 0,
+              diff: showDiffRef.current || cur.kind === 'commit' || !!compareRef.current,
+              side: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.side : undefined,
+              comparePath: compareRef.current && !compareRef.current.replace ? compareRef.current.path : undefined,
+            }
+          : null;
     if (cur?.path === path) {
       const canDiff = cur.kind === 'commit' || cur.kind === 'deleted' || !!opts?.comparePath || hasChange(path);
       if (opts?.comparePath) {
@@ -1234,11 +1246,20 @@ export function FilePanel({
         !opts?.skipHistory &&
         !navSteppingRef.current &&
         !restoring.current &&
-        (f.kind === 'text' || f.kind === 'deleted' || f.kind === 'commit')
+        f.kind !== 'web' &&
+        f.kind !== 'untitled'
       ) {
-        recordNavJump(prevPoint, { path, line: at?.line ?? 1, col: at?.col ?? 0, diff: willDiff || !!nextCompare, side: at?.side, comparePath: nextCompare?.path });
+        recordNavJump(
+          prevPoint,
+          f.kind === 'side' || f.kind === 'review'
+            ? { path, line: 1, col: 0, diff: false }
+            : { path, line: at?.line ?? 1, col: at?.col ?? 0, diff: willDiff || !!nextCompare, side: at?.side, comparePath: nextCompare?.path },
+        );
       }
-      curPosRef.current = { path, line: at?.line ?? 1, col: at?.col ?? 0, side: at?.side };
+      curPosRef.current =
+        f.kind === 'side' || f.kind === 'review'
+          ? { path, line: 1, col: 0, side: undefined }
+          : { path, line: at?.line ?? 1, col: at?.col ?? 0, side: at?.side };
       fileRef.current = f;
       setFile(f);
       setTabs((t) => (t.includes(path) ? t : [...t, path].slice(-30)));
@@ -1431,6 +1452,9 @@ export function FilePanel({
     if (!isReviewTab(t)) return;
     const rsid = reviewTabSession(t);
     deleteReviewMeta(rsid);
+    deleteChatScrollState(skey(hostId, rsid));
+    deleteReviewPaneState(skey(hostId, rsid));
+    pruneNavHistory((p) => p !== t);
     rpc(hostId, 'session.delete', { sessionId: rsid }).catch(() => {});
   };
   /** Closing an unused normal side chat deletes it automatically; review side chats and used side chats remain reopenable */
@@ -1444,7 +1468,12 @@ export function FilePanel({
     // let the server's full message index veto the auto-delete; on any doubt keep the session
     rpc<{ items?: unknown[] }>(hostId, 'session.userMessages', { sessionId: ssid })
       .then((r) => {
-        if ((r.items ?? []).length === 0) return rpc(hostId, 'session.delete', { sessionId: ssid });
+        if ((r.items ?? []).length === 0) {
+          deleteChatScrollState(skey(hostId, ssid));
+          deleteReviewPaneState(skey(hostId, ssid));
+          pruneNavHistory((p) => p !== t);
+          return rpc(hostId, 'session.delete', { sessionId: ssid });
+        }
       })
       .catch(() => {});
   };
@@ -1642,9 +1671,12 @@ export function FilePanel({
     lsSet(tabsKey, { tabs: persistTabs, current: persistCur });
   }, [tabs.join('|'), file?.path, root]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Drop side chat tabs whose underlying session was deleted elsewhere (e.g. from the topbar side chat menu)
+  // Drop side chat tabs and history entries whose underlying session was deleted elsewhere (e.g. from the topbar side chat menu)
   useEffect(() => {
     if (!rawHostSessions) return;
+    if (navHistRef.current.entries.some((e) => !isNavPathAvailableRef.current(e.path))) {
+      pruneNavHistory((p) => isNavPathAvailableRef.current(p));
+    }
     const dead = tabs.filter((t) => isSideTab(t) && !hostSessions.some((s) => s.id === sideTabSession(t)));
     if (!dead.length) return;
     const alive = tabs.filter((t) => !dead.includes(t));
@@ -2902,7 +2934,7 @@ export function FilePanel({
   // ---------- Shortcuts: Ctrl+P quick open, Ctrl+Shift+O symbols, Ctrl+G go to line, Ctrl+Alt+N new untitled file, nav history ----------
   useEffect(() => {
     if (!visible) return;
-    const isNavigableFile = isNavigableFileTab;
+    const isNavigableFile = isPanelNavTab;
     // Capture phase so code/file history runs before CodeMirror (selectSyntaxLeft/Right) and never leaks to outer page nav
     const onNavKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || getState().palette) return;
@@ -4244,6 +4276,37 @@ export function FilePanel({
   // and the mobile file tree overlay isn't covering the editor column.
   const sidePaneVisible = visible && pageVisible && !(narrowViewport && showTree);
 
+  const hasFileNav = isPanelNavTab(file);
+  const navBackKey = IS_MAC ? 'Ctrl+-' : 'Alt+Shift+←';
+  const navForwardKey = IS_MAC ? 'Ctrl+Shift+-' : 'Alt+Shift+→';
+  const navBtns = (
+    <>
+      <div className="wp-nav-btns">
+        <button
+          type="button"
+          className="icon-btn"
+          disabled={!navState.canBack}
+          title={tx('navBack', { v: navBackKey })}
+          aria-label={tx('navBack', { v: navBackKey })}
+          onClick={() => void stepHistory(-1)}
+        >
+          <Icon name="back" size={13} />
+        </button>
+        <button
+          type="button"
+          className="icon-btn"
+          disabled={!navState.canForward}
+          title={tx('navForward', { v: navForwardKey })}
+          aria-label={tx('navForward', { v: navForwardKey })}
+          onClick={() => void stepHistory(1)}
+        >
+          <Icon name="forward" size={13} />
+        </button>
+      </div>
+      <span className="wp-nav-sep" />
+    </>
+  );
+
   // Content of the editor column: file / changes / compare / review / side chat
   const mainView = !file ? null : file.kind === 'side' ? (
     <SideChatPane
@@ -4252,6 +4315,7 @@ export function FilePanel({
       parentSessionId={sessionId}
       sideSessionId={sideTabSession(file.path)}
       visible={sidePaneVisible}
+      navBtns={navBtns}
       onOpenFile={(relPath, line) => openReviewFile(sideTabSession(file.path), relPath, line)}
       onDeleted={() => void closeTab(file.path)}
     />
@@ -4261,6 +4325,7 @@ export function FilePanel({
       hostId={hostId}
       reviewSessionId={reviewTabSession(file.path)}
       parentSessionId={sessionId}
+      navBtns={navBtns}
       onOpenFile={(relPath, line) => openReviewFile(reviewTabSession(file.path), relPath, line)}
     />
   ) : file.kind === 'commit' ? (
@@ -4444,37 +4509,6 @@ export function FilePanel({
         />
       )}
     </div>
-  );
-
-  const hasFileNav = isNavigableFileTab(file);
-  const navBackKey = IS_MAC ? 'Ctrl+-' : 'Alt+Shift+←';
-  const navForwardKey = IS_MAC ? 'Ctrl+Shift+-' : 'Alt+Shift+→';
-  const navBtns = (
-    <>
-      <div className="wp-nav-btns">
-        <button
-          type="button"
-          className="icon-btn"
-          disabled={!navState.canBack}
-          title={tx('navBack', { v: navBackKey })}
-          aria-label={tx('navBack', { v: navBackKey })}
-          onClick={() => void stepHistory(-1)}
-        >
-          <Icon name="back" size={13} />
-        </button>
-        <button
-          type="button"
-          className="icon-btn"
-          disabled={!navState.canForward}
-          title={tx('navForward', { v: navForwardKey })}
-          aria-label={tx('navForward', { v: navForwardKey })}
-          onClick={() => void stepHistory(1)}
-        >
-          <Icon name="forward" size={13} />
-        </button>
-      </div>
-      <span className="wp-nav-sep" />
-    </>
   );
 
   return (
