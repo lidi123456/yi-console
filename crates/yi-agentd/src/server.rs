@@ -417,7 +417,9 @@ where
                     | methods::GIT_BLOB
                     | methods::GIT_BRANCH_DIFF
                     | methods::GIT_REF_DIFF
+                    | methods::GIT_REVIEW_SCOPE
                     | methods::HISTORY_READ
+                    | methods::REVIEW_MCP
             ) {
                 tokio::task::spawn_blocking(move || serde_json::to_string(&resp).unwrap())
                     .await

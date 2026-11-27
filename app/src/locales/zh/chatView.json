@@ -121,5 +121,6 @@
   "reviewToolDiff": "查看改动",
   "reviewToolScope": "查看审阅范围",
   "reviewToolAllChanges": "全部改动",
-  "reviewToolFromOffset": "从第 {{offset}} 个字符起"
+  "reviewToolFromOffset": "从第 {{offset}} 个字符起",
+  "reviewToolFromFile": "从第 {{n}} 个文件起"
 }

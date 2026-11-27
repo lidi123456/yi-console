@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-pub const READONLY_DENY_MSG: &str = "当前为严格只读代码审阅模式，禁止修改文件或改变仓库状态。请改用只读工具（如 yi_review 的 review_scope / review_diff / review_read_file / review_grep）完成审阅。";
+pub const READONLY_DENY_MSG: &str = "当前为严格只读代码审阅模式，禁止修改文件或改变仓库状态。请改用只读工具（原生读取/搜索、只读 git 命令，或 yi_review 的 review_scope / review_diff）完成审阅。";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewGuardDecision {
@@ -31,18 +31,23 @@ const SHELL_TOOLS: &[&str] = &[
 const READ_TOOLS: &[&str] = &[
     "read",
     "read_file",
+    "read_many_files",
     "view_file",
     "view_file_outline",
     "view_code_item",
     "glob",
+    "glob_files",
     "find_by_name",
     "grep",
+    "grep_files",
     "grep_search",
     "ripgrep",
     "ls",
     "list_dir",
+    "list_files",
     "find",
     "search",
+    "search_files",
     "codebase_search",
     "read_lints",
     "fs_read",
@@ -138,6 +143,7 @@ const READ_BINS: &[&str] = &[
     "false",
     "test",
     "[",
+    "findstr",
     "get-content",
     "select-string",
     "get-childitem",

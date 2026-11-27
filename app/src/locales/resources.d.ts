@@ -860,6 +860,7 @@ export default interface Resources {
     "resumed": "，已恢复",
     "reviewToolAllChanges": "全部改动",
     "reviewToolDiff": "查看改动",
+    "reviewToolFromFile": "从第 {{n}} 个文件起",
     "reviewToolFromOffset": "从第 {{offset}} 个字符起",
     "reviewToolScope": "查看审阅范围",
     "running": "运行中…",

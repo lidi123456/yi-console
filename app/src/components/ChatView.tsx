@@ -1628,7 +1628,8 @@ function toolView(it: Item & { k: 'tool' }, cwd?: string) {
   return { shown, kind, arg, parsed, err, label: generic ? it.title : toolUiLabel(shown) };
 }
 
-/** Shown names of the yi_review tools: reading and searching reuse Read / Grep, the diff and scope get their own */
+/** Shown names of the yi_review tools: reading and searching reuse Read / Grep, the diff and scope get their own.
+ *  `review_read_file` / `review_grep` are no longer served but stay here so saved review sessions still render. */
 const REVIEW_SHOWN: Record<string, string> = {
   review_read_file: 'Read',
   review_grep: 'Grep',
@@ -1649,12 +1650,13 @@ function reviewToolName(it: Item & { k: 'tool' }): string | null {
   return null;
 }
 
-/** Key argument of a yi_review call: the path (with line range or revision), the search pattern, or the diff page */
+/** Key argument of a yi_review call: the path (with line range or revision), the search pattern, the filter, or the page */
 function reviewToolArg(it: Item & { k: 'tool' }, tool: string): string {
   const inp = (it.input as Record<string, unknown> | null) ?? {};
   const inner = (inp.params as Record<string, unknown> | undefined) ?? inp;
   const str = (k: string) => (typeof inner[k] === 'string' ? (inner[k] as string) : '');
   const num = (k: string) => (typeof inner[k] === 'number' ? (inner[k] as number) : undefined);
+  const strList = (k: string) => (Array.isArray(inner[k]) ? (inner[k] as unknown[]).filter((x): x is string => typeof x === 'string' && !!x) : []);
   switch (tool) {
     case 'review_read_file': {
       const start = num('startLine');
@@ -1667,10 +1669,23 @@ function reviewToolArg(it: Item & { k: 'tool' }, tool: string): string {
       const where = str('path') || str('glob');
       return where ? `${str('pattern')} · ${where}` : str('pattern');
     }
-    case 'review_diff': {
-      const target = str('path') || t('reviewToolAllChanges');
+    case 'review_scope': {
+      const parts = [str('path'), str('glob')].filter(Boolean);
       const offset = num('offset');
-      return offset ? `${target} · ${t('reviewToolFromOffset', { offset })}` : target;
+      if (offset) parts.push(t('reviewToolFromFile', { n: offset + 1 }));
+      return parts.join(' · ');
+    }
+    case 'review_diff': {
+      const list = strList('paths');
+      const single = str('path');
+      const files = single ? [single, ...list.filter((p) => p !== single)] : list;
+      const target = files.length === 0 ? t('reviewToolAllChanges') : files.length === 1 ? files[0] : `${files[0]} (+${files.length - 1})`;
+      const parts = [target];
+      const fileOffset = num('fileOffset');
+      if (fileOffset && files.length === 0) parts.push(t('reviewToolFromFile', { n: fileOffset + 1 }));
+      const offset = num('offset');
+      if (offset) parts.push(t('reviewToolFromOffset', { offset }));
+      return parts.join(' · ');
     }
     default:
       return '';

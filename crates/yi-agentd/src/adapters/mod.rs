@@ -35,8 +35,9 @@ pub fn review_system_hint(spec: &StartSpec) -> &'static str {
     }
     "\n\n[Yi Console Read-Only Review Guard] This session is locked to STRICT READ-ONLY code review mode. \
     Do NOT attempt to write, edit, delete, or commit files, or modify git state (writes are blocked). \
-    Prefer the pre-authorized `yi_review` MCP tools (`review_scope`, `review_diff`, `review_read_file`, `review_grep`) \
-    or read-only inspection so no permission prompts are needed."
+    Your native read/grep/glob tools and read-only shell commands (`rg`, `git diff`, `git show`, `git status`) \
+    are pre-authorized without prompts—prefer them for reading files and searching code, \
+    and use `yi_review` (`review_scope`, `review_diff`) when you need the user-filtered review scope or aggregated diffs."
 }
 
 /// Everything we add to the system prompt of Claude (`--append-system-prompt`) and Codex (`developerInstructions`)

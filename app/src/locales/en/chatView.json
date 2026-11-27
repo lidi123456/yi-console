@@ -122,5 +122,6 @@
   "reviewToolDiff": "View diff",
   "reviewToolScope": "View review scope",
   "reviewToolAllChanges": "All changes",
-  "reviewToolFromOffset": "from character {{offset}}"
+  "reviewToolFromOffset": "from character {{offset}}",
+  "reviewToolFromFile": "from file {{n}}"
 }

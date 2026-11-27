@@ -331,7 +331,7 @@ pub struct GrepOpts {
 /// Turn "a, b" into one regex over /-separated relative paths, following VS Code's search globs: `*` `?` stay
 /// within a path segment, `**` crosses them, `{a,b}` alternates, `[..]` is a class. A pattern starting with `/` or `./`
 /// is anchored at the root, anything else may match at any depth; a match on a folder also covers everything inside it
-fn glob_set(list: &str) -> Result<Option<regex::Regex>> {
+pub(crate) fn glob_set(list: &str) -> Result<Option<regex::Regex>> {
     let mut alts = vec![];
     for pat in split_globs(list) {
         let anchored = pat.starts_with('/') || pat.starts_with("./");

@@ -352,15 +352,14 @@ export function buildReviewPrompt(opts: {
       .map((p) => `\`${p}\``)
       .join(', ');
     const extra = opts.prefedOmittedFiles.length > 25 ? ` (+${opts.prefedOmittedFiles.length - 25} more)` : '';
-    toolGuidance = `A partial unified diff for this review is embedded below inside \`<yi-review-diff>\`. Diff content was omitted for ${opts.prefedOmittedFiles.length} selected file(s) (e.g. >200KB, empty, or mode-only): ${omittedList}${extra}. You MUST inspect those omitted files using the pre-authorized read-only \`yi_review\` MCP tools (\`review_read_file\`, \`review_diff\`, \`review_scope\`) in addition to reviewing the embedded diff.`;
+    toolGuidance = `A partial unified diff for this review is embedded below inside \`<yi-review-diff>\`. Diff content was omitted for ${opts.prefedOmittedFiles.length} selected file(s) (e.g. >200KB, empty, or mode-only): ${omittedList}${extra}. You MUST inspect those omitted files as well, using your own native read/search tools or read-only git commands, or the \`yi_review\` MCP tool \`review_diff\` (pass \`path\` or \`paths\`). All of these are pre-authorized and read-only.`;
   } else if (opts.prefedDiff) {
     toolGuidance =
-      'The complete unified diff for this review is embedded below inside `<yi-review-diff>`. Start reviewing from it directly without re-running `git diff`. If you need surrounding file context or callers, prefer the pre-authorized read-only `yi_review` MCP tools (`review_read_file`, `review_grep`, `review_scope`, `review_diff`).';
+      'The complete unified diff for this review is embedded below inside `<yi-review-diff>`. Start reviewing from it directly without re-running `git diff`. If you need surrounding file context, definitions, or callers, use your own native read/grep/glob tools or read-only shell commands (`rg`, `git show`, ...) directly; they are pre-authorized without prompts.';
   } else if (opts.legacyDaemon) {
     toolGuidance = `Inspect the changes using read-only commands such as \`${diffCmd}\` and read surrounding code as needed.`;
   } else {
-    toolGuidance =
-      'Inspect the changes using the pre-authorized read-only `yi_review` MCP tools (`review_scope`, `review_diff`, `review_read_file`, `review_grep`) instead of running interactive shell git commands.';
+    toolGuidance = `Call the \`yi_review\` MCP tool \`review_scope\` first for the exact user-filtered file list (supports \`path\`/\`glob\` filters and \`offset\` paging). Then inspect the changes with \`review_diff\` (batch files with \`paths\` or \`fileOffset\`/\`fileLimit\`) or read-only git commands such as \`${diffCmd}\`, and use your own native read/grep/glob tools for surrounding code. All of these are pre-authorized and read-only.`;
   }
 
   const langRule = opts.zh ? 'Write all titles, summaries, and suggestions in concise Chinese.' : 'Write all titles, summaries, and suggestions in concise English.';

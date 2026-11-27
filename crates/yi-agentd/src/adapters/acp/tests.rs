@@ -60,11 +60,13 @@ fn gateway_permissions_are_recognized_only_in_exact_forms() {
     assert_eq!(gateway_tool("DeferExecuteTool", None, "DeferExecuteTool", &sess_wrapped).as_deref(), Some("mcp__yi_session__session_read"));
     assert_eq!(gateway_tool("mcp__yi_session__session_write", None, "", &none), None);
     assert_eq!(gateway_tool("Bash", None, "echo session_read (yi_session)", &json!({"command": "mcp__yi_session__session_read"})), None);
-    // yi_review exact forms
+    // yi_review exact forms (only review_scope / review_diff remain registered)
     assert_eq!(gateway_tool("mcp__yi_review__review_diff", None, "", &none).as_deref(), Some("mcp__yi_review__review_diff"));
     assert_eq!(gateway_tool("tool", None, "review_scope (yi_review)", &none).as_deref(), Some("mcp__yi_review__review_scope"));
-    let rev_wrapped = json!({"toolName": "mcp__yi_review__review_read_file", "params": {"path": "a.rs"}});
-    assert_eq!(gateway_tool("DeferExecuteTool", None, "DeferExecuteTool", &rev_wrapped).as_deref(), Some("mcp__yi_review__review_read_file"));
+    let rev_wrapped = json!({"toolName": "mcp__yi_review__review_diff", "params": {"path": "a.rs"}});
+    assert_eq!(gateway_tool("DeferExecuteTool", None, "DeferExecuteTool", &rev_wrapped).as_deref(), Some("mcp__yi_review__review_diff"));
+    assert_eq!(gateway_tool("mcp__yi_review__review_read_file", None, "", &none), None);
+    assert_eq!(gateway_tool("mcp__yi_review__review_grep", None, "", &none), None);
     assert_eq!(gateway_tool("mcp__yi_review__review_write", None, "", &none), None);
     // Antigravity single-underscore mcp_<server>_<tool> exact forms
     assert_eq!(gateway_tool("mcp_yi_browser_browser_open", None, "", &none).as_deref(), Some("mcp__yi_browser__browser_open"));
