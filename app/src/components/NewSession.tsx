@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { permModes } from '../perm';
-import { errorToast, hostStatus, onAccountsUpdated, redetectTools, replaceView, useStore, type NewSessionParams } from '../store';
+import { errorToast, getState, hostStatus, navigate, onAccountsUpdated, redetectTools, replaceView, useStore, type NewSessionParams } from '../store';
 import { setComposerText } from '../composerState';
 import { rpc } from '../transport';
 import { botCall, unmapHost } from '../bots';
@@ -10,6 +10,7 @@ import { localHost } from './BotsSection';
 import { openAccountManager } from './AccountManagerModal';
 import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
+import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
 import { type Attached, FILE_MAX, IMAGE_TYPES, localPaths, readImage, refOf, uploadChunked } from './Composer';
 import { useDrives } from './FilesView';
@@ -213,6 +214,7 @@ export function pickConfig(options: ModelConfigOption[] | null | undefined, conf
   return out;
 }
 export const PREFS_KEY = 'new-session-prefs';
+const LAST_HOST_KEY = 'last-host';
 const RECENT_KEY = 'recent-dirs';
 const RECENT_MAX = 8;
 /** At most this many directories in the directory menu (recent ones first, then those of existing sessions) */
@@ -242,12 +244,24 @@ function toolContext(ns: NewSessionParams): NewSessionToolContext {
   };
 }
 
+function resolveInitialHost(ns: NewSessionParams): string {
+  if (ns.hostId) return ns.hostId;
+  const hosts = getState().hosts.filter(
+    (h) => h.status.status === 'connected' && (!ns.bot || unmapHost(ns.bot.src, h.config.id) !== null),
+  );
+  return pickDefaultHostId(
+    hosts.map((h) => ({ id: h.config.id, connected: true })),
+    lsGet<string>(LAST_HOST_KEY, ''),
+  );
+}
+
 /** The tool selected when the page opens */
 function initialTool(ns: NewSessionParams): ToolKind {
+  const hostId = resolveInitialHost(ns);
   return resolveInitialTool({
     explicitTool: ns.tool as ToolKind | undefined,
     lastTool: lsGet<ToolKind>('last-tool', 'claude'),
-    tools: hostStatus(ns.hostId).hello?.tools,
+    tools: hostId ? hostStatus(hostId).hello?.tools : undefined,
     ctx: toolContext(ns),
   });
 }
@@ -277,9 +291,16 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [ns] = useState(params);
   const [, lang] = useLang();
   const hosts = useStore((s) => s.hosts);
+  const hostsLoaded = useStore((s) => s.hostsLoaded);
+  const transport = useStore((s) => s.transport);
   const hostSessions = useStore((s) => s.sessions);
-  const [hostId, setHostId] = useState(ns.hostId);
-  const [cwd, setCwd] = useState(() => ns.cwd ?? recentDirs(ns.hostId)[0] ?? '~');
+  const [hostId, setHostId] = useState(() => resolveInitialHost(ns));
+  const [cwd, setCwd] = useState(() => ns.cwd ?? (hostId ? recentDirs(hostId)[0] : undefined) ?? '~');
+  const userPickedCwdRef = useRef(!!ns.cwd);
+  const pickCwd = (next: string) => {
+    userPickedCwdRef.current = true;
+    setCwd(next);
+  };
   const [tool, setTool] = useState<ToolKind>(() => initialTool(ns));
   const [accountSummary, setAccountSummary] = useState<ToolAccountsSummary | null>(null);
   const [accountId, setAccountId] = useState<string>('');
@@ -443,11 +464,33 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   }, [ctx, hostId, tools, tool]);
 
   useEffect(() => {
-    if (isMobile()) return;
+    if (ns.hostId) return;
+    const hasCurrent =
+      !!hostId && hosts.some((h) => h.config.id === hostId && (!bot || unmapHost(bot.src, h.config.id) !== null));
+    if (hasCurrent) return;
+    if (!connectedHosts.length) {
+      if (hostId && !hosts.some((h) => h.config.id === hostId)) setHostId('');
+      return;
+    }
+    const nextHost = pickDefaultHostId(
+      connectedHosts.map((h) => ({ id: h.config.id, connected: true })),
+      lsGet<string>(LAST_HOST_KEY, ''),
+    );
+    if (!nextHost) return;
+    setHostId(nextHost);
+    if (!userPickedCwdRef.current) {
+      setCwd(recentDirs(nextHost)[0] ?? '~');
+    }
+  }, [ns.hostId, hostId, hosts, connectedHosts, bot]);
+
+  useEffect(() => {
+    if (isMobile() || !connected) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== ta.current && active !== cmdInput.current) return;
     const el = ta.current ?? cmdInput.current;
     el?.focus();
     el?.setSelectionRange(el.value.length, el.value.length);
-  }, [tool, hostId]);
+  }, [tool, hostId, connected]);
 
   useBack(picking, () => setPicking(false));
 
@@ -485,6 +528,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const switchHost = (id: string) => {
     if (id === hostId) return;
     // After switching hosts the old directory probably doesn't exist there; use the directory last used on that host
+    lsSet(LAST_HOST_KEY, id);
+    userPickedCwdRef.current = false;
     setHostId(id);
     setCwd(recentDirs(id)[0] ?? '~');
   };
@@ -522,6 +567,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   };
 
   const redetect = async () => {
+    if (!hostId) return;
     setDetecting(true);
     try {
       await redetectTools(hostId);
@@ -544,6 +590,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         { host: target, cwd: cwd.trim(), tool, role, model: model || undefined, effort: sendEffort || undefined, permissionMode: perm },
         src,
       );
+      lsSet(LAST_HOST_KEY, hostId);
       rememberDir(hostId, cwd.trim());
       const all = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {});
       all[tool] = { ...all[tool], perm, model, effort: sendEffort };
@@ -598,6 +645,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         cols: 120,
         rows: 32,
       });
+      lsSet(LAST_HOST_KEY, hostId);
       rememberDir(hostId, info.worktree?.repoRoot ?? info.cwd);
       lsSet('last-tool', tool);
       if (aiTool) {
@@ -660,17 +708,22 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         : isFilesMode
           ? tx('titleFiles')
           : tx('whatShouldItDo');
-  const placeholder = !connected
-    ? tx('hostNotConnected')
-    : bot
-      ? tb('newBotPlaceholder')
-      : isShellMode
-      ? tx('commandLeaveEmptyForDefault')
-      : effectiveMode === 'terminal'
-        ? tx('firstMessageTerminal')
-        : ns.handoff
-          ? tx('initialPrompt')
-          : tx('describeTask');
+  const anyHostConnecting = hosts.some((h) => h.status.status === 'connecting');
+  const waitingForHost = !connected && (!hostsLoaded || transport === 'connecting' || anyHostConnecting);
+  const noConnectedHosts = !connected && hostsLoaded && transport === 'open' && connectedHosts.length === 0 && !anyHostConnecting;
+  const placeholder = waitingForHost
+    ? tx('connectingHost')
+    : !connected
+      ? tx('hostNotConnected')
+      : bot
+        ? tb('newBotPlaceholder')
+        : isShellMode
+          ? tx('commandLeaveEmptyForDefault')
+          : effectiveMode === 'terminal'
+            ? tx('firstMessageTerminal')
+            : ns.handoff
+              ? tx('initialPrompt')
+              : tx('describeTask');
   const goLabel = bot
     ? busy
       ? tx('creating')
@@ -731,17 +784,24 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               )
             }
           >
-            <Icon name={host?.config.kind === 'local' ? 'laptop' : 'server'} size={14} />
-            <span className="truncate">{host?.config.name ?? hostId}</span>
+            {waitingForHost ? (
+              <span className="spinner mini" />
+            ) : (
+              <Icon name={host?.config.kind === 'local' ? 'laptop' : 'server'} size={14} />
+            )}
+            <span className="truncate">
+              {host?.config.name ?? (hostId || (waitingForHost ? tx('connectingHost') : tx('noConnectedHost')))}
+            </span>
             {!hostLocked && <Icon name="down" size={11} />}
           </button>
           <button
             type="button"
             className="ns-chip"
+            disabled={!hostId || !connected}
             title={cwd}
             onClick={(e) =>
               menuUnder(e, [
-                ...dirs.map((d) => ({ label: shortPath(d, home), icon: 'folder', active: d === cwd, run: () => setCwd(d) })),
+                ...dirs.map((d) => ({ label: shortPath(d, home), icon: 'folder', active: d === cwd, run: () => pickCwd(d) })),
                 '-',
                 { label: tx('browse'), icon: 'folder', run: () => setPicking(true) },
                 {
@@ -749,7 +809,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   icon: 'edit',
                   run: async () => {
                     const v = (await askText({ title: tx('workingDirectory'), value: cwd, placeholder: '~/project' }))?.trim();
-                    if (v) setCwd(v);
+                    if (v) pickCwd(v);
                   },
                 },
               ])
@@ -774,7 +834,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
           <button
             type="button"
             className="ns-chip"
-            disabled={toolLocked}
+            disabled={toolLocked || !hostId || !connected}
             title={noUsableTool ? tx('noAvailableTool') : (curTool?.version ?? curTool?.path ?? tx('tool'))}
             onClick={(e) =>
               menuUnder(e, [
@@ -815,6 +875,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             <button
               type="button"
               className="ns-chip"
+              disabled={!hostId || !connected}
               title={tx('account')}
               onClick={(e) => {
                 const list = accountSummary?.accounts ?? [];
@@ -1030,6 +1091,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         )}
         {!!ns.handoff && noUsableTool && <p className="muted small ns-note">{tx('noOtherToolIsInstalled')}</p>}
         {botBlocked && <p className="muted small ns-note">{tx('noAiToolIsInstalled')}</p>}
+        {noConnectedHosts && (
+          <p className="muted small ns-note ns-host-note">
+            <span>{tx('noConnectedHostHint')}</span>
+            <button type="button" className="link-btn" onClick={() => navigate({ kind: 'hosts' })}>
+              {tx('manageHosts')}
+            </button>
+          </p>
+        )}
         {bot && <p className="muted small ns-note ns-bot-note">{tb('newBotNote')}</p>}
         </div>
       </div>
@@ -1046,7 +1115,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               hostId={hostId}
               start={cwd}
               onPick={(p) => {
-                setCwd(p);
+                pickCwd(p);
                 setPicking(false);
               }}
               onClose={() => setPicking(false)}

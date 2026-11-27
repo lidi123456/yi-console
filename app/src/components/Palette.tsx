@@ -43,10 +43,14 @@ export function getShortcuts(): [string, string][] {
 function newSession() {
   const s = getState();
   const v = s.view;
+  if (v.kind === 'new' && !v.hostId && !v.cwd && !v.resumeId && !v.handoff && !v.bot) return;
   const hostId =
-    ('hostId' in v && s.hosts.some((h) => h.config.id === v.hostId && h.status.status === 'connected') ? v.hostId : null) ??
+    ('hostId' in v && v.hostId && s.hosts.some((h) => h.config.id === v.hostId && h.status.status === 'connected') ? v.hostId : null) ??
     s.hosts.find((h) => h.status.status === 'connected')?.config.id;
-  if (!hostId) return;
+  if (!hostId) {
+    openNewSession({});
+    return;
+  }
   const cur = v.kind === 'session' ? s.sessions[v.hostId]?.find((x) => x.id === v.sessionId) : undefined;
   openNewSession({ hostId, cwd: cur?.cwd });
 }

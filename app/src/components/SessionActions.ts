@@ -1,6 +1,6 @@
 import { getT, isEn } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
-import { errorToast, getState, loadSession, navigate, openNewSession, panelSessionId, skey, toast } from '../store';
+import { errorToast, getState, handleSessionsRemoved, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, skey, toast } from '../store';
 import { rpc } from '../transport';
 import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
@@ -237,16 +237,30 @@ export async function deleteDirSessions(hostId: string, cwd: string) {
     danger: true,
   });
   if (!ok) return;
-  let failed = 0;
-  for (const s of list) {
-    try {
-      await rpc(hostId, 'session.delete', { sessionId: s.id });
-    } catch {
-      failed++;
-    }
-  }
   const v = getState().view;
-  if ('sessionId' in v && v.hostId === hostId && list.some((s) => s.id === v.sessionId)) navigate({ kind: 'home' });
+  const activeSid = v.kind === 'session' && v.hostId === hostId ? v.sessionId : null;
+  const ordered = activeSid
+    ? [...list.filter((s) => s.id !== activeSid), ...list.filter((s) => s.id === activeSid)]
+    : list;
+  const release = markSessionsDeleting(
+    hostId,
+    ordered.map((s) => s.id),
+  );
+  const deleted: string[] = [];
+  let failed = 0;
+  try {
+    for (const s of ordered) {
+      try {
+        await rpc(hostId, 'session.delete', { sessionId: s.id });
+        deleted.push(s.id);
+      } catch {
+        failed++;
+      }
+    }
+  } finally {
+    release();
+  }
+  if (deleted.length) handleSessionsRemoved(hostId, deleted);
   toast(
     failed
       ? tx('deletedSessionsFailed', { v: list.length - failed, failed })
@@ -267,9 +281,13 @@ export async function deleteSession(hostId: string, info: SessionInfo) {
     danger: true,
   });
   if (!ok) return;
-  await call(hostId, info.id, 'session.delete');
-  const v = getState().view;
-  if ('sessionId' in v && v.sessionId === info.id) navigate({ kind: 'home' });
+  try {
+    await rpc(hostId, 'session.delete', { sessionId: info.id });
+  } catch (e) {
+    errorToast(e);
+    return;
+  }
+  handleSessionsRemoved(hostId, [info.id]);
 }
 
 /** /clear: delete this session's chat history and reset usage; the next message starts a new tool session; the Yi Console session stays the same */

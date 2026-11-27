@@ -305,6 +305,14 @@
   margin: 0;
 }
 
+.ns-host-note {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 @media (max-width: 760px) {
   .page.ns-page {
     padding: 12px 12px calc(12px + env(safe-area-inset-bottom));

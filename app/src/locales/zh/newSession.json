@@ -55,5 +55,9 @@
   "customWorktreeBranchPlaceholder": "留空则自动命名，例如 feat/my-feature",
   "menuRecommended": "推荐",
   "menuAttachExisting": "接入已有：{{branch}}",
-  "loadingDirectory": "正在加载目录…"
+  "loadingDirectory": "正在加载目录…",
+  "connectingHost": "正在连接主机…",
+  "noConnectedHost": "未连接主机",
+  "noConnectedHostHint": "当前没有已连接的主机，请先添加或连接主机。",
+  "manageHosts": "管理主机"
 }

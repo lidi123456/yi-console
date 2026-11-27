@@ -55,7 +55,6 @@
   "sessionWaitingLimit": "Session waiting for usage limit reset",
   "noSessionsYetClickTo": "No sessions yet. Click + to create one or resume from history.",
   "dragToResizeDoubleClick": "Drag to resize, double-click to reset",
-  "connectToAHostFirst": "Connect to a host first",
   "newSession3": "New Session",
   "overview": "Overview",
   "searchSessionsMessages": "Search sessions & messages",

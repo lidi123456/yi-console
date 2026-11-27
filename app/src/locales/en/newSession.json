@@ -55,5 +55,9 @@
   "customWorktreeBranchPlaceholder": "Leave empty to auto-name, e.g. feat/my-feature",
   "menuRecommended": "recommended",
   "menuAttachExisting": "Attach existing: {{branch}}",
-  "loadingDirectory": "Loading folder…"
+  "loadingDirectory": "Loading folder…",
+  "connectingHost": "Connecting to host…",
+  "noConnectedHost": "No connected host",
+  "noConnectedHostHint": "No host is connected yet. Add or connect a host first.",
+  "manageHosts": "Manage Hosts"
 }

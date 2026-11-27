@@ -26,6 +26,7 @@ import { isUnknownMethod } from './rpcError';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { markSeen, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
 import { dropRemoteHost, findBot, mapHost, refreshBots, refreshRemote, refreshRemoteHost, remoteKey, sourceOf } from './bots';
+import { recordSessionVisit, resolveAfterSessionRemoval, type SessionRef } from './sessionNav';
 import { isHostSession, isSideChatSession, type AccountLoginUpdate, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type NotifyPrefs, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
 
 const t = getT('store');
@@ -55,7 +56,7 @@ export type View =
 
 /** What the new session page opens with */
 export interface NewSessionParams {
-  hostId: string;
+  hostId?: string;
   cwd?: string;
   tool?: string;
   resumeId?: string;
@@ -89,6 +90,7 @@ export interface Upgrade {
 
 export interface State {
   hosts: HostEntry[];
+  hostsLoaded: boolean;
   localSupported: boolean;
   sessions: Record<string, SessionInfo[]>;
   view: View;
@@ -114,9 +116,10 @@ export interface State {
 
 let state: State = {
   hosts: [],
+  hostsLoaded: false,
   localSupported: true,
   sessions: {},
-  view: { kind: 'home' },
+  view: { kind: 'new' },
   deploy: {},
   upgrades: {},
   toolJobs: {},
@@ -503,6 +506,7 @@ function evictHost(hostId: string) {
     delete toolJobs[hostId];
     return { sessions, deploy, upgrades, toolJobs };
   });
+  applySessionRemoval((r) => r.hostId === hostId);
 }
 
 export async function refreshHosts() {
@@ -513,7 +517,7 @@ export async function refreshHosts() {
   for (const id of prevIds) {
     if (!nextIds.has(id)) evictHost(id);
   }
-  setState({ hosts, localSupported: r.localSupported });
+  setState({ hosts, hostsLoaded: true, localSupported: r.localSupported });
   for (const h of hosts) if (h.status.status === 'connected') {
     refreshSessions(h.config.id);
     reportLang(h.config.id);
@@ -908,11 +912,55 @@ export async function systemNotify(title: string, body: string, target?: NotifyT
   }
 }
 
-// Page back/forward: we keep our own record instead of browser history (Tauri has no address bar, and in the web build a refresh shouldn't go back to long ago)
+// Page back/forward and per-launch session MRU: kept in memory instead of browser/localStorage history
 const past: View[] = [];
 const future: View[] = [];
+let recentSessions: SessionRef[] = [];
+const pendingDeletes = new Set<string>();
 const sameView = (a: View, b: View) => JSON.stringify(a) === JSON.stringify(b);
 const syncNav = () => setState({ canBack: past.length > 0, canForward: future.length > 0 });
+
+function isValidSessionFallback(ref: SessionRef): boolean {
+  if (pendingDeletes.has(skey(ref.hostId, ref.sessionId))) return false;
+  const host = state.hosts.find((h) => h.config.id === ref.hostId);
+  if (!host || host.status.status !== 'connected') return false;
+  const info = sessionInfo(ref.hostId, ref.sessionId);
+  return !!info && !info.parentId;
+}
+
+/** Mark sessions as being deleted (e.g. directory batch deletion) so intermediate notifications do not jump to them. */
+export function markSessionsDeleting(hostId: string, sessionIds: string[]): () => void {
+  const keys = sessionIds.map((id) => skey(hostId, id));
+  for (const k of keys) pendingDeletes.add(k);
+  return () => {
+    for (const k of keys) pendingDeletes.delete(k);
+  };
+}
+
+function applySessionRemoval(isRemovedSession: (ref: SessionRef) => boolean) {
+  const res = resolveAfterSessionRemoval<View>({
+    recent: recentSessions,
+    past,
+    future,
+    currentView: getState().view,
+    isRemovedSession,
+    isValidFallback: isValidSessionFallback,
+    makeSessionView: (ref) => ({ kind: 'session', hostId: ref.hostId, sessionId: ref.sessionId }),
+    fallbackView: { kind: 'new' },
+  });
+  recentSessions = res.recent;
+  past.splice(0, past.length, ...res.past);
+  future.splice(0, future.length, ...res.future);
+  if (res.changedView) show(res.nextView);
+  syncNav();
+}
+
+/** Prune deleted sessions from navigation history and, if viewing one of them, return to the previous visited session (or New Session). */
+export function handleSessionsRemoved(hostId: string, sessionIds: string[]) {
+  if (!sessionIds.length) return;
+  const removed = new Set(sessionIds);
+  applySessionRemoval((r) => r.hostId === hostId && removed.has(r.sessionId));
+}
 
 export function goBack() {
   const v = past.pop();
@@ -960,7 +1008,7 @@ export function navigate(view: View) {
 }
 
 /** Open the new session page */
-export function openNewSession(p: NewSessionParams) {
+export function openNewSession(p: NewSessionParams = {}) {
   navigate({ kind: 'new', ...p });
 }
 
@@ -989,13 +1037,10 @@ function show(view: View) {
       return [{ hostId: v.hostId, sessionId: v.sessionId }];
     }),
   );
-  setState({ view, sidebarOpen: false, palette: false });
-  try {
-    const { seq: _seq, ...keep } = view as View & { seq?: number };
-    localStorage.setItem('yi-console-view', JSON.stringify(keep));
-  } catch {
-    /* storage unavailable */
+  if (view.kind === 'session') {
+    recentSessions = recordSessionVisit(recentSessions, { hostId: view.hostId, sessionId: view.sessionId });
   }
+  setState({ view, sidebarOpen: false, palette: false });
 }
 
 // ---------- Event entry point ----------
@@ -1193,6 +1238,7 @@ function onNotification(hostId: string, method: string, p: any) {
       setState((s) => ({
         sessions: { ...s.sessions, [hostId]: (s.sessions[hostId] ?? []).filter((x) => x.id !== p.sessionId) },
       }));
+      handleSessionsRemoved(hostId, [p.sessionId]);
       break;
     case 'session.event': {
       const key = skey(hostId, p.sessionId);
@@ -1275,14 +1321,5 @@ function onNotification(hostId: string, method: string, p: any) {
       }
       break;
     }
-  }
-}
-
-export function restoreView() {
-  try {
-    const v = JSON.parse(localStorage.getItem('yi-console-view') || 'null');
-    if (v && v.kind) setState({ view: v });
-  } catch {
-    /* ignore */
   }
 }

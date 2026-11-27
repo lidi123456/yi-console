@@ -659,7 +659,6 @@ export function Sidebar() {
     ),
   );
   const transport = useStore((s) => s.transport);
-  const firstConnected = hosts.find((h) => h.status.status === 'connected')?.config.id;
   const [filter, setFilter] = useState('');
   // The filter box is also the entry to message search: Enter or clicking the row below goes to "Search messages"
   const searchMessages = () => navigate({ kind: 'search', q: filter.trim() || undefined });
@@ -697,9 +696,7 @@ export function Sidebar() {
         <div className="side-top">
           <button
             className={`nav-item ${view.kind === 'new' ? 'active' : ''}`}
-            disabled={!firstConnected}
-            title={firstConnected ? '' : tx('connectToAHostFirst')}
-            onClick={() => firstConnected && openNewSession({ hostId: firstConnected })}
+            onClick={() => openNewSession({})}
           >
             <Icon name="edit" size={15} /> {tx('newSession3')}
           </button>

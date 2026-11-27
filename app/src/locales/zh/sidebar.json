@@ -55,7 +55,6 @@
   "sessionWaitingLimit": "有会话等待额度恢复",
   "noSessionsYetClickTo": "还没有会话，点 + 新建，或从历史里继续",
   "dragToResizeDoubleClick": "拖动调整宽度，双击还原",
-  "connectToAHostFirst": "先连上一台主机",
   "newSession3": "新的会话",
   "overview": "总览",
   "searchSessionsMessages": "搜索会话和消息",
