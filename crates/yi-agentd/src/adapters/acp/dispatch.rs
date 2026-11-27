@@ -1,10 +1,10 @@
 use super::antigravity::{
     agy_bg_meta, agy_brain_dir, agy_detached_permission, agy_detached_update,
-    agy_model_supports_effort, agy_recipient, agy_task_desc, agy_wake_end,
-    antigravity_command_text, antigravity_limit, antigravity_models, count_agy_transcript_steps,
-    current_agy_tasks, has_pending_agy_async_steps, is_agy_subagent_tool, is_agy_wakeup,
-    mark_agy_prompt_error, mark_watch_settled, parse_agy_bg_task, poll_agy_prompt_bg,
-    read_thought_level, record_agy_prompt_end, remember_agy_wake_progress, settle_agy_compactions,
+    agy_model_supports_effort, agy_needs_watch_after_prompt, agy_recipient, agy_task_desc,
+    agy_wake_end, antigravity_command_text, antigravity_limit, antigravity_models,
+    count_agy_transcript_steps, current_agy_tasks, is_agy_subagent_tool, mark_agy_prompt_error,
+    mark_watch_settled, parse_agy_bg_task, poll_agy_prompt_bg, read_thought_level,
+    record_agy_prompt_end, remember_agy_wake_progress, settle_agy_compactions,
     settle_agy_prompt_bg, step_agy_watch, AgyBgTask, AgyPendingCall, AgyStep, AgyWatch,
 };
 use super::cursor::{
@@ -118,6 +118,9 @@ fn handle_error(
             flush(st, em);
             st.agy.replay = None;
             st.agy.replay_hidden.clear();
+            st.agy.prompt_subs.clear();
+            st.agy.prompt_sub_order.clear();
+            st.agy.prompt_discover_open.clear();
             mark_agy_prompt_error(st, &agy_brain_dir());
             if let Some(m) = st.agy.compact.take() {
                 st.compact_manual = false;
@@ -400,6 +403,9 @@ fn handle_result(
             out.extend(cursor_compact_summarized(st, spec, em, r));
         }
         Pending::Prompt => {
+            if st.agy.enabled {
+                settle_agy_prompt_bg(st, em);
+            }
             flush(st, em);
             let meta_err = meta_error(r);
             if let Some(msg) = meta_err.as_ref() {
@@ -435,33 +441,26 @@ fn handle_result(
                 em.event(crate::adapters::limit_hit(Some(crate::util::now_ms() + left), Some(limit.into())));
             }
             let stop_reason = r["stopReason"].as_str().map(str::to_string);
-            let has_pending_bg = st.agy.bg_tasks.iter().any(|t| !t.done && !t.is_daemon);
-            let mut steps_ref: Option<std::sync::Arc<Vec<Value>>> = None;
-            let wake_already_in_log = if st.agy.enabled {
+            let steps_ref = if st.agy.enabled {
                 st.agy.replay = None;
                 st.agy.replay_hidden.clear();
-                settle_agy_prompt_bg(st, em);
                 let steps = st.agy.parent_transcript.steps.clone();
                 settle_agy_compactions(st, spec, em, &steps);
                 record_agy_prompt_end(st, &steps);
-                let has_wake = steps.iter().skip(st.agy.wake_from).any(is_agy_wakeup);
-                steps_ref = Some(steps);
-                has_wake
+                Some(steps)
             } else {
-                false
+                None
             };
             let should_watch = st.agy.enabled
-                && (!st.agy.carry.is_empty()
-                    || (meta_err.is_none()
-                        && limit_left.is_none()
-                        && stop_reason.as_deref() != Some("cancelled")
-                        && (!st.agy.pending_calls.is_empty()
-                            || !st.agy.open_bg_calls.is_empty()
-                            || has_pending_bg
-                            || wake_already_in_log
-                            || steps_ref
-                                .as_deref()
-                                .is_some_and(|steps| has_pending_agy_async_steps(steps, st.agy.pre_turn_steps)))));
+                && steps_ref.as_deref().is_some_and(|steps| {
+                    agy_needs_watch_after_prompt(
+                        st,
+                        steps,
+                        meta_err.is_some(),
+                        limit_left.is_some(),
+                        stop_reason.as_deref() == Some("cancelled"),
+                    )
+                });
             if should_watch {
                 if let Some(sid) = st.session_id.clone() {
                     let mut watch = AgyWatch::new(
@@ -477,6 +476,12 @@ fn handle_result(
                     .with_open_bg_calls(std::mem::take(&mut st.agy.open_bg_calls))
                     .with_pending_flush(st.agy.pending_flush.take())
                     .with_parent_transcript(st.agy.parent_transcript.clone());
+                    watch.adopt_prompt_subs(
+                        std::mem::take(&mut st.agy.prompt_sub_order),
+                        std::mem::take(&mut st.agy.prompt_subs),
+                        st.agy.prompt_discover_step,
+                        std::mem::take(&mut st.agy.prompt_discover_open),
+                    );
                     watch.adopt(std::mem::take(&mut st.agy.carry));
                     watch.adopt_bg(std::mem::take(&mut st.agy.bg_tasks), std::mem::take(&mut st.agy.seen_system_steps));
                     // The turn ends now; subagents and background tasks go on in the background
@@ -516,6 +521,15 @@ fn handle_result(
                     return Ok(out);
                 }
             }
+            for (_, mut t) in st.agy.prompt_subs.drain() {
+                let mut close_out = vec![];
+                t.lane.close_all(&mut close_out);
+                for body in close_out {
+                    em.event(body);
+                }
+            }
+            st.agy.prompt_sub_order.clear();
+            st.agy.prompt_discover_open.clear();
             for (id, _) in st.agy.pending_calls.drain() {
                 em.event(EventBody::ToolResult {
                     id,
@@ -978,7 +992,8 @@ pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
                                 .or_insert_with(|| count_agy_transcript_steps(&agy_brain_dir(), recip));
                         }
                     }
-                    st.agy.pending_calls.insert(id.clone(), AgyPendingCall { name: agy_tool.to_string(), target_subagent: target, desc: agy_task_desc(&t.input) });
+                    let seq = st.agy.next_call_seq();
+                    st.agy.pending_calls.insert(id.clone(), AgyPendingCall { seq, name: agy_tool.to_string(), target_subagent: target, desc: agy_task_desc(&t.input) });
                 } else if !t.done
                     && matches!(agy_tool.to_ascii_lowercase().as_str(), "run_command" | "run_workflow" | "schedule")
                     && !st.agy.open_bg_calls.iter().any(|(x, _)| x == &id)
@@ -1052,6 +1067,7 @@ pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
                                 done: false,
                                 announced: false,
                                 result: None,
+                                reported_at_step: None,
                             });
                             em.background_tasks(current_agy_tasks(st));
                         }

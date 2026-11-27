@@ -881,6 +881,8 @@ export default interface Resources {
     "subagentTaskDone": "子 agent 完成",
     "subagentTaskFailed": "子 agent 失败",
     "subagentTaskStopped": "子 agent 已停止",
+    "subagentToolCalls": "子 agent 执行工具 {{length}} 次",
+    "subagentToolCallsFailed": "子 agent 执行工具 {{length}} 次，其中 {{failed}} 次失败",
     "tablePreviewTitle": "表格 · {{cols}} 列 × {{rows}} 行",
     "theModelIsSlowPress": "，模型响应较慢，可以按 Esc 中断后重发",
     "thinking": "思考中…",

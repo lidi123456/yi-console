@@ -1401,7 +1401,7 @@ mod model_config_tests {
             json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Running in the background, waiting."}),
         ];
         write_agy_steps(&root, "s1", &sub);
-        let calls = HashMap::from([("tc".to_string(), AgyPendingCall { name: "invoke_subagent".into(), target_subagent: None, desc: String::new() })]);
+        let calls = HashMap::from([("tc".to_string(), AgyPendingCall { seq: 1, name: "invoke_subagent".into(), target_subagent: None, desc: String::new() })]);
         let mut watch = AgyWatch::new("p1".into(), root.clone(), 0, 4, Some("end_turn".into()), calls, HashMap::new(), true);
         let spec = agy_test_spec();
         let (mut next_id, mut pending) = (1, HashMap::new());
@@ -1769,6 +1769,7 @@ mod model_config_tests {
             done: false,
             announced: false,
             result: None,
+            reported_at_step: None,
         });
         st.agy.watch = Some(watch);
 
@@ -1900,8 +1901,8 @@ mod model_config_tests {
         let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
         let mut watch = AgyWatch::new(parent_id.into(), root.clone(), 0, 5, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
         watch.detached = true;
-        watch.add_bg_task(AgyBgTask { id: "p-partial/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
-        watch.add_bg_task(AgyBgTask { id: "p-partial/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
+        watch.add_bg_task(AgyBgTask { id: "p-partial/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
+        watch.add_bg_task(AgyBgTask { id: "p-partial/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
         st.agy.watch = Some(watch);
 
         // Two ticks settle the intermediate CycleEnd without blocking on task-b
@@ -2295,8 +2296,8 @@ mod model_config_tests {
         let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
         let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
         watch.detached = true;
-        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
-        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
+        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-a".into(), kind: "local_bash".into(), description: "Task A".into(), started_at: 1, output_file: None, tc_id: Some("tc-a".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
+        watch.add_bg_task(AgyBgTask { id: "p-cycle-grace/task-b".into(), kind: "local_bash".into(), description: "Task B".into(), started_at: 2, output_file: None, tc_id: Some("tc-b".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
         st.agy.watch = Some(watch);
 
         // Cycle 1 settles via CycleEnd (task-b still running, so watch.wake becomes false)
@@ -2355,6 +2356,7 @@ mod model_config_tests {
             done: false,
             announced: false,
             result: None,
+            reported_at_step: None,
         });
         st.agy.watch = Some(watch);
         let spec = agy_test_spec();
@@ -2702,7 +2704,7 @@ mod model_config_tests {
         let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
         let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
         watch.detached = true;
-        watch.add_bg_task(AgyBgTask { id: "p-daemon-kill/task-1".into(), kind: "local_bash".into(), description: "Package jar".into(), started_at: 1, output_file: None, tc_id: Some("tc-1".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None });
+        watch.add_bg_task(AgyBgTask { id: "p-daemon-kill/task-1".into(), kind: "local_bash".into(), description: "Package jar".into(), started_at: 1, output_file: None, tc_id: Some("tc-1".into()), is_daemon: false, timer_cond: None, done: false, announced: false, result: None, reported_at_step: None });
         st.agy.watch = Some(watch);
 
         // First poll discovers task-1 completion and streams steps 5..8 before step 10 arrives
@@ -3135,5 +3137,459 @@ mod model_config_tests {
         assert!(has_pending_agy_async_turn(root.path(), sid, 0));
         assert!(!has_pending_agy_async_steps(&steps, 3));
         assert!(!has_pending_agy_async_turn(root.path(), sid, 3));
+    }
+
+    #[test]
+    fn antigravity_subagents_completed_in_prompt_emit_before_reply_and_skip_watch() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-prompt-subs";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        let _ = prompt_with_brain_dir(
+            &mut st,
+            &em,
+            &Prompt { text: "draw 3 options".into(), images: vec![] },
+            Some(root.path()),
+        );
+
+        let subs = [
+            ("tc-1", "sub-opt-1", "Option 1", "Opt 1 report"),
+            ("tc-2", "sub-opt-2", "Option 2", "Opt 2 report"),
+            ("tc-3", "sub-opt-3", "Option 3", "Opt 3 report"),
+        ];
+        for (tc_id, _, role, _) in &subs {
+            update(
+                &mut st,
+                &em,
+                &json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": tc_id,
+                    "name": "invoke_subagent",
+                    "kind": "other",
+                    "title": "invoke_subagent",
+                    "rawInput": {"TypeName": "image-generator", "Role": role, "Prompt": role}
+                }),
+            );
+            update(
+                &mut st,
+                &em,
+                &json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": tc_id,
+                    "status": "completed"
+                }),
+            );
+        }
+
+        let mut parent_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"draw 3 options"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+                {"name":"invoke_subagent","args":{"TypeName":"image-generator","Role":"Option 1","Prompt":"Option 1"}},
+                {"name":"invoke_subagent","args":{"TypeName":"image-generator","Role":"Option 2","Prompt":"Option 2"}},
+                {"name":"invoke_subagent","args":{"TypeName":"image-generator","Role":"Option 3","Prompt":"Option 3"}}
+            ]}),
+        ];
+        for (i, (_, sid, _, _)) in subs.iter().enumerate() {
+            parent_steps.push(json!({
+                "step_index": 2 + i,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": format!("Created At: x\nCompleted At: y\nCreated the following subagent:\n{{\n  \"conversationId\": \"{sid}\"\n}}\n")
+            }));
+        }
+        write_agy_steps(root.path(), parent_id, &parent_steps);
+        for (_, sid, role, _) in &subs {
+            write_agy_steps(
+                root.path(),
+                sid,
+                &[
+                    json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p-prompt-subs</SYSTEM_MESSAGE>"}),
+                    json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"generate_image","args":{"ImageName":role}}]}),
+                ],
+            );
+        }
+
+        // Mid-prompt tick: discovers all 3 subagents, tracks live tools & background_tasks
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+        let tasks = hub.info("s").unwrap().background_tasks;
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(
+            tasks.iter().map(|t| t.description.as_str()).collect::<Vec<_>>(),
+            vec!["Option 1", "Option 2", "Option 3"]
+        );
+
+        // Subagents finish and send messages; parent produces final reply inside the same prompt
+        for (_, sid, role, report) in &subs {
+            write_agy_steps(
+                root.path(),
+                sid,
+                &[
+                    json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p-prompt-subs</SYSTEM_MESSAGE>"}),
+                    json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"generate_image","args":{"ImageName":role}}]}),
+                    json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Saved img"}),
+                    json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":parent_id,"Message":report}}]}),
+                    json!({"step_index":4,"type":"GENERIC","status":"DONE","content":"Message sent."}),
+                    json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+                ],
+            );
+            parent_steps.push(json!({
+                "step_index": parent_steps.len(),
+                "type": "SYSTEM_MESSAGE",
+                "status": "DONE",
+                "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={sid} priority=MESSAGE_PRIORITY_HIGH content={report}\n</SYSTEM_MESSAGE>")
+            }));
+        }
+        parent_steps.push(json!({
+            "step_index": parent_steps.len(),
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Here is the 3-option comparison."
+        }));
+        write_agy_steps(root.path(), parent_id, &parent_steps);
+
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Here is the 3-option comparison."}}));
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+        flush(&mut st, &em);
+        let steps_snap = st.agy.parent_transcript.steps.clone();
+        record_agy_prompt_end(&mut st, &steps_snap);
+
+        assert!(!has_pending_agy_async_steps(&steps_snap, st.agy.pre_turn_steps));
+        assert!(!agy_needs_watch_after_prompt(&mut st, &steps_snap, false, false, false));
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+
+        let evs = hub.store.events_since("s", 0, 200).unwrap();
+        let reply_idx = evs
+            .iter()
+            .position(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Here is the 3-option comparison."))
+            .unwrap();
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { id, .. } if id.starts_with("agy-sub-fallback-"))));
+        for (tc_id, _, role, report) in &subs {
+            let res_idx = evs
+                .iter()
+                .position(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == tc_id && output == report))
+                .expect("expected invoke_subagent ToolResult");
+            let done_idx = evs
+                .iter()
+                .position(|e| matches!(&e.body, EventBody::System { text } if text == &format!("后台任务完成：子 agent {role}")))
+                .expect("expected subagent done notice");
+            assert!(res_idx < reply_idx, "subagent ToolResult must precede final reply");
+            assert!(done_idx < reply_idx, "subagent done notice must precede final reply");
+        }
+    }
+
+    #[test]
+    fn antigravity_subagent_partial_prompt_completion_hands_off_running_subagent_to_watch() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-partial-subs";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        let _ = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "go".into(), images: vec![] }, Some(root.path()));
+        for (tc_id, role) in [("tc-fast", "Fast"), ("tc-slow", "Slow")] {
+            update(
+                &mut st,
+                &em,
+                &json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": tc_id,
+                    "name": "invoke_subagent",
+                    "kind": "other",
+                    "title": "invoke_subagent",
+                    "rawInput": {"TypeName": "worker", "Role": role}
+                }),
+            );
+            update(&mut st, &em, &json!({"sessionUpdate": "tool_call_update", "toolCallId": tc_id, "status": "completed"}));
+        }
+
+        let mut parent_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+                {"name":"invoke_subagent","args":{"TypeName":"worker","Role":"Fast"}},
+                {"name":"invoke_subagent","args":{"TypeName":"worker","Role":"Slow"}}
+            ]}),
+            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Created the following subagent:\n{\"conversationId\":\"sub-fast\"}"}),
+            json!({"step_index":3,"type":"GENERIC","status":"DONE","content":"Created the following subagent:\n{\"conversationId\":\"sub-slow\"}"}),
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=sub-fast priority=MESSAGE_PRIORITY_HIGH content=Fast report\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Fast done, waiting on slow."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &parent_steps);
+        write_agy_steps(
+            root.path(),
+            "sub-fast",
+            &[
+                json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p-partial-subs</SYSTEM_MESSAGE>"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":parent_id,"Message":"Fast report"}}]}),
+                json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Message sent."}),
+                json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+            ],
+        );
+        write_agy_steps(
+            root.path(),
+            "sub-slow",
+            &[
+                json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p-partial-subs</SYSTEM_MESSAGE>"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"generate_image","args":{"ImageName":"slow.jpg"}}]}),
+            ],
+        );
+
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fast done, waiting on slow."}}));
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+        flush(&mut st, &em);
+        let steps_snap = st.agy.parent_transcript.steps.clone();
+        record_agy_prompt_end(&mut st, &steps_snap);
+
+        assert!(has_pending_agy_async_steps(&steps_snap, st.agy.pre_turn_steps));
+        assert!(agy_needs_watch_after_prompt(&mut st, &steps_snap, false, false, false));
+
+        let mut watch = AgyWatch::new(
+            parent_id.into(),
+            root.path().to_path_buf(),
+            st.agy.pre_turn_steps,
+            st.agy.wake_from,
+            Some("end_turn".into()),
+            std::mem::take(&mut st.agy.pending_calls),
+            std::mem::take(&mut st.agy.send_baselines),
+            true,
+        )
+        .with_parent_transcript(st.agy.parent_transcript.clone());
+        watch.adopt_prompt_subs(
+            std::mem::take(&mut st.agy.prompt_sub_order),
+            std::mem::take(&mut st.agy.prompt_subs),
+            st.agy.prompt_discover_step,
+            std::mem::take(&mut st.agy.prompt_discover_open),
+        );
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        let tasks = hub.info("s").unwrap().background_tasks;
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, "sub-slow");
+
+        // Slow finishes later -> wakes parent
+        write_agy_steps(
+            root.path(),
+            "sub-slow",
+            &[
+                json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p-partial-subs</SYSTEM_MESSAGE>"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"generate_image","args":{"ImageName":"slow.jpg"}}]}),
+                json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Saved slow.jpg"}),
+                json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":parent_id,"Message":"Slow report"}}]}),
+                json!({"step_index":4,"type":"GENERIC","status":"DONE","content":"Message sent."}),
+                json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+            ],
+        );
+        parent_steps.push(json!({"step_index":6,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=sub-slow priority=MESSAGE_PRIORITY_HIGH content=Slow report\n</SYSTEM_MESSAGE>"}));
+        parent_steps.push(json!({"step_index":7,"type":"PLANNER_RESPONSE","status":"DONE","content":"Both done."}));
+        write_agy_steps(root.path(), parent_id, &parent_steps);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        let sync = poll_agy_watch(&mut st, &spec, &em).expect("wakeup should send session/resume");
+        assert_eq!(sync["method"], "session/resume");
+
+        let evs = hub.store.events_since("s", 0, 200).unwrap();
+        assert_eq!(
+            evs.iter().filter(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：子 agent Fast")).count(),
+            1
+        );
+        assert_eq!(
+            evs.iter().filter(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：子 agent Slow")).count(),
+            1
+        );
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Both done.")));
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { id, .. } if id.starts_with("agy-sub-fallback-"))));
+    }
+
+    #[test]
+    fn antigravity_watch_exits_immediately_when_late_flushed_prompt_reply_already_handled_subagents() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-late-flush-sub";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        let _ = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "go".into(), images: vec![] }, Some(root.path()));
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-1",
+                "name": "invoke_subagent",
+                "kind": "other",
+                "title": "invoke_subagent",
+                "rawInput": {"TypeName": "worker", "Role": "Worker"}
+            }),
+        );
+        update(&mut st, &em, &json!({"sessionUpdate": "tool_call_update", "toolCallId": "tc-1", "status": "completed"}));
+
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"worker","Role":"Worker"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Created the following subagent:\n{\"conversationId\":\"sub-1\"}"}),
+            json!({"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=sub-1 priority=MESSAGE_PRIORITY_HIGH content=Done report\n</SYSTEM_MESSAGE>"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        write_agy_steps(
+            root.path(),
+            "sub-1",
+            &[
+                json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p-late-flush-sub</SYSTEM_MESSAGE>"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":parent_id,"Message":"Done report"}}]}),
+                json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Message sent."}),
+                json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+            ],
+        );
+
+        // Prompt reply streamed over ACP, but step[4] hasn't flushed to disk yet
+        update(&mut st, &em, &json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Prompt final answer."}}));
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+        flush(&mut st, &em);
+        let steps_snap = st.agy.parent_transcript.steps.clone();
+        record_agy_prompt_end(&mut st, &steps_snap);
+        assert!(st.agy.pending_flush.is_some());
+        assert!(agy_needs_watch_after_prompt(&mut st, &steps_snap, false, false, false));
+
+        let mut watch = AgyWatch::new(
+            parent_id.into(),
+            root.path().to_path_buf(),
+            st.agy.pre_turn_steps,
+            st.agy.wake_from,
+            Some("end_turn".into()),
+            std::mem::take(&mut st.agy.pending_calls),
+            std::mem::take(&mut st.agy.send_baselines),
+            true,
+        )
+        .with_pending_flush(st.agy.pending_flush.take())
+        .with_parent_transcript(st.agy.parent_transcript.clone());
+        watch.adopt_prompt_subs(
+            std::mem::take(&mut st.agy.prompt_sub_order),
+            std::mem::take(&mut st.agy.prompt_subs),
+            st.agy.prompt_discover_step,
+            std::mem::take(&mut st.agy.prompt_discover_open),
+        );
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(st.agy.watch.is_some());
+        assert!(st.agy.watch.as_ref().unwrap().cycle_start.is_none());
+
+        // Final PLANNER_RESPONSE flushes to disk -> watch exits immediately without waiting 20s or emitting fallback
+        steps.push(json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Prompt final answer."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(st.agy.watch.is_none(), "watch must exit immediately once late-flushed prompt reply covers subagent");
+        assert_eq!(st.agy.wake_from, 5);
+        assert_eq!(st.agy.last_streamed_steps, 5);
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        let replies: Vec<&str> = evs.iter().filter_map(|e| match &e.body {
+            EventBody::AssistantText { text, .. } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(replies, vec!["Prompt final answer."]);
+    }
+
+    #[test]
+    fn antigravity_detached_subagent_grace_expiry_does_not_fabricate_assistant_text() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-detached-grace";
+        let sub_id = "sub-det-1";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+
+        write_agy_steps(
+            root.path(),
+            parent_id,
+            &[
+                json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"worker","Role":"Detached"}}]}),
+                json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Created the following subagent:\n{\"conversationId\":\"sub-det-1\"}"}),
+                json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Started detached worker."}),
+                json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=sub-det-1 priority=MESSAGE_PRIORITY_HIGH content=Detached raw report\n</SYSTEM_MESSAGE>"}),
+            ],
+        );
+        write_agy_steps(
+            root.path(),
+            sub_id,
+            &[
+                json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>sender=p-detached-grace</SYSTEM_MESSAGE>"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":parent_id,"Message":"Detached raw report"}}]}),
+                json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Message sent."}),
+                json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+            ],
+        );
+
+        let calls = HashMap::from([(
+            "tc-det".to_string(),
+            AgyPendingCall { seq: 1, name: "invoke_subagent".into(), target_subagent: None, desc: "Detached".into() },
+        )]);
+        let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 4, Some("end_turn".into()), calls, HashMap::new(), true);
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(st.agy.watch.is_some());
+
+        // High-priority wakeup waits past WAKEUP_GRACE (20s) up to WAKEUP_START_TIMEOUT (300s)
+        st.agy.watch.as_mut().unwrap().all_subagents_done_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(25));
+        st.agy.watch.as_mut().unwrap().wakeup_seen_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(25));
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(st.agy.watch.is_some());
+
+        // Grace expires past WAKEUP_START_TIMEOUT without any parent wakeup reply -> settles ToolResult without fabricating AssistantText
+        st.agy.watch.as_mut().unwrap().all_subagents_done_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(305));
+        st.agy.watch.as_mut().unwrap().wakeup_seen_at = Some(tokio::time::Instant::now() - std::time::Duration::from_secs(305));
+        assert!(poll_agy_watch(&mut st, &spec, &em).is_none());
+        assert!(st.agy.watch.is_none());
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "tc-det" && output == "Detached raw report")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：子 agent Detached")));
+        assert!(!evs.iter().any(|e| matches!(e.body, EventBody::AssistantText { .. })));
+    }
+
+    #[test]
+    fn antigravity_parallel_invoke_subagent_binds_deterministically() {
+        let mut calls = HashMap::from([
+            ("tc-3".to_string(), AgyPendingCall { seq: 3, name: "invoke_subagent".into(), target_subagent: None, desc: "Gamma".into() }),
+            ("tc-1".to_string(), AgyPendingCall { seq: 1, name: "invoke_subagent".into(), target_subagent: None, desc: "Alpha".into() }),
+            ("tc-2".to_string(), AgyPendingCall { seq: 2, name: "invoke_subagent".into(), target_subagent: None, desc: "Beta".into() }),
+        ]);
+        // Out-of-order GENERIC completions match strictly by Role/desc
+        bind_agy_pending_subagent_call(&mut calls, "sub-g", Some("invoke_subagent"), Some(&json!({"Role":"Gamma"})));
+        bind_agy_pending_subagent_call(&mut calls, "sub-a", Some("invoke_subagent"), Some(&json!({"Role":"Alpha"})));
+        bind_agy_pending_subagent_call(&mut calls, "sub-b", Some("invoke_subagent"), Some(&json!({"Role":"Beta"})));
+        assert_eq!(calls["tc-1"].target_subagent.as_deref(), Some("sub-a"));
+        assert_eq!(calls["tc-2"].target_subagent.as_deref(), Some("sub-b"));
+        assert_eq!(calls["tc-3"].target_subagent.as_deref(), Some("sub-g"));
+
+        // Identical/empty descriptions fall back deterministically to monotonic seq order
+        let mut fifo = HashMap::from([
+            ("tc-z".to_string(), AgyPendingCall { seq: 10, name: "invoke_subagent".into(), target_subagent: None, desc: String::new() }),
+            ("tc-y".to_string(), AgyPendingCall { seq: 11, name: "invoke_subagent".into(), target_subagent: None, desc: String::new() }),
+            ("tc-x".to_string(), AgyPendingCall { seq: 12, name: "invoke_subagent".into(), target_subagent: None, desc: String::new() }),
+        ]);
+        bind_agy_pending_subagent_call(&mut fifo, "sub-1", Some("invoke_subagent"), None);
+        bind_agy_pending_subagent_call(&mut fifo, "sub-2", Some("invoke_subagent"), None);
+        bind_agy_pending_subagent_call(&mut fifo, "sub-3", Some("invoke_subagent"), None);
+        assert_eq!(fifo["tc-z"].target_subagent.as_deref(), Some("sub-1"));
+        assert_eq!(fifo["tc-y"].target_subagent.as_deref(), Some("sub-2"));
+        assert_eq!(fifo["tc-x"].target_subagent.as_deref(), Some("sub-3"));
     }
 }

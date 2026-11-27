@@ -302,7 +302,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                 if let Some(m) = next_effort(&mut st) { let _ = p.send(&m).await; }
                 drain_queued_prompt(&mut st, &em, &mut p).await;
             }
-            _ = agy_tick.tick(), if agy_refresh.is_none() && (st.agy.watch.is_some() || (st.agy.enabled && (!st.agy.open_bg_calls.is_empty() || !st.agy.bg_tasks.is_empty() || !st.agy.carry.bg_tasks.is_empty()))) => {
+            _ = agy_tick.tick(), if agy_refresh.is_none() && (st.agy.watch.is_some() || (st.agy.enabled && st.prompting && (!st.agy.open_bg_calls.is_empty() || !st.agy.bg_tasks.is_empty() || !st.agy.carry.bg_tasks.is_empty() || !st.agy.pending_calls.is_empty() || !st.agy.prompt_subs.is_empty() || !st.agy.carry.subs.is_empty()))) => {
                 if let Some(req) = snapshot_agy_refresh(&st, false) {
                     agy_refresh = Some(tokio::task::spawn_blocking(move || run_agy_refresh(req)));
                 } else if st.agy.watch.is_some() {
@@ -344,7 +344,17 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                             AgyRefreshKind::PromptBg => {
                                 let now = tokio::time::Instant::now();
                                 st.agy.parent_transcript.apply_delta(batch.parent, now);
-                                poll_agy_prompt_bg_loaded(&mut st, &em);
+                                let mut preloaded_subs = HashSet::new();
+                                for (sub_id, delta) in batch.subs {
+                                    if let Some(tracker) = st.agy.prompt_subs.get_mut(&sub_id) {
+                                        tracker.transcript.apply_delta(delta, now);
+                                        preloaded_subs.insert(sub_id);
+                                    } else if let Some((_, tracker)) = st.agy.carry.subs.iter_mut().find(|(id, _)| id == &sub_id) {
+                                        tracker.transcript.apply_delta(delta, now);
+                                        preloaded_subs.insert(sub_id);
+                                    }
+                                }
+                                poll_agy_prompt_bg_loaded(&mut st, &em, &batch.brain_dir, Some(&preloaded_subs));
                                 drain_queued_prompt(&mut st, &em, &mut p).await;
                             }
                             AgyRefreshKind::Idle => {
@@ -567,6 +577,9 @@ fn prompt_with_brain_dir(st: &mut State, em: &Emitter, p: &Prompt, brain_dir: Op
     st.kiro.turn_credits = 0.0;
     st.agy.pending_calls.clear();
     st.agy.send_baselines.clear();
+    st.agy.prompt_subs.clear();
+    st.agy.prompt_sub_order.clear();
+    st.agy.prompt_discover_open.clear();
     st.agy.open_bg_calls.clear();
     st.agy.bg_tasks.clear();
     st.agy.seen_system_steps.clear();
@@ -583,6 +596,7 @@ fn prompt_with_brain_dir(st: &mut State, em: &Emitter, p: &Prompt, brain_dir: Op
         _ => std::sync::Arc::new(vec![]),
     };
     st.agy.pre_turn_steps = pre_steps.len();
+    st.agy.prompt_discover_step = st.agy.pre_turn_steps;
     st.agy.wake_from = st.agy.pre_turn_steps;
     st.agy.pending_flush = None;
     st.agy.replay = if st.agy.enabled {

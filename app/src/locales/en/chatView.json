@@ -63,6 +63,8 @@
   "thinking3": "Thinking",
   "working": "Working",
   "subagentTag": "Subagent",
+  "subagentToolCallsFailed": "Subagent ran {{length}} tool calls, {{failed}} failed",
+  "subagentToolCalls": "Subagent ran {{length}} tool calls",
   "toolCallsFailed": "{{length}} tool calls, {{failed}} failed",
   "toolCalls": "{{length}} tool calls",
   "slowResponseTapStopTo": ". Slow response — tap Stop to interrupt and resend",

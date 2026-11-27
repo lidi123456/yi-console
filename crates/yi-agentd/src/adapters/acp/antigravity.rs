@@ -36,8 +36,13 @@ pub(super) struct AgyState {
     pub(super) pending_flush: Option<AgyPendingPromptFlush>,
     /// Parent transcript step count known to be at or past agy's own ACP stream cursor
     pub(super) last_streamed_steps: usize,
+    pub(super) next_call_seq: u64,
     pub(super) pending_calls: HashMap<String, AgyPendingCall>,
     pub(super) send_baselines: HashMap<String, usize>,
+    pub(super) prompt_subs: HashMap<String, AgySubagentTracker>,
+    pub(super) prompt_sub_order: Vec<String>,
+    pub(super) prompt_discover_step: usize,
+    pub(super) prompt_discover_open: VecDeque<(String, Value)>,
     pub(super) open_bg_calls: VecDeque<(String, String)>,
     pub(super) bg_tasks: Vec<AgyBgTask>,
     pub(super) parent_transcript: AgyTranscript,
@@ -48,6 +53,13 @@ pub(super) struct AgyState {
     /// Active pre-turn replay guard during an Antigravity `session/prompt`
     pub(super) replay: Option<AgyReplayGuard>,
     pub(super) replay_hidden: HashSet<String>,
+}
+
+impl AgyState {
+    pub(super) fn next_call_seq(&mut self) -> u64 {
+        self.next_call_seq += 1;
+        self.next_call_seq
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -153,12 +165,26 @@ pub(super) fn snapshot_agy_refresh(st: &State, idle: bool) -> Option<AgyRefreshR
             subs,
         });
     }
+    let mut subs = Vec::new();
+    let mut seen = HashSet::new();
+    for id in &st.agy.prompt_sub_order {
+        if let Some(tracker) = st.agy.prompt_subs.get(id).filter(|t| !t.done) {
+            if seen.insert(id.clone()) {
+                subs.push((id.clone(), tracker.transcript.cursor()));
+            }
+        }
+    }
+    for (id, tracker) in &st.agy.carry.subs {
+        if !tracker.done && seen.insert(id.clone()) {
+            subs.push((id.clone(), tracker.transcript.cursor()));
+        }
+    }
     Some(AgyRefreshRequest {
         kind: AgyRefreshKind::PromptBg,
         brain_dir,
         parent_sid,
         parent: st.agy.parent_transcript.cursor(),
-        subs: Vec::new(),
+        subs,
     })
 }
 
@@ -1577,39 +1603,109 @@ pub(super) fn clean_agy_generic_output(raw: &str, media: Option<&Vec<Value>>) ->
 }
 
 pub(super) fn has_pending_agy_async_steps(steps: &[Value], pre_turn_steps: usize) -> bool {
+    has_pending_agy_async_steps_with_stopped(steps, pre_turn_steps, &HashSet::new())
+}
+
+pub(super) fn has_pending_agy_async_steps_with_stopped(
+    steps: &[Value],
+    pre_turn_steps: usize,
+    stopped_subs: &HashSet<String>,
+) -> bool {
     if pre_turn_steps >= steps.len() {
         return false;
     }
     let slice = &steps[pre_turn_steps..];
-    let mut launched_sub = false;
-    let mut has_bg = false;
+    let mut sub_ids: Vec<String> = Vec::new();
+    let mut bg_ids: Vec<(String, Option<String>)> = Vec::new();
+    let mut unbound_spawn_calls: usize = 0;
+    let mut reported_sub: HashMap<String, usize> = HashMap::new();
+    let mut reported_bg: HashMap<String, usize> = HashMap::new();
+    let mut canceled_timers: HashSet<String> = HashSet::new();
     let mut open_calls: VecDeque<(String, Value)> = VecDeque::new();
-    for s in slice {
+    for (idx, s) in slice.iter().enumerate() {
         match s["type"].as_str().unwrap_or("") {
             "PLANNER_RESPONSE" => {
                 open_calls.clear();
                 for tc in s["tool_calls"].as_array().into_iter().flatten() {
                     let name = tc["name"].as_str().unwrap_or("");
-                    if is_agy_subagent_tool(name, &tc["args"]) {
-                        launched_sub = true;
+                    let lower = name.to_ascii_lowercase();
+                    if lower == "invoke_subagent" || (lower == "swarm" && tc["args"]["action"].as_str() == Some("add")) {
+                        unbound_spawn_calls += 1;
+                    } else if lower == "send_message" {
+                        if let Some(recip) = agy_recipient(&tc["args"]) {
+                            if !sub_ids.iter().any(|id| id == recip) {
+                                sub_ids.push(recip.to_string());
+                            }
+                            reported_sub.remove(recip);
+                        }
                     }
                     open_calls.push_back((name.to_string(), tc["args"].clone()));
                 }
             }
             "GENERIC" => {
                 let content = s["content"].as_str().unwrap_or("");
-                if !extract_created_subagent_ids(content).is_empty() {
-                    launched_sub = true;
-                }
                 let call = open_calls.pop_front();
+                let created = extract_created_subagent_ids(content);
+                if !created.is_empty() {
+                    let is_spawn_call = call.as_ref().is_some_and(|(n, a)| {
+                        let l = n.to_ascii_lowercase();
+                        l == "invoke_subagent" || (l == "swarm" && a["action"].as_str() == Some("add"))
+                    });
+                    if is_spawn_call {
+                        unbound_spawn_calls = unbound_spawn_calls.saturating_sub(1);
+                    }
+                    for sub_id in created {
+                        if !sub_ids.iter().any(|id| id == &sub_id) {
+                            sub_ids.push(sub_id);
+                        }
+                    }
+                } else if matches!(s["status"].as_str(), Some("ERROR" | "INVALID"))
+                    && call.as_ref().is_some_and(|(n, a)| {
+                        let l = n.to_ascii_lowercase();
+                        l == "invoke_subagent" || (l == "swarm" && a["action"].as_str() == Some("add"))
+                    })
+                {
+                    unbound_spawn_calls = unbound_spawn_calls.saturating_sub(1);
+                }
                 if s["status"].as_str() == Some("RUNNING") {
                     if let Some(parsed) = parse_agy_bg_task(content) {
-                        let (_, is_daemon, _, _) = match call {
+                        let (_, is_daemon, timer_cond, _) = match call {
                             Some((name, args)) => agy_bg_meta(&name, &args, &parsed.description),
                             None => agy_bg_meta("", &Value::Null, &parsed.description),
                         };
-                        if !is_daemon {
-                            has_bg = true;
+                        if !is_daemon && !bg_ids.iter().any(|(id, _)| id == &parsed.id) {
+                            bg_ids.push((parsed.id, timer_cond));
+                        }
+                    }
+                }
+            }
+            "SYSTEM_MESSAGE" => {
+                if s["status"].as_str().is_none_or(|st| st == "DONE") {
+                    let content = s["content"].as_str().unwrap_or("");
+                    for sub_id in &sub_ids {
+                        if content.contains(&format!("sender={sub_id} ")) || content.contains(&format!("sender={sub_id}\n")) {
+                            reported_sub.insert(sub_id.clone(), idx);
+                        }
+                    }
+                    if let Some(notice) = agy_task_notice(content) {
+                        let sender = match &notice {
+                            AgyTaskNotice::Finished { id, .. } | AgyTaskNotice::Canceled { id, .. } => id.as_str(),
+                            AgyTaskNotice::Message { sender, .. } => sender.as_str(),
+                        };
+                        match &notice {
+                            AgyTaskNotice::Finished { id, .. } | AgyTaskNotice::Canceled { id, .. } => {
+                                reported_bg.insert(id.clone(), idx);
+                            }
+                            AgyTaskNotice::Message { sender: s_id, .. } => {
+                                reported_bg.insert(s_id.clone(), idx);
+                            }
+                        }
+                        if sender != "system" {
+                            for (bg_id, timer_cond) in &bg_ids {
+                                if timer_cond.as_deref() == Some("any") || timer_cond.as_deref() == Some(sender) {
+                                    canceled_timers.insert(bg_id.clone());
+                                }
+                            }
                         }
                     }
                 }
@@ -1617,14 +1713,38 @@ pub(super) fn has_pending_agy_async_steps(steps: &[Value], pre_turn_steps: usize
             _ => {}
         }
     }
-    if !launched_sub && !has_bg {
+    if sub_ids.is_empty() && bg_ids.is_empty() && unbound_spawn_calls == 0 {
         return false;
     }
-    // Still pending unless a SYSTEM_MESSAGE already woke the parent and produced a finished empty-tool PLANNER_RESPONSE
-    match slice.iter().rposition(is_agy_wakeup) {
-        None => true,
-        Some(wi) => !slice[wi + 1..].iter().any(is_agy_final_reply),
+    if unbound_spawn_calls > 0 {
+        return match slice.iter().rposition(is_agy_wakeup) {
+            None => true,
+            Some(wi) => !slice[wi + 1..].iter().any(is_agy_final_reply),
+        };
     }
+    for sub_id in &sub_ids {
+        if stopped_subs.contains(sub_id) {
+            continue;
+        }
+        let Some(&report_idx) = reported_sub.get(sub_id) else {
+            return true;
+        };
+        if !slice[report_idx + 1..].iter().any(is_agy_final_reply) {
+            return true;
+        }
+    }
+    for (bg_id, _) in &bg_ids {
+        if canceled_timers.contains(bg_id) {
+            continue;
+        }
+        let Some(&report_idx) = reported_bg.get(bg_id) else {
+            return true;
+        };
+        if !slice[report_idx + 1..].iter().any(is_agy_final_reply) {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(dead_code)]
@@ -1646,6 +1766,7 @@ pub(super) struct AgyBgTask {
     pub(super) done: bool,
     pub(super) announced: bool,
     pub(super) result: Option<(String, bool)>,
+    pub(super) reported_at_step: Option<usize>,
 }
 
 impl AgyBgTask {
@@ -1668,7 +1789,7 @@ pub(super) struct AgyLaneCall {
     pub(super) args: Value,
 }
 
-pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step: &Value, out: &mut AgyOut, announce: bool) {
+pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step_idx: usize, step: &Value, out: &mut AgyOut, announce: bool) {
     if !is_agy_system(step) || step["status"].as_str() != Some("DONE") {
         return;
     }
@@ -1687,6 +1808,7 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step: &Value,
         match &notice {
             AgyTaskNotice::Finished { id, output, is_error } if t.id == *id => {
                 t.done = true;
+                t.reported_at_step = Some(step_idx);
                 let truncated = crate::util::truncate(output, 64 * 1024);
                 t.result = Some((truncated.clone(), *is_error));
                 if let Some(tc_id) = t.tc_id.take() {
@@ -1701,6 +1823,7 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step: &Value,
             }
             AgyTaskNotice::Canceled { id, output } if t.id == *id => {
                 t.done = true;
+                t.reported_at_step = Some(step_idx);
                 let truncated = crate::util::truncate(output, 64 * 1024);
                 t.result = Some((truncated.clone(), true));
                 if let Some(tc_id) = t.tc_id.take() {
@@ -1714,6 +1837,7 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step: &Value,
             }
             AgyTaskNotice::Message { sender: s, output } if t.id == *s => {
                 t.done = true;
+                t.reported_at_step = Some(step_idx);
                 let truncated = crate::util::truncate(output, 64 * 1024);
                 t.result = Some((truncated.clone(), false));
                 if let Some(tc_id) = t.tc_id.take() {
@@ -1729,6 +1853,7 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step: &Value,
                 if sender != "system" && (t.timer_cond.as_deref() == Some("any") || t.timer_cond.as_deref() == Some(sender)) {
                     t.done = true;
                     t.announced = true;
+                    t.reported_at_step = Some(step_idx);
                     t.result = Some((String::new(), false));
                     if let Some(tc_id) = t.tc_id.take() {
                         out.push(EventBody::ToolResult { id: tc_id, output: String::new(), is_error: false });
@@ -1786,6 +1911,7 @@ impl AgyToolLane {
                         done: false,
                         announced: false,
                         result: None,
+                        reported_at_step: None,
                     });
                     return;
                 }
@@ -1801,7 +1927,7 @@ impl AgyToolLane {
 
     /// A SYSTEM_MESSAGE: fills a background task's result when it reports finished/canceled
     pub(super) fn system(&mut self, watch_out: &mut AgyOut, step: &Value) {
-        settle_bg_tasks_with_system(&mut self.background, step, watch_out, false);
+        settle_bg_tasks_with_system(&mut self.background, 0, step, watch_out, false);
         self.background.retain(|b| !b.done);
     }
 
@@ -1841,10 +1967,13 @@ pub(super) struct AgySubagentTracker {
     pub(super) announced: bool,
     /// Its "waiting for an approval" error was posted
     pub(super) stall_reported: bool,
+    /// Parent transcript step index of the latest `SYSTEM_MESSAGE` from this subagent
+    pub(super) reported_at_step: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct AgyPendingCall {
+    pub(super) seq: u64,
     pub(super) name: String,
     pub(super) target_subagent: Option<String>,
     /// Shown in the background task list for the subagent it starts
@@ -1938,8 +2067,9 @@ pub(super) struct AgyWatch {
     /// This pass produced the parent's own events (its wakeup), which reopen a detached turn
     pub(super) wake: bool,
     pub(super) wake_failed: bool,
-    pub(super) emitted_wake_text: bool,
     pub(super) compacted: bool,
+    pub(super) next_call_seq: u64,
+    pub(super) prompt_flushed_until: usize,
     pub(super) unresumed_items: VecDeque<AgyWakeReplayItem>,
     pub(super) out: AgyOut,
     pub(super) settled_tc_ids: Vec<String>,
@@ -1956,6 +2086,7 @@ impl AgyWatch {
         send_baselines: HashMap<String, usize>,
         stall_check: bool,
     ) -> Self {
+        let next_call_seq = pending_calls.values().map(|c| c.seq).max().unwrap_or(0);
         let mut watch = Self {
             parent_sid,
             brain_dir,
@@ -1989,8 +2120,9 @@ impl AgyWatch {
             reopened: false,
             wake: false,
             wake_failed: false,
-            emitted_wake_text: false,
             compacted: false,
+            next_call_seq,
+            prompt_flushed_until: 0,
             unresumed_items: VecDeque::new(),
             out: vec![],
             settled_tc_ids: vec![],
@@ -2016,24 +2148,39 @@ impl AgyWatch {
         self
     }
 
-    pub(super) fn add_subagent(&mut self, sub_id: String, explicit_start: Option<usize>) {
-        if self.subagents.contains_key(&sub_id) {
-            return;
+    pub(super) fn adopt_prompt_subs(
+        &mut self,
+        order: Vec<String>,
+        mut subs: HashMap<String, AgySubagentTracker>,
+        discover_step: usize,
+        discover_open: VecDeque<(String, Value)>,
+    ) {
+        self.next_parent_discover_step = self.next_parent_discover_step.max(discover_step);
+        self.discover_open = discover_open;
+        for id in order {
+            if let Some(t) = subs.remove(&id) {
+                if !self.subagents.contains_key(&id) {
+                    if !t.done {
+                        self.all_subagents_done_at = None;
+                    }
+                    self.subagent_order.push(id.clone());
+                    self.subagents.insert(id, t);
+                }
+            }
         }
-        let start_step = explicit_start.unwrap_or_else(|| {
-            // Reused via send_message: start at the last message from this parent, else from the beginning
-            let steps = read_agy_transcript_steps(&self.brain_dir, &sub_id);
-            steps
-                .iter()
-                .rposition(|s| is_agy_system(s) && s["content"].as_str().unwrap_or("").contains(&self.parent_sid))
-                .unwrap_or(0)
-        });
-        self.subagent_order.push(sub_id.clone());
-        self.subagents.insert(
+    }
+
+    pub(super) fn add_subagent(&mut self, sub_id: String, explicit_start: Option<usize>) {
+        if add_subagent_to_map(
+            &mut self.subagent_order,
+            &mut self.subagents,
+            &self.brain_dir,
+            &self.parent_sid,
             sub_id,
-            AgySubagentTracker { start_step, next_step: start_step, started_at: crate::util::now_ms(), ..Default::default() },
-        );
-        self.all_subagents_done_at = None;
+            explicit_start,
+        ) {
+            self.all_subagents_done_at = None;
+        }
     }
 
     pub(super) fn add_bg_task(&mut self, task: AgyBgTask) {
@@ -2181,31 +2328,248 @@ pub(super) fn extract_system_message_content(msg: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-pub(super) fn flush_ready_pending_calls(watch: &mut AgyWatch, force_all: bool) {
-    let all_done = !watch.subagents.is_empty() && watch.subagents.values().all(|t| t.done);
-    let combined: String = watch
-        .subagent_order
-        .iter()
-        .filter_map(|sid| watch.subagents.get(sid))
+const AGY_SUBAGENT_STALL: std::time::Duration = std::time::Duration::from_secs(30);
+
+pub(super) fn agy_step_handled_before(steps: &[Value], report_step: Option<usize>, wake_from: usize) -> bool {
+    let Some(si) = report_step else {
+        return false;
+    };
+    si < wake_from
+        && steps
+            .get(si + 1..wake_from.min(steps.len()))
+            .is_some_and(|tail| tail.iter().any(is_agy_final_reply))
+}
+
+fn add_subagent_to_map(
+    order: &mut Vec<String>,
+    map: &mut HashMap<String, AgySubagentTracker>,
+    brain_dir: &std::path::Path,
+    parent_sid: &str,
+    sub_id: String,
+    explicit_start: Option<usize>,
+) -> bool {
+    if map.contains_key(&sub_id) {
+        return false;
+    }
+    let start_step = explicit_start.unwrap_or_else(|| {
+        // Reused via send_message: start at the last message from this parent, else from the beginning
+        let steps = read_agy_transcript_steps(brain_dir, &sub_id);
+        steps
+            .iter()
+            .rposition(|s| is_agy_system(s) && s["content"].as_str().unwrap_or("").contains(parent_sid))
+            .unwrap_or(0)
+    });
+    order.push(sub_id.clone());
+    map.insert(
+        sub_id,
+        AgySubagentTracker {
+            start_step,
+            next_step: start_step,
+            started_at: crate::util::now_ms(),
+            ..Default::default()
+        },
+    );
+    true
+}
+
+fn reopen_subagent_for_send(tracker: &mut AgySubagentTracker, step_idx: usize, explicit_baseline: Option<usize>) -> bool {
+    if tracker.done && (tracker.reported_at_step.is_some_and(|r| step_idx > r) || explicit_baseline.is_some()) {
+        tracker.done = false;
+        tracker.stopped = false;
+        tracker.announced = false;
+        tracker.reply = None;
+        tracker.reported_at_step = None;
+        tracker.stall_reported = false;
+        if let Some(b) = explicit_baseline {
+            tracker.next_step = tracker.next_step.max(b);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn bind_agy_pending_subagent_call(
+    pending_calls: &mut HashMap<String, AgyPendingCall>,
+    sub_id: &str,
+    call_name: Option<&str>,
+    call_args: Option<&Value>,
+) {
+    let want_desc = call_args.map(agy_task_desc).unwrap_or_default();
+    let is_matching_kind = |c: &AgyPendingCall| {
+        if c.target_subagent.is_some() {
+            return false;
+        }
+        match call_name {
+            Some(cn) if cn.eq_ignore_ascii_case("invoke_subagent") || cn.eq_ignore_ascii_case("swarm") => {
+                c.name.eq_ignore_ascii_case(cn)
+            }
+            _ => c.name.eq_ignore_ascii_case("invoke_subagent") || c.name.eq_ignore_ascii_case("swarm"),
+        }
+    };
+    let exact = if !want_desc.is_empty() {
+        pending_calls
+            .iter()
+            .filter(|(_, c)| is_matching_kind(c) && c.desc == want_desc)
+            .min_by(|(ka, a), (kb, b)| a.seq.cmp(&b.seq).then_with(|| ka.cmp(kb)))
+            .map(|(k, _)| k.clone())
+    } else {
+        None
+    };
+    let picked = exact.or_else(|| {
+        pending_calls
+            .iter()
+            .filter(|(_, c)| is_matching_kind(c))
+            .min_by(|(ka, a), (kb, b)| a.seq.cmp(&b.seq).then_with(|| ka.cmp(kb)))
+            .map(|(k, _)| k.clone())
+    });
+    if let Some(call_id) = picked {
+        if let Some(call) = pending_calls.get_mut(&call_id) {
+            call.target_subagent = Some(sub_id.to_string());
+        }
+    }
+}
+
+fn poll_agy_subagent_tracker(
+    tracker: &mut AgySubagentTracker,
+    sub_id: &str,
+    parent_sid: &str,
+    brain_dir: &std::path::Path,
+    preloaded: bool,
+    stall_check: bool,
+    out: &mut AgyOut,
+) {
+    if tracker.stopped {
+        return;
+    }
+    let sub_steps = if preloaded {
+        tracker.transcript.changed_at.get_or_insert(tokio::time::Instant::now());
+        tracker.transcript.steps.clone()
+    } else {
+        tracker.transcript.refresh(brain_dir, sub_id)
+    };
+    while tracker.next_step < sub_steps.len() {
+        let step = &sub_steps[tracker.next_step];
+        if !agy_step_settled(step) {
+            break;
+        }
+        let step_idx = tracker.next_step;
+        match step["type"].as_str().unwrap_or("") {
+            "PLANNER_RESPONSE" => {
+                if let Some(tcs) = step["tool_calls"].as_array().filter(|a| !a.is_empty()) {
+                    for (tc_idx, tc) in tcs.iter().enumerate() {
+                        let tc_name = tc["name"].as_str().unwrap_or("tool");
+                        let tc_args = tc["args"].clone();
+                        if tc_name == "send_message" && agy_recipient(&tc_args) == Some(parent_sid) {
+                            if let Some(msg) = tc_args["Message"].as_str().or_else(|| tc_args["message"].as_str()) {
+                                tracker.reply = Some(msg.to_string());
+                            }
+                            tracker.lane.skip += 1;
+                        } else {
+                            // Transcript tool calls carry no id; the prefix also tells the frontend they're the subagent's
+                            let tc_id = tc["id"]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| format!("agy-sub:{sub_id}:{step_idx}:{tc_idx}"));
+                            out.push(EventBody::ToolCall {
+                                id: tc_id.clone(),
+                                name: tc_name.to_string(),
+                                title: tc_name.to_string(),
+                                input: tc_args.clone(),
+                                diffs: vec![],
+                            });
+                            tracker.lane.push_open(tc_id, tc_name.to_string(), tc_args);
+                        }
+                    }
+                } else if let Some(text) = step["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    tracker.last_text = Some(text.to_string());
+                }
+            }
+            "GENERIC" => {
+                tracker.lane.generic(out, step);
+                if tracker.lane.skip == 0 && tracker.reply.is_some() && !tracker.lane.busy() {
+                    tracker.done = true;
+                }
+            }
+            "SYSTEM_MESSAGE" => tracker.lane.system(out, step),
+            _ => {}
+        }
+        tracker.next_step += 1;
+    }
+    let ended = tracker.next_step > tracker.start_step && sub_steps.get(tracker.next_step - 1).is_some_and(is_agy_final_reply);
+    if !tracker.done && !tracker.lane.busy() && ended {
+        tracker.done = true;
+    }
+    // Waiting on a tool call that never got a result, with the transcript at rest: an approval nobody can give.
+    // Said once; it stays in the background task list, where it can be stopped
+    if stall_check
+        && !tracker.done
+        && !tracker.stall_reported
+        && !tracker.lane.open.is_empty()
+        && tracker.next_step == sub_steps.len()
+        && tracker.transcript.changed_at.is_some_and(|t| t.elapsed() >= AGY_SUBAGENT_STALL)
+    {
+        tracker.stall_reported = true;
+        out.push(EventBody::Error {
+            message: "子 agent 在等待审批，但 agy 不会把子 agent 的审批请求转给 Yi Console。在后台任务里停止它，切到「全部放行」后重试，或在终端模式里处理".into(),
+        });
+    }
+}
+
+fn flush_ready_calls_with<'a>(
+    order: &[String],
+    get: impl Fn(&str) -> Option<&'a AgySubagentTracker>,
+    pending_calls: &mut HashMap<String, AgyPendingCall>,
+    out: &mut AgyOut,
+    force_all: bool,
+) {
+    let trackers: Vec<&AgySubagentTracker> = order.iter().filter_map(|sid| get(sid)).collect();
+    let all_done = !trackers.is_empty() && trackers.iter().all(|t| t.done);
+    let combined: String = trackers
+        .into_iter()
         .map(subagent_summary_text)
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("\n\n");
-    let mut done = vec![];
-    for (call_id, call) in &watch.pending_calls {
+    let mut ready: Vec<(String, u64, String)> = vec![];
+    for (call_id, call) in pending_calls.iter() {
         if let Some(target) = call.target_subagent.as_deref() {
-            if force_all || watch.subagents.get(target).is_some_and(|t| t.done) {
-                let output = watch.subagents.get(target).map(subagent_summary_text).filter(|s| !s.is_empty()).unwrap_or_else(|| combined.clone());
-                done.push((call_id.clone(), output));
+            if let Some(t) = get(target) {
+                if force_all || t.done {
+                    let output = if t.stopped {
+                        String::new()
+                    } else {
+                        let s = subagent_summary_text(t);
+                        if !s.is_empty() { s } else { combined.clone() }
+                    };
+                    ready.push((call_id.clone(), call.seq, output));
+                }
+            } else if force_all {
+                ready.push((call_id.clone(), call.seq, combined.clone()));
             }
         } else if all_done || force_all {
-            done.push((call_id.clone(), combined.clone()));
+            ready.push((call_id.clone(), call.seq, combined.clone()));
         }
     }
-    for (call_id, output) in done {
-        watch.pending_calls.remove(&call_id);
-        watch.out.push(EventBody::ToolResult { id: call_id, output: crate::util::truncate(&output, 64 * 1024), is_error: false });
+    ready.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    for (call_id, _, output) in ready {
+        pending_calls.remove(&call_id);
+        out.push(EventBody::ToolResult {
+            id: call_id,
+            output: crate::util::truncate(&output, 64 * 1024),
+            is_error: false,
+        });
     }
+}
+
+pub(super) fn flush_ready_pending_calls(watch: &mut AgyWatch, force_all: bool) {
+    flush_ready_calls_with(
+        &watch.subagent_order,
+        |sid| watch.subagents.get(sid),
+        &mut watch.pending_calls,
+        &mut watch.out,
+        force_all,
+    );
 }
 
 pub(super) fn finish_agy_watch(watch: &mut AgyWatch) {
@@ -2249,7 +2613,7 @@ pub(super) fn carry_agy_watch(st: &mut State, em: &Emitter) {
     let parent_steps = watch.parent.refresh(&watch.brain_dir, &watch.parent_sid);
     for (idx, step) in parent_steps.iter().enumerate().skip(watch.pre_turn_steps) {
         if is_agy_system(step) && step["status"].as_str() == Some("DONE") && watch.seen_system_steps.insert(idx) {
-            settle_bg_tasks_with_system(&mut watch.bg_tasks, step, &mut watch.out, true);
+            settle_bg_tasks_with_system(&mut watch.bg_tasks, idx, step, &mut watch.out, true);
         }
     }
     for id in watch.running_subagents() {
@@ -2305,43 +2669,95 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
             true
         }
         _ => {
-            let pos = st.agy.carry.subs.iter().position(|(sid, t)| sid == id && !t.done)?;
-            let (_, mut t) = st.agy.carry.subs.remove(pos);
-            let mut out = vec![];
-            t.lane.close_all(&mut out);
-            for e in out {
-                em.event(e);
-            }
-            st.agy.carry.calls.retain(|k, c| {
-                let mine = c.target_subagent.as_deref() == Some(id);
-                if mine {
-                    em.event(EventBody::ToolResult { id: k.clone(), output: String::new(), is_error: true });
+            if let Some(t) = st.agy.prompt_subs.get_mut(id).filter(|t| !t.done) {
+                t.done = true;
+                t.stopped = true;
+                t.announced = true;
+                if t.desc.is_empty() {
+                    if let Some(c) = st.agy.pending_calls.values().find(|c| c.target_subagent.as_deref() == Some(id)) {
+                        t.desc = c.desc.clone();
+                    }
                 }
-                !mine
-            });
-            let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc };
-            em.event(EventBody::System { text: format!("后台任务已停止：子 agent {name}") });
-            let left: Vec<BackgroundTask> = em_carry_tasks(&st.agy.carry);
-            em.background_tasks(left);
-            true
+                let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc.clone() };
+                let mut out = vec![];
+                t.lane.close_all(&mut out);
+                let mut calls: Vec<String> = st
+                    .agy
+                    .pending_calls
+                    .iter()
+                    .filter(|(_, c)| c.target_subagent.as_deref() == Some(id))
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                calls.sort();
+                for k in calls {
+                    st.agy.pending_calls.remove(&k);
+                    if let Some(tool) = st.tools.get_mut(&k) {
+                        tool.done = true;
+                    }
+                    out.push(EventBody::ToolResult { id: k, output: String::new(), is_error: true });
+                }
+                for e in out {
+                    em.event(e);
+                }
+                em.event(EventBody::System { text: format!("后台任务已停止：子 agent {name}") });
+                em.background_tasks(current_agy_tasks(st));
+                true
+            } else {
+                let pos = st.agy.carry.subs.iter().position(|(sid, t)| sid == id && !t.done)?;
+                let (_, mut t) = st.agy.carry.subs.remove(pos);
+                let mut out = vec![];
+                t.lane.close_all(&mut out);
+                for e in out {
+                    em.event(e);
+                }
+                st.agy.carry.calls.retain(|k, c| {
+                    let mine = c.target_subagent.as_deref() == Some(id);
+                    if mine {
+                        if let Some(tool) = st.tools.get_mut(k) {
+                            tool.done = true;
+                        }
+                        em.event(EventBody::ToolResult { id: k.clone(), output: String::new(), is_error: true });
+                    }
+                    !mine
+                });
+                let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc };
+                em.event(EventBody::System { text: format!("后台任务已停止：子 agent {name}") });
+                em.background_tasks(current_agy_tasks(st));
+                true
+            }
         }
     };
     stopped.then(|| json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}))
 }
 
 pub(super) fn em_carry_tasks(c: &AgyCarry) -> Vec<BackgroundTask> {
-    let mut v: Vec<BackgroundTask> = c
-        .subs
-        .iter()
-        .map(|(id, t)| BackgroundTask {
-            id: id.clone(),
-            kind: "local_agent".into(),
-            description: if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc.clone() },
-            started_at: t.started_at,
-            output_file: None,
-            unstoppable: false,
-        })
-        .collect();
+    let mut v = vec![];
+    for (id, t) in &c.subs {
+        if !t.done {
+            let desc = if !t.desc.is_empty() {
+                t.desc.clone()
+            } else {
+                c.calls
+                    .values()
+                    .find(|call| call.target_subagent.as_deref() == Some(id.as_str()))
+                    .map(|call| call.desc.clone())
+                    .unwrap_or_default()
+            };
+            v.push(BackgroundTask {
+                id: id.clone(),
+                kind: "local_agent".into(),
+                description: if desc.is_empty() { id.chars().take(8).collect() } else { desc },
+                started_at: t.started_at,
+                output_file: None,
+                unstoppable: false,
+            });
+        }
+        for b in &t.lane.background {
+            if !b.done && !b.is_daemon {
+                v.push(b.to_proto());
+            }
+        }
+    }
     for b in &c.bg_tasks {
         if !b.done && !b.is_daemon {
             v.push(b.to_proto());
@@ -2353,6 +2769,34 @@ pub(super) fn em_carry_tasks(c: &AgyCarry) -> Vec<BackgroundTask> {
 pub(super) fn current_agy_tasks(st: &State) -> Vec<BackgroundTask> {
     let mut v = em_carry_tasks(&st.agy.carry);
     let mut seen: HashSet<String> = v.iter().map(|t| t.id.clone()).collect();
+    for id in &st.agy.prompt_sub_order {
+        let Some(t) = st.agy.prompt_subs.get(id) else { continue };
+        if !t.done && seen.insert(id.clone()) {
+            let desc = if !t.desc.is_empty() {
+                t.desc.clone()
+            } else {
+                st.agy
+                    .pending_calls
+                    .values()
+                    .find(|c| c.target_subagent.as_deref() == Some(id.as_str()))
+                    .map(|c| c.desc.clone())
+                    .unwrap_or_default()
+            };
+            v.push(BackgroundTask {
+                id: id.clone(),
+                kind: "local_agent".into(),
+                description: if desc.is_empty() { id.chars().take(8).collect() } else { desc },
+                started_at: t.started_at,
+                output_file: None,
+                unstoppable: false,
+            });
+        }
+        for b in &t.lane.background {
+            if !b.done && !b.is_daemon && seen.insert(b.id.clone()) {
+                v.push(b.to_proto());
+            }
+        }
+    }
     for b in &st.agy.bg_tasks {
         if !b.done && !b.is_daemon && seen.insert(b.id.clone()) {
             v.push(b.to_proto());
@@ -2361,12 +2805,13 @@ pub(super) fn current_agy_tasks(st: &State) -> Vec<BackgroundTask> {
     v
 }
 
+#[cfg(test)]
 pub(super) fn settle_agy_bg_from_steps(st: &mut State, steps: &[Value], em: &Emitter) {
     let mut out = vec![];
     for (idx, step) in steps.iter().enumerate().skip(st.agy.pre_turn_steps) {
         if is_agy_system(step) && step["status"].as_str() == Some("DONE") && st.agy.seen_system_steps.insert(idx) {
-            settle_bg_tasks_with_system(&mut st.agy.bg_tasks, step, &mut out, true);
-            settle_bg_tasks_with_system(&mut st.agy.carry.bg_tasks, step, &mut out, true);
+            settle_bg_tasks_with_system(&mut st.agy.bg_tasks, idx, step, &mut out, true);
+            settle_bg_tasks_with_system(&mut st.agy.carry.bg_tasks, idx, step, &mut out, true);
         }
     }
     if !out.is_empty() {
@@ -2459,6 +2904,7 @@ pub(super) fn discover_agy_bg_from_steps(st: &mut State, steps: &[Value]) -> boo
                                     done: false,
                                     announced: false,
                                     result: None,
+                                    reported_at_step: None,
                                 });
                                 added = true;
                             }
@@ -2472,31 +2918,286 @@ pub(super) fn discover_agy_bg_from_steps(st: &mut State, steps: &[Value]) -> boo
     added
 }
 
-pub(super) fn poll_agy_prompt_bg_loaded(st: &mut State, em: &Emitter) {
+pub(super) fn discover_agy_prompt_subagents(st: &mut State, steps: &[Value], brain_dir: &std::path::Path) -> bool {
+    let Some(parent_sid) = st.session_id.clone() else {
+        return false;
+    };
+    let mut added = false;
+    let start = st.agy.prompt_discover_step.max(st.agy.pre_turn_steps);
+    let mut open_calls = st.agy.prompt_discover_open.clone();
+    let mut all_settled = true;
+    for (idx, step) in steps.iter().enumerate().skip(start) {
+        if !agy_step_settled(step) {
+            if step["type"].as_str() == Some("GENERIC") {
+                let _ = open_calls.pop_front();
+                all_settled = false;
+                continue;
+            }
+            break;
+        }
+        match step["type"].as_str().unwrap_or("") {
+            "PLANNER_RESPONSE" => {
+                open_calls.clear();
+                for tc in step["tool_calls"].as_array().into_iter().flatten() {
+                    let name = tc["name"].as_str().unwrap_or("");
+                    if name == "send_message" {
+                        if let Some(recip) = agy_recipient(&tc["args"]) {
+                            let explicit = st.agy.send_baselines.remove(recip);
+                            if let Some((_, t)) = st.agy.carry.subs.iter_mut().find(|(id, _)| id == recip) {
+                                if reopen_subagent_for_send(t, idx, explicit) {
+                                    added = true;
+                                }
+                            } else if let Some(t) = st.agy.prompt_subs.get_mut(recip) {
+                                if reopen_subagent_for_send(t, idx, explicit) {
+                                    added = true;
+                                }
+                            } else if add_subagent_to_map(
+                                &mut st.agy.prompt_sub_order,
+                                &mut st.agy.prompt_subs,
+                                brain_dir,
+                                &parent_sid,
+                                recip.to_string(),
+                                explicit,
+                            ) {
+                                added = true;
+                            }
+                        }
+                    }
+                    open_calls.push_back((name.to_string(), tc["args"].clone()));
+                }
+            }
+            "GENERIC" => {
+                let call = open_calls.pop_front();
+                let content = step["content"].as_str().unwrap_or("");
+                for sub_id in extract_created_subagent_ids(content) {
+                    if !st.agy.carry.subs.iter().any(|(id, _)| id == &sub_id)
+                        && add_subagent_to_map(
+                            &mut st.agy.prompt_sub_order,
+                            &mut st.agy.prompt_subs,
+                            brain_dir,
+                            &parent_sid,
+                            sub_id.clone(),
+                            Some(0),
+                        )
+                    {
+                        added = true;
+                        bind_agy_pending_subagent_call(
+                            &mut st.agy.pending_calls,
+                            &sub_id,
+                            call.as_ref().map(|(n, _)| n.as_str()),
+                            call.as_ref().map(|(_, a)| a),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        if all_settled {
+            st.agy.prompt_discover_step = idx + 1;
+            st.agy.prompt_discover_open = open_calls.clone();
+        }
+    }
+    added
+}
+
+pub(super) fn poll_agy_prompt_bg_loaded(
+    st: &mut State,
+    em: &Emitter,
+    brain_dir: &std::path::Path,
+    preloaded_subs: Option<&HashSet<String>>,
+) {
+    let Some(parent_sid) = st.session_id.clone() else {
+        return;
+    };
     let steps = st.agy.parent_transcript.steps.clone();
-    if discover_agy_bg_from_steps(st, &steps) {
+    let bg_added = discover_agy_bg_from_steps(st, &steps);
+    let sub_added = discover_agy_prompt_subagents(st, &steps, brain_dir);
+
+    let mut out = vec![];
+    let stall_check = st.perm != "bypass";
+    for sub_id in st.agy.prompt_sub_order.clone() {
+        if let Some(tracker) = st.agy.prompt_subs.get_mut(&sub_id) {
+            let preloaded = preloaded_subs.is_some_and(|set| set.contains(&sub_id));
+            poll_agy_subagent_tracker(tracker, &sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
+        }
+    }
+    for (sub_id, tracker) in &mut st.agy.carry.subs {
+        let preloaded = preloaded_subs.is_some_and(|set| set.contains(sub_id));
+        poll_agy_subagent_tracker(tracker, sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
+    }
+
+    for (idx, step) in steps.iter().enumerate().skip(st.agy.pre_turn_steps) {
+        if !is_agy_system(step) || step["status"].as_str() != Some("DONE") {
+            continue;
+        }
+        let content = step["content"].as_str().unwrap_or("");
+        for sub_id in &st.agy.prompt_sub_order {
+            if content.contains(&format!("sender={sub_id} ")) || content.contains(&format!("sender={sub_id}\n")) {
+                if let Some(tracker) = st.agy.prompt_subs.get_mut(sub_id) {
+                    if !tracker.stopped {
+                        tracker.done = true;
+                    }
+                    tracker.reported_at_step = Some(tracker.reported_at_step.map_or(idx, |p| p.max(idx)));
+                    if tracker.reply.is_none() {
+                        tracker.reply = extract_system_message_content(content);
+                    }
+                }
+            }
+        }
+        for (sub_id, tracker) in &mut st.agy.carry.subs {
+            if content.contains(&format!("sender={sub_id} ")) || content.contains(&format!("sender={sub_id}\n")) {
+                if !tracker.stopped {
+                    tracker.done = true;
+                }
+                tracker.reported_at_step = Some(tracker.reported_at_step.map_or(idx, |p| p.max(idx)));
+                if tracker.reply.is_none() {
+                    tracker.reply = extract_system_message_content(content);
+                }
+            }
+        }
+        if st.agy.seen_system_steps.insert(idx) {
+            settle_bg_tasks_with_system(&mut st.agy.bg_tasks, idx, step, &mut out, true);
+            settle_bg_tasks_with_system(&mut st.agy.carry.bg_tasks, idx, step, &mut out, true);
+        }
+    }
+
+    for sub_id in &st.agy.prompt_sub_order {
+        if let Some(tracker) = st.agy.prompt_subs.get_mut(sub_id) {
+            if tracker.desc.is_empty() {
+                if let Some(c) = st.agy.pending_calls.values().find(|c| c.target_subagent.as_deref() == Some(sub_id.as_str())) {
+                    tracker.desc = c.desc.clone();
+                }
+            }
+            if tracker.done && !tracker.announced {
+                tracker.announced = true;
+                let name = if tracker.desc.is_empty() { sub_id.chars().take(8).collect() } else { tracker.desc.clone() };
+                out.push(EventBody::System { text: format!("后台任务完成：子 agent {name}") });
+            }
+        }
+    }
+    for (sub_id, tracker) in &mut st.agy.carry.subs {
+        if tracker.desc.is_empty() {
+            if let Some(c) = st.agy.carry.calls.values().find(|c| c.target_subagent.as_deref() == Some(sub_id.as_str())) {
+                tracker.desc = c.desc.clone();
+            }
+        }
+        if tracker.done && !tracker.announced {
+            tracker.announced = true;
+            let name = if tracker.desc.is_empty() { sub_id.chars().take(8).collect() } else { tracker.desc.clone() };
+            out.push(EventBody::System { text: format!("后台任务完成：子 agent {name}") });
+        }
+    }
+
+    flush_ready_calls_with(
+        &st.agy.prompt_sub_order,
+        |sid| st.agy.prompt_subs.get(sid),
+        &mut st.agy.pending_calls,
+        &mut out,
+        false,
+    );
+    if !st.agy.carry.calls.is_empty() {
+        let carry_order: Vec<String> = st.agy.carry.subs.iter().map(|(id, _)| id.clone()).collect();
+        flush_ready_calls_with(
+            &carry_order,
+            |sid| st.agy.carry.subs.iter().find(|(id, _)| id == sid).map(|(_, t)| t),
+            &mut st.agy.carry.calls,
+            &mut out,
+            false,
+        );
+    }
+
+    if !out.is_empty() || bg_added || sub_added {
+        for body in out {
+            if let EventBody::ToolResult { id, .. } = &body {
+                if let Some(t) = st.tools.get_mut(id) {
+                    t.done = true;
+                }
+                st.agy.open_bg_calls.retain(|(x, _)| x != id);
+            }
+            em.event(body);
+        }
+        st.agy.carry.bg_tasks.retain(|b| !b.done);
         em.background_tasks(current_agy_tasks(st));
     }
-    settle_agy_bg_from_steps(st, &steps, em);
 }
 
 pub(super) fn poll_agy_prompt_bg(st: &mut State, em: &Emitter) {
     let Some(sid) = st.session_id.as_deref() else {
         return;
     };
-    let _ = st.agy.parent_transcript.refresh(&agy_brain_dir(), sid);
-    poll_agy_prompt_bg_loaded(st, em);
+    let dir = agy_brain_dir();
+    let _ = st.agy.parent_transcript.refresh(&dir, sid);
+    poll_agy_prompt_bg_loaded(st, em, &dir, None);
 }
 
 pub(super) fn settle_agy_prompt_bg(st: &mut State, em: &Emitter) {
+    settle_agy_prompt_bg_with_dir(st, em, &agy_brain_dir());
+}
+
+pub(super) fn settle_agy_prompt_bg_with_dir(st: &mut State, em: &Emitter, brain_dir: &std::path::Path) {
     let Some(sid) = st.session_id.as_deref() else {
         return;
     };
-    let steps = st.agy.parent_transcript.refresh(&agy_brain_dir(), sid);
-    discover_agy_bg_from_steps(st, &steps);
-    settle_agy_bg_from_steps(st, &steps, em);
+    let _ = st.agy.parent_transcript.refresh(brain_dir, sid);
+    poll_agy_prompt_bg_loaded(st, em, brain_dir, None);
     st.agy.carry.bg_tasks.retain(|b| !b.done);
     em.background_tasks(current_agy_tasks(st));
+}
+
+pub(super) fn agy_needs_watch_after_prompt(
+    st: &mut State,
+    steps: &[Value],
+    meta_err: bool,
+    limit_left: bool,
+    cancelled: bool,
+) -> bool {
+    let wake_from = st.agy.wake_from;
+    st.agy.carry.subs.retain(|(_, t)| !t.done || (!t.stopped && !agy_step_handled_before(steps, t.reported_at_step, wake_from)));
+    st.agy
+        .carry
+        .bg_tasks
+        .retain(|b| !b.done || (!b.is_daemon && b.timer_cond.is_none() && !agy_step_handled_before(steps, b.reported_at_step, wake_from)));
+    if !st.agy.carry.is_empty() {
+        return true;
+    }
+    if meta_err || limit_left || cancelled {
+        return false;
+    }
+    if !st.agy.pending_calls.is_empty() || !st.agy.open_bg_calls.is_empty() {
+        return true;
+    }
+    if st
+        .agy
+        .prompt_subs
+        .values()
+        .any(|t| !t.done || (!t.stopped && !agy_step_handled_before(steps, t.reported_at_step, wake_from)))
+    {
+        return true;
+    }
+    if st
+        .agy
+        .bg_tasks
+        .iter()
+        .any(|b| !b.is_daemon && (!b.done || (b.timer_cond.is_none() && !agy_step_handled_before(steps, b.reported_at_step, wake_from))))
+    {
+        return true;
+    }
+    if steps.iter().skip(wake_from).any(is_agy_wakeup) {
+        return true;
+    }
+    let mut stopped_subs: HashSet<String> = st
+        .agy
+        .prompt_subs
+        .iter()
+        .filter(|(_, t)| t.stopped)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for (id, t) in &st.agy.carry.subs {
+        if t.stopped {
+            stopped_subs.insert(id.clone());
+        }
+    }
+    has_pending_agy_async_steps_with_stopped(steps, st.agy.pre_turn_steps, &stopped_subs)
 }
 
 pub(super) fn agy_resume_req(watch: &AgyWatch, spec: &StartSpec, next_id: &mut u64, pending: &mut HashMap<u64, Pending>) -> Value {
@@ -2514,6 +3215,7 @@ pub(super) fn agy_resume_req(watch: &AgyWatch, spec: &StartSpec, next_id: &mut u
 
 pub(super) fn remember_agy_wake_progress(st: &mut State, watch: &AgyWatch) {
     st.agy.wake_from = st.agy.wake_from.max(watch.wake_from).max(watch.emitted_until);
+    st.agy.last_streamed_steps = st.agy.last_streamed_steps.max(watch.prompt_flushed_until);
     st.agy.pending_flush = watch.pending_flush.clone();
     if watch.grace_expired {
         if let Some(wi) = watch.wakeup_msg_idx {
@@ -2741,9 +3443,6 @@ pub(super) fn step_agy_watch_inner(
     const WAKEUP_GRACE: Duration = Duration::from_secs(20);
     /// Upper bound for waiting on the first PLANNER_RESPONSE after a wakeup SYSTEM_MESSAGE arrives
     const WAKEUP_START_TIMEOUT: Duration = Duration::from_secs(300);
-    /// A subagent whose transcript ends in a tool call without a result, and that doesn't move for this long, is
-    /// waiting for an approval: agy never sends subagent approvals over ACP
-    const STALL: Duration = Duration::from_secs(30);
 
     let parent_steps = if preloaded_parent {
         watch.parent.changed_at.get_or_insert(tokio::time::Instant::now());
@@ -2751,8 +3450,10 @@ pub(super) fn step_agy_watch_inner(
     } else {
         watch.parent.refresh(&watch.brain_dir, &watch.parent_sid)
     };
+    let mut flushed_until = watch.prompt_flushed_until;
     let waiting_prompt_flush =
-        reconcile_agy_prompt_flush(&mut watch.pending_flush, &parent_steps, &mut watch.wake_from, None);
+        reconcile_agy_prompt_flush(&mut watch.pending_flush, &parent_steps, &mut watch.wake_from, Some(&mut flushed_until));
+    watch.prompt_flushed_until = watch.prompt_flushed_until.max(flushed_until);
     watch.next_parent_emit_step = watch.next_parent_emit_step.max(watch.wake_from);
     let idle_for = || {
         watch
@@ -2770,7 +3471,8 @@ pub(super) fn step_agy_watch_inner(
 
     // 1. Discover newly spawned subagents and background tasks from parent transcript steps since pre_turn_steps
     while watch.next_parent_discover_step < parent_steps.len() {
-        let step = &parent_steps[watch.next_parent_discover_step];
+        let step_idx = watch.next_parent_discover_step;
+        let step = &parent_steps[step_idx];
         if !agy_step_settled(step) {
             break;
         }
@@ -2781,7 +3483,13 @@ pub(super) fn step_agy_watch_inner(
                     let name = tc["name"].as_str().unwrap_or("");
                     if name == "send_message" {
                         if let Some(recip) = agy_recipient(&tc["args"]) {
-                            watch.add_subagent(recip.to_string(), None);
+                            if let Some(t) = watch.subagents.get_mut(recip) {
+                                if reopen_subagent_for_send(t, step_idx, None) {
+                                    watch.all_subagents_done_at = None;
+                                }
+                            } else {
+                                watch.add_subagent(recip.to_string(), None);
+                            }
                         }
                     }
                     watch.discover_open.push_back((name.to_string(), tc["args"].clone()));
@@ -2792,10 +3500,12 @@ pub(super) fn step_agy_watch_inner(
                 let content = step["content"].as_str().unwrap_or("");
                 for sub_id in extract_created_subagent_ids(content) {
                     watch.add_subagent(sub_id.clone(), Some(0));
-                    // Bind an unbound invoke_subagent call to the first subagent it created
-                    if let Some(call) = watch.pending_calls.values_mut().find(|c| c.target_subagent.is_none() && c.name.eq_ignore_ascii_case("invoke_subagent")) {
-                        call.target_subagent = Some(sub_id.clone());
-                    }
+                    bind_agy_pending_subagent_call(
+                        &mut watch.pending_calls,
+                        &sub_id,
+                        call.as_ref().map(|(n, _)| n.as_str()),
+                        call.as_ref().map(|(_, a)| a),
+                    );
                 }
                 if step["status"].as_str() == Some("RUNNING") {
                     if let Some(parsed) = parse_agy_bg_task(content) {
@@ -2819,6 +3529,7 @@ pub(super) fn step_agy_watch_inner(
                                     done: false,
                                     announced: false,
                                     result: None,
+                                    reported_at_step: None,
                                 });
                             }
                         }
@@ -2834,69 +3545,16 @@ pub(super) fn step_agy_watch_inner(
     let parent_sid = watch.parent_sid.clone();
     for sub_id in watch.subagent_order.clone() {
         let Some(tracker) = watch.subagents.get_mut(&sub_id) else { continue };
-        let sub_steps = if preloaded_subs.is_some_and(|set| set.contains(&sub_id)) {
-            tracker.transcript.changed_at.get_or_insert(tokio::time::Instant::now());
-            tracker.transcript.steps.clone()
-        } else {
-            tracker.transcript.refresh(&watch.brain_dir, &sub_id)
-        };
-        while tracker.next_step < sub_steps.len() {
-            let step = &sub_steps[tracker.next_step];
-            if !agy_step_settled(step) {
-                break;
-            }
-            let step_idx = tracker.next_step;
-            match step["type"].as_str().unwrap_or("") {
-                "PLANNER_RESPONSE" => {
-                    if let Some(tcs) = step["tool_calls"].as_array().filter(|a| !a.is_empty()) {
-                        for (tc_idx, tc) in tcs.iter().enumerate() {
-                            let tc_name = tc["name"].as_str().unwrap_or("tool");
-                            let tc_args = tc["args"].clone();
-                            if tc_name == "send_message" && agy_recipient(&tc_args) == Some(parent_sid.as_str()) {
-                                if let Some(msg) = tc_args["Message"].as_str().or_else(|| tc_args["message"].as_str()) {
-                                    tracker.reply = Some(msg.to_string());
-                                }
-                                tracker.lane.skip += 1;
-                            } else {
-                                // Transcript tool calls carry no id; the prefix also tells the frontend they're the subagent's
-                                let tc_id = tc["id"].as_str().map(str::to_string).unwrap_or_else(|| format!("agy-sub:{sub_id}:{step_idx}:{tc_idx}"));
-                                watch.out.push(EventBody::ToolCall { id: tc_id.clone(), name: tc_name.to_string(), title: tc_name.to_string(), input: tc_args.clone(), diffs: vec![] });
-                                tracker.lane.push_open(tc_id, tc_name.to_string(), tc_args);
-                            }
-                        }
-                    } else if let Some(text) = step["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        tracker.last_text = Some(text.to_string());
-                    }
-                }
-                "GENERIC" => {
-                    tracker.lane.generic(&mut watch.out, step);
-                    if tracker.lane.skip == 0 && tracker.reply.is_some() && !tracker.lane.busy() {
-                        tracker.done = true;
-                    }
-                }
-                "SYSTEM_MESSAGE" => tracker.lane.system(&mut watch.out, step),
-                _ => {}
-            }
-            tracker.next_step += 1;
-        }
-        let ended = tracker.next_step > tracker.start_step && sub_steps.get(tracker.next_step - 1).is_some_and(is_agy_final_reply);
-        if !tracker.done && !tracker.lane.busy() && ended {
-            tracker.done = true;
-        }
-        // Waiting on a tool call that never got a result, with the transcript at rest: an approval nobody can give.
-        // Said once; it stays in the background task list, where it can be stopped
-        if watch.stall_check
-            && !tracker.done
-            && !tracker.stall_reported
-            && !tracker.lane.open.is_empty()
-            && tracker.next_step == sub_steps.len()
-            && tracker.transcript.changed_at.is_some_and(|t| t.elapsed() >= STALL)
-        {
-            tracker.stall_reported = true;
-            watch.out.push(EventBody::Error {
-                message: "子 agent 在等待审批，但 agy 不会把子 agent 的审批请求转给 Yi Console。在后台任务里停止它，切到「全部放行」后重试，或在终端模式里处理".into(),
-            });
-        }
+        let preloaded = preloaded_subs.is_some_and(|set| set.contains(&sub_id));
+        poll_agy_subagent_tracker(
+            tracker,
+            &sub_id,
+            &parent_sid,
+            &watch.brain_dir,
+            preloaded,
+            watch.stall_check,
+            &mut watch.out,
+        );
     }
 
     // 3. Check parent transcript for SYSTEM_MESSAGE notifications from finished subagent(s) and background tasks
@@ -2910,7 +3568,10 @@ pub(super) fn step_agy_watch_inner(
             // `sender=<sub>` but not `sender=<sub>/task-N` (a background command of the subagent)
             if content.contains(&format!("sender={sub_id} ")) || content.contains(&format!("sender={sub_id}\n")) {
                 if let Some(tracker) = watch.subagents.get_mut(sub_id) {
-                    tracker.done = true;
+                    if !tracker.stopped {
+                        tracker.done = true;
+                    }
+                    tracker.reported_at_step = Some(tracker.reported_at_step.map_or(idx, |p| p.max(idx)));
                     if tracker.reply.is_none() {
                         tracker.reply = extract_system_message_content(content);
                     }
@@ -2918,9 +3579,9 @@ pub(super) fn step_agy_watch_inner(
             }
         }
         if watch.seen_system_steps.insert(idx) {
-            settle_bg_tasks_with_system(&mut watch.bg_tasks, step, &mut watch.out, true);
+            settle_bg_tasks_with_system(&mut watch.bg_tasks, idx, step, &mut watch.out, true);
         }
-        if idx >= watch.wake_from && is_agy_wakeup(step) {
+        if !waiting_prompt_flush && idx >= watch.wake_from && is_agy_wakeup(step) {
             first_wakeup.get_or_insert(idx);
             if watch.wakeup_msg_idx.is_none_or(|prev| idx > prev) {
                 watch.wakeup_msg_idx = Some(idx);
@@ -3004,9 +3665,17 @@ pub(super) fn step_agy_watch_inner(
                         watch.out.push(EventBody::ToolCall { id: tc_id.clone(), name: tc_name.to_string(), title: tc_name.to_string(), input: tc_args.clone(), diffs: vec![] });
                         if is_agy_subagent_tool(tc_name, &tc_args) {
                             let target = agy_recipient(&tc_args).map(str::to_string);
-                            watch.pending_calls.insert(tc_id, AgyPendingCall { name: tc_name.to_string(), target_subagent: target.clone(), desc: agy_task_desc(&tc_args) });
+                            watch.next_call_seq += 1;
+                            let seq = watch.next_call_seq;
+                            watch.pending_calls.insert(tc_id, AgyPendingCall { seq, name: tc_name.to_string(), target_subagent: target.clone(), desc: agy_task_desc(&tc_args) });
                             if let Some(recip) = target {
-                                watch.add_subagent(recip, None);
+                                if let Some(t) = watch.subagents.get_mut(&recip) {
+                                    if reopen_subagent_for_send(t, step_idx, None) {
+                                        watch.all_subagents_done_at = None;
+                                    }
+                                } else {
+                                    watch.add_subagent(recip, None);
+                                }
                             }
                             // Its GENERIC step ("Message sent" / "Created the following subagent") isn't a shown result
                             watch.parent_lane.skip += 1;
@@ -3015,7 +3684,6 @@ pub(super) fn step_agy_watch_inner(
                         }
                     }
                     if let Some(text) = step["content"].as_str().filter(|s| !s.trim().is_empty()) {
-                        watch.emitted_wake_text = true;
                         watch.unresumed_items.push_back(AgyWakeReplayItem::Assistant(text.trim().to_string()));
                         watch.out.push(EventBody::AssistantText { id: watch.reply_id(step, step_idx), text: text.to_string() });
                     }
@@ -3024,9 +3692,7 @@ pub(super) fn step_agy_watch_inner(
                 "GENERIC" => {
                     let content = step["content"].as_str().unwrap_or("");
                     for sub_id in extract_created_subagent_ids(content) {
-                        if let Some(call) = watch.pending_calls.values_mut().find(|c| c.target_subagent.is_none() && c.name.eq_ignore_ascii_case("invoke_subagent")) {
-                            call.target_subagent = Some(sub_id.clone());
-                        }
+                        bind_agy_pending_subagent_call(&mut watch.pending_calls, &sub_id, None, None);
                         watch.add_subagent(sub_id, Some(0));
                     }
                     if watch.parent_lane.skip > 0 {
@@ -3058,6 +3724,7 @@ pub(super) fn step_agy_watch_inner(
                                         done: false,
                                         announced: false,
                                         result: None,
+                                        reported_at_step: None,
                                     });
                                 }
                             } else {
@@ -3179,6 +3846,24 @@ pub(super) fn step_agy_watch_inner(
         };
     }
 
+    if !waiting_prompt_flush
+        && watch.cycle_start.is_none()
+        && watch.pending_calls.is_empty()
+        && watch.open_bg_calls.is_empty()
+        && watch.last_acp_activity.is_none()
+        && !watch.reopened
+        && (!watch.subagents.is_empty() || !watch.bg_tasks.is_empty())
+        && watch.subagents.values().all(|t| t.stopped || agy_step_handled_before(&parent_steps, t.reported_at_step, watch.wake_from))
+        && watch.bg_tasks.iter().all(|b| b.is_daemon || b.timer_cond.is_some() || agy_step_handled_before(&parent_steps, b.reported_at_step, watch.wake_from))
+    {
+        let need_resume = !watch.unresumed_items.is_empty();
+        return AgyStep::Done(need_resume.then(|| agy_resume_req(watch, spec, next_id, pending)));
+    }
+
+    if waiting_prompt_flush {
+        return AgyStep::Wait;
+    }
+
     let done_at = *watch.all_subagents_done_at.get_or_insert_with(tokio::time::Instant::now);
 
     // A real wakeup message can precede the first model step by more than WAKEUP_GRACE (e.g. a slow model call).
@@ -3202,19 +3887,6 @@ pub(super) fn step_agy_watch_inner(
 
     if grace_exceeded || timed_out {
         watch.grace_expired = true;
-        let emitted_wakeup_text = watch.emitted_wake_text
-            || watch.cycle_start.is_some_and(|cs| {
-                parent_steps[cs..watch.next_parent_emit_step.min(parent_steps.len())]
-                    .iter()
-                    .any(|s| s["type"].as_str() == Some("PLANNER_RESPONSE") && !s["content"].as_str().unwrap_or("").trim().is_empty())
-            });
-        if !emitted_wakeup_text {
-            let fallback: String = watch.subagent_order.iter().filter_map(|sid| watch.subagents.get(sid)).map(subagent_summary_text).filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n");
-            if !fallback.is_empty() {
-                watch.wake = true;
-                watch.out.push(EventBody::AssistantText { id: format!("agy-sub-fallback-{}", watch.parent_sid), text: fallback });
-            }
-        }
         flush_ready_pending_calls(watch, true);
         if timed_out && (watch.wake || watch.reopened) {
             watch.wake_failed = true;

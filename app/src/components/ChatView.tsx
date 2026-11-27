@@ -1897,6 +1897,7 @@ function ActGroup({
   const open = toggled ?? running;
   const tools = items.filter((x): x is Item & { k: 'tool' } => x.k === 'tool');
   const failed = tools.filter((t) => toolView(t, cwd).err).length;
+  const allSubagentTools = tools.length > 0 && tools.every(isSubagentTool);
   const start = items[0]?.ts;
   const now = useNow(running);
   const dur = start ? (running ? now : end) : null;
@@ -1909,6 +1910,10 @@ function ActGroup({
       summary = isEn() ? `${v.label}${d ? ` · ${d}` : ''}` : `正在${v.label.replace(/^正在/, '')}${d ? ` · ${d}` : ''}`;
     } else summary = liveThought != null || items[items.length - 1]?.k === 'thinking' ? t('thinking3') : t('working');
   } else if (!tools.length) summary = t('thought2');
+  else if (allSubagentTools)
+    summary = failed
+      ? t('subagentToolCallsFailed', { length: tools.length, failed })
+      : t('subagentToolCalls', { length: tools.length });
   else
     summary = failed
       ? t('toolCallsFailed', { length: tools.length, failed })
