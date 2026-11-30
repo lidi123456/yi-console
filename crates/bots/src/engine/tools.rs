@@ -148,6 +148,7 @@ impl Engine {
                 if let Some(sop) = &sop {
                     spec["sop"] = json!(sop.id);
                     spec["sopName"] = json!(sop.name);
+                    spec["sopVersion"] = json!(sop.version.max(1));
                 }
                 let mut t = TaskRow {
                     id: task_id,
@@ -604,6 +605,12 @@ impl Engine {
                 self.store.delete_memory(&c.id, &mid)?;
                 Ok(json!("deleted"))
             }
+            "bot_guide" => {
+                let manifests = self.manifests();
+                let instances = self.store.instances().unwrap_or_default();
+                crate::guides::render_bot_guide(&s("topic"), c, &manifests, &instances)
+            }
+            "sop_get" => crate::guides::render_sop_get(&c.sops, a["id"].as_str(), a["reference"].as_str()),
             _ => bail!("Unknown tool: {tool}"),
         }
     }
@@ -692,7 +699,7 @@ impl Engine {
                     let sop_id = fresh.spec["sop"].as_str().map(str::to_string);
                     let sop_has_delivery = sop_id
                         .as_deref()
-                        .and_then(|id| bot_cfg.as_ref()?.find_sop(id))
+                        .and_then(|id| bot_cfg.as_ref()?.sop_by_id(id))
                         .is_some_and(|sop| sop.enabled && !sop.delivery.trim().is_empty());
                     let review_count = fresh.spec["reviewCount"].as_u64().unwrap_or(0) as u32;
                     let entering_review = state == "ready" && sop_has_delivery && review_count < MAX_SOP_REVIEWS;
@@ -835,6 +842,45 @@ impl Engine {
                     written.join(", ")
                 )))
             }
+            "sop_get" => {
+                let bound_id = t.spec["sop"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| anyhow!("This task is not bound to any SOP."))?;
+                let bot = self.store.bot(&t.bot_id)?;
+                let bound_sop = bot
+                    .config
+                    .sop_by_id(bound_id)
+                    .filter(|s| s.enabled)
+                    .ok_or_else(|| anyhow!("Bound SOP `{bound_id}` is disabled or no longer configured."))?;
+                if let Some(req_id) = a["id"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                    if req_id != bound_sop.id && !bound_sop.name.eq_ignore_ascii_case(req_id) {
+                        bail!("Task may only read its bound SOP (`{bound_id}`).");
+                    }
+                }
+                let ref_arg = a["reference"].as_str().map(str::trim).filter(|v| !v.is_empty());
+                let res = crate::guides::render_sop_get(std::slice::from_ref(bound_sop), Some(bound_id), ref_arg)?;
+                if ref_arg.is_none() {
+                    if let (Some(fetched), Some(ver)) = (res["id"].as_str(), res["version"].as_u64()) {
+                        if fetched == bound_id {
+                            let expected_sid = t.session_id.clone();
+                            let _ = self.store.update_task(task_id, |fresh| {
+                                if fresh.session_id != expected_sid || fresh.spec["sop"].as_str() != Some(bound_id) {
+                                    return Ok(None);
+                                }
+                                let seen = fresh.spec["sopVersion"].as_u64().unwrap_or(0).max(ver);
+                                let notified = fresh.spec["sopNotifiedVersion"].as_u64().unwrap_or(0).max(ver);
+                                fresh.spec["sopVersion"] = json!(seen);
+                                fresh.spec["sopNotifiedVersion"] = json!(notified);
+                                Ok(Some(()))
+                            });
+                        }
+                    }
+                }
+                Ok(res)
+            }
+            "task_guide" => crate::guides::render_task_guide(&s("topic")),
             _ => bail!("Unknown tool: {tool}"),
         }
     }

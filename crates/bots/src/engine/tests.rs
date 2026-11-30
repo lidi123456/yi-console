@@ -79,7 +79,7 @@ fn brief_quotes_the_request_and_the_worktree() {
 
 #[test]
 fn connector_kit_dirs_are_relative_to_the_task() {
-    assert_eq!(kit_dir("C:\\w\\t1", None), "C:\\w\\t1/yi-plugin-kit");
+    assert_eq!(kit_dir("C:\\w\\t1", None), "C:\\w\\t1/yi-connector-kit");
     assert_eq!(kit_dir("C:\\w\\t1\\", Some("connectors/jira/kit")), "C:\\w\\t1/connectors/jira/kit");
     assert_eq!(kit_dir("/w/t1", Some("./kit/")), "/w/t1/kit");
     assert_eq!(kit_dir("/w/t1", Some("D:\\kit")), "D:\\kit");
@@ -441,7 +441,7 @@ async fn prompt_restore_clears_dangling_routine_sop_and_tasks_answer_guards_dupl
     let bid = saved1.id.clone();
     assert_eq!(saved1.prompt_revision, 1);
     let mut c2 = saved1.clone();
-    c2.sops = vec![crate::config::Sop { id: "s1".into(), name: "Daily".into(), when: "9am".into(), how: "check".into(), ask_human: String::new(), delivery: String::new(), enabled: true }];
+    c2.sops = vec![crate::config::Sop { id: "s1".into(), name: "Daily".into(), when: "9am".into(), how: "check".into(), ..Default::default() }];
     c2.routines = vec![Routine { id: "r1".into(), name: "Morning".into(), schedule: "0 9 * * *".into(), prompt: "run".into(), sop_id: Some("s1".into()), enabled: true }];
     let saved2 = engine.save_with(c2, "bot", false).await.unwrap();
     assert_eq!(saved2.prompt_revision, 2);
@@ -1091,6 +1091,521 @@ async fn concurrent_connector_install_and_lock_serialization_preserve_v1_and_cle
         .filter(|n| n.starts_with(".demo.old") || n.starts_with(".demo.new"))
         .collect();
     assert!(leftovers.is_empty(), "{leftovers:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn versioned_sops_guides_zero_restart_bot_sync_and_live_task_self_heal() {
+    let dir = std::env::temp_dir().join(format!("yi-bots-sopver-{}", short_id("t")));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Store::open(&dir.join("bots.db")).unwrap();
+    let engine = Engine::for_tests(store);
+
+    let mut c: BotConfig = serde_json::from_value(json!({
+        "id": "",
+        "name": "DutyBot",
+        "enabled": true,
+        "bot": {"host": "local", "tool": "claude"},
+        "workspaces": [{"host": "local", "cwd": "/repo", "name": "app"}],
+        "sops": [{
+            "id": "s1",
+            "name": "Fix Bug",
+            "when": "bug issue",
+            "how": "investigate then patch",
+            "delivery": "run unit tests",
+            "references": [{"slug": "pr-checklist", "title": "PR Checklist", "when": "before ready", "content": "- attach logs"}]
+        }]
+    }))
+    .unwrap();
+    c.normalize();
+    let saved1 = engine.save_with(c, "create", false).await.unwrap();
+    let bid = saved1.id.clone();
+    assert_eq!(saved1.sops[0].version, 1);
+    engine
+        .store
+        .set_bot_session(&bid, Some(&crate::store::SessionRef { host: "local".into(), session_id: "bot-sid".into() }))
+        .unwrap();
+
+    // Recording RPC calls proves editing SOPs does NOT call session.setSystemPrompt (zero restart / KV cache preserved)
+    let rpc_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let log_ref = rpc_log.clone();
+    *engine.rpc_mock.lock().unwrap() = Some(std::sync::Arc::new(move |_, method, params| {
+        log_ref.lock().unwrap().push((method.to_string(), params));
+        Ok(json!({}))
+    }));
+
+    // Create a working task pinned to s1 v1
+    engine
+        .store
+        .save_task(&TaskRow {
+            id: "t-live".into(),
+            bot_id: bid.clone(),
+            host: "local".into(),
+            session_id: Some("task-sid".into()),
+            state: TaskState::Working,
+            title: "Fix #1".into(),
+            workspace: "/repo".into(),
+            cwd: "/wt/t1".into(),
+            spec: json!({"mode": "worktree", "sop": "s1", "sopName": "Fix Bug", "sopVersion": 1}),
+            created_at: 1,
+            started_at: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Owner updates SOP s1 (v1 -> v2) while Bot and task are active
+    let mut c2 = saved1.clone();
+    c2.sops[0].delivery = "run unit tests + check rollback flag".into();
+    let saved2 = engine.save_with(c2, "bot", true).await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(saved2.sops[0].version, 2);
+
+    // Bot receives a non-waking <sops-updated> item and ZERO setSystemPrompt RPC calls
+    assert!(!rpc_log.lock().unwrap().iter().any(|(m, _)| m == "session.setSystemPrompt"));
+    {
+        let bots = engine.bots.lock().unwrap();
+        let inbox = &bots.get(&bid).unwrap().inbox;
+        assert!(inbox.iter().any(|i| !i.wake && i.text.contains("<sops-updated") && i.text.contains("v1 -> v2")));
+    }
+
+    // Preview exposes Thin Stub + on-demand guides + sopsL0
+    let preview = engine.command("bots.preview", json!({"bot": saved2})).await.unwrap();
+    assert!(preview["sopsL0"].as_str().unwrap().contains("[v2]"));
+    assert!(preview["guides"].as_array().unwrap().iter().any(|g| g["topic"] == "config"));
+    assert!(preview["taskGuides"].as_array().unwrap().iter().any(|g| g["topic"] == "connector"));
+    assert!(preview["stats"]["savedPercent"].as_u64().unwrap() > 0);
+
+    // Bot calls bot_guide & sop_get
+    let bot_row = engine.store.bot(&bid).unwrap();
+    let bg = engine.bot_tool(&bot_row, "bot_guide", json!({"topic": "config"})).await.unwrap();
+    assert!(bg["content"].as_str().unwrap().contains("Four-Layer Knowledge Split"));
+    let bs = engine.bot_tool(&bot_row, "sop_get", json!({"id": "s1", "reference": "pr-checklist"})).await.unwrap();
+    assert_eq!(bs["version"], 2);
+    assert!(bs["reference"]["content"].as_str().unwrap().contains("attach logs"));
+
+    // Sending a message to the running task injects <sop-updated> once and avoids spamming before sop_get
+    let mut t = engine.store.task("t-live").unwrap();
+    engine.send_to_task(&mut t, "please check status".into()).await.unwrap();
+    engine.send_to_task(&mut t, "second ping".into()).await.unwrap();
+    let sends: Vec<String> = rpc_log
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "session.send")
+        .map(|(_, p)| p["text"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert_eq!(sends.len(), 2);
+    assert!(sends[0].contains("<sop-updated id=\"s1\"") && sends[0].contains("from=\"v1\" to=\"v2\""));
+    assert!(!sends[1].contains("<sop-updated"));
+
+    // Task calls sop_get (omitting id defaults to bound SOP) and syncs its sopVersion to 2
+    let ts = engine.task_tool("t-live", "sop_get", json!({})).await.unwrap();
+    assert_eq!(ts["version"], 2);
+    assert!(ts["delivery"].as_str().unwrap().contains("rollback flag"));
+    assert_eq!(engine.store.task("t-live").unwrap().spec["sopVersion"], 2);
+
+    let tg = engine.task_tool("t-live", "task_guide", json!({"topic": "work"})).await.unwrap();
+    assert!(tg["content"].as_str().unwrap().contains("Windows UTF-8"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn task_sop_get_scopes_strictly_and_references_do_not_advance_version() {
+    let dir = std::env::temp_dir().join(format!("yi-bots-sopscope-{}", short_id("t")));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Store::open(&dir.join("bots.db")).unwrap();
+    let engine = Engine::for_tests(store);
+
+    let mut c: BotConfig = serde_json::from_value(json!({
+        "id": "",
+        "name": "ScopeBot",
+        "enabled": true,
+        "bot": {"host": "local", "tool": "claude"},
+        "sops": [
+            {
+                "id": "s1",
+                "name": "Fix Bug",
+                "when": "bug",
+                "how": "investigate",
+                "delivery": "tests",
+                "references": [{"slug": "pr-checklist", "title": "PR Checklist", "when": "before ready", "content": "- attach logs"}]
+            },
+            {
+                "id": "s2",
+                "name": "Deploy Prod",
+                "when": "release",
+                "how": "run deploy",
+                "delivery": "verify health"
+            }
+        ]
+    }))
+    .unwrap();
+    c.normalize();
+    let saved1 = engine.save_with(c, "create", false).await.unwrap();
+    let bid = saved1.id.clone();
+
+    engine
+        .store
+        .save_task(&TaskRow {
+            id: "t-unbound".into(),
+            bot_id: bid.clone(),
+            host: "local".into(),
+            session_id: Some("sid-unbound".into()),
+            state: TaskState::Working,
+            title: "Adhoc".into(),
+            spec: json!({"mode": "scratch"}),
+            created_at: 1,
+            started_at: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+    engine
+        .store
+        .save_task(&TaskRow {
+            id: "t-bound".into(),
+            bot_id: bid.clone(),
+            host: "local".into(),
+            session_id: Some("sid-bound".into()),
+            state: TaskState::Working,
+            title: "Bound".into(),
+            spec: json!({"mode": "scratch", "sop": "s1", "sopVersion": 1, "sopNotifiedVersion": 1}),
+            created_at: 2,
+            started_at: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Unbound task cannot omit id to list SOPs or read any other SOP
+    assert!(engine.task_tool("t-unbound", "sop_get", json!({})).await.is_err());
+    assert!(engine.task_tool("t-unbound", "sop_get", json!({"id": "s1"})).await.is_err());
+
+    // Bound task cannot read s2
+    assert!(engine.task_tool("t-bound", "sop_get", json!({"id": "s2"})).await.is_err());
+
+    // Update s1 to v2; reading only a reference page must NOT advance sopVersion / sopNotifiedVersion
+    let mut c2 = saved1.clone();
+    c2.sops[0].delivery = "tests + rollback notes".into();
+    let saved2 = engine.save_with(c2, "bot", false).await.unwrap();
+    assert_eq!(saved2.sops[0].version, 2);
+
+    let ref_res = engine
+        .task_tool("t-bound", "sop_get", json!({"id": "s1", "reference": "pr-checklist"}))
+        .await
+        .unwrap();
+    assert_eq!(ref_res["reference"]["slug"], "pr-checklist");
+    let t_after_ref = engine.store.task("t-bound").unwrap();
+    assert_eq!(t_after_ref.spec["sopVersion"], 1);
+    assert_eq!(t_after_ref.spec["sopNotifiedVersion"], 1);
+
+    // Full sop_get advances both versions to 2
+    let full_res = engine.task_tool("t-bound", "sop_get", json!({"id": "Fix Bug"})).await.unwrap();
+    assert_eq!(full_res["version"], 2);
+    let t_after_full = engine.store.task("t-bound").unwrap();
+    assert_eq!(t_after_full.spec["sopVersion"], 2);
+    assert_eq!(t_after_full.spec["sopNotifiedVersion"], 2);
+
+    // Disabling bound SOP denies further task sop_get reads
+    let mut c3 = saved2.clone();
+    c3.sops[0].enabled = false;
+    engine.save_with(c3, "form", false).await.unwrap();
+    assert!(engine.task_tool("t-bound", "sop_get", json!({})).await.is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn send_to_task_migrates_client_mcp_and_preserves_notified_version_on_send_failure() {
+    let dir = std::env::temp_dir().join(format!("yi-bots-taskmig-{}", short_id("t")));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Store::open(&dir.join("bots.db")).unwrap();
+    let engine = Engine::for_tests(store);
+
+    let mut c: BotConfig = serde_json::from_value(json!({
+        "id": "",
+        "name": "MigBot",
+        "enabled": true,
+        "bot": {"host": "local", "tool": "claude"},
+        "sops": [{"id": "s1", "name": "Fix", "when": "bug", "how": "patch", "delivery": "test"}]
+    }))
+    .unwrap();
+    c.normalize();
+    let saved1 = engine.save_with(c, "create", false).await.unwrap();
+    let bid = saved1.id.clone();
+
+    engine
+        .store
+        .save_task(&TaskRow {
+            id: "t-old".into(),
+            bot_id: bid.clone(),
+            host: "local".into(),
+            session_id: Some("sid-old".into()),
+            state: TaskState::Working,
+            title: "Pre-upgrade task".into(),
+            spec: json!({"mode": "scratch", "sop": "s1", "sopVersion": 1, "sopNotifiedVersion": 1}),
+            created_at: 1,
+            started_at: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Update SOP to v2
+    let mut c2 = saved1.clone();
+    c2.sops[0].delivery = "test + logs".into();
+    engine.save_with(c2, "bot", false).await.unwrap();
+
+    let rpc_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let fail_send = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let log_ref = rpc_log.clone();
+    let fail_ref = fail_send.clone();
+    *engine.rpc_mock.lock().unwrap() = Some(std::sync::Arc::new(move |_, method, params| {
+        log_ref.lock().unwrap().push((method.to_string(), params));
+        if method == "session.send" && fail_ref.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!("host offline during send");
+        }
+        Ok(json!({}))
+    }));
+
+    // First send_to_task fails on session.send: setClientMcp ran BEFORE session.send, and sopNotifiedVersion stays 1
+    let mut t = engine.store.task("t-old").unwrap();
+    assert!(engine.send_to_task(&mut t, "ping".into()).await.is_err());
+    {
+        let log = rpc_log.lock().unwrap();
+        let set_idx = log.iter().position(|(m, _)| m == "session.setClientMcp").expect("setClientMcp should run");
+        let send_idx = log.iter().position(|(m, _)| m == "session.send").expect("session.send should run");
+        assert!(set_idx < send_idx);
+        let tools = log[set_idx].1["clientMcp"][0]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|tool| tool["name"] == "sop_get"));
+        let snap: serde_json::Value =
+            serde_json::from_str(log[set_idx].1["clientMcp"][0]["offline"]["sop_get"].as_str().unwrap()).unwrap();
+        assert_eq!(snap["version"], 2);
+    }
+    assert_eq!(engine.store.task("t-old").unwrap().spec["sopNotifiedVersion"], 1);
+
+    // Retry after host comes back: <sop-updated> must still be sent, and only now does sopNotifiedVersion advance to 2
+    fail_send.store(false, std::sync::atomic::Ordering::SeqCst);
+    rpc_log.lock().unwrap().clear();
+    let mut t = engine.store.task("t-old").unwrap();
+    engine.send_to_task(&mut t, "retry".into()).await.unwrap();
+    {
+        let log = rpc_log.lock().unwrap();
+        let send = log.iter().find(|(m, _)| m == "session.send").unwrap();
+        assert!(send.1["text"].as_str().unwrap().contains("<sop-updated id=\"s1\""));
+    }
+    assert_eq!(engine.store.task("t-old").unwrap().spec["sopNotifiedVersion"], 2);
+
+    // Subsequent send must not resend <sop-updated>
+    rpc_log.lock().unwrap().clear();
+    let mut t = engine.store.task("t-old").unwrap();
+    engine.send_to_task(&mut t, "third".into()).await.unwrap();
+    assert!(!rpc_log
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(m, p)| m == "session.send" && p["text"].as_str().unwrap_or("").contains("<sop-updated")));
+
+    // Host reconnect migrates another unsynced active task via host_status
+    engine
+        .store
+        .save_task(&TaskRow {
+            id: "t-reconn".into(),
+            bot_id: bid.clone(),
+            host: "local".into(),
+            session_id: Some("sid-reconn".into()),
+            state: TaskState::Working,
+            title: "Reconnect task".into(),
+            spec: json!({"mode": "scratch", "sop": "s1", "sopVersion": 2}),
+            created_at: 2,
+            started_at: Some(2),
+            ..Default::default()
+        })
+        .unwrap();
+    rpc_log.lock().unwrap().clear();
+    engine.host_status("local", &json!({"status": "connected"}));
+    let mut migrated = false;
+    for _ in 0..40 {
+        if rpc_log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p)| m == "session.setClientMcp" && p["sessionId"] == "sid-reconn")
+        {
+            migrated = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(migrated, "host_status reconnect should call session.setClientMcp for active task");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn concurrent_save_with_assigns_distinct_sop_versions_in_commit_order() {
+    let dir = std::env::temp_dir().join(format!("yi-bots-concsave-{}", short_id("t")));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Store::open(&dir.join("bots.db")).unwrap();
+    let engine = Arc::new(Engine::for_tests(store));
+
+    let mut c: BotConfig = serde_json::from_value(json!({
+        "id": "",
+        "name": "ConcBot",
+        "enabled": true,
+        "bot": {"host": "local", "tool": "claude"},
+        "sops": [{"id": "s1", "name": "Fix", "when": "bug", "how": "patch", "delivery": "v1"}]
+    }))
+    .unwrap();
+    c.normalize();
+    let saved1 = engine.save_with(c, "create", false).await.unwrap();
+    engine
+        .store
+        .set_bot_session(&saved1.id, Some(&SessionRef { host: "local".into(), session_id: "bot-sid".into() }))
+        .unwrap();
+
+    let mut c_a = saved1.clone();
+    c_a.sops[0].delivery = "v2-alpha".into();
+    let mut c_b = saved1.clone();
+    c_b.sops[0].delivery = "v2-beta".into();
+
+    let (res_a, res_b) = tokio::join!(
+        engine.save_with(c_a, "form", false),
+        engine.save_with(c_b, "bot", false)
+    );
+    let a = res_a.unwrap();
+    let b = res_b.unwrap();
+    let mut vers = vec![a.sops[0].version, b.sops[0].version];
+    vers.sort();
+    assert_eq!(vers, vec![2, 3]);
+    assert_eq!(engine.store.bot(&saved1.id).unwrap().config.sops[0].version, 3);
+
+    let bots = engine.bots.lock().unwrap();
+    let updates: Vec<String> = bots
+        .get(&saved1.id)
+        .unwrap()
+        .inbox
+        .iter()
+        .filter(|i| i.text.starts_with("<sops-updated"))
+        .map(|i| i.text.clone())
+        .collect();
+    assert_eq!(updates.len(), 2);
+    assert!(updates[0].contains("v1 -> v2"), "first update should be v1 -> v2: {:?}", updates);
+    assert!(updates[1].contains("v2 -> v3"), "second update should be v2 -> v3: {:?}", updates);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn existing_bot_session_syncs_sops_on_reuse_pause_resume_and_bots_send() {
+    let dir = std::env::temp_dir().join(format!("yi-bots-botsync-{}", short_id("t")));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Store::open(&dir.join("bots.db")).unwrap();
+    let engine = Engine::for_tests(store);
+
+    let mut c: BotConfig = serde_json::from_value(json!({
+        "id": "",
+        "name": "SyncBot",
+        "enabled": true,
+        "bot": {"host": "local", "tool": "claude"},
+        "sops": [{"id": "s1", "name": "Fix", "when": "bug", "how": "patch", "delivery": "tests"}]
+    }))
+    .unwrap();
+    c.normalize();
+    let saved1 = engine.save_with(c, "create", false).await.unwrap();
+    let bid = saved1.id.clone();
+    engine
+        .store
+        .set_bot_session(&bid, Some(&SessionRef { host: "local".into(), session_id: "bot-sid".into() }))
+        .unwrap();
+
+    let rpc_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let fail_send = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let log_ref = rpc_log.clone();
+    let fail_ref = fail_send.clone();
+    *engine.rpc_mock.lock().unwrap() = Some(std::sync::Arc::new(move |_, method, params| {
+        log_ref.lock().unwrap().push((method.to_string(), params));
+        if method == "session.send" && fail_ref.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!("transient send failure");
+        }
+        Ok(json!({"id": "bot-sid", "status": "idle"}))
+    }));
+
+    // 1. Pre-upgrade Bot session lacks `bot_sops_synced` KV: reusing it via ensure_session marks `sops_due`
+    engine.ensure_session(&bid).await.unwrap();
+    assert!(engine.bots.lock().unwrap().get(&bid).unwrap().sops_due);
+
+    // 2. Push a waking external event AND notes_due; slash commands bypass prefixing, failed send rolls back
+    engine.store.set_notes(&bid, "Remember SLA").unwrap();
+    engine.bots.lock().unwrap().get_mut(&bid).unwrap().notes_due = true;
+    engine.push_trusted(&bid, "<event source=\"gh\">issue opened</event>".into(), true, TurnTrust::External);
+
+    engine
+        .command("bots.send", json!({"botId": bid, "sessionId": "bot-sid", "text": "/compact"}))
+        .await
+        .unwrap();
+    {
+        let log = rpc_log.lock().unwrap();
+        let last_send = log.iter().rfind(|(m, _)| m == "session.send").unwrap();
+        assert_eq!(last_send.1["text"], "/compact");
+        assert!(last_send.1.get("origin").is_none());
+    }
+    assert!(engine.bots.lock().unwrap().get(&bid).unwrap().sops_due);
+
+    fail_send.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(engine
+        .command("bots.send", json!({"botId": bid, "sessionId": "bot-sid", "text": "hello bot"}))
+        .await
+        .is_err());
+    {
+        let bots = engine.bots.lock().unwrap();
+        let rt = bots.get(&bid).unwrap();
+        assert!(rt.notes_due);
+        assert!(rt.sops_due);
+        assert_eq!(rt.inbox.len(), 1);
+    }
+
+    // Successful owner send attaches <notes> + <sops>, sets origin = "bot-owner", leaves waking <event> queued
+    fail_send.store(false, std::sync::atomic::Ordering::SeqCst);
+    rpc_log.lock().unwrap().clear();
+    engine
+        .command("bots.send", json!({"botId": bid, "sessionId": "bot-sid", "text": "hello bot"}))
+        .await
+        .unwrap();
+    {
+        let log = rpc_log.lock().unwrap();
+        let send = log.iter().find(|(m, _)| m == "session.send").unwrap();
+        let txt = send.1["text"].as_str().unwrap();
+        assert_eq!(send.1["origin"], "bot-owner");
+        assert!(txt.contains("<notes>\nYour notes from before:\nRemember SLA\n</notes>"));
+        assert!(txt.contains("<sops>"));
+        assert!(txt.ends_with("\n\nhello bot"));
+    }
+    assert_eq!(engine.bots.lock().unwrap().get(&bid).unwrap().inbox.len(), 1);
+    assert_eq!(engine.sops_sync_needed(&bid, "bot-sid", &saved1.sops), (false, false));
+
+    // 3. Clear SOPs while paused, re-enable, and verify next owner send delivers `<sops-updated summary="cleared">`
+    let mut paused = engine.store.bot(&bid).unwrap().config;
+    paused.enabled = false;
+    let paused = engine.save_with(paused, "form", false).await.unwrap();
+    let mut cleared = paused.clone();
+    cleared.sops.clear();
+    let mut resumed = engine.save_with(cleared, "form", false).await.unwrap();
+    resumed.enabled = true;
+    engine.save_with(resumed, "form", false).await.unwrap();
+
+    rpc_log.lock().unwrap().clear();
+    engine
+        .command("bots.send", json!({"botId": bid, "sessionId": "bot-sid", "text": "after resume"}))
+        .await
+        .unwrap();
+    {
+        let log = rpc_log.lock().unwrap();
+        let send = log.iter().find(|(m, _)| m == "session.send").unwrap();
+        let txt = send.1["text"].as_str().unwrap();
+        assert_eq!(send.1["origin"], "bot-owner");
+        assert!(txt.contains("<sops-updated summary=\"cleared\">"));
+        assert!(txt.ends_with("\n\nafter resume"));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 pub const BOT_SERVER: &str = "yi_bot";
 pub const TASK_SERVER: &str = "yi_task";
+pub const DEFAULT_CONNECTOR_KIT_DIR: &str = "yi-connector-kit";
 
 /// Marks results given while the app was offline, so the engine can find and replay those calls later
 pub const OFFLINE_MARK: &str = "[yi-bots:offline]";
@@ -200,6 +201,23 @@ pub fn bot_tools() -> Vec<Value> {
             json!({"task_id": {"type": "string"}, "path": {"type": "string"}}),
             &["task_id", "path"],
         ),
+        tool(
+            "bot_guide",
+            "Read version-matched Bot operational manuals on demand: config (editing settings, 4-layer split, SOPs, secrets), connector_build (commissioning kind=\"connector\"), onboarding (setting up a new Bot), review (SOP pre-review, waiting reports, repo->worktree upgrades), connector:<id> (connector prompt notes), or all.",
+            json!({
+                "topic": {"type": "string", "description": "One of: config, connector_build, onboarding, review, connector:<id>, all"}
+            }),
+            &["topic"],
+        ),
+        tool(
+            "sop_get",
+            "Read the latest versioned Standard Operating Procedures (SOPs) or a specific on-demand reference page. Omit `id` to list all SOPs with versions and reference slugs; pass `id` (and optional `reference`) for full procedure and delivery criteria.",
+            json!({
+                "id": {"type": "string", "description": "SOP id or exact name; omit to list all SOPs"},
+                "reference": {"type": "string", "description": "Optional reference slug (e.g. pr-checklist) inside that SOP"}
+            }),
+            &[],
+        ),
     ]
 }
 
@@ -245,10 +263,70 @@ pub fn task_tools() -> Vec<Value> {
             "connector_kit",
             "Build a Yi Console connector (a task spawned with kind connector): write the connector SDK, the WIT interface, an \
              example connector and the author guide into a folder, as a cargo workspace to build the connector in.",
-            json!({"dir": {"type": "string", "description": "Target folder, absolute or relative to this task's directory (default: yi-connector-kit)"}}),
+            json!({"dir": {"type": "string", "description": format!("Target folder, absolute or relative to this task's directory (default: {DEFAULT_CONNECTOR_KIT_DIR})")}}),
             &[],
         ),
+        tool(
+            "sop_get",
+            "Read the latest version of this task's bound SOP and its on-demand reference pages. Call this when starting a long SOP, when entering a reference stage, or after receiving `<sop-updated>`.",
+            json!({
+                "id": {"type": "string", "description": "Optional confirmation of this task's bound SOP id; defaults to the bound SOP"},
+                "reference": {"type": "string", "description": "Optional reference slug (e.g. pr-checklist) to fetch"}
+            }),
+            &[],
+        ),
+        tool(
+            "task_guide",
+            "Read version-matched task manuals on demand: work (Windows UTF-8, toolchain approval, mode rules), connector (WASM wasm32-wasip2 connector guide), desktop (yi_computer_use guardrails), or all.",
+            json!({
+                "topic": {"type": "string", "enum": ["work", "connector", "desktop", "all"], "description": "Guide topic to read"}
+            }),
+            &["topic"],
+        ),
     ]
+}
+
+fn sop_ref_schema() -> Value {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    json!({
+        "type": "array",
+        "description": "Optional on-demand reference checklists or guides loaded via sop_get(id, reference)",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["slug", "content"],
+            "properties": {
+                "slug": s("Lowercase ASCII id ([a-z0-9_-]), e.g. pr-checklist"),
+                "title": s("Short display title (optional)"),
+                "when": s("When a task should fetch this reference (optional)"),
+                "content": s("Markdown checklist or reference guide (max 8000 chars)"),
+            },
+        },
+    })
+}
+
+fn sops_schema() -> Value {
+    let s = |d: &str| json!({"type": "string", "description": d});
+    json!({
+        "type": "array",
+        "description": "Named per-scenario Standard Operating Procedures. The whole list is replaced on change; keep the ids of existing ones",
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "when", "how"],
+            "properties": {
+                "id": s("Keep for existing SOPs; leave empty for new ones (numbered s1, s2, ...)"),
+                "version": {"type": "integer", "description": "Auto-maintained monotonic SOP version (starts at 1; bumped automatically on content changes)"},
+                "name": s("Short display name, at most 40 characters"),
+                "when": s("When this SOP applies (event pattern, request kind, or routine)"),
+                "how": s("How the task should execute (phases, repo vs worktree, tool preference)"),
+                "askHuman": s("When the task MUST stop with report(blocked) + options & details to ask the owner"),
+                "delivery": s("Verification & deliverable criteria checked by the Bot before letting the task reach ready"),
+                "references": sop_ref_schema(),
+                "enabled": {"type": "boolean", "description": "Default true"},
+            },
+        },
+    })
 }
 
 /// JSON schema of a Bot configuration (`config::BotConfig`) as a Bot changes it. `validate` also rejects keys
@@ -389,24 +467,7 @@ pub fn draft() -> Value {
                     "delivery": s("What a finished task result must include (also given to every task)"),
                 },
             },
-            "sops": {
-                "type": "array",
-                "description": "Named per-scenario Standard Operating Procedures. The whole list is replaced on change; keep the ids of existing ones",
-                "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["name", "when", "how"],
-                    "properties": {
-                        "id": s("Keep for existing SOPs; leave empty for new ones (numbered s1, s2, ...)"),
-                        "name": s("Short display name, at most 40 characters"),
-                        "when": s("When this SOP applies (event pattern, request kind, or routine)"),
-                        "how": s("How the task should execute (phases, repo vs worktree, tool preference)"),
-                        "askHuman": s("When the task MUST stop with report(blocked) + options & details to ask the owner"),
-                        "delivery": s("Verification & deliverable criteria checked by the Bot before letting the task reach ready"),
-                        "enabled": {"type": "boolean", "description": "Default true"},
-                    },
-                },
-            },
+            "sops": sops_schema(),
             "promptRevision": {"type": "integer", "description": "Keep what get_bot returned; 0 for a new Bot"},
             "compactAt": {"type": "integer", "description": "Compact the Bot session at this context percentage (default 70)"},
         },
@@ -481,20 +542,84 @@ pub fn connector_kit() -> Vec<(&'static str, String)> {
     ]
 }
 
-/// What tasks hear while the app is offline: their reports are kept in the session and replayed later
-pub fn task_offline() -> BTreeMap<String, String> {
-    ["report", "ack", "handback"]
+/// Offline fallback responses for task tools while the desktop app is disconnected.
+/// Write/reporting tools carry `OFFLINE_MARK` so `catch_up` replays them; read-only SOP/guide snapshots do NOT.
+pub fn task_offline(sop: Option<&crate::config::Sop>) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = ["report", "ack", "handback"]
         .into_iter()
         .map(|t| (t.to_string(), format!("Recorded; the Bot will handle it when the desktop app is back. {OFFLINE_MARK}")))
-        .collect()
+        .collect();
+    if let Ok(guide) = crate::guides::render_task_guide("all") {
+        if let Some(content) = guide["content"].as_str() {
+            map.insert(
+                "task_guide".into(),
+                format!("[Offline cached task manual — desktop app offline]\n\n{content}"),
+            );
+        }
+    }
+    if let Some(s) = sop.filter(|s| s.enabled) {
+        map.insert("sop_get".into(), offline_sop_snapshot(s));
+    }
+    map
+}
+
+fn offline_sop_snapshot(s: &crate::config::Sop) -> String {
+    const MAX_SNAPSHOT_CHARS: usize = 32_000;
+    let ver = s.version.max(1);
+    let mut refs_json = Vec::new();
+    let mut omitted = Vec::new();
+    let build = |refs: &[Value], omitted: &[&str]| {
+        let mut obj = json!({
+            "offlineSnapshot": true,
+            "note": format!("Desktop app is offline; returning the cached v{ver} SOP snapshot synced with this task."),
+            "id": s.id,
+            "name": s.name,
+            "version": ver,
+            "enabled": s.enabled,
+            "when": s.when,
+            "how": s.how,
+            "askHuman": s.ask_human,
+            "delivery": s.delivery,
+            "references": refs,
+        });
+        if !omitted.is_empty() {
+            obj["omittedReferences"] = json!(omitted);
+        }
+        obj.to_string()
+    };
+    for (idx, r) in s.references.iter().enumerate() {
+        let cand = json!({
+            "slug": r.slug,
+            "title": r.title,
+            "when": r.when,
+            "content": r.content,
+        });
+        refs_json.push(cand);
+        if build(&refs_json, &[]).chars().count() > MAX_SNAPSHOT_CHARS {
+            refs_json.pop();
+            for rest in &s.references[idx..] {
+                omitted.push(rest.slug.as_str());
+            }
+            break;
+        }
+    }
+    build(&refs_json, &omitted)
+}
+
+pub fn task_client_mcp(client_id: &str, sop: Option<&crate::config::Sop>) -> Value {
+    json!({
+        "name": TASK_SERVER,
+        "clientId": client_id,
+        "tools": task_tools(),
+        "offline": task_offline(sop),
+    })
 }
 
 pub fn client_mcp(server: &str, client_id: &str) -> Value {
-    let (tools, offline) = match server {
-        BOT_SERVER => (bot_tools(), BTreeMap::new()),
-        _ => (task_tools(), task_offline()),
-    };
-    json!({"name": server, "clientId": client_id, "tools": tools, "offline": offline})
+    match server {
+        BOT_SERVER => json!({"name": server, "clientId": client_id, "tools": bot_tools(), "offline": BTreeMap::<String, String>::new()}),
+        _ => task_client_mcp(client_id, None),
+    }
 }
 
 /// The name an AI tool records for an MCP tool call, back to (server, tool): Claude `mcp__yi_task__report`,
@@ -530,14 +655,64 @@ mod tests {
         let v = client_mcp(TASK_SERVER, "c");
         assert!(v["offline"]["report"].as_str().unwrap().contains(OFFLINE_MARK));
         assert!(v["offline"].get("read_event").is_none());
+        // Read-only cached task manual must NOT carry OFFLINE_MARK (no replay needed when reconnecting)
+        let tg = v["offline"]["task_guide"].as_str().unwrap();
+        assert!(!tg.contains(OFFLINE_MARK));
+        assert!(tg.contains("Windows"));
+        assert!(v["offline"].get("sop_get").is_none());
         assert!(client_mcp(BOT_SERVER, "c")["offline"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn task_client_mcp_caches_offline_sop_snapshot_and_truncates_oversized_refs() {
+        let sop = crate::config::Sop {
+            id: "s1".into(),
+            version: 3,
+            name: "Fix Bug".into(),
+            when: "bug".into(),
+            how: "inspect root cause".into(),
+            ask_human: "ask before delete".into(),
+            delivery: "include test results".into(),
+            enabled: true,
+            references: vec![
+                crate::config::SopRef {
+                    slug: "small".into(),
+                    title: "Small".into(),
+                    when: "always".into(),
+                    content: "short checklist".into(),
+                },
+                crate::config::SopRef {
+                    slug: "huge".into(),
+                    title: "Huge".into(),
+                    when: "rare".into(),
+                    content: "x".repeat(40_000),
+                },
+            ],
+        };
+        let enabled = task_client_mcp("c", Some(&sop));
+        let raw_snap = enabled["offline"]["sop_get"].as_str().unwrap();
+        assert!(!raw_snap.contains(OFFLINE_MARK));
+        let snap: Value = serde_json::from_str(raw_snap).unwrap();
+        assert_eq!(snap["offlineSnapshot"], true);
+        assert_eq!(snap["id"], "s1");
+        assert_eq!(snap["version"], 3);
+        assert_eq!(snap["how"], "inspect root cause");
+        assert_eq!(snap["references"].as_array().unwrap().len(), 1);
+        assert_eq!(snap["references"][0]["slug"], "small");
+        assert_eq!(snap["omittedReferences"], json!(["huge"]));
+
+        // Disabled SOP must not leak into offline snapshot
+        let mut disabled_sop = sop.clone();
+        disabled_sop.enabled = false;
+        let disabled = task_client_mcp("c", Some(&disabled_sop));
+        assert!(disabled["offline"].get("sop_get").is_none());
     }
 
     #[test]
     fn bots_change_their_config_but_only_propose_connectors() {
         let names = |v: Vec<Value>| v.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let bot = names(bot_tools());
-        assert!(["get_config", "update_config", "propose_connector", "accept_ready", "memory_list", "memory_save", "memory_delete"]
+        assert!(["get_config", "update_config", "propose_connector", "accept_ready", "memory_list", "memory_save", "memory_delete", "bot_guide", "sop_get"]
             .iter()
             .all(|n| bot.iter().any(|b| b == n)));
         assert!(SETUP_TOOLS.iter().all(|n| bot.iter().any(|b| b == n)));
@@ -545,8 +720,8 @@ mod tests {
         // memory_save must never accept `source` from the model (engine derives it)
         let mem_save = bot_tools().into_iter().find(|t| t["name"] == "memory_save").unwrap();
         assert!(mem_save["inputSchema"]["properties"].get("source").is_none());
-        // Building a connector is a task's work
-        assert!(names(task_tools()).iter().any(|n| n == "connector_kit"));
+        // Building a connector and reading task guides/SOPs are task tools
+        assert!(["connector_kit", "sop_get", "task_guide"].iter().all(|n| names(task_tools()).iter().any(|b| b == n)));
     }
 
     #[test]
@@ -559,7 +734,7 @@ mod tests {
             "task": {"tools": ["codex"], "accountId": "acc2", "model": "m", "effort": "high", "computerUse": true},
             "allow": [{"instance": "i", "ids": ["a"]}],
             "mcp": {"bot": ["a"], "task": ["b"]},
-            "sops": [{"id": "s1", "name": "Fix bug", "when": "bug", "how": "repo then worktree", "askHuman": "plan", "delivery": "tests"}],
+            "sops": [{"id": "s1", "version": 2, "name": "Fix bug", "when": "bug", "how": "repo then worktree", "askHuman": "plan", "delivery": "tests", "references": [{"slug": "pr-checklist", "title": "PR", "when": "before ready", "content": "- test"}]}],
             "routines": [{"name": "r", "schedule": "0 9 * * *", "prompt": "p", "sopId": "s1"}],
             "activeHours": {"days": [1], "start": "09:00", "end": "18:00"},
         }))

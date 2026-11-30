@@ -33,6 +33,7 @@ const NO_DESKTOP: &str = "桌面不可用，请在已登录且解锁的 Windows 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const BINARY_SHA: &str = "77f5cac754b42b6a8bae126414fc8f7487432ace93466967965188e24e9e53fb";
 const SERVER: &str = "yi_computer_use";
+pub const GUIDE_TOOL: &str = "desktop_guide";
 /// The whole desktop, as in OpenBot. Left out: browser CDP tools (use the browser tools), recording/replay, driver
 /// sessions, config, cursor themes, installers/updates, diagnostics, and kill_app (close a window instead).
 const READ_TOOLS: &[&str] = &[
@@ -46,6 +47,7 @@ const READ_TOOLS: &[&str] = &[
     "get_cursor_position",
     "get_accessibility_tree",
     "clipboard_read",
+    GUIDE_TOOL,
 ];
 const WRITE_TOOLS: &[&str] = &[
     "launch_app",
@@ -69,38 +71,16 @@ const WRITE_TOOLS: &[&str] = &[
 pub fn tool_names() -> impl Iterator<Item = &'static str> {
     READ_TOOLS.iter().chain(WRITE_TOOLS).copied()
 }
-/// Shared by the MCP initialize instructions, the CLI system prompts and the ACP first-prompt notice.
-/// Modeled on OpenBot's guidance: short path, few reads, read structuredContent, no workarounds.
-#[cfg(target_os = "macos")]
-macro_rules! desktop_name {
-    () => {
-        "macOS"
-    };
+
+fn runtime_ctx(hub: &crate::hub::Hub, sid: &str) -> crate::guides::DesktopRuntimeCtx {
+    let plan_mode = hub
+        .info(sid)
+        .is_ok_and(|info| info.permission_mode.as_deref() == Some("plan"));
+    crate::guides::DesktopRuntimeCtx {
+        plan_mode,
+        driver_version: VERSION,
+    }
 }
-#[cfg(not(target_os = "macos"))]
-macro_rules! desktop_name {
-    () => {
-        "Windows"
-    };
-}
-macro_rules! guide {
-    () => {
-        concat!("You may operate any app on this ", desktop_name!(), " desktop; act only on the windows the task needs. \
-Find windows with list_windows (or launch_app to open one) and choose by title and size, never the first match: many windows are small empty helpers. \
-Pass that window's pid and window_id to every window tool. \
-Take the shortest path: read a window once with get_window_state, then act. To find one element, pass query (and include_screenshot: false when you only need its element_token); \
-do not read the whole window again after every action. Prefer element_token from the latest read; x and y are pixels of the latest screenshot of that window. \
-After each action read its structuredContent: refused or suspected_noop means it did not happen; unverifiable means check once, with a query for the expected text, before you report it as done. \
-Chromium and Electron windows (Feishu, Slack, VS Code, browsers) drop background input: use delivery_mode \"foreground\" there from the first input; it briefly takes the focus. \
-To submit typed text, press_key return is more reliable than clicking a send button. \
-Before an action that is hard to undo (sending to other people, deleting, paying, closing unsaved work), make sure the user asked for it. \
-A paused or stopped error means the user took control: stop and tell them. \
-Other sessions may use this desktop too: if a window changed unexpectedly, read it again before acting. \
-Never start your own MCP client, read Yi Console ticket files, or drive the desktop through shell scripts or other desktop tools. \
-When a direct API, CLI, file or browser tool can do the task, use that instead.")
-    };
-}
-const GUIDE: &str = guide!();
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -465,28 +445,58 @@ impl Desktop {
         match method {
             "initialize" => Ok(
                 json!({"protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "serverInfo":{"name":SERVER,"version":"1"},"capabilities":{"tools":{},"resources":{}},"instructions":GUIDE}),
+                "serverInfo":{"name":SERVER,"version":yi_proto::DAEMON_VERSION},"capabilities":{"tools":{},"resources":{}},"instructions":crate::guides::DESKTOP_STUB}),
             ),
-            "tools/list" => {
-                let mut response = self.request("tools/list", json!({})).await?;
-                if let Some(tools) = response["tools"].as_array_mut() {
-                    tools.retain(|tool| tool["name"].as_str().is_some_and(allowed));
-                    tools.iter_mut().for_each(hide_gateway_args);
-                }
-                Ok(response)
-            }
+            "tools/list" => Ok(finalize_tools_list(self.request("tools/list", json!({})).await)),
             "resources/list" => Ok(
-                json!({"resources":[{"uri":"yi://computer-use/guide","name":"Computer Use guide","mimeType":"text/plain"}]}),
+                json!({"resources": crate::guides::desktop_resource_list()}),
             ),
-            "resources/read" if params["uri"] == "yi://computer-use/guide" => Ok(
-                json!({"contents":[{"uri":"yi://computer-use/guide","mimeType":"text/plain","text":GUIDE}]}),
-            ),
+            "resources/read" => {
+                let uri = params["uri"].as_str().unwrap_or("");
+                let topic = if uri == "yi://computer-use/guide" {
+                    "overview"
+                } else if let Some(rest) = uri.strip_prefix("yi://computer-use/guide/") {
+                    rest
+                } else {
+                    bail!("未知的桌面控制资源：{uri}");
+                };
+                let ctx = runtime_ctx(hub, sid);
+                let (_canonical, text) = crate::guides::render_desktop_guide(Some(topic), Some(&ctx))?;
+                Ok(json!({
+                    "contents": [{
+                        "uri": uri,
+                        "mimeType": "text/markdown",
+                        "text": text,
+                    }]
+                }))
+            }
             "resources/templates/list" => Ok(json!({"resourceTemplates":[]})),
             "ping" => Ok(json!({})),
             "tools/call" => {
                 let tool = params["name"]
                     .as_str()
                     .ok_or_else(|| anyhow!("缺少工具名称"))?;
+                if tool == GUIDE_TOOL {
+                    let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
+                    args.remove("__tool_use_purpose");
+                    args.remove("toolSummary");
+                    let topic_arg = args.get("topic").and_then(Value::as_str);
+                    let ctx = runtime_ctx(hub, sid);
+                    let (topic, text) = match crate::guides::render_desktop_guide(topic_arg, Some(&ctx)) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(crate::mcp::tool_error(&e.to_string())),
+                    };
+                    return Ok(crate::mcp::tool_ok(
+                        &text,
+                        json!({
+                            "server": SERVER,
+                            "topic": topic,
+                            "version": yi_proto::DAEMON_VERSION,
+                            "driverVersion": VERSION,
+                            "planMode": ctx.plan_mode,
+                        }),
+                    ));
+                }
                 if !allowed(tool) {
                     bail!("该桌面工具不在当前会话允许范围内");
                 }
@@ -910,6 +920,25 @@ impl Peer {
     }
 }
 
+/// Build the `tools/list` response, always exposing `desktop_guide` even if the native driver fails to start/respond.
+fn finalize_tools_list(driver_result: Result<Value>) -> Value {
+    let mut response = match driver_result {
+        Ok(response) => response,
+        Err(_) => json!({"tools": []}),
+    };
+    if response.get("tools").and_then(Value::as_array).is_none() {
+        response["tools"] = json!([]);
+    }
+    if let Some(tools) = response["tools"].as_array_mut() {
+        tools.retain(|tool| tool["name"].as_str().is_some_and(allowed));
+        tools.iter_mut().for_each(hide_gateway_args);
+        if !tools.iter().any(|t| t["name"].as_str() == Some("desktop_guide")) {
+            tools.push(crate::guides::desktop_guide_tool_schema());
+        }
+    }
+    response
+}
+
 /// Drop the arguments the gateway owns. Uses get_mut only: indexing a Value mutably inserts null for a missing
 /// key, and a tool with `"required": null` makes strict clients (Qoder) reject the whole tool list.
 fn hide_gateway_args(tool: &mut Value) {
@@ -1240,6 +1269,82 @@ mod tests {
         let empty = grant();
         assert!(validate_snapshot(&json!({"from_x":10,"from_y":20,"to_x":30,"to_y":40}), &empty, "drag").is_err());
     }
+    #[tokio::test]
+    async fn desktop_guide_works_without_starting_native_driver() {
+        let (hub, _em, _rx) = crate::hub::test_emitter();
+        crate::hub::test_set_permission_mode(&hub, "s", "plan");
+        hub.desktop.control.lock().unwrap().grants.insert("s".into(), grant());
+        let init = hub
+            .desktop
+            .mcp(&hub, "s", "valid", json!({"method": "initialize", "params": {}}))
+            .await
+            .unwrap();
+        assert_eq!(init["serverInfo"]["version"], yi_proto::DAEMON_VERSION);
+        assert!(init["instructions"].as_str().unwrap().contains("desktop_guide"));
+        let r = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_guide", "arguments": {"topic": "platform"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r["isError"], false);
+        assert!(r["content"][0]["text"].as_str().unwrap().contains(yi_proto::DAEMON_VERSION));
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("mode=plan"));
+        let res = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "resources/read", "params": {"uri": "yi://computer-use/guide/input_and_verify"}}),
+            )
+            .await
+            .unwrap();
+        assert!(res["contents"][0]["text"].as_str().unwrap().contains("structuredContent"));
+        if !SUPPORTED || !desktop_available() {
+            let list = hub
+                .desktop
+                .mcp(&hub, "s", "valid", json!({"method": "tools/list", "params": {}}))
+                .await
+                .unwrap();
+            let names: Vec<&str> = list["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["desktop_guide"]);
+        }
+    }
+
+    #[test]
+    fn finalize_tools_list_preserves_desktop_guide_when_driver_fails() {
+        let degraded = finalize_tools_list(Err(anyhow!("desktop locked")));
+        let names: Vec<&str> = degraded["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["desktop_guide"]);
+
+        let merged = finalize_tools_list(Ok(json!({
+            "tools": [
+                {"name": "click", "inputSchema": {"type": "object", "properties": {"session": {"type": "string"}, "x": {"type": "number"}}, "required": ["session", "x"]}},
+                {"name": "kill_app", "inputSchema": {"type": "object"}},
+                {"name": "desktop_guide", "inputSchema": {"type": "object"}}
+            ]
+        })));
+        let merged_tools = merged["tools"].as_array().unwrap();
+        let merged_names: Vec<&str> = merged_tools.iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(merged_names, vec!["click", "desktop_guide"]);
+        let click_props = merged_tools[0]["inputSchema"]["properties"].as_object().unwrap();
+        assert!(!click_props.contains_key("session"));
+    }
 }
 
 /// A GUI runtime must run in a real interactive session, never the SSH/service desktop.
@@ -1308,7 +1413,7 @@ fn desktop_available() -> bool {
 
 pub fn model_hint(extra_args: &[String]) -> &'static str {
     if extra_args.iter().any(|arg| arg.contains("yi_computer_use")) {
-        concat!(" For GUI tasks on this computer's desktop, call the yi_computer_use MCP tools directly. ", guide!())
+        crate::guides::DESKTOP_MODEL_HINT
     } else {
         ""
     }
@@ -1317,12 +1422,5 @@ pub fn model_hint(extra_args: &[String]) -> &'static str {
 /// ACP tools take no system prompt from us, and a resumed session may still remember turns from before computer use
 /// was on (or from when its tools failed to load). Sent with the first prompt after each launch that has the server.
 pub fn acp_notice() -> &'static str {
-    concat!(
-        "<system-reminder>Yi Console turned on computer use for this session. The yi_computer_use MCP tools ",
-        "(list_windows, launch_app, get_window_state, click, type_text, press_key, hotkey and more) ",
-        "are in your tool list now; earlier messages saying they are missing or broken are outdated. Use them only when the task needs the desktop. \
-If they really are not in your tool list, tell the user computer use did not load and stop: do not hand the task to a subagent or do it with scripts. ",
-        guide!(),
-        "</system-reminder>"
-    )
+    crate::guides::DESKTOP_ACP_NOTICE
 }

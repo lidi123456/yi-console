@@ -217,11 +217,16 @@ function formatSops(list?: Sop[] | null): string {
   return list
     .map((s) =>
       [
-        `[${s.id}] ${s.name}${s.enabled ? '' : ' (disabled)'}`,
+        `[${s.id} v${s.version ?? 1}] ${s.name}${s.enabled ? '' : ' (disabled)'}`,
         `  when: ${s.when}`,
         `  how: ${s.how}`,
         s.askHuman ? `  askHuman: ${s.askHuman}` : null,
         s.delivery ? `  delivery: ${s.delivery}` : null,
+        ...(s.references ?? []).flatMap((r) => [
+          `  ref ${r.slug}${r.title ? ` (${r.title})` : ''}`,
+          r.when ? `    when: ${r.when}` : null,
+          `    ${r.content}`,
+        ]),
       ]
         .filter(Boolean)
         .join('\n'),

@@ -31,11 +31,38 @@ impl Engine {
             "bots.defaults" => json!({
                 "shared": prompt::SHARED, "bot": prompt::BOT, "task": prompt::TASK, "dispatch": prompt::DISPATCH,
                 "work": prompt::WORK, "communication": prompt::COMMUNICATION_DEFAULTS,
+                "configStub": prompt::CONFIG_STUB, "pluginStub": prompt::PLUGIN_STUB,
             }),
             "bots.preview" => {
                 let mut c: BotConfig = serde_json::from_value(a["bot"].clone())?;
                 c.normalize();
-                json!({"bot": self.bot_prompt(&c), "task": prompt::task_prompt(&c)})
+                let bot_stub = self.bot_prompt(&c);
+                let task_stub = prompt::task_prompt(&c);
+                let sops_l0 = prompt::format_sops_for_bot(&c.sops);
+                let manifests = self.manifests();
+                let instances = self.store.instances().unwrap_or_default();
+                let guides = crate::guides::bot_guide_topics(&c, &manifests, &instances);
+                let task_guides = crate::guides::task_guide_topics();
+                let bot_stub_chars = bot_stub.chars().count();
+                let on_demand_chars: usize = guides.iter().map(|g| g.chars).sum::<usize>()
+                    + task_guides.iter().map(|g| g.chars).sum::<usize>();
+                let saved_percent = if bot_stub_chars + on_demand_chars > 0 {
+                    ((on_demand_chars as f64 / (bot_stub_chars + on_demand_chars) as f64) * 100.0).round() as u32
+                } else {
+                    0
+                };
+                json!({
+                    "bot": bot_stub,
+                    "task": task_stub,
+                    "sopsL0": sops_l0,
+                    "guides": guides,
+                    "taskGuides": task_guides,
+                    "stats": {
+                        "botStubChars": bot_stub_chars,
+                        "onDemandChars": on_demand_chars,
+                        "savedPercent": saved_percent,
+                    }
+                })
             }
             "bots.save" => {
                 let c: BotConfig = serde_json::from_value(a["bot"].clone()).map_err(|e| anyhow!("Bot 配置无效: {e}"))?;
@@ -43,9 +70,15 @@ impl Engine {
                 serde_json::to_value(self.save(c, &origin).await?)?
             }
             "bots.setEnabled" => {
-                let mut c = self.store.bot(&s("id")?)?.config;
-                c.enabled = a["enabled"].as_bool().unwrap_or(true);
-                serde_json::to_value(self.save(c, "form").await?)?
+                let id = s("id")?;
+                let enabled = a["enabled"].as_bool().unwrap_or(true);
+                serde_json::to_value(
+                    self.save_mut_with(&id, "form", true, move |c| {
+                        c.enabled = enabled;
+                        Ok(())
+                    })
+                    .await?,
+                )?
             }
             "bots.delete" => {
                 let id = s("id")?;
@@ -61,18 +94,22 @@ impl Engine {
                 let id = s("id")?;
                 let rev = a["revision"].as_u64().ok_or_else(|| anyhow!("缺少参数 revision"))? as u32;
                 let r = self.store.prompts(&id)?.into_iter().find(|p| p.revision == rev).ok_or_else(|| anyhow!("没有第 {rev} 版提示词"))?;
-                let mut c = self.store.bot(&id)?.config;
-                c.prompt = r.sections;
-                c.sops = r.sops;
-                // Clear dangling routine -> SOP links when restoring an older revision without that SOP
-                for rt in &mut c.routines {
-                    if let Some(sid) = rt.sop_id.as_deref() {
-                        if !c.sops.iter().any(|s| s.id == sid) {
-                            rt.sop_id = None;
+                serde_json::to_value(
+                    self.save_mut_with(&id, "restore", true, move |c| {
+                        c.prompt = r.sections;
+                        c.sops = r.sops;
+                        // Clear dangling routine -> SOP links when restoring an older revision without that SOP
+                        for rt in &mut c.routines {
+                            if let Some(sid) = rt.sop_id.as_deref() {
+                                if !c.sops.iter().any(|s| s.id == sid) {
+                                    rt.sop_id = None;
+                                }
+                            }
                         }
-                    }
-                }
-                serde_json::to_value(self.save(c, "restore").await?)?
+                        Ok(())
+                    })
+                    .await?,
+                )?
             }
             "bots.create" => {
                 // A new Bot from the new-session page: where and with what it runs, and its role in the owner's words.
@@ -96,6 +133,13 @@ impl Engine {
                 let sr = self.ensure_session(&saved.id).await?;
                 self.push_item(&saved.id, Inbox::note(role, true, TurnTrust::Owner));
                 json!({"botId": saved.id, "host": sr.host, "sessionId": sr.session_id})
+            }
+            "bots.send" => {
+                let bot_id = s("botId")?;
+                let sid = s("sessionId")?;
+                let text = a["text"].as_str().unwrap_or("").to_string();
+                self.send_owner_message(&bot_id, &sid, text, a["images"].clone(), a["readSessions"].clone(), a["queue"].as_bool().unwrap_or(true)).await?;
+                Value::Null
             }
             "bots.confirmChange" => {
                 let bot_id = s("botId")?;
@@ -678,22 +722,43 @@ impl Engine {
     }
 
     /// `start`: start the session of an enabled Bot in the background
-    pub(super) async fn save_with(&self, mut c: BotConfig, origin: &str, start: bool) -> Result<BotConfig> {
-        c.normalize();
-        c.validate()?;
-        let old = if c.id.is_empty() {
-            c.id = short_id("bot");
-            None
-        } else {
-            Some(self.store.bot(&c.id)?)
-        };
-        let prompt_changed = old.as_ref().map_or(true, |o| o.config.prompt != c.prompt || o.config.sops != c.sops);
-        if prompt_changed {
-            let base = old.as_ref().map(|o| o.config.prompt_revision).unwrap_or(0);
-            c.prompt_revision = self.store.add_prompt(&c.id, base, &c.prompt, &c.sops, origin, now_ms())?;
+    pub(super) async fn save_with(&self, c: BotConfig, origin: &str, start: bool) -> Result<BotConfig> {
+        let _guard = self.save_lock.lock().await;
+        self.save_locked(c, origin, start).await
+    }
+
+    async fn save_mut_with(&self, bot_id: &str, origin: &str, start: bool, edit: impl FnOnce(&mut BotConfig) -> Result<()>) -> Result<BotConfig> {
+        let _guard = self.save_lock.lock().await;
+        let mut c = self.store.bot(bot_id)?.config;
+        edit(&mut c)?;
+        self.save_locked(c, origin, start).await
+    }
+
+    async fn save_locked(&self, c: BotConfig, origin: &str, start: bool) -> Result<BotConfig> {
+        let saved = self.store.save_bot_tx(c, origin, now_ms(), || short_id("bot"))?;
+        let c = saved.config;
+        let old = saved.old;
+        let sops_delta = old
+            .as_ref()
+            .filter(|o| o.session.is_some())
+            .and_then(|o| prompt::format_sops_delta(&o.config.sops, &c.sops));
+        let need_ensure = old.as_ref().map_or(true, |o| {
+            !o.config.enabled
+                || o.session.is_none()
+                || o.config.bot != c.bot
+                || o.config.name != c.name
+                || self.bot_prompt(&o.config) != self.bot_prompt(&c)
+        });
+        if c.enabled {
+            if let Some((summary, body)) = sops_delta {
+                self.push_trusted(
+                    &c.id,
+                    format!("<sops-updated summary=\"{}\">\n{body}\n</sops-updated>", attr(&summary)),
+                    false,
+                    TurnTrust::Owner,
+                );
+            }
         }
-        let now = now_ms();
-        self.store.save_bot(&c, now)?;
         // Moving the Bot to another host starts a new session there; drop the old Bot session so it doesn't linger
         if old.as_ref().is_some_and(|o| o.config.bot.host != c.bot.host) {
             if let Some(sr) = old.as_ref().and_then(|o| o.session.clone()) {
@@ -707,7 +772,7 @@ impl Engine {
             // A Bot names itself in its first reply: keep its session title in step
             let _ = self.rpc(&sr.host, "session.rename", json!({"sessionId": sr.session_id, "title": format!("Bot · {}", c.name)})).await;
         }
-        if c.enabled && start {
+        if c.enabled && start && need_ensure {
             let me = self.arc();
             let id = c.id.clone();
             tokio::spawn(async move {

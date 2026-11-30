@@ -50,6 +50,13 @@ export interface BotConfig {
   compactAt: number;
 }
 
+export interface SopRef {
+  slug: string;
+  title?: string;
+  when?: string;
+  content: string;
+}
+
 export interface Sop {
   id: string;
   name: string;
@@ -58,6 +65,8 @@ export interface Sop {
   askHuman?: string;
   delivery?: string;
   enabled: boolean;
+  version?: number;
+  references?: SopRef[];
 }
 
 export interface MemoryItem {
@@ -146,6 +155,7 @@ export interface TaskRow {
     mode?: 'worktree' | 'repo' | 'scratch';
     sop?: string;
     sopName?: string;
+    sopVersion?: number;
     priorSessions?: PriorSession[];
     priorSummary?: string;
     reviewCount?: number;

@@ -62,7 +62,8 @@ import { ModelPicker, OPEN_MODEL } from './ModelPicker';
 import { QueueList } from './QueueList';
 import { bringSideChatToMain, deriveSideTitle, sideChatTitle, startSideChat } from '../sideChat';
 import { canReferenceSessions, referenceableSessions, referenceSession, sessionRefIds, settleSessionRefs } from '../sessionRefs';
-import { noteOwnerMessage } from '../bots';
+import { botCall, noteOwnerMessage, sourceOf } from '../bots';
+import { isUnknownMethod, rpcErrorMessage } from '../rpcError';
 
 const t = getT('composer');
 const tChat = getT('chatView');
@@ -869,7 +870,7 @@ export function Composer({
         const autoTitle = deriveSideTitle(trimmed);
         if (autoTitle) rpc(hId, 'session.rename', { sessionId: sid, title: autoTitle }).catch(() => {});
       }
-      await rpc(hId, 'session.send', {
+      const sendArgs = {
         sessionId: sid,
         text: payload,
         images: curImgs.map((i) => ({ mimeType: i.mimeType, data: i.data })),
@@ -877,7 +878,27 @@ export function Composer({
         readSessions: sessionRefIds(curRefs),
         // Turn still running: Claude and Codex read it at their next step; other tools queue it until the turn ends
         queue: true,
-      });
+      };
+      // Direct owner messages in an active Bot chat go through `bots.send` so pending notes/memories/SOP updates
+      // ride along; fall back to `session.send` when the Bot engine is offline or runs an older version.
+      const botSrc =
+        curInfo.bot?.role === 'bot' && curInfo.bot.botId && curInfo.mode !== 'terminal' && !trimmed.startsWith('/')
+          ? sourceOf(curInfo.bot.clientId)
+          : null;
+      let sentViaBot = false;
+      if (botSrc !== null && curInfo.bot?.botId) {
+        try {
+          await botCall('bots.send', { botId: curInfo.bot.botId, ...sendArgs }, botSrc);
+          sentViaBot = true;
+        } catch (e) {
+          if (!isUnknownMethod(e) && !/未知命令:\s*bots\.send|桌面端不在线|客户端已断开/.test(rpcErrorMessage(e))) {
+            throw e;
+          }
+        }
+      }
+      if (!sentViaBot) {
+        await rpc(hId, 'session.send', sendArgs);
+      }
       afterSend?.();
       noteOwnerMessage(curInfo);
       completeSendSuccess(from, { sentText: trimmed, sentImgs: curImgs, sentRefs: curRefs, reeditNonce: sentReeditNonce });

@@ -1,8 +1,8 @@
 //! Local database of the desktop app's Bots (`<app data>/bots.db`).
 
-use crate::config::{BotConfig, PromptSections, Sop};
+use crate::config::{BotConfig, PromptSections, Sop, SopHistory};
 use anyhow::{anyhow, bail, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -222,6 +222,11 @@ pub struct BotRow {
     pub session: Option<SessionRef>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+pub struct SavedBotTx {
+    pub config: BotConfig,
+    pub old: Option<BotRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -567,6 +572,128 @@ impl Store {
             params![c.id, serde_json::to_string(c)?, now],
         )?;
         Ok(())
+    }
+
+    /// Atomically read the latest Bot config + SOP history, assign non-reused SOP ids & monotonic versions,
+    /// record prompt revisions when prompt/SOPs changed, and persist `bots` + `sop_history` in one SQLite tx.
+    pub fn save_bot_tx(
+        &self,
+        mut c: BotConfig,
+        origin: &str,
+        now: i64,
+        new_id: impl FnOnce() -> String,
+    ) -> Result<SavedBotTx> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        c.id = c.id.trim().to_string();
+        let old = if c.id.is_empty() {
+            c.id = new_id();
+            None
+        } else {
+            let row: Option<(String, String, Option<String>, i64, i64)> = tx
+                .query_row(
+                    "SELECT config, notes, session, created_at, updated_at FROM bots WHERE id = ?1",
+                    params![&c.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((raw_cfg, notes, session, created_at, updated_at)) = row else {
+                bail!("Bot 不存在: {}", c.id);
+            };
+            let config: BotConfig = serde_json::from_str(&raw_cfg)?;
+            Some(BotRow {
+                config,
+                notes,
+                session: session.and_then(|s| serde_json::from_str(&s).ok()),
+                created_at,
+                updated_at,
+            })
+        };
+
+        let kv_ns = format!("bot:{}", c.id);
+        let raw_hist: Option<String> = tx
+            .query_row(
+                "SELECT value FROM plugin_kv WHERE instance_id = ?1 AND key = 'sop_history'",
+                params![&kv_ns],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut history: SopHistory = raw_hist
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+
+        // Backfill legacy Bots/prompts/tasks created before `sop_history` tracking existed
+        if raw_hist.is_none() {
+            if let Some(o) = &old {
+                for s in &o.config.sops {
+                    history.record_sop_id(&s.id, s.version);
+                }
+            }
+            {
+                let mut st = tx.prepare("SELECT sections FROM bot_prompts WHERE bot_id = ?1")?;
+                let rows = st.query_map(params![&c.id], |r| r.get::<_, String>(0))?;
+                for raw in rows {
+                    if let Ok(snap) = serde_json::from_str::<PromptSnapshot>(&raw?) {
+                        for s in &snap.sops {
+                            history.record_sop_id(&s.id, s.version);
+                        }
+                    }
+                }
+            }
+            {
+                let mut st = tx.prepare("SELECT data FROM tasks WHERE bot_id = ?1")?;
+                let rows = st.query_map(params![&c.id], |r| r.get::<_, String>(0))?;
+                for raw in rows {
+                    if let Ok(t) = serde_json::from_str::<TaskRow>(&raw?) {
+                        if let Some(sid) = t.spec["sop"].as_str() {
+                            let ver = t.spec["sopVersion"]
+                                .as_u64()
+                                .max(t.spec["sopNotifiedVersion"].as_u64())
+                                .unwrap_or(1) as u32;
+                            history.record_sop_id(sid, ver);
+                        }
+                    }
+                }
+            }
+        }
+
+        c.normalize_with_sop_history(&mut history);
+        c.validate()?;
+        let old_sops: &[Sop] = old.as_ref().map(|o| o.config.sops.as_slice()).unwrap_or(&[]);
+        c.bump_sop_versions_with_history(old_sops, &mut history);
+
+        let prompt_changed = old.as_ref().map_or(true, |o| o.config.prompt != c.prompt || o.config.sops != c.sops);
+        if prompt_changed {
+            let base = old.as_ref().map(|o| o.config.prompt_revision).unwrap_or(0);
+            let last: u32 = tx.query_row(
+                "SELECT COALESCE(MAX(revision), 0) FROM bot_prompts WHERE bot_id = ?1",
+                params![&c.id],
+                |r| r.get(0),
+            )?;
+            let snap = PromptSnapshot { sections: c.prompt.clone(), sops: c.sops.clone() };
+            tx.execute(
+                "INSERT INTO bot_prompts (bot_id, revision, base_revision, sections, origin, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![&c.id, last + 1, base, serde_json::to_string(&snap)?, origin, now],
+            )?;
+            c.prompt_revision = last + 1;
+        } else if let Some(o) = &old {
+            c.prompt_revision = o.config.prompt_revision;
+        }
+
+        tx.execute(
+            "INSERT INTO bots (id, config, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at",
+            params![&c.id, serde_json::to_string(&c)?, now],
+        )?;
+        tx.execute(
+            "INSERT INTO plugin_kv (instance_id, key, value) VALUES (?1, 'sop_history', ?2)
+             ON CONFLICT(instance_id, key) DO UPDATE SET value = excluded.value",
+            params![&kv_ns, serde_json::to_string(&history)?],
+        )?;
+        tx.commit()?;
+        Ok(SavedBotTx { config: c, old })
     }
 
     pub fn set_bot_session(&self, id: &str, s: Option<&SessionRef>) -> Result<()> {
@@ -1495,7 +1622,7 @@ mod tests {
         assert!(s.save_memory("b1", None, "", "Fits now", "owner", 1000).is_ok());
 
         // PromptRevision stores sops and preserves backward compatibility with legacy JSON without sops
-        let sop = Sop { id: "s1".into(), name: "Bug".into(), when: "bug".into(), how: "fix".into(), ask_human: "plan".into(), delivery: "test".into(), enabled: true };
+        let sop = Sop { id: "s1".into(), name: "Bug".into(), when: "bug".into(), how: "fix".into(), ask_human: "plan".into(), delivery: "test".into(), ..Default::default() };
         let rev = s.add_prompt("b1", 0, &PromptSections { role: "helper".into(), ..Default::default() }, &[sop.clone()], "bot", 50).unwrap();
         assert_eq!(rev, 1);
         let list = s.prompts("b1").unwrap();
@@ -1752,5 +1879,49 @@ mod tests {
         assert!(s.attach_event_to_task(&bad_ev, "t1").is_err());
         assert!(s.attach_event_to_task(&bad_ev, "no-such-task").is_err());
         assert_eq!(s.event("ev2").unwrap().disposition, EventDisposition::Queued);
+    }
+
+    #[test]
+    fn save_bot_tx_backfills_sop_history_and_prevents_id_reuse() {
+        let d = tempfile::tempdir().unwrap();
+        let s = Store::open(&d.path().join("bots.db")).unwrap();
+
+        // Simulate a legacy Bot before `sop_history` existed: prompt snapshot had s1 (v3) and a task pinned s1 (v4)
+        let mut legacy_cfg = bot("b-leg");
+        legacy_cfg.sops = vec![];
+        s.save_bot(&legacy_cfg, 1).unwrap();
+        let hist_sop: Sop = serde_json::from_value(json!({
+            "id": "s1",
+            "version": 3,
+            "name": "Legacy SOP",
+            "when": "bug",
+            "how": "investigate"
+        }))
+        .unwrap();
+        s.add_prompt("b-leg", 0, &Default::default(), &[hist_sop], "form", 2).unwrap();
+        s.save_task(&TaskRow {
+            id: "t-old".into(),
+            bot_id: "b-leg".into(),
+            state: TaskState::Working,
+            spec: json!({"sop": "s1", "sopVersion": 4}),
+            created_at: 3,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Adding a new unnamed SOP must backfill s1/v4 and allocate s2 rather than reusing s1
+        let mut next_cfg = legacy_cfg.clone();
+        next_cfg.sops.push(serde_json::from_value(json!({"name": "New SOP", "when": "w", "how": "h"})).unwrap());
+        let saved = s.save_bot_tx(next_cfg, "form", 10, || "unused".into()).unwrap();
+        assert_eq!(saved.config.sops[0].id, "s2");
+        assert_eq!(saved.config.sops[0].version, 1);
+
+        // Restoring s1 later must bump above historical v4 (at least v5)
+        let mut restored = saved.config.clone();
+        restored.sops.push(serde_json::from_value(json!({"id": "s1", "version": 1, "name": "Restored", "when": "w1", "how": "h1"})).unwrap());
+        let saved2 = s.save_bot_tx(restored, "restore", 20, || "unused".into()).unwrap();
+        let s1 = saved2.config.sop_by_id("s1").unwrap();
+        assert!(s1.version >= 5, "expected version >= 5, got {}", s1.version);
+        assert!(s.kv_get("bot:b-leg", "sop_history").unwrap().is_some());
     }
 }

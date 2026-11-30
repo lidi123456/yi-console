@@ -31,6 +31,9 @@ fn desktop_notice_goes_with_the_first_real_prompt_only() {
 fn gateway_permissions_are_recognized_only_in_exact_forms() {
     let none = Value::Null;
     assert_eq!(gateway_tool("mcp__yi_browser__browser_click", None, "", &none).as_deref(), Some("mcp__yi_browser__browser_click"));
+    assert_eq!(gateway_tool("mcp__yi_browser__browser_guide", None, "", &none).as_deref(), Some("mcp__yi_browser__browser_guide"));
+    assert_eq!(gateway_tool("mcp__yi_computer_use__desktop_guide", None, "", &none).as_deref(), Some("mcp__yi_computer_use__desktop_guide"));
+    assert_eq!(gateway_tool("tool", None, "desktop_guide (yi_computer_use)", &none).as_deref(), Some("mcp__yi_computer_use__desktop_guide"));
     assert_eq!(gateway_tool("tool", None, "browser_snapshot (yi_browser)", &none).as_deref(), Some("mcp__yi_browser__browser_snapshot"));
     assert_eq!(gateway_tool("other", Some("other"), "browser_snapshot (yi_browser)", &none).as_deref(), Some("mcp__yi_browser__browser_snapshot"));
     let wrapped = json!({"toolName": "mcp__yi_browser__browser_open", "params": {"url": "x"}});

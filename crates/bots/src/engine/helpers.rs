@@ -208,7 +208,7 @@ pub(super) fn phase1_handoff_text(t: &TaskRow) -> String {
 /// Where connector_kit writes: `dir` as given when absolute, else relative to the task's directory
 pub(super) fn kit_dir(cwd: &str, dir: Option<&str>) -> String {
     let cwd = cwd.trim_end_matches(['/', '\\']);
-    let dir = dir.map(str::trim).filter(|d| !d.is_empty()).unwrap_or("yi-plugin-kit");
+    let dir = dir.map(str::trim).filter(|d| !d.is_empty()).unwrap_or(crate::tools::DEFAULT_CONNECTOR_KIT_DIR);
     let dir = dir.trim_end_matches(['/', '\\']);
     if looks_like_path(dir) || dir.starts_with('\\') {
         dir.to_string()

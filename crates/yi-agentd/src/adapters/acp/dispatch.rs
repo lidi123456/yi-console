@@ -714,6 +714,7 @@ fn handle_request(
         if !question && known.diffs.is_empty() {
             if let Some(name) = gateway_tool(guard_name, req_kind, &title, &tc["rawInput"]) {
                 if em.browser_tool_allowed(&name)
+                    || (name == "mcp__yi_computer_use__desktop_guide" && em.desktop_tool_allowed(&name))
                     || em.memory_tool_allowed(&name)
                     || em.session_tool_allowed(&name)
                     || em.review_tool_allowed(&name)

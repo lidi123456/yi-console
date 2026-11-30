@@ -70,6 +70,139 @@ impl Engine {
         self.rt.spawn(async move { me.deliver(&id).await });
     }
 
+    fn build_bot_sync_prefix(
+        &self,
+        row: &crate::store::BotRow,
+        notes_due: bool,
+        memories_due: bool,
+        sops_due: bool,
+        sops_updates: &[String],
+    ) -> String {
+        let mut out = String::new();
+        if notes_due && !row.notes.trim().is_empty() {
+            out.push_str(&format!("<notes>\nYour notes from before:\n{}\n</notes>\n\n", row.notes.trim()));
+        }
+        if memories_due {
+            let mems = self.store.memories(&row.config.id, None).unwrap_or_default();
+            let body = prompt::format_memories_for_bot(&row.config, &mems);
+            if !body.is_empty() {
+                out.push_str(&format!("<memories>\n{body}\n</memories>\n\n"));
+            }
+        }
+        if sops_due {
+            let body = prompt::format_sops_for_bot(&row.config.sops);
+            if !body.is_empty() {
+                out.push_str(&format!("<sops>\n{body}\n</sops>\n\n"));
+            }
+        } else {
+            for u in sops_updates {
+                out.push_str(u);
+                out.push_str("\n\n");
+            }
+        }
+        out.trim_end().to_string()
+    }
+
+    /// Direct owner message typed in a Bot session: attach any pending `<notes>` / `<memories>` / `<sops>` /
+    /// `<sops-updated>` sync blocks (without draining waking external events) so direct chat stays in sync too.
+    pub(super) async fn send_owner_message(
+        &self,
+        bot_id: &str,
+        sid: &str,
+        text: String,
+        images: Value,
+        read_sessions: Value,
+        queue: bool,
+    ) -> Result<()> {
+        let row = self.store.bot(bot_id)?;
+        let s = row
+            .session
+            .as_ref()
+            .filter(|sr| sr.session_id == sid)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("Bot 会话不存在或不匹配"))?;
+        let slash = text.trim_start().starts_with('/');
+        if slash || !row.config.enabled {
+            let mut msg = json!({"sessionId": sid, "text": text, "queue": queue});
+            if !images.is_null() {
+                msg["images"] = images;
+            }
+            if !read_sessions.is_null() {
+                msg["readSessions"] = read_sessions;
+            }
+            return self.rpc(&s.host, "session.send", msg).await.map(|_| ());
+        }
+        let (need_sops, cleared_sops) = self.sops_sync_needed(bot_id, sid, &row.config.sops);
+        let (notes_due, memories_due, rt_sops_due, sops_due, sops_updates) = {
+            let mut bots = self.bots.lock().unwrap();
+            let rt = bots.entry(bot_id.into()).or_default();
+            let notes_due = std::mem::take(&mut rt.notes_due);
+            let memories_due = std::mem::take(&mut rt.memories_due);
+            let rt_sops_due = std::mem::take(&mut rt.sops_due);
+            let mut extracted = Vec::new();
+            let mut kept = Vec::new();
+            for item in std::mem::take(&mut rt.inbox) {
+                if !item.wake && item.text.starts_with("<sops-updated") {
+                    extracted.push(item);
+                } else {
+                    kept.push(item);
+                }
+            }
+            rt.inbox = kept;
+            let sops_due = rt_sops_due || (need_sops && extracted.is_empty());
+            if cleared_sops && !sops_due && extracted.is_empty() {
+                extracted.push(Inbox::note(
+                    "<sops-updated summary=\"cleared\">\nAll previously configured SOPs have been removed. No SOPs remain configured.\n</sops-updated>".into(),
+                    false,
+                    TurnTrust::Owner,
+                ));
+            }
+            (notes_due, memories_due, rt_sops_due, sops_due, extracted)
+        };
+        let update_texts: Vec<String> = sops_updates.iter().map(|i| i.text.clone()).collect();
+        let prefix = self.build_bot_sync_prefix(&row, notes_due, memories_due, sops_due, &update_texts);
+        let synced_sops = sops_due || !sops_updates.is_empty();
+        let mut msg = if prefix.is_empty() {
+            json!({"sessionId": sid, "text": text, "queue": queue})
+        } else {
+            json!({
+                "sessionId": sid,
+                "text": format!("{prefix}\n\n{text}"),
+                "queue": queue,
+                "origin": "bot-owner",
+            })
+        };
+        if !images.is_null() {
+            msg["images"] = images;
+        }
+        if !read_sessions.is_null() {
+            msg["readSessions"] = read_sessions;
+        }
+        match self.rpc(&s.host, "session.send", msg).await {
+            Ok(_) => {
+                let ids: Vec<i64> = sops_updates.iter().filter_map(|i| i.db_id).collect();
+                if !ids.is_empty() {
+                    let _ = self.store.delete_inbox(&ids);
+                }
+                if synced_sops {
+                    self.mark_sops_synced(bot_id, sid, &row.config.sops);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let mut bots = self.bots.lock().unwrap();
+                let rt = bots.entry(bot_id.into()).or_default();
+                rt.notes_due |= notes_due;
+                rt.memories_due |= memories_due;
+                rt.sops_due |= rt_sops_due;
+                let mut back = sops_updates;
+                back.append(&mut rt.inbox);
+                rt.inbox = back;
+                Err(e)
+            }
+        }
+    }
+
     /// Send what is waiting to an idle Bot session, merged into one message. Items of a higher `TurnTrust` are sent
     /// ahead of lower-trust external events so an owner review or task report isn't downgraded by coinciding chatter.
     pub(super) async fn deliver(&self, bot_id: &str) {
@@ -83,7 +216,8 @@ impl Engine {
             }
             return;
         };
-        let (items, notes_due, memories_due, batch_trust) = {
+        let (need_sops, cleared_sops) = self.sops_sync_needed(bot_id, &s.session_id, &row.config.sops);
+        let (items, notes_due, memories_due, rt_sops_due, sops_due, had_sops_update, extra_updates, batch_trust) = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
             let idle = matches!(rt.status.as_deref(), Some("idle" | "exited") | None);
@@ -107,32 +241,45 @@ impl Engine {
             rt.inbox = keep;
             let trust = batch_trust_of(&send_now);
             rt.turn_trust = trust;
-            (send_now, std::mem::take(&mut rt.notes_due), std::mem::take(&mut rt.memories_due), trust)
-        };
-        let mut text = String::new();
-        if notes_due && !row.notes.trim().is_empty() {
-            text.push_str(&format!("<notes>\nYour notes from before:\n{}\n</notes>\n\n", row.notes.trim()));
-        }
-        if memories_due {
-            let mems = self.store.memories(bot_id, None).unwrap_or_default();
-            let body = prompt::format_memories_for_bot(&row.config, &mems);
-            if !body.is_empty() {
-                text.push_str(&format!("<memories>\n{body}\n</memories>\n\n"));
+            let notes_due = std::mem::take(&mut rt.notes_due);
+            let memories_due = std::mem::take(&mut rt.memories_due);
+            let rt_sops_due = std::mem::take(&mut rt.sops_due);
+            let has_sops_update = send_now.iter().any(|i| i.text.starts_with("<sops-updated"));
+            let sops_due = rt_sops_due || (need_sops && !has_sops_update);
+            let mut extra_updates = Vec::new();
+            if cleared_sops && !sops_due && !has_sops_update {
+                extra_updates.push(
+                    "<sops-updated summary=\"cleared\">\nAll previously configured SOPs have been removed. No SOPs remain configured.\n</sops-updated>".to_string(),
+                );
             }
+            (send_now, notes_due, memories_due, rt_sops_due, sops_due, has_sops_update, extra_updates, trust)
+        };
+        let mut text = self.build_bot_sync_prefix(&row, notes_due, memories_due, sops_due, &extra_updates);
+        if !text.is_empty() {
+            text.push_str("\n\n");
         }
+        let mut body_items = Vec::new();
         for i in &items {
+            if sops_due && !i.wake && i.text.starts_with("<sops-updated") {
+                continue;
+            }
+            body_items.push(i);
             text.push_str(&i.text);
             text.push_str("\n\n");
         }
         // Only the owner's own words (a new Bot's role) show as theirs; anything the engine adds is a system note
-        let theirs = text.is_empty() || items.iter().all(|i| i.owner && !i.text.starts_with('<'));
-        let theirs = theirs && !text.starts_with("<notes>") && !text.starts_with("<memories>");
+        let theirs = text.is_empty() || body_items.iter().all(|i| i.owner && !i.text.starts_with('<'));
+        let theirs = theirs
+            && !text.starts_with("<notes>")
+            && !text.starts_with("<memories>")
+            && !text.starts_with("<sops>")
+            && !text.starts_with("<sops-updated");
         let mut msg = json!({"sessionId": s.session_id, "text": text.trim_end()});
         if !theirs {
             msg["origin"] = json!(ENGINE_ORIGIN);
         }
         let r = self.rpc(&s.host, "session.send", msg).await;
-        let (delivered_ids, run_ids, drop_session) = {
+        let (delivered_ids, run_ids, drop_session, send_ok) = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
             rt.sending = false;
@@ -147,7 +294,7 @@ impl Engine {
                     rt.turn_reviewing = items.iter().flat_map(|i| i.reviewing.iter().cloned()).collect();
                     let ids: Vec<i64> = items.iter().filter_map(|i| i.db_id).collect();
                     let runs = rt.turn_runs.clone();
-                    (ids, runs, false)
+                    (ids, runs, false, true)
                 }
                 Err(e) => {
                     // Put it back in front with db_id intact; the tick or next status change retries
@@ -156,19 +303,23 @@ impl Engine {
                     rt.inbox = back;
                     rt.notes_due |= notes_due;
                     rt.memories_due |= memories_due;
+                    rt.sops_due |= rt_sops_due;
                     rt.turn_trust = TurnTrust::Owner;
                     let msg = format!("{e:#}");
                     if msg.contains("会话不存在") {
-                        (vec![], vec![], true)
+                        (vec![], vec![], true, false)
                     } else {
                         rt.error = Some(msg);
-                        (vec![], vec![], false)
+                        (vec![], vec![], false, false)
                     }
                 }
             }
         };
         if !delivered_ids.is_empty() {
             let _ = self.store.delete_inbox(&delivered_ids);
+        }
+        if send_ok && (sops_due || had_sops_update || !extra_updates.is_empty()) {
+            self.mark_sops_synced(bot_id, &s.session_id, &row.config.sops);
         }
         for id in &run_ids {
             if let Ok(mut r) = self.store.run(id) {
@@ -240,6 +391,7 @@ impl Engine {
         let compact_at = self.store.bot(bot_id).map(|b| b.config.compact_at).unwrap_or(70) as f64;
         let mut ended_runs = vec![];
         let mut ended_reviewing = vec![];
+        let mut compacted_to_idle = false;
         let compact = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
@@ -255,10 +407,12 @@ impl Engine {
                 ended_reviewing = std::mem::take(&mut rt.turn_reviewing);
             }
             if was_compacting && idle {
-                // The compaction turn ended: notes and memories go with the next message
+                // The compaction turn ended: notes, memories and L0 SOPs go with the next message
                 rt.compacting = false;
                 rt.notes_due = true;
                 rt.memories_due = true;
+                rt.sops_due = true;
+                compacted_to_idle = true;
             }
             let over = rt.context.is_some_and(|c| c >= compact_at);
             if idle && over && !rt.compacting {
@@ -268,6 +422,9 @@ impl Engine {
                 false
             }
         };
+        if compacted_to_idle {
+            self.clear_sops_synced(bot_id);
+        }
         // The turn ended without routine_done: the run counts as done
         for id in ended_runs {
             if let Ok(mut r) = self.store.run(&id) {
@@ -418,6 +575,7 @@ impl Engine {
             }
             for t in me.store.active_tasks().unwrap_or_default() {
                 if t.host == host && t.session_id.is_some() {
+                    let _ = me.ensure_task_client_mcp(&t).await;
                     me.catch_up(&t.id).await;
                 }
             }

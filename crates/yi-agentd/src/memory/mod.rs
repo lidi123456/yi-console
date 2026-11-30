@@ -199,7 +199,7 @@ impl Memories {
         match packet["method"].as_str().unwrap_or("") {
             "initialize" => Ok(json!({
                 "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-                "serverInfo": {"name": SERVER, "version": "1"},
+                "serverInfo": {"name": SERVER, "version": yi_proto::DAEMON_VERSION},
                 "capabilities": {"tools": {}},
                 "instructions": GUIDE,
             })),

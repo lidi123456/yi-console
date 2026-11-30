@@ -3,7 +3,7 @@ use super::{Engine, ENGINE_ORIGIN};
 use crate::config::BotConfig;
 use crate::prompt;
 use crate::store::{EventRow, TaskRow, TaskState};
-use crate::tools::{self, TASK_SERVER};
+use crate::tools;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -105,7 +105,8 @@ impl Engine {
         let branch = w["branch"].as_str().map(str::to_string);
 
         // 2. Build phase-2 system prompt (worktree rules + matched SOP + repo memories)
-        let sop = t.spec["sop"].as_str().and_then(|id| c.find_sop(id)).filter(|s| s.enabled);
+        let sop = t.spec["sop"].as_str().and_then(|id| c.sop_by_id(id)).filter(|s| s.enabled);
+        let sop_ver = sop.map(|s| s.version.max(1));
         let memories = self.store.memories_for_task(&c.id, &t.host, &t.workspace).unwrap_or_default();
         let env = prompt::TaskEnv {
             mode: "worktree",
@@ -121,6 +122,8 @@ impl Engine {
 
         // 3. Create the phase-2 session without `prompt` (so the handoff message can carry `origin: bot-engine`)
         //    and link it via `handoffFrom` so both sessions show a clickable handoff card
+        let task_mcp = json!([tools::task_client_mcp(&self.identity.client_id, sop)]);
+        let mcp_digest = task_mcp.to_string();
         let create = self
             .rpc(
                 &t.host,
@@ -134,7 +137,7 @@ impl Engine {
                     "permissionMode": c.task.permission_mode,
                     "accountId": t.spec["accountId"].as_str().or(c.task.account_id.as_deref()),
                     "appendSystemPrompt": task_prompt,
-                    "clientMcp": [tools::client_mcp(TASK_SERVER, &self.identity.client_id)],
+                    "clientMcp": task_mcp,
                     "bot": self.link(c, "task", Some(&t.id)),
                     "computerUse": want_cu,
                     "handoffFrom": old_sid,
@@ -191,6 +194,10 @@ impl Engine {
                 fresh.spec["priorSummary"] = json!(truncate(&prior_summary, 1000));
                 fresh.spec["mode"] = json!("worktree");
                 fresh.spec["pendingBrief"] = json!(false);
+                if let Some(v) = sop_ver {
+                    fresh.spec["sopVersion"] = json!(v);
+                    fresh.spec["sopNotifiedVersion"] = json!(v);
+                }
                 fresh.session_id = Some(new_sid_saved);
                 fresh.cwd = final_cwd;
                 fresh.worktree = Some(w);
@@ -203,6 +210,7 @@ impl Engine {
             })?
             .ok_or_else(|| anyhow!("任务不存在: {}", t.id))?;
         *t = fresh;
+        self.synced_task_mcp.lock().unwrap().insert((t.id.clone(), new_sid.clone()), mcp_digest);
         self.store.resolve_attention(None, Some(&t.id), now_ms())?;
         self.task_busy.lock().unwrap().remove(&t.id);
 
@@ -272,12 +280,60 @@ impl Engine {
         Ok(())
     }
 
+    /// Ensure an existing task session has up-to-date `yi_task` tools and offline SOP/guide snapshots.
+    pub(super) async fn ensure_task_client_mcp(&self, t: &TaskRow) -> Result<()> {
+        let Some(sid) = t.session_id.as_deref().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let bot = self.store.bot(&t.bot_id)?;
+        let sop = t.spec["sop"].as_str().and_then(|id| bot.config.sop_by_id(id)).filter(|s| s.enabled);
+        let mcp = json!([tools::task_client_mcp(&self.identity.client_id, sop)]);
+        let digest = mcp.to_string();
+        let key = (t.id.clone(), sid.to_string());
+        if self.synced_task_mcp.lock().unwrap().get(&key).is_some_and(|prev| prev == &digest) {
+            return Ok(());
+        }
+        self.rpc(&t.host, "session.setClientMcp", json!({"sessionId": sid, "clientMcp": mcp}))
+            .await?;
+        self.synced_task_mcp.lock().unwrap().insert(key, digest);
+        Ok(())
+    }
+
+    /// Compute a pending `<sop-updated>` directive without advancing persisted `sopNotifiedVersion`.
+    /// The caller only advances `sopNotifiedVersion` after `session.send` succeeds.
+    fn pending_sop_update_note(&self, t: &TaskRow) -> Option<(String, u32, String)> {
+        let sop_id = t.spec["sop"].as_str()?;
+        let bot = self.store.bot(&t.bot_id).ok()?;
+        let sop = bot.config.sop_by_id(sop_id).filter(|s| s.enabled)?;
+        let target_ver = sop.version.max(1);
+        let seen = t.spec["sopVersion"].as_u64().unwrap_or(1) as u32;
+        let notified = t.spec["sopNotifiedVersion"].as_u64().unwrap_or(seen as u64) as u32;
+        if target_ver <= seen || target_ver <= notified {
+            return None;
+        }
+        let xml = format!(
+            "<sop-updated id=\"{}\" name=\"{}\" from=\"v{seen}\" to=\"v{target_ver}\">The owner updated SOP \"{}\" from v{seen} to v{target_ver} while this task was in progress. Call `sop_get(id=\"{}\")` to read the latest procedure and delivery criteria before continuing or reporting ready.</sop-updated>",
+            attr(&sop.id),
+            attr(&sop.name),
+            sop.name,
+            sop.id,
+        );
+        Some((sop.id.clone(), target_ver, xml))
+    }
+
     /// Send a message to a working, blocked or ready task, enabling desktop access (and sending a held initial brief) first when needed.
     pub(super) async fn send_to_task(&self, t: &mut TaskRow, text: String) -> Result<()> {
         let sid = t.session_id.clone().filter(|_| t.state.accepts_messages()).ok_or_else(|| anyhow!("任务已结束"))?;
         self.check_task_desktop_ready(t).await?;
         let pending_brief = t.spec["pendingBrief"].as_bool().unwrap_or(false);
         self.reopen(t)?;
+        let sop_update = self.pending_sop_update_note(t);
+        if sop_update.is_some() {
+            // Pre-upgrade sessions must have `sop_get` registered BEFORE `<sop-updated>` instructs them to call it.
+            self.ensure_task_client_mcp(t).await?;
+        } else {
+            let _ = self.ensure_task_client_mcp(t).await;
+        }
         if pending_brief {
             if let Some(fresh) = self.store.update_task(&t.id, |fresh| {
                 fresh.spec["pendingBrief"] = json!(false);
@@ -289,9 +345,33 @@ impl Engine {
             let initial = brief(t, &events, &|id| self.instance_label(id));
             self.rpc(&t.host, "session.send", json!({"sessionId": sid, "text": initial, "queue": true})).await?;
         }
-        if !text.is_empty() {
-            self.rpc(&t.host, "session.send", json!({"sessionId": sid, "text": text, "queue": true, "origin": ENGINE_ORIGIN}))
+        let sop_note = sop_update.as_ref().map(|(_, _, xml)| xml.clone());
+        let outgoing = match (sop_note, text.is_empty()) {
+            (Some(n), false) => format!("{n}\n\n{text}"),
+            (Some(n), true) => n,
+            (None, _) => text,
+        };
+        if !outgoing.is_empty() {
+            self.rpc(&t.host, "session.send", json!({"sessionId": sid, "text": outgoing, "queue": true, "origin": ENGINE_ORIGIN}))
                 .await?;
+            if let Some((sop_id, target_ver, _)) = sop_update {
+                let expected_sid = sid.clone();
+                if let Ok(Some(fresh)) = self.store.update_task(&t.id, move |fresh| {
+                    if fresh.session_id.as_deref() != Some(expected_sid.as_str())
+                        || fresh.spec["sop"].as_str() != Some(sop_id.as_str())
+                    {
+                        return Ok(None);
+                    }
+                    let cur = fresh.spec["sopNotifiedVersion"].as_u64().unwrap_or(0) as u32;
+                    if target_ver <= cur {
+                        return Ok(None);
+                    }
+                    fresh.spec["sopNotifiedVersion"] = json!(target_ver);
+                    Ok(Some(fresh.clone()))
+                }) {
+                    *t = fresh;
+                }
+            }
         }
         Ok(())
     }
@@ -409,7 +489,8 @@ impl Engine {
             return Ok(st);
         }
         let branch = t.worktree.as_ref().and_then(|w| w["branch"].as_str()).map(str::to_string);
-        let sop = t.spec["sop"].as_str().and_then(|id| c.find_sop(id)).filter(|s| s.enabled);
+        let sop = t.spec["sop"].as_str().and_then(|id| c.sop_by_id(id)).filter(|s| s.enabled);
+        let sop_ver = sop.map(|s| s.version.max(1));
         let memories = self.store.memories_for_task(&c.id, &t.host, &t.workspace).unwrap_or_default();
         let env = prompt::TaskEnv {
             mode: &mode,
@@ -455,6 +536,8 @@ impl Engine {
         t.cwd = cwd.clone();
         let events: Vec<EventRow> = t.event_ids.iter().filter_map(|id| self.store.event(id).ok()).collect();
         let brief = brief(&t, &events, &|id| self.instance_label(id));
+        let task_mcp = json!([tools::task_client_mcp(&self.identity.client_id, sop)]);
+        let mcp_digest = task_mcp.to_string();
         let create = self
             .rpc(
                 &t.host,
@@ -468,7 +551,7 @@ impl Engine {
                     "permissionMode": c.task.permission_mode,
                     "accountId": t.spec["accountId"].as_str().or(c.task.account_id.as_deref()),
                     "appendSystemPrompt": task_prompt,
-                    "clientMcp": [tools::client_mcp(TASK_SERVER, &self.identity.client_id)],
+                    "clientMcp": task_mcp,
                     "bot": self.link(c, "task", Some(&t.id)),
                     "computerUse": want_cu,
                     "prompt": brief,
@@ -492,15 +575,23 @@ impl Engine {
         let wt = t.worktree;
         let mode_val = t.spec["mode"].clone();
         let final_cwd = info["cwd"].as_str().map(str::to_string).unwrap_or(cwd);
+        let sid_for_mcp = sid.clone();
         self.store.update_task(&t.id, |fresh| {
             fresh.worktree = wt;
             fresh.spec["mode"] = mode_val;
+            if let Some(v) = sop_ver {
+                fresh.spec["sopVersion"] = json!(v);
+                fresh.spec["sopNotifiedVersion"] = json!(v);
+            }
             fresh.session_id = sid;
             fresh.cwd = final_cwd;
             fresh.state = TaskState::Working;
             fresh.started_at = Some(now_ms());
             Ok(Some(()))
         })?;
+        if let Some(sid_str) = sid_for_mcp {
+            self.synced_task_mcp.lock().unwrap().insert((t.id.clone(), sid_str), mcp_digest);
+        }
         self.changed();
         Ok(TaskState::Working)
     }
@@ -511,7 +602,8 @@ impl Engine {
         let mode = t.mode().to_string();
         let created_worktree = t.worktree.as_ref().and_then(|w| w["path"].as_str()).map(str::to_string);
         let branch = t.worktree.as_ref().and_then(|w| w["branch"].as_str()).map(str::to_string);
-        let sop = t.spec["sop"].as_str().and_then(|id| c.find_sop(id)).filter(|s| s.enabled);
+        let sop = t.spec["sop"].as_str().and_then(|id| c.sop_by_id(id)).filter(|s| s.enabled);
+        let sop_ver = sop.map(|s| s.version.max(1));
         let memories = self.store.memories_for_task(&c.id, &t.host, &t.workspace).unwrap_or_default();
         let env = prompt::TaskEnv {
             mode: &mode,
@@ -523,6 +615,8 @@ impl Engine {
             sop,
             memories: &memories,
         };
+        let task_mcp = json!([tools::task_client_mcp(&self.identity.client_id, sop)]);
+        let mcp_digest = task_mcp.to_string();
         let info = match self
             .rpc(
                 &t.host,
@@ -536,7 +630,7 @@ impl Engine {
                     "permissionMode": c.task.permission_mode,
                     "accountId": t.spec["accountId"].as_str().or(c.task.account_id.as_deref()),
                     "appendSystemPrompt": prompt::task_prompt_for(c, Some(&env)),
-                    "clientMcp": [tools::client_mcp(TASK_SERVER, &self.identity.client_id)],
+                    "clientMcp": task_mcp,
                     "bot": self.link(c, "task", Some(&t.id)),
                 }),
             )
@@ -559,11 +653,16 @@ impl Engine {
         let wt = t.worktree;
         let mode_val = t.spec["mode"].clone();
         let final_cwd = info["cwd"].as_str().map(str::to_string).unwrap_or(cwd);
+        let sid_for_mcp = sid.clone();
         let fresh = self
             .store
             .update_task(&t.id, |fresh| {
                 fresh.worktree = wt;
                 fresh.spec["mode"] = mode_val;
+                if let Some(v) = sop_ver {
+                    fresh.spec["sopVersion"] = json!(v);
+                    fresh.spec["sopNotifiedVersion"] = json!(v);
+                }
                 fresh.session_id = sid;
                 fresh.cwd = final_cwd;
                 fresh.state = TaskState::NeedsYou;
@@ -573,6 +672,9 @@ impl Engine {
                 Ok(Some(fresh.clone()))
             })?
             .ok_or_else(|| anyhow!("任务不存在: {}", t.id))?;
+        if let Some(sid_str) = sid_for_mcp {
+            self.synced_task_mcp.lock().unwrap().insert((t.id.clone(), sid_str), mcp_digest);
+        }
         self.attention(&fresh.bot_id, Some(&fresh.id), &format!("{}: 远端电脑当前锁屏或桌面不可用，请解锁后点继续", fresh.title), "normal");
         self.push(
             &fresh.bot_id,

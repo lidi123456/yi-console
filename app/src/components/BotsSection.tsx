@@ -519,6 +519,7 @@ export function TaskQuestionCard({
     }
   };
   const sopName = typeof task.spec.sopName === 'string' ? task.spec.sopName : undefined;
+  const sopVersion = typeof task.spec.sopVersion === 'number' ? task.spec.sopVersion : undefined;
   const showSummary = !!report.summary && report.summary.trim() !== report.question.trim();
 
   return (
@@ -535,7 +536,12 @@ export function TaskQuestionCard({
         ) : (
           <span className="bot-approval-src truncate">{task.title}</span>
         )}
-        {sopName && <span className="pill bot-sop-pill">{sopName}</span>}
+        {sopName && (
+          <span className="pill bot-sop-pill">
+            {sopName}
+            {sopVersion !== undefined && ` · v${sopVersion}`}
+          </span>
+        )}
         <span className="bot-bar-fill" />
         {taskMode(task) === 'repo' && <span className="pill">{t('modeRepo')}</span>}
       </div>
@@ -884,6 +890,7 @@ export function SessionBotBar({ info }: { info: SessionInfo }) {
     const hasAnswered = !!task && !isPrior && task.state === 'needsYou' && !task.manual && !!task.lastReport?.answered;
     const waitingExternal = !!task && !isPrior && task.state === 'needsYou' && !task.manual && !info.pending;
     const sopName = typeof task?.spec.sopName === 'string' ? task.spec.sopName : undefined;
+    const sopVersion = typeof task?.spec.sopVersion === 'number' ? task.spec.sopVersion : undefined;
     const priors = Array.isArray(task?.spec.priorSessions) ? task!.spec.priorSessions : [];
     const currentHostId = view.kind === 'session' ? view.hostId : (task ? localHost(src, task.host) : null);
     const canDiff = !!task && !isPrior && !!currentHostId && (!!task.worktree || task.state === 'ready' || task.state === 'reviewing');
@@ -899,6 +906,7 @@ export function SessionBotBar({ info }: { info: SessionInfo }) {
           {sopName && (
             <span className="pill bot-sop-pill" title={t('sopLabel')}>
               <Icon name="outline" size={11} /> {sopName}
+              {sopVersion !== undefined && ` · v${sopVersion}`}
             </span>
           )}
           {task?.spec.computerUse === true && (

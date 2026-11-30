@@ -24,6 +24,7 @@ mod log;
 mod clientmcp;
 mod browser;
 mod computer_use;
+mod guides;
 mod mcp;
 mod memory;
 mod paths;
@@ -81,10 +82,11 @@ fn main() {
             println!("yi-agentd {}", yi_proto::DAEMON_VERSION);
             Ok(())
         }
+        "guide" => guides::cli_main(&args[1..]),
         "relay" => relay_cmd(&args[1..]),
         _ => {
             println!(
-                "yi-agentd {}\n\n用法:\n  yi-agentd serve [-f]\n  yi-agentd bridge\n  yi-agentd install | uninstall | status | stop | version\n  yi-agentd relay setup <yiconsole://relay?… 接入链接>\n  yi-agentd relay setup <wss://中继地址> [--invite 邀请码] [--fp 证书指纹]\n  yi-agentd relay pair | clients | revoke <id> | reset | disable",
+                "yi-agentd {}\n\n用法:\n  yi-agentd serve [-f]\n  yi-agentd bridge\n  yi-agentd install | uninstall | status | stop | version\n  yi-agentd guide list | get <name> [--topic <t>] [--full] | stub <name>\n  yi-agentd relay setup <yiconsole://relay?… 接入链接>\n  yi-agentd relay setup <wss://中继地址> [--invite 邀请码] [--fp 证书指纹]\n  yi-agentd relay pair | clients | revoke <id> | reset | disable",
                 yi_proto::DAEMON_VERSION
             );
             Ok(())

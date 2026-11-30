@@ -234,13 +234,65 @@ pub struct Routine {
     pub enabled: bool,
 }
 
-/// A named per-scenario operating procedure: matched by `when`, injected into the spawned task on demand
+fn one() -> u32 {
+    1
+}
+
+/// Persistent per-Bot SOP id & version watermark (`plugin_kv`: `bot:<id>` / `sop_history`).
+/// Ensures deleted SOP ids are never reused for new SOPs and restored SOP ids advance strictly past prior versions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SopHistory {
+    #[serde(default)]
+    pub next_seq: u32,
+    #[serde(default)]
+    pub max_version: std::collections::HashMap<String, u32>,
+}
+
+impl SopHistory {
+    pub fn record_sop_id(&mut self, id: &str, ver: u32) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let ver = ver.max(1);
+        self.max_version
+            .entry(id.to_string())
+            .and_modify(|v| *v = (*v).max(ver))
+            .or_insert(ver);
+        if let Some(n) = parse_auto_sop_seq(id) {
+            self.next_seq = self.next_seq.max(n.saturating_add(1));
+        }
+    }
+}
+
+fn parse_auto_sop_seq(id: &str) -> Option<u32> {
+    id.strip_prefix('s')?.parse::<u32>().ok().filter(|&n| n > 0)
+}
+
+/// Optional on-demand reference page attached to an SOP (fetched by tasks via `sop_get(id, reference)`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SopRef {
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub when: String,
+    pub content: String,
+}
+
+/// A named per-scenario operating procedure: matched by `when`, injected into the spawned task on demand
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Sop {
     /// Stable id: kept if given, else numbered "s1", "s2", ...
     #[serde(default)]
     pub id: String,
+    /// Monotonic version bumped whenever content changes (backward compatible: defaults to 1).
+    #[serde(default = "one")]
+    pub version: u32,
     /// Short display name (1..=40 chars), e.g. "修线上 Bug" / "PR review"
     pub name: String,
     /// When this SOP applies (event pattern, request kind, or routine)
@@ -253,8 +305,40 @@ pub struct Sop {
     /// Verification & deliverable criteria checked by the Bot before letting the task reach `ready`
     #[serde(default)]
     pub delivery: String,
+    /// Optional on-demand checklists or reference guides for specific stages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<SopRef>,
     #[serde(default = "yes")]
     pub enabled: bool,
+}
+
+impl Default for Sop {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            version: 1,
+            name: String::new(),
+            when: String::new(),
+            how: String::new(),
+            ask_human: String::new(),
+            delivery: String::new(),
+            references: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+impl Sop {
+    /// Whether two SOPs have identical business content (ignoring monotonic `version`).
+    pub fn content_eq(&self, other: &Sop) -> bool {
+        self.name == other.name
+            && self.when == other.when
+            && self.how == other.how
+            && self.ask_human == other.ask_human
+            && self.delivery == other.delivery
+            && self.references == other.references
+            && self.enabled == other.enabled
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -332,8 +416,9 @@ pub struct PromptSections {
 }
 
 impl BotConfig {
-    /// Fill in what a new Bot gets by default
-    pub fn normalize(&mut self) {
+    /// Fill in what a new Bot gets by default, assigning non-reused SOP ids against `history`.
+    pub fn normalize_with_sop_history(&mut self, history: &mut SopHistory) {
+        self.id = self.id.trim().to_string();
         self.name = self.name.trim().to_string();
         if self.notify.is_empty() {
             self.notify = default_notify();
@@ -363,22 +448,62 @@ impl BotConfig {
                 used.insert(r.id.clone());
             }
         }
+        for id in history.max_version.keys() {
+            if let Some(n) = parse_auto_sop_seq(id) {
+                history.next_seq = history.next_seq.max(n.saturating_add(1));
+            }
+        }
         let mut used_sops = std::collections::HashSet::new();
         for s in &mut self.sops {
             s.id = s.id.trim().to_string();
+            s.version = s.version.max(1);
             s.name = s.name.trim().to_string();
             s.when = s.when.trim().to_string();
             s.how = s.how.trim().to_string();
             s.ask_human = s.ask_human.trim().to_string();
             s.delivery = s.delivery.trim().to_string();
+            let mut used_refs = std::collections::HashSet::new();
+            for r in &mut s.references {
+                r.title = r.title.trim().to_string();
+                r.when = r.when.trim().to_string();
+                r.content = r.content.trim().to_string();
+                let sanitized: String = r
+                    .slug
+                    .trim()
+                    .to_ascii_lowercase()
+                    .chars()
+                    .map(|c| if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-' { c } else { '-' })
+                    .collect();
+                let sanitized = sanitized.trim_matches(['-', '_']).to_string();
+                r.slug = if !sanitized.is_empty() && used_refs.insert(sanitized.clone()) {
+                    sanitized
+                } else {
+                    String::new()
+                };
+            }
+            for r in &mut s.references {
+                if r.slug.is_empty() {
+                    r.slug = (1..).map(|n| format!("ref-{n}")).find(|k| !used_refs.contains(k)).unwrap();
+                    used_refs.insert(r.slug.clone());
+                }
+            }
             if !s.id.is_empty() && !used_sops.insert(s.id.clone()) {
                 s.id.clear();
+            }
+            if let Some(n) = parse_auto_sop_seq(&s.id) {
+                history.next_seq = history.next_seq.max(n.saturating_add(1));
             }
         }
         for s in &mut self.sops {
             if s.id.is_empty() {
-                s.id = (1..).map(|n| format!("s{n}")).find(|i| !used_sops.contains(i)).unwrap();
+                let start = history.next_seq.max(1);
+                let (n, next_id) = (start..)
+                    .map(|n| (n, format!("s{n}")))
+                    .find(|(_, cand)| !used_sops.contains(cand) && !history.max_version.contains_key(cand))
+                    .unwrap();
+                s.id = next_id;
                 used_sops.insert(s.id.clone());
+                history.next_seq = n.saturating_add(1);
             }
         }
         let mut seen = vec![self.task.tool.clone()];
@@ -386,6 +511,12 @@ impl BotConfig {
             seen.push(t.clone());
             true
         });
+    }
+
+    /// Fill in what a new Bot gets by default
+    pub fn normalize(&mut self) {
+        let mut history = SopHistory::default();
+        self.normalize_with_sop_history(&mut history);
     }
 
     /// Tools a task may use: the default first
@@ -421,6 +552,23 @@ impl BotConfig {
             if s.when.is_empty() || s.how.is_empty() {
                 bail!("SOP「{}」需要填写适用场景（when）和执行方式（how）", s.name);
             }
+            if s.references.len() > 12 {
+                bail!("SOP「{}」的参考页最多 12 个", s.name);
+            }
+            for r in &s.references {
+                if r.slug.is_empty()
+                    || r.slug.len() > 48
+                    || !r.slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+                {
+                    bail!("SOP「{}」的参考页标识无效：{}", s.name, r.slug);
+                }
+                if r.title.chars().count() > 60 {
+                    bail!("SOP「{}」参考页标题最多 60 个字", s.name);
+                }
+                if r.content.trim().is_empty() || r.content.chars().count() > 8000 {
+                    bail!("SOP「{}」参考页「{}」内容不能为空且最多 8000 字", s.name, r.slug);
+                }
+            }
         }
         for r in &self.routines {
             if r.name.is_empty() || r.prompt.trim().is_empty() {
@@ -448,6 +596,15 @@ impl BotConfig {
         } else {
             format!("{}:{}", host.trim(), cwd.trim())
         }
+    }
+
+    /// Find an SOP by exact id
+    pub fn sop_by_id(&self, id: &str) -> Option<&Sop> {
+        let id = id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        self.sops.iter().find(|s| s.id == id)
     }
 
     /// Find an SOP by exact id, or unique case-insensitive name
@@ -491,6 +648,27 @@ impl BotConfig {
     /// Whether `sender` on `instance` is on the allow list
     pub fn allowed(&self, instance: &str, sender: &str) -> bool {
         self.allow.iter().any(|a| a.instance == instance && a.ids.iter().any(|i| i == sender))
+    }
+
+    /// Maintain monotonic per-SOP versions against both the previously saved list and historical peaks.
+    /// Guarantees deleted-then-recreated/restored SOP ids advance strictly past any version old tasks saw.
+    pub fn bump_sop_versions_with_history(&mut self, prev: &[Sop], history: &mut SopHistory) {
+        for s in &mut self.sops {
+            let hist_ver = history.max_version.get(&s.id).copied().unwrap_or(0);
+            if let Some(old) = prev.iter().find(|p| p.id == s.id) {
+                let base = old.version.max(hist_ver).max(1);
+                s.version = if s.content_eq(old) { base } else { base.saturating_add(1) };
+            } else {
+                s.version = if hist_ver > 0 { hist_ver.saturating_add(1) } else { s.version.max(1) };
+            }
+            history.record_sop_id(&s.id, s.version);
+        }
+    }
+
+    /// Maintain monotonic per-SOP versions against a previously saved list.
+    pub fn bump_sop_versions(&mut self, prev: &[Sop]) {
+        let mut history = SopHistory::default();
+        self.bump_sop_versions_with_history(prev, &mut history);
     }
 }
 
@@ -636,5 +814,82 @@ mod tests {
         c.routines[0].sop_id = None;
         c.sops[0].how.clear();
         assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn sop_versions_bump_on_content_changes_and_refs_normalize() {
+        let mut c: BotConfig = serde_json::from_value(json!({
+            "name": "x",
+            "bot": {"host": "local", "tool": "claude"},
+            "sops": [{
+                "id": "s1",
+                "name": "Fix Bug",
+                "when": "bug",
+                "how": "investigate",
+                "references": [
+                    {"slug": " PR Checklist ", "title": "PR Checks", "when": "before ready", "content": "- run tests"},
+                    {"slug": "", "content": "- check rollback"}
+                ]
+            }]
+        }))
+        .unwrap();
+        c.normalize();
+        c.validate().unwrap();
+        assert_eq!(c.sops[0].version, 1);
+        assert_eq!(c.sops[0].references[0].slug, "pr-checklist");
+        assert_eq!(c.sops[0].references[1].slug, "ref-1");
+
+        // Unchanged save preserves version
+        let mut c2 = c.clone();
+        c2.bump_sop_versions(&c.sops);
+        assert_eq!(c2.sops[0].version, 1);
+
+        // Changed content bumps version monotonically
+        c2.sops[0].delivery = "include test output".into();
+        c2.bump_sop_versions(&c.sops);
+        assert_eq!(c2.sops[0].version, 2);
+
+        // Empty ref content is rejected
+        c2.sops[0].references[0].content.clear();
+        assert!(c2.validate().is_err());
+    }
+
+    #[test]
+    fn sop_history_prevents_id_reuse_and_preserves_version_watermark() {
+        let mut hist = SopHistory::default();
+        let mut c1: BotConfig = serde_json::from_value(json!({
+            "name": "x",
+            "bot": {"host": "local", "tool": "claude"},
+            "sops": [{"name": "First", "when": "w1", "how": "h1"}]
+        }))
+        .unwrap();
+        c1.normalize_with_sop_history(&mut hist);
+        c1.bump_sop_versions_with_history(&[], &mut hist);
+        assert_eq!(c1.sops[0].id, "s1");
+        assert_eq!(c1.sops[0].version, 1);
+
+        // Edit s1 -> v2, then delete s1 and add a brand-new SOP without an explicit id
+        let mut c2 = c1.clone();
+        c2.sops[0].how = "h1 v2".into();
+        c2.normalize_with_sop_history(&mut hist);
+        c2.bump_sop_versions_with_history(&c1.sops, &mut hist);
+        assert_eq!(c2.sops[0].version, 2);
+
+        let mut c3 = c2.clone();
+        c3.sops = vec![serde_json::from_value(json!({"name": "Second", "when": "w2", "how": "h2"})).unwrap()];
+        c3.normalize_with_sop_history(&mut hist);
+        c3.bump_sop_versions_with_history(&c2.sops, &mut hist);
+        // Must allocate s2, never reuse deleted s1
+        assert_eq!(c3.sops[0].id, "s2");
+        assert_eq!(c3.sops[0].version, 1);
+
+        // Restoring an explicit s1 later must bump strictly above historical max_version (2)
+        let mut c4 = c3.clone();
+        c4.sops.push(c2.sops[0].clone());
+        c4.sops[1].version = 1; // caller tried resetting version back to 1
+        c4.normalize_with_sop_history(&mut hist);
+        c4.bump_sop_versions_with_history(&c3.sops, &mut hist);
+        assert_eq!(c4.sops[1].id, "s1");
+        assert!(c4.sops[1].version >= 3);
     }
 }

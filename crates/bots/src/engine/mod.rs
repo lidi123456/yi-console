@@ -153,6 +153,8 @@ pub(super) struct BotRt {
     pub(super) notes_due: bool,
     /// Attach durable memories to the next message (new session or after compaction; keeps `bot_prompt` static)
     pub(super) memories_due: bool,
+    /// Attach L0 SOP directory to the next message (new session or after compaction; keeps `bot_prompt` static)
+    pub(super) sops_due: bool,
     pub(super) compacting: bool,
     /// Trigger events delivered in the current turn: a spawn_task without event ids during that turn is about them
     pub(super) turn_events: Vec<String>,
@@ -193,6 +195,10 @@ pub struct Engine {
     pub(super) starting_tasks: Mutex<HashSet<String>>,
     /// Per-connector async lock serializing install/uninstall/setEnabled against concurrent requests.
     pub(super) connector_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes transactional Bot saves/toggles/restores so DB versions and `<sops-updated>` enqueue order match.
+    pub(super) save_lock: tokio::sync::Mutex<()>,
+    /// Last client_mcp payload digest synced per `(task_id, session_id)` so pre-upgrade or stale sessions migrate cleanly.
+    pub(super) synced_task_mcp: Mutex<HashMap<(String, String), String>>,
     /// Whether each task session was last seen busy (a turn, background work or queued messages); a busy session
     /// that settles while its task is still working ended its turn without a report
     pub(super) task_busy: Mutex<HashMap<String, bool>>,
@@ -287,6 +293,8 @@ impl Engine {
                 catching_up: Mutex::new(HashSet::new()),
                 starting_tasks: Mutex::new(HashSet::new()),
                 connector_locks: Mutex::new(HashMap::new()),
+                save_lock: tokio::sync::Mutex::new(()),
+                synced_task_mcp: Mutex::new(HashMap::new()),
                 task_busy: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 rpc_mock: Mutex::new(None),
@@ -322,6 +330,8 @@ impl Engine {
             catching_up: Mutex::new(HashSet::new()),
             starting_tasks: Mutex::new(HashSet::new()),
             connector_locks: Mutex::new(HashMap::new()),
+            save_lock: tokio::sync::Mutex::new(()),
+            synced_task_mcp: Mutex::new(HashMap::new()),
             task_busy: Mutex::new(HashMap::new()),
             rpc_mock: Mutex::new(None),
         })
@@ -490,14 +500,20 @@ impl Engine {
         let manifests = self.manifests();
         let notes = |connector: &str| {
             let m = manifests.iter().find(|m| m.id == connector)?;
-            let mut n = m.prompt.clone().unwrap_or_default();
-            if m.has("tools") {
-                n.push_str("\nThis source has tools: list them with connector_tools, run them with connector_call.");
+            let mut caps = Vec::new();
+            if m.has("trigger") {
+                caps.push("trigger");
             }
             if m.has("reply") {
-                n.push_str("\nYou can answer in its conversations with reply.");
+                caps.push("reply");
             }
-            Some(n.trim().to_string()).filter(|n| !n.is_empty())
+            if m.has("tools") {
+                caps.push("tools");
+            }
+            if m.has("notify") {
+                caps.push("notify");
+            }
+            (!caps.is_empty()).then(|| caps.join(", "))
         };
         let names = self.host_names();
         let host = |id: &str| names.get(id).cloned().unwrap_or_else(|| id.to_string());
@@ -506,6 +522,35 @@ impl Engine {
 
     pub(super) fn host_names(&self) -> HashMap<String, String> {
         self.hub().map(|h| h.host_names()).unwrap_or_default()
+    }
+
+    pub(super) fn sops_sync_needed(&self, bot_id: &str, sid: &str, sops: &[crate::config::Sop]) -> (bool, bool) {
+        let desired = prompt::format_sops_for_bot(sops);
+        let raw = self.store.kv_get(&format!("bot:{bot_id}"), "bot_sops_synced").ok().flatten();
+        let Some(rec) = raw.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) else {
+            return (!desired.is_empty(), false);
+        };
+        if rec["sessionId"].as_str() != Some(sid) {
+            return (!desired.is_empty(), false);
+        }
+        let prev = rec["digest"].as_str().unwrap_or("");
+        if prev == desired {
+            (false, false)
+        } else if !desired.is_empty() {
+            (true, false)
+        } else {
+            (false, !prev.is_empty())
+        }
+    }
+
+    pub(super) fn mark_sops_synced(&self, bot_id: &str, sid: &str, sops: &[crate::config::Sop]) {
+        let desired = prompt::format_sops_for_bot(sops);
+        let v = json!({"sessionId": sid, "digest": desired}).to_string();
+        let _ = self.store.kv_set(&format!("bot:{bot_id}"), "bot_sops_synced", Some(&v));
+    }
+
+    pub(super) fn clear_sops_synced(&self, bot_id: &str) {
+        let _ = self.store.kv_set(&format!("bot:{bot_id}"), "bot_sops_synced", None);
     }
 
     /// Make sure the Bot has a live session with the current prompt and tools; returns where it is
@@ -548,6 +593,25 @@ impl Engine {
                     self.rpc(&s.host, "session.setClientMcp", p(json!({"clientMcp": mcp}))).await?;
                     let info = self.rpc(&s.host, "session.setSystemPrompt", p(json!({"prompt": system}))).await.unwrap_or(info);
                     self.note_status(bot_id, &info);
+                    let (need_full_sops, cleared_while_paused) = self.sops_sync_needed(bot_id, &s.session_id, &c.sops);
+                    if need_full_sops {
+                        self.bots.lock().unwrap().entry(bot_id.into()).or_default().sops_due = true;
+                    } else if cleared_while_paused {
+                        let already_pending = self
+                            .bots
+                            .lock()
+                            .unwrap()
+                            .get(bot_id)
+                            .is_some_and(|rt| rt.inbox.iter().any(|i| i.text.starts_with("<sops-updated") && i.text.contains("No SOPs remain configured")));
+                        if !already_pending {
+                            self.push_trusted(
+                                bot_id,
+                                "<sops-updated summary=\"cleared\">\nAll previously configured SOPs have been removed. No SOPs remain configured.\n</sops-updated>".into(),
+                                false,
+                                TurnTrust::Owner,
+                            );
+                        }
+                    }
                     return Ok(s.clone());
                 }
                 Err(e) if format!("{e:#}").contains("会话不存在") => {}
@@ -581,12 +645,16 @@ impl Engine {
         let sid = info["id"].as_str().ok_or_else(|| anyhow!("创建 Bot 会话失败"))?.to_string();
         let s = SessionRef { host: c.bot.host.clone(), session_id: sid };
         self.store.set_bot_session(bot_id, Some(&s))?;
+        self.clear_sops_synced(bot_id);
         self.note_status(bot_id, &info);
         if !row.notes.trim().is_empty() {
             self.bots.lock().unwrap().entry(bot_id.into()).or_default().notes_due = true;
         }
         if !self.store.memories(bot_id, None).unwrap_or_default().is_empty() {
             self.bots.lock().unwrap().entry(bot_id.into()).or_default().memories_due = true;
+        }
+        if !c.sops.is_empty() {
+            self.bots.lock().unwrap().entry(bot_id.into()).or_default().sops_due = true;
         }
         Ok(s)
     }

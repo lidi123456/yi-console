@@ -5,8 +5,9 @@
 //! relayed by hosts (`clientMcp.call`), and host notifications to follow the Bot and task sessions.
 
 pub mod config;
-pub mod engine;
 pub mod connectors;
+pub mod engine;
+pub mod guides;
 pub mod prompt;
 pub mod store;
 pub mod tools;

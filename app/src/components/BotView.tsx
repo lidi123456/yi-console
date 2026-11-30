@@ -4,6 +4,7 @@
 // added, edited or deleted directly here.
 
 import { useEffect, useState } from 'react';
+import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { errorToast, navigate, toast } from '../store';
 import { TOOL_LABEL } from '../types';
@@ -20,6 +21,7 @@ import {
   type ConnectorInstance,
   type RoutineRun,
   type Sop,
+  type SopRef,
 } from '../bots';
 import {
   ApprovalCards,
@@ -57,6 +59,23 @@ interface PromptRevision {
   sops?: Sop[];
   origin: string;
   at: number;
+}
+
+interface PreviewGuide {
+  topic: string;
+  title: string;
+  summary: string;
+  chars: number;
+  content: string;
+}
+
+interface PreviewData {
+  bot: string;
+  task: string;
+  sopsL0?: string;
+  guides?: PreviewGuide[];
+  taskGuides?: PreviewGuide[];
+  stats?: { botStubChars: number; onDemandChars: number; savedPercent: number };
 }
 
 function originLabel(o: string) {
@@ -516,10 +535,24 @@ export function BotView({ botId }: { botId: string }) {
   /** revision whose diff against the one it was based on is open */
   const [diffOf, setDiffOf] = useState<number | null>(null);
   const [instances, setInstances] = useState<ConnectorInstance[]>([]);
-  const [preview, setPreview] = useState<{ bot: string; task: string } | null>(null);
+  const [previewData, setPreviewData] = useState<PreviewData | null>(null);
+  const [showPreview, setShowPreview] = useState(false);
+  const [previewTab, setPreviewTab] = useState<'stub' | 'guides'>('stub');
+  const [selectedGuide, setSelectedGuide] = useState<string | null>(null);
+  const [openRef, setOpenRef] = useState<{ sopName: string; sopVersion: number; item: SopRef } | null>(null);
   const [defaults, setDefaults] = useState<Record<string, string>>({});
   // The list changes whenever the Bot saves; reload the full row then
   const stamp = entry ? JSON.stringify(entry.config) : '';
+
+  useBack(!!openRef, () => setOpenRef(null));
+  useEffect(() => {
+    if (!openRef) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setOpenRef(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [openRef]);
 
   const loadMemories = () => {
     botCall<MemoryItem[]>('bots.memories', { id: botId }).then(setMemories).catch(errorToast);
@@ -533,6 +566,9 @@ export function BotView({ botId }: { botId: string }) {
         setRevisions(r.prompts);
         if (r.memories) setMemories(r.memories);
         else loadMemories();
+        botCall<PreviewData>('bots.preview', { bot: r.bot.config })
+          .then(setPreviewData)
+          .catch(() => {});
       })
       .catch(errorToast);
     botCall<ConnectorInstance[]>('connectors.instances').then(setInstances).catch(() => {});
@@ -591,12 +627,22 @@ export function BotView({ botId }: { botId: string }) {
     }
   };
 
-  const showPreview = () =>
-    preview
-      ? setPreview(null)
-      : botCall<{ bot: string; task: string }>('bots.preview', { bot: c })
-          .then(setPreview)
-          .catch(errorToast);
+  const togglePreview = () => {
+    if (showPreview) {
+      setShowPreview(false);
+      return;
+    }
+    if (previewData) {
+      setShowPreview(true);
+      return;
+    }
+    botCall<PreviewData>('bots.preview', { bot: c })
+      .then((d) => {
+        setPreviewData(d);
+        setShowPreview(true);
+      })
+      .catch(errorToast);
+  };
 
   const sections: [string, string, string][] = [
     [t('promptRole'), c.prompt.role, ''],
@@ -695,6 +741,7 @@ export function BotView({ botId }: { botId: string }) {
                   {typeof rt.spec.sopName === 'string' && (
                     <span className="pill bot-sop-pill">
                       <Icon name="outline" size={11} /> {rt.spec.sopName}
+                      {typeof rt.spec.sopVersion === 'number' && ` · v${rt.spec.sopVersion}`}
                     </span>
                   )}
                   {rt.worktree?.branch && <span className="muted small mono">{rt.worktree.branch}</span>}
@@ -731,8 +778,8 @@ export function BotView({ botId }: { botId: string }) {
             {t('sopsTitle')} {sops.length > 0 && <span className="muted small">({sops.length})</span>}
           </span>
           <span className="row">
-            <button className="link-btn small" onClick={showPreview}>
-              {preview ? t('hidePreview') : t('previewPrompt')}
+            <button className="link-btn small" onClick={togglePreview}>
+              {showPreview ? t('hidePreview') : t('previewPrompt')}
             </button>
             {revisions.length > 1 && (
               <button className="link-btn small" onClick={() => setShowRevs(!showRevs)}>
@@ -742,16 +789,34 @@ export function BotView({ botId }: { botId: string }) {
           </span>
         </div>
 
+        <div className="bot-stub-banner">
+          <span className="pill bot-stub-badge">
+            <Icon name="layers" size={12} /> {t('thinStubBadge')}
+          </span>
+          <span className="bot-stub-text">
+            {previewData?.stats
+              ? t('thinStubBanner', {
+                  stubChars: previewData.stats.botStubChars.toLocaleString(),
+                  guideChars: previewData.stats.onDemandChars.toLocaleString(),
+                  pct: previewData.stats.savedPercent,
+                })
+              : t('thinStubBannerSimple')}
+          </span>
+        </div>
+
         {sops.length === 0 ? (
           <p className="muted small">{t('sopsEmpty')}</p>
         ) : (
           <div className="bot-sop-grid">
             {sops.map((s) => {
               const linked = routines.filter((r) => r.sopId === s.id);
+              const ver = s.version ?? 1;
+              const refs = s.references ?? [];
               return (
                 <div key={s.id} className={`bot-sop-card ${s.enabled ? '' : 'off'}`}>
                   <div className="bot-sop-head">
                     <span className="pill mono">{s.id}</span>
+                    <span className="pill mono bot-sop-ver">v{ver}</span>
                     <strong className="truncate">{s.name}</strong>
                     <span className="bot-bar-fill" />
                     <span className={`pill ${s.enabled ? 'bot-sop-on' : ''}`}>
@@ -781,6 +846,22 @@ export function BotView({ botId }: { botId: string }) {
                       </>
                     )}
                   </dl>
+                  {refs.length > 0 && (
+                    <div className="bot-sop-refs">
+                      <span className="bot-sop-refs-label muted small">{t('sopRefsLabel')}</span>
+                      {refs.map((ref) => (
+                        <button
+                          key={ref.slug}
+                          type="button"
+                          className="pill mono bot-sop-ref-pill"
+                          title={ref.title || ref.when || ref.slug}
+                          onClick={() => setOpenRef({ sopName: s.name || s.id, sopVersion: ver, item: ref })}
+                        >
+                          <Icon name="file" size={11} /> {ref.slug}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -853,18 +934,115 @@ export function BotView({ botId }: { botId: string }) {
             })}
           </div>
         )}
-        {preview && (
-          <>
-            <div className="field">
-              {t('previewBot')}
-              <pre className="bot-preview">{preview.bot}</pre>
-            </div>
-            <div className="field">
-              {t('previewTask')}
-              <pre className="bot-preview">{preview.task}</pre>
-            </div>
-          </>
-        )}
+        {showPreview &&
+          previewData &&
+          (() => {
+            const botGuides = previewData.guides ?? [];
+            const taskGuides = previewData.taskGuides ?? [];
+            const guideCount = botGuides.length + taskGuides.length;
+            const allGuides = [
+              ...botGuides.map((g) => ({ key: `bot:${g.topic}`, g })),
+              ...taskGuides.map((g) => ({ key: `task:${g.topic}`, g })),
+            ];
+            const active = allGuides.find((x) => x.key === selectedGuide) ?? allGuides[0] ?? null;
+            return (
+              <div className="bot-preview-panel">
+                <div className="bot-preview-tabs" role="tablist">
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={previewTab === 'stub'}
+                    className={`bot-preview-tab ${previewTab === 'stub' ? 'active' : ''}`}
+                    onClick={() => setPreviewTab('stub')}
+                  >
+                    {t('previewTabStub')}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={previewTab === 'guides'}
+                    className={`bot-preview-tab ${previewTab === 'guides' ? 'active' : ''}`}
+                    onClick={() => setPreviewTab('guides')}
+                  >
+                    {t('previewTabGuides', { n: guideCount })}
+                  </button>
+                </div>
+
+                {previewTab === 'stub' ? (
+                  <div className="bot-preview-body">
+                    <div className="field">
+                      {t('previewBot')}
+                      <pre className="bot-preview">{previewData.bot}</pre>
+                    </div>
+                    {previewData.sopsL0 && previewData.sopsL0.trim() && (
+                      <div className="field">
+                        {t('previewSopsL0')}
+                        <pre className="bot-preview">{previewData.sopsL0}</pre>
+                      </div>
+                    )}
+                    <div className="field">
+                      {t('previewTask')}
+                      <pre className="bot-preview">{previewData.task}</pre>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="bot-preview-body">
+                    {botGuides.length > 0 && (
+                      <div className="bot-guide-group">
+                        <div className="muted small">{t('previewBotGuides')}</div>
+                        <div className="bot-guide-pills">
+                          {botGuides.map((g) => {
+                            const key = `bot:${g.topic}`;
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                className={`pill mono bot-guide-pill ${active?.key === key ? 'active' : ''}`}
+                                onClick={() => setSelectedGuide(key)}
+                                title={g.title}
+                              >
+                                {g.topic} · {t('previewGuideChars', { n: g.chars })}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    {taskGuides.length > 0 && (
+                      <div className="bot-guide-group">
+                        <div className="muted small">{t('previewTaskGuides')}</div>
+                        <div className="bot-guide-pills">
+                          {taskGuides.map((g) => {
+                            const key = `task:${g.topic}`;
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                className={`pill mono bot-guide-pill ${active?.key === key ? 'active' : ''}`}
+                                onClick={() => setSelectedGuide(key)}
+                                title={g.title}
+                              >
+                                {g.topic} · {t('previewGuideChars', { n: g.chars })}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                    {active && (
+                      <div className="field">
+                        <div className="bot-guide-meta">
+                          <strong>{active.g.title}</strong>
+                          <span className="muted small"> · {active.g.summary}</span>
+                        </div>
+                        <pre className="bot-preview">{active.g.content}</pre>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
       </div>
 
       {/* Section 3: Tiered Memories & Scratchpad Notes */}
@@ -977,6 +1155,35 @@ export function BotView({ botId }: { botId: string }) {
           <Icon name="trash" size={14} /> {t('deleteBot')}
         </button>
       </div>
+
+      {openRef && (
+        <div className="modal-bg bot-ref-bg" onClick={() => setOpenRef(null)}>
+          <div className="modal bot-ref-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+            <div className="bot-ref-head">
+              <div className="row wrap">
+                <span className="pill bot-sop-pill">
+                  <Icon name="outline" size={12} /> {openRef.sopName}
+                </span>
+                <span className="pill mono bot-sop-ver">v{openRef.sopVersion}</span>
+                <strong>{openRef.item.title || openRef.item.slug}</strong>
+                <span className="pill mono">{openRef.item.slug}</span>
+              </div>
+              <button className="icon-btn" title={t('close')} aria-label={t('close')} onClick={() => setOpenRef(null)}>
+                <Icon name="x" size={16} />
+              </button>
+            </div>
+            <div className="bot-ref-meta muted small">
+              {openRef.item.when && (
+                <div>
+                  <strong>{t('sopRefWhen')}</strong>: {openRef.item.when}
+                </div>
+              )}
+              <div>{t('sopRefReadOnlyHint')}</div>
+            </div>
+            <pre className="bot-ref-body">{openRef.item.content}</pre>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

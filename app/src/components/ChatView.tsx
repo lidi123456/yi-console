@@ -1,8 +1,8 @@
 import { ChatMarkdown } from './ChatMarkdown';
-import { createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
-import { ENGINE_ORIGIN, EngineNote } from './EngineNote';
+import { ENGINE_ORIGIN, EngineNote, OWNER_SYNC_ORIGIN, splitLeadingEngineBlocks } from './EngineNote';
 import { ContextRefBar } from './ContextRefBar';
 import { parseContextMessage } from '../contextRefs';
 import { parseFindingFollowUp } from '../reviewState';
@@ -1616,6 +1616,8 @@ function toolView(it: Item & { k: 'tool' }, cwd?: string) {
     const desktopErr = err || it.desktop.status === 'failed';
     return { shown, kind, arg: it.desktop.message, parsed, err: desktopErr, label: gatewayText(it.desktop).action };
   }
+  const guide = guideToolInfo(it);
+  if (guide) return { shown, kind: 'read' as const, arg: guide.arg, parsed, err, label: guide.label };
   // A yi_browser call before its gateway event arrives (Codex shows the row first): label it the same way
   const browserTool = browserToolName(it);
   if (browserTool) return { shown, kind, arg, parsed, err, label: getT('browserUse')('action', { tool: browserTool }) };
@@ -1770,6 +1772,43 @@ function memoryToolArg(it: Item & { k: 'tool' }): string {
   return '';
 }
 
+/** Label and key argument for built-in guide & SOP tools (`browser_guide`, `desktop_guide`, `bot_guide`, `task_guide`, `sop_get`) */
+function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string } | null {
+  const wrapped = (it.input as { toolName?: unknown } | null)?.toolName;
+  let tool: string | null = null;
+  for (const s of [it.name, typeof wrapped === 'string' ? wrapped : '', it.title]) {
+    const m =
+      /^(?:mcp__(?:yi_browser|yi_computer_use|yi_bot|yi_task)__|(?:yi_browser|yi_computer_use|yi_bot|yi_task)[./]|mcp_(?:yi_browser|yi_computer_use|yi_bot|yi_task)_|@(?:yi_browser|yi_computer_use|yi_bot|yi_task)\/)?(browser_guide|desktop_guide|bot_guide|task_guide|sop_get)$/.exec(
+        s ?? '',
+      ) ?? /^(browser_guide|desktop_guide|bot_guide|task_guide|sop_get) \((?:yi_browser|yi_computer_use|yi_bot|yi_task)\)$/.exec(s ?? '');
+    if (m) {
+      tool = m[1];
+      break;
+    }
+  }
+  if (!tool) return null;
+  const inp = (it.input as Record<string, unknown> | null) ?? {};
+  const inner = (inp.params as Record<string, unknown> | undefined) ?? inp;
+  const topic = typeof inner.topic === 'string' ? inner.topic.trim() : '';
+  switch (tool) {
+    case 'browser_guide':
+      return { label: t('guideToolBrowser'), arg: topic || 'overview' };
+    case 'desktop_guide':
+      return { label: t('guideToolDesktop'), arg: topic || 'overview' };
+    case 'bot_guide':
+      return { label: t('guideToolBot'), arg: topic };
+    case 'task_guide':
+      return { label: t('guideToolTask'), arg: topic };
+    case 'sop_get': {
+      const id = typeof inner.id === 'string' ? inner.id.trim() : '';
+      const reference = typeof inner.reference === 'string' ? inner.reference.trim() : '';
+      return { label: t('guideToolSop'), arg: [id, reference].filter(Boolean).join(' · ') };
+    }
+    default:
+      return null;
+  }
+}
+
 function fmtDur(ms: number) {
   const s = Math.max(0, Math.round(ms / 1000));
   if (isEn()) return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
@@ -1789,9 +1828,9 @@ function useNow(on: boolean) {
 
 /** One tool call in a group: icon + localized name + key argument; click to see input and output */
 const ModernTool = memo(function ModernTool({ it, active, cwd }: { it: Item & { k: 'tool' }; active: boolean; cwd?: string }) {
-  useLang();
+  const [lang] = useLang();
   const [open, setOpen] = useState(false);
-  const v = useMemo(() => toolView(it, cwd), [it, it.result, it.title, it.input, it.diffs, it.desktop, cwd]);
+  const v = useMemo(() => toolView(it, cwd), [it, it.result, it.title, it.input, it.diffs, it.desktop, cwd, lang]);
   const running = !it.result && active;
   const desc = v.kind === 'read' || v.kind === 'edit' ? baseName(v.arg) : v.arg;
   const stat = useMemo(() => {
@@ -2644,7 +2683,9 @@ export const ChatView = memo(function ChatView({
                     <EngineNote text={it.text} />
                   </div>
                 );
-              const parsed = parseContextMessage(it.text);
+              const ownerSplit = it.origin === OWNER_SYNC_ORIGIN ? splitLeadingEngineBlocks(it.text) : null;
+              const userRawText = ownerSplit ? ownerSplit.body : it.text;
+              const parsed = parseContextMessage(userRawText);
               const followUp = parseFindingFollowUp(parsed.text);
               const shownText = followUp.text;
               const canReedit = !!onReedit && !!(shownText.trim() || parsed.refs.length > 0 || it.images.length > 0);
@@ -2657,7 +2698,7 @@ export const ChatView = memo(function ChatView({
                       className={`m-act-btn ${extraCls}`.trim()}
                       title={t('reeditMessage')}
                       aria-label={t('reeditMessage')}
-                      onClick={() => onReedit!({ seq: it.seq, ts: it.ts, rawText: it.text, images: it.images })}
+                      onClick={() => onReedit!({ seq: it.seq, ts: it.ts, rawText: userRawText, images: it.images })}
                     >
                       <Icon name="reply" size={13} />
                     </button>
@@ -2686,8 +2727,13 @@ export const ChatView = memo(function ChatView({
                   )}
                 </>
               );
-              return (
-                <div key={it.key} data-key={it.key} data-prompt-seq={it.seq} className="msg-user">
+              const userBubble = (
+                <div
+                  key={ownerSplit ? undefined : it.key}
+                  data-key={it.key}
+                  data-prompt-seq={it.seq}
+                  className="msg-user"
+                >
                   {it.images.length > 0 && hostId && info && (
                     <div className="msg-imgs">
                       {it.images.map((img) => (
@@ -2723,6 +2769,15 @@ export const ChatView = memo(function ChatView({
                     </div>
                   )}
                 </div>
+              );
+              if (!ownerSplit) return userBubble;
+              return (
+                <Fragment key={it.key}>
+                  <div className="msg-engine">
+                    <EngineNote text={ownerSplit.prefix} />
+                  </div>
+                  {userBubble}
+                </Fragment>
               );
             }
             case 'text':

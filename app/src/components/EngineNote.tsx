@@ -4,31 +4,14 @@
 
 import { useMemo, useState } from 'react';
 import { getT, useLang } from '../i18n';
+import { ENGINE_ORIGIN, OWNER_SYNC_ORIGIN, parseEngine, splitLeadingEngineBlocks, type EngineBlock } from '../engineNote';
 import { Icon } from './Icon';
 
 const t = getT('bots');
 
-export const ENGINE_ORIGIN = 'bot-engine';
+export { ENGINE_ORIGIN, OWNER_SYNC_ORIGIN, parseEngine, splitLeadingEngineBlocks, type EngineBlock };
 
-interface Block {
-  tag: string;
-  attrs: Record<string, string>;
-  body: string;
-}
-
-const BLOCK = /<([a-z][a-z-]*)((?:\s+[a-z_-]+="[^"]*")*)\s*>([\s\S]*?)<\/\1>/g;
-const ATTR = /([a-z_-]+)="([^"]*)"/g;
-
-/** The tagged blocks of an engine message; text outside them (instructions for the AI) is left out */
-export function parseEngine(text: string): Block[] {
-  const out: Block[] = [];
-  for (const m of text.matchAll(BLOCK)) {
-    const attrs: Record<string, string> = {};
-    for (const a of m[2].matchAll(ATTR)) attrs[a[1]] = a[2];
-    out.push({ tag: m[1], attrs, body: m[3].trim() });
-  }
-  return out;
-}
+type Block = EngineBlock;
 
 const firstLine = (s: string) => s.split('\n').map((l) => l.trim()).find((l) => l) ?? '';
 
@@ -116,6 +99,17 @@ function describe(b: Block): { icon: string; title: string; detail?: string; ton
       return { icon: 'file', title: t('noteNotes') };
     case 'memories':
       return { icon: 'file', title: t('noteMemories') };
+    case 'sops':
+      return { icon: 'outline', title: t('noteSops') };
+    case 'sops-updated':
+      return { icon: 'outline', title: t('noteSopsUpdated'), detail: firstLine(b.body) || undefined, tone: 'warn' };
+    case 'sop-updated':
+      return {
+        icon: 'outline',
+        title: t('noteSopUpdated', { id: a.id ?? '', from: a.from ?? '', to: a.to ?? '' }),
+        detail: a.name || firstLine(b.body) || undefined,
+        tone: 'warn',
+      };
     case 'previous-phase':
       return { icon: 'play', title: t('notePreviousPhase', { mode: a.mode ?? 'repo' }), detail: firstLine(b.body), tone: 'ok' };
     case 'bot-message':
