@@ -23,6 +23,7 @@
     "prefsSub": "外观、语言、通知、网络代理"
   },
   "host": {
+    "browser": "{{name}}：新建 Web 浏览器",
     "history": "{{name}}：历史会话",
     "files": "{{name}}：文件",
     "stats": "{{name}}：用量",

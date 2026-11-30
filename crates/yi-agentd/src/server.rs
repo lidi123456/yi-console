@@ -241,32 +241,53 @@ where
             }
         };
         let local = peer == "local";
+        let peer_pid = crate::transport::PEER_PID.try_with(|pid| *pid).ok().flatten();
         if matches!(
             req.method.as_str(),
             methods::BROWSER_VIEW_ATTACH | methods::BROWSER_VIEW_DETACH | methods::BROWSER_VIEW_ACK
         ) {
             // Execute live-view lifecycle methods inline in the read loop to guarantee strict FIFO ordering.
-            let r = match req.method.as_str() {
-                methods::BROWSER_VIEW_ATTACH => match s(&req.params, "sessionId") {
-                    Ok(sid) => {
-                        let opts = crate::browser::ViewOpts::new(local, &req.params);
-                        hub.browsers.attach(hub.clone(), sid, opts, ev_tx.clone()).map(|view| {
-                            views.lock().unwrap().insert(sid.to_string(), view);
-                            json!({"maxFps": opts.max_fps, "maxWidth": opts.max_width, "quality": opts.quality})
-                        })
-                    }
-                    Err(e) => Err(e),
-                },
-                methods::BROWSER_VIEW_DETACH => s(&req.params, "sessionId").map(|sid| {
-                    views.lock().unwrap().remove(sid);
-                    Value::Null
-                }),
-                _ => s(&req.params, "sessionId").map(|sid| {
-                    if let Some(v) = views.lock().unwrap().get(sid) {
-                        v.ack(req.params["seq"].as_u64().unwrap_or(0));
-                    }
-                    Value::Null
-                }),
+            let r = if local && is_browser_admin_method(&req.method) && from_tool(peer_pid) {
+                Err(anyhow!("AI 工具启动的进程不能直接调用 {}", req.method))
+            } else {
+                match req.method.as_str() {
+                    methods::BROWSER_VIEW_ATTACH => match s(&req.params, "sessionId") {
+                        Ok(sid) => {
+                            let prep = match hub.info(sid) {
+                                Ok(info) if info.tool == ToolKind::Browser => {
+                                    if let Some(meta) = info.browser.as_ref() {
+                                        let settings = hub.settings.read().unwrap().clone();
+                                        hub.browsers.configure_container(sid, &meta.profile_id, &settings)
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                                _ => Ok(()),
+                            };
+                            match prep {
+                                Ok(()) => {
+                                    let opts = crate::browser::ViewOpts::new(local, &req.params);
+                                    hub.browsers.attach(hub.clone(), sid, opts, ev_tx.clone()).map(|view| {
+                                        views.lock().unwrap().insert(sid.to_string(), view);
+                                        json!({"maxFps": opts.max_fps, "maxWidth": opts.max_width, "quality": opts.quality})
+                                    })
+                                }
+                                Err(e) => Err(e),
+                            }
+                        }
+                        Err(e) => Err(e),
+                    },
+                    methods::BROWSER_VIEW_DETACH => s(&req.params, "sessionId").map(|sid| {
+                        views.lock().unwrap().remove(sid);
+                        Value::Null
+                    }),
+                    _ => s(&req.params, "sessionId").map(|sid| {
+                        if let Some(v) = views.lock().unwrap().get(sid) {
+                            v.ack(req.params["seq"].as_u64().unwrap_or(0));
+                        }
+                        Value::Null
+                    }),
+                }
             };
             let resp = match r {
                 Ok(result) => Response { id: req.id, result: Some(result), error: None },
@@ -284,7 +305,6 @@ where
         let hub = hub.clone();
         let subs = subs.clone();
         let tx = resp_tx.clone();
-        let peer_pid = crate::transport::PEER_PID.try_with(|pid| *pid).ok().flatten();
         tokio::spawn(async move {
             let id = req.id;
             // Host credentials can only be written by the desktop client on this machine, not by devices coming in through the relay or SSH
@@ -346,6 +366,9 @@ where
             } else if local && grants_session_read(&req.method, &req.params) && from_tool(peer_pid) {
                 // Same rule as the memory admin RPCs: read grants come from user actions in the client, never from a tool
                 Err(anyhow!("AI 工具启动的进程不能授权或读取其他会话（{}）", req.method))
+            } else if local && is_browser_admin_method(&req.method) && from_tool(peer_pid) {
+                // AI tools and their subprocesses must go through `yi_browser` MCP, never direct cookie/devtools/profile/control RPCs
+                Err(anyhow!("AI 工具启动的进程不能直接调用 {}", req.method))
             } else if req.method == methods::CLIENT_MCP_PROXY && !local {
                 Err(anyhow!("MCP 代理只接受本机连接"))
             } else if req.method == methods::CLIENT_MCP_PROXY {
@@ -456,6 +479,33 @@ fn read_sessions(p: &Value) -> Vec<String> {
     out
 }
 
+/// Browser control, cookie, devtools, bookmark and profile RPCs belong strictly to the user's client,
+/// never to AI tools or their subprocesses (which must go through the ticketed `yi_browser` MCP gateway).
+fn is_browser_admin_method(method: &str) -> bool {
+    matches!(
+        method,
+        methods::BROWSER_PROFILES_LIST
+            | methods::BROWSER_PROFILES_CREATE
+            | methods::BROWSER_PROFILES_UPDATE
+            | methods::BROWSER_PROFILES_DELETE
+            | methods::BROWSER_SESSION_UPDATE
+            | methods::BROWSER_SESSION_TABS
+            | methods::BROWSER_SESSION_COOKIES
+            | methods::BROWSER_SESSION_CLEAR_DATA
+            | methods::BROWSER_SESSION_DOWNLOADS
+            | methods::BROWSER_SESSION_DEVTOOLS
+            | methods::BROWSER_BOOKMARKS_LIST
+            | methods::BROWSER_BOOKMARKS_CREATE
+            | methods::BROWSER_BOOKMARKS_UPDATE
+            | methods::BROWSER_BOOKMARKS_DELETE
+            | methods::SESSION_BROWSER_USE
+            | methods::BROWSER_VIEW_INPUT
+            | methods::BROWSER_VIEW_ATTACH
+            | methods::BROWSER_VIEW_DETACH
+            | methods::BROWSER_VIEW_ACK
+    )
+}
+
 /// Requests that give a session read access to another one, or read another session's content outside `yi_session`:
 /// only the user's client may make them, never an AI tool (or its subprocesses) talking to the socket directly
 fn grants_session_read(method: &str, p: &Value) -> bool {
@@ -516,6 +566,87 @@ pub async fn dispatch(
         BROWSER_VIEW_INPUT => {
             let events = p["events"].as_array().cloned().unwrap_or_default();
             hub.browsers.input(s(&p, "sessionId")?, &events).await?;
+            Value::Null
+        }
+        BROWSER_PROFILES_LIST => {
+            let hub2 = hub.clone();
+            let list = tokio::task::spawn_blocking(move || hub2.list_browser_profiles()).await??;
+            serde_json::to_value(list)?
+        }
+        BROWSER_PROFILES_CREATE => {
+            let clone_src = p["cloneFrom"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let hub2 = hub.clone();
+            let p2 = p.clone();
+            let v = tokio::task::spawn_blocking(move || hub2.create_browser_profile(&p2)).await??;
+            if let Some(src) = clone_src.as_deref() {
+                hub.browsers.snapshot_live_cookies_to_clone(src, &v.profile.id).await;
+            }
+            serde_json::to_value(v)?
+        }
+        BROWSER_PROFILES_UPDATE => {
+            let id = s(&p, "id")?.to_string();
+            let hub2 = hub.clone();
+            let p2 = p.clone();
+            let v = tokio::task::spawn_blocking(move || hub2.update_browser_profile(&id, &p2)).await??;
+            serde_json::to_value(v)?
+        }
+        BROWSER_PROFILES_DELETE => {
+            let id = s(&p, "id")?.to_string();
+            let force = p["force"].as_bool().unwrap_or(false);
+            hub.delete_browser_profile(&id, force).await?;
+            Value::Null
+        }
+        BROWSER_SESSION_UPDATE => {
+            let sid = s(&p, "sessionId")?.to_string();
+            let info = hub.update_browser_session(&sid, &p).await?;
+            serde_json::to_value(info)?
+        }
+        BROWSER_SESSION_TABS => {
+            let sid = s(&p, "sessionId")?.to_string();
+            hub.browser_session_tabs(&sid, &p).await?
+        }
+        BROWSER_SESSION_COOKIES => {
+            let sid = s(&p, "sessionId")?.to_string();
+            hub.browser_session_cookies(&sid, &p).await?
+        }
+        BROWSER_SESSION_CLEAR_DATA => {
+            let sid = s(&p, "sessionId")?.to_string();
+            hub.browser_session_clear_data(&sid, &p).await?
+        }
+        BROWSER_SESSION_DOWNLOADS => {
+            let sid = s(&p, "sessionId")?.to_string();
+            hub.browser_session_downloads(&sid, &p).await?
+        }
+        BROWSER_SESSION_DEVTOOLS => {
+            let sid = s(&p, "sessionId")?.to_string();
+            hub.browser_session_devtools(&sid).await?
+        }
+        BROWSER_BOOKMARKS_LIST => {
+            let hub2 = hub.clone();
+            let list = tokio::task::spawn_blocking(move || hub2.list_browser_bookmarks()).await??;
+            serde_json::to_value(list)?
+        }
+        BROWSER_BOOKMARKS_CREATE => {
+            let hub2 = hub.clone();
+            let p2 = p.clone();
+            let bm = tokio::task::spawn_blocking(move || hub2.create_browser_bookmark(&p2)).await??;
+            serde_json::to_value(bm)?
+        }
+        BROWSER_BOOKMARKS_UPDATE => {
+            let id = s(&p, "id")?.to_string();
+            let hub2 = hub.clone();
+            let p2 = p.clone();
+            let bm = tokio::task::spawn_blocking(move || hub2.update_browser_bookmark(&id, &p2)).await??;
+            serde_json::to_value(bm)?
+        }
+        BROWSER_BOOKMARKS_DELETE => {
+            let id = s(&p, "id")?.to_string();
+            let hub2 = hub.clone();
+            tokio::task::spawn_blocking(move || hub2.delete_browser_bookmark(&id)).await??;
             Value::Null
         }
         BROWSER_USE_MCP => anyhow::bail!("浏览器代理只接受本机连接"),
@@ -744,8 +875,17 @@ pub async fn dispatch(
         }
         SESSION_CREATE => {
             let params: CreateParams = serde_json::from_value(p)?;
+            let clone_src = params
+                .browser_clone_from
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let hub2 = hub.clone();
             let info = tokio::task::spawn_blocking(move || hub2.create(params)).await??;
+            if let (Some(src), Some(dst)) = (clone_src.as_deref(), info.browser.as_ref().map(|b| b.profile_id.as_str())) {
+                hub.browsers.snapshot_live_cookies_to_clone(src, dst).await;
+            }
             serde_json::to_value(info)?
         }
         SESSION_SUBSCRIBE => {
@@ -1670,8 +1810,12 @@ pub async fn dispatch(
         }
         SESSION_DELETE => {
             let sid = s(&p, "sessionId")?.to_string();
+            let delete_profile = p["deleteProfile"].as_bool().unwrap_or(false);
+            if delete_profile {
+                hub.browsers.close_container_slot(&sid).await;
+            }
             let hub2 = hub.clone();
-            tokio::task::spawn_blocking(move || hub2.delete(&sid)).await??;
+            tokio::task::spawn_blocking(move || hub2.delete_with_opts(&sid, delete_profile)).await??;
             Value::Null
         }
         SESSION_RENAME => {
@@ -2262,5 +2406,25 @@ mod tests {
         }
         drop(reader);
         task.await.unwrap();
+    }
+
+    #[test]
+    fn browser_admin_rpcs_are_blocked_from_tool_subprocesses() {
+        for m in [
+            methods::BROWSER_PROFILES_LIST,
+            methods::BROWSER_PROFILES_DELETE,
+            methods::BROWSER_SESSION_COOKIES,
+            methods::BROWSER_SESSION_CLEAR_DATA,
+            methods::BROWSER_SESSION_DOWNLOADS,
+            methods::BROWSER_SESSION_DEVTOOLS,
+            methods::BROWSER_BOOKMARKS_LIST,
+            methods::SESSION_BROWSER_USE,
+            methods::BROWSER_VIEW_ATTACH,
+            methods::BROWSER_VIEW_INPUT,
+        ] {
+            assert!(is_browser_admin_method(m), "expected {m} to be restricted");
+        }
+        assert!(!is_browser_admin_method(methods::BROWSER_USE_MCP));
+        assert!(!is_browser_admin_method(methods::SESSION_LIST));
     }
 }

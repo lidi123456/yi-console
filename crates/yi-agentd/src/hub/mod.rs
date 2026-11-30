@@ -490,7 +490,7 @@ pub fn permission_modes(tool: ToolKind, mode: SessionMode) -> &'static [&'static
         (Codebuddy, _) => &["default", "acceptEdits", "plan", "bypass"],
         // Antigravity's own modes (default / accept-edits / auto / plan), allow-all answers every request
         (Antigravity, _) => &["default", "acceptEdits", "auto", "plan", "bypass"],
-        (Shell | Files, _) => &[],
+        (Shell | Files | Browser, _) => &[],
     }
 }
 
@@ -601,6 +601,24 @@ pub struct CreateParams {
     /// Optional base branch/ref for the new worktree (defaults to HEAD)
     #[serde(default)]
     pub worktree_base: Option<String>,
+    /// Existing container profile id to share (for `ToolKind::Browser`)
+    #[serde(default)]
+    pub browser_profile_id: Option<String>,
+    /// Existing container profile id to clone into a new container (for `ToolKind::Browser`)
+    #[serde(default)]
+    pub browser_clone_from: Option<String>,
+    /// Display name for a newly created browser container
+    #[serde(default)]
+    pub browser_profile_name: Option<String>,
+    /// Container color tag (`blue` / `green` / `orange` / `purple` / `rose` / `teal`)
+    #[serde(default)]
+    pub browser_color: Option<String>,
+    /// Initial URL for the first tab of a `ToolKind::Browser` session
+    #[serde(default)]
+    pub browser_url: Option<String>,
+    /// Whether to preserve container cookies/cache when deleting this browser session (default true)
+    #[serde(default)]
+    pub browser_persist: Option<bool>,
 }
 
 impl Hub {
@@ -814,16 +832,25 @@ impl Hub {
         self.browsers.status(sid, &self.settings.read().unwrap())
     }
 
-    /// `session.browserUse`: enable / stop / pause / resume. Enabling relaunches the tool (same tool session) with the
-    /// `yi_browser` entry; stopping closes the browser but doesn't interrupt the reply, and the next message reloads
-    /// the tool without the entry (it is part of the launch fingerprint), as computer use does
+    /// `session.browserUse`: enable / stop / pause / resume. For AI sessions this toggles `yi_browser`; for `ToolKind::Browser`
+    /// sessions in CDP mode it controls the persistent container Chrome directly.
     pub async fn browser_use(self: &Arc<Self>, sid: &str, action: &str, p: &Value) -> Result<Value> {
         let rt = self.get(sid)?;
         let info = rt.info.lock().unwrap().clone();
-        if info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) {
+        let is_browser_session = info.tool == ToolKind::Browser;
+        if !is_browser_session && (info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool)) {
             bail!("浏览器仅支持 AI 工具的聊天模式");
         }
         let settings = self.settings.read().unwrap().clone();
+        if is_browser_session {
+            let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+            if meta.engine != BrowserEngine::Cdp && !matches!(action, "stop" | "disable") {
+                bail!("当前浏览器会话处于原生 WebView 模式，请先切换到主机 Chrome (CDP) 模式");
+            }
+            if matches!(action, "start" | "size" | "open" | "back" | "forward" | "reload" | "tab" | "new" | "close" | "select" | "headed" | "headless") {
+                self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
+            }
+        }
         match action {
             // The person's own use of the live view: no timeline entry
             "start" => {
@@ -834,16 +861,26 @@ impl Hub {
                 self.browsers.view_size(sid, p, &settings).await?;
                 return Ok(self.browser_status(Some(sid)));
             }
-            "open" | "back" | "forward" | "reload" | "tab" => {
+            "open" | "back" | "forward" | "reload" | "tab" | "new" | "close" | "select" | "syncTabs" => {
                 self.browsers.navigate(sid, action, p, &settings).await?;
                 return Ok(self.browser_status(Some(sid)));
             }
             "headed" | "headless" => {
                 self.browsers.restart(sid, action == "headless", &settings).await?;
-                self.desktop_event(sid, EventBody::BrowserUse { action_id: uuid::Uuid::new_v4().to_string(), tool: action.into(), status: "control".into(), message: String::new(), duration_ms: 0, url: String::new(), images: vec![] });
+                if !is_browser_session {
+                    self.desktop_event(sid, EventBody::BrowserUse { action_id: uuid::Uuid::new_v4().to_string(), tool: action.into(), status: "control".into(), message: String::new(), duration_ms: 0, url: String::new(), images: vec![] });
+                }
                 return Ok(self.browser_status(Some(sid)));
             }
             _ => {}
+        }
+        if is_browser_session {
+            match action {
+                "stop" | "disable" => self.browsers.close_container_slot(sid).await,
+                "pause" | "resume" => self.browsers.change(sid, action)?,
+                _ => bail!("未知的浏览器控制命令"),
+            }
+            return Ok(self.browser_status(Some(sid)));
         }
         if action == "enable" {
             if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission { bail!("请先停止当前回复，再开启浏览器"); }
@@ -1048,7 +1085,11 @@ impl Hub {
         } else {
             p.mode.unwrap_or(SessionMode::Structured)
         };
-        let cwd = crate::paths::expand(&p.cwd);
+        let cwd = if tool == ToolKind::Browser && p.cwd.trim().is_empty() {
+            crate::paths::home()
+        } else {
+            crate::paths::expand(&p.cwd)
+        };
         if !cwd.is_dir() {
             bail!("目录不存在: {}", cwd.display());
         }
@@ -1101,6 +1142,7 @@ impl Hub {
             }
         }
         let side_chat = p.side_chat || (p.review.is_some() && p.parent_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
+        let mut side_parent: Option<SessionInfo> = None;
         if side_chat {
             if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell {
                 bail!("旁路对话仅支持 AI 工具的聊天模式");
@@ -1114,6 +1156,7 @@ impl Hub {
             if parent.side_chat {
                 bail!("不能在旁路对话内嵌套创建旁路对话");
             }
+            side_parent = Some(parent);
         }
         if p.worktree {
             if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell || side_chat || p.review.is_some() || p.parent_id.is_some() {
@@ -1172,13 +1215,86 @@ impl Hub {
         }
         if p.browser_use {
             let settings = self.settings.read().unwrap().clone();
-            if let Err(e) = self.browsers.configure(&id, &settings) {
+            let res = if let Some(parent) = side_parent.as_ref().filter(|par| par.tool == ToolKind::Browser) {
+                let meta = parent
+                    .browser
+                    .as_ref()
+                    .ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+                if meta.engine != BrowserEngine::Cdp {
+                    Err(anyhow!("请先将浏览器会话切换到主机 Chrome (CDP) 模式，再开启问问AI"))
+                } else {
+                    self.browsers
+                        .configure_container(&parent.id, &meta.profile_id, &settings)
+                        .and_then(|_| self.browsers.configure_shared(&id, &parent.id, &settings))
+                }
+            } else {
+                self.browsers.configure(&id, &settings)
+            };
+            if let Err(e) = res {
                 let _ = self.desktop.change(&id, "stop");
                 cleanup_new_wt(created_worktree, &cwd);
                 return Err(e);
             }
         }
         let now = now_ms();
+        let browser_meta = if tool == ToolKind::Browser {
+            let color = normalize_browser_color(p.browser_color.as_deref());
+            let initial_url = p.browser_url.as_deref().unwrap_or("").trim().to_string();
+            let persist = p.browser_persist.unwrap_or(true);
+            let prof = if let Some(req_pid) = p.browser_profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !crate::browser::is_safe_profile_id(req_pid) {
+                    bail!("容器 ID 无效");
+                }
+                self.store
+                    .get_browser_profile(req_pid)?
+                    .ok_or_else(|| anyhow!("浏览器容器不存在: {req_pid}"))?
+            } else {
+                let pid = format!("bp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                let name = p
+                    .browser_profile_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| url_host_label(&initial_url))
+                    .or_else(|| p.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+                    .unwrap_or_else(|| {
+                        let count = self.store.list_browser_profiles().map(|v| v.len() + 1).unwrap_or(1);
+                        format!("容器 {count}")
+                    });
+                let prof = BrowserProfile {
+                    id: pid.clone(),
+                    name,
+                    color,
+                    created_at: now,
+                    updated_at: now,
+                };
+                if let Some(src) = p.browser_clone_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !crate::browser::is_safe_profile_id(src) || self.store.get_browser_profile(src)?.is_none() {
+                        bail!("要克隆的源容器不存在: {src}");
+                    }
+                    crate::browser::clone_container_dir(src, &pid)?;
+                }
+                self.store.save_browser_profile(&prof)?;
+                prof
+            };
+            Some(BrowserSessionMeta {
+                profile_id: prof.id,
+                profile_name: prof.name,
+                color: prof.color,
+                // Always start in Native mode by default; user can switch to CDP anytime in-session.
+                engine: BrowserEngine::Native,
+                tabs: vec![BrowserTabState {
+                    id: "tab-1".into(),
+                    url: initial_url,
+                    title: String::new(),
+                }],
+                active_tab: Some("tab-1".into()),
+                persist,
+            })
+        } else {
+            None
+        };
         // Cursor: an old `model[k=v,…]` string is split into the model and its values, so the session (and what it
         // shows) carries only the model; the values chosen on the new session page go on top
         let cursor = tool == ToolKind::Cursor;
@@ -1190,12 +1306,18 @@ impl Hub {
         }
         let model = p.model.as_deref().map(|m| if cursor { base_model(m) } else { m }).filter(|m| !m.is_empty()).map(str::to_string);
         let effort = sanitize_effort(tool, model.as_deref(), p.effort.clone(), &self.cached_models(tool, account_id.as_deref()));
+        let title = p
+            .title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| browser_meta.as_ref().map(|b| b.profile_name.clone()))
+            .unwrap_or_default();
         let info = SessionInfo {
             id,
             tool,
             mode,
             cwd: cwd.display().to_string(),
-            title: p.title.clone().unwrap_or_default(),
+            title,
             status: if tool.has_process() { SessionStatus::Starting } else { SessionStatus::Idle },
             external_id: if tool.has_process() { p.resume_id.clone() } else { None },
             created_at: now,
@@ -1237,6 +1359,7 @@ impl Hub {
             checkpoints: vec![],
             review: p.review.clone(),
             worktree: session_worktree.clone(),
+            browser: browser_meta,
         };
         if let Err(e) = self.store.save_session(&info) {
             if p.computer_use {
@@ -1416,7 +1539,7 @@ impl Hub {
         if info.mode == SessionMode::Structured && info.computer_use {
             if let Some(config) = self.desktop.mcp_config(&info.id) { servers.push(crate::mcp::desktop(config)?); desktop = true; }
         }
-        if info.mode == SessionMode::Structured && info.browser_use {
+        if info.mode == SessionMode::Structured && (info.browser_use || self.ensure_copilot_browser(info)) {
             if let Some(config) = self.browsers.mcp_config(&info.id) { servers.push(crate::mcp::browser(config)?); }
         }
         let mcp_fingerprint = if info.mode == SessionMode::Structured {
@@ -2330,6 +2453,10 @@ impl Hub {
     }
 
     pub fn delete(&self, id: &str) -> Result<()> {
+        self.delete_with_opts(id, false)
+    }
+
+    pub fn delete_with_opts(&self, id: &str, delete_profile: bool) -> Result<()> {
         // The id comes from the client and is later used in ticket/upload paths and remove_dir_all: only handle sessions that really exist
         let rt = self.get(id)?;
         rt.deleted.store(true, Ordering::Release);
@@ -2338,9 +2465,9 @@ impl Hub {
         self.memories.remove_session(id);
         self.session_mcp.remove_session(id);
         self.review_mcp.remove_session(id);
-        let (bot_link, session_cwd, session_wt) = {
+        let (bot_link, session_cwd, session_wt, browser_meta) = {
             let i = rt.info.lock().unwrap();
-            (i.bot.clone(), i.cwd.clone(), i.worktree.clone())
+            (i.bot.clone(), i.cwd.clone(), i.worktree.clone(), i.browser.clone())
         };
         // First delete its terminals in the bottom terminal panel
         let snapshot: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
@@ -2461,6 +2588,24 @@ impl Hub {
             methods::EV_SESSION_REMOVED,
             json!({ "sessionId": id }),
         );
+        if let Some(meta) = browser_meta {
+            if delete_profile || !meta.persist {
+                let still_referenced = self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .any(|other| other.info.lock().unwrap().browser.as_ref().is_some_and(|b| b.profile_id == meta.profile_id));
+                if !still_referenced {
+                    let _ = self.store.delete_browser_profile(&meta.profile_id);
+                    let pid = meta.profile_id;
+                    std::thread::spawn(move || crate::browser::remove_container_dir(&pid));
+                }
+            }
+        } else {
+            let sid_dl = id.to_string();
+            std::thread::spawn(move || crate::browser::remove_downloads_dir(&sid_dl));
+        }
         Ok(())
     }
 
@@ -2650,6 +2795,454 @@ impl Hub {
         (cur == gen || gen == 0).then_some(rt)
     }
 
+    fn is_browser_copilot(&self, info: &SessionInfo) -> bool {
+        if !info.side_chat || info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) {
+            return false;
+        }
+        let Some(pid) = info.parent_id.as_deref() else {
+            return false;
+        };
+        self.info(pid)
+            .ok()
+            .is_some_and(|p| p.tool == ToolKind::Browser && p.browser.as_ref().is_some_and(|b| b.engine == BrowserEngine::Cdp))
+    }
+
+    fn ensure_copilot_browser(&self, info: &SessionInfo) -> bool {
+        if !info.side_chat || info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) {
+            return false;
+        }
+        let Some(pid) = info.parent_id.as_deref() else {
+            return false;
+        };
+        let Ok(parent) = self.info(pid) else {
+            return false;
+        };
+        if parent.tool != ToolKind::Browser {
+            return false;
+        }
+        let Some(meta) = parent.browser.as_ref().filter(|b| b.engine == BrowserEngine::Cdp) else {
+            return false;
+        };
+        let settings = self.settings.read().unwrap().clone();
+        self.browsers.configure_container(&parent.id, &meta.profile_id, &settings).is_ok()
+            && self.browsers.configure_shared(&info.id, &parent.id, &settings).is_ok()
+    }
+
+    pub fn list_browser_profiles(&self) -> Result<Vec<BrowserProfileView>> {
+        let profiles = self.store.list_browser_profiles()?;
+        let rts: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let mut counts: HashMap<String, u32> = HashMap::new();
+        for rt in rts {
+            if let Some(b) = &rt.info.lock().unwrap().browser {
+                *counts.entry(b.profile_id.clone()).or_default() += 1;
+            }
+        }
+        Ok(profiles
+            .into_iter()
+            .map(|profile| {
+                let session_count = counts.get(&profile.id).copied().unwrap_or(0);
+                let cdp_size_bytes = crate::browser::dir_size_bytes(&crate::browser::container_dir(&profile.id));
+                BrowserProfileView {
+                    profile,
+                    session_count,
+                    cdp_size_bytes,
+                }
+            })
+            .collect())
+    }
+
+    pub fn create_browser_profile(&self, p: &Value) -> Result<BrowserProfileView> {
+        let now = now_ms();
+        let id = format!("bp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let name = p["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let count = self.store.list_browser_profiles().map(|v| v.len() + 1).unwrap_or(1);
+                format!("容器 {count}")
+            });
+        let color = normalize_browser_color(p["color"].as_str());
+        if let Some(src) = p["cloneFrom"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            if !crate::browser::is_safe_profile_id(src) || self.store.get_browser_profile(src)?.is_none() {
+                bail!("要克隆的源容器不存在: {src}");
+            }
+            crate::browser::clone_container_dir(src, &id)?;
+        }
+        let profile = BrowserProfile { id: id.clone(), name, color, created_at: now, updated_at: now };
+        self.store.save_browser_profile(&profile)?;
+        let cdp_size_bytes = crate::browser::dir_size_bytes(&crate::browser::container_dir(&id));
+        Ok(BrowserProfileView { profile, session_count: 0, cdp_size_bytes })
+    }
+
+    pub fn update_browser_profile(&self, id: &str, p: &Value) -> Result<BrowserProfileView> {
+        if !crate::browser::is_safe_profile_id(id) {
+            bail!("容器 ID 无效");
+        }
+        let mut profile = self
+            .store
+            .get_browser_profile(id)?
+            .ok_or_else(|| anyhow!("浏览器容器不存在: {id}"))?;
+        let old_name = profile.name.clone();
+        if let Some(name) = p["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            profile.name = name.to_string();
+        }
+        if let Some(color) = p["color"].as_str() {
+            profile.color = normalize_browser_color(Some(color));
+        }
+        profile.updated_at = now_ms();
+        self.store.save_browser_profile(&profile)?;
+
+        let rts: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let mut count = 0u32;
+        for rt in rts {
+            let matches = rt
+                .info
+                .lock()
+                .unwrap()
+                .browser
+                .as_ref()
+                .is_some_and(|b| b.profile_id == id);
+            if matches {
+                count += 1;
+                self.persist_info_best_effort(&rt, |info| {
+                    if let Some(b) = &mut info.browser {
+                        b.profile_name = profile.name.clone();
+                        b.color = profile.color.clone();
+                        if info.title == old_name {
+                            info.title = profile.name.clone();
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
+        }
+        let cdp_size_bytes = crate::browser::dir_size_bytes(&crate::browser::container_dir(id));
+        Ok(BrowserProfileView { profile, session_count: count, cdp_size_bytes })
+    }
+
+    pub async fn delete_browser_profile(self: &Arc<Self>, id: &str, force: bool) -> Result<()> {
+        if !crate::browser::is_safe_profile_id(id) {
+            bail!("容器 ID 无效");
+        }
+        let refs: Vec<String> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|rt| {
+                let i = rt.info.lock().unwrap();
+                i.browser.as_ref().is_some_and(|b| b.profile_id == id).then(|| i.id.clone())
+            })
+            .collect();
+        if !refs.is_empty() && !force {
+            bail!("有 {} 个浏览器会话正在使用该容器，请先删除或切换会话", refs.len());
+        }
+        self.browsers.close_profile_slots(id).await;
+        for sid in refs {
+            let _ = self.delete_with_opts(&sid, false);
+        }
+        self.store.delete_browser_profile(id)?;
+        let pid = id.to_string();
+        tokio::task::spawn_blocking(move || crate::browser::remove_container_dir(&pid)).await?;
+        Ok(())
+    }
+
+    pub async fn update_browser_session(self: &Arc<Self>, sid: &str, p: &Value) -> Result<SessionInfo> {
+        let rt = self.get(sid)?;
+        let current = rt.info.lock().unwrap().clone();
+        if current.tool != ToolKind::Browser {
+            bail!("当前会话不是 Web 浏览器会话");
+        }
+        let cur_meta = current.browser.clone().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let target_engine = match p.get("engine") {
+            Some(v) => serde_json::from_value::<BrowserEngine>(v.clone()).map_err(|_| anyhow!("无效的浏览器引擎"))?,
+            None => cur_meta.engine,
+        };
+        let target_profile_id = p["profileId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur_meta.profile_id)
+            .to_string();
+        if !crate::browser::is_safe_profile_id(&target_profile_id) {
+            bail!("容器 ID 无效");
+        }
+        let prof = if target_profile_id != cur_meta.profile_id {
+            Some(
+                self.store
+                    .get_browser_profile(&target_profile_id)?
+                    .ok_or_else(|| anyhow!("浏览器容器不存在: {target_profile_id}"))?,
+            )
+        } else {
+            None
+        };
+        let settings = self.settings.read().unwrap().clone();
+        if cur_meta.engine == BrowserEngine::Cdp && (target_engine == BrowserEngine::Native || target_profile_id != cur_meta.profile_id) {
+            self.browsers.close_container_slot(sid).await;
+        }
+        if target_engine == BrowserEngine::Cdp {
+            self.browsers.configure_container(sid, &target_profile_id, &settings)?;
+        }
+
+        let new_tabs: Option<Vec<BrowserTabState>> = p
+            .get("tabs")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let new_active_tab: Option<Option<String>> = p
+            .get("activeTab")
+            .map(|v| v.as_str().map(str::to_string));
+        let new_persist = p["persist"].as_bool();
+        let new_title = p["title"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+
+        let updated = self.persist_info(&rt, |info| {
+            let Some(b) = &mut info.browser else { return false };
+            b.engine = target_engine;
+            if let Some(ref prof) = prof {
+                b.profile_id = prof.id.clone();
+                b.profile_name = prof.name.clone();
+                b.color = prof.color.clone();
+            }
+            if let Some(ref tabs) = new_tabs {
+                b.tabs = tabs.clone();
+            }
+            if let Some(ref at) = new_active_tab {
+                b.active_tab = at.clone();
+            }
+            if let Some(per) = new_persist {
+                b.persist = per;
+            }
+            if let Some(ref t) = new_title {
+                info.title = t.clone();
+            }
+            info.updated_at = now_ms();
+            true
+        })?;
+        let needs_copilot_sync =
+            target_engine != cur_meta.engine || target_profile_id != cur_meta.profile_id;
+        if needs_copilot_sync {
+            // Sync child Ask AI side chats only when engine or container identity changed,
+            // so saving tabs leaves live tickets and pause state intact.
+            let child_ids: Vec<String> = self
+                .sessions
+                .lock()
+                .unwrap()
+                .values()
+                .filter_map(|child| {
+                    let ci = child.info.lock().unwrap();
+                    (ci.parent_id.as_deref() == Some(sid) && ci.side_chat).then(|| ci.id.clone())
+                })
+                .collect();
+            for cid in child_ids {
+                if let Ok(crt) = self.get(&cid) {
+                    let enabled = if target_engine == BrowserEngine::Cdp {
+                        self.browsers.configure_shared(&cid, sid, &settings).is_ok()
+                    } else {
+                        false
+                    };
+                    let ci_mode = crt.info.lock().unwrap().mode;
+                    self.retire_idle_process(&cid, &crt, ci_mode);
+                    self.persist_info_best_effort(&crt, |ci| {
+                        if ci.browser_use == enabled {
+                            return false;
+                        }
+                        ci.browser_use = enabled;
+                        true
+                    });
+                }
+            }
+        }
+        updated.ok_or_else(|| anyhow!("当前会话不是 Web 浏览器会话"))
+    }
+
+    pub async fn browser_session_tabs(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
+        let info = self.info(sid)?;
+        if info.tool != ToolKind::Browser {
+            bail!("当前会话不是 Web 浏览器会话");
+        }
+        let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let settings = self.settings.read().unwrap().clone();
+        self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
+        let action = p["action"].as_str().unwrap_or("start");
+        match action {
+            "start" => {
+                self.browsers.start(sid, &settings).await?;
+                if p.get("tabs").is_some() {
+                    self.browsers.navigate(sid, "syncTabs", p, &settings).await?;
+                }
+            }
+            _ => self.browsers.navigate(sid, action, p, &settings).await?,
+        }
+        Ok(self.browser_status(Some(sid)))
+    }
+
+    pub async fn browser_session_cookies(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
+        let info = self.info(sid)?;
+        if info.tool != ToolKind::Browser {
+            bail!("当前会话不是 Web 浏览器会话");
+        }
+        let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let settings = self.settings.read().unwrap().clone();
+        self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
+        self.browsers.session_cookies(sid, p, &settings).await
+    }
+
+    pub async fn browser_session_clear_data(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
+        let info = self.info(sid)?;
+        if info.tool != ToolKind::Browser {
+            bail!("当前会话不是 Web 浏览器会话");
+        }
+        let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let cookies = p["cookies"].as_bool().unwrap_or(false);
+        let cache = p["cache"].as_bool().unwrap_or(false);
+        self.browsers
+            .session_clear_data(sid, &meta.profile_id, cookies, cache)
+            .await?;
+        Ok(json!({ "ok": true }))
+    }
+
+    pub async fn browser_session_downloads(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
+        let info = self.info(sid)?;
+        if info.tool != ToolKind::Browser {
+            bail!("当前会话不是 Web 浏览器会话");
+        }
+        let pid = info.browser.as_ref().map(|b| b.profile_id.clone());
+        self.browsers.session_downloads(sid, pid.as_deref(), p).await
+    }
+
+    pub async fn browser_session_devtools(self: &Arc<Self>, sid: &str) -> Result<Value> {
+        let info = self.info(sid)?;
+        if info.tool != ToolKind::Browser {
+            bail!("当前会话不是 Web 浏览器会话");
+        }
+        let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let settings = self.settings.read().unwrap().clone();
+        self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
+        self.browsers.session_devtools(sid, &settings).await
+    }
+
+    pub fn list_browser_bookmarks(&self) -> Result<Vec<BrowserBookmark>> {
+        self.store.list_browser_bookmarks()
+    }
+
+    pub fn create_browser_bookmark(&self, p: &Value) -> Result<BrowserBookmark> {
+        let kind = if p["kind"].as_str() == Some("folder") {
+            "folder".to_string()
+        } else {
+            "bookmark".to_string()
+        };
+        let parent_id = p["parentId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if kind == "folder" && parent_id.is_some() {
+            bail!("书签栏暂不支持嵌套子文件夹");
+        }
+        if let Some(ref pid) = parent_id {
+            let folder = self
+                .store
+                .get_browser_bookmark(pid)?
+                .ok_or_else(|| anyhow!("目标书签文件夹不存在"))?;
+            if folder.kind != "folder" {
+                bail!("目标父项不是书签文件夹");
+            }
+        }
+        let url = if kind == "bookmark" {
+            let u = p["url"].as_str().map(str::trim).unwrap_or("");
+            if !(u.starts_with("http://") || u.starts_with("https://")) {
+                bail!("书签网址必须以 http:// 或 https:// 开头");
+            }
+            u.to_string()
+        } else {
+            String::new()
+        };
+        let title = p["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| if kind == "bookmark" { Some(url.clone()) } else { None })
+            .ok_or_else(|| anyhow!("文件夹名称不能为空"))?;
+
+        let existing = self.store.list_browser_bookmarks()?;
+        let position = p["position"].as_i64().unwrap_or_else(|| {
+            existing
+                .iter()
+                .filter(|b| b.parent_id == parent_id)
+                .map(|b| b.position)
+                .max()
+                .map_or(0, |m| m + 1)
+        });
+        let now = now_ms();
+        let bm = BrowserBookmark {
+            id: format!("bm-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            kind,
+            title,
+            url,
+            parent_id,
+            position,
+            created_at: now,
+            updated_at: now,
+        };
+        self.store.save_browser_bookmark(&bm)?;
+        Ok(bm)
+    }
+
+    pub fn update_browser_bookmark(&self, id: &str, p: &Value) -> Result<BrowserBookmark> {
+        let id = id.trim();
+        let mut bm = self
+            .store
+            .get_browser_bookmark(id)?
+            .ok_or_else(|| anyhow!("书签不存在"))?;
+        if let Some(t) = p["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            bm.title = t.to_string();
+        }
+        if bm.kind == "bookmark" {
+            if let Some(u) = p["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if !(u.starts_with("http://") || u.starts_with("https://")) {
+                    bail!("书签网址必须以 http:// 或 https:// 开头");
+                }
+                bm.url = u.to_string();
+            }
+        }
+        if let Some(parent_val) = p.get("parentId") {
+            let next_parent = parent_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if bm.kind == "folder" && next_parent.is_some() {
+                bail!("书签栏暂不支持嵌套子文件夹");
+            }
+            if let Some(ref pid) = next_parent {
+                if *pid == bm.id {
+                    bail!("不能将书签移动到自身下方");
+                }
+                let folder = self
+                    .store
+                    .get_browser_bookmark(pid)?
+                    .ok_or_else(|| anyhow!("目标书签文件夹不存在"))?;
+                if folder.kind != "folder" {
+                    bail!("目标父项不是书签文件夹");
+                }
+            }
+            bm.parent_id = next_parent;
+        }
+        if let Some(pos) = p["position"].as_i64() {
+            bm.position = pos;
+        }
+        bm.updated_at = now_ms();
+        self.store.save_browser_bookmark(&bm)?;
+        Ok(bm)
+    }
+
+    pub fn delete_browser_bookmark(&self, id: &str) -> Result<()> {
+        self.store.delete_browser_bookmark(id.trim())
+    }
+
     fn session_launch_fingerprint(
         &self,
         settings: &DaemonSettings,
@@ -2659,7 +3252,7 @@ impl Hub {
     ) -> String {
         let mut base = launch_fingerprint(settings, info, desktop);
         // The yi_browser entry, like computer use: turning it off reloads the tool on the next message
-        if info.mode == SessionMode::Structured && info.browser_use && self.browsers.enabled(&info.id) {
+        if info.mode == SessionMode::Structured && (info.browser_use || self.is_browser_copilot(info)) && self.browsers.enabled(&info.id) {
             base.push_str("+browser");
         }
         // Only the master memory switch enters the fingerprint, never memory contents (preserves KV cache).
@@ -2725,8 +3318,29 @@ fn display_name(info: &SessionInfo) -> String {
         ToolKind::Antigravity => "Antigravity",
         ToolKind::Shell => "终端",
         ToolKind::Files => "文件",
+        ToolKind::Browser => "Web 浏览器",
     }
     .to_string()
+}
+
+fn normalize_browser_color(color: Option<&str>) -> String {
+    match color.map(str::trim).unwrap_or("") {
+        "blue" | "green" | "orange" | "purple" | "rose" | "teal" => color.unwrap().trim().to_string(),
+        _ => "blue".to_string(),
+    }
+}
+
+fn url_host_label(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let host = after_scheme.split('/').next().unwrap_or("").trim();
+    (!host.is_empty()).then(|| truncate(host, 40))
 }
 
 fn new_rt(info: SessionInfo) -> SessionRt {

@@ -36,7 +36,7 @@ export function sideChatTitle(info?: Pick<SessionInfo, 'title'> | null): string 
 /** Installed AI chat tools on a host that can back a side chat */
 export function sideChatTools(hostId: string): ToolKind[] {
   return (hostStatus(hostId).hello?.tools ?? [])
-    .filter((t) => t.available && t.kind !== 'shell' && t.kind !== 'files')
+    .filter((t) => t.available && t.kind !== 'shell' && t.kind !== 'files' && t.kind !== 'browser')
     .map((t) => t.kind);
 }
 
@@ -49,7 +49,7 @@ export async function startSideChat(opts: {
 }): Promise<SessionInfo | null> {
   const { hostId, parent } = opts;
   const prompt = opts.prompt?.trim() ?? '';
-  const tool = opts.tool ?? (parent.tool !== 'shell' && parent.tool !== 'files' ? parent.tool : sideChatTools(hostId)[0]);
+  const tool = opts.tool ?? (parent.tool !== 'shell' && parent.tool !== 'files' && parent.tool !== 'browser' ? parent.tool : sideChatTools(hostId)[0]);
   if (!tool) {
     toast(tx('sideChatNoToolAvailable'), 'error');
     return null;

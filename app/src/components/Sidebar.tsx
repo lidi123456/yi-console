@@ -6,6 +6,7 @@ import { isHostSession, isSideChatSession, sessionProjectDir, type SessionInfo }
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
 import { writeClipboard } from '../clipboard';
+import { openBrowserProfileModal } from './BrowserProfileModal';
 import { deleteDirSessions, openTerminal, renameSession, sessionMenu } from './SessionActions';
 import { sideChatTitle } from '../sideChat';
 import { Icon, ToolBadge } from './Icon';
@@ -214,8 +215,16 @@ function SessionRow({
         )}
       </span>
       <span className="session-title">
+        {s.tool === 'browser' && s.browser && (
+          <span className={`bs-dot bs-bg-${s.browser.color || 'blue'}`} aria-hidden="true" />
+        )}
         {s.title || tx('newSession')}
-        {showDir && <span className="row-dir"> · {basename(sessionProjectDir(s))}</span>}
+        {showDir && (
+          <span className="row-dir">
+            {' '}
+            · {s.tool === 'browser' ? s.browser?.profileName || '' : basename(sessionProjectDir(s))}
+          </span>
+        )}
       </span>
       {(s.queued?.length ?? 0) > 0 && <span className="pill" title={tx('queuedMessages')}>{s.queued!.length}</span>}
       <span className="row-end">
@@ -225,6 +234,10 @@ function SessionRow({
       </span>
     </>
   );
+  const rowTitle =
+    s.tool === 'browser' && s.browser
+      ? `${s.title || tx('newSession')}\n${s.browser.profileName} · ${s.browser.engine === 'cdp' ? 'Chrome (CDP)' : tx('nativeWebviewEngine')}${s.browser.tabs?.length ? ` · ${tx('tabsCount', { count: s.browser.tabs.length })}` : ''}${sideTip ? `\n${sideTip}` : ''}`
+      : `${s.title || tx('newSession')}\n${s.cwd}\n${s.tool === 'files' ? tx('files') : s.autoResume ? tx('usageLimitReachedContinuesAt', { v: clock(s.autoResume.at) }) : s.autoResumePaused ? tx('autoResumePausedTooltip') : statusText(cls)}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
   return (
     <div className={`session-row-wrap ${active ? 'active' : ''} ${wt ? 'has-wt' : ''}`}>
       <button
@@ -237,7 +250,7 @@ function SessionRow({
             renameSession(hostId, s);
           }
         }}
-        title={`${s.title || tx('newSession')}\n${s.cwd}\n${s.tool === 'files' ? tx('files') : s.autoResume ? tx('usageLimitReachedContinuesAt', { v: clock(s.autoResume.at) }) : s.autoResumePaused ? tx('autoResumePausedTooltip') : statusText(cls)}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`}
+        title={rowTitle}
       >
         {wt ? (
           <>
@@ -340,6 +353,7 @@ function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
   }
   return [
     { label: tx('newSession2'), icon: 'plus', hint: `${MOD}+N`, run: () => openNewSession({ hostId: id }) },
+    { label: tx('newWebBrowser'), icon: 'globe', run: () => openNewSession({ hostId: id, tool: 'browser' }) },
     { label: tx('sessionHistory'), icon: 'history', run: () => navigate({ kind: 'history', hostId: id }) },
     { label: tx('browseFiles'), icon: 'folder', run: () => navigate({ kind: 'files', hostId: id }) },
     { label: tx('openTerminal'), icon: 'terminal', run: () => openTerminal(id) },
@@ -417,8 +431,14 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
   const toggleOld = (k: string) => setShowOld((v) => (v.includes(k) ? v.filter((x) => x !== k) : [...v, k]));
   const { layout, staleDays } = useSidePrefs();
   const now = useSlowClock();
-  // Collapsed project directories, remembered locally per host
+  // Collapsed project directories and Web Browser group, remembered locally per host
   const [folded, setFolded] = useState<string[]>(() => lsGet(`fold-dirs-${id}`, []));
+  const [foldWeb, setFoldWeb] = useState<boolean>(() => lsGet(`fold-web-${id}`, false));
+  const toggleFoldWeb = () => {
+    const next = !foldWeb;
+    lsSet(`fold-web-${id}`, next);
+    setFoldWeb(next);
+  };
   const fold = (cwd: string) => {
     const next = folded.includes(cwd) ? folded.filter((x) => x !== cwd) : [...folded, cwd];
     lsSet(`fold-dirs-${id}`, next);
@@ -431,7 +451,7 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
   const connected = h.status.status === 'connected';
 
   const q = filter.trim();
-  const { pinned, groups, flat, matched, sideByParent } = useMemo(() => {
+  const { pinned, browsers, groups, flat, matched, sideByParent } = useMemo(() => {
     const sideByParent = new Map<string, SessionInfo[]>();
     for (const s of sessions ?? []) {
       if (!isSideChatSession(s)) continue;
@@ -439,9 +459,19 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
       if (!list) sideByParent.set(s.parentId!, (list = []));
       list.push(s);
     }
-    const all = (sessions ?? []).filter((s) => listed(s) && (!q || fuzzyScore(`${s.title} ${sessionProjectDir(s)} ${s.worktree?.branch ?? ''}`, q) >= 0));
+    const all = (sessions ?? []).filter(
+      (s) =>
+        listed(s) &&
+        (!q ||
+          fuzzyScore(
+            `${s.title} ${sessionProjectDir(s)} ${s.worktree?.branch ?? ''} ${s.browser?.profileName ?? ''} ${(s.browser?.tabs ?? []).map((t) => `${t.title} ${t.url}`).join(' ')}`,
+            q,
+          ) >= 0),
+    );
     const pinned = all.filter((s) => s.pinned);
     const rest = all.filter((s) => !s.pinned);
+    const browsers = rest.filter((s) => s.tool === 'browser');
+    const nonBrowserRest = rest.filter((s) => s.tool !== 'browser');
     // Only ended sessions idle past the threshold; never while searching or while a side chat is active
     const staleMs = staleDays * 86400_000;
     const isOld = (s: SessionInfo) =>
@@ -453,13 +483,13 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
     const split = (list: SessionInfo[]) => ({ recent: list.filter((s) => !isOld(s)), old: list.filter(isOld) });
     // Sessions arrive newest first, so directories with only old sessions naturally end up at the bottom
     const m = new Map<string, SessionInfo[]>();
-    for (const s of rest) {
+    for (const s of nonBrowserRest) {
       const dir = sessionProjectDir(s);
       if (!m.has(dir)) m.set(dir, []);
       m.get(dir)!.push(s);
     }
     const groups = [...m.entries()].map(([cwd, list]) => ({ cwd, list, ...split(list) }));
-    return { pinned, groups, flat: split(rest), matched: all.length, sideByParent };
+    return { pinned, browsers, groups, flat: split(rest), matched: all.length, sideByParent };
   }, [sessions, q, staleDays, now]);
 
   const summarizeGroup = (list: SessionInfo[]): SideActiveKind | null => {
@@ -588,7 +618,50 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
               <OldList k="" old={flat.old} open={showOld.includes('')} onToggle={toggleOld} showDir hostId={id} isActive={isActive} sideByParent={sideByParent} now={now} />
             </div>
           ) : (
-            groups.map(({ cwd, list, recent, old }) => {
+            <>
+              {(q ? browsers.length > 0 : connected || browsers.length > 0) && (() => {
+                const isWebFolded = !q && foldWeb;
+                return (
+                  <div className="project dir-group web-group" key="__web_browser__">
+                    <div className="project-head">
+                      <button
+                        className={`project-add ${connected ? '' : 'hidden'}`}
+                        title={tx('newWebBrowser')}
+                        onClick={() => openNewSession({ hostId: id, tool: 'browser' })}
+                      >
+                        <Icon name="plus" size={13} />
+                      </button>
+                      <button
+                        className="project-name project-toggle"
+                        onClick={toggleFoldWeb}
+                        onContextMenu={(e) =>
+                          openMenu(e, [
+                            { label: tx('newWebBrowser'), icon: 'globe', disabled: !connected, run: () => openNewSession({ hostId: id, tool: 'browser' }) },
+                            { label: tx('manageContainers'), icon: 'layers', disabled: !connected, run: () => openBrowserProfileModal(id) },
+                          ])
+                        }
+                      >
+                        <Icon name="globe" size={12} />
+                        <span className="truncate">{tx('webBrowserGroup')}</span>
+                        <span className={`chev ${isWebFolded ? '' : 'open'}`}>
+                          <Icon name="chevron" size={11} />
+                        </span>
+                        {browsers.length > 0 && (
+                          <span className="project-count">{browsers.length}</span>
+                        )}
+                      </button>
+                    </div>
+                    {isWebFolded
+                      ? browsers.filter(isActive).map((s) => (
+                          <SessionRow key={s.id} hostId={id} s={s} active sides={sideByParent.get(s.id)} now={now} />
+                        ))
+                      : browsers.map((s) => (
+                          <SessionRow key={s.id} hostId={id} s={s} active={isActive(s)} sides={sideByParent.get(s.id)} now={now} />
+                        ))}
+                  </div>
+                );
+              })()}
+              {groups.map(({ cwd, list, recent, old }) => {
               // Expand everything while searching; when collapsed, still show the currently open session
               const isFolded = !q && folded.includes(cwd);
               const sum = summarizeGroup(list);
@@ -636,7 +709,8 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
                   )}
                 </div>
               );
-            })
+            })}
+            </>
           )}
           {connected && sessions && !sessions.some(listed) && (
             <div className="muted small pad-x">{tx('noSessionsYetClickTo')}</div>

@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod deploy;
+pub mod devtools;
 pub mod ext;
 pub mod forward;
 pub mod hosts;

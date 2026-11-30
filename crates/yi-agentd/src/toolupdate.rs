@@ -27,7 +27,7 @@ fn update_args(kind: ToolKind) -> Option<&'static [&'static str]> {
         ToolKind::Claude | ToolKind::Codex | ToolKind::Cursor | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Antigravity => &["update"],
         // Without it Kiro asks for confirmation on stdin
         ToolKind::Kiro => &["update", "--non-interactive"],
-        ToolKind::Shell | ToolKind::Files => return None,
+        ToolKind::Shell | ToolKind::Files | ToolKind::Browser => return None,
     })
 }
 

@@ -1,7 +1,68 @@
 // Types mirroring crates/proto
 
-/** files: no process, the session page is just the workspace file panel */
-export type ToolKind = 'claude' | 'codex' | 'cursor' | 'kiro' | 'qoder' | 'codebuddy' | 'antigravity' | 'shell' | 'files';
+/** files: workspace file panel; browser: isolated web browser session with cookie container */
+export type ToolKind = 'claude' | 'codex' | 'cursor' | 'kiro' | 'qoder' | 'codebuddy' | 'antigravity' | 'shell' | 'files' | 'browser';
+export type BrowserEngine = 'native' | 'cdp';
+
+export interface BrowserTabState {
+  id: string;
+  url: string;
+  title: string;
+}
+
+export interface BrowserSessionMeta {
+  profileId: string;
+  profileName: string;
+  color: string;
+  engine: BrowserEngine;
+  tabs?: BrowserTabState[];
+  activeTab?: string | null;
+  persist: boolean;
+}
+
+export interface BrowserProfileView {
+  id: string;
+  name: string;
+  color: string;
+  createdAt: number;
+  updatedAt: number;
+  sessionCount: number;
+  cdpSizeBytes: number;
+}
+
+export interface BrowserCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires?: number | null;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: string | null;
+  partitionKey?: unknown;
+}
+
+export interface BrowserDownload {
+  id: string;
+  name: string;
+  url?: string;
+  state: 'inProgress' | 'completed' | 'canceled' | 'failed';
+  path?: string | null;
+  receivedBytes: number;
+  totalBytes: number;
+  updatedAt: number;
+}
+
+export interface BrowserBookmark {
+  id: string;
+  kind: 'bookmark' | 'folder';
+  title: string;
+  url?: string;
+  parentId?: string | null;
+  position: number;
+  createdAt: number;
+  updatedAt: number;
+}
 export type SessionMode = 'structured' | 'terminal';
 export type SessionStatus = 'starting' | 'idle' | 'running' | 'waiting-permission' | 'exited' | 'error';
 
@@ -80,6 +141,8 @@ export interface SessionInfo {
   review?: ReviewSessionMeta | null;
   /** Managed Git worktree bound to this session */
   worktree?: SessionWorktree | null;
+  /** Isolated Web Browser session metadata */
+  browser?: BrowserSessionMeta | null;
 }
 
 export interface ReviewSessionMeta {
@@ -555,7 +618,7 @@ export interface ToolInfo {
   activeAccountLabel?: string | null;
 }
 
-export const supportsAccountsTool = (tool: ToolKind): boolean => tool !== 'shell' && tool !== 'files';
+export const supportsAccountsTool = (tool: ToolKind): boolean => tool !== 'shell' && tool !== 'files' && tool !== 'browser';
 
 /** A tool upgrade on a host (`tools.update`); versions are what `--version` printed before and after */
 export interface ToolJob {
@@ -827,6 +890,8 @@ export interface BrowserViewStatus {
   pointer?: { x: number; y: number; clicks: number } | null;
   /** Device preset in force (the size menu or the AI's browser_set) */
   device?: string | null;
+  downloadsDir?: string | null;
+  downloads?: BrowserDownload[];
 }
 
 export const TOOL_LABEL: Record<ToolKind, string> = new Proxy(
@@ -840,12 +905,14 @@ export const TOOL_LABEL: Record<ToolKind, string> = new Proxy(
     antigravity: 'Antigravity',
     shell: '终端',
     files: '文件',
+    browser: 'Web 浏览器',
   },
   {
     get(target, prop: string) {
       const en = typeof document !== 'undefined' && document.documentElement.lang === 'en';
       if (prop === 'shell' && en) return 'Terminal';
       if (prop === 'files' && en) return 'Files';
+      if (prop === 'browser' && en) return 'Web Browser';
       return target[prop as ToolKind];
     },
   },

@@ -9,7 +9,7 @@ export interface NewSessionToolContext {
 }
 
 export function isAiTool(kind: ToolKind): boolean {
-  return kind !== 'shell' && kind !== 'files';
+  return kind !== 'shell' && kind !== 'files' && kind !== 'browser';
 }
 
 export function isToolAllowedInMode(kind: ToolKind, ctx: NewSessionToolContext): boolean {

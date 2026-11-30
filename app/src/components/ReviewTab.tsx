@@ -243,7 +243,7 @@ export function readonlyPermFor(tool: ToolKind): string {
 /** Default reviewer tool: prefer a different installed AI tool than the current session's tool (Claude <-> Codex first) */
 export function pickReviewerTool(hostId: string, currentTool?: ToolKind): ToolKind | null {
   const tools = (hostStatus(hostId).hello?.tools ?? []).filter(
-    (t) => t.available && t.kind !== 'shell' && t.kind !== 'files',
+    (t) => t.available && t.kind !== 'shell' && t.kind !== 'files' && t.kind !== 'browser',
   );
   if (!tools.length) return null;
   if (currentTool === 'claude') {
@@ -429,7 +429,7 @@ export function ReviewLaunchDialog({
   const hostStatusObj = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status);
   const connected = hostStatusObj?.status === 'connected';
   const tools = useMemo(
-    () => (hostStatusObj?.hello?.tools ?? []).filter((t) => t.available && t.kind !== 'shell' && t.kind !== 'files'),
+    () => (hostStatusObj?.hello?.tools ?? []).filter((t) => t.available && t.kind !== 'shell' && t.kind !== 'files' && t.kind !== 'browser'),
     [hostStatusObj?.hello?.tools],
   );
   const [initialTool] = useState<ToolKind>(() => pickReviewerTool(hostId, currentTool) ?? (tools[0]?.kind ?? 'claude'));

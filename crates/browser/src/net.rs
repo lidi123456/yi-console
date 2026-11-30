@@ -162,6 +162,16 @@ pub struct Download {
     pub path: Option<PathBuf>,
     /// Reported to the model by browser_download or browser_wait already
     pub claimed: bool,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub updated_at: i64,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// `example.com` matches that host; `*.example.com` matches it and every subdomain
@@ -396,19 +406,41 @@ impl Inner {
                 state: "inProgress".into(),
                 path: None,
                 claimed: false,
+                received_bytes: 0,
+                total_bytes: 0,
+                updated_at: now_ms(),
             }),
             "Browser.downloadProgress" => {
                 let state = p["state"].as_str().unwrap_or("").to_string();
                 let dir = self.download_dir.clone();
+                let recv = p["receivedBytes"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64);
+                let total = p["totalBytes"].as_f64().filter(|v| v.is_finite() && *v >= 0.0).map(|v| v as u64);
                 if let Some(d) = st.downloads.iter_mut().find(|d| d.guid == guid) {
+                    if let Some(r) = recv {
+                        d.received_bytes = r;
+                    }
+                    if let Some(t) = total.filter(|&t| t > 0) {
+                        d.total_bytes = t;
+                    }
                     if state == "completed" && d.path.is_none() {
                         // allowAndName saves under the guid: give it the suggested name, like a browser would
                         if let Some(dir) = dir {
                             let to = unique_path(&dir, &d.name);
-                            d.path = Some(if std::fs::rename(dir.join(&guid), &to).is_ok() { to } else { dir.join(&guid) });
+                            let final_path = if std::fs::rename(dir.join(&guid), &to).is_ok() { to } else { dir.join(&guid) };
+                            if let Ok(meta) = std::fs::metadata(&final_path) {
+                                let len = meta.len();
+                                if d.total_bytes == 0 {
+                                    d.total_bytes = len;
+                                }
+                                if d.received_bytes == 0 {
+                                    d.received_bytes = len;
+                                }
+                            }
+                            d.path = Some(final_path);
                         }
                     }
                     d.state = state;
+                    d.updated_at = now_ms();
                 }
             }
             _ => return,
@@ -649,6 +681,24 @@ impl Browser {
     /// call), else the next one to finish
     pub(crate) async fn wait_download(&self, timeout: Duration) -> Result<String> {
         self.next_download(&[], timeout).await
+    }
+
+    /// Clear finished/canceled download entries from live status (`guid`/`path` removes one entry, both `None` clears all non-active).
+    pub fn clear_download(&self, guid: Option<&str>, path: Option<&str>) {
+        let mut st = self.state();
+        match (guid.filter(|s| !s.is_empty()), path.filter(|s| !s.is_empty())) {
+            (Some(g), Some(p)) => st.downloads.retain(|d| {
+                d.state == "inProgress"
+                    || (d.guid != g && d.path.as_ref().is_none_or(|dp| dp.to_string_lossy() != p))
+            }),
+            (Some(g), None) => st.downloads.retain(|d| d.state == "inProgress" || d.guid != g),
+            (None, Some(p)) => st.downloads.retain(|d| {
+                d.state == "inProgress" || d.path.as_ref().is_none_or(|dp| dp.to_string_lossy() != p)
+            }),
+            (None, None) => st.downloads.retain(|d| d.state == "inProgress"),
+        }
+        drop(st);
+        self.inner.version.send_modify(|v| *v += 1);
     }
 }
 

@@ -44,5 +44,6 @@
   "keepSharedDirectory": "Dismiss, keep main dir",
   "worktreeHeadPillTip": "Running in worktree {{branch}} ({{cwd}})\nClick to view changes, right-click to rename branch",
   "dropToOpenInFilePanel": "Drop to open in file panel",
-  "openingDroppedFile": "Opening {{name}}…"
+  "openingDroppedFile": "Opening {{name}}…",
+  "browserEngineNativeShort": "Native WebView"
 }

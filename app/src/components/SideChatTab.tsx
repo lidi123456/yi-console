@@ -379,6 +379,7 @@ export function SideChatPane({
   parentSessionId,
   sideSessionId,
   visible = true,
+  hideBringBack = false,
   navBtns,
   onOpenFile,
   onDeleted,
@@ -387,6 +388,7 @@ export function SideChatPane({
   parentSessionId: string;
   sideSessionId: string;
   visible?: boolean;
+  hideBringBack?: boolean;
   navBtns?: ReactNode;
   onOpenFile?: (relPath: string, line?: number) => void;
   onDeleted: () => void;
@@ -414,6 +416,7 @@ export function SideChatPane({
       parentSessionId={parentSessionId}
       sideSessionId={sideSessionId}
       visible={visible}
+      hideBringBack={hideBringBack}
       navBtns={navBtns}
       onDeleted={onDeleted}
     />
@@ -425,6 +428,7 @@ function RegularSideChatPane({
   parentSessionId,
   sideSessionId,
   visible = true,
+  hideBringBack = false,
   navBtns,
   onDeleted,
 }: {
@@ -432,6 +436,7 @@ function RegularSideChatPane({
   parentSessionId: string;
   sideSessionId: string;
   visible?: boolean;
+  hideBringBack?: boolean;
   navBtns?: ReactNode;
   onDeleted: () => void;
 }) {
@@ -580,7 +585,7 @@ function RegularSideChatPane({
             loading={data.loading}
             onLoadOlder={(targetSeq) => loadOlder(hostId, sideSessionId, targetSeq).catch(errorToast)}
             pendingOutside
-            onBringBack={(replyText) => bringSideChatToMain(hostId, parentSessionId, info, replyText)}
+            onBringBack={hideBringBack ? undefined : (replyText) => bringSideChatToMain(hostId, parentSessionId, info, replyText)}
             onReedit={(msg) => startReeditToComposer(hostId, sideSessionId, msg)}
           />
         )}

@@ -133,10 +133,12 @@ pub enum ToolKind {
     Shell,
     /// No process: the session page is just the workspace file panel (plus the bottom terminal panel)
     Files,
+    /// No AI tool process: isolated web browser session with dedicated cookie/cache container
+    Browser,
 }
 
 impl ToolKind {
-    pub const ALL: [ToolKind; 9] = [
+    pub const ALL: [ToolKind; 10] = [
         ToolKind::Claude,
         ToolKind::Codex,
         ToolKind::Cursor,
@@ -146,6 +148,7 @@ impl ToolKind {
         ToolKind::Antigravity,
         ToolKind::Shell,
         ToolKind::Files,
+        ToolKind::Browser,
     ];
 
     pub fn as_str(&self) -> &'static str {
@@ -159,17 +162,18 @@ impl ToolKind {
             ToolKind::Antigravity => "antigravity",
             ToolKind::Shell => "shell",
             ToolKind::Files => "files",
+            ToolKind::Browser => "browser",
         }
     }
 
-    /// Sessions that never start a process (Files)
+    /// Sessions that never start a coding-tool process (Files, Browser)
     pub fn has_process(&self) -> bool {
-        !matches!(self, ToolKind::Files)
+        !matches!(self, ToolKind::Files | ToolKind::Browser)
     }
 
     /// AI coding tools that can manage multiple OAuth / API-key accounts
     pub fn supports_accounts(&self) -> bool {
-        !matches!(self, ToolKind::Shell | ToolKind::Files)
+        !matches!(self, ToolKind::Shell | ToolKind::Files | ToolKind::Browser)
     }
 
     pub fn parse(s: &str) -> Option<ToolKind> {
@@ -340,6 +344,125 @@ pub struct SessionInfo {
     /// Managed Git worktree bound to this session
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree: Option<SessionWorktree>,
+    /// Isolated Web Browser session metadata (engine, container profile, tabs)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BrowserSessionMeta>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrowserEngine {
+    #[default]
+    Native,
+    Cdp,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserTabState {
+    pub id: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSessionMeta {
+    pub profile_id: String,
+    #[serde(default)]
+    pub profile_name: String,
+    #[serde(default)]
+    pub color: String,
+    #[serde(default)]
+    pub engine: BrowserEngine,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<BrowserTabState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab: Option<String>,
+    #[serde(default = "default_true")]
+    pub persist: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserProfile {
+    pub id: String,
+    pub name: String,
+    pub color: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserProfileView {
+    #[serde(flatten)]
+    pub profile: BrowserProfile,
+    #[serde(default)]
+    pub session_count: u32,
+    #[serde(default)]
+    pub cdp_size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<f64>,
+    #[serde(default)]
+    pub http_only: bool,
+    #[serde(default)]
+    pub secure: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_site: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_key: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserDownload {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    /// inProgress | completed | canceled | failed
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub received_bytes: u64,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserBookmark {
+    pub id: String,
+    /// bookmark | folder
+    pub kind: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub position: i64,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 /// Scope and filter metadata attached to a read-only AI code review side chat
@@ -1523,6 +1646,21 @@ pub mod methods {
     pub const BROWSER_VIEW_ACK: &str = "browser.view.ack";
     /// A person's input on the live view: `events` of mouse / key / text / touch / dialog, in viewport CSS pixels
     pub const BROWSER_VIEW_INPUT: &str = "browser.view.input";
+    /// Persistent isolated browser container profiles & standalone `ToolKind::Browser` session operations
+    pub const BROWSER_PROFILES_LIST: &str = "browser.profiles.list";
+    pub const BROWSER_PROFILES_CREATE: &str = "browser.profiles.create";
+    pub const BROWSER_PROFILES_UPDATE: &str = "browser.profiles.update";
+    pub const BROWSER_PROFILES_DELETE: &str = "browser.profiles.delete";
+    pub const BROWSER_SESSION_UPDATE: &str = "browser.session.update";
+    pub const BROWSER_SESSION_TABS: &str = "browser.session.tabs";
+    pub const BROWSER_SESSION_COOKIES: &str = "browser.session.cookies";
+    pub const BROWSER_SESSION_CLEAR_DATA: &str = "browser.session.clearData";
+    pub const BROWSER_SESSION_DOWNLOADS: &str = "browser.session.downloads";
+    pub const BROWSER_SESSION_DEVTOOLS: &str = "browser.session.devtools";
+    pub const BROWSER_BOOKMARKS_LIST: &str = "browser.bookmarks.list";
+    pub const BROWSER_BOOKMARKS_CREATE: &str = "browser.bookmarks.create";
+    pub const BROWSER_BOOKMARKS_UPDATE: &str = "browser.bookmarks.update";
+    pub const BROWSER_BOOKMARKS_DELETE: &str = "browser.bookmarks.delete";
     pub const SESSION_CREATE: &str = "session.create";
     pub const SESSION_SUBSCRIBE: &str = "session.subscribe";
     pub const SESSION_UNSUBSCRIBE: &str = "session.unsubscribe";
@@ -1860,5 +1998,59 @@ mod tests {
         assert!(matches!(m, Message::Request(_)));
         let m: Message = serde_json::from_str(r#"{"method":"x","params":{}}"#).unwrap();
         assert!(matches!(m, Message::Notification(_)));
+    }
+
+    #[test]
+    fn browser_session_roundtrip() {
+        assert_eq!(ToolKind::parse("browser"), Some(ToolKind::Browser));
+        assert!(!ToolKind::Browser.has_process());
+        assert!(!ToolKind::Browser.supports_accounts());
+        let meta = BrowserSessionMeta {
+            profile_id: "bp-123".into(),
+            profile_name: "测试账号".into(),
+            color: "blue".into(),
+            engine: BrowserEngine::default(),
+            tabs: vec![BrowserTabState {
+                id: "tab-1".into(),
+                url: "https://example.com".into(),
+                title: "Example".into(),
+            }],
+            active_tab: Some("tab-1".into()),
+            persist: true,
+        };
+        let raw = serde_json::to_string(&meta).unwrap();
+        assert!(raw.contains(r#""engine":"native""#));
+        let back: BrowserSessionMeta = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, meta);
+
+        let dl = BrowserDownload {
+            id: "dl-1".into(),
+            name: "report.pdf".into(),
+            url: "https://example.com/report.pdf".into(),
+            state: "completed".into(),
+            path: Some("/tmp/report.pdf".into()),
+            received_bytes: 2048,
+            total_bytes: 2048,
+            updated_at: 1700000000000,
+        };
+        let dl_raw = serde_json::to_string(&dl).unwrap();
+        assert!(dl_raw.contains(r#""receivedBytes":2048"#));
+        let dl_back: BrowserDownload = serde_json::from_str(&dl_raw).unwrap();
+        assert_eq!(dl_back, dl);
+
+        let bm = BrowserBookmark {
+            id: "bm-1".into(),
+            kind: "bookmark".into(),
+            title: "Docs".into(),
+            url: "https://example.com/docs".into(),
+            parent_id: Some("bm-folder".into()),
+            position: 2,
+            created_at: 100,
+            updated_at: 200,
+        };
+        let bm_raw = serde_json::to_string(&bm).unwrap();
+        assert!(bm_raw.contains(r#""parentId":"bm-folder""#));
+        let bm_back: BrowserBookmark = serde_json::from_str(&bm_raw).unwrap();
+        assert_eq!(bm_back, bm);
     }
 }

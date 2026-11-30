@@ -33,7 +33,7 @@ export function WorktreeDock({
   }, [info.id, info.cwd]);
 
   const busyTurn = info.status === 'running' || info.status === 'starting' || info.status === 'waiting-permission';
-  const eligible = isHostSession(info) && info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files';
+  const eligible = isHostSession(info) && info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && info.tool !== 'browser';
 
   // Detect another top-level session running concurrently in the same main directory
   const conflictingSession =

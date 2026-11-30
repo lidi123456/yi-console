@@ -26,6 +26,7 @@ import { TitleBarStatus } from './components/TitleBarStatus';
 import { Lightbox } from './components/Lightbox';
 import { UpgradeOverlay } from './components/Upgrade';
 import { AccountManagerHost } from './components/AccountManagerModal';
+import { BrowserProfileModalHost } from './components/BrowserProfileModal';
 import { getT, useLang } from './i18n';
 
 const t = getT('app');
@@ -137,6 +138,7 @@ export function App() {
       </main>
       </div>
       <AccountManagerHost />
+      <BrowserProfileModalHost />
       <Palette />
       <Toasts />
       <Lightbox />

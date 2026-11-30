@@ -29,7 +29,7 @@ export function TermPanel({ hostId, info, onClose }: { hostId: string; info: Ses
   const [failed, setFailed] = useState<Record<string, { exitCode: number; output: string }>>({});
   const termApi = useRef<TerminalApi | null>(null);
   const cur = tabs.find((t) => t.id === active) ?? tabs[tabs.length - 1];
-  const canChat = info.tool !== 'files' && info.tool !== 'shell';
+  const canChat = info.tool !== 'files' && info.tool !== 'shell' && info.tool !== 'browser';
   const curFail = cur ? failed[cur.id] : undefined;
 
   const sendTermOutput = (content: string, opts?: { exitCode?: number; prompt?: string }) => {

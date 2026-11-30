@@ -10,6 +10,7 @@ import zhBack from './zh/back.json';
 import zhBgTasks from './zh/bgTasks.json';
 import zhBots from './zh/bots.json';
 import zhBrowser from './zh/browser.json';
+import zhBrowserSession from './zh/browserSession.json';
 import zhChatImages from './zh/chatImages.json';
 import zhChatView from './zh/chatView.json';
 import zhComputerUse from './zh/computerUse.json';
@@ -69,6 +70,7 @@ import enBack from './en/back.json';
 import enBgTasks from './en/bgTasks.json';
 import enBots from './en/bots.json';
 import enBrowser from './en/browser.json';
+import enBrowserSession from './en/browserSession.json';
 import enChatImages from './en/chatImages.json';
 import enChatView from './en/chatView.json';
 import enComputerUse from './en/computerUse.json';
@@ -131,6 +133,7 @@ export const resources = {
     bgTasks: zhBgTasks,
     bots: zhBots,
     browser: zhBrowser,
+    browserSession: zhBrowserSession,
     chatImages: zhChatImages,
     chatView: zhChatView,
     computerUse: zhComputerUse,
@@ -192,6 +195,7 @@ export const resources = {
     bgTasks: enBgTasks,
     bots: enBots,
     browser: enBrowser,
+    browserSession: enBrowserSession,
     chatImages: enChatImages,
     chatView: enChatView,
     computerUse: enComputerUse,

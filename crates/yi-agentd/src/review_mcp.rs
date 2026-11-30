@@ -790,6 +790,7 @@ mod tests {
             checkpoints: vec![],
             review,
             worktree: None,
+            browser: None,
         }
     }
 

@@ -33,6 +33,18 @@ pub struct Pointer {
     pub clicks: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownloadItem {
+    pub guid: String,
+    pub url: String,
+    pub name: String,
+    pub state: String,
+    pub path: Option<String>,
+    pub received_bytes: u64,
+    pub total_bytes: u64,
+    pub updated_at: i64,
+}
+
 /// Where the browser is, for the address and status bars
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewState {
@@ -50,6 +62,8 @@ pub struct ViewState {
     pub pointer: Option<Pointer>,
     /// Device preset in force (browser_set device or the size menu)
     pub device: Option<String>,
+    /// Tracked CDP downloads (newest first)
+    pub downloads: Vec<DownloadItem>,
 }
 
 impl PartialEq for Dialog {
@@ -152,6 +166,22 @@ impl Browser {
     pub fn view_state(&self) -> ViewState {
         let st = self.state();
         let cur = st.current_tab();
+        let mut downloads: Vec<DownloadItem> = st
+            .downloads
+            .iter()
+            .map(|d| DownloadItem {
+                guid: d.guid.clone(),
+                url: d.url.clone(),
+                name: d.name.clone(),
+                state: d.state.clone(),
+                path: d.path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                received_bytes: d.received_bytes,
+                total_bytes: d.total_bytes,
+                updated_at: d.updated_at,
+            })
+            .collect();
+        downloads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        downloads.truncate(50);
         ViewState {
             url: cur.map(|t| t.url.clone()).unwrap_or_default(),
             title: cur.map(|t| t.title.clone()).unwrap_or_default(),
@@ -162,6 +192,7 @@ impl Browser {
             busy: st.busy.clone(),
             pointer: st.pointer.clone().filter(|p| st.current.as_deref() == Some(p.tab.as_str())),
             device: st.emulation.device.clone(),
+            downloads,
         }
     }
 

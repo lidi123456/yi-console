@@ -73,5 +73,10 @@
   "sideChatRestartInterrupted": "cut off by restart",
   "autoResumePausedShort": "Paused",
   "autoResumePausedTooltip": "Hit usage limit repeatedly, auto-continue paused",
-  "sideChatAutoResumePaused": "auto-continue paused"
+  "sideChatAutoResumePaused": "auto-continue paused",
+  "nativeWebviewEngine": "Native WebView",
+  "tabsCount": "{{count}} tab(s)",
+  "newWebBrowser": "New Web Browser",
+  "webBrowserGroup": "Web Browser",
+  "manageContainers": "Manage Containers…"
 }

@@ -15,10 +15,12 @@ mod webtab;
 mod webtab {
     #[derive(serde::Deserialize)]
     pub struct Bounds {}
+    #[derive(serde::Serialize, serde::Deserialize)]
+    pub struct NativeCookie {}
     const NO: &str = "这个平台不支持原生网页标签";
     #[tauri::command]
-    pub async fn webtab_open(label: String, url: String, bounds: Bounds) -> Result<(), String> {
-        let _ = (label, url, bounds);
+    pub async fn webtab_open(label: String, url: String, bounds: Bounds, profile_id: Option<String>) -> Result<(), String> {
+        let _ = (label, url, bounds, profile_id);
         Err(NO.into())
     }
     #[tauri::command]
@@ -41,6 +43,56 @@ mod webtab {
     #[tauri::command]
     pub async fn webtab_capture(label: String) -> Result<String, String> {
         let _ = label;
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_cookies_list(label: String, url: Option<String>, all: bool) -> Result<Vec<NativeCookie>, String> {
+        let _ = (label, url, all);
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_cookies_set(label: String, cookie: NativeCookie, url: Option<String>) -> Result<(), String> {
+        let _ = (label, cookie, url);
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_cookies_import(label: String, cookies: Vec<NativeCookie>) -> Result<serde_json::Value, String> {
+        let _ = (label, cookies);
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_cookies_delete(label: String, name: String, domain: String, path: String) -> Result<(), String> {
+        let _ = (label, name, domain, path);
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_clear_data(label: String, scope: String) -> Result<(), String> {
+        let _ = (label, scope);
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_clear_profile_data(profile_id: String, scope: String) -> Result<(), String> {
+        let _ = (profile_id, scope);
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_open_devtools(label: String) -> Result<(), String> {
+        let _ = label;
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_profile_size(profile_id: String) -> Result<u64, String> {
+        let _ = profile_id;
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_profile_clone(src_id: String, dst_id: String) -> Result<(), String> {
+        let _ = (src_id, dst_id);
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_profile_delete(profile_id: String) -> Result<(), String> {
+        let _ = profile_id;
         Err(NO.into())
     }
 }
@@ -238,7 +290,17 @@ pub fn run() {
             webtab::webtab_nav,
             webtab::webtab_close,
             webtab::webtab_reset,
-            webtab::webtab_capture
+            webtab::webtab_capture,
+            webtab::webtab_cookies_list,
+            webtab::webtab_cookies_set,
+            webtab::webtab_cookies_import,
+            webtab::webtab_cookies_delete,
+            webtab::webtab_clear_data,
+            webtab::webtab_clear_profile_data,
+            webtab::webtab_open_devtools,
+            webtab::webtab_profile_size,
+            webtab::webtab_profile_clone,
+            webtab::webtab_profile_delete
         ])
         .run(tauri::generate_context!())
         .expect("启动 Yi Console 失败");

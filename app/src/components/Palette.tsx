@@ -156,7 +156,7 @@ export function Palette() {
     const sess: Entry[] = orderedSessions().map(({ hostId, s }) => ({
       key: `s-${hostId}-${s.id}`,
       label: s.title || t('untitledSession'),
-      sub: `${TOOL_LABEL[s.tool]} · ${hostName(hostId)} · ${basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
+      sub: `${TOOL_LABEL[s.tool]} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
       tool: s.tool,
       cls: sessionStatusClass(s),
       run: () => navigate({ kind: 'session', hostId, sessionId: s.id }),
@@ -171,6 +171,7 @@ export function Palette() {
       const id = h.config.id;
       const n = h.config.name;
       acts.push(
+        { key: `h-browser-${id}`, label: t('host.browser', { name: n }), icon: 'globe', run: () => openNewSession({ hostId: id, tool: 'browser' }) },
         { key: `h-hist-${id}`, label: t('host.history', { name: n }), icon: 'history', run: () => navigate({ kind: 'history', hostId: id }) },
         { key: `h-files-${id}`, label: t('host.files', { name: n }), icon: 'folder', run: () => navigate({ kind: 'files', hostId: id }) },
         { key: `h-stats-${id}`, label: t('host.stats', { name: n }), icon: 'chart', run: () => navigate({ kind: 'stats', hostId: id }) },

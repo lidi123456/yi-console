@@ -8,6 +8,7 @@
 //!   the backlog replayed after a reconnect is pushed with method = "session.backlog" (params = the session.subscribe result + sessionId)
 
 use crate::deploy;
+use crate::devtools::DevToolsProxy;
 use crate::forward::{self, Forward};
 use crate::hosts::{HostConfig, HostKind, HostStore};
 use crate::rpc::RpcConn;
@@ -179,6 +180,8 @@ pub struct ClientHub {
     auto_tried: Mutex<HashSet<String>>,
     /// Port forwards, keyed by `<host id>/<port on the host>`
     forwards: Mutex<HashMap<String, Arc<Forward>>>,
+    /// Ephemeral authenticated Chrome DevTools proxies, keyed by `<host id>/<session id>`
+    devtools: Mutex<HashMap<String, Arc<DevToolsProxy>>>,
     /// File server for previewing HTML in browser tabs (see preview.rs)
     previews: crate::preview::Previews,
     /// Local services of the desktop app (Bots), see ext.rs
@@ -249,6 +252,7 @@ impl ClientHub {
             upgrading: Mutex::new(UpgradeTracker::default()),
             auto_tried: Mutex::new(HashSet::new()),
             forwards: Mutex::new(HashMap::new()),
+            devtools: Mutex::new(HashMap::new()),
             previews: Default::default(),
             ext: std::sync::OnceLock::new(),
         });
@@ -605,6 +609,56 @@ impl ClientHub {
                 v.sort_by(|a, b| (&a.host_id, a.port).cmp(&(&b.host_id, b.port)));
                 json!(v)
             }
+            // {id, sessionId} -> {url}: opens a short-lived authenticated local proxy for CDP DevTools
+            "browser.devtools.open" => {
+                let id = id()?;
+                let sid = args["sessionId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("缺少 sessionId"))?
+                    .to_string();
+                let info = self.rpc(&id, yi_proto::methods::BROWSER_SESSION_DEVTOOLS, json!({ "sessionId": sid })).await?;
+                let port = info["port"]
+                    .as_u64()
+                    .filter(|p| (1..=65535).contains(p))
+                    .ok_or_else(|| anyhow!("调试端口无效"))? as u16;
+                let target_id = info["targetId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| anyhow!("缺少调试目标 ID"))?
+                    .to_string();
+                let me = Arc::downgrade(self);
+                let hid = id.clone();
+                let open: forward::Opener = Arc::new(move || {
+                    let me = me.clone();
+                    let hid = hid.clone();
+                    Box::pin(async move {
+                        let me = me.upgrade().ok_or_else(|| anyhow!("客户端已关闭"))?;
+                        me.open_port(&hid, port).await
+                    })
+                });
+                let proxy = DevToolsProxy::start(port, target_id, open).await?;
+                let url = proxy.url.clone();
+                let mut m = self.devtools.lock().unwrap();
+                m.retain(|_, p| !p.is_closed());
+                m.insert(format!("{id}/{sid}"), proxy);
+                json!({ "url": url })
+            }
+            // {id, sessionId} -> null: revokes any ephemeral DevTools proxy for this browser session
+            "browser.devtools.close" => {
+                let id = id()?;
+                let sid = args["sessionId"].as_str().map(str::trim).unwrap_or("");
+                let mut m = self.devtools.lock().unwrap();
+                if sid.is_empty() {
+                    let prefix = format!("{id}/");
+                    m.retain(|k, _| !k.starts_with(&prefix));
+                } else {
+                    m.remove(&format!("{id}/{sid}"));
+                }
+                Value::Null
+            }
             // {id, root} -> {token}: lets browser tabs preview web pages in this directory
             "preview.root" => {
                 let id = id()?;
@@ -900,6 +954,8 @@ impl ClientHub {
             *b = Bulk::default();
         }
         c.ssh.lock().unwrap().take();
+        let prefix = format!("{id}/");
+        self.devtools.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
         let child = c.child.lock().unwrap().take();
         if let Some(mut ch) = child {
             let _ = ch.start_kill();

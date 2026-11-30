@@ -972,6 +972,7 @@ mod tests {
                 temporary_branch: false,
                 attached: false,
             }),
+            browser: None,
         }
     }
 

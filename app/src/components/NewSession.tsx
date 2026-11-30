@@ -8,15 +8,18 @@ import { rpc } from '../transport';
 import { botCall, unmapHost } from '../bots';
 import { localHost } from './BotsSection';
 import { openAccountManager } from './AccountManagerModal';
-import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
+import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
+import { normalizeUrl } from './Browser';
+import { BROWSER_COLORS, BROWSER_PROFILES_UPDATED, openBrowserProfileModal, type BrowserColor } from './BrowserProfileModal';
 import { type Attached, FILE_MAX, IMAGE_TYPES, localPaths, readImage, refOf, uploadChunked } from './Composer';
 import { useDrives } from './FilesView';
 import { Icon, ToolBadge } from './Icon';
 import { openImage } from './Lightbox';
 import { ModelMenu } from './ModelPicker';
+import { NATIVE_WEB, nativeProfileClone, nativeProfileStorageId } from './NativeWeb';
 import { NewSessionStats } from './NewSessionStats';
 import { askText, openMenu, type MenuItem } from './Overlay';
 import { nextPerm, PermPicker } from './PermPicker';
@@ -325,8 +328,18 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [statsOpen, setStatsOpen] = useState(() =>
     isMobile() ? lsGet<boolean>('ns-stats-open-mobile', false) : lsGet<boolean>('ns-stats-open', true),
   );
+  // Web Browser session fields (no engine picker here: always defaults to Native WebView on creation)
+  const [browserProfiles, setBrowserProfiles] = useState<BrowserProfileView[]>([]);
+  const [browserChoice, setBrowserChoice] = useState<
+    { kind: 'new' } | { kind: 'share'; profileId: string } | { kind: 'clone'; profileId: string }
+  >({ kind: 'new' });
+  const [browserUrl, setBrowserUrl] = useState('');
+  const [browserName, setBrowserName] = useState('');
+  const [browserColor, setBrowserColor] = useState<BrowserColor>('blue');
+  const [browserPersist, setBrowserPersist] = useState(true);
   const ta = useRef<HTMLTextAreaElement>(null);
   const cmdInput = useRef<HTMLInputElement>(null);
+  const browserUrlInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
   const wtChipRef = useRef<HTMLButtonElement>(null);
@@ -343,16 +356,17 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const visibleTools = useMemo(() => selectableTools(tools, ctx), [tools, ctx]);
   const noUsableTool = !ns.resumeId && tools.length > 0 && visibleTools.length === 0;
   const toolReady = !!ns.resumeId || (tools.length > 0 && visibleTools.some((t) => t.kind === tool));
-  // Terminal and Files sessions don't talk to an AI tool: no UI choice, permission mode, model or first message
+  // Terminal, Files, and Web Browser sessions don't talk to an AI coding tool directly here
   const aiTool = !noUsableTool && isAiTool(tool);
   const isFilesMode = !noUsableTool && !bot && !ns.handoff && tool === 'files';
   const isShellMode = !noUsableTool && !bot && !ns.handoff && tool === 'shell';
-  const effectiveMode: SessionMode = isShellMode ? 'terminal' : isFilesMode ? 'structured' : bot ? 'structured' : mode;
+  const isBrowserMode = !noUsableTool && !bot && !ns.handoff && tool === 'browser';
+  const effectiveMode: SessionMode = isShellMode ? 'terminal' : isFilesMode || isBrowserMode ? 'structured' : bot ? 'structured' : mode;
   // Continue with another tool / Bot: require a selectable installed AI tool
   const handoffBlocked = !!ns.handoff && !toolReady;
   const botBlocked = !!bot && noUsableTool;
   // Continuing a history session keeps it as it was: no first message
-  const hasInput = !isFilesMode && !ns.resumeId;
+  const hasInput = !isFilesMode && !isBrowserMode && !ns.resumeId;
   const canAttach = hasInput && aiTool && !bot;
 
   // Fit the textarea to its wrapped content (up to 320 px for hand-off / Bot, 240 px otherwise)
@@ -487,13 +501,44 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   }, [ns.hostId, hostId, hosts, connectedHosts, bot]);
 
   useEffect(() => {
+    setBrowserChoice({ kind: 'new' });
+  }, [hostId]);
+
+  useEffect(() => {
+    if (!isBrowserMode || !hostId || !connected) {
+      setBrowserProfiles([]);
+      return;
+    }
+    let alive = true;
+    const loadProfiles = () => {
+      rpc<BrowserProfileView[]>(hostId, 'browser.profiles.list')
+        .then((list) => {
+          if (!alive) return;
+          setBrowserProfiles(list);
+          setBrowserChoice((cur) => (cur.kind !== 'new' && !list.some((p) => p.id === cur.profileId) ? { kind: 'new' } : cur));
+        })
+        .catch(() => alive && setBrowserProfiles([]));
+    };
+    loadProfiles();
+    const onUpdated = (e: Event) => {
+      const hid = (e as CustomEvent<{ hostId?: string }>).detail?.hostId;
+      if (!hid || hid === hostId) loadProfiles();
+    };
+    window.addEventListener(BROWSER_PROFILES_UPDATED, onUpdated);
+    return () => {
+      alive = false;
+      window.removeEventListener(BROWSER_PROFILES_UPDATED, onUpdated);
+    };
+  }, [isBrowserMode, hostId, connected]);
+
+  useEffect(() => {
     if (isMobile() || !connected) return;
     const active = document.activeElement;
-    if (active && active !== document.body && active !== ta.current && active !== cmdInput.current) return;
-    const el = ta.current ?? cmdInput.current;
+    if (active && active !== document.body && active !== ta.current && active !== cmdInput.current && active !== browserUrlInput.current) return;
+    const el = isBrowserMode ? browserUrlInput.current : (ta.current ?? cmdInput.current);
     el?.focus();
     el?.setSelectionRange(el.value.length, el.value.length);
-  }, [tool, hostId, connected]);
+  }, [tool, hostId, connected, isBrowserMode]);
 
   useBack(picking, () => setPicking(false));
 
@@ -513,7 +558,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   // Directory menu: directories used recently from this page, then those of this host's sessions (newest first)
   const dirs = useMemo(() => {
     const fromSessions = (hostSessions[hostId] ?? [])
-      .filter(isHostSession)
+      .filter((s) => isHostSession(s) && s.tool !== 'browser')
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map(sessionProjectDir);
     return [...new Set([...recentDirs(hostId), ...fromSessions])].slice(0, DIR_MENU_MAX);
@@ -627,6 +672,47 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
 
   const create = async () => {
     if (bot) return createBot(bot.src);
+    if (isBrowserMode) {
+      if (busy || !toolReady || !connected) return;
+      setBusy(true);
+      try {
+        const cleanUrl = browserUrl.trim() ? normalizeUrl(browserUrl.trim()) : undefined;
+        const created = await rpc<SessionInfo>(hostId, 'session.create', {
+          tool: 'browser',
+          cwd: '',
+          mode: 'structured',
+          browserUrl: cleanUrl,
+          browserPersist,
+          ...(browserChoice.kind === 'share'
+            ? { browserProfileId: browserChoice.profileId }
+            : browserChoice.kind === 'clone'
+              ? {
+                  browserCloneFrom: browserChoice.profileId,
+                  browserProfileName: browserName.trim() || undefined,
+                  browserColor,
+                }
+              : {
+                  browserProfileName: browserName.trim() || undefined,
+                  browserColor,
+                }),
+        });
+        if (browserChoice.kind === 'clone' && NATIVE_WEB && created.browser?.profileId) {
+          const isLocal = host?.config.kind === 'local';
+          await nativeProfileClone(
+            nativeProfileStorageId(hostId, isLocal, browserChoice.profileId),
+            nativeProfileStorageId(hostId, isLocal, created.browser.profileId),
+          ).catch(errorToast);
+        }
+        lsSet(LAST_HOST_KEY, hostId);
+        lsSet('last-tool', tool);
+        replaceView({ kind: 'session', hostId, sessionId: created.id });
+      } catch (e) {
+        errorToast(e);
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
     if (busy || !cwd.trim() || handoffBlocked || !toolReady || !connected) return;
     setBusy(true);
     const chat = aiTool && effectiveMode === 'structured';
@@ -731,11 +817,13 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     ? tx('resumeSession')
     : ns.handoff
       ? tx('continueInAnotherTool')
-      : isShellMode
-        ? tx('titleShell')
-        : isFilesMode
-          ? tx('titleFiles')
-          : tx('whatShouldItDo');
+      : isBrowserMode
+        ? tx('titleBrowser')
+        : isShellMode
+          ? tx('titleShell')
+          : isFilesMode
+            ? tx('titleFiles')
+            : tx('whatShouldItDo');
   const anyHostConnecting = hosts.some((h) => h.status.status === 'connecting');
   const waitingForHost = !connected && (!hostsLoaded || transport === 'connecting' || anyHostConnecting);
   const noConnectedHosts = !connected && hostsLoaded && transport === 'open' && connectedHosts.length === 0 && !anyHostConnecting;
@@ -765,7 +853,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       : isFilesMode || isShellMode
         ? tx('open')
         : tx('create');
-  const canGo = !busy && !!cwd.trim() && !handoffBlocked && !botBlocked && toolReady && connected && (!bot || (aiTool && !!text.trim()));
+  const canGo = !busy && (isBrowserMode || !!cwd.trim()) && !handoffBlocked && !botBlocked && toolReady && connected && (!bot || (aiTool && !!text.trim()));
+  const selectedBrowserProf = browserChoice.kind === 'new' ? undefined : browserProfiles.find((p) => p.id === browserChoice.profileId);
+  const browserChipLabel =
+    browserChoice.kind === 'share'
+      ? tx('shareContainerChip', { name: selectedBrowserProf?.name ?? '' })
+      : browserChoice.kind === 'clone'
+        ? tx('cloneContainerChip', { name: selectedBrowserProf?.name ?? '' })
+        : tx('newEmptyContainer');
   const showStats = !bot && !ns.resumeId && !ns.handoff && aiTool && connectedHosts.length > 0;
   const toggleStats = () => {
     const next = !statsOpen;
@@ -816,6 +911,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             </span>
             {!hostLocked && <Icon name="down" size={11} />}
           </button>
+          {!isBrowserMode && (
           <button
             type="button"
             className="ns-chip"
@@ -841,6 +937,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             <span className="truncate">{baseName(shortPath(cwd, home))}</span>
             <Icon name="down" size={11} />
           </button>
+          )}
           {wtChipView.visible && (
             <>
               <button
@@ -951,13 +1048,135 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               <Icon name="down" size={11} />
             </button>
           )}
+          {isBrowserMode && (
+            <button
+              type="button"
+              className="ns-chip"
+              disabled={!hostId || !connected}
+              title={tx('containerChipTip')}
+              onClick={(e) =>
+                menuUnder(e, [
+                  {
+                    label: tx('newEmptyContainer'),
+                    icon: 'plus',
+                    active: browserChoice.kind === 'new',
+                    run: () => setBrowserChoice({ kind: 'new' }),
+                  },
+                  ...(browserProfiles.length > 0 ? (['-'] as const) : []),
+                  ...browserProfiles.map((p) => ({
+                    label: tx('shareContainerItem', { name: p.name }),
+                    icon: 'layers',
+                    hint: p.sessionCount > 0 ? tx('containerSessionsHint', { count: p.sessionCount }) : undefined,
+                    active: browserChoice.kind === 'share' && browserChoice.profileId === p.id,
+                    run: () => setBrowserChoice({ kind: 'share', profileId: p.id }),
+                  })),
+                  ...(browserProfiles.length > 0 ? (['-'] as const) : []),
+                  ...browserProfiles.map((p) => ({
+                    label: tx('cloneContainerItem', { name: p.name }),
+                    icon: 'copy',
+                    active: browserChoice.kind === 'clone' && browserChoice.profileId === p.id,
+                    run: () => {
+                      setBrowserChoice({ kind: 'clone', profileId: p.id });
+                      if (!browserName.trim()) setBrowserName(tx('clonedNameDefault', { name: p.name }));
+                      setBrowserColor((BROWSER_COLORS.includes(p.color as BrowserColor) ? p.color : 'blue') as BrowserColor);
+                    },
+                  })),
+                  '-',
+                  {
+                    label: tx('manageContainers'),
+                    icon: 'settings',
+                    run: () => openBrowserProfileModal(hostId),
+                  },
+                ])
+              }
+            >
+              <Icon name="layers" size={14} />
+              <span className="truncate">{browserChipLabel}</span>
+              <Icon name="down" size={11} />
+            </button>
+          )}
           {isFilesMode && (
             <button type="button" className="btn primary ns-open" disabled={!canGo} onClick={create}>
               {goLabel}
             </button>
           )}
         </div>
-        {isFilesMode ? null : isShellMode ? (
+        {isFilesMode ? null : isBrowserMode ? (
+          <div className="composer ns-composer ns-browser-card">
+            <div className="ns-browser-row">
+              <Icon name="globe" size={15} />
+              <input
+                ref={browserUrlInput}
+                className="ns-browser-url"
+                value={browserUrl}
+                placeholder={tx('browserUrlPlaceholder')}
+                disabled={!connected || busy}
+                onChange={(e) => setBrowserUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void create();
+                  }
+                }}
+              />
+            </div>
+            {browserChoice.kind !== 'share' ? (
+              <div className="ns-browser-meta">
+                <input
+                  className="ns-browser-name"
+                  value={browserName}
+                  placeholder={tx('browserContainerNamePlaceholder')}
+                  disabled={!connected || busy}
+                  onChange={(e) => setBrowserName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                      e.preventDefault();
+                      void create();
+                    }
+                  }}
+                />
+                <div className="ns-color-dots" role="radiogroup" aria-label={tx('browserContainerColor')}>
+                  {BROWSER_COLORS.map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      className={`ns-color-dot bs-bg-${c} ${browserColor === c ? 'active' : ''}`}
+                      title={c}
+                      aria-checked={browserColor === c}
+                      onClick={() => setBrowserColor(c)}
+                    />
+                  ))}
+                </div>
+              </div>
+            ) : (
+              selectedBrowserProf && (
+                <div className="ns-browser-shared-info muted small">
+                  <span className={`bs-dot bs-bg-${selectedBrowserProf.color || 'blue'}`} />
+                  <span>{tx('sharingContainerSummary', { name: selectedBrowserProf.name, count: selectedBrowserProf.sessionCount })}</span>
+                </div>
+              )
+            )}
+            <div className="ns-browser-foot">
+              {browserChoice.kind !== 'share' ? (
+                <label className="ns-browser-persist">
+                  <input
+                    type="checkbox"
+                    checked={browserPersist}
+                    disabled={busy}
+                    onChange={(e) => setBrowserPersist(e.target.checked)}
+                  />
+                  <span>{tx('browserPersistLabel')}</span>
+                </label>
+              ) : (
+                <span />
+              )}
+              <button type="button" className="btn primary ns-open" disabled={!canGo} onClick={() => void create()}>
+                {busy && <span className="spinner mini" />}
+                {busy ? tx('creating') : tx('openBrowser')}
+              </button>
+            </div>
+          </div>
+        ) : isShellMode ? (
           // A command is one line: a prompt, the command and an Open button
           <div className="composer ns-composer ns-shell">
             <span className="ns-prompt mono" aria-hidden="true">

@@ -99,6 +99,11 @@ const paths: Record<string, string> = {
   panelBottom: 'M4 5h16v14H4zM4 14h16',
   calendar: 'M4 6h16v14H4zM4 10h16M8 3v4M16 3v4',
   heatmap: 'M4 4h4v4H4zM10 4h4v4h-4zM16 4h4v4h-4zM4 10h4v4H4zM10 10h4v4h-4zM16 10h4v4h-4zM4 16h4v4H4zM10 16h4v4h-4zM16 16h4v4h-4z',
+  cookie: 'M12 2a10 10 0 1 0 10 10 4 4 0 0 1-5-5 4 4 0 0 1-5-5M8.5 8.5h.01M10 15h.01M15.5 14.5h.01M8 12h.01',
+  layers: 'M12 3l9 4.5-9 4.5-9-4.5zM3 12l9 4.5 9-4.5M3 16.5l9 4.5 9-4.5',
+  swap: 'M7 7h13M16 3l4 4-4 4M17 17H4M8 13l-4 4 4 4',
+  star: 'M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.3l-5.9 3.2 1.2-6.5-4.8-4.6 6.6-.9z',
+  code: 'M16 18l6-6-6-6M8 6l-6 6 6 6',
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof paths | string; size?: number }) {
@@ -153,12 +158,14 @@ const TOOL_NAMES: Record<string, string> = {
   antigravity: 'Antigravity',
   shell: '终端',
   files: '文件',
+  browser: 'Web 浏览器',
 };
 
 function toolTitle(tool: string) {
   const en = typeof document !== 'undefined' && document.documentElement.lang === 'en';
   if (tool === 'shell' && en) return 'Terminal';
   if (tool === 'files' && en) return 'Files';
+  if (tool === 'browser' && en) return 'Web Browser';
   return TOOL_NAMES[tool] ?? tool;
 }
 
@@ -236,6 +243,14 @@ function toolLogo(tool: string, gid: string) {
         <>
           <path d={TILE} fill="#3b82f6" />
           <path d="M5.5 8h4.5l1.5 1.5h7v8h-13z" fill="none" stroke="#fff" strokeWidth="1.8" strokeLinejoin="round" />
+        </>
+      );
+    case 'browser':
+      return (
+        <>
+          <path d={TILE} fill="#0ea5e9" />
+          <circle cx="12" cy="12" r="6.6" fill="none" stroke="#fff" strokeWidth="1.7" />
+          <path d="M5.5 12h13M12 5.4c2 2 2.9 4.3 2.9 6.6S14 16.6 12 18.6M12 5.4c-2 2-2.9 4.3-2.9 6.6S10 16.6 12 18.6" fill="none" stroke="#fff" strokeWidth="1.5" strokeLinecap="round" />
         </>
       );
     default:

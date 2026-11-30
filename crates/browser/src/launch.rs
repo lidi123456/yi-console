@@ -345,6 +345,7 @@ mod tests {
         let o = LaunchOptions { viewport: (800, 600), ..LaunchOptions::new("chrome".into(), "/p".into(), true) };
         let a = build_args(&o);
         assert!(a.contains(&"--remote-debugging-port=0".to_string()));
+        assert!(!a.iter().any(|x| x.starts_with("--remote-allow-origins")));
         assert!(a.contains(&"--headless=new".to_string()));
         assert!(!a.iter().any(|x| x.starts_with("--force-device-scale")));
         let sharp = build_args(&LaunchOptions { hi_dpi: true, ..o.clone() });

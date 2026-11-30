@@ -460,7 +460,7 @@ export function Composer({
 
   const clearSlash = () => replaceTrigger('');
 
-  const canSideChat = info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && !info.sideChat;
+  const canSideChat = info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && info.tool !== 'browser' && !info.sideChat;
   const hostSessions = useStore((s) => s.sessions[hostId]);
   const sideChats = useMemo(
     () => (hostSessions ? hostSessions.filter((x) => x.parentId === info.id && x.sideChat) : []),
@@ -808,7 +808,7 @@ export function Composer({
   ) => {
     const curSnap = getComposerSnapshot(from);
     const curInfo = sessionInfo(hId, sid) ?? fallbackInfo;
-    const canSide = curInfo.mode === 'structured' && curInfo.tool !== 'shell' && curInfo.tool !== 'files' && !curInfo.sideChat;
+    const canSide = curInfo.mode === 'structured' && curInfo.tool !== 'shell' && curInfo.tool !== 'files' && curInfo.tool !== 'browser' && !curInfo.sideChat;
     const trimmed = curSnap.text.trim();
     const curImgs = curSnap.imgs;
     let curRefs = curSnap.refs;

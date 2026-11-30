@@ -1,7 +1,7 @@
 //! SQLite persistence: session metadata, event log, usage records, queued messages.
 
 use anyhow::Result;
-use yi_proto::{Event, EventBody, ModelConfigOption, SessionInfo, Usage, UserMessageSummary};
+use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ModelConfigOption, SessionInfo, Usage, UserMessageSummary};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
@@ -73,7 +73,25 @@ impl Store {
                  granted_at INTEGER NOT NULL,
                  PRIMARY KEY (caller, target)
              );
-             CREATE INDEX IF NOT EXISTS session_read_grants_target ON session_read_grants(target);",
+             CREATE INDEX IF NOT EXISTS session_read_grants_target ON session_read_grants(target);
+             CREATE TABLE IF NOT EXISTS browser_profiles (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 color TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS browser_bookmarks (
+                 id TEXT PRIMARY KEY,
+                 kind TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 url TEXT NOT NULL,
+                 parent_id TEXT,
+                 position INTEGER NOT NULL DEFAULT 0,
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_parent_pos ON browser_bookmarks(parent_id, position, created_at);",
         )?;
         Ok(Store {
             conn: Mutex::new(conn),
@@ -171,6 +189,138 @@ impl Store {
             "DELETE FROM session_read_grants WHERE caller = ?1 OR target = ?1",
             params![id],
         )?;
+        Ok(())
+    }
+
+    pub fn list_browser_profiles(&self) -> Result<Vec<BrowserProfile>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, name, color, created_at, updated_at FROM browser_profiles ORDER BY updated_at DESC, created_at DESC",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(BrowserProfile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                color: r.get(2)?,
+                created_at: r.get(3)?,
+                updated_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_browser_profile(&self, id: &str) -> Result<Option<BrowserProfile>> {
+        let row = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, name, color, created_at, updated_at FROM browser_profiles WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(BrowserProfile {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        color: r.get(2)?,
+                        created_at: r.get(3)?,
+                        updated_at: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_browser_profile(&self, p: &BrowserProfile) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO browser_profiles(id, name, color, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               color = excluded.color,
+               updated_at = excluded.updated_at",
+            params![p.id, p.name, p.color, p.created_at, p.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_browser_profile(&self, id: &str) -> Result<()> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM browser_profiles WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn list_browser_bookmarks(&self) -> Result<Vec<BrowserBookmark>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, kind, title, url, parent_id, position, created_at, updated_at
+             FROM browser_bookmarks
+             ORDER BY position ASC, created_at ASC",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok(BrowserBookmark {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                title: r.get(2)?,
+                url: r.get(3)?,
+                parent_id: r.get(4)?,
+                position: r.get(5)?,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    pub fn get_browser_bookmark(&self, id: &str) -> Result<Option<BrowserBookmark>> {
+        let row = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, kind, title, url, parent_id, position, created_at, updated_at FROM browser_bookmarks WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(BrowserBookmark {
+                        id: r.get(0)?,
+                        kind: r.get(1)?,
+                        title: r.get(2)?,
+                        url: r.get(3)?,
+                        parent_id: r.get(4)?,
+                        position: r.get(5)?,
+                        created_at: r.get(6)?,
+                        updated_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn save_browser_bookmark(&self, b: &BrowserBookmark) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO browser_bookmarks(id, kind, title, url, parent_id, position, created_at, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+               kind = excluded.kind,
+               title = excluded.title,
+               url = excluded.url,
+               parent_id = excluded.parent_id,
+               position = excluded.position,
+               updated_at = excluded.updated_at",
+            params![b.id, b.kind, b.title, b.url, b.parent_id, b.position, b.created_at, b.updated_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_browser_bookmark(&self, id: &str) -> Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute("DELETE FROM browser_bookmarks WHERE parent_id = ?1", params![id])?;
+        tx.execute("DELETE FROM browser_bookmarks WHERE id = ?1", params![id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -665,6 +815,7 @@ mod tests {
             queue_paused: None,
             restart_interrupted: false,
             background_tasks: vec![],
+            browser: None,
         }
     }
 
@@ -961,5 +1112,75 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.repaired_updated_at("mid-switch", 500, 3000).unwrap(), None);
+    }
+
+    #[test]
+    fn browser_profiles_crud() {
+        let s = Store::open_memory().unwrap();
+        assert!(s.list_browser_profiles().unwrap().is_empty());
+        let p = BrowserProfile {
+            id: "bp-a".into(),
+            name: "测试账号 A".into(),
+            color: "blue".into(),
+            created_at: 100,
+            updated_at: 100,
+        };
+        s.save_browser_profile(&p).unwrap();
+        assert_eq!(s.get_browser_profile("bp-a").unwrap(), Some(p.clone()));
+        let p2 = BrowserProfile { name: "生产".into(), color: "orange".into(), updated_at: 200, ..p };
+        s.save_browser_profile(&p2).unwrap();
+        let list = s.list_browser_profiles().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "生产");
+        s.delete_browser_profile("bp-a").unwrap();
+        assert!(s.get_browser_profile("bp-a").unwrap().is_none());
+    }
+
+    #[test]
+    fn browser_bookmarks_crud() {
+        let s = Store::open_memory().unwrap();
+        assert!(s.list_browser_bookmarks().unwrap().is_empty());
+        let folder = BrowserBookmark {
+            id: "f-1".into(),
+            kind: "folder".into(),
+            title: "常用工具".into(),
+            url: String::new(),
+            parent_id: None,
+            position: 0,
+            created_at: 100,
+            updated_at: 100,
+        };
+        let child = BrowserBookmark {
+            id: "b-1".into(),
+            kind: "bookmark".into(),
+            title: "Docs".into(),
+            url: "https://example.com".into(),
+            parent_id: Some("f-1".into()),
+            position: 0,
+            created_at: 101,
+            updated_at: 101,
+        };
+        let root_bm = BrowserBookmark {
+            id: "b-2".into(),
+            kind: "bookmark".into(),
+            title: "GitHub".into(),
+            url: "https://github.com".into(),
+            parent_id: None,
+            position: 1,
+            created_at: 102,
+            updated_at: 102,
+        };
+        s.save_browser_bookmark(&folder).unwrap();
+        s.save_browser_bookmark(&child).unwrap();
+        s.save_browser_bookmark(&root_bm).unwrap();
+        assert_eq!(s.list_browser_bookmarks().unwrap().len(), 3);
+        let edited = BrowserBookmark { title: "GitHub Enterprise".into(), updated_at: 200, ..root_bm };
+        s.save_browser_bookmark(&edited).unwrap();
+        assert_eq!(s.get_browser_bookmark("b-2").unwrap().unwrap().title, "GitHub Enterprise");
+        // Deleting a folder removes child bookmarks too
+        s.delete_browser_bookmark("f-1").unwrap();
+        let left = s.list_browser_bookmarks().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "b-2");
     }
 }

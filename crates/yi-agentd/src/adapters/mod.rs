@@ -214,8 +214,8 @@ pub fn start(spec: StartSpec, em: Emitter, rx: mpsc::UnboundedReceiver<AdapterCm
         (SessionMode::Structured, ToolKind::Cursor | ToolKind::Kiro | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Antigravity) => {
             tokio::spawn(acp::run(spec, em, rx));
         }
-        // Files sessions have no process; Hub::launch never gets here
-        (SessionMode::Structured, ToolKind::Files) => {}
+        // Files and Browser sessions have no coding-tool process; Hub::launch never gets here
+        (SessionMode::Structured, ToolKind::Files | ToolKind::Browser) => {}
     }
 }
 

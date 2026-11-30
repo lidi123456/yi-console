@@ -650,6 +650,7 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         checkpoints: vec![],
         review: None,
         worktree: None,
+        browser: None,
     };
     let rt = new_rt(info);
     let (tx, rx) = mpsc::unbounded_channel();
@@ -2427,6 +2428,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         queue_paused: None,
         restart_interrupted: false,
         background_tasks: vec![],
+        browser: None,
     };
 
     // 1) Polluted exited session with prior turn
@@ -4096,4 +4098,109 @@ async fn auto_resume_max_hits_setting_and_account_switch_reset() {
     let switched = ahub.switch_session_account("s-acc", &acc_b.id, Some("manual"), false).unwrap();
     assert!(switched.auto_resume_paused.is_none());
     assert_eq!(switched.limit_hits, 0);
+}
+
+#[tokio::test]
+async fn browser_session_container_lifecycle_and_copilot_sharing() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_chrome = dir.path().join(if cfg!(windows) { "chrome.exe" } else { "chrome" });
+    std::fs::write(&fake_chrome, b"").unwrap();
+    let mut settings = DaemonSettings::default();
+    settings.browser.executable_path = Some(fake_chrome.to_string_lossy().into_owned());
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+
+    // 1. Creating a Browser session always defaults to Native engine and creates a persistent container
+    let s1 = hub
+        .create(CreateParams {
+            tool: "browser".into(),
+            cwd: String::new(),
+            browser_profile_name: Some("测试账号 A".into()),
+            browser_color: Some("blue".into()),
+            browser_url: Some("https://admin.example.com".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(s1.tool, ToolKind::Browser);
+    assert_eq!(s1.status, SessionStatus::Idle);
+    let m1 = s1.browser.as_ref().expect("browser meta");
+    assert_eq!(m1.engine, BrowserEngine::Native);
+    assert_eq!(m1.profile_name, "测试账号 A");
+    assert_eq!(m1.color, "blue");
+    assert_eq!(m1.tabs.len(), 1);
+    assert_eq!(m1.tabs[0].url, "https://admin.example.com");
+
+    // 2. Copilot side chat is refused while Browser session is in Native mode
+    let err = hub
+        .create(CreateParams {
+            tool: "claude".into(),
+            cwd: dir.path().display().to_string(),
+            parent_id: Some(s1.id.clone()),
+            side_chat: true,
+            browser_use: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(err.to_string().contains("主机 Chrome (CDP)"), "{err}");
+
+    // 3. Switch to CDP mode, create Copilot side chat sharing the container Slot
+    let s1_cdp = hub
+        .update_browser_session(&s1.id, &json!({ "engine": "cdp" }))
+        .await
+        .unwrap();
+    assert_eq!(s1_cdp.browser.as_ref().unwrap().engine, BrowserEngine::Cdp);
+    assert!(hub.browsers.enabled(&s1.id));
+
+    let copilot = hub
+        .create(CreateParams {
+            tool: "claude".into(),
+            cwd: dir.path().display().to_string(),
+            parent_id: Some(s1.id.clone()),
+            side_chat: true,
+            browser_use: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(copilot.browser_use);
+    assert!(hub.browsers.enabled(&copilot.id));
+    let digest = hub.side_context_digest(&s1.id);
+    assert!(digest.contains("测试账号 A"), "{digest}");
+    assert!(digest.contains("https://admin.example.com"), "{digest}");
+
+    // 4. Switching back to Native disables CDP slot & copilot browser_use without deleting the container
+    let s1_native = hub
+        .update_browser_session(&s1.id, &json!({ "engine": "native" }))
+        .await
+        .unwrap();
+    assert_eq!(s1_native.browser.as_ref().unwrap().engine, BrowserEngine::Native);
+    assert!(!hub.browsers.enabled(&s1.id));
+    assert!(!hub.browsers.enabled(&copilot.id));
+    assert!(!hub.info(&copilot.id).unwrap().browser_use);
+
+    // 5. Profile metadata update syncs to referencing sessions; deleting session with delete_profile=false keeps profile
+    let updated_prof = hub
+        .update_browser_profile(&m1.profile_id, &json!({ "name": "生产环境", "color": "orange" }))
+        .unwrap();
+    assert_eq!(updated_prof.profile.name, "生产环境");
+    assert_eq!(hub.info(&s1.id).unwrap().browser.unwrap().profile_name, "生产环境");
+
+    // Clone & share checks
+    let s2 = hub
+        .create(CreateParams {
+            tool: "browser".into(),
+            cwd: dir.path().display().to_string(),
+            browser_clone_from: Some(m1.profile_id.clone()),
+            browser_profile_name: Some("克隆账号".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let p2_id = s2.browser.as_ref().unwrap().profile_id.clone();
+    assert_ne!(p2_id, m1.profile_id);
+
+    hub.delete_with_opts(&s1.id, false).unwrap();
+    assert!(hub.store.get_browser_profile(&m1.profile_id).unwrap().is_some());
+    hub.delete_browser_profile(&m1.profile_id, false).await.unwrap();
+    assert!(hub.store.get_browser_profile(&m1.profile_id).unwrap().is_none());
+
+    hub.delete_with_opts(&s2.id, true).unwrap();
+    assert!(hub.store.get_browser_profile(&p2_id).unwrap().is_none());
 }

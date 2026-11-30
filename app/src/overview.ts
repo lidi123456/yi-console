@@ -106,7 +106,7 @@ export const ERROR_FRESH_MS = 24 * 3600 * 1000;
 /** The session waits for the user: an approval or question, a turn cut off by a restart, paused auto-continue, or a recent error.
  *  Drives the overview's first column and the count on the sidebar's Overview entry. */
 export function needsAttention(s: SessionInfo, now = Date.now()): boolean {
-  if (s.tool === 'files') return false;
+  if (s.tool === 'files' || s.tool === 'browser') return false;
   if (s.pendingPermissions > 0 || s.status === 'waiting-permission' || s.restartInterrupted || s.autoResumePaused) return true;
   return s.status === 'error' && now - (s.lastProcessErrorAt ?? s.updatedAt) < ERROR_FRESH_MS;
 }
@@ -127,7 +127,7 @@ export function isOverviewSession(sessions: readonly SessionInfo[] | undefined, 
 
 /** Active sidebar status for a side chat (running, waiting for approval/question/restart/paused-resume, fresh error, or auto-resume) */
 export function sideActiveStatus(s: SessionInfo, now = Date.now()): SideActiveKind | null {
-  if (s.tool === 'files') return null;
+  if (s.tool === 'files' || s.tool === 'browser') return null;
   if (s.pendingPermissions > 0 || s.status === 'waiting-permission' || s.restartInterrupted || s.autoResumePaused) return 'attn';
   if (s.status === 'running' || s.status === 'starting') return 'busy';
   if (s.status === 'error' && now - (s.lastProcessErrorAt ?? s.updatedAt) < ERROR_FRESH_MS) return 'err';

@@ -14,7 +14,7 @@ fn binary_names(kind: ToolKind) -> &'static [&'static str] {
         ToolKind::Qoder => &["qodercli"],
         ToolKind::Codebuddy => &["codebuddy", "cbc"],
         ToolKind::Antigravity => &["agy"],
-        ToolKind::Shell | ToolKind::Files => &[],
+        ToolKind::Shell | ToolKind::Files | ToolKind::Browser => &[],
     }
 }
 
@@ -277,8 +277,8 @@ pub fn resolve(kind: ToolKind, settings: &DaemonSettings) -> Option<PathBuf> {
     if kind == ToolKind::Shell {
         return Some(PathBuf::from(default_shell()));
     }
-    // Files sessions run nothing; report a placeholder so the tool shows as available
-    if kind == ToolKind::Files {
+    // Files and Browser sessions have no coding-tool executable; report a placeholder so the tool shows as available
+    if matches!(kind, ToolKind::Files | ToolKind::Browser) {
         return Some(PathBuf::new());
     }
     binary_names(kind).iter().find_map(|n| which(n))
@@ -318,7 +318,7 @@ pub fn detect(settings: &DaemonSettings) -> Vec<ToolInfo> {
                 available: path.is_some(),
                 path: path.filter(|_| kind.has_process()).map(|p| p.display().to_string()),
                 version,
-                structured: !matches!(kind, ToolKind::Shell | ToolKind::Files),
+                structured: !matches!(kind, ToolKind::Shell | ToolKind::Files | ToolKind::Browser),
                 oauth_isolation: match kind {
                     ToolKind::Claude | ToolKind::Codex => yi_proto::AccountIsolation::Isolated,
                     _ => yi_proto::AccountIsolation::HostActive,

@@ -73,5 +73,21 @@
   "connectingHost": "Connecting to host…",
   "noConnectedHost": "No connected host",
   "noConnectedHostHint": "No host is connected yet. Add or connect a host first.",
-  "manageHosts": "Manage Hosts"
+  "manageHosts": "Manage Hosts",
+  "titleBrowser": "Open Isolated Web Browser",
+  "shareContainerChip": "Share · {{name}}",
+  "cloneContainerChip": "Clone · {{name}}",
+  "newEmptyContainer": "New Empty Container",
+  "containerChipTip": "Start a new isolated container, share an existing container's cookies, or clone one",
+  "shareContainerItem": "Share: {{name}}",
+  "containerSessionsHint": "{{count}} session(s)",
+  "cloneContainerItem": "Clone from: {{name}}",
+  "clonedNameDefault": "{{name}} (Copy)",
+  "manageContainers": "Manage Containers…",
+  "browserUrlPlaceholder": "Initial URL (optional, e.g. https://github.com)",
+  "browserContainerNamePlaceholder": "Container name (optional)",
+  "browserContainerColor": "Container color",
+  "sharingContainerSummary": "Shares cookies and logins from \"{{name}}\" ({{count}} active session(s))",
+  "browserPersistLabel": "Keep container cookies & cache after deleting this session",
+  "openBrowser": "Open Browser"
 }

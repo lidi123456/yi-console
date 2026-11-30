@@ -80,5 +80,9 @@
   "readAccessStillInherited": "This session's own grant is revoked, but its main session also granted access, so it can still read it. Revoke it in the main session to remove access.",
   "openSideChat": "Open Side Chat",
   "openParentSession": "Open Main Session",
-  "deleteSideChat": "Delete Side Chat"
+  "deleteSideChat": "Delete Side Chat",
+  "deleteBrowserWithContainer": "Saved cookies and cached data in container \"{{name}}\" will also be deleted.",
+  "deleteBrowserKeepContainer": "Only removes the session record; container \"{{name}}\" keeps its saved cookies and logins.",
+  "manageBrowserContainers": "Manage Browser Containers…",
+  "deleteSessionAndContainer": "Delete Session & Container Data…"
 }

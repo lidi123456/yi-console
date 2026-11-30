@@ -33,6 +33,7 @@ export function permModes(tool: ToolKind, mode: SessionMode) {
     antigravity: ['default', 'acceptEdits', 'auto', 'plan', 'bypass'],
     shell: [],
     files: [],
+    browser: [],
   };
   return getPermModesList().filter((m) => ids[tool].includes(m[0]));
 }

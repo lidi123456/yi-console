@@ -80,5 +80,9 @@
   "readAccessStillInherited": "已撤销这个会话自己的授权，但主会话也授权过这个会话，所以仍然可以读取。要完全撤销，请在主会话里撤销。",
   "openSideChat": "打开旁路",
   "openParentSession": "打开主会话",
-  "deleteSideChat": "删除旁路对话"
+  "deleteSideChat": "删除旁路对话",
+  "deleteBrowserWithContainer": "将同时清除容器「{{name}}」保存的 Cookie 与缓存数据。",
+  "deleteBrowserKeepContainer": "只移除此会话记录，容器「{{name}}」的 Cookie 与登录态会保留供后续复用。",
+  "manageBrowserContainers": "管理浏览器容器…",
+  "deleteSessionAndContainer": "删除会话并清除容器数据…"
 }

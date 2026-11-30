@@ -1,0 +1,198 @@
+import { useState } from 'react';
+import { getT, useLang } from '../i18n';
+import { sideChatTitle, sideChatTools } from '../sideChat';
+import { errorToast, useStore } from '../store';
+import { rpc } from '../transport';
+import { TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
+import { Icon, ToolBadge } from './Icon';
+import { NATIVE_WEB } from './NativeWeb';
+import { openMenu } from './Overlay';
+import { SideChatPane } from './SideChatTab';
+
+const t = getT('browserSession');
+
+export function BrowserCopilotDrawer({
+  hostId,
+  sessionId,
+  info,
+  effectiveEngine,
+  connected,
+  switching,
+  selectedSideId,
+  onSelectSide,
+  onSwitchToCdp,
+}: {
+  hostId: string;
+  sessionId: string;
+  info: SessionInfo;
+  effectiveEngine: 'native' | 'cdp';
+  connected: boolean;
+  switching: boolean;
+  selectedSideId: string | null;
+  onSelectSide: (id: string | null) => void;
+  onSwitchToCdp: () => Promise<void>;
+}) {
+  useLang();
+  const sessions = useStore((s) => s.sessions[hostId]);
+  const [creating, setCreating] = useState(false);
+
+  const copilotChats = (sessions ?? [])
+    .filter((s) => s.parentId === sessionId && s.sideChat)
+    .sort((a, b) => a.createdAt - b.createdAt);
+  const active = copilotChats.find((s) => s.id === selectedSideId) ?? copilotChats[copilotChats.length - 1] ?? null;
+  const availableTools = sideChatTools(hostId);
+
+  const createCopilot = async (tool: ToolKind) => {
+    if (creating || !connected) return;
+    setCreating(true);
+    try {
+      const idx = copilotChats.length + 1;
+      const created = await rpc<SessionInfo>(hostId, 'session.create', {
+        tool,
+        mode: 'structured',
+        cwd: info.cwd,
+        parentId: sessionId,
+        sideChat: true,
+        browserUse: true,
+        permissionMode: 'default',
+        title: t('copilotDefaultTitle', { n: idx }),
+      });
+      onSelectSide(created.id);
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  if (effectiveEngine === 'native') {
+    return (
+      <div className="bs-copilot-upgrade">
+        <div className="bs-copilot-upgrade-ico">
+          <Icon name="sparkles" size={24} />
+        </div>
+        <div className="bs-copilot-upgrade-title">{t('copilotNeedsCdpTitle')}</div>
+        <p className="muted small">{t('copilotNeedsCdpDesc')}</p>
+        {NATIVE_WEB ? (
+          <button
+            type="button"
+            className="btn primary"
+            disabled={switching || !connected}
+            onClick={() => void onSwitchToCdp()}
+          >
+            {switching && <span className="spinner mini" />}
+            <Icon name="swap" size={14} />
+            <span>{switching ? t('switchingEngine') : t('migrateAndSwitchToCdp')}</span>
+          </button>
+        ) : (
+          <div className="muted small">{t('remoteCdpOnlyHint')}</div>
+        )}
+      </div>
+    );
+  }
+
+  if (!availableTools.length && copilotChats.length === 0) {
+    return (
+      <div className="bs-copilot-upgrade">
+        <Icon name="bot" size={24} />
+        <div className="bs-copilot-upgrade-title">{t('copilotNoAiToolTitle')}</div>
+        <p className="muted small">{t('copilotNoAiToolDesc')}</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="bs-copilot-drawer">
+      <div className="bs-copilot-bar">
+        {copilotChats.length > 0 ? (
+          <button
+            type="button"
+            className="bs-copilot-picker"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              openMenu(
+                { clientX: r.left, clientY: r.bottom + 4 },
+                copilotChats.map((c) => ({
+                  label: sideChatTitle(c),
+                  tool: c.tool,
+                  active: c.id === active?.id,
+                  run: () => onSelectSide(c.id),
+                })),
+              );
+            }}
+          >
+            {active && <ToolBadge tool={active.tool} size={14} />}
+            <span className="truncate">{active ? sideChatTitle(active) : t('copilotSelect')}</span>
+            <Icon name="down" size={11} />
+          </button>
+        ) : (
+          <span className="bs-copilot-bar-title">
+            <Icon name="sparkles" size={14} />
+            <span>{t('copilotTitle')}</span>
+          </span>
+        )}
+        <span className="grow" />
+        {availableTools.length > 0 && (
+          <button
+            type="button"
+            className="btn small"
+            disabled={!connected || creating}
+            onClick={(e) => {
+              if (availableTools.length === 1) {
+                void createCopilot(availableTools[0]);
+                return;
+              }
+              const r = e.currentTarget.getBoundingClientRect();
+              openMenu(
+                { clientX: r.right - 180, clientY: r.bottom + 4 },
+                availableTools.map((tk) => ({
+                  label: TOOL_LABEL[tk],
+                  tool: tk,
+                  run: () => void createCopilot(tk),
+                })),
+              );
+            }}
+          >
+            <Icon name="plus" size={12} />
+            <span>{t('newCopilotChat')}</span>
+          </button>
+        )}
+      </div>
+
+      {active ? (
+        <div className="bs-copilot-pane">
+          <SideChatPane
+            key={active.id}
+            hostId={hostId}
+            parentSessionId={sessionId}
+            sideSessionId={active.id}
+            hideBringBack
+            onDeleted={() => onSelectSide(null)}
+          />
+        </div>
+      ) : (
+        <div className="bs-copilot-upgrade">
+          <div className="bs-copilot-upgrade-ico">
+            <Icon name="sparkles" size={24} />
+          </div>
+          <div className="bs-copilot-upgrade-title">{t('copilotReadyTitle')}</div>
+          <p className="muted small">{t('copilotReadyDesc')}</p>
+          <div className="bs-copilot-tool-btns">
+            {availableTools.map((tk) => (
+              <button
+                key={tk}
+                type="button"
+                className="btn primary small"
+                disabled={!connected || creating}
+                onClick={() => void createCopilot(tk)}
+              >
+                <ToolBadge tool={tk} size={14} />
+                <span>{TOOL_LABEL[tk]}</span>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

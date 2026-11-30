@@ -75,12 +75,12 @@ function useInView(ref: React.RefObject<HTMLElement | null>) {
 
 const isConnected = (h: HostEntry) => h.status.status === 'connected';
 const aiTools = (h?: HostEntry): ToolKind[] =>
-  h?.status.hello?.tools.filter((x) => x.available && x.kind !== 'shell' && x.kind !== 'files').map((x) => x.kind) ?? [];
+  h?.status.hello?.tools.filter((x) => x.available && x.kind !== 'shell' && x.kind !== 'files' && x.kind !== 'browser').map((x) => x.kind) ?? [];
 
 /** Directories for the quick start menu: used recently from the new session page, then those of the host's sessions */
 function dirList(hostId: string, sessions: Record<string, SessionInfo[]>) {
   const fromSessions = (sessions[hostId] ?? [])
-    .filter(isHostSession)
+    .filter((s) => isHostSession(s) && s.tool !== 'browser')
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .map(sessionProjectDir);
   return [...new Set([...recentDirs(hostId), ...fromSessions])].slice(0, DIR_MENU_MAX);
@@ -646,6 +646,7 @@ export function ProjectPanel({
   const projects = useMemo(() => {
     const by = new Map<string, Project>();
     for (const x of items) {
+      if (x.s.tool === 'browser') continue;
       const dir = sessionProjectDir(x.s);
       const key = projKey(x.hostId, dir);
       let p = by.get(key);

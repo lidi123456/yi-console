@@ -616,8 +616,18 @@ pub struct Browser {
     _tree: Box<dyn std::any::Any + Send + Sync>,
     pub options: LaunchOptions,
     pub version: String,
+    pub debug_port: u16,
     /// Tool calls are serialized per browser
     pub(crate) op: tokio::sync::Mutex<()>,
+}
+
+fn parse_ws_port(ws_url: &str) -> u16 {
+    ws_url
+        .strip_prefix("ws://127.0.0.1:")
+        .or_else(|| ws_url.strip_prefix("ws://localhost:"))
+        .and_then(|rest| rest.split('/').next())
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(0)
 }
 
 impl Browser {
@@ -670,6 +680,7 @@ impl Browser {
         inner.cdp.call(None, "Browser.setDownloadBehavior", downloads).await?;
         inner.cdp.call(None, "Target.setDiscoverTargets", json!({"discover": true})).await?;
         crate::view::spawn_caster(Arc::downgrade(&inner));
+        let debug_port = parse_ws_port(&spawned.ws_url);
         let b = Browser {
             inner,
             child: tokio::sync::Mutex::new(Some(spawned.child)),
@@ -677,11 +688,20 @@ impl Browser {
             _tree: tree,
             options,
             version: v["product"].as_str().unwrap_or("").to_string(),
+            debug_port,
             op: tokio::sync::Mutex::new(()),
         };
         // The first about:blank tab
         b.wait_until(Duration::from_secs(10), |st| st.current_tab().is_some()).await.map_err(|_| anyhow!("浏览器没有打开标签页"))?;
         Ok(b)
+    }
+
+    pub fn devtools_target(&self) -> Option<(u16, String)> {
+        if self.debug_port == 0 {
+            return None;
+        }
+        let target_id = self.state().current_tab().map(|t| t.target_id.clone())?;
+        Some((self.debug_port, target_id))
     }
 
     pub fn alive(&self) -> bool {

@@ -267,7 +267,7 @@ export function FilePanel({
   const rawHostSessions = useStore((st) => st.sessions[hostId]);
   const hostSessions = useMemo(() => rawHostSessions ?? [], [rawHostSessions]);
   const sessInfo = useMemo(() => hostSessions.find((x) => x.id === sessionId), [hostSessions, sessionId]);
-  const canSideChat = !standalone && !!sessInfo && sessInfo.mode === 'structured' && sessInfo.tool !== 'shell' && sessInfo.tool !== 'files' && !sessInfo.sideChat;
+  const canSideChat = !standalone && !!sessInfo && sessInfo.mode === 'structured' && sessInfo.tool !== 'shell' && sessInfo.tool !== 'files' && sessInfo.tool !== 'browser' && !sessInfo.sideChat;
   const [bwOpen, setBwOpen] = useState(false);
   const bwBtnRef = useRef<HTMLButtonElement>(null);
   const [commitOpen, setCommitOpen] = useState(false);

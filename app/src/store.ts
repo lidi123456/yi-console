@@ -854,6 +854,18 @@ export function isChildSessionVisible(hostId: string, childSessionId: string): b
   return (visibleChildSessions.get(skey(hostId, childSessionId)) ?? 0) > 0;
 }
 
+export const OPEN_BROWSER_COPILOT = 'yi-console:open-browser-copilot';
+
+export function openBrowserCopilot(hostId: string, sessionId: string, sideSessionId: string) {
+  const k = skey(hostId, sessionId);
+  lsSet(`bs-drawer-${k}`, 'copilot');
+  lsSet(`bs-copilot-${k}`, sideSessionId);
+  setTimeout(
+    () => window.dispatchEvent(new CustomEvent(OPEN_BROWSER_COPILOT, { detail: { hostId, sessionId, sideSessionId } })),
+    0,
+  );
+}
+
 /** Resolve a hidden child session (side chat, review tab, bottom terminal) to its parent session + embedded panel opener */
 function resolveChildSession(
   hostId: string,
@@ -864,17 +876,24 @@ function resolveChildSession(
   const parentId = info?.parentId ?? hint?.parentId;
   if (!parentId) return { view: { kind: 'session', hostId, sessionId } };
   const hostList = state.sessions[hostId];
-  if (hostList && !hostList.some((x) => x.id === parentId)) {
+  const parentInfo = hostList?.find((x) => x.id === parentId);
+  if (hostList && !parentInfo) {
     return { view: { kind: 'session', hostId, sessionId } };
   }
   const isSide = info ? !!(info.sideChat || info.review) : !!hint?.sideChat;
   if (isSide) {
+    if (parentInfo?.tool === 'browser' && !info?.review) {
+      return {
+        view: { kind: 'session', hostId, sessionId: parentId },
+        openPanel: () => openBrowserCopilot(hostId, parentId, sessionId),
+      };
+    }
     return {
       view: { kind: 'session', hostId, sessionId: parentId },
       openPanel: () => openFileInPanel(hostId, parentId, `side:${sessionId}`),
     };
   }
-  if ((info && info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files') || (!info && hint?.parentId)) {
+  if ((info && info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && info.tool !== 'browser') || (!info && hint?.parentId)) {
     return {
       view: { kind: 'session', hostId, sessionId: parentId },
       openPanel: () => openFileInPanel(hostId, parentId, `review:${sessionId}`),

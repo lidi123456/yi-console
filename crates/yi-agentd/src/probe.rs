@@ -1237,6 +1237,7 @@ async fn run_with_env(
         ToolKind::Antigravity => acp(tool, settings, penv, false).await,
         ToolKind::Shell => bail!("终端没有模型和额度"),
         ToolKind::Files => bail!("文件会话没有模型和额度"),
+        ToolKind::Browser => bail!("浏览器会话没有模型和额度"),
     }
 }
 

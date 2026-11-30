@@ -13,13 +13,13 @@ use anyhow::{anyhow, bail, Result};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
-use yi_browser::{Browser, CastConfig, Hooks, LaunchOptions};
-use yi_proto::{BrowserSettings, DaemonSettings, EventBody, ImageRef, ToolKind};
+use yi_browser::{Browser, CastConfig, Hooks, LaunchOptions, RawCookie};
+use yi_proto::{BrowserCookie, BrowserDownload, BrowserSettings, DaemonSettings, EventBody, ImageRef, ToolKind};
 
 pub const SERVER: &str = "yi_browser";
 /// A headless browser nobody used for this long is closed; the next call starts a new one
@@ -62,8 +62,14 @@ pub struct ViewFrame {
 struct Slot {
     /// Fixed when the grant is made, so closing deletes the directory the browser actually used
     profile: PathBuf,
-    /// The shared profile that keeps logins: never deleted
+    /// The shared or container profile that keeps logins: never deleted on stop/idle
     persistent: bool,
+    /// Persistent container profile id when owned by a `ToolKind::Browser` session
+    profile_id: Option<String>,
+    /// Serializes Chrome start/close and on-disk clear_data per container profile id
+    profile_lock: Option<Arc<AsyncMutex<()>>>,
+    /// Owner session id for shared Ask AI side-chat grants
+    owner_sid: Option<String>,
     downloads: PathBuf,
     browser: AsyncMutex<Option<Arc<Browser>>>,
     /// The running browser, readable without waiting for a launch
@@ -84,10 +90,20 @@ struct Slot {
 }
 
 impl Slot {
-    fn new(profile: PathBuf, persistent: bool, downloads: PathBuf) -> Self {
+    fn with_meta(
+        profile: PathBuf,
+        persistent: bool,
+        profile_id: Option<String>,
+        profile_lock: Option<Arc<AsyncMutex<()>>>,
+        owner_sid: Option<String>,
+        downloads: PathBuf,
+    ) -> Self {
         Slot {
             profile,
             persistent,
+            profile_id,
+            profile_lock,
+            owner_sid,
             downloads,
             browser: AsyncMutex::new(None),
             live: Mutex::new(None),
@@ -133,12 +149,26 @@ struct Grant {
     /// Boundary nonce, random per grant (agent-browser: per process)
     nonce: String,
     slot: Arc<Slot>,
+    /// True when this grant is an AI Copilot side chat borrowing a parent Browser session's live Slot
+    shared: bool,
 }
 
 pub struct Browsers {
     grants: Mutex<HashMap<String, Grant>>,
+    profile_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     /// Per-session counter bumped on pause/stop, aborting that session's in-flight call
     cancel: watch::Sender<HashMap<String, u64>>,
+}
+
+impl Browsers {
+    fn profile_lock(&self, profile_id: &str) -> Arc<AsyncMutex<()>> {
+        self.profile_locks
+            .lock()
+            .unwrap()
+            .entry(profile_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
 }
 
 impl Default for Browsers {
@@ -159,8 +189,226 @@ fn persistent_dir() -> PathBuf {
     crate::paths::base_dir().join("browser").join("profiles").join("persistent")
 }
 
+pub fn is_safe_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub fn container_dir(profile_id: &str) -> PathBuf {
+    crate::paths::base_dir().join("browser").join("containers").join(profile_id)
+}
+
+pub fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(path) else { return 0 };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
+        } else if ft.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
+        }
+    }
+    total
+}
+
+fn should_skip_clone_entry(name: &str) -> bool {
+    matches!(
+        name,
+        "Cache"
+            | "Code Cache"
+            | "GPUCache"
+            | "GrShaderCache"
+            | "GraphiteDawnCache"
+            | "ShaderCache"
+            | "Crashpad"
+            | "CacheStorage"
+            | "DevToolsActivePort"
+            | "lockfile"
+            | "LOCK"
+    ) || name.starts_with("Singleton")
+}
+
+fn copy_dir_filtered(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let Ok(entry) = entry else { continue };
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if should_skip_clone_entry(&name_str) {
+            continue;
+        }
+        let s = entry.path();
+        let d = dst.join(&name);
+        if ft.is_dir() {
+            let _ = copy_dir_filtered(&s, &d);
+        } else if ft.is_file() {
+            // Best-effort copy: ignore transient/locked browser lock files if source Chrome is running
+            let _ = std::fs::copy(&s, &d);
+        }
+    }
+    Ok(())
+}
+
+pub fn clone_container_dir(src_id: &str, dst_id: &str) -> Result<()> {
+    if !is_safe_profile_id(src_id) || !is_safe_profile_id(dst_id) {
+        bail!("容器 ID 无效");
+    }
+    let src = container_dir(src_id);
+    if !src.exists() {
+        return Ok(());
+    }
+    copy_dir_filtered(&src, &container_dir(dst_id))
+}
+
+pub fn remove_container_dir(profile_id: &str) {
+    if !is_safe_profile_id(profile_id) {
+        return;
+    }
+    let dir = container_dir(profile_id);
+    for _ in 0..10 {
+        if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    remove_container_downloads_dir(profile_id);
+}
+
+fn remove_dir_retry(dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn remove_file_retry(file: &Path) -> Result<()> {
+    match std::fs::remove_file(file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn clear_disk_cache(profile: &std::path::Path) -> Result<()> {
+    for rel in [
+        "Default/Cache",
+        "Default/Code Cache",
+        "Default/GPUCache",
+        "Default/Service Worker/CacheStorage",
+        "GrShaderCache",
+        "GraphiteDawnCache",
+        "ShaderCache",
+    ] {
+        remove_dir_retry(&profile.join(rel))?;
+    }
+    Ok(())
+}
+
+const COOKIE_SEED_FILE: &str = ".yi-cookie-seed.json";
+
+fn write_cookie_seed(profile_dir: &std::path::Path, cookies: &[BrowserCookie]) -> Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(profile_dir)?;
+    let bytes = serde_json::to_vec(cookies)?;
+    let path = profile_dir.join(COOKIE_SEED_FILE);
+    #[cfg(unix)]
+    let mut f = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?
+    };
+    #[cfg(not(unix))]
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&path)?;
+    f.write_all(&bytes)?;
+    Ok(())
+}
+
+fn clear_disk_cookies(profile: &std::path::Path) -> Result<()> {
+    for rel in [
+        "Default/Network/Cookies",
+        "Default/Network/Cookies-journal",
+        "Default/Cookies",
+        "Default/Cookies-journal",
+        COOKIE_SEED_FILE,
+    ] {
+        remove_file_retry(&profile.join(rel))?;
+    }
+    Ok(())
+}
+
 fn downloads_dir(sid: &str) -> PathBuf {
     crate::paths::base_dir().join("browser").join("downloads").join(sid)
+}
+
+pub fn container_downloads_dir(profile_id: &str) -> PathBuf {
+    crate::paths::base_dir()
+        .join("browser")
+        .join("downloads")
+        .join("profiles")
+        .join(profile_id)
+}
+
+pub fn remove_container_downloads_dir(profile_id: &str) {
+    if !is_safe_profile_id(profile_id) {
+        return;
+    }
+    let dir = container_downloads_dir(profile_id);
+    for _ in 0..8 {
+        if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+pub fn remove_downloads_dir(sid: &str) {
+    if !crate::hub::is_safe_ticket_sid(sid) {
+        return;
+    }
+    let dir = downloads_dir(sid);
+    for _ in 0..8 {
+        if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn is_safe_download_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && name.len() <= 255
+        && !name.contains(['/', '\\', '\0'])
+}
+
+fn meta_mtime_ms(m: &std::fs::Metadata) -> i64 {
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Settings that change how a browser is launched: a change closes running browsers so the next call uses them
@@ -181,7 +429,11 @@ pub fn find(settings: &DaemonSettings) -> Option<PathBuf> {
 impl Browsers {
     pub fn new() -> Self {
         let (cancel, _) = watch::channel(HashMap::new());
-        Self { grants: Mutex::new(HashMap::new()), cancel }
+        Self {
+            grants: Mutex::new(HashMap::new()),
+            profile_locks: Mutex::new(HashMap::new()),
+            cancel,
+        }
     }
 
     pub fn status(&self, sid: Option<&str>, settings: &DaemonSettings) -> Value {
@@ -229,11 +481,18 @@ impl Browsers {
         // Logins survive only without an allowlist: pages saved in the profile could run before the guard is in
         let persistent = settings.browser.persistent_profile && clean_domains(&settings.browser.allowed_domains).is_empty();
         let mut grants = self.grants.lock().unwrap();
-        if persistent && grants.iter().any(|(k, g)| k != sid && g.slot.persistent) {
+        if persistent && grants.iter().any(|(k, g)| k != sid && g.slot.persistent && g.slot.profile_id.is_none()) {
             bail!(PROFILE_BUSY);
         }
-        let slot = Arc::new(Slot::new(if persistent { persistent_dir() } else { profile_dir(sid) }, persistent, downloads_dir(sid)));
-        let old = grants.insert(sid.to_string(), Grant { ticket, paused: false, proxy: None, nonce, slot: slot.clone() });
+        let slot = Arc::new(Slot::with_meta(
+            if persistent { persistent_dir() } else { profile_dir(sid) },
+            persistent,
+            None,
+            None,
+            Some(sid.to_string()),
+            downloads_dir(sid),
+        ));
+        let old = grants.insert(sid.to_string(), Grant { ticket, paused: false, proxy: None, nonce, slot: slot.clone(), shared: false });
         drop(grants);
         self.bump(sid);
         match old {
@@ -247,34 +506,229 @@ impl Browsers {
         Ok(())
     }
 
+    /// Configure a persistent container-backed slot owned by a `ToolKind::Browser` session (idempotent for same profile).
+    pub fn configure_container(&self, sid: &str, profile_id: &str, settings: &DaemonSettings) -> Result<()> {
+        if !crate::hub::is_safe_ticket_sid(sid) {
+            bail!("会话 ID 无效");
+        }
+        if !is_safe_profile_id(profile_id) {
+            bail!("容器 ID 无效");
+        }
+        if find(settings).is_none() {
+            bail!(MISSING);
+        }
+        let mut grants = self.grants.lock().unwrap();
+        if grants.iter().any(|(k, g)| k != sid && !g.shared && g.slot.profile_id.as_deref() == Some(profile_id)) {
+            bail!("该容器正在另一个 Chrome (CDP) 浏览器会话中使用，请先关闭或切换那个会话");
+        }
+        if let Some(cur) = grants.get(sid) {
+            if !cur.shared && cur.slot.profile_id.as_deref() == Some(profile_id) && !cur.slot.closed.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+        }
+        let path = ticket_path(sid);
+        let ticket = uuid::Uuid::new_v4().to_string();
+        write_ticket_file(&path, &ticket)?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let plock = self.profile_lock(profile_id);
+        let slot = Arc::new(Slot::with_meta(
+            container_dir(profile_id),
+            true,
+            Some(profile_id.to_string()),
+            Some(plock),
+            Some(sid.to_string()),
+            container_downloads_dir(profile_id),
+        ));
+        let old = grants.insert(
+            sid.to_string(),
+            Grant { ticket, paused: false, proxy: None, nonce, slot, shared: false },
+        );
+        drop(grants);
+        self.bump(sid);
+        if let Some(g) = old {
+            if !g.shared {
+                close_slot(g.slot, false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Share an existing container browser Slot with a child Ask AI side chat (`shared = true`).
+    /// Idempotent when `side_sid` is already bound to the same live owner slot (preserves ticket & pause state).
+    pub fn configure_shared(&self, side_sid: &str, parent_sid: &str, settings: &DaemonSettings) -> Result<()> {
+        if !crate::hub::is_safe_ticket_sid(side_sid) {
+            bail!("会话 ID 无效");
+        }
+        if find(settings).is_none() {
+            bail!(MISSING);
+        }
+        let path = ticket_path(side_sid);
+        let parent_slot = {
+            let grants = self.grants.lock().unwrap();
+            let ps = grants
+                .get(parent_sid)
+                .filter(|g| !g.slot.closed.load(Ordering::SeqCst))
+                .map(|g| g.slot.clone())
+                .ok_or_else(|| anyhow!("浏览器容器尚未启动"))?;
+            if let Some(cur) = grants.get(side_sid) {
+                if cur.shared && Arc::ptr_eq(&cur.slot, &ps) && path.is_file() {
+                    return Ok(());
+                }
+            }
+            ps
+        };
+        let ticket = uuid::Uuid::new_v4().to_string();
+        write_ticket_file(&path, &ticket)?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let old = {
+            let mut grants = self.grants.lock().unwrap();
+            grants.insert(
+                side_sid.to_string(),
+                Grant { ticket, paused: false, proxy: None, nonce, slot: parent_slot, shared: true },
+            )
+        };
+        self.bump(side_sid);
+        if let Some(g) = old {
+            if !g.shared {
+                close_slot(g.slot, false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Close a `ToolKind::Browser` container slot cleanly (waiting for Chrome to flush cookies to disk), without deleting the container dir.
+    pub async fn close_container_slot(&self, sid: &str) {
+        let (slot, shared_sids) = {
+            let mut grants = self.grants.lock().unwrap();
+            let shared_sids: Vec<String> = grants
+                .iter()
+                .filter_map(|(k, g)| (g.shared && g.slot.owner_sid.as_deref() == Some(sid)).then(|| k.clone()))
+                .collect();
+            for s in &shared_sids {
+                grants.remove(s);
+                if crate::hub::is_safe_ticket_sid(s) {
+                    let _ = std::fs::remove_file(ticket_path(s));
+                }
+            }
+            let own = grants.remove(sid);
+            if crate::hub::is_safe_ticket_sid(sid) {
+                let _ = std::fs::remove_file(ticket_path(sid));
+            }
+            (own.filter(|g| !g.shared).map(|g| g.slot), shared_sids)
+        };
+        self.bump(sid);
+        for s in shared_sids {
+            self.bump(&s);
+        }
+        if let Some(slot) = slot {
+            slot.closed.store(true, Ordering::SeqCst);
+            let _pguard = match slot.profile_lock.as_ref() {
+                Some(l) => Some(l.lock().await),
+                None => None,
+            };
+            let b = slot.browser.lock().await.take();
+            slot.live.lock().unwrap().take();
+            if let Some(b) = b {
+                b.close().await;
+            }
+            slot.tick();
+        }
+    }
+
+    pub async fn close_profile_slots(&self, profile_id: &str) {
+        let owners: Vec<String> = self
+            .grants
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(k, g)| (!g.shared && g.slot.profile_id.as_deref() == Some(profile_id)).then(|| k.clone()))
+            .collect();
+        for sid in owners {
+            self.close_container_slot(&sid).await;
+        }
+    }
+
+    /// Snapshot live cookies from a running source Chrome CDP container into the cloned destination seed file.
+    pub async fn snapshot_live_cookies_to_clone(&self, src_profile_id: &str, dst_profile_id: &str) {
+        if !is_safe_profile_id(src_profile_id) || !is_safe_profile_id(dst_profile_id) {
+            return;
+        }
+        let browser = {
+            let grants = self.grants.lock().unwrap();
+            grants
+                .values()
+                .find(|g| !g.shared && g.slot.profile_id.as_deref() == Some(src_profile_id))
+                .and_then(|g| g.slot.live.lock().unwrap().clone())
+        };
+        let Some(browser) = browser else { return };
+        if let Ok(list) = browser.cookies_list_raw(None, true).await {
+            let proto_list: Vec<BrowserCookie> = list.into_iter().map(proto_cookie).collect();
+            if !proto_list.is_empty() {
+                let _ = write_cookie_seed(&container_dir(dst_profile_id), &proto_list);
+            }
+        }
+    }
+
     pub fn release_proxy(&self, sid: &str) {
         if let Some(g) = self.grants.lock().unwrap().get_mut(sid) {
             g.proxy = None;
         }
     }
 
-    /// stop / pause / resume. Stopping closes the browser and deletes its profile
+    /// stop / pause / resume. Stopping closes the browser and deletes its profile (unless `persistent` or `shared`)
     pub fn change(&self, sid: &str, action: &str) -> Result<()> {
         let mut grants = self.grants.lock().unwrap();
         match action {
             "stop" | "disable" => {
                 let Some(g) = grants.remove(sid) else { return Ok(()) };
-                drop(grants);
                 if crate::hub::is_safe_ticket_sid(sid) {
                     let _ = std::fs::remove_file(ticket_path(sid));
                 }
+                if g.shared {
+                    drop(grants);
+                    self.bump(sid);
+                    return Ok(());
+                }
+                let shared_sids: Vec<String> = grants
+                    .iter()
+                    .filter_map(|(k, sg)| (sg.shared && sg.slot.owner_sid.as_deref() == Some(sid)).then(|| k.clone()))
+                    .collect();
+                for s in &shared_sids {
+                    grants.remove(s);
+                    if crate::hub::is_safe_ticket_sid(s) {
+                        let _ = std::fs::remove_file(ticket_path(s));
+                    }
+                }
+                drop(grants);
                 self.bump(sid);
+                for s in shared_sids {
+                    self.bump(&s);
+                }
                 g.slot.closed.store(true, Ordering::SeqCst);
                 g.slot.tick();
                 close_slot(g.slot, true);
             }
             "pause" | "resume" => {
-                let g = grants.get_mut(sid).ok_or_else(|| anyhow!("当前会话未开启浏览器"))?;
-                g.paused = action == "pause";
-                let slot = g.slot.clone();
+                let paused = action == "pause";
+                let slot = {
+                    let g = grants.get_mut(sid).ok_or_else(|| anyhow!("当前会话未开启浏览器"))?;
+                    g.paused = paused;
+                    (g.shared, g.slot.clone())
+                };
+                let mut bumped = vec![sid.to_string()];
+                if !slot.0 {
+                    for (k, sg) in grants.iter_mut() {
+                        if sg.shared && sg.slot.owner_sid.as_deref() == Some(sid) {
+                            sg.paused = paused;
+                            bumped.push(k.clone());
+                        }
+                    }
+                }
                 drop(grants);
-                self.bump(sid);
-                slot.tick();
+                for k in bumped {
+                    self.bump(&k);
+                }
+                slot.1.tick();
             }
             _ => bail!("未知的浏览器控制命令"),
         }
@@ -308,7 +762,7 @@ impl Browsers {
         Some(json!({"command": std::env::current_exe().ok()?.to_string_lossy(), "args": proxy_args(std::env::var_os("YI_CONSOLE_HOME"), sid, &ticket_path(sid))}))
     }
 
-    fn check(&self, sid: &str, ticket: &str, active: bool) -> Result<(Arc<Slot>, String)> {
+    fn check(&self, sid: &str, ticket: &str, active: bool) -> Result<(Arc<Slot>, String, bool)> {
         let grants = self.grants.lock().unwrap();
         let g = grants.get(sid).ok_or_else(|| anyhow!("浏览器已关闭，请由用户重新开启"))?;
         if g.ticket != ticket {
@@ -317,7 +771,7 @@ impl Browsers {
         if active && g.paused {
             bail!("浏览器操作已暂停，用户发下一条消息后恢复");
         }
-        Ok((g.slot.clone(), g.nonce.clone()))
+        Ok((g.slot.clone(), g.nonce.clone(), g.shared))
     }
 
     pub async fn proxy_call(&self, hub: &crate::hub::Hub, sid: &str, ticket: &str, packet: Value, pid: Option<u32>) -> Result<Value> {
@@ -356,6 +810,29 @@ impl Browsers {
         }
     }
 
+    fn upload_roots_for_grant(
+        shared: bool,
+        info_cwd: &str,
+        sid: &str,
+        downloads: &std::path::Path,
+    ) -> yi_browser::UploadRoots {
+        if shared {
+            // Ask AI side chats share a live browser container and must never default to reading/uploading the user's home tree.
+            yi_browser::UploadRoots {
+                cwd: Some(downloads.to_path_buf()),
+                roots: vec![
+                    downloads.to_path_buf(),
+                    crate::paths::base_dir().join("uploads").join(sid),
+                ],
+            }
+        } else {
+            yi_browser::UploadRoots {
+                cwd: Some(crate::paths::expand(info_cwd)),
+                roots: vec![crate::paths::expand(info_cwd), downloads.to_path_buf()],
+            }
+        }
+    }
+
     async fn tool_call(&self, hub: &crate::hub::Hub, sid: &str, ticket: &str, params: &Value) -> Result<Value> {
         let tool = params["name"].as_str().ok_or_else(|| anyhow!("缺少工具名称"))?.to_string();
         if !yi_browser::tool_names().any(|t| t == tool) {
@@ -377,8 +854,8 @@ impl Browsers {
         if settings.browser.denied_actions.iter().any(|d| d.trim() == category) {
             return Ok(tool_error(&format!("这台主机的设置禁止浏览器执行 {category} 类操作")));
         }
-        let (slot, nonce) = self.check(sid, ticket, true)?;
-        let uploads = yi_browser::UploadRoots { cwd: Some(crate::paths::expand(&info.cwd)), roots: vec![crate::paths::expand(&info.cwd), slot.downloads.clone()] };
+        let (slot, nonce, shared) = self.check(sid, ticket, true)?;
+        let uploads = Self::upload_roots_for_grant(shared, &info.cwd, sid, &slot.downloads);
         let label = label(&tool, &args);
         let id = uuid::Uuid::new_v4().to_string();
         let event = |status: &str, ms: u64, url: String, images: Vec<ImageRef>| EventBody::BrowserUse {
@@ -457,22 +934,396 @@ impl Browsers {
         Ok(())
     }
 
-    /// Navigation from the live view's address bar and buttons: open (url) / back / forward / reload / tab (id)
+    /// Navigation from the live view's address bar and buttons: open (url) / back / forward / reload / tab (id) / new / close / syncTabs
     pub async fn navigate(&self, sid: &str, action: &str, p: &Value, settings: &DaemonSettings) -> Result<()> {
         let slot = self.slot(sid)?;
         let (b, _) = ensure(&slot, settings).await?;
+        let has_shared = self
+            .grants
+            .lock()
+            .unwrap()
+            .values()
+            .any(|g| g.shared && g.slot.owner_sid.as_deref() == Some(sid));
+        match action {
+            "syncTabs" => {
+                let cur_tabs = b.tab_list();
+                let is_fresh = cur_tabs.len() <= 1
+                    && cur_tabs
+                        .first()
+                        .is_none_or(|t| t.1.is_empty() || t.1 == "about:blank");
+                if is_fresh {
+                    let tabs = p["tabs"].as_array().cloned().unwrap_or_default();
+                    let active_id = p["activeTab"].as_str().unwrap_or("");
+                    let mut opened_any = false;
+                    let mut active_cdp_id = None;
+                    for item in &tabs {
+                        let url = item["url"].as_str().unwrap_or("").trim();
+                        if !(url.starts_with("http://") || url.starts_with("https://")) {
+                            continue;
+                        }
+                        let r = if !opened_any {
+                            opened_any = true;
+                            b.call("browser_open", &json!({"url": url})).await
+                        } else {
+                            b.call("browser_tabs", &json!({"action": "new", "url": url})).await
+                        };
+                        if r.is_ok() && item["id"].as_str() == Some(active_id) {
+                            active_cdp_id = b.tab_list().into_iter().find(|t| t.3).map(|t| t.0);
+                        }
+                    }
+                    if let Some(tid) = active_cdp_id {
+                        let _ = b.call("browser_tabs", &json!({"action": "select", "tab": tid})).await;
+                    }
+                }
+                *slot.last_used.lock().unwrap() = Some(Instant::now());
+                slot.tick();
+                return Ok(());
+            }
+            "new" => {
+                let url = p["url"].as_str().unwrap_or("").trim();
+                let args = if url.is_empty() {
+                    json!({"action": "new"})
+                } else {
+                    json!({"action": "new", "url": url})
+                };
+                let r = b.call("browser_tabs", &args).await;
+                *slot.last_used.lock().unwrap() = Some(Instant::now());
+                r?;
+                slot.tick();
+                if has_shared {
+                    *slot.note.lock().unwrap() = Some(format!("用户新建并切换到了标签页 {}：先 browser_snapshot 再继续", b.current_url()));
+                }
+                return Ok(());
+            }
+            "close" => {
+                let tab = p["tab"].as_str().unwrap_or("");
+                let r = b.call("browser_tabs", &json!({"action": "close", "tab": tab})).await;
+                *slot.last_used.lock().unwrap() = Some(Instant::now());
+                r?;
+                slot.tick();
+                return Ok(());
+            }
+            _ => {}
+        }
         let (tool, args) = match action {
             "open" => ("browser_open", json!({"url": p["url"].as_str().unwrap_or("")})),
             "back" | "forward" | "reload" => ("browser_open", json!({"action": action})),
-            "tab" => ("browser_tabs", json!({"action": "select", "tab": p["tab"].as_str().unwrap_or("")})),
+            "tab" | "select" => ("browser_tabs", json!({"action": "select", "tab": p["tab"].as_str().unwrap_or("")})),
             _ => bail!("未知的浏览器控制命令"),
         };
         // Through the tool lock: a person's navigation waits for the AI's current step instead of racing it
         let r = b.call(tool, &args).await;
         *slot.last_used.lock().unwrap() = Some(Instant::now());
         r?;
-        *slot.note.lock().unwrap() = Some(format!("用户在 AI 浏览器里打开了 {}，页面和原来的 ref 可能已经变化：先 browser_snapshot 再继续", b.current_url()));
+        if slot.profile_id.is_none() || has_shared {
+            *slot.note.lock().unwrap() = Some(format!("用户在 AI 浏览器里打开了 {}，页面和原来的 ref 可能已经变化：先 browser_snapshot 再继续", b.current_url()));
+        }
+        slot.tick();
         Ok(())
+    }
+
+    /// Cookie inspection and mutation for a `ToolKind::Browser` CDP session.
+    pub async fn session_cookies(&self, sid: &str, p: &Value, settings: &DaemonSettings) -> Result<Value> {
+        let slot = self.slot(sid)?;
+        let (b, _) = ensure(&slot, settings).await?;
+        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        let action = p["action"].as_str().unwrap_or("list");
+        match action {
+            "list" => {
+                let all = p["all"].as_bool().unwrap_or(true);
+                let url = p["url"].as_str();
+                let list: Vec<BrowserCookie> = b
+                    .cookies_list_raw(url, all)
+                    .await?
+                    .into_iter()
+                    .map(proto_cookie)
+                    .collect();
+                Ok(json!({ "cookies": list }))
+            }
+            "set" => {
+                let c: BrowserCookie = serde_json::from_value(p["cookie"].clone())?;
+                b.cookie_set_raw(&raw_cookie(c), p["url"].as_str()).await?;
+                Ok(json!({ "ok": true }))
+            }
+            "import" => {
+                let list: Vec<BrowserCookie> = serde_json::from_value(p["cookies"].clone())?;
+                let raw: Vec<RawCookie> = list.into_iter().map(raw_cookie).collect();
+                let (imported, skipped) = b.cookies_import_raw(&raw).await?;
+                Ok(json!({ "imported": imported, "skipped": skipped }))
+            }
+            "delete" => {
+                let name = p["name"].as_str().unwrap_or("");
+                let domain = p["domain"].as_str();
+                let path = p["path"].as_str();
+                let url = p["url"].as_str();
+                let partition_key = p.get("partitionKey").filter(|v| !v.is_null());
+                b.cookie_delete_raw(name, domain, path, url, partition_key).await?;
+                Ok(json!({ "ok": true }))
+            }
+            "clear" => {
+                b.clear_data_raw(true, false).await?;
+                Ok(json!({ "ok": true }))
+            }
+            _ => bail!("未知的 Cookie 操作: {action}"),
+        }
+    }
+
+    /// Clear cookies and/or cache for a persistent container (serialized per container id across live and disk state).
+    pub async fn session_clear_data(
+        &self,
+        _sid: &str,
+        profile_id: &str,
+        cookies: bool,
+        cache: bool,
+    ) -> Result<()> {
+        if !is_safe_profile_id(profile_id) {
+            bail!("容器 ID 无效");
+        }
+        let plock = self.profile_lock(profile_id);
+        let _pguard = plock.lock().await;
+
+        let owner_slot = {
+            let grants = self.grants.lock().unwrap();
+            grants
+                .values()
+                .find(|g| {
+                    !g.shared
+                        && !g.slot.closed.load(Ordering::SeqCst)
+                        && g.slot.profile_id.as_deref() == Some(profile_id)
+                })
+                .map(|g| g.slot.clone())
+        };
+        if let Some(slot) = owner_slot {
+            let live_browser = {
+                let bguard = slot.browser.lock().await;
+                bguard.as_ref().filter(|b| b.alive()).cloned()
+            };
+            if let Some(b) = live_browser {
+                b.clear_data_raw(cookies, cache).await?;
+                return Ok(());
+            }
+        }
+        let dir = container_dir(profile_id);
+        if dir.exists() {
+            if cache {
+                clear_disk_cache(&dir)?;
+            }
+            if cookies {
+                clear_disk_cookies(&dir)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// List, delete, or clear per-container downloaded files on disk and in live CDP state.
+    pub async fn session_downloads(&self, sid: &str, profile_id: Option<&str>, p: &Value) -> Result<Value> {
+        if !crate::hub::is_safe_ticket_sid(sid) {
+            bail!("会话 ID 无效");
+        }
+        let dir = match profile_id {
+            Some(pid) => {
+                if !is_safe_profile_id(pid) {
+                    bail!("容器 ID 无效");
+                }
+                container_downloads_dir(pid)
+            }
+            None => downloads_dir(sid),
+        };
+        let live = {
+            let grants = self.grants.lock().unwrap();
+            grants
+                .get(sid)
+                .and_then(|g| g.slot.live())
+                .or_else(|| {
+                    profile_id.and_then(|pid| {
+                        grants
+                            .values()
+                            .find(|g| !g.shared && !g.slot.closed.load(Ordering::SeqCst) && g.slot.profile_id.as_deref() == Some(pid))
+                            .and_then(|g| g.slot.live())
+                    })
+                })
+        };
+        let action = p["action"].as_str().unwrap_or("list");
+        match action {
+            "list" => {
+                let mut list: Vec<BrowserDownload> = Vec::new();
+                let mut seen = std::collections::HashSet::<String>::new();
+                if let Some(b) = live.as_ref() {
+                    for d in b.view_state().downloads {
+                        if d.state == "completed"
+                            && !d.path.as_deref().is_some_and(|p| std::path::Path::new(p).is_file())
+                        {
+                            continue;
+                        }
+                        if let Some(fname) = d
+                            .path
+                            .as_deref()
+                            .and_then(|p| std::path::Path::new(p).file_name())
+                            .and_then(|n| n.to_str())
+                        {
+                            seen.insert(fname.to_ascii_lowercase());
+                        }
+                        if !d.name.is_empty() {
+                            seen.insert(d.name.to_ascii_lowercase());
+                        }
+                        list.push(BrowserDownload {
+                            id: d.guid,
+                            name: d.name,
+                            url: d.url,
+                            state: d.state,
+                            path: d.path,
+                            received_bytes: d.received_bytes,
+                            total_bytes: d.total_bytes,
+                            updated_at: d.updated_at,
+                        });
+                    }
+                }
+                if dir.exists() {
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let Ok(ft) = entry.file_type() else { continue };
+                            if !ft.is_file() {
+                                continue;
+                            }
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            let lower = name.to_ascii_lowercase();
+                            if lower.ends_with(".crdownload")
+                                || lower.ends_with(".tmp")
+                                || lower.ends_with(".part")
+                                || seen.contains(&lower)
+                            {
+                                continue;
+                            }
+                            let Ok(meta) = entry.metadata() else { continue };
+                            let size = meta.len();
+                            let updated_at = meta_mtime_ms(&meta);
+                            seen.insert(lower);
+                            list.push(BrowserDownload {
+                                id: format!("disk:{name}"),
+                                name,
+                                url: String::new(),
+                                state: "completed".into(),
+                                path: Some(entry.path().to_string_lossy().into_owned()),
+                                received_bytes: size,
+                                total_bytes: size,
+                                updated_at,
+                            });
+                        }
+                    }
+                }
+                list.sort_by(|a, b| {
+                    (a.state != "inProgress")
+                        .cmp(&(b.state != "inProgress"))
+                        .then_with(|| b.updated_at.cmp(&a.updated_at))
+                });
+                Ok(json!({
+                    "dir": dir.display().to_string(),
+                    "downloads": list,
+                }))
+            }
+            "delete" => {
+                let id = p["id"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let name = p["name"].as_str().map(str::trim).filter(|s| !s.is_empty());
+                let matched_live = id.and_then(|gid| {
+                    live.as_ref()
+                        .and_then(|b| b.view_state().downloads.into_iter().find(|d| d.guid == gid))
+                });
+                let full_path = if let Some(rec) = matched_live {
+                    if rec.state != "completed" {
+                        if let Some(b) = live {
+                            b.clear_download(Some(&rec.guid), None);
+                        }
+                        return Ok(json!({ "ok": true }));
+                    }
+                    if let Some(rec_path) = rec.path.as_deref().map(Path::new) {
+                        let canon_dir = dir.canonicalize().ok();
+                        let canon_parent = rec_path.parent().and_then(|p| p.canonicalize().ok());
+                        if canon_dir.is_some() && canon_parent == canon_dir {
+                            if let Ok(meta) = std::fs::symlink_metadata(rec_path) {
+                                if !meta.file_type().is_file() {
+                                    bail!("目标不是普通文件");
+                                }
+                                remove_file_retry(rec_path)?;
+                            }
+                            Some(rec_path.to_string_lossy().into_owned())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else if let Some(n) = name {
+                    if !is_safe_download_name(n) {
+                        bail!("文件名无效");
+                    }
+                    let target = dir.join(n);
+                    let canon_dir = dir.canonicalize().ok();
+                    let canon_parent = target.parent().and_then(|p| p.canonicalize().ok());
+                    if canon_dir.is_some() && canon_parent != canon_dir {
+                        bail!("文件路径超出下载目录");
+                    }
+                    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                        if !meta.file_type().is_file() {
+                            bail!("目标不是普通文件");
+                        }
+                        remove_file_retry(&target)?;
+                    }
+                    Some(target.to_string_lossy().into_owned())
+                } else {
+                    None
+                };
+                if let Some(b) = live {
+                    b.clear_download(id, full_path.as_deref());
+                }
+                Ok(json!({ "ok": true }))
+            }
+            "clear" => {
+                let mut active_names = std::collections::HashSet::<String>::new();
+                if let Some(b) = live.as_ref() {
+                    for d in b.view_state().downloads {
+                        if d.state == "inProgress" {
+                            active_names.insert(d.name.to_ascii_lowercase());
+                            active_names.insert(d.guid.to_ascii_lowercase());
+                        }
+                    }
+                }
+                if dir.exists() {
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        for entry in entries.flatten() {
+                            let Ok(ft) = entry.file_type() else { continue };
+                            if !ft.is_file() {
+                                continue;
+                            }
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            let lower = name.to_ascii_lowercase();
+                            if lower.ends_with(".crdownload") || active_names.contains(&lower) {
+                                continue;
+                            }
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+                if let Some(b) = live {
+                    b.clear_download(None, None);
+                }
+                Ok(json!({ "ok": true }))
+            }
+            _ => bail!("未知的下载操作: {action}"),
+        }
+    }
+
+    /// Ensure CDP Chrome is running and return the local debugging port + current target inspector URL.
+    pub async fn session_devtools(&self, sid: &str, settings: &DaemonSettings) -> Result<Value> {
+        let slot = self.slot(sid)?;
+        let (b, _) = ensure(&slot, settings).await?;
+        let (port, target_id) = b
+            .devtools_target()
+            .ok_or_else(|| anyhow!("无法获取当前标签页的调试地址"))?;
+        Ok(json!({
+            "port": port,
+            "targetId": target_id,
+            "url": format!("http://127.0.0.1:{port}/devtools/inspector.html?ws=127.0.0.1:{port}/devtools/page/{target_id}"),
+        }))
     }
 
     /// Page size from the live view's size menu: `{width, height}`, `{device}`, or neither for the default
@@ -669,6 +1520,17 @@ impl Browsers {
             "busy": v.as_ref().and_then(|v| v.busy.clone()),
             "pointer": v.as_ref().and_then(|v| v.pointer.as_ref()).map(|p| json!({"x": p.x, "y": p.y, "clicks": p.clicks})),
             "device": v.as_ref().and_then(|v| v.device.clone()),
+            "downloadsDir": slot.downloads.display().to_string(),
+            "downloads": v.as_ref().map(|v| v.downloads.iter().map(|d| json!({
+                "id": d.guid,
+                "name": d.name,
+                "url": d.url,
+                "state": d.state,
+                "path": d.path,
+                "receivedBytes": d.received_bytes,
+                "totalBytes": d.total_bytes,
+                "updatedAt": d.updated_at,
+            })).collect::<Vec<_>>()).unwrap_or_default(),
         })
     }
 }
@@ -718,6 +1580,10 @@ impl Drop for View {
 
 /// The session's browser, started if needed. true: it was started again after an earlier one went away
 async fn ensure(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<(Arc<Browser>, bool)> {
+    let _pguard = match slot.profile_lock.as_ref() {
+        Some(l) => Some(l.lock().await),
+        None => None,
+    };
     let mut guard = slot.browser.lock().await;
     // A hung browser (socket open, no answers) or one whose process exited is replaced
     if let Some(b) = guard.as_ref() {
@@ -752,6 +1618,16 @@ async fn launch(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<Arc<Brows
     })?);
     *slot.live.lock().unwrap() = Some(browser.clone());
     *slot.last_used.lock().unwrap() = Some(Instant::now());
+    let seed_path = slot.profile.join(COOKIE_SEED_FILE);
+    if let Ok(bytes) = std::fs::read(&seed_path) {
+        let _ = std::fs::remove_file(&seed_path);
+        if let Ok(list) = serde_json::from_slice::<Vec<BrowserCookie>>(&bytes) {
+            let raw: Vec<RawCookie> = list.into_iter().map(raw_cookie).collect();
+            if !raw.is_empty() {
+                let _ = browser.cookies_import_raw(&raw).await;
+            }
+        }
+    }
     forward(slot, &browser);
     browser.set_screencast(slot.cast());
     slot.tick();
@@ -865,6 +1741,34 @@ fn label(tool: &str, a: &Value) -> String {
         }
     };
     crate::util::truncate(&text, 200)
+}
+
+fn proto_cookie(c: RawCookie) -> BrowserCookie {
+    BrowserCookie {
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path,
+        expires: c.expires,
+        http_only: c.http_only,
+        secure: c.secure,
+        same_site: c.same_site,
+        partition_key: c.partition_key,
+    }
+}
+
+fn raw_cookie(c: BrowserCookie) -> RawCookie {
+    RawCookie {
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path,
+        expires: c.expires,
+        http_only: c.http_only,
+        secure: c.secure,
+        same_site: c.same_site,
+        partition_key: c.partition_key,
+    }
 }
 
 fn save_image(sid: &str, png: &[u8], mime: &str) -> Result<ImageRef> {
@@ -1169,5 +2073,113 @@ mod tests {
         }
         assert!(!profile.exists(), "{}", profile.display());
         assert_eq!(hub.browser_status(Some("s"))["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn container_slot_sharing_and_safe_stop() {
+        let home = tempfile::tempdir().unwrap();
+        let settings = settings_with_browser(home.path());
+        let b = Browsers::new();
+        let p1 = format!("owner-{}", uuid::Uuid::new_v4());
+        let p2 = format!("other-{}", uuid::Uuid::new_v4());
+        let side = format!("side-{}", uuid::Uuid::new_v4());
+        let pid = format!("bp-{}", uuid::Uuid::new_v4().simple());
+
+        b.configure_container(&p1, &pid, &settings).unwrap();
+        // Idempotent for same owner & profile
+        b.configure_container(&p1, &pid, &settings).unwrap();
+        // Exclusive among owner sessions
+        assert!(b.configure_container(&p2, &pid, &settings).unwrap_err().to_string().contains("另一个 Chrome"));
+        // Copilot / Ask AI side chat borrows the same Slot and keeps ticket/paused on idempotent re-config
+        b.configure_shared(&side, &p1, &settings).unwrap();
+        assert!(b.authorizes(&side, "mcp__yi_browser__browser_snapshot"));
+        let first_ticket = b.grants.lock().unwrap()[&side].ticket.clone();
+        b.change(&side, "pause").unwrap();
+        b.configure_shared(&side, &p1, &settings).unwrap();
+        assert_eq!(b.grants.lock().unwrap()[&side].ticket, first_ticket);
+        assert!(b.grants.lock().unwrap()[&side].paused);
+        b.change(&side, "resume").unwrap();
+        {
+            let grants = b.grants.lock().unwrap();
+            assert!(Arc::ptr_eq(&grants[&p1].slot, &grants[&side].slot));
+        }
+        // Pausing owner pauses shared grant too
+        b.change(&p1, "pause").unwrap();
+        assert!(!b.authorizes(&side, "mcp__yi_browser__browser_snapshot"));
+        b.change(&p1, "resume").unwrap();
+        assert!(b.authorizes(&side, "mcp__yi_browser__browser_snapshot"));
+        // Stopping shared grant does NOT close owner slot
+        b.change(&side, "stop").unwrap();
+        assert!(b.enabled(&p1));
+        assert!(!b.grants.lock().unwrap()[&p1].slot.closed.load(Ordering::SeqCst));
+        // Closing container slot tears down owner and any shared grants without deleting container dir
+        b.configure_shared(&side, &p1, &settings).unwrap();
+        std::fs::create_dir_all(container_dir(&pid)).unwrap();
+        std::fs::write(container_dir(&pid).join("marker"), b"keep").unwrap();
+        write_cookie_seed(
+            &container_dir(&pid),
+            &[BrowserCookie {
+                name: "sid".into(),
+                value: "v".into(),
+                domain: "127.0.0.1".into(),
+                path: "/".into(),
+                expires: None,
+                http_only: true,
+                secure: false,
+                same_site: Some("Lax".into()),
+                partition_key: Some(json!({ "topLevelSite": "https://site.test" })),
+            }],
+        )
+        .unwrap();
+        assert!(container_dir(&pid).join(COOKIE_SEED_FILE).exists());
+        b.session_clear_data(&p2, &pid, true, true).await.unwrap();
+        assert!(!container_dir(&pid).join(COOKIE_SEED_FILE).exists());
+        b.close_container_slot(&p1).await;
+        assert!(!b.enabled(&p1) && !b.enabled(&side));
+        assert!(container_dir(&pid).join("marker").exists());
+        remove_container_dir(&pid);
+    }
+
+    #[test]
+    fn shared_copilot_upload_roots_exclude_user_home() {
+        isolate();
+        let dl = container_downloads_dir("bp-upload-test");
+        let shared_roots = Browsers::upload_roots_for_grant(true, "~", "side-1", &dl);
+        assert_eq!(shared_roots.cwd.as_deref(), Some(dl.as_path()));
+        assert!(!shared_roots.roots.contains(&crate::paths::expand("~")));
+        assert!(shared_roots.roots.contains(&dl));
+        assert!(shared_roots.roots.contains(&crate::paths::base_dir().join("uploads").join("side-1")));
+
+        let owner_roots = Browsers::upload_roots_for_grant(false, "~", "owner-1", &dl);
+        assert!(owner_roots.roots.contains(&crate::paths::expand("~")));
+    }
+
+    #[tokio::test]
+    async fn session_downloads_list_delete_clear_and_safety() {
+        isolate();
+        let b = Browsers::new();
+        let sid = format!("dl-test-{}", uuid::Uuid::new_v4());
+        let pid = format!("bp-dl-{}", uuid::Uuid::new_v4().simple());
+        let dir = container_downloads_dir(&pid);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("b.txt"), b"world!").unwrap();
+        std::fs::write(dir.join("partial.crdownload"), b"skip").unwrap();
+
+        let listed = b.session_downloads(&sid, Some(&pid), &json!({ "action": "list" })).await.unwrap();
+        let items: Vec<BrowserDownload> = serde_json::from_value(listed["downloads"].clone()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|d| d.state == "completed"));
+
+        assert!(b.session_downloads(&sid, Some(&pid), &json!({ "action": "delete", "name": "../outside.txt" })).await.is_err());
+        b.session_downloads(&sid, Some(&pid), &json!({ "action": "delete", "name": "a.txt" })).await.unwrap();
+        assert!(!dir.join("a.txt").exists());
+        assert!(dir.join("b.txt").exists());
+
+        b.session_downloads(&sid, Some(&pid), &json!({ "action": "clear" })).await.unwrap();
+        assert!(!dir.join("b.txt").exists());
+        assert!(dir.join("partial.crdownload").exists());
+        remove_container_dir(&pid);
+        assert!(!dir.exists());
     }
 }

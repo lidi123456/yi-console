@@ -73,5 +73,10 @@
   "sideChatRestartInterrupted": "重启中断",
   "autoResumePausedShort": "续跑暂停",
   "autoResumePausedTooltip": "连续多次触发额度上限，自动续跑已暂停",
-  "sideChatAutoResumePaused": "自动续跑已暂停"
+  "sideChatAutoResumePaused": "自动续跑已暂停",
+  "nativeWebviewEngine": "原生 WebView",
+  "tabsCount": "{{count}} 个标签页",
+  "newWebBrowser": "新建 Web 浏览器",
+  "webBrowserGroup": "Web 浏览器",
+  "manageContainers": "管理浏览器容器…"
 }

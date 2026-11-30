@@ -132,7 +132,7 @@ fn spec_for(tool: ToolKind) -> Option<KeyringSpec> {
             known_pairs: &[("Codex Auth", "default"), ("Codex Auth", "")],
             scoped_services: &[],
         }),
-        ToolKind::Shell | ToolKind::Files => None,
+        ToolKind::Shell | ToolKind::Files | ToolKind::Browser => None,
     }
 }
 

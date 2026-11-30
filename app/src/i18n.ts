@@ -396,6 +396,28 @@ const ERR_PATTERNS: [RegExp, string | ((...m: string[]) => string)][] = [
   [/^合并存在冲突，已自动中止，请在终端手动解决冲突$/, 'Merge conflicts occurred; aborted cleanly so you can resolve them in the terminal'],
   [/^变基存在冲突，已自动中止，请在终端手动处理$/, 'Rebase conflicts occurred; aborted cleanly so you can resolve them in the terminal'],
   [/^分支 (.+?) 正被 Worktree 占用，请先切换或删除对应 Worktree$/, (_, br) => `Branch ${br} is checked out in a worktree; switch or remove that worktree first`],
+  // Persistent Web Browser sessions & containers
+  [/^容器 ID 无效$/, 'Invalid container ID'],
+  [/^浏览器容器不存在[:：]\s*(.+)$/, (_, id) => `Browser container not found: ${id}`],
+  [/^要克隆的源容器不存在[:：]\s*(.+)$/, (_, id) => `Source container to clone does not exist: ${id}`],
+  [/^有 (\d+) 个浏览器会话正在使用该容器，请先删除或切换会话$/, (_, n) => `${n} browser session(s) are still using this container; close or switch them first`],
+  [/^当前会话不是 Web 浏览器会话$/, 'Current session is not a Web Browser session'],
+  [/^浏览器会话缺少容器配置$/, 'Browser session is missing container metadata'],
+  [/^无效的浏览器引擎$/, 'Invalid browser engine'],
+  [/^该容器正在另一个 Chrome \(CDP\) 浏览器会话中使用，请先关闭或切换那个会话$/, 'This container is already open in another Chrome (CDP) browser session; close or switch that session first'],
+  [/^请先将浏览器会话切换到主机 Chrome \(CDP\) 模式，再开启问问AI$/, 'Switch this browser session to Host Chrome (CDP) mode before starting Ask AI'],
+  [/^当前浏览器会话处于原生 WebView 模式，请先切换到主机 Chrome \(CDP\) 模式$/, 'This browser session is in Native WebView mode; switch to Host Chrome (CDP) mode first'],
+  [/^浏览器容器尚未启动$/, 'Browser container has not started yet'],
+  [/^未知的 Cookie 操作[:：]\s*(.+)$/, (_, a) => `Unknown cookie action: ${a}`],
+  [/^Cookie 名称不能为空$/, 'Cookie name cannot be empty'],
+  [/^缺少 Cookie 名称$/, 'Missing cookie name'],
+  [/^缺少 Cookie domain$/, 'Missing cookie domain'],
+  [/^浏览器拒绝了这个 Cookie（检查 domain、secure 和 sameSite 设置）$/, 'Browser rejected this cookie (check domain, secure, and sameSite attributes)'],
+  [/^Cookie (.+?) 缺少 domain 或有效网址$/, (_, name) => `Cookie ${name} requires a domain or valid URL`],
+  [/^创建浏览器容器目录失败[:：]\s*(.+)$/, (_, e) => `Failed to create browser container directory: ${e}`],
+  [/^清理缓存超时$/, 'Timed out clearing cache'],
+  [/^清理缓存失败$/, 'Failed to clear cache'],
+  [/^未知的清理范围$/, 'Unknown clear scope'],
 ];
 
 /** Translate Chinese error messages from the backend or runtime (applies in the English UI) */

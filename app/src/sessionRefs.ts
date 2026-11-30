@@ -18,7 +18,7 @@ const loading = new Map<string, Promise<void>>();
 
 /** Whether `info` can reference other sessions: AI chat sessions that mount yi_session (not Bots or review side chats) */
 export function canReferenceSessions(info: SessionInfo): boolean {
-  return info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && !info.bot && !info.review;
+  return info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && info.tool !== 'browser' && !info.bot && !info.review;
 }
 
 /** Sessions offered in the `@` picker: other top-level AI sessions on the host, same working directory first */
@@ -26,7 +26,7 @@ export function referenceableSessions(all: readonly SessionInfo[] | undefined, i
   if (!all) return [];
   const own = info.parentId ?? info.id;
   return all
-    .filter((s) => !s.parentId && !s.bot && s.id !== own && s.tool !== 'shell' && s.tool !== 'files')
+    .filter((s) => !s.parentId && !s.bot && s.id !== own && s.tool !== 'shell' && s.tool !== 'files' && s.tool !== 'browser')
     .sort((a, b) => Number(b.cwd === info.cwd) - Number(a.cwd === info.cwd) || b.updatedAt - a.updatedAt);
 }
 

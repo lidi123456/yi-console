@@ -19,6 +19,7 @@ const ALL_KINDS = [
   'antigravity',
   'shell',
   'files',
+  'browser',
 ];
 
 function makeTools(available) {
@@ -32,15 +33,18 @@ function makeTools(available) {
 }
 
 describe('newSessionTools', () => {
-  test('ordinary mode hides uninstalled tools and keeps installed AI tools, shell, and files', () => {
-    const tools = makeTools(['codex', 'antigravity', 'shell', 'files']);
+  test('ordinary mode hides uninstalled tools and keeps installed AI tools, shell, files, and browser', () => {
+    const tools = makeTools(['codex', 'antigravity', 'shell', 'files', 'browser']);
     const list = selectableTools(tools, {});
     assert.deepEqual(
       list.map((t) => t.kind),
-      ['codex', 'antigravity', 'shell', 'files'],
+      ['codex', 'antigravity', 'shell', 'files', 'browser'],
     );
     assert.equal(isToolAllowedInMode('claude', {}), true);
     assert.equal(isToolAllowedInMode('files', {}), true);
+    assert.equal(isToolAllowedInMode('browser', {}), true);
+    assert.equal(isToolAllowedInMode('browser', { handoffFrom: 'claude' }), false);
+    assert.equal(isToolAllowedInMode('browser', { isBot: true }), false);
   });
 
   test('ordinary mode with zero AI tools defaults to files (not shell)', () => {

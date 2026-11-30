@@ -167,7 +167,7 @@ pub fn interactive_args(spec: &StartSpec) -> Vec<String> {
             }
         }
         // Never launched (Hub::launch refuses); here only to keep the match exhaustive
-        ToolKind::Files => {}
+        ToolKind::Files | ToolKind::Browser => {}
     }
     a.extend(spec.extra_args.iter().cloned());
     a

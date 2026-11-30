@@ -1,13 +1,15 @@
 import { getT, isEn } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { errorToast, getState, handleSessionsRemoved, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, skey, toast } from '../store';
-import { rpc } from '../transport';
+import { hubCall, rpc } from '../transport';
 import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
 import { canReferenceSessions, sessionDigest } from '../sessionRefs';
 import { writeClipboard } from '../clipboard';
 import { openAccountManager } from './AccountManagerModal';
+import { openBrowserProfileModal } from './BrowserProfileModal';
+import { closeWebTabsMatching, NATIVE_WEB, nativeProfileDelete, nativeProfileStorageId } from './NativeWeb';
 import { askConfirm, askText, openMenu, type MenuItem } from './Overlay';
 
 const tx = getT('sessionActions');
@@ -269,11 +271,21 @@ export async function deleteDirSessions(hostId: string, cwd: string) {
   );
 }
 
-export async function deleteSession(hostId: string, info: SessionInfo) {
+export async function deleteSession(hostId: string, info: SessionInfo, deleteProfile?: boolean) {
   const name = info.title || tx('newSession');
+  const st = getState();
+  const profileId = info.tool === 'browser' ? info.browser?.profileId : undefined;
+  const otherOwners = profileId
+    ? (st.sessions[hostId] ?? []).filter((s) => s.id !== info.id && s.browser?.profileId === profileId).length
+    : 0;
+  const willDeleteProfile = !!profileId && otherOwners === 0 && (deleteProfile ?? !info.browser?.persist);
   const message = info.worktree
     ? tx('deleteSessionWithWorktreeNote', { branch: info.worktree.branch })
-    : tx('onlyRemovesTheRecordIn');
+    : info.tool === 'browser' && info.browser
+      ? willDeleteProfile
+        ? tx('deleteBrowserWithContainer', { name: info.browser.profileName })
+        : tx('deleteBrowserKeepContainer', { name: info.browser.profileName })
+      : tx('onlyRemovesTheRecordIn');
   const ok = await askConfirm({
     title: tx('deleteSession', { name }),
     message,
@@ -282,10 +294,21 @@ export async function deleteSession(hostId: string, info: SessionInfo) {
   });
   if (!ok) return;
   try {
-    await rpc(hostId, 'session.delete', { sessionId: info.id });
+    await rpc(hostId, 'session.delete', {
+      sessionId: info.id,
+      ...(willDeleteProfile ? { deleteProfile: true } : {}),
+    });
   } catch (e) {
     errorToast(e);
     return;
+  }
+  if (info.tool === 'browser') {
+    void hubCall('browser.devtools.close', { id: hostId, sessionId: info.id }).catch(() => {});
+    closeWebTabsMatching((k) => k.startsWith(`bs:${hostId}:${info.id}:`));
+    const isLocalHost = st.hosts.find((h) => h.config.id === hostId)?.config.kind === 'local';
+    if (willDeleteProfile && profileId && NATIVE_WEB) {
+      void nativeProfileDelete(nativeProfileStorageId(hostId, isLocalHost, profileId)).catch(errorToast);
+    }
   }
   handleSessionsRemoved(hostId, [info.id]);
 }
@@ -463,6 +486,46 @@ function filesMenu(hostId: string, info: SessionInfo, inSession?: boolean): (Men
   ];
 }
 
+/** Browser sessions have no AI coding process directly: expose browser-specific record & container actions */
+function browserMenu(hostId: string, info: SessionInfo, inSession?: boolean): (MenuItem | '-')[] {
+  const sid = info.id;
+  const pid = info.browser?.profileId;
+  const otherOwners = pid
+    ? (getState().sessions[hostId] ?? []).filter((s) => s.id !== sid && s.browser?.profileId === pid).length
+    : 1;
+  return [
+    ...(inSession ? [] : [{ label: tx('open'), icon: 'globe', run: () => navigate({ kind: 'session', hostId, sessionId: sid }) }]),
+    {
+      label: tx('rename'),
+      icon: 'edit',
+      hint: isMobile() ? undefined : inSession ? tx('doubleClickTitle') : 'F2',
+      run: () => renameSession(hostId, info),
+    },
+    { label: info.pinned ? tx('unpin') : tx('pin'), icon: 'pin', run: () => call(hostId, sid, 'session.pin', { pinned: !info.pinned }) },
+    '-',
+    { label: tx('manageBrowserContainers'), icon: 'layers', run: () => openBrowserProfileModal(hostId) },
+    { label: tx('portForwarding'), icon: 'external', run: () => navigate({ kind: 'ports', hostId }) },
+    {
+      label: tx('copyYiConsoleSessionId'),
+      icon: 'copy',
+      hint: sid.slice(0, 8),
+      run: () => writeClipboard(sid).then(() => toast(tx('copiedYiConsoleSessionId'))),
+    },
+    '-',
+    { label: tx('deleteSession2'), icon: 'trash', danger: true, run: () => deleteSession(hostId, info) },
+    ...(pid && otherOwners === 0
+      ? [
+          {
+            label: tx('deleteSessionAndContainer'),
+            icon: 'trash',
+            danger: true,
+            run: () => deleteSession(hostId, info, true),
+          },
+        ]
+      : []),
+  ];
+}
+
 /** Whether "Continue in Another Tool" should appear in the session menu.
  *  Chat mode: a Level-2 / HostActive account switch or resume fallback clears `externalId` while keeping the session's
  *  conversation history (`session.logFile` falls back to counting stored user messages and exporting Markdown), whereas a
@@ -470,7 +533,7 @@ function filesMenu(hostId: string, info: SessionInfo, inSession?: boolean): (Men
  *  Terminal mode: the daemon works out the tool session when asked (`session.logFile`); Cursor's and Antigravity's
  *  sessions have no readable log, and the Markdown export needs our events, which a terminal session doesn't have. */
 export function canHandoffSession(info: SessionInfo, promptCount?: number): boolean {
-  if (info.tool === 'shell' || info.tool === 'files' || info.parentId) return false;
+  if (info.tool === 'shell' || info.tool === 'files' || info.tool === 'browser' || info.parentId) return false;
   if (info.mode === 'structured') {
     const u = info.usage;
     const hasUsage =
@@ -503,6 +566,7 @@ export function sessionMenu(
   const sid = info.id;
   const mobile = isMobile();
   if (info.tool === 'files') return filesMenu(hostId, info, opts.inSession);
+  if (info.tool === 'browser') return browserMenu(hostId, info, opts.inSession);
   return [
     ...(opts.inSession ? [] : [{ label: tx('open'), icon: 'chat', run: () => navigate({ kind: 'session', hostId, sessionId: sid }) }]),
     {

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { canZoom, getFontPrefs, zoomFactor } from '../fontPrefs';
+import type { BrowserCookie } from '../types';
 
 // Web tab as a native child webview of the main window (app/src-tauri/src/webtab.rs). A placeholder div keeps
 // the space in the layout; every few frames its rectangle is sent to the backend.
@@ -16,9 +17,19 @@ import { canZoom, getFontPrefs, zoomFactor } from '../fontPrefs';
 /** Desktop app on Windows: the only platform with multiple webviews per window enabled (Cargo.toml) */
 export const NATIVE_WEB = canZoom && /Windows/.test(navigator.userAgent);
 
-export type WebEvent = { kind: 'loading' | 'loaded' | 'title' | 'newWindow' | 'blocked' | 'error'; url?: string; title?: string };
+export type WebEvent = {
+  kind: 'loading' | 'loaded' | 'title' | 'newWindow' | 'blocked' | 'error' | 'downloadStart' | 'downloadDone';
+  url?: string;
+  title?: string;
+  path?: string;
+  name?: string;
+  size?: number;
+  ok?: boolean;
+};
 
 const handlers = new Map<string, (e: WebEvent) => void>();
+const labelDownloadKey = new Map<string, string>();
+const downloadListeners = new Set<(downloadKey: string, e: WebEvent) => void>();
 let seq = 0;
 const POOL = 6;
 /** Parked webviews by tab key, oldest first */
@@ -27,6 +38,18 @@ const pool = new Map<string, string>();
 const openTabs = new Map<string, Set<string>>();
 const isOpen = (k: string) => [...openTabs.values()].some((s) => s.has(k));
 
+function closeWebTabLabel(label: string) {
+  labelDownloadKey.delete(label);
+  void invoke('webtab_close', { label }).catch(() => {});
+}
+
+export function onNativeDownloadEvent(fn: (downloadKey: string, e: WebEvent) => void): () => void {
+  downloadListeners.add(fn);
+  return () => {
+    downloadListeners.delete(fn);
+  };
+}
+
 async function invoke<T = unknown>(cmd: string, args: Record<string, unknown> = {}) {
   const { invoke } = await import('@tauri-apps/api/core');
   return invoke<T>(cmd, args);
@@ -34,9 +57,20 @@ async function invoke<T = unknown>(cmd: string, args: Record<string, unknown> = 
 
 if (NATIVE_WEB) {
   // Webviews of a previous page load (reload, HMR) are orphans now
+  labelDownloadKey.clear();
   void invoke('webtab_reset').catch(() => {});
   void import('@tauri-apps/api/event').then(({ listen }) =>
-    listen<WebEvent & { label: string }>('webtab', (e) => handlers.get(e.payload.label)?.(e.payload)),
+    listen<WebEvent & { label: string }>('webtab', (e) => {
+      const p = e.payload;
+      if (p.kind === 'downloadStart' || p.kind === 'downloadDone') {
+        const dk = labelDownloadKey.get(p.label);
+        if (dk) {
+          for (const fn of downloadListeners) fn(dk, p);
+          return;
+        }
+      }
+      handlers.get(p.label)?.(p);
+    }),
   );
 }
 
@@ -50,7 +84,7 @@ function painted(cs: CSSStyleDeclaration) {
 }
 
 const OVERLAY_SEL =
-  '.modal-bg, .ctx-scrim, .ctx-menu, .palette-scrim, .palette, .pop, .wp-pop, .cref-pop, .toasts, .upgrade-bg, .tb-status-pop, .acc-drawer, .nav-picker, .nav-peek, [role="dialog"], [role="menu"], [role="listbox"]';
+  '.modal-bg, .ctx-scrim, .ctx-menu, .palette-scrim, .palette, .pop, .wp-pop, .cref-pop, .toasts, .upgrade-bg, .tb-status-pop, .acc-drawer, .nav-picker, .nav-peek, .bs-drawer.mobile-sheet, [role="dialog"], [role="menu"], [role="listbox"]';
 
 function hasVisibleOverlay(el: HTMLElement, r: DOMRect): boolean {
   const els = document.querySelectorAll(OVERLAY_SEL);
@@ -127,21 +161,31 @@ function coverOf(el: HTMLElement, r: DOMRect): Cover {
 export function NativeWeb({
   src,
   poolKey,
+  profileId,
+  downloadKey,
   reload,
   nav,
   onEvent,
+  onLabelReady,
 }: {
   src: string;
   /** Tab key: a parked webview with this key is taken over instead of opening a new one */
   poolKey: string;
+  /** Persistent container id (`AppData/web-profiles/<profileId>`) for WebView2 data_directory isolation */
+  profileId?: string;
+  /** Persistent session key for routing downloadStart/downloadDone events even while unmounted */
+  downloadKey?: string;
   reload: number;
   nav: { n: number; action: 'back' | 'forward' };
   onEvent: (e: WebEvent) => void;
+  onLabelReady?: (label: string) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const labelRef = useRef('');
   const ev = useRef(onEvent);
   ev.current = onEvent;
+  const onReadyRef = useRef(onLabelReady);
+  onReadyRef.current = onLabelReady;
   const keyRef = useRef(poolKey);
   keyRef.current = poolKey;
   const ready = useRef<Promise<unknown> | null>(null);
@@ -160,7 +204,13 @@ export function NativeWeb({
       label = `webtab-${++seq}-${Date.now().toString(36)}`;
     }
     labelRef.current = label;
-    handlers.set(label, (e) => ev.current(e));
+    if (downloadKey) labelDownloadKey.set(label, downloadKey);
+    handlers.set(label, (e) => {
+      if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.url && /^https?:/i.test(e.url)) {
+        shownSrc.current = e.url;
+      }
+      ev.current(e);
+    });
     let dead = false;
     let raf = 0;
     let frame = 0;
@@ -198,12 +248,22 @@ export function NativeWeb({
     };
     const first = rect();
     if (!reused) {
-      ready.current = invoke('webtab_open', { label, url: src, bounds: first?.b ?? { x: 0, y: 0, w: 1, h: 1 } }).catch((e) => {
+      ready.current = invoke('webtab_open', {
+        label,
+        url: src,
+        bounds: first?.b ?? { x: 0, y: 0, w: 1, h: 1 },
+        ...(profileId ? { profileId } : {}),
+      }).catch((e) => {
         ev.current({ kind: 'error', title: String(e?.message ?? e) });
         throw e;
       });
       ready.current.catch(() => {});
     }
+    void ready.current
+      ?.then(() => {
+        if (!dead) onReadyRef.current?.(label!);
+      })
+      .catch(() => {});
     const tick = () => {
       if (dead) return;
       raf = requestAnimationFrame(tick);
@@ -251,21 +311,22 @@ export function NativeWeb({
       dead = true;
       cancelAnimationFrame(raf);
       handlers.delete(label!);
+      onReadyRef.current?.('');
       // Park it hidden, right away so a FilePanel effect closing the tab in the same commit finds it;
       // the oldest parked ones beyond POOL are closed
       const k = keyRef.current;
       if (!isOpen(k)) {
-        void ready.current?.finally(() => invoke('webtab_close', { label }).catch(() => {}));
+        void ready.current?.finally(() => closeWebTabLabel(label!));
         return;
       }
       const old = pool.get(k);
-      if (old && old !== label) void invoke('webtab_close', { label: old }).catch(() => {});
+      if (old && old !== label) closeWebTabLabel(old);
       pool.delete(k);
       pool.set(k, label!);
       while (pool.size > POOL) {
         const [ok, ol] = pool.entries().next().value as [string, string];
         pool.delete(ok);
-        void invoke('webtab_close', { label: ol }).catch(() => {});
+        closeWebTabLabel(ol);
       }
       void ready.current?.then(() => invoke('webtab_bounds', { label, bounds: first?.b ?? { x: 0, y: 0, w: 1, h: 1 }, visible: false, holes: [] })).catch(() => {});
     };
@@ -297,7 +358,76 @@ export function registerWebTabs(panel: string, keys: string[] | null) {
     const l = pool.get(k);
     if (l && !isOpen(k)) {
       pool.delete(k);
-      void invoke('webtab_close', { label: l }).catch(() => {});
+      closeWebTabLabel(l);
     }
   }
+}
+
+export function closeWebTabsMatching(predicate: (poolKey: string) => boolean) {
+  for (const [k, label] of [...pool.entries()]) {
+    if (!predicate(k)) continue;
+    pool.delete(k);
+    closeWebTabLabel(label);
+  }
+  for (const [, set] of openTabs) {
+    for (const k of [...set]) {
+      if (predicate(k)) set.delete(k);
+    }
+  }
+}
+
+export function nativeCookiesList(label: string, all = true, url?: string): Promise<BrowserCookie[]> {
+  return invoke<BrowserCookie[]>('webtab_cookies_list', { label, all, ...(url ? { url } : {}) });
+}
+
+export function nativeCookiesSet(label: string, cookie: BrowserCookie, url?: string): Promise<void> {
+  return invoke<void>('webtab_cookies_set', { label, cookie, ...(url ? { url } : {}) });
+}
+
+export function nativeCookiesImport(label: string, cookies: BrowserCookie[]): Promise<{ imported: number; skipped: number }> {
+  return invoke<{ imported: number; skipped: number }>('webtab_cookies_import', { label, cookies });
+}
+
+export function nativeCookiesDelete(label: string, name: string, domain: string, path = '/'): Promise<void> {
+  return invoke<void>('webtab_cookies_delete', { label, name, domain, path });
+}
+
+function hashHostId(hostId: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < hostId.length; i++) {
+    const c = hostId.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0');
+}
+
+export function nativeProfileStorageId(hostId: string, isLocalHost: boolean, profileId: string): string {
+  if (isLocalHost) return profileId;
+  return `r_${hashHostId(hostId)}_${profileId}`;
+}
+
+export function nativeClearData(label: string, scope: 'cookies' | 'cache' | 'all'): Promise<void> {
+  return invoke<void>('webtab_clear_data', { label, scope });
+}
+
+export function nativeClearProfileData(profileId: string, scope: 'cookies' | 'cache' | 'all'): Promise<void> {
+  return invoke<void>('webtab_clear_profile_data', { profileId, scope });
+}
+
+export function nativeProfileSize(profileId: string): Promise<number> {
+  return invoke<number>('webtab_profile_size', { profileId });
+}
+
+export function nativeProfileClone(srcId: string, dstId: string): Promise<void> {
+  return invoke<void>('webtab_profile_clone', { srcId, dstId });
+}
+
+export function nativeProfileDelete(profileId: string): Promise<void> {
+  return invoke<void>('webtab_profile_delete', { profileId });
+}
+
+export function nativeOpenDevTools(label: string): Promise<void> {
+  return invoke<void>('webtab_open_devtools', { label });
 }

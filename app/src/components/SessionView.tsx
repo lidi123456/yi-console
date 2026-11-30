@@ -5,7 +5,7 @@ import { canUseBrowser } from '../browserUse';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, isEn, useLang } from '../i18n';
-import { errorToast, getState, hostStatus, loadOlder, loadSession, loadUserMessages, navigate, replaceView, setState, skey, toast, useSessionData, useStore } from '../store';
+import { errorToast, getState, hostStatus, loadOlder, loadSession, loadUserMessages, navigate, openBrowserCopilot, replaceView, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
 import { TOOL_LABEL, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
@@ -32,6 +32,8 @@ import { BgTasks } from './BgTasks';
 import { UsageDialog } from './UsageDialog';
 import { SessionMemoryDrawer } from './MemoryView';
 import { SessionBotBar } from './BotsSection';
+import { BrowserSessionView } from './BrowserSessionView';
+import { NATIVE_WEB } from './NativeWeb';
 
 const t = getT('sessionView');
 const tc = getT('composer');
@@ -66,9 +68,12 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   useEffect(() => {
     if (!info?.parentId || !parentExists) return;
     const pid = info.parentId;
-    if (info.sideChat || info.review) {
+    const parentInfo = hostSessions?.find((x) => x.id === pid);
+    if (info.sideChat && parentInfo?.tool === 'browser' && !info.review) {
+      openBrowserCopilot(hostId, pid, info.id);
+    } else if (info.sideChat || info.review) {
       openFileInPanel(hostId, pid, sideTabPath(info.id));
-    } else if (info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files') {
+    } else if (info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && info.tool !== 'browser') {
       openFileInPanel(hostId, pid, `review:${info.id}`);
     } else if (info.tool === 'shell') {
       lsSet(`term-panel-${skey(hostId, pid)}`, true);
@@ -121,6 +126,8 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const style = useChatStyle();
   // Files session: no process and no chat, the page is the file panel (plus the bottom terminal)
   const filesOnly = info?.tool === 'files';
+  // Browser session: persistent cookie-isolated web session with Cookie & AI Copilot drawer
+  const browserOnly = info?.tool === 'browser';
   // Whether the file panel is open: remembered per session (like the bottom terminal), so opening it in one session doesn't open it in others
   const filesKey = `file-panel-${key}`;
   const [files, setFiles] = useState(() => lsGet(filesKey, false));
@@ -273,7 +280,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
 
   const [, lang] = useLang();
   const mobileViewport = useNarrowViewport();
-  const isChatMode = !!info && info.tool !== 'files' && info.tool !== 'shell' && info.mode === 'structured';
+  const isChatMode = !!info && info.tool !== 'files' && info.tool !== 'shell' && info.tool !== 'browser' && info.mode === 'structured';
   const pinKey = `prompt-outline-pin-${key}`;
   const [outlinePinned, setOutlinePinned] = useState(() => lsGet(pinKey, false));
   useEffect(() => {
@@ -637,7 +644,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 <span>{info.worktree.branch}</span>
               </button>
             )}
-            {!filesOnly && <span className={`status-chip st-${info.status}`}>{STATUS_LABEL[info.status]}</span>}
+            {!filesOnly && !browserOnly && <span className={`status-chip st-${info.status}`}>{STATUS_LABEL[info.status]}</span>}
           </div>
           <div className="muted small truncate">
             {TOOL_LABEL[info.tool]}
@@ -687,7 +694,17 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
               </>
             )}
             {info.mode === 'terminal' && info.model ? ` · ${info.model}` : ''}
-            {` · ${shortPath(info.worktree?.repoRoot ?? info.cwd, home)}`}
+            {browserOnly && info.browser ? (
+              <>
+                {' · '}
+                <span className={`bs-dot bs-bg-${info.browser.color || 'blue'}`} aria-hidden="true" />{' '}
+                {info.browser.profileName}
+                {' · '}
+                {NATIVE_WEB && info.browser.engine !== 'cdp' ? t('browserEngineNativeShort') : 'Chrome (CDP)'}
+              </>
+            ) : (
+              ` · ${shortPath(info.worktree?.repoRoot ?? info.cwd, home)}`
+            )}
             {info.contextPercent != null && ` · ${t('context')} ${Math.round(info.contextPercent)}%`}
           </div>
         </div>
@@ -726,7 +743,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
               )}
             </>
           )}
-          {info.tool !== 'shell' && !filesOnly && (
+          {info.tool !== 'shell' && !filesOnly && !browserOnly && (
             <div className="head-group hide-mobile">
               <button
                 type="button"
@@ -761,10 +778,10 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
               )}
             </div>
           )}
-          {info.tool !== 'shell' && !filesOnly && <span className="head-sep hide-mobile" aria-hidden="true" />}
+          {info.tool !== 'shell' && !filesOnly && !browserOnly && <span className="head-sep hide-mobile" aria-hidden="true" />}
           <div className="head-group head-layout-group">
             {/* On mobile this spot holds "Usage" (the desktop ghost usage button is hidden), and the bottom terminal panel moves into "More" */}
-            {info.tool !== 'shell' && !filesOnly && (
+            {info.tool !== 'shell' && !filesOnly && !browserOnly && (
               <button
                 type="button"
                 className="head-toggle-btn show-mobile"
@@ -778,7 +795,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
             {info.tool !== 'shell' && (
               <button
                 type="button"
-                className={`head-toggle-btn ${filesOnly ? '' : 'hide-mobile'} ${term ? 'active' : ''}`}
+                className={`head-toggle-btn ${filesOnly || browserOnly ? '' : 'hide-mobile'} ${term ? 'active' : ''}`}
                 aria-pressed={term}
                 title={term ? t('hideTerminal') : t('openTerminal')}
                 aria-label={term ? t('hideTerminal') : t('openTerminal')}
@@ -787,7 +804,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 <Icon name="panelBottom" size={16} />
               </button>
             )}
-            {!filesOnly && (
+            {!filesOnly && !browserOnly && (
               <button
                 type="button"
                 className={`head-toggle-btn ${files ? 'active' : ''}`}
@@ -835,7 +852,19 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
       </header>
       {info.bot && <SessionBotBar info={info} />}
 
-      {filesOnly ? (
+      {browserOnly ? (
+        connected || everConnected ? (
+          <BrowserSessionView
+            key={`${hostId}/${sessionId}`}
+            hostId={hostId}
+            sessionId={sessionId}
+            info={info}
+            connected={connected}
+          />
+        ) : (
+          <div className="center-msg">{t('hostNotConnected')}</div>
+        )
+      ) : filesOnly ? (
         connected || everConnected ? (
           <FilePanel
             key={`${hostId}/${sessionId}/${activeFileCwd}`}
@@ -1062,9 +1091,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
       )}
       {term && connected && info.tool !== 'shell' && <TermPanel key={key} hostId={hostId} info={info} onClose={toggleTerm} />}
     </div>
-      {!filesOnly && files && full && <div className="panel-scrim hide-mobile" onClick={() => setFull(false)} title={t('exitFullscreen')} />}
-      {!filesOnly && files && !full && fileOpen && <div className="panel-resizer hide-mobile" onPointerDown={dragPanel} title={t('dragToResize')} />}
-      {!filesOnly && filesMounted && (
+      {!filesOnly && !browserOnly && files && full && <div className="panel-scrim hide-mobile" onClick={() => setFull(false)} title={t('exitFullscreen')} />}
+      {!filesOnly && !browserOnly && files && !full && fileOpen && <div className="panel-resizer hide-mobile" onPointerDown={dragPanel} title={t('dragToResize')} />}
+      {!filesOnly && !browserOnly && filesMounted && (
         <FilePanel
           key={`${hostId}/${sessionId}/${activeFileCwd}`}
           visible={files}

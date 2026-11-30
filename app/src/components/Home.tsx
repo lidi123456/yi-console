@@ -35,7 +35,7 @@ const REST_SHOWN = 6;
 
 function colOf(x: Item): Col | null {
   const s = x.s;
-  if (s.tool === 'files') return x.parent ? null : 'rest';
+  if (s.tool === 'files' || s.tool === 'browser') return x.parent ? null : 'rest';
   if (needsAttention(s)) return 'attn';
   // Terminal sessions stay "running" as long as their process lives, so they don't get a column of their own
   if (s.mode !== 'structured') return x.parent ? null : 'rest';
@@ -387,11 +387,18 @@ const ReviewCard = memo(function ReviewCard({ x, multi }: { x: Item; multi: bool
 
 const MiniRow = memo(function MiniRow({ x }: { x: Item }) {
   const s = x.s;
-  const live = s.tool !== 'files' && (s.status === 'running' || s.status === 'starting');
+  const live = s.tool !== 'files' && s.tool !== 'browser' && (s.status === 'running' || s.status === 'starting');
   return (
-    <button className="ov-mini" onClick={() => open(x)} onContextMenu={(e) => openMenu(e, sessionMenu(x.hostId, s))} title={`${s.title || t('newSession')}\n${s.cwd}`}>
+    <button
+      className="ov-mini"
+      onClick={() => open(x)}
+      onContextMenu={(e) => openMenu(e, sessionMenu(x.hostId, s))}
+      title={`${s.title || t('newSession')}\n${s.tool === 'browser' ? (s.browser?.profileName || '') : s.cwd}`}
+    >
       <ToolBadge tool={s.tool} size={16} />
-      <span className="ov-mini-t truncate">{s.title || `${t('newSession')} · ${basename(s.cwd)}`}</span>
+      <span className="ov-mini-t truncate">
+        {s.title || `${t('newSession')} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)}`}
+      </span>
       {live && <span className="sdot sdot-busy" />}
       <span className="ov-mini-w">{timeAgo(s.updatedAt)}</span>
     </button>

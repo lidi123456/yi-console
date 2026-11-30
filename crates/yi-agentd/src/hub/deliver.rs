@@ -898,6 +898,33 @@ impl Hub {
         }
 
         let parent_meta = self.info(parent_id).ok();
+        if let Some(ref info) = parent_meta {
+            if info.tool == ToolKind::Browser {
+                let b = info.browser.as_ref();
+                let cname = b.map(|m| m.profile_name.as_str()).filter(|s| !s.is_empty()).unwrap_or("Default");
+                let tabs_desc = b
+                    .map(|m| {
+                        m.tabs
+                            .iter()
+                            .map(|t| {
+                                let mark = if m.active_tab.as_deref() == Some(t.id.as_str()) { "*" } else { "" };
+                                format!("{mark}{} ({})", if t.title.is_empty() { &t.url } else { &t.title }, t.url)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "about:blank".into());
+                return format!(
+                    "<yi-side-context>\nYou are the AI Copilot side chat inside an isolated Web Browser session.\nBrowser session: \"{}\" (id={}, container=\"{}\", profileId={}).\nKnown tabs: {}.\nThe yi_browser MCP tools directly share and control this live browser session (with its logged-in cookies, storage, and open tabs). Start by calling browser_tabs / browser_snapshot to inspect the live page.\n</yi-side-context>",
+                    truncate(info.title.trim(), 120),
+                    parent_id,
+                    truncate(cname, 80),
+                    b.map(|m| m.profile_id.as_str()).unwrap_or(""),
+                    truncate(&tabs_desc, 1200)
+                );
+            }
+        }
         let (evs, has_older) = self.store.events_tail(parent_id, None, 300).unwrap_or_default();
         let mut entries: Vec<Entry> = Vec::new();
         for ev in evs {

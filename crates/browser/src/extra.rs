@@ -566,6 +566,185 @@ pub(crate) async fn apply_emulation(cdp: &crate::cdp::Cdp, session: &str, e: &Em
     Ok(())
 }
 
+/// Raw structured cookie returned or accepted by [`Browser`] helpers (used by persistent browser sessions & migration).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub expires: Option<f64>,
+    pub http_only: bool,
+    pub secure: bool,
+    pub same_site: Option<String>,
+    pub partition_key: Option<Value>,
+}
+
+fn normalize_same_site(s: Option<&str>) -> Option<&'static str> {
+    match s.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("strict") => Some("Strict"),
+        Some("lax") => Some("Lax"),
+        Some("none") => Some("None"),
+        _ => None,
+    }
+}
+
+fn raw_cookie_from_cdp(c: &Value) -> Option<RawCookie> {
+    let name = c["name"].as_str()?.to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let expires = c["expires"].as_f64().filter(|t| *t > 0.0);
+    let partition_key = c.get("partitionKey").filter(|v| !v.is_null()).cloned();
+    Some(RawCookie {
+        name,
+        value: c["value"].as_str().unwrap_or("").to_string(),
+        domain: c["domain"].as_str().unwrap_or("").to_string(),
+        path: c["path"].as_str().filter(|p| !p.is_empty()).unwrap_or("/").to_string(),
+        expires,
+        http_only: c["httpOnly"].as_bool().unwrap_or(false),
+        secure: c["secure"].as_bool().unwrap_or(false),
+        same_site: normalize_same_site(c["sameSite"].as_str()).map(str::to_string),
+        partition_key,
+    })
+}
+
+fn cdp_cookie_param(c: &RawCookie, fallback_url: Option<&str>) -> Result<Value> {
+    if c.name.trim().is_empty() {
+        bail!("Cookie 名称不能为空");
+    }
+    let same_site = normalize_same_site(c.same_site.as_deref());
+    // Both CDP and WebView2 reject SameSite=None unless Secure is set
+    let secure = c.secure || same_site == Some("None");
+    let mut p = json!({
+        "name": c.name,
+        "value": c.value,
+        "path": if c.path.is_empty() { "/" } else { c.path.as_str() },
+        "httpOnly": c.http_only,
+        "secure": secure,
+    });
+    if !c.domain.trim().is_empty() {
+        p["domain"] = json!(c.domain.trim());
+    } else if let Some(u) = fallback_url.filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
+        p["url"] = json!(u);
+    } else {
+        bail!("Cookie {} 缺少 domain 或有效网址", c.name);
+    }
+    if let Some(s) = same_site {
+        p["sameSite"] = json!(s);
+    }
+    if let Some(exp) = c.expires.filter(|t| *t > 0.0) {
+        p["expires"] = json!(exp);
+    }
+    if let Some(pk) = c.partition_key.as_ref().filter(|v| !v.is_null()) {
+        p["partitionKey"] = pk.clone();
+    }
+    Ok(p)
+}
+
+impl Browser {
+    /// List structured cookies from CDP (`all: true` queries browser-wide storage; otherwise queries `url` or current tab).
+    pub async fn cookies_list_raw(&self, url: Option<&str>, all: bool) -> Result<Vec<RawCookie>> {
+        let r = if all {
+            self.cdp().call(None, "Storage.getCookies", json!({})).await?
+        } else {
+            let tab = self.current_raw()?;
+            let target_url = url.filter(|u| !u.is_empty()).unwrap_or(&tab.url);
+            if target_url.starts_with("http://") || target_url.starts_with("https://") {
+                self.cdp().call(Some(&tab.session), "Network.getCookies", json!({"urls": [target_url]})).await?
+            } else {
+                json!({"cookies": []})
+            }
+        };
+        Ok(r["cookies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(raw_cookie_from_cdp)
+            .collect())
+    }
+
+    /// Set or update one cookie via CDP.
+    pub async fn cookie_set_raw(&self, c: &RawCookie, fallback_url: Option<&str>) -> Result<()> {
+        let tab_info = self.current_raw().ok();
+        let tab_url = tab_info.as_ref().map(|t| t.url.as_str());
+        let p = cdp_cookie_param(c, fallback_url.or(tab_url))?;
+        if let Some(tab) = tab_info {
+            let r = self.cdp().call(Some(&tab.session), "Network.setCookie", p).await?;
+            if r["success"] == json!(false) {
+                bail!("浏览器拒绝了这个 Cookie（检查 domain、secure 和 sameSite 设置）");
+            }
+        } else {
+            self.cdp().call(None, "Storage.setCookies", json!({"cookies": [p]})).await?;
+        }
+        Ok(())
+    }
+
+    /// Best-effort batch import of cookies into CDP (skips already-expired or invalid entries).
+    pub async fn cookies_import_raw(&self, cookies: &[RawCookie]) -> Result<(usize, usize)> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        for c in cookies {
+            if c.expires.is_some_and(|t| t > 0.0 && t < now) {
+                skipped += 1;
+                continue;
+            }
+            if self.cookie_set_raw(c, None).await.is_ok() {
+                imported += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        Ok((imported, skipped))
+    }
+
+    /// Delete one cookie via CDP.
+    pub async fn cookie_delete_raw(
+        &self,
+        name: &str,
+        domain: Option<&str>,
+        path: Option<&str>,
+        url: Option<&str>,
+        partition_key: Option<&Value>,
+    ) -> Result<()> {
+        if name.trim().is_empty() {
+            bail!("缺少 Cookie 名称");
+        }
+        let tab = self.current_raw()?;
+        let mut p = json!({"name": name});
+        if let Some(d) = domain.filter(|d| !d.trim().is_empty()) {
+            p["domain"] = json!(d.trim());
+        } else {
+            let target_url = url.filter(|u| !u.is_empty()).unwrap_or(&tab.url);
+            p["url"] = json!(target_url);
+        }
+        if let Some(path) = path.filter(|s| !s.is_empty()) {
+            p["path"] = json!(path);
+        }
+        if let Some(pk) = partition_key.filter(|v| !v.is_null()) {
+            p["partitionKey"] = pk.clone();
+        }
+        self.cdp().call(Some(&tab.session), "Network.deleteCookies", p).await?;
+        Ok(())
+    }
+
+    /// Clear browser cookies and/or HTTP cache via CDP.
+    pub async fn clear_data_raw(&self, cookies: bool, cache: bool) -> Result<()> {
+        let tab = self.current_raw()?;
+        if cookies {
+            self.cdp().call(Some(&tab.session), "Network.clearBrowserCookies", json!({})).await?;
+        }
+        if cache {
+            self.cdp().call(Some(&tab.session), "Network.clearBrowserCache", json!({})).await?;
+        }
+        Ok(())
+    }
+}
+
 /// Line diff of two snapshots: `+` added, `-` removed, unchanged lines left out. LCS on lines; very large pairs
 /// fall back to set difference
 pub fn diff_lines(old: &str, new: &str) -> (String, usize, usize) {
@@ -633,5 +812,42 @@ mod tests {
         assert_eq!(d, "- - b\n+ - d");
         assert_eq!((add, del), (1, 1));
         assert_eq!(diff_lines("x", "x"), (String::new(), 0, 0));
+    }
+
+    #[test]
+    fn raw_cookie_mapping_and_samesite_guard() {
+        let pk_obj = json!({ "topLevelSite": "https://parent.example", "hasCrossSiteAncestor": true });
+        let parsed = raw_cookie_from_cdp(&json!({
+            "name": "sid",
+            "value": "abc",
+            "domain": ".example.com",
+            "path": "/app",
+            "expires": -1,
+            "httpOnly": true,
+            "secure": false,
+            "sameSite": "None",
+            "partitionKey": pk_obj
+        }))
+        .unwrap();
+        assert_eq!(parsed.expires, None);
+        assert!(parsed.http_only);
+        assert_eq!(parsed.same_site.as_deref(), Some("None"));
+        assert_eq!(parsed.partition_key.as_ref(), Some(&pk_obj));
+
+        let param = cdp_cookie_param(&parsed, None).unwrap();
+        assert_eq!(param["secure"], json!(true));
+        assert_eq!(param["sameSite"], json!("None"));
+        assert_eq!(param["domain"], json!(".example.com"));
+        assert_eq!(param["partitionKey"], pk_obj);
+        assert!(param.get("expires").is_none());
+
+        let str_pk = raw_cookie_from_cdp(&json!({
+            "name": "chips",
+            "value": "1",
+            "domain": "a.test",
+            "partitionKey": "https://top.test"
+        }))
+        .unwrap();
+        assert_eq!(cdp_cookie_param(&str_pk, None).unwrap()["partitionKey"], json!("https://top.test"));
     }
 }

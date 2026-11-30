@@ -23,6 +23,7 @@
     "prefsSub": "Appearance, language, notifications, proxy"
   },
   "host": {
+    "browser": "{{name}}: New Web Browser",
     "history": "{{name}}: Session History",
     "files": "{{name}}: Files",
     "stats": "{{name}}: Usage Stats",
