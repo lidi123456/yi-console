@@ -1017,6 +1017,21 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
             </div>
             <div className="composer-wrap">
               <LimitDock hostId={hostId} info={info} connected={connected} />
+              {info.status === 'exited' &&
+                !!info.externalId &&
+                info.lastSeq === 0 &&
+                !['claude', 'codex', 'qoder', 'shell', 'files', 'browser'].includes(info.tool) &&
+                data.events.length === 0 && (
+                  <div className="session-recover" role="status">
+                    <span className="session-recover-text">
+                      {t('silentImportedReplayHint', { tool: TOOL_LABEL[info.tool] })}
+                    </span>
+                    <button className="btn primary small" disabled={!connected || recovering} onClick={recover}>
+                      {recovering && <span className="spinner" />}
+                      {recovering ? t('loadingHistory') : t('loadHistory')}
+                    </button>
+                  </div>
+                )}
               {info.status === 'error' && (
                 <div className="session-recover" role="status">
                   <span className="session-recover-text">

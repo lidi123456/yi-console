@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getT, isEn } from '../i18n';
 import { hubCall, rpc } from '../transport';
-import { errorToast, navigate, openNewSession, setState, toast, useStore, type HostEntry } from '../store';
+import { errorToast, navigate, openCliImportModal, openNewSession, setState, toast, useStore, type HostEntry } from '../store';
 import { isHostSession, isSideChatSession, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
@@ -331,7 +331,7 @@ function useSlowClock() {
 /** Context menu for directory rows in the sidebar */
 function dirMenu(hostId: string, cwd: string, connected: boolean): (MenuItem | '-')[] {
   return [
-    { label: tx('searchHistoryInDirectory'), icon: 'history', disabled: !connected, run: () => navigate({ kind: 'history', hostId, cwd }) },
+    { label: tx('searchHistoryInDirectory'), icon: 'history', disabled: !connected, run: () => openCliImportModal(hostId, cwd) },
     { label: tx('newSessionInDirectory'), icon: 'plus', disabled: !connected, run: () => openNewSession({ hostId, cwd }) },
     { label: tx('browseDirectory'), icon: 'folder', disabled: !connected, run: () => navigate({ kind: 'files', hostId, path: cwd }) },
     { label: tx('openTerminalInDirectory'), icon: 'terminal', disabled: !connected, run: () => openTerminal(hostId, cwd) },
@@ -713,7 +713,12 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
             </>
           )}
           {connected && sessions && !sessions.some(listed) && (
-            <div className="muted small pad-x">{tx('noSessionsYetClickTo')}</div>
+            <div className="muted small pad-x">
+              {tx('noSessionsYetClickTo')}{' '}
+              <button type="button" className="link-btn" onClick={() => navigate({ kind: 'history', hostId: id })}>
+                {tx('importExternalHistoryLink')}
+              </button>
+            </div>
           )}
         </div>
       )}

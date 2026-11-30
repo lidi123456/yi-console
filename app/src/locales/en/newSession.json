@@ -89,5 +89,8 @@
   "browserContainerColor": "Container color",
   "sharingContainerSummary": "Shares cookies and logins from \"{{name}}\" ({{count}} active session(s))",
   "browserPersistLabel": "Keep container cookies & cache after deleting this session",
-  "openBrowser": "Open Browser"
+  "openBrowser": "Open Browser",
+  "historyDiscoveryBanner": "Found {{count}} unimported CLI session(s) across {{projects}} project(s) from the last 7 days",
+  "historyDiscoveryAction": "Review & Import",
+  "historyDiscoveryDismiss": "Dismiss"
 }

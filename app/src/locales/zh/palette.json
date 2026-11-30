@@ -17,6 +17,8 @@
   },
   "actions": {
     "newSession": "新建会话",
+    "continueCli": "继续外部 CLI 会话",
+    "continueCliSub": "从本地工具历史选择或批量静默导入",
     "overview": "总览",
     "hosts": "主机管理",
     "prefs": "系统设置",
@@ -24,7 +26,7 @@
   },
   "host": {
     "browser": "{{name}}：新建 Web 浏览器",
-    "history": "{{name}}：历史会话",
+    "history": "{{name}}：导入外部历史",
     "files": "{{name}}：文件",
     "stats": "{{name}}：用量",
     "ports": "{{name}}：端口转发",

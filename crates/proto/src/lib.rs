@@ -1282,8 +1282,79 @@ pub struct HistoryEntry {
     pub updated_at: i64,
     #[serde(default)]
     pub message_count: Option<u64>,
-    /// Whether history can be read offline (claude/codex read files; ACP tools need a resume to view)
+    /// Whether history can be read offline (claude/codex/qoder read files; ACP tools need a resume to view)
     pub readable: bool,
+    /// Existing top-level Yi Console session ID already bound to `(tool, id)`, if any
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_session_id: Option<String>,
+    /// Main git repository root when `cwd` is inside a linked worktree or subfolder
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
+    /// Git branch name detected without spawning git
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Source log file size in bytes when known
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+    /// Whether this entry belongs to a noisy/temporary directory or empty shell session
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noise: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryListResponse {
+    pub entries: Vec<HistoryEntry>,
+    pub noise_count: usize,
+    pub from_cache: bool,
+    pub syncing: bool,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryReadResponse {
+    pub events: Vec<Event>,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryImportItem {
+    pub tool: ToolKind,
+    pub id: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<i64>,
+    #[serde(default)]
+    pub mode: Option<SessionMode>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryImportResultItem {
+    pub tool: ToolKind,
+    pub external_id: String,
+    pub session_id: String,
+    pub already_existed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryImportResponse {
+    pub results: Vec<HistoryImportResultItem>,
+    pub imported: usize,
+    pub skipped: usize,
+    pub failed: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1676,6 +1747,7 @@ pub mod methods {
     pub const PTY_SCROLL: &str = "pty.scroll";
     pub const HISTORY_LIST: &str = "history.list";
     pub const HISTORY_READ: &str = "history.read";
+    pub const HISTORY_IMPORT: &str = "history.import";
     pub const FS_LIST: &str = "fs.list";
     /// {path, tail?} -> {path, size, modified, truncated, binary, content}; with image: true (≤10MB) or raw: true (any file ≤50MB) returns {path, size, modified, base64}
     pub const FS_READ: &str = "fs.read";

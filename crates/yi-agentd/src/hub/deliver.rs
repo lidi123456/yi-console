@@ -234,7 +234,8 @@ impl Hub {
         let mut tx = match self.running_tx(rt) {
             Some(tx) => tx,
             None => {
-                let spec = self.spec_for(info, false, 120, 32).map_err(DeliverError::BeforeCommit)?;
+                let replay = self.needs_history_replay(info);
+                let spec = self.spec_for(info, replay, 120, 32).map_err(DeliverError::BeforeCommit)?;
                 self.launch_if_stopped(rt, spec).map_err(DeliverError::BeforeCommit)?
             }
         };

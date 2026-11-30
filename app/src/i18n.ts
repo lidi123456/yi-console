@@ -418,6 +418,11 @@ const ERR_PATTERNS: [RegExp, string | ((...m: string[]) => string)][] = [
   [/^清理缓存超时$/, 'Timed out clearing cache'],
   [/^清理缓存失败$/, 'Failed to clear cache'],
   [/^未知的清理范围$/, 'Unknown clear scope'],
+  [/^该工具不支持导入历史$/, 'This tool does not support importing history'],
+  [/^缺少外部会话 ID$/, 'Missing external session ID'],
+  [/^未找到所选账号[:：]\s*(.+)$/, (_, id) => `Selected account not found: ${id}`],
+  [/^复制工具 (.+?) 会话到所选账号失败[:：]\s*(.+)$/, (_, tool, err) => `Failed to copy ${tool} session history to selected account: ${err}`],
+  [/^迁移 Cursor 会话到(.+?)模式失败[:：]\s*(.+)$/, (_, m, err) => `Failed to migrate Cursor session to ${m === '终端' ? 'terminal' : 'chat'} mode: ${err}`],
 ];
 
 /** Translate Chinese error messages from the backend or runtime (applies in the English UI) */

@@ -698,6 +698,51 @@ export interface HistoryEntry {
   updatedAt: number;
   messageCount?: number | null;
   readable: boolean;
+  importedSessionId?: string | null;
+  projectRoot?: string | null;
+  branch?: string | null;
+  fileSize?: number | null;
+  noise?: boolean;
+}
+
+export interface HistoryListResponse {
+  entries: HistoryEntry[];
+  noiseCount: number;
+  fromCache: boolean;
+  syncing: boolean;
+  truncated: boolean;
+  elapsedMs: number;
+}
+
+export interface HistoryReadResponse {
+  events: HubEvent[];
+  truncated: boolean;
+  fileSize?: number | null;
+}
+
+export interface HistoryImportItem {
+  tool: ToolKind;
+  id: string;
+  cwd: string;
+  title?: string;
+  updatedAt?: number;
+  mode?: SessionMode;
+  accountId?: string;
+}
+
+export interface HistoryImportResultItem {
+  tool: ToolKind;
+  externalId: string;
+  sessionId: string;
+  alreadyExisted: boolean;
+  error?: string | null;
+}
+
+export interface HistoryImportResponse {
+  results: HistoryImportResultItem[];
+  imported: number;
+  skipped: number;
+  failed: number;
 }
 
 export interface DirEntry {

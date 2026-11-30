@@ -1,25 +1,80 @@
 //! Import history sessions saved by each tool.
-//! - Claude Code: ~/.claude/projects/*/<id>.jsonl, readable offline
-//! - Codex: ~/.codex/sessions/**/rollout-*.jsonl, readable offline
-//! - Cursor: ACP session/list (falls back to scanning ~/.cursor/chats on failure); content is replayed by session/load after resuming
-//! - Kiro: `kiro-cli chat --list-sessions --all-cwds -f json`, likewise replayed after resuming
-//! - Antigravity: ACP session/list (its conversations are SQLite files), replayed by session/load
+//! - Claude Code: ~/.claude/projects/*/<id>.jsonl (Head+Tail fast scan + SQLite index)
+//! - Codex: ~/.codex/sessions/**/rollout-*.jsonl (Head+Tail fast scan + SQLite index)
+//! - Qoder: ~/.qoder/projects/*/<id>.jsonl (Claude-compatible layout)
+//! - CodeBuddy: ~/.codebuddy/projects/*/<id>.jsonl (Head+Tail fast scan + SQLite index)
+//! - Kiro: ~/.kiro/sessions/cli/*.json direct metadata reader (with CLI fallback)
+//! - Cursor: ~/.cursor/{acp-sessions,chats}/*/meta.json direct metadata reader + ACP cache merge
+//! - Antigravity: SQLite ACP cache + non-blocking single-flight ACP session/list sync
 
 use crate::adapters::{claude, codex};
-use crate::util::{parse_iso, truncate};
+use crate::store::{CachedHistoryRow, Store};
+use crate::util::{now_ms, parse_iso, truncate};
 use anyhow::{anyhow, Result};
-use yi_proto::*;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
+use std::fs::File;
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use yi_proto::*;
 
-type CacheKey = (PathBuf, i64, u64);
-static CACHE: Mutex<Option<HashMap<CacheKey, Option<HistoryEntry>>>> = Mutex::new(None);
+const SMALL_FILE_THRESHOLD: u64 = 256 * 1024;
+const HEAD_SCAN_BUDGET: u64 = 512 * 1024;
+const HEAD_FALLBACK_BUDGET: u64 = 2 * 1024 * 1024;
+const TAIL_SCAN_WINDOWS: &[u64] = &[64 * 1024, 256 * 1024, 1024 * 1024];
+const ACP_CACHE_TTL_MS: i64 = 60_000;
+const GIT_META_CACHE_TTL: Duration = Duration::from_secs(60);
 
-fn file_key(p: &Path) -> Option<CacheKey> {
+type AcpWaitResult = std::result::Result<Vec<HistoryEntry>, String>;
+type AcpInflightRx = tokio::sync::watch::Receiver<Option<AcpWaitResult>>;
+
+struct AcpInflightGuard {
+    key: (ToolKind, String),
+}
+
+impl Drop for AcpInflightGuard {
+    fn drop(&mut self) {
+        if let Some(map) = ACP_INFLIGHT.get() {
+            map.lock().unwrap().remove(&self.key);
+        }
+    }
+}
+
+static PATH_CACHE: Mutex<Option<HashMap<(ToolKind, String), PathBuf>>> = Mutex::new(None);
+static GIT_META_CACHE: Mutex<Option<HashMap<String, (Instant, Option<String>, Option<String>)>>> = Mutex::new(None);
+static ACP_INFLIGHT: OnceLock<Mutex<HashMap<(ToolKind, String), AcpInflightRx>>> = OnceLock::new();
+
+#[derive(Debug, Clone, Default)]
+pub struct HistoryListOpts {
+    pub tool: Option<ToolKind>,
+    pub cwd: Option<String>,
+    pub since_ms: Option<i64>,
+    pub limit: Option<usize>,
+    pub include_noise: bool,
+    pub refresh: bool,
+    pub cached_first: bool,
+    pub local_only: bool,
+}
+
+#[derive(Debug, Clone)]
+struct LocalFileRecord {
+    path: PathBuf,
+    mtime_ms: i64,
+    size: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ScannedFile {
+    path: String,
+    mtime_ms: i64,
+    size: u64,
+    entry: Option<HistoryEntry>,
+}
+
+fn file_meta_pair(p: &Path) -> Option<(i64, u64)> {
     let m = std::fs::metadata(p).ok()?;
     let mtime = m
         .modified()
@@ -27,101 +82,764 @@ fn file_key(p: &Path) -> Option<CacheKey> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_millis() as i64;
-    Some((p.to_path_buf(), mtime, m.len()))
+    Some((mtime, m.len()))
 }
 
-fn cached(p: &Path, f: impl FnOnce(&Path, i64) -> Option<HistoryEntry>) -> Option<HistoryEntry> {
-    let key = file_key(p)?;
-    if let Some(v) = CACHE
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .get(&key)
-    {
-        return v.clone();
+fn remember_path(tool: ToolKind, id: &str, p: &Path) {
+    if id.is_empty() {
+        return;
     }
-    let v = f(p, key.1);
-    CACHE
+    PATH_CACHE
         .lock()
         .unwrap()
         .get_or_insert_with(HashMap::new)
-        .insert(key, v.clone());
-    v
+        .insert((tool, id.to_string()), p.to_path_buf());
 }
 
+fn lookup_cached_path(tool: ToolKind, id: &str) -> Option<PathBuf> {
+    let p = PATH_CACHE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&(tool, id.to_string())).cloned())?;
+    p.is_file().then_some(p)
+}
+
+/// Legacy signature preserved for terminal session inference (`hub/terminal.rs`).
 pub async fn list(
     tool: Option<ToolKind>,
     settings: &DaemonSettings,
     accounts: Option<&crate::accounts::AccountManager>,
 ) -> Vec<HistoryEntry> {
-    let mut out = vec![];
-    let want = |t: ToolKind| tool.map(|x| x == t).unwrap_or(true);
-    if want(ToolKind::Claude) {
-        out.extend(tokio::task::spawn_blocking(list_claude).await.unwrap_or_default());
-    }
-    if want(ToolKind::Codex) {
-        out.extend(tokio::task::spawn_blocking(list_codex).await.unwrap_or_default());
-    }
-    if want(ToolKind::Qoder) && crate::tools::resolve(ToolKind::Qoder, settings).is_some() {
-        out.extend(tokio::task::spawn_blocking(list_qoder).await.unwrap_or_default());
-    }
-    if want(ToolKind::Codebuddy) && crate::tools::resolve(ToolKind::Codebuddy, settings).is_some() {
-        out.extend(tokio::task::spawn_blocking(list_codebuddy).await.unwrap_or_default());
-    }
-    if want(ToolKind::Kiro) {
-        if let Some(p) = crate::tools::resolve(ToolKind::Kiro, settings) {
-            out.extend(list_kiro(&p).await.unwrap_or_default());
+    let opts = HistoryListOpts {
+        tool,
+        include_noise: true,
+        refresh: true,
+        cached_first: false,
+        ..Default::default()
+    };
+    let imported = HashMap::new();
+    list_query_with_store(opts, None, settings, accounts, &imported)
+        .await
+        .entries
+}
+
+/// Full 3-tier history query used by `history.list` RPC.
+pub async fn list_query(
+    opts: HistoryListOpts,
+    store: &Store,
+    settings: &DaemonSettings,
+    accounts: Option<&crate::accounts::AccountManager>,
+    imported_map: &HashMap<(ToolKind, String), String>,
+) -> HistoryListResponse {
+    list_query_with_store(opts, Some(store), settings, accounts, imported_map).await
+}
+
+async fn list_query_with_store(
+    opts: HistoryListOpts,
+    store: Option<&Store>,
+    settings: &DaemonSettings,
+    accounts: Option<&crate::accounts::AccountManager>,
+    imported_map: &HashMap<(ToolKind, String), String>,
+) -> HistoryListResponse {
+    let t0 = Instant::now();
+    let want = |t: ToolKind| opts.tool.map(|x| x == t).unwrap_or(true);
+    let mut raw: Vec<(HistoryEntry, Option<PathBuf>)> = vec![];
+    let mut from_cache = false;
+    let mut syncing = false;
+
+    // File-backed local tools (Claude, Codex, Qoder, CodeBuddy, Kiro, Cursor local)
+    let want_claude = want(ToolKind::Claude);
+    let want_codex = want(ToolKind::Codex);
+    let want_qoder = want(ToolKind::Qoder) && crate::tools::resolve(ToolKind::Qoder, settings).is_some();
+    let want_codebuddy = want(ToolKind::Codebuddy) && crate::tools::resolve(ToolKind::Codebuddy, settings).is_some();
+    let want_kiro = want(ToolKind::Kiro);
+    let want_cursor = want(ToolKind::Cursor);
+    let want_agy = want(ToolKind::Antigravity);
+
+    if want_claude {
+        let index = store
+            .and_then(|s| s.load_history_index(ToolKind::Claude.as_str()).ok())
+            .unwrap_or_default();
+        let since = opts.since_ms;
+        let (entries, upserts, stale, hit_cache) =
+            tokio::task::spawn_blocking(move || scan_claude_indexed(index, since))
+                .await
+                .unwrap_or_default();
+        if let Some(s) = store {
+            let _ = s.upsert_history_index_batch(ToolKind::Claude.as_str(), &upserts, &stale);
         }
+        from_cache |= hit_cache;
+        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
     }
-    if want(ToolKind::Antigravity) {
-        if let Some(p) = crate::tools::resolve(ToolKind::Antigravity, settings) {
-            let resolved = accounts.and_then(|a| a.resolve(ToolKind::Antigravity, None));
-            let env = resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default();
-            let unset = resolved.as_ref().map(|r| r.env_unset.clone()).unwrap_or_default();
-            let auth_method = resolved.and_then(|r| r.auth_method);
-            out.extend(
-                list_acp(ToolKind::Antigravity, &p, &env, &unset, auth_method.as_deref())
+
+    if want_codex {
+        let index = store
+            .and_then(|s| s.load_history_index(ToolKind::Codex.as_str()).ok())
+            .unwrap_or_default();
+        let since = opts.since_ms;
+        let (entries, upserts, stale, hit_cache) =
+            tokio::task::spawn_blocking(move || scan_codex_indexed(index, since))
+                .await
+                .unwrap_or_default();
+        if let Some(s) = store {
+            let _ = s.upsert_history_index_batch(ToolKind::Codex.as_str(), &upserts, &stale);
+        }
+        from_cache |= hit_cache;
+        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
+    }
+
+    if want_qoder {
+        let index = store
+            .and_then(|s| s.load_history_index(ToolKind::Qoder.as_str()).ok())
+            .unwrap_or_default();
+        let since = opts.since_ms;
+        let (entries, upserts, stale, hit_cache) =
+            tokio::task::spawn_blocking(move || scan_qoder_indexed(index, since))
+                .await
+                .unwrap_or_default();
+        if let Some(s) = store {
+            let _ = s.upsert_history_index_batch(ToolKind::Qoder.as_str(), &upserts, &stale);
+        }
+        from_cache |= hit_cache;
+        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
+    }
+
+    if want_codebuddy {
+        let index = store
+            .and_then(|s| s.load_history_index(ToolKind::Codebuddy.as_str()).ok())
+            .unwrap_or_default();
+        let since = opts.since_ms;
+        let (entries, upserts, stale, hit_cache) =
+            tokio::task::spawn_blocking(move || scan_codebuddy_indexed(index, since))
+                .await
+                .unwrap_or_default();
+        if let Some(s) = store {
+            let _ = s.upsert_history_index_batch(ToolKind::Codebuddy.as_str(), &upserts, &stale);
+        }
+        from_cache |= hit_cache;
+        raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
+    }
+
+    if want_kiro {
+        let index = store
+            .and_then(|s| s.load_history_index(ToolKind::Kiro.as_str()).ok())
+            .unwrap_or_default();
+        let has_local_dir = kiro_cli_dir().is_dir();
+        if has_local_dir {
+            let since = opts.since_ms;
+            let (entries, upserts, stale, hit_cache) =
+                tokio::task::spawn_blocking(move || scan_kiro_indexed(index, since))
                     .await
-                    .unwrap_or_default(),
-            );
+                    .unwrap_or_default();
+            if let Some(s) = store {
+                let _ = s.upsert_history_index_batch(ToolKind::Kiro.as_str(), &upserts, &stale);
+            }
+            from_cache |= hit_cache;
+            if !entries.is_empty() || opts.local_only || !opts.refresh {
+                raw.extend(entries.into_iter().map(|(e, p)| (e, Some(p))));
+            } else if let Some(p) = crate::tools::resolve(ToolKind::Kiro, settings) {
+                raw.extend(
+                    list_kiro(&p)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| (e, None)),
+                );
+            }
+        } else if !opts.local_only {
+            if let Some(p) = crate::tools::resolve(ToolKind::Kiro, settings) {
+                raw.extend(
+                    list_kiro(&p)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| (e, None)),
+                );
+            }
         }
     }
-    if want(ToolKind::Cursor) {
-        if let Some(p) = crate::tools::resolve(ToolKind::Cursor, settings) {
-            let resolved = accounts.and_then(|a| a.resolve(ToolKind::Cursor, None));
-            if let (Some(mgr), Some(res)) = (accounts, &resolved) {
-                if res.auth_kind == AccountAuthKind::Oauth {
-                    mgr.restore_cursor_oauth_if_api_key_polluted(&res.id);
+
+    if want_cursor {
+        let mut local_entries = tokio::task::spawn_blocking(list_cursor_local)
+            .await
+            .unwrap_or_default();
+        let resolved = accounts.and_then(|a| a.resolve(ToolKind::Cursor, None));
+        let account_key = resolved
+            .as_ref()
+            .map(|r| r.id.clone())
+            .unwrap_or_else(|| "default".to_string());
+        let cached_acp = store.and_then(|s| {
+            s.load_history_acp_cache(ToolKind::Cursor.as_str(), &account_key)
+                .ok()
+                .flatten()
+        });
+        let now = now_ms();
+        let cache_fresh = cached_acp
+            .as_ref()
+            .is_some_and(|(ts, _)| now.saturating_sub(*ts) < ACP_CACHE_TTL_MS);
+        if let Some((_, acp_entries)) = cached_acp {
+            merge_cursor_acp_metadata(&mut local_entries, &acp_entries);
+            from_cache = true;
+        }
+        if !opts.local_only {
+            if let Some(p) = crate::tools::resolve(ToolKind::Cursor, settings) {
+                if opts.refresh || !opts.cached_first {
+                    if let (Some(mgr), Some(res)) = (accounts, &resolved) {
+                        if res.auth_kind == AccountAuthKind::Oauth {
+                            mgr.restore_cursor_oauth_if_api_key_polluted(&res.id);
+                        }
+                    }
+                    let env = resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default();
+                    let unset = resolved.as_ref().map(|r| r.env_unset.clone()).unwrap_or_default();
+                    if let Ok(acp_entries) = list_acp_singleflight(
+                        ToolKind::Cursor,
+                        &account_key,
+                        &p,
+                        &env,
+                        &unset,
+                        None,
+                        store,
+                    )
+                    .await
+                    {
+                        merge_cursor_acp_metadata(&mut local_entries, &acp_entries);
+                    }
+                } else if !cache_fresh {
+                    syncing = true;
                 }
             }
-            let env = resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default();
-            let unset = resolved.as_ref().map(|r| r.env_unset.clone()).unwrap_or_default();
-            match list_acp(ToolKind::Cursor, &p, &env, &unset, None).await {
-                Ok(v) if !v.is_empty() => out.extend(v),
-                _ => out.extend(list_cursor_dirs()),
+        }
+        raw.extend(local_entries.into_iter().map(|e| (e, None)));
+    }
+
+    if want_agy {
+        if let Some(p) = crate::tools::resolve(ToolKind::Antigravity, settings) {
+            let resolved = accounts.and_then(|a| a.resolve(ToolKind::Antigravity, None));
+            let account_key = resolved
+                .as_ref()
+                .map(|r| r.id.clone())
+                .unwrap_or_else(|| "default".to_string());
+            let cached_acp = store.and_then(|s| {
+                s.load_history_acp_cache(ToolKind::Antigravity.as_str(), &account_key)
+                    .ok()
+                    .flatten()
+            });
+            let now = now_ms();
+            let cache_fresh = cached_acp
+                .as_ref()
+                .is_some_and(|(ts, _)| now.saturating_sub(*ts) < ACP_CACHE_TTL_MS);
+
+            if opts.local_only {
+                if let Some((_, entries)) = cached_acp {
+                    raw.extend(entries.into_iter().map(|e| (e, None)));
+                    from_cache = true;
+                }
+            } else if opts.cached_first && !opts.refresh {
+                if let Some((_, entries)) = cached_acp {
+                    raw.extend(entries.into_iter().map(|e| (e, None)));
+                    from_cache = true;
+                    if !cache_fresh {
+                        syncing = true;
+                    }
+                } else {
+                    syncing = true;
+                }
+            } else {
+                let env = resolved.as_ref().map(|r| r.env.clone()).unwrap_or_default();
+                let unset = resolved.as_ref().map(|r| r.env_unset.clone()).unwrap_or_default();
+                let auth_method = resolved.and_then(|r| r.auth_method);
+                if let Ok(entries) = list_acp_singleflight(
+                    ToolKind::Antigravity,
+                    &account_key,
+                    &p,
+                    &env,
+                    &unset,
+                    auth_method.as_deref(),
+                    store,
+                )
+                .await
+                {
+                    raw.extend(entries.into_iter().map(|e| (e, None)));
+                } else if let Some((_, entries)) = cached_acp {
+                    raw.extend(entries.into_iter().map(|e| (e, None)));
+                    from_cache = true;
+                }
             }
         }
     }
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    out
+
+    // Deduplicate same (tool, id) entries if multiple roots/sources surfaced the same id,
+    // carrying along the winning source path so PATH_CACHE points to the selected copy.
+    let deduped = deduplicate_history_entries(raw);
+
+    for (entry, path) in &deduped {
+        if let Some(p) = path {
+            remember_path(entry.tool, &entry.id, p);
+        }
+    }
+
+    // Enrich project_root, branch, imported_session_id, noise flag; apply since_ms, cwd & noise filters.
+    let filter_cwd = opts.cwd.as_deref().map(norm_dir).filter(|s| !s.is_empty());
+    let mut noise_count = 0usize;
+    let mut filtered = Vec::with_capacity(deduped.len());
+
+    for (mut e, _) in deduped {
+        if let Some(since) = opts.since_ms {
+            if e.updated_at < since {
+                continue;
+            }
+        }
+        if !e.cwd.is_empty() {
+            let (root, branch) = resolve_project_info(&e.cwd);
+            e.project_root = root;
+            e.branch = branch;
+        }
+        if let Some(sid) = imported_map.get(&(e.tool, e.id.clone())) {
+            e.imported_session_id = Some(sid.clone());
+        }
+        if let Some(ref fc) = filter_cwd {
+            let cwd_match = !e.cwd.is_empty() && under_dir(&norm_dir(&e.cwd), fc);
+            let root_match = e
+                .project_root
+                .as_deref()
+                .is_some_and(|r| under_dir(&norm_dir(r), fc));
+            if !cwd_match && !root_match {
+                continue;
+            }
+        }
+        let noisy = is_noise_entry(&e);
+        e.noise = noisy;
+        if noisy {
+            noise_count += 1;
+            if !opts.include_noise {
+                continue;
+            }
+        }
+        filtered.push(e);
+    }
+
+    filtered.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let mut truncated = false;
+    if let Some(limit) = opts.limit {
+        if filtered.len() > limit {
+            filtered.truncate(limit);
+            truncated = true;
+        }
+    }
+
+    HistoryListResponse {
+        entries: filtered,
+        noise_count,
+        from_cache,
+        syncing,
+        truncated,
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    }
+}
+
+/// Deduplicate same `(tool, id)` entries across roots/accounts, keeping the newest entry and source path.
+fn deduplicate_history_entries(
+    raw: Vec<(HistoryEntry, Option<PathBuf>)>,
+) -> Vec<(HistoryEntry, Option<PathBuf>)> {
+    let mut seen: HashMap<(ToolKind, String), usize> = HashMap::new();
+    let mut deduped: Vec<(HistoryEntry, Option<PathBuf>)> = Vec::with_capacity(raw.len());
+    for (entry, path) in raw {
+        let key = (entry.tool, entry.id.clone());
+        if let Some(&idx) = seen.get(&key) {
+            let (existing, existing_path) = &mut deduped[idx];
+            if entry.updated_at > existing.updated_at {
+                let fallback_title = existing.title.clone();
+                let fallback_cwd = existing.cwd.clone();
+                *existing = entry;
+                if path.is_some() {
+                    *existing_path = path;
+                }
+                if existing.title.is_empty()
+                    || existing.title == "(无标题)"
+                    || existing.title == "(Cursor 会话)"
+                {
+                    existing.title = fallback_title;
+                }
+                if existing.cwd.is_empty() {
+                    existing.cwd = fallback_cwd;
+                }
+            } else if existing_path.is_none() && path.is_some() {
+                *existing_path = path;
+            }
+        } else {
+            seen.insert(key, deduped.len());
+            deduped.push((entry, path));
+        }
+    }
+    deduped
+}
+
+/// Read conversation events using `data_dir` first when targeting an isolated account profile.
+pub fn read_in(tool: ToolKind, id: &str, data_dir: Option<&Path>) -> Result<Vec<EventBody>> {
+    match tool {
+        ToolKind::Claude => {
+            let p = find_tool_file_in(tool, id, data_dir)
+                .ok_or_else(|| anyhow!("找不到 Claude 会话 {id}"))?;
+            read_claude_limited(&p, None).map(|(evs, _)| evs)
+        }
+        ToolKind::Codex => {
+            let p = find_tool_file_in(tool, id, data_dir)
+                .ok_or_else(|| anyhow!("找不到 Codex 会话 {id}"))?;
+            read_codex_limited(&p, None).map(|(evs, _)| evs)
+        }
+        ToolKind::Qoder => {
+            let p = find_tool_file_in(tool, id, data_dir)
+                .ok_or_else(|| anyhow!("找不到 Qoder 会话 {id}"))?;
+            read_claude_limited(&p, None).map(|(evs, _)| evs)
+        }
+        _ => read(tool, id),
+    }
 }
 
 pub fn read(tool: ToolKind, id: &str) -> Result<Vec<EventBody>> {
+    read_limited(tool, id, None).map(|(evs, _, _)| evs)
+}
+
+/// Read conversation events for preview or import, with an optional event cap to protect large logs.
+pub fn read_limited(
+    tool: ToolKind,
+    id: &str,
+    max_events: Option<usize>,
+) -> Result<(Vec<EventBody>, bool, Option<u64>)> {
     match tool {
         ToolKind::Claude => {
             let p = find_claude_file(id).ok_or_else(|| anyhow!("找不到 Claude 会话 {id}"))?;
-            read_claude(&p)
+            let size = std::fs::metadata(&p).ok().map(|m| m.len());
+            let (evs, truncated) = read_claude_limited(&p, max_events)?;
+            Ok((evs, truncated, size))
         }
         ToolKind::Codex => {
             let p = find_codex_file(id).ok_or_else(|| anyhow!("找不到 Codex 会话 {id}"))?;
-            read_codex(&p)
+            let size = std::fs::metadata(&p).ok().map(|m| m.len());
+            let (evs, truncated) = read_codex_limited(&p, max_events)?;
+            Ok((evs, truncated, size))
         }
         ToolKind::Qoder => {
             let p = find_qoder_file(id).ok_or_else(|| anyhow!("找不到 Qoder 会话 {id}"))?;
-            read_claude(&p)
+            let size = std::fs::metadata(&p).ok().map(|m| m.len());
+            let (evs, truncated) = read_claude_limited(&p, max_events)?;
+            Ok((evs, truncated, size))
         }
         _ => Err(anyhow!("该工具的历史需要“继续会话”后才能查看")),
     }
+}
+
+// ---------------- Path normalization, Git project resolution, noise filter ----------------
+
+fn norm_dir(p: &str) -> String {
+    let mut s = p.trim().trim_start_matches(r"\\?\").to_string();
+    let home = crate::paths::home().to_string_lossy().to_string();
+    if s == "~" || s.starts_with("~/") || s.starts_with("~\\") {
+        s = format!("{}{}", home, &s[1..]);
+    }
+    s = s.replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        s.pop();
+    }
+    if s.len() >= 2 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' {
+        s = s.to_lowercase();
+    }
+    s
+}
+
+fn under_dir(p: &str, dir: &str) -> bool {
+    p == dir || (dir == "/" && p.starts_with('/')) || p.starts_with(&format!("{dir}/"))
+}
+
+fn is_noise_entry(e: &HistoryEntry) -> bool {
+    let cwd = e.cwd.trim();
+    if cwd.is_empty() {
+        return true;
+    }
+    let nc = norm_dir(cwd);
+    let base = norm_dir(&crate::paths::base_dir().to_string_lossy());
+    if under_dir(&nc, &format!("{base}/probe")) || under_dir(&nc, &format!("{base}/accounts")) {
+        return true;
+    }
+    if under_dir(&nc, "/tmp") || under_dir(&nc, "/private/tmp") || under_dir(&nc, "/var/folders") {
+        return true;
+    }
+    let sys_tmp = norm_dir(&std::env::temp_dir().to_string_lossy());
+    if !sys_tmp.is_empty() && under_dir(&nc, &sys_tmp) {
+        return true;
+    }
+    if e.message_count == Some(0) {
+        return true;
+    }
+    false
+}
+
+fn read_head_branch(git_dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let trimmed = head.trim();
+    if let Some(r) = trimmed.strip_prefix("ref: ") {
+        Some(
+            r.strip_prefix("refs/heads/")
+                .unwrap_or(r)
+                .to_string(),
+        )
+    } else if !trimmed.is_empty() {
+        Some(trimmed.chars().take(7).collect())
+    } else {
+        None
+    }
+}
+
+/// Detect the enclosing git repository root (merging linked worktrees back to their main repo)
+/// and branch without spawning any `git` subprocess.
+pub(crate) fn resolve_project_info(cwd: &str) -> (Option<String>, Option<String>) {
+    let key = norm_dir(cwd);
+    if key.is_empty() {
+        return (None, None);
+    }
+    {
+        let mut cache = GIT_META_CACHE.lock().unwrap();
+        let map = cache.get_or_insert_with(HashMap::new);
+        if let Some((ts, root, branch)) = map.get(&key) {
+            if ts.elapsed() < GIT_META_CACHE_TTL {
+                return (root.clone(), branch.clone());
+            }
+        }
+    }
+    let result = resolve_project_info_uncached(cwd);
+    let mut cache = GIT_META_CACHE.lock().unwrap();
+    let map = cache.get_or_insert_with(HashMap::new);
+    if map.len() > 2048 {
+        map.clear();
+    }
+    map.insert(key, (Instant::now(), result.0.clone(), result.1.clone()));
+    result
+}
+
+fn resolve_project_info_uncached(cwd: &str) -> (Option<String>, Option<String>) {
+    let start = crate::paths::expand(cwd);
+    if !start.exists() {
+        return (None, None);
+    }
+    let mut cur = if start.is_file() {
+        start.parent().map(Path::to_path_buf).unwrap_or(start)
+    } else {
+        start
+    };
+    for _ in 0..8 {
+        let dot_git = cur.join(".git");
+        if dot_git.is_dir() {
+            let branch = read_head_branch(&dot_git);
+            let canon = dot_git
+                .parent()
+                .and_then(|p| p.canonicalize().ok())
+                .unwrap_or_else(|| cur.clone());
+            let clean = canon
+                .to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_string();
+            return (Some(clean), branch);
+        }
+        if dot_git.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&dot_git) {
+                if let Some(raw_gitdir) = content.lines().find_map(|l| l.strip_prefix("gitdir:")) {
+                    let gd_str = raw_gitdir.trim();
+                    let gd_path = if Path::new(gd_str).is_absolute() {
+                        PathBuf::from(gd_str)
+                    } else {
+                        cur.join(gd_str)
+                    };
+                    let branch = read_head_branch(&gd_path);
+                    let common_dir = std::fs::read_to_string(gd_path.join("commondir"))
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(|rel| {
+                            let p = PathBuf::from(&rel);
+                            if p.is_absolute() {
+                                p
+                            } else {
+                                gd_path.join(p)
+                            }
+                        })
+                        .and_then(|p| p.canonicalize().ok());
+                    let main_root = common_dir
+                        .as_deref()
+                        .and_then(|p| p.parent())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| cur.clone());
+                    let clean = main_root
+                        .to_string_lossy()
+                        .trim_start_matches(r"\\?\")
+                        .to_string();
+                    return (Some(clean), branch);
+                }
+            }
+            return (None, None);
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    (None, None)
+}
+
+// ---------------- Indexed parallel scanner helper ----------------
+
+fn collect_records(files: Vec<PathBuf>) -> Vec<LocalFileRecord> {
+    let mut recs: Vec<LocalFileRecord> = files
+        .into_iter()
+        .filter_map(|path| {
+            let (mtime_ms, size) = file_meta_pair(&path)?;
+            Some(LocalFileRecord { path, mtime_ms, size })
+        })
+        .collect();
+    recs.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
+    recs
+}
+
+fn scan_indexed_files<F>(
+    tool: ToolKind,
+    files: Vec<PathBuf>,
+    mut index: HashMap<String, CachedHistoryRow>,
+    since_ms: Option<i64>,
+    scanner: F,
+) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool)
+where
+    F: Fn(&Path, i64, u64) -> Option<HistoryEntry> + Sync,
+{
+    let recs = collect_records(files);
+    let mut entries = Vec::new();
+    let mut to_scan = Vec::new();
+    let mut hit_cache = false;
+
+    for r in recs {
+        let pstr = r.path.to_string_lossy().to_string();
+        if let Some(cached_row) = index.remove(&pstr) {
+            if cached_row.mtime_ms == r.mtime_ms && cached_row.size == r.size {
+                hit_cache = true;
+                if cached_row.valid {
+                    entries.push((
+                        HistoryEntry {
+                            tool,
+                            id: cached_row.id,
+                            cwd: cached_row.cwd,
+                            title: cached_row.title,
+                            updated_at: cached_row.updated_at,
+                            message_count: cached_row.message_count,
+                            readable: cached_row.readable,
+                            imported_session_id: None,
+                            project_root: None,
+                            branch: None,
+                            file_size: Some(r.size),
+                            noise: false,
+                        },
+                        r.path,
+                    ));
+                }
+                continue;
+            }
+        }
+        // Skip files whose mtime is strictly older than `since_ms` when uncached
+        if let Some(since) = since_ms {
+            if r.mtime_ms < since {
+                continue;
+            }
+        }
+        to_scan.push(r);
+    }
+
+    let stale_paths: Vec<String> = index.into_keys().collect();
+    let mut upserts = Vec::with_capacity(to_scan.len());
+
+    if !to_scan.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 6)
+            .min(to_scan.len());
+        let chunk_size = to_scan.len().div_ceil(workers);
+        let scanned: Vec<ScannedFile> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in to_scan.chunks(chunk_size) {
+                let sc = &scanner;
+                handles.push(s.spawn(move || {
+                    chunk
+                        .iter()
+                        .map(|r| ScannedFile {
+                            path: r.path.to_string_lossy().to_string(),
+                            mtime_ms: r.mtime_ms,
+                            size: r.size,
+                            entry: sc(&r.path, r.mtime_ms, r.size),
+                        })
+                        .collect::<Vec<_>>()
+                }));
+            }
+            let mut merged = Vec::with_capacity(to_scan.len());
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    merged.extend(part);
+                }
+            }
+            merged
+        });
+
+        for sf in scanned {
+            let path_buf = PathBuf::from(&sf.path);
+            match sf.entry {
+                Some(mut e) => {
+                    e.file_size = Some(sf.size);
+                    upserts.push(CachedHistoryRow {
+                        path: sf.path,
+                        mtime_ms: sf.mtime_ms,
+                        size: sf.size,
+                        valid: true,
+                        id: e.id.clone(),
+                        cwd: e.cwd.clone(),
+                        title: e.title.clone(),
+                        updated_at: e.updated_at,
+                        message_count: e.message_count,
+                        readable: e.readable,
+                    });
+                    entries.push((e, path_buf));
+                }
+                None => {
+                    upserts.push(CachedHistoryRow {
+                        path: sf.path,
+                        mtime_ms: sf.mtime_ms,
+                        size: sf.size,
+                        valid: false,
+                        id: String::new(),
+                        cwd: String::new(),
+                        title: String::new(),
+                        updated_at: sf.mtime_ms,
+                        message_count: None,
+                        readable: false,
+                    });
+                }
+            }
+        }
+    }
+
+    (entries, upserts, stale_paths, hit_cache)
+}
+
+/// Read the tail `window` bytes of a file cleanly starting from the first complete line.
+fn read_tail_lines_window(f: &mut File, size: u64, window: u64) -> Vec<String> {
+    if size == 0 {
+        return vec![];
+    }
+    let start = size.saturating_sub(window);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return vec![];
+    }
+    let mut reader = BufReader::new(f);
+    if start > 0 {
+        let mut discard = String::new();
+        let _ = reader.read_line(&mut discard);
+    }
+    reader.lines().map_while(Result::ok).collect()
 }
 
 // ---------------- Claude ----------------
@@ -287,79 +1005,161 @@ pub(crate) fn antigravity_transcript_files(root: &Path, since_ms: i64) -> Vec<(S
 
 /// Qoder session files have the same format as Claude's, so reuse the Claude parser
 pub(crate) fn find_qoder_file(id: &str) -> Option<PathBuf> {
-    qoder_files()
-        .into_iter()
-        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(id))
+    if let Some(p) = lookup_cached_path(ToolKind::Qoder, id) {
+        return Some(p);
+    }
+    let p = newest_matching_file(
+        qoder_files()
+            .into_iter()
+            .filter(|p| p.file_stem().and_then(|s| s.to_str()) == Some(id)),
+    )?;
+    remember_path(ToolKind::Qoder, id, &p);
+    Some(p)
 }
 
-fn list_qoder() -> Vec<HistoryEntry> {
-    qoder_files()
+fn newest_matching_file<I: IntoIterator<Item = PathBuf>>(files: I) -> Option<PathBuf> {
+    files
         .into_iter()
-        .filter_map(|p| cached(&p, scan_claude))
-        .map(|mut e| {
+        .max_by_key(|p| file_meta_pair(p).map(|(m, _)| m).unwrap_or(0))
+}
+
+pub(crate) fn find_projects_file_in(projects_dir: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        return None;
+    }
+    let file = format!("{id}.jsonl");
+    let rd = std::fs::read_dir(projects_dir).ok()?;
+    newest_matching_file(
+        rd.flatten()
+            .map(|d| d.path().join(&file))
+            .filter(|p| p.is_file()),
+    )
+}
+
+fn scan_qoder_indexed(
+    index: HashMap<String, CachedHistoryRow>,
+    since_ms: Option<i64>,
+) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
+    scan_indexed_files(ToolKind::Qoder, qoder_files(), index, since_ms, |p, mt, sz| {
+        scan_claude_fast(p, mt, sz).map(|mut e| {
             e.tool = ToolKind::Qoder;
             e
         })
-        .collect()
+    })
 }
 
-fn list_codebuddy() -> Vec<HistoryEntry> {
-    jsonl_files(&codebuddy_root())
-        .into_iter()
-        .filter_map(|p| cached(&p, scan_codebuddy))
-        .collect()
+fn scan_codebuddy_indexed(
+    index: HashMap<String, CachedHistoryRow>,
+    since_ms: Option<i64>,
+) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
+    scan_indexed_files(
+        ToolKind::Codebuddy,
+        jsonl_files(&codebuddy_root()),
+        index,
+        since_ms,
+        scan_codebuddy_fast,
+    )
 }
 
 /// CodeBuddy session files: each line is {type:"message", role, content:[{type:"input_text"|"output_text", text}], sessionId, cwd, timestamp(ms)},
 /// plus {type:"ai-title", aiTitle}. Only listed here; content is replayed through ACP after "continue session"
+#[cfg(test)]
 fn scan_codebuddy(p: &Path, mtime: i64) -> Option<HistoryEntry> {
-    let f = std::fs::File::open(p).ok()?;
+    let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    scan_codebuddy_fast(p, mtime, size)
+}
+
+fn scan_codebuddy_fast(p: &Path, mtime: i64, size: u64) -> Option<HistoryEntry> {
+    let mut f = File::open(p).ok()?;
     let mut id = p.file_stem()?.to_str()?.to_string();
     let mut cwd = String::new();
     let mut first_user: Option<String> = None;
     let mut ai_title: Option<String> = None;
     let mut count = 0u64;
     let mut last_ts = 0i64;
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        if !line.contains("\"type\":\"message\"") && !line.contains("\"type\":\"ai-title\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if v["type"] == "ai-title" {
-            ai_title = v["aiTitle"].as_str().map(str::to_string);
-            continue;
-        }
-        if cwd.is_empty() {
-            cwd = v["cwd"].as_str().unwrap_or("").to_string();
-        }
-        if let Some(s) = v["sessionId"].as_str() {
-            id = s.to_string();
-        }
-        if let Some(ts) = v["timestamp"].as_i64() {
-            last_ts = ts;
-        }
-        let text: String = v["content"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        match v["role"].as_str() {
-            // Command echoes and system reminders are wrapped in <xxx> and don't count as user messages
-            Some("user") if !v["providerData"]["skipRun"].as_bool().unwrap_or(false) && !text.trim_start().starts_with('<') => {
-                if text.trim().is_empty() {
-                    continue;
+    let small = size <= SMALL_FILE_THRESHOLD;
+
+    let mut bytes_read = 0u64;
+    for line in BufReader::new(&f).lines().map_while(Result::ok) {
+        bytes_read += line.len() as u64 + 1;
+        if line.contains("\"type\":\"message\"") || line.contains("\"type\":\"ai-title\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if v["type"] == "ai-title" {
+                    ai_title = v["aiTitle"].as_str().map(str::to_string);
+                } else {
+                    if cwd.is_empty() {
+                        cwd = v["cwd"].as_str().unwrap_or("").to_string();
+                    }
+                    if let Some(s) = v["sessionId"].as_str() {
+                        id = s.to_string();
+                    }
+                    if let Some(ts) = v["timestamp"].as_i64() {
+                        last_ts = last_ts.max(ts);
+                    }
+                    let text: String = v["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|c| c["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    match v["role"].as_str() {
+                        Some("user")
+                            if !v["providerData"]["skipRun"].as_bool().unwrap_or(false)
+                                && !text.trim_start().starts_with('<') =>
+                        {
+                            if !text.trim().is_empty() {
+                                count += 1;
+                                first_user.get_or_insert(text);
+                            }
+                        }
+                        Some("assistant") if !text.trim().is_empty() => count += 1,
+                        _ => {}
+                    }
                 }
-                count += 1;
-                first_user.get_or_insert(text);
             }
-            Some("assistant") if !text.trim().is_empty() => count += 1,
-            _ => {}
+        }
+        if !small {
+            let have_head = !cwd.is_empty() && first_user.is_some();
+            let budget = if first_user.is_some() {
+                HEAD_SCAN_BUDGET
+            } else {
+                HEAD_FALLBACK_BUDGET
+            };
+            if (have_head && bytes_read >= 64 * 1024) || bytes_read >= budget {
+                break;
+            }
         }
     }
+
+    if !small {
+        let mut saw_tail_ts = false;
+        for &win in TAIL_SCAN_WINDOWS {
+            for line in read_tail_lines_window(&mut f, size, win) {
+                if !line.contains("\"type\":\"message\"") && !line.contains("\"type\":\"ai-title\"") {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                if v["type"] == "ai-title" {
+                    if let Some(s) = v["aiTitle"].as_str() {
+                        ai_title = Some(s.to_string());
+                    }
+                } else if let Some(ts) = v["timestamp"].as_i64() {
+                    last_ts = last_ts.max(ts);
+                    saw_tail_ts = true;
+                }
+            }
+            if saw_tail_ts || size <= win {
+                break;
+            }
+        }
+        if !saw_tail_ts {
+            last_ts = last_ts.max(mtime);
+        }
+    }
+
     if first_user.is_none() {
         return None;
     }
@@ -369,27 +1169,57 @@ fn scan_codebuddy(p: &Path, mtime: i64) -> Option<HistoryEntry> {
         cwd,
         title: truncate(&ai_title.or(first_user).unwrap_or_default(), 100),
         updated_at: if last_ts > 0 { last_ts } else { mtime },
-        message_count: Some(count),
+        message_count: small.then_some(count),
         readable: false,
+        imported_session_id: None,
+        project_root: None,
+        branch: None,
+        file_size: Some(size),
+        noise: false,
     })
 }
 
 pub fn tool_session_exists_in(tool: ToolKind, id: &str, data_dir: Option<&Path>) -> bool {
-    if let (ToolKind::Claude | ToolKind::Qoder, Some(dir)) = (tool, data_dir) {
-        let root = dir.join("projects");
-        let file = format!("{id}.jsonl");
-        return std::fs::read_dir(root)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|d| d.path().join(&file).is_file());
+    match (tool, data_dir) {
+        (ToolKind::Claude | ToolKind::Qoder, Some(dir)) => {
+            find_projects_file_in(&dir.join("projects"), id).is_some()
+        }
+        (ToolKind::Codex, Some(dir)) => find_codex_file_in(&dir.join("sessions"), id).is_some(),
+        (ToolKind::Codex, None) => find_codex_file_in(&codex_root(), id).is_some(),
+        _ => tool_session_exists(tool, id),
     }
-    tool_session_exists(tool, id)
+}
+
+pub(crate) fn find_tool_file_in(
+    tool: ToolKind,
+    id: &str,
+    data_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = data_dir {
+        match tool {
+            ToolKind::Claude | ToolKind::Qoder => {
+                if let Some(p) = find_projects_file_in(&dir.join("projects"), id) {
+                    return Some(p);
+                }
+            }
+            ToolKind::Codex => {
+                if let Some(p) = find_codex_file_in(&dir.join("sessions"), id) {
+                    return Some(p);
+                }
+            }
+            _ => {}
+        }
+    }
+    match tool {
+        ToolKind::Claude => find_claude_file(id),
+        ToolKind::Codex => find_codex_file(id),
+        ToolKind::Qoder => find_qoder_file(id),
+        _ => None,
+    }
 }
 
 /// For "continue with another tool": the session file the tool keeps itself (the new tool reads it directly); None for tools without a readable file (Cursor)
 pub fn session_file(tool: ToolKind, id: &str) -> Option<PathBuf> {
-    // The id comes from the tool itself, but still block path separators and .. before building a path
     if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
         return None;
     }
@@ -400,7 +1230,7 @@ pub fn session_file(tool: ToolKind, id: &str) -> Option<PathBuf> {
         ToolKind::Codebuddy => find_codebuddy_file(id),
         // Kiro's chat (ACP) and terminal UI both log to ~/.kiro/sessions/cli/<id>.jsonl
         ToolKind::Kiro => {
-            let p = crate::paths::home().join(".kiro").join("sessions").join("cli").join(format!("{id}.jsonl"));
+            let p = kiro_cli_dir().join(format!("{id}.jsonl"));
             p.is_file().then_some(p)
         }
         _ => None,
@@ -417,12 +1247,8 @@ pub fn pins_session_id(tool: ToolKind) -> bool {
 pub struct TermCandidate {
     pub id: String,
     pub cwd: String,
-    /// Codex: session creation time (session_meta.timestamp, written when the TUI starts, not at the first message).
-    /// Kiro: when the process holding the session started (.lock started_at, rewritten on every resume)
     pub started: i64,
-    /// Kiro: pid of the `kiro-cli acp` process in .lock
     pub pid: Option<u32>,
-    /// Last write to the log, ms
     pub updated: i64,
 }
 
@@ -431,8 +1257,7 @@ fn mtime_ms(p: &Path) -> Option<i64> {
     Some(t.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64)
 }
 
-/// Codex TUI sessions whose rollout was written since `since` (ms). Only `source: cli` (the interactive TUI):
-/// `codex exec` runs, app-server (chat mode) threads and sub-agents can't belong to a terminal session
+/// Codex TUI sessions whose rollout was written since `since` (ms). Only `source: cli` (the interactive TUI)
 pub fn codex_term_candidates(since: i64) -> Vec<TermCandidate> {
     codex_files()
         .into_iter()
@@ -442,7 +1267,7 @@ pub fn codex_term_candidates(since: i64) -> Vec<TermCandidate> {
                 return None;
             }
             let mut first = String::new();
-            BufReader::new(std::fs::File::open(&p).ok()?).read_line(&mut first).ok()?;
+            BufReader::new(File::open(&p).ok()?).read_line(&mut first).ok()?;
             let v: Value = serde_json::from_str(&first).ok()?;
             if v["type"] != "session_meta" {
                 return None;
@@ -462,11 +1287,9 @@ pub fn codex_term_candidates(since: i64) -> Vec<TermCandidate> {
         .collect()
 }
 
-/// Kiro sessions whose .lock names one of `pids`: `~/.kiro/sessions/cli/<id>.lock` is {"pid", "started_at"} of the
-/// process holding it and stays after exit; `<id>.json` has the cwd (its session_created_reason says "subagent" even for
-/// the main chat, so it can't be used to filter)
+/// Kiro sessions whose .lock names one of `pids`
 pub fn kiro_term_candidates(pids: &std::collections::HashSet<u32>) -> Vec<TermCandidate> {
-    let dir = crate::paths::home().join(".kiro").join("sessions").join("cli");
+    let dir = kiro_cli_dir();
     let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
     rd.filter_map(|e| {
         let p = e.ok()?.path();
@@ -495,15 +1318,14 @@ pub fn kiro_term_candidates(pids: &std::collections::HashSet<u32>) -> Vec<TermCa
     .collect()
 }
 
-/// Whether the tool's own session log has a user message (for "continue with another tool" in terminal mode,
-/// where messages typed into the terminal aren't in our event log)
+/// Whether the tool's own session log has a user message
 pub fn has_user(tool: ToolKind, id: &str, path: &Path) -> bool {
     match tool {
         ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder => read(tool, id)
             .map(|evs| evs.iter().any(|e| matches!(e, EventBody::UserMessage { .. })))
             .unwrap_or(false),
         _ => {
-            let Ok(f) = std::fs::File::open(path) else { return false };
+            let Ok(f) = File::open(path) else { return false };
             let needle = if tool == ToolKind::Kiro { "\"kind\":\"Prompt\"" } else { "\"role\":\"user\"" };
             BufReader::new(f).lines().map_while(Result::ok).any(|l| l.contains(needle))
         }
@@ -511,16 +1333,29 @@ pub fn has_user(tool: ToolKind, id: &str, path: &Path) -> bool {
 }
 
 pub(crate) fn find_claude_file(id: &str) -> Option<PathBuf> {
-    claude_files()
-        .into_iter()
-        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(id))
+    if let Some(p) = lookup_cached_path(ToolKind::Claude, id) {
+        return Some(p);
+    }
+    let p = newest_matching_file(
+        claude_files()
+            .into_iter()
+            .filter(|p| p.file_stem().and_then(|s| s.to_str()) == Some(id)),
+    )?;
+    remember_path(ToolKind::Claude, id, &p);
+    Some(p)
 }
 
-fn list_claude() -> Vec<HistoryEntry> {
-    claude_files()
-        .into_iter()
-        .filter_map(|p| cached(&p, scan_claude))
-        .collect()
+fn scan_claude_indexed(
+    index: HashMap<String, CachedHistoryRow>,
+    since_ms: Option<i64>,
+) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
+    scan_indexed_files(
+        ToolKind::Claude,
+        claude_files(),
+        index,
+        since_ms,
+        scan_claude_fast,
+    )
 }
 
 /// Text the user actually typed (excluding command echoes and system-injected <xxx> blocks)
@@ -546,51 +1381,101 @@ fn claude_user_text(v: &Value) -> Option<String> {
     Some(t.to_string())
 }
 
+#[cfg(test)]
 fn scan_claude(p: &Path, mtime: i64) -> Option<HistoryEntry> {
-    let f = std::fs::File::open(p).ok()?;
+    let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    scan_claude_fast(p, mtime, size)
+}
+
+fn scan_claude_fast(p: &Path, mtime: i64, size: u64) -> Option<HistoryEntry> {
+    let mut f = File::open(p).ok()?;
     let id = p.file_stem()?.to_str()?.to_string();
     let mut cwd = String::new();
     let mut first_user: Option<String> = None;
     let mut ai_title: Option<String> = None;
     let mut count = 0u64;
     let mut last_ts = 0i64;
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        // Only parse lines that may be useful; big files contain lots of tool output
+    let small = size <= SMALL_FILE_THRESHOLD;
+
+    let mut bytes_read = 0u64;
+    for line in BufReader::new(&f).lines().map_while(Result::ok) {
+        bytes_read += line.len() as u64 + 1;
         let is_msg = line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"");
         let is_title = line.contains("\"type\":\"ai-title\"");
-        if !is_msg && !is_title {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        match v["type"].as_str() {
-            Some("ai-title") => ai_title = v["aiTitle"].as_str().map(str::to_string),
-            Some("user") | Some("assistant") => {
-                if v["isSidechain"].as_bool().unwrap_or(false) {
-                    continue;
-                }
-                if cwd.is_empty() {
-                    cwd = v["cwd"].as_str().unwrap_or("").to_string();
-                }
-                if let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) {
-                    last_ts = ts;
-                }
-                if v["type"] == "user" {
-                    if let Some(t) = claude_user_text(&v) {
-                        count += 1;
-                        if first_user.is_none() {
-                            first_user = Some(t);
+        if is_msg || is_title {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                match v["type"].as_str() {
+                    Some("ai-title") => ai_title = v["aiTitle"].as_str().map(str::to_string),
+                    Some("user") | Some("assistant") => {
+                        if !v["isSidechain"].as_bool().unwrap_or(false) {
+                            if cwd.is_empty() {
+                                cwd = v["cwd"].as_str().unwrap_or("").to_string();
+                            }
+                            if let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) {
+                                last_ts = last_ts.max(ts);
+                            }
+                            if v["type"] == "user" {
+                                if let Some(t) = claude_user_text(&v) {
+                                    count += 1;
+                                    if first_user.is_none() {
+                                        first_user = Some(t);
+                                    }
+                                }
+                            } else {
+                                count += 1;
+                            }
                         }
                     }
-                } else {
-                    count += 1;
+                    _ => {}
                 }
             }
-            _ => {}
+        }
+        if !small {
+            let have_head = !cwd.is_empty() && first_user.is_some();
+            let budget = if first_user.is_some() {
+                HEAD_SCAN_BUDGET
+            } else {
+                HEAD_FALLBACK_BUDGET
+            };
+            if (have_head && bytes_read >= 64 * 1024) || bytes_read >= budget {
+                break;
+            }
         }
     }
-    if count == 0 {
+
+    if !small {
+        let mut saw_tail_ts = false;
+        for &win in TAIL_SCAN_WINDOWS {
+            for line in read_tail_lines_window(&mut f, size, win) {
+                let is_msg = line.contains("\"type\":\"user\"") || line.contains("\"type\":\"assistant\"");
+                let is_title = line.contains("\"type\":\"ai-title\"");
+                if !is_msg && !is_title {
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                match v["type"].as_str() {
+                    Some("ai-title") => ai_title = v["aiTitle"].as_str().map(str::to_string),
+                    Some("user") | Some("assistant") => {
+                        if let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) {
+                            last_ts = last_ts.max(ts);
+                            saw_tail_ts = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if saw_tail_ts || size <= win {
+                break;
+            }
+        }
+        if !saw_tail_ts {
+            last_ts = last_ts.max(mtime);
+        }
+    }
+
+    if count == 0 && first_user.is_none() {
         return None;
     }
     Some(HistoryEntry {
@@ -602,16 +1487,26 @@ fn scan_claude(p: &Path, mtime: i64) -> Option<HistoryEntry> {
             100,
         ),
         updated_at: if last_ts > 0 { last_ts } else { mtime },
-        message_count: Some(count),
+        message_count: small.then_some(count),
         readable: true,
+        imported_session_id: None,
+        project_root: None,
+        branch: None,
+        file_size: Some(size),
+        noise: false,
     })
 }
 
-fn read_claude(p: &Path) -> Result<Vec<EventBody>> {
-    let f = std::fs::File::open(p)?;
+fn read_claude_limited(p: &Path, max_events: Option<usize>) -> Result<(Vec<EventBody>, bool)> {
+    let f = File::open(p)?;
     let mut out = vec![];
     let mut n: HashMap<String, u32> = HashMap::new();
+    let mut truncated = false;
     for line in BufReader::new(f).lines().map_while(Result::ok) {
+        if max_events.is_some_and(|cap| out.len() >= cap) {
+            truncated = true;
+            break;
+        }
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -645,7 +1540,13 @@ fn read_claude(p: &Path) -> Result<Vec<EventBody>> {
             _ => {}
         }
     }
-    Ok(out)
+    if let Some(cap) = max_events {
+        if out.len() > cap {
+            out.truncate(cap);
+            truncated = true;
+        }
+    }
+    Ok((out, truncated))
 }
 
 // ---------------- Codex ----------------
@@ -697,20 +1598,54 @@ fn codex_files() -> Vec<PathBuf> {
     v
 }
 
-fn find_codex_file(id: &str) -> Option<PathBuf> {
-    codex_files().into_iter().find(|p| {
-        p.file_name()
-            .and_then(|s| s.to_str())
-            .map(|s| s.contains(id))
-            .unwrap_or(false)
+pub fn codex_stem_matches_id(path: &Path, id: &str) -> bool {
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        return false;
+    }
+    path.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+        stem == id
+            || stem.ends_with(&format!("-{id}"))
+            || stem.ends_with(&format!("_{id}"))
     })
 }
 
-fn list_codex() -> Vec<HistoryEntry> {
-    codex_files()
-        .into_iter()
-        .filter_map(|p| cached(&p, scan_codex))
-        .collect()
+pub(crate) fn find_codex_file_in(sessions_dir: &Path, id: &str) -> Option<PathBuf> {
+    if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
+        return None;
+    }
+    let mut candidates = vec![];
+    walk_jsonl(sessions_dir, &mut candidates, 0);
+    newest_matching_file(
+        candidates
+            .into_iter()
+            .filter(|p| codex_stem_matches_id(p, id)),
+    )
+}
+
+fn find_codex_file(id: &str) -> Option<PathBuf> {
+    if let Some(p) = lookup_cached_path(ToolKind::Codex, id) {
+        return Some(p);
+    }
+    let p = newest_matching_file(
+        codex_files()
+            .into_iter()
+            .filter(|p| codex_stem_matches_id(p, id)),
+    )?;
+    remember_path(ToolKind::Codex, id, &p);
+    Some(p)
+}
+
+fn scan_codex_indexed(
+    index: HashMap<String, CachedHistoryRow>,
+    since_ms: Option<i64>,
+) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
+    scan_indexed_files(
+        ToolKind::Codex,
+        codex_files(),
+        index,
+        since_ms,
+        scan_codex_fast,
+    )
 }
 
 /// Newer rollouts use event_msg/item_completed, older ones event_msg/user_message
@@ -729,43 +1664,80 @@ fn codex_user_text(p: &Value) -> Option<String> {
     (!t.is_empty() && !t.starts_with('<')).then(|| t.to_string())
 }
 
-fn scan_codex(p: &Path, mtime: i64) -> Option<HistoryEntry> {
-    let f = std::fs::File::open(p).ok()?;
+fn scan_codex_fast(p: &Path, mtime: i64, size: u64) -> Option<HistoryEntry> {
+    let mut f = File::open(p).ok()?;
     let mut id = String::new();
     let mut cwd = String::new();
     let mut title: Option<String> = None;
     let mut count = 0u64;
-    let mut last_ts = 0;
-    for line in BufReader::new(f).lines().map_while(Result::ok) {
-        if !line.contains("session_meta") && !line.contains("\"event_msg\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) {
-            last_ts = ts;
-        }
-        let pl = &v["payload"];
-        match v["type"].as_str() {
-            Some("session_meta") => {
-                id = pl["id"].as_str().unwrap_or("").to_string();
-                cwd = pl["cwd"].as_str().unwrap_or("").to_string();
-            }
-            Some("event_msg") => {
-                if let Some(t) = codex_user_text(pl) {
-                    count += 1;
-                    title.get_or_insert(t);
-                } else if pl["type"] == "agent_message"
-                    || (pl["type"] == "item_completed" && pl["item"]["type"] == "AgentMessage")
-                {
-                    count += 1;
+    let mut last_ts = 0i64;
+    let small = size <= SMALL_FILE_THRESHOLD;
+
+    let mut bytes_read = 0u64;
+    for line in BufReader::new(&f).lines().map_while(Result::ok) {
+        bytes_read += line.len() as u64 + 1;
+        if line.contains("session_meta") || line.contains("\"event_msg\"") {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) {
+                    last_ts = last_ts.max(ts);
+                }
+                let pl = &v["payload"];
+                match v["type"].as_str() {
+                    Some("session_meta") => {
+                        id = pl["id"].as_str().unwrap_or("").to_string();
+                        cwd = pl["cwd"].as_str().unwrap_or("").to_string();
+                    }
+                    Some("event_msg") => {
+                        if let Some(t) = codex_user_text(pl) {
+                            count += 1;
+                            title.get_or_insert(t);
+                        } else if pl["type"] == "agent_message"
+                            || (pl["type"] == "item_completed" && pl["item"]["type"] == "AgentMessage")
+                        {
+                            count += 1;
+                        }
+                    }
+                    _ => {}
                 }
             }
-            _ => {}
+        }
+        if !small {
+            let have_head = !id.is_empty() && !cwd.is_empty() && title.is_some();
+            let budget = if title.is_some() {
+                HEAD_SCAN_BUDGET
+            } else {
+                HEAD_FALLBACK_BUDGET
+            };
+            if have_head || bytes_read >= budget {
+                break;
+            }
         }
     }
-    if id.is_empty() || count == 0 {
+
+    if !small {
+        let mut saw_tail_ts = false;
+        for &win in TAIL_SCAN_WINDOWS {
+            for line in read_tail_lines_window(&mut f, size, win) {
+                if !line.contains("\"timestamp\"") {
+                    continue;
+                }
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if let Some(ts) = v["timestamp"].as_str().and_then(parse_iso) {
+                        last_ts = last_ts.max(ts);
+                        saw_tail_ts = true;
+                    }
+                }
+            }
+            if saw_tail_ts || size <= win {
+                break;
+            }
+        }
+        if !saw_tail_ts {
+            last_ts = last_ts.max(mtime);
+        }
+    }
+
+    if id.is_empty() || (count == 0 && title.is_none()) {
         return None;
     }
     Some(HistoryEntry {
@@ -774,13 +1746,16 @@ fn scan_codex(p: &Path, mtime: i64) -> Option<HistoryEntry> {
         cwd,
         title: truncate(&title.unwrap_or_else(|| "(无标题)".into()), 100),
         updated_at: if last_ts > 0 { last_ts } else { mtime },
-        message_count: Some(count),
+        message_count: small.then_some(count),
         readable: true,
+        imported_session_id: None,
+        project_root: None,
+        branch: None,
+        file_size: Some(size),
+        noise: false,
     })
 }
 
-/// item_completed items in a rollout have a PascalCase type + snake_case fields;
-/// convert them to the shape of app-server ThreadItems and reuse codex::item_events
 fn rollout_item_to_thread_item(item: &Value) -> Value {
     let t = item["type"].as_str().unwrap_or("");
     let mut out = json!({ "id": item["id"] });
@@ -833,12 +1808,19 @@ fn rollout_item_to_thread_item(item: &Value) -> Value {
     out
 }
 
-fn read_codex(p: &Path) -> Result<Vec<EventBody>> {
-    let f = std::fs::File::open(p)?;
+fn read_codex_limited(p: &Path, max_events: Option<usize>) -> Result<(Vec<EventBody>, bool)> {
+    let f = File::open(p)?;
     let mut out = vec![];
     let mut legacy = vec![];
     let mut saw_items = false;
+    let mut truncated = false;
     for line in BufReader::new(f).lines().map_while(Result::ok) {
+        if let Some(cap) = max_events {
+            if (saw_items && out.len() >= cap) || (!saw_items && legacy.len() >= cap) {
+                truncated = true;
+                break;
+            }
+        }
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
@@ -874,10 +1856,100 @@ fn read_codex(p: &Path) -> Result<Vec<EventBody>> {
             _ => {}
         }
     }
-    Ok(if saw_items { out } else { legacy })
+    let mut res = if saw_items { out } else { legacy };
+    if let Some(cap) = max_events {
+        if res.len() > cap {
+            res.truncate(cap);
+            truncated = true;
+        }
+    }
+    Ok((res, truncated))
 }
 
 // ---------------- Kiro ----------------
+
+pub(crate) fn kiro_cli_dir() -> PathBuf {
+    crate::paths::home().join(".kiro").join("sessions").join("cli")
+}
+
+#[derive(Deserialize)]
+struct KiroMetaJson {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    updated_at: Option<String>,
+    #[serde(default)]
+    created_at: Option<String>,
+}
+
+fn kiro_json_files() -> Vec<PathBuf> {
+    let dir = kiro_cli_dir();
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return vec![];
+    };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("json") && p.is_file())
+        .collect()
+}
+
+fn scan_kiro_json(p: &Path, mtime: i64, _size: u64) -> Option<HistoryEntry> {
+    let bytes = std::fs::read(p).ok()?;
+    let meta: KiroMetaJson = serde_json::from_slice(&bytes).ok()?;
+    let stem = p.file_stem()?.to_str()?.to_string();
+    let id = meta
+        .session_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(stem);
+    let cwd = meta
+        .cwd
+        .unwrap_or_default()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    let title_raw = meta.title.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    let log_path = p.with_extension("jsonl");
+    let log_size = std::fs::metadata(&log_path).ok().map(|m| m.len());
+    if title_raw.is_none() && log_size.unwrap_or(0) == 0 {
+        return None;
+    }
+    let updated_at = meta
+        .updated_at
+        .as_deref()
+        .and_then(parse_iso)
+        .or_else(|| meta.created_at.as_deref().and_then(parse_iso))
+        .unwrap_or(mtime);
+    Some(HistoryEntry {
+        tool: ToolKind::Kiro,
+        id,
+        cwd,
+        title: truncate(&title_raw.unwrap_or_else(|| "(无标题)".into()), 100),
+        updated_at,
+        message_count: None,
+        readable: false,
+        imported_session_id: None,
+        project_root: None,
+        branch: None,
+        file_size: log_size,
+        noise: false,
+    })
+}
+
+fn scan_kiro_indexed(
+    index: HashMap<String, CachedHistoryRow>,
+    since_ms: Option<i64>,
+) -> (Vec<(HistoryEntry, PathBuf)>, Vec<CachedHistoryRow>, Vec<String>, bool) {
+    scan_indexed_files(
+        ToolKind::Kiro,
+        kiro_json_files(),
+        index,
+        since_ms,
+        scan_kiro_json,
+    )
+}
 
 async fn list_kiro(program: &Path) -> Result<Vec<HistoryEntry>> {
     let mut cmd: tokio::process::Command = crate::adapters::std_command(
@@ -910,16 +1982,71 @@ async fn list_kiro(program: &Path) -> Result<Vec<HistoryEntry>> {
                 updated_at: s["updatedAt"].as_str().and_then(parse_iso).unwrap_or(0),
                 message_count: s["messageCount"].as_u64(),
                 readable: false,
+                imported_session_id: None,
+                project_root: None,
+                branch: None,
+                file_size: None,
+                noise: false,
             });
         }
     }
     Ok(res)
 }
 
-// ---------------- Cursor ----------------
+// ---------------- Cursor & ACP ----------------
 
-/// Start a short-lived `<tool> acp` to call session/list. Neither Cursor nor Antigravity calls `authenticate`
-/// with a browser login method (both check cached credentials / API key env vars at startup).
+async fn list_acp_singleflight(
+    tool: ToolKind,
+    account_key: &str,
+    program: &Path,
+    env_set: &std::collections::BTreeMap<String, String>,
+    env_unset: &[String],
+    explicit_auth: Option<&str>,
+    store: Option<&Store>,
+) -> Result<Vec<HistoryEntry>> {
+    let map = ACP_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (tool, account_key.to_string());
+    enum Role {
+        Leader(tokio::sync::watch::Sender<Option<AcpWaitResult>>, AcpInflightGuard),
+        Follower(AcpInflightRx),
+    }
+    let role = {
+        let mut g = map.lock().unwrap();
+        if let Some(rx) = g.get(&key) {
+            Role::Follower(rx.clone())
+        } else {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            g.insert(key.clone(), rx);
+            Role::Leader(tx, AcpInflightGuard { key: key.clone() })
+        }
+    };
+    match role {
+        Role::Follower(mut rx) => {
+            let waited = tokio::time::timeout(Duration::from_secs(25), rx.wait_for(|v| v.is_some()))
+                .await
+                .map_err(|_| anyhow!("等待并发 ACP 探测超时"))?
+                .map_err(|_| anyhow!("并发 ACP 探测已取消"))?;
+            match waited.as_ref().expect("wait_for guarantees Some") {
+                Ok(entries) => Ok(entries.clone()),
+                Err(msg) => Err(anyhow!("{msg}")),
+            }
+        }
+        Role::Leader(tx, _guard) => {
+            let res = list_acp(tool, program, env_set, env_unset, explicit_auth).await;
+            if let (Ok(entries), Some(s)) = (&res, store) {
+                let _ = s.save_history_acp_cache(tool.as_str(), account_key, now_ms(), entries);
+            }
+            let shared: AcpWaitResult = match &res {
+                Ok(entries) => Ok(entries.clone()),
+                Err(e) => Err(format!("{e:#}")),
+            };
+            let _ = tx.send(Some(shared));
+            res
+        }
+    }
+}
+
+/// Start a short-lived `<tool> acp` to call session/list.
 async fn list_acp(
     tool: ToolKind,
     program: &Path,
@@ -971,6 +2098,11 @@ async fn list_acp(
                             updated_at: s["updatedAt"].as_str().and_then(parse_iso).unwrap_or(0),
                             message_count: None,
                             readable: false,
+                            imported_session_id: None,
+                            project_root: None,
+                            branch: None,
+                            file_size: None,
+                            noise: false,
                         });
                     }
                     let cursor = r["nextCursor"].as_str().map(str::to_string);
@@ -992,20 +2124,31 @@ async fn list_acp(
     Ok(res??)
 }
 
+fn cursor_roots() -> Vec<PathBuf> {
+    let home = crate::paths::home();
+    let mut roots = vec![home.join(".cursor")];
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.trim().is_empty() {
+            let p = PathBuf::from(xdg.trim()).join("cursor");
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+    } else if !cfg!(windows) && !cfg!(target_os = "macos") {
+        let p = home.join(".config/cursor");
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    roots
+}
+
 /// Whether Cursor has a persisted local `store.db` for `id` in the requested UI mode.
 pub fn cursor_session_exists(id: &str, terminal: bool) -> bool {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return false;
     }
-    let home = crate::paths::home();
-    let mut roots = vec![home.join(".cursor")];
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.trim().is_empty() {
-            roots.push(PathBuf::from(xdg.trim()).join("cursor"));
-        }
-    } else if !cfg!(windows) && !cfg!(target_os = "macos") {
-        roots.push(home.join(".config/cursor"));
-    }
+    let roots = cursor_roots();
     if terminal {
         roots.iter().any(|root| {
             std::fs::read_dir(root.join("chats"))
@@ -1022,10 +2165,7 @@ pub fn cursor_session_exists(id: &str, terminal: bool) -> bool {
     }
 }
 
-/// Cursor keeps separate session copies for chat mode (ACP) and the terminal UI: ACP in `~/.cursor/acp-sessions/<id>/`,
-/// the terminal UI in `~/.cursor/chats/<md5(cwd)>/<id>/`, both store.db in the same format.
-/// When switching modes (with both processes ended), copy the current one to the other side so the tool can pick up the earlier conversation.
-/// Don't overwrite if the other side's copy is newer (e.g. continued elsewhere)
+/// Cursor keeps separate session copies for chat mode (ACP) and the terminal UI.
 pub fn cursor_handoff(id: &str, cwd: &str, to_terminal: bool) -> Result<()> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         anyhow::bail!("Cursor 会话 id 无效: {id}");
@@ -1056,7 +2196,6 @@ pub fn cursor_handoff(id: &str, cwd: &str, to_terminal: bool) -> Result<()> {
     for f in ["store.db", "store.db-wal", "store.db-shm"] {
         let _ = std::fs::remove_file(dst.join(f));
     }
-    // shm is sqlite's own index and gets rebuilt on open
     for f in ["store.db", "store.db-wal"] {
         if src.join(f).is_file() {
             std::fs::copy(src.join(f), dst.join(f))?;
@@ -1068,7 +2207,7 @@ pub fn cursor_handoff(id: &str, cwd: &str, to_terminal: bool) -> Result<()> {
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .and_then(|v| v["title"].as_str().map(str::to_string))
             .unwrap_or_default();
-        let now = crate::util::now_ms();
+        let now = now_ms();
         let meta = if to_terminal {
             json!({"schemaVersion":1,"createdAtMs":now,"hasConversation":true,"title":title,"updatedAtMs":now,"cwd":cwd})
         } else {
@@ -1079,40 +2218,157 @@ pub fn cursor_handoff(id: &str, cwd: &str, to_terminal: bool) -> Result<()> {
     Ok(())
 }
 
-/// Fallback: ~/.cursor/chats/<workspace-hash>/<chatId>/ directories
-fn list_cursor_dirs() -> Vec<HistoryEntry> {
-    let mut v = vec![];
-    let root = crate::paths::home().join(".cursor").join("chats");
-    let Ok(ws) = std::fs::read_dir(root) else {
-        return v;
-    };
-    for w in ws.flatten() {
-        let Ok(chats) = std::fs::read_dir(w.path()) else {
-            continue;
-        };
-        for c in chats.flatten() {
-            if !c.path().is_dir() {
-                continue;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CursorMetaJson {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    updated_at_ms: Option<i64>,
+    #[serde(default)]
+    created_at_ms: Option<i64>,
+    #[serde(default)]
+    has_conversation: Option<bool>,
+}
+
+fn read_cursor_session_dir(dir: &Path, id: String) -> Option<HistoryEntry> {
+    let meta_path = dir.join("meta.json");
+    let db_path = dir.join("store.db");
+    let meta: Option<CursorMetaJson> = std::fs::read(&meta_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    let has_db = db_path.is_file();
+    if let Some(ref m) = meta {
+        if m.has_conversation == Some(false) && !has_db {
+            return None;
+        }
+    } else if !has_db {
+        return None;
+    }
+    let updated_mtime = ["store.db-wal", "store.db", "meta.json"]
+        .iter()
+        .filter_map(|f| mtime_ms(&dir.join(f)))
+        .max()
+        .unwrap_or(0);
+    let updated_at = meta
+        .as_ref()
+        .and_then(|m| m.updated_at_ms.or(m.created_at_ms))
+        .unwrap_or(0)
+        .max(updated_mtime);
+    let cwd = meta
+        .as_ref()
+        .and_then(|m| m.cwd.as_deref())
+        .unwrap_or("")
+        .to_string();
+    let title = meta
+        .as_ref()
+        .and_then(|m| m.title.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(Cursor 会话)");
+    let file_size = std::fs::metadata(&db_path).ok().map(|m| m.len());
+    Some(HistoryEntry {
+        tool: ToolKind::Cursor,
+        id,
+        cwd,
+        title: truncate(title, 100),
+        updated_at,
+        message_count: None,
+        readable: false,
+        imported_session_id: None,
+        project_root: None,
+        branch: None,
+        file_size,
+        noise: false,
+    })
+}
+
+/// Fast local metadata reader for Cursor (`acp-sessions/*/meta.json` + `chats/*/*/meta.json`).
+fn list_cursor_local() -> Vec<HistoryEntry> {
+    let mut by_id: HashMap<String, HistoryEntry> = HashMap::new();
+    let mut insert_entry = |e: HistoryEntry| {
+        if let Some(prev) = by_id.get_mut(&e.id) {
+            if e.updated_at > prev.updated_at {
+                let old_title = prev.title.clone();
+                let old_cwd = prev.cwd.clone();
+                *prev = e;
+                if prev.title == "(Cursor 会话)" {
+                    prev.title = old_title;
+                }
+                if prev.cwd.is_empty() {
+                    prev.cwd = old_cwd;
+                }
+            } else {
+                if prev.title == "(Cursor 会话)" && e.title != "(Cursor 会话)" {
+                    prev.title = e.title;
+                }
+                if prev.cwd.is_empty() && !e.cwd.is_empty() {
+                    prev.cwd = e.cwd;
+                }
             }
-            let mtime = c
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
-            v.push(HistoryEntry {
-                tool: ToolKind::Cursor,
-                id: c.file_name().to_string_lossy().to_string(),
-                cwd: String::new(),
-                title: "(Cursor 会话)".into(),
-                updated_at: mtime,
-                message_count: None,
-                readable: false,
-            });
+        } else {
+            by_id.insert(e.id.clone(), e);
+        }
+    };
+
+    for root in cursor_roots() {
+        if let Ok(rd) = std::fs::read_dir(root.join("acp-sessions")) {
+            for e in rd.flatten() {
+                if !e.path().is_dir() {
+                    continue;
+                }
+                let id = e.file_name().to_string_lossy().to_string();
+                if let Some(item) = read_cursor_session_dir(&e.path(), id) {
+                    insert_entry(item);
+                }
+            }
+        }
+        if let Ok(ws) = std::fs::read_dir(root.join("chats")) {
+            for w in ws.flatten() {
+                if let Ok(chats) = std::fs::read_dir(w.path()) {
+                    for c in chats.flatten() {
+                        if !c.path().is_dir() {
+                            continue;
+                        }
+                        let id = c.file_name().to_string_lossy().to_string();
+                        if let Some(item) = read_cursor_session_dir(&c.path(), id) {
+                            insert_entry(item);
+                        }
+                    }
+                }
+            }
         }
     }
-    v
+    by_id.into_values().collect()
+}
+
+fn merge_cursor_acp_metadata(local: &mut Vec<HistoryEntry>, acp: &[HistoryEntry]) {
+    let mut idx: HashMap<String, usize> = local
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.id.clone(), i))
+        .collect();
+    for a in acp {
+        if let Some(&i) = idx.get(&a.id) {
+            let e = &mut local[i];
+            if (e.title == "(Cursor 会话)" || e.title == "(无标题)" || e.title.is_empty())
+                && !a.title.is_empty()
+            {
+                e.title = a.title.clone();
+            }
+            if e.cwd.is_empty() && !a.cwd.is_empty() {
+                e.cwd = a.cwd.clone();
+            }
+            if a.updated_at > e.updated_at {
+                e.updated_at = a.updated_at;
+            }
+        } else {
+            idx.insert(a.id.clone(), local.len());
+            local.push(a.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1132,7 +2388,7 @@ mod tests {
     fn claude_file_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("abc.jsonl");
-        let mut f = std::fs::File::create(&p).unwrap();
+        let mut f = File::create(&p).unwrap();
         writeln!(f, r#"{{"type":"user","isMeta":true,"message":{{"role":"user","content":"<x>"}},"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}}"#).unwrap();
         writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":"修个 bug"}},"cwd":"/w","timestamp":"2026-01-01T00:00:01Z"}}"#).unwrap();
         writeln!(f, r#"{{"type":"assistant","message":{{"id":"m1","content":[{{"type":"text","text":"好"}},{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"ls"}}}}]}},"cwd":"/w","timestamp":"2026-01-01T00:00:02Z"}}"#).unwrap();
@@ -1142,11 +2398,273 @@ mod tests {
         let e = scan_claude(&p, 0).unwrap();
         assert_eq!(e.title, "修复问题");
         assert_eq!(e.cwd, "/w");
-        let evs = read_claude(&p).unwrap();
+        let (evs, truncated) = read_claude_limited(&p, None).unwrap();
+        assert!(!truncated);
         assert!(matches!(&evs[0], EventBody::UserMessage { text, .. } if text == "修个 bug"));
         assert!(matches!(&evs[1], EventBody::AssistantText { .. }));
         assert!(matches!(&evs[2], EventBody::ToolCall { name, .. } if name == "Bash"));
         assert!(matches!(&evs[3], EventBody::ToolResult { output, .. } if output == "a.txt"));
+
+        let (capped, was_trunc) = read_claude_limited(&p, Some(2)).unwrap();
+        assert!(was_trunc);
+        assert_eq!(capped.len(), 2);
+    }
+
+    #[test]
+    fn large_codex_head_tail_scan_reads_first_user_past_128k_and_tail_ts() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("rollout-large.jsonl");
+        let mut f = File::create(&p).unwrap();
+        writeln!(
+            f,
+            r#"{{"timestamp":"2026-05-01T00:00:00Z","type":"session_meta","payload":{{"id":"codex-big-1","cwd":"/repo/app"}}}}"#
+        )
+        .unwrap();
+        // Pad >150 KiB before the first real user message
+        let pad = "x".repeat(16_000);
+        for _ in 0..10 {
+            writeln!(
+                f,
+                r#"{{"timestamp":"2026-05-01T00:00:01Z","type":"response_item","payload":{{"blob":"{pad}"}}}}"#
+            )
+            .unwrap();
+        }
+        writeln!(
+            f,
+            r#"{{"timestamp":"2026-05-01T00:01:00Z","type":"event_msg","payload":{{"type":"user_message","message":"优化历史导入速度"}}}}"#
+        )
+        .unwrap();
+        // Pad another >400 KiB of tool outputs
+        for _ in 0..28 {
+            writeln!(
+                f,
+                r#"{{"timestamp":"2026-05-01T00:02:00Z","type":"response_item","payload":{{"blob":"{pad}"}}}}"#
+            )
+            .unwrap();
+        }
+        writeln!(
+            f,
+            r#"{{"timestamp":"2026-05-02T12:30:00Z","type":"event_msg","payload":{{"type":"agent_message","message":"done"}}}}"#
+        )
+        .unwrap();
+        drop(f);
+        let sz = std::fs::metadata(&p).unwrap().len();
+        assert!(sz > SMALL_FILE_THRESHOLD);
+        let e = scan_codex_fast(&p, 0, sz).unwrap();
+        assert_eq!(e.id, "codex-big-1");
+        assert_eq!(e.cwd, "/repo/app");
+        assert_eq!(e.title, "优化历史导入速度");
+        assert_eq!(e.updated_at, parse_iso("2026-05-02T12:30:00Z").unwrap());
+        assert_eq!(e.message_count, None);
+        assert_eq!(e.file_size, Some(sz));
+    }
+
+    #[test]
+    fn kiro_json_direct_scan_skips_empty_and_strips_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid_json = dir.path().join("kiro-1.json");
+        let valid_log = dir.path().join("kiro-1.jsonl");
+        std::fs::write(
+            &valid_json,
+            r#"{"session_id":"kiro-1","cwd":"\\\\?\\D:\\code\\proj","title":"排查问题","updated_at":"2026-11-01T10:00:00Z","session_state":{"huge":[1,2,3]}}"#,
+        )
+        .unwrap();
+        std::fs::write(&valid_log, "line\n").unwrap();
+        let e = scan_kiro_json(&valid_json, 0, 0).unwrap();
+        assert_eq!(e.id, "kiro-1");
+        assert_eq!(e.cwd, r"D:\code\proj");
+        assert_eq!(e.title, "排查问题");
+        assert_eq!(e.file_size, Some(5));
+
+        let empty_json = dir.path().join("kiro-empty.json");
+        std::fs::write(
+            &empty_json,
+            r#"{"session_id":"kiro-empty","cwd":"/tmp/probe","title":null,"updated_at":"2026-11-01T10:00:00Z"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("kiro-empty.jsonl"), "").unwrap();
+        assert!(scan_kiro_json(&empty_json, 0, 0).is_none());
+    }
+
+    #[test]
+    fn cursor_session_dir_reads_acp_and_chat_meta() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("meta.json"),
+            r#"{"schemaVersion":1,"cwd":"/data/git/yi-console","title":"Memory Management"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("store.db"), "sqlite").unwrap();
+        let e = read_cursor_session_dir(dir.path(), "cur-1".into()).unwrap();
+        assert_eq!(e.cwd, "/data/git/yi-console");
+        assert_eq!(e.title, "Memory Management");
+        assert_eq!(e.file_size, Some(6));
+    }
+
+    #[test]
+    fn linked_worktree_git_file_resolves_main_repo_without_subprocess() {
+        let dir = tempfile::tempdir().unwrap();
+        let main = dir.path().join("main-repo");
+        let git_main = main.join(".git");
+        let wt_git = git_main.join("worktrees").join("feat-x");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::write(wt_git.join("HEAD"), "ref: refs/heads/feat/x\n").unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+
+        let wt = dir.path().join("wt-feat-x");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(
+            wt.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+
+        let (root, branch) = resolve_project_info(&wt.to_string_lossy());
+        let expected = main
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        assert_eq!(root.as_deref(), Some(expected.as_str()));
+        assert_eq!(branch.as_deref(), Some("feat/x"));
+    }
+
+    #[test]
+    fn dedup_keeps_newer_copy_and_matches_exact_codex_id_in_target_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let older_p = dir.path().join("host/rollout-2026-11-01-tid-1.jsonl");
+        let newer_p = dir.path().join("acct/rollout-2026-11-02-tid-1.jsonl");
+        let decoy_p = dir.path().join("acct/rollout-2026-11-02-tid-100.jsonl");
+        std::fs::create_dir_all(older_p.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(newer_p.parent().unwrap()).unwrap();
+        std::fs::write(&older_p, "{}\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&newer_p, "{}\n").unwrap();
+        std::fs::write(&decoy_p, "{}\n").unwrap();
+
+        let mk = |updated_at: i64, title: &str| HistoryEntry {
+            tool: ToolKind::Codex,
+            id: "tid-1".into(),
+            cwd: "/repo/app".into(),
+            title: title.into(),
+            updated_at,
+            message_count: Some(2),
+            readable: true,
+            imported_session_id: None,
+            project_root: None,
+            branch: None,
+            file_size: Some(3),
+            noise: false,
+        };
+        let deduped = deduplicate_history_entries(vec![
+            (mk(2000, "Newer Copy"), Some(newer_p.clone())),
+            (mk(1000, "Older Copy"), Some(older_p.clone())),
+        ]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].0.title, "Newer Copy");
+        assert_eq!(deduped[0].1.as_ref(), Some(&newer_p));
+
+        let iso_empty = tempfile::tempdir().unwrap();
+        assert!(!tool_session_exists_in(ToolKind::Codex, "tid-1", Some(iso_empty.path())));
+        let acct_sessions = dir.path().join("acct");
+        assert!(find_codex_file_in(&acct_sessions, "tid-1").as_ref() == Some(&newer_p));
+        assert!(!codex_stem_matches_id(&decoy_p, "tid-1"));
+        assert!(!codex_stem_matches_id(&decoy_p, "tid"));
+    }
+
+    #[test]
+    fn progressive_tail_scan_handles_oversized_last_line_and_mtime_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        // Case A: last line is ~90 KiB (exceeds 64 KiB first window, fits in 256 KiB second window)
+        let p_mid = dir.path().join("tail-90k.jsonl");
+        let mut f_mid = File::create(&p_mid).unwrap();
+        writeln!(
+            f_mid,
+            r#"{{"type":"user","cwd":"/repo/a","timestamp":"2026-01-01T00:00:00Z","message":{{"role":"user","content":"head msg"}}}}"#
+        )
+        .unwrap();
+        let pad_20k = "p".repeat(20_000);
+        for _ in 0..15 {
+            writeln!(
+                f_mid,
+                r#"{{"type":"assistant","timestamp":"2026-01-01T00:01:00Z","message":{{"id":"m","content":[{{"type":"text","text":"{pad_20k}"}}]}}}}"#
+            )
+            .unwrap();
+        }
+        let big_tail_pad = "z".repeat(90_000);
+        writeln!(
+            f_mid,
+            r#"{{"type":"assistant","timestamp":"2026-05-10T08:00:00Z","message":{{"id":"m_last","content":[{{"type":"text","text":"{big_tail_pad}"}}]}}}}"#
+        )
+        .unwrap();
+        drop(f_mid);
+        let sz_mid = std::fs::metadata(&p_mid).unwrap().len();
+        let e_mid = scan_claude_fast(&p_mid, 100, sz_mid).unwrap();
+        assert_eq!(e_mid.updated_at, parse_iso("2026-05-10T08:00:00Z").unwrap());
+
+        // Case B: last line exceeds max 1 MiB tail window -> falls back to mtime instead of stale head timestamp
+        let p_huge = dir.path().join("tail-1200k.jsonl");
+        let mut f_huge = File::create(&p_huge).unwrap();
+        writeln!(
+            f_huge,
+            r#"{{"type":"user","cwd":"/repo/b","timestamp":"2026-01-01T00:00:00Z","message":{{"role":"user","content":"old head"}}}}"#
+        )
+        .unwrap();
+        let huge_tail = "h".repeat(1_200_000);
+        writeln!(
+            f_huge,
+            r#"{{"type":"assistant","timestamp":"2026-05-15T09:00:00Z","message":{{"id":"m_huge","content":[{{"type":"text","text":"{huge_tail}"}}]}}}}"#
+        )
+        .unwrap();
+        drop(f_huge);
+        let sz_huge = std::fs::metadata(&p_huge).unwrap().len();
+        let mtime = parse_iso("2026-05-20T00:00:00Z").unwrap();
+        let e_huge = scan_claude_fast(&p_huge, mtime, sz_huge).unwrap();
+        assert_eq!(e_huge.updated_at, mtime);
+    }
+
+    #[tokio::test]
+    async fn acp_inflight_watch_shares_fresh_result_with_concurrent_waiters() {
+        let key = (ToolKind::Antigravity, format!("test-{}", uuid::Uuid::new_v4()));
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        {
+            let map = ACP_INFLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+            map.lock().unwrap().insert(key.clone(), rx);
+        }
+        let _guard = AcpInflightGuard { key: key.clone() };
+        let mut follower_rx = ACP_INFLIGHT
+            .get()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .get(&key)
+            .unwrap()
+            .clone();
+
+        let waiter = tokio::spawn(async move {
+            let v = follower_rx.wait_for(|x| x.is_some()).await.unwrap();
+            v.as_ref().unwrap().clone().unwrap()
+        });
+
+        let entry = HistoryEntry {
+            tool: ToolKind::Antigravity,
+            id: "shared-1".into(),
+            cwd: "/repo/shared".into(),
+            title: "Shared ACP".into(),
+            updated_at: 1_700_000_000_000,
+            message_count: None,
+            readable: false,
+            imported_session_id: None,
+            project_root: None,
+            branch: None,
+            file_size: None,
+            noise: false,
+        };
+        let _ = tx.send(Some(Ok(vec![entry])));
+        let got = waiter.await.unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, "shared-1");
     }
 }
 

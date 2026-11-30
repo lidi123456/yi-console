@@ -524,6 +524,10 @@ pub struct Hub {
     pub logins: Arc<crate::account_login::LoginManager>,
     /// Monotonic generation bumped whenever a worktree branch is mutated or authoritatively synced so stale background snapshots are discarded before persisting
     worktree_sync_gen: AtomicU64,
+    /// Per-`(tool, external_id)` lock serializing concurrent imports / `create(resumeId)` requests
+    import_locks: Mutex<HashMap<(ToolKind, String), Arc<tokio::sync::Mutex<()>>>>,
+    #[cfg(test)]
+    pub(crate) fail_next_spec_for: AtomicBool,
     #[cfg(test)]
     pub(crate) after_user_emit_hook: Mutex<Option<Box<dyn FnOnce(&str) + Send>>>,
 }
@@ -650,6 +654,9 @@ impl Hub {
             accounts,
             logins,
             worktree_sync_gen: AtomicU64::new(0),
+            import_locks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            fail_next_spec_for: AtomicBool::new(false),
             #[cfg(test)]
             after_user_emit_hook: Mutex::new(None),
         });
@@ -684,6 +691,9 @@ impl Hub {
             accounts,
             logins,
             worktree_sync_gen: AtomicU64::new(0),
+            import_locks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            fail_next_spec_for: AtomicBool::new(false),
             #[cfg(test)]
             after_user_emit_hook: Mutex::new(None),
         });
@@ -1105,7 +1115,27 @@ impl Hub {
         if p.browser_use && (mode != SessionMode::Structured || !crate::mcp::supported(tool)) {
             bail!("浏览器仅支持 AI 工具的聊天模式");
         }
-        let (account_id, account_label) = if tool.supports_accounts() {
+        let is_top_resume = !p.side_chat
+            && p.review.is_none()
+            && p.parent_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            && p.handoff_from.as_deref().is_none_or(|s| s.trim().is_empty());
+        if is_top_resume {
+            if let Some(rid) = p.resume_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(existing_id) = self.imported_external_ids().get(&(tool, rid.to_string())).cloned() {
+                    if let Ok(rt) = self.get(&existing_id) {
+                        let should_resume = {
+                            let info = rt.info.lock().unwrap();
+                            info.status == SessionStatus::Exited || info.status == SessionStatus::Error
+                        };
+                        if should_resume && self.running_tx(&rt).is_none() {
+                            self.resume(&existing_id, p.cols.unwrap_or(120), p.rows.unwrap_or(32))?;
+                        }
+                    }
+                    return self.info(&existing_id);
+                }
+            }
+        }
+        let (account_id, account_label, target_dir) = if tool.supports_accounts() {
             match p.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(req_id) => {
                     let acc = self
@@ -1121,24 +1151,25 @@ impl Hub {
                             self.publish_accounts_updated(tool, Some(acc.id.clone()));
                         }
                     }
-                    (Some(acc.id), Some(acc.label))
+                    (Some(acc.id), Some(acc.label), acc.data_dir)
                 }
                 None => match self.accounts.resolve(tool, None) {
-                    Some(acc) => (Some(acc.id), Some(acc.label)),
-                    None => (None, None),
+                    Some(acc) => (Some(acc.id), Some(acc.label), acc.data_dir),
+                    None => (None, None, None),
                 },
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
-        if let (Some(rid), Some(aid)) = (&p.resume_id, &account_id) {
-            if matches!(tool, ToolKind::Codex | ToolKind::Claude | ToolKind::Qoder) {
-                let target_dir = self.accounts.resolve_exact(tool, aid).and_then(|r| r.data_dir);
-                if !crate::history::tool_session_exists_in(tool, rid, target_dir.as_deref()) {
-                    if let Err(e) = self.accounts.copy_session_history_for_switch(tool, None, aid, rid) {
-                        crate::warn!("复制工具 {tool:?} 会话 {rid} 到账号 {aid} 失败: {e:#}");
-                    }
-                }
+        if let (Some(rid), Some(aid)) = (p.resume_id.as_deref().map(str::trim).filter(|s| !s.is_empty()), &account_id) {
+            if matches!(tool, ToolKind::Codex | ToolKind::Claude | ToolKind::Qoder)
+                && target_dir.is_some()
+                && !crate::history::tool_session_exists_in(tool, rid, target_dir.as_deref())
+            {
+                let src_path = crate::history::find_tool_file_in(tool, rid, None);
+                self.accounts
+                    .copy_session_history_from_path(tool, src_path.as_deref(), aid, rid)
+                    .map_err(|e| anyhow!("复制工具 {} 会话到所选账号失败: {e:#}", tool.as_str()))?;
             }
         }
         let side_chat = p.side_chat || (p.review.is_some() && p.parent_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
@@ -1386,12 +1417,12 @@ impl Hub {
             return Ok(info);
         }
 
-        // Continuing a history session: for tools readable offline (claude/codex), import the history into the event log first;
+        // Continuing a history session: for tools readable offline (claude/codex/qoder), import the history into the event log first;
         // for those that aren't (ACP tools), let the tool replay it on session/load
         let mut replay = p.resume_id.is_some();
         if let Some(rid) = &p.resume_id {
-            if mode == SessionMode::Structured && matches!(tool, ToolKind::Claude | ToolKind::Codex) {
-                if let Ok(evs) = crate::history::read(tool, rid) {
+            if mode == SessionMode::Structured && matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder) {
+                if let Ok(evs) = crate::history::read_in(tool, rid, target_dir.as_deref()) {
                     for ev in evs {
                         self.emit(&info.id, 0, ev);
                     }
@@ -1490,6 +1521,10 @@ impl Hub {
         cols: u16,
         rows: u16,
     ) -> Result<StartSpec> {
+        #[cfg(test)]
+        if self.fail_next_spec_for.swap(false, Ordering::AcqRel) {
+            bail!("test forced spec_for failure");
+        }
         let settings = self.settings.read().unwrap().clone();
         let program = crate::tools::resolve(info.tool, &settings)
             .ok_or_else(|| anyhow!("这台机器上没有找到 {}", info.tool.as_str()))?;
@@ -1498,6 +1533,19 @@ impl Hub {
             if let Some(res) = &resolved {
                 if res.auth_kind == AccountAuthKind::Oauth {
                     self.accounts.ensure_cursor_oauth_host_clean(&res.id)?;
+                }
+            }
+            if let Some(ext) = info.external_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let to_terminal = info.mode == SessionMode::Terminal;
+                if !crate::history::cursor_session_exists(ext, to_terminal)
+                    && crate::history::cursor_session_exists(ext, !to_terminal)
+                {
+                    crate::history::cursor_handoff(ext, &info.cwd, to_terminal).map_err(|e| {
+                        anyhow!(
+                            "迁移 Cursor 会话到{}模式失败: {e:#}",
+                            if to_terminal { "终端" } else { "对话" }
+                        )
+                    })?;
                 }
             }
         }
@@ -1941,18 +1989,22 @@ impl Hub {
         if !info.tool.has_process() {
             return Ok(());
         }
-        let replay = info.last_seq == 0 || self.history_missing(&info);
+        let replay = self.needs_history_replay(&info);
         let spec = self.spec_for(&info, replay, cols, rows)?;
         self.launch_if_stopped(&rt, spec).map(|_| ())
     }
 
-    /// When an ACP session taken over from tool history (Cursor, Kiro…) failed its first session/load (e.g. the session was held by another Kiro),
-    /// the history was never replayed but the events already contain an error record, so last_seq isn't 0: the tool still needs to replay
-    fn history_missing(&self, info: &SessionInfo) -> bool {
+    /// Return whether an external-ID session still needs ACP/adapter-side history replay on next structured launch:
+    /// covers silent-imported ACP sessions before first launch (`last_seq == 0`), offline-empty imports,
+    /// and ACP sessions whose prior `session/load` recorded only an error with 0 user messages.
+    pub(super) fn needs_history_replay(&self, info: &SessionInfo) -> bool {
         info.mode == SessionMode::Structured
-            && !matches!(info.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Shell)
+            && info.tool.has_process()
+            && info.tool != ToolKind::Shell
             && info.external_id.is_some()
-            && self.store.count_user_messages(&info.id).is_ok_and(|n| n == 0)
+            && (info.last_seq == 0
+                || (!matches!(info.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder)
+                    && self.store.count_user_messages(&info.id).is_ok_and(|n| n == 0)))
     }
 
     /// Switch between chat mode and terminal mode, continuing the same tool session.
@@ -2635,6 +2687,264 @@ impl Hub {
             i.external_id = Some(ext.to_string());
             true
         });
+    }
+
+    /// Map `(tool, external_id) -> session_id` for all active non-deleted top-level sessions.
+    pub fn imported_external_ids(&self) -> HashMap<(ToolKind, String), String> {
+        let mut out = HashMap::new();
+        let sessions = self.sessions.lock().unwrap();
+        for rt in sessions.values() {
+            if rt.deleted.load(Ordering::Acquire) {
+                continue;
+            }
+            let info = rt.info.lock().unwrap();
+            if info.parent_id.is_some() || info.side_chat {
+                continue;
+            }
+            if let Some(ext) = info.external_id.as_deref().filter(|s| !s.is_empty()) {
+                out.insert((info.tool, ext.to_string()), info.id.clone());
+            }
+        }
+        out
+    }
+
+    /// Serialize concurrent imports / `create(resumeId)` for the same `(tool, external_id)`.
+    pub(crate) async fn lock_external_import(
+        &self,
+        tool: ToolKind,
+        ext_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = (tool, ext_id.trim().to_string());
+        let mutex = {
+            let mut locks = self.import_locks.lock().unwrap();
+            if locks.len() > 64 {
+                locks.retain(|_, v| Arc::strong_count(v) > 1);
+            }
+            locks
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        mutex.lock_owned().await
+    }
+
+    /// Import one or more external tool sessions silently (`launch: false`, zero process spawns)
+    /// or import and immediately start (`launch: true`). Deduplicates idempotently by `(tool, external_id)`.
+    pub async fn import_history(
+        self: &Arc<Self>,
+        items: Vec<HistoryImportItem>,
+        launch: bool,
+    ) -> HistoryImportResponse {
+        let mut results = Vec::with_capacity(items.len());
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        let mut failed = 0usize;
+
+        for item in items {
+            let tool = item.tool;
+            let ext_id = item.id.trim().to_string();
+            match self.import_one_history(item, launch).await {
+                Ok((session_id, already_existed)) => {
+                    if already_existed {
+                        skipped += 1;
+                    } else {
+                        imported += 1;
+                    }
+                    results.push(HistoryImportResultItem {
+                        tool,
+                        external_id: ext_id,
+                        session_id,
+                        already_existed,
+                        error: None,
+                    });
+                }
+                Err(e) => {
+                    failed += 1;
+                    results.push(HistoryImportResultItem {
+                        tool,
+                        external_id: ext_id,
+                        session_id: String::new(),
+                        already_existed: false,
+                        error: Some(format!("{e:#}")),
+                    });
+                }
+            }
+        }
+
+        HistoryImportResponse {
+            results,
+            imported,
+            skipped,
+            failed,
+        }
+    }
+
+    async fn import_one_history(
+        self: &Arc<Self>,
+        item: HistoryImportItem,
+        launch: bool,
+    ) -> Result<(String, bool)> {
+        let tool = item.tool;
+        if !tool.has_process() || tool == ToolKind::Shell {
+            bail!("该工具不支持导入历史");
+        }
+        let ext_id = item.id.trim().to_string();
+        if ext_id.is_empty() {
+            bail!("缺少外部会话 ID");
+        }
+
+        let _import_guard = self.lock_external_import(tool, &ext_id).await;
+
+        // Idempotent deduplication by `(tool, external_id)` across active top-level sessions
+        if let Some(existing_id) = self.imported_external_ids().get(&(tool, ext_id.clone())).cloned() {
+            if launch {
+                if let Ok(rt) = self.get(&existing_id) {
+                    let should_resume = {
+                        let info = rt.info.lock().unwrap();
+                        info.status == SessionStatus::Exited || info.status == SessionStatus::Error
+                    };
+                    if should_resume && self.running_tx(&rt).is_none() {
+                        self.resume(&existing_id, 120, 32)?;
+                    }
+                }
+            }
+            return Ok((existing_id, true));
+        }
+
+        let mode = item.mode.unwrap_or(SessionMode::Structured);
+        let raw_cwd = if item.cwd.trim().is_empty() {
+            crate::paths::home()
+        } else {
+            crate::paths::expand(item.cwd.trim())
+        };
+        let cwd_str = raw_cwd.display().to_string();
+
+        let (account_id, account_label, target_dir) = match item.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(aid) => match self.accounts.resolve_exact(tool, aid) {
+                Some(acc) => (Some(acc.id), Some(acc.label), acc.data_dir),
+                None => bail!("未找到所选账号: {aid}"),
+            },
+            None => match self.accounts.resolve(tool, None) {
+                Some(acc) => (Some(acc.id), Some(acc.label), acc.data_dir),
+                None => (None, None, None),
+            },
+        };
+
+        if let Some(ref aid) = account_id {
+            if matches!(tool, ToolKind::Codex | ToolKind::Claude | ToolKind::Qoder)
+                && target_dir.is_some()
+                && !crate::history::tool_session_exists_in(tool, &ext_id, target_dir.as_deref())
+            {
+                let src_path = crate::history::find_tool_file_in(tool, &ext_id, None);
+                self.accounts
+                    .copy_session_history_from_path(tool, src_path.as_deref(), aid, &ext_id)
+                    .map_err(|e| anyhow!("复制工具 {} 会话到所选账号失败: {e:#}", tool.as_str()))?;
+            }
+        }
+
+        let session_worktree = if mode == SessionMode::Structured && raw_cwd.is_dir() {
+            crate::gitops::detect_existing_worktree(&cwd_str)
+        } else {
+            None
+        };
+
+        let offline_evs = if mode == SessionMode::Structured
+            && matches!(tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Qoder)
+        {
+            let ext_clone = ext_id.clone();
+            let td_clone = target_dir.clone();
+            tokio::task::spawn_blocking(move || crate::history::read_in(tool, &ext_clone, td_clone.as_deref()))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default()
+        } else {
+            vec![]
+        };
+
+        let orig_ts = item.updated_at.filter(|&t| t > 0).unwrap_or_else(now_ms);
+        let id = uuid::Uuid::new_v4().to_string();
+        let last_seq = offline_evs.len() as i64;
+        let info = SessionInfo {
+            id: id.clone(),
+            tool,
+            mode,
+            cwd: cwd_str,
+            title: item.title.unwrap_or_default(),
+            status: if launch { SessionStatus::Starting } else { SessionStatus::Exited },
+            external_id: Some(ext_id),
+            created_at: orig_ts,
+            updated_at: if launch { now_ms() } else { orig_ts },
+            last_process_error_at: None,
+            last_seq,
+            pending_permissions: 0,
+            usage: Usage::default(),
+            model_config_pending: false,
+            model_config_options: vec![],
+            model: None,
+            command: None,
+            context_percent: None,
+            permission_mode: Some("default".into()),
+            effort: None,
+            pinned: false,
+            queued: vec![],
+            queue_paused: None,
+            restart_interrupted: false,
+            background_tasks: vec![],
+            parent_id: None,
+            side_chat: false,
+            synced_users: None,
+            auto_resume: None,
+            auto_resume_paused: None,
+            limit_hits: 0,
+            computer_use: false,
+            browser_use: false,
+            pending: None,
+            turn: None,
+            bot: None,
+            client_mcp: vec![],
+            append_system_prompt: None,
+            account_id,
+            account_label,
+            checkpoints: vec![],
+            review: None,
+            worktree: session_worktree,
+            browser: None,
+        };
+
+        self.store.save_session_with_events(&info, &offline_evs, orig_ts)?;
+
+        let rt = Arc::new(new_rt(info.clone()));
+        self.sessions.lock().unwrap().insert(info.id.clone(), rt.clone());
+
+        if !launch {
+            self.broadcast_updated(&info);
+            return Ok((info.id, false));
+        }
+
+        let replay = self.needs_history_replay(&info);
+        let started = self
+            .spec_for(&info, replay, 120, 32)
+            .and_then(|spec| self.launch(&rt, spec));
+        if let Err(e) = started {
+            rt.deleted.store(true, Ordering::Release);
+            self.memories.remove_session(&info.id);
+            self.session_mcp.remove_session(&info.id);
+            self.review_mcp.remove_session(&info.id);
+            self.sessions.lock().unwrap().remove(&info.id);
+            {
+                let _persist = rt.persist_lock.lock().unwrap();
+                let _ = self.store.delete_session(&info.id);
+            }
+            return Err(e);
+        }
+        {
+            let _persist = rt.persist_lock.lock().unwrap();
+            if !rt.deleted.load(Ordering::Acquire) {
+                self.broadcast_updated(&rt.info.lock().unwrap());
+            }
+        }
+        Ok((info.id, false))
     }
 
     pub fn rename(self: &Arc<Self>, id: &str, title: &str) -> Result<()> {

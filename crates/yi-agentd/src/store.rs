@@ -1,11 +1,25 @@
 //! SQLite persistence: session metadata, event log, usage records, queued messages.
 
 use anyhow::Result;
-use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, ModelConfigOption, SessionInfo, Usage, UserMessageSummary};
+use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, HistoryEntry, ModelConfigOption, SessionInfo, Usage, UserMessageSummary};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
+
+#[derive(Debug, Clone)]
+pub struct CachedHistoryRow {
+    pub path: String,
+    pub mtime_ms: i64,
+    pub size: u64,
+    pub valid: bool,
+    pub id: String,
+    pub cwd: String,
+    pub title: String,
+    pub updated_at: i64,
+    pub message_count: Option<u64>,
+    pub readable: bool,
+}
 
 #[derive(Debug, Clone)]
 pub struct UsageRow {
@@ -96,6 +110,28 @@ impl Store {
              CREATE TABLE IF NOT EXISTS worktree_history (
                  worktree_cwd TEXT PRIMARY KEY,
                  repo_root TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS history_index (
+                 tool TEXT NOT NULL,
+                 path TEXT NOT NULL,
+                 mtime_ms INTEGER NOT NULL,
+                 size INTEGER NOT NULL,
+                 valid INTEGER NOT NULL,
+                 id TEXT NOT NULL,
+                 cwd TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 message_count INTEGER,
+                 readable INTEGER NOT NULL,
+                 PRIMARY KEY (tool, path)
+             );
+             CREATE INDEX IF NOT EXISTS history_index_tool_updated ON history_index(tool, updated_at DESC);
+             CREATE TABLE IF NOT EXISTS history_acp_cache (
+                 tool TEXT NOT NULL,
+                 account_key TEXT NOT NULL,
+                 fetched_at INTEGER NOT NULL,
+                 entries TEXT NOT NULL,
+                 PRIMARY KEY (tool, account_key)
              );",
         )?;
         let usage_cols: std::collections::HashSet<String> = {
@@ -876,6 +912,171 @@ impl Store {
         }
         Ok(candidate)
     }
+
+    /// Load persistent per-file history metadata index for a tool.
+    pub fn load_history_index(&self, tool: &str) -> Result<HashMap<String, CachedHistoryRow>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT path, mtime_ms, size, valid, id, cwd, title, updated_at, message_count, readable
+             FROM history_index WHERE tool = ?1",
+        )?;
+        let rows = st.query_map(params![tool], |r| {
+            Ok(CachedHistoryRow {
+                path: r.get(0)?,
+                mtime_ms: r.get(1)?,
+                size: r.get::<_, i64>(2)?.max(0) as u64,
+                valid: r.get::<_, i64>(3)? != 0,
+                id: r.get(4)?,
+                cwd: r.get(5)?,
+                title: r.get(6)?,
+                updated_at: r.get(7)?,
+                message_count: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+                readable: r.get::<_, i64>(9)? != 0,
+            })
+        })?;
+        let mut out = HashMap::new();
+        for r in rows.flatten() {
+            out.insert(r.path.clone(), r);
+        }
+        Ok(out)
+    }
+
+    /// Persist scanned/updated history metadata rows and prune deleted paths in one transaction.
+    pub fn upsert_history_index_batch(
+        &self,
+        tool: &str,
+        rows: &[CachedHistoryRow],
+        stale_paths: &[String],
+    ) -> Result<()> {
+        if rows.is_empty() && stale_paths.is_empty() {
+            return Ok(());
+        }
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        {
+            let mut up = tx.prepare(
+                "INSERT INTO history_index(tool, path, mtime_ms, size, valid, id, cwd, title, updated_at, message_count, readable)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                 ON CONFLICT(tool, path) DO UPDATE SET
+                     mtime_ms = excluded.mtime_ms,
+                     size = excluded.size,
+                     valid = excluded.valid,
+                     id = excluded.id,
+                     cwd = excluded.cwd,
+                     title = excluded.title,
+                     updated_at = excluded.updated_at,
+                     message_count = excluded.message_count,
+                     readable = excluded.readable",
+            )?;
+            for r in rows {
+                up.execute(params![
+                    tool,
+                    r.path,
+                    r.mtime_ms,
+                    r.size as i64,
+                    if r.valid { 1 } else { 0 },
+                    r.id,
+                    r.cwd,
+                    r.title,
+                    r.updated_at,
+                    r.message_count.map(|v| v as i64),
+                    if r.readable { 1 } else { 0 },
+                ])?;
+            }
+            if !stale_paths.is_empty() {
+                let mut del = tx.prepare("DELETE FROM history_index WHERE tool = ?1 AND path = ?2")?;
+                for p in stale_paths {
+                    del.execute(params![tool, p])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load cached ACP `session/list` snapshot for a tool/account key.
+    pub fn load_history_acp_cache(&self, tool: &str, account_key: &str) -> Result<Option<(i64, Vec<HistoryEntry>)>> {
+        let row: Option<(i64, String)> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT fetched_at, entries FROM history_acp_cache WHERE tool = ?1 AND account_key = ?2",
+                params![tool, account_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(ts, raw)| serde_json::from_str::<Vec<HistoryEntry>>(&raw).ok().map(|e| (ts, e))))
+    }
+
+    /// Persist ACP `session/list` snapshot for instant subsequent loads.
+    pub fn save_history_acp_cache(
+        &self,
+        tool: &str,
+        account_key: &str,
+        fetched_at: i64,
+        entries: &[HistoryEntry],
+    ) -> Result<()> {
+        let json = serde_json::to_string(entries)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO history_acp_cache(tool, account_key, fetched_at, entries) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(tool, account_key) DO UPDATE SET fetched_at = excluded.fetched_at, entries = excluded.entries",
+            params![tool, account_key, fetched_at, json],
+        )?;
+        Ok(())
+    }
+
+    /// Insert a batch of imported events atomically in a single transaction, returning the final seq.
+    #[cfg(test)]
+    pub fn append_events_batch(&self, session_id: &str, bodies: &[EventBody], ts: i64) -> Result<i64> {
+        if bodies.is_empty() {
+            return Ok(0);
+        }
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        let mut last_seq = 0i64;
+        {
+            let mut st = tx.prepare(
+                "INSERT OR REPLACE INTO events(session_id, seq, ts, body) VALUES(?1, ?2, ?3, ?4)",
+            )?;
+            for (i, body) in bodies.iter().enumerate() {
+                let seq = (i as i64) + 1;
+                st.execute(params![session_id, seq, ts, serde_json::to_string(body)?])?;
+                last_seq = seq;
+            }
+        }
+        tx.commit()?;
+        Ok(last_seq)
+    }
+
+    /// Persist session metadata and all offline imported events in a single atomic transaction so
+    /// crashes or write errors never leave an empty session without its history events.
+    pub fn save_session_with_events(&self, info: &SessionInfo, bodies: &[EventBody], ts: i64) -> Result<i64> {
+        let info_json = serde_json::to_string(info)?;
+        let mut event_rows = Vec::with_capacity(bodies.len());
+        for (i, body) in bodies.iter().enumerate() {
+            event_rows.push(((i as i64) + 1, serde_json::to_string(body)?));
+        }
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO sessions(id, info) VALUES(?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET info = excluded.info",
+            params![info.id, info_json],
+        )?;
+        let mut last_seq = 0i64;
+        if !event_rows.is_empty() {
+            let mut st = tx.prepare(
+                "INSERT OR REPLACE INTO events(session_id, seq, ts, body) VALUES(?1, ?2, ?3, ?4)",
+            )?;
+            for (seq, json) in &event_rows {
+                st.execute(params![info.id, seq, ts, json])?;
+                last_seq = *seq;
+            }
+        }
+        tx.commit()?;
+        Ok(last_seq)
+    }
 }
 
 #[cfg(test)]
@@ -1387,5 +1588,107 @@ mod tests {
         assert_eq!(rows[1].cwd, "/repo/other");
         assert_eq!(rows[1].model, "model-snapshot");
         assert_eq!(rows[1].external_id, "ext-snap");
+    }
+
+    #[test]
+    fn history_index_acp_cache_and_batch_events_roundtrip() {
+        let s = Store::open_memory().unwrap();
+        let row = CachedHistoryRow {
+            path: "/tmp/rollout-1.jsonl".into(),
+            mtime_ms: 1700000000,
+            size: 4096,
+            valid: true,
+            id: "ext-1".into(),
+            cwd: "/repo/a".into(),
+            title: "Fix bug".into(),
+            updated_at: 1700000123,
+            message_count: Some(8),
+            readable: true,
+        };
+        s.upsert_history_index_batch("codex", &[row], &[]).unwrap();
+        let loaded = s.load_history_index("codex").unwrap();
+        assert_eq!(loaded.len(), 1);
+        let got = loaded.get("/tmp/rollout-1.jsonl").unwrap();
+        assert_eq!(got.id, "ext-1");
+        assert_eq!(got.title, "Fix bug");
+        assert_eq!(got.message_count, Some(8));
+
+        s.upsert_history_index_batch("codex", &[], &["/tmp/rollout-1.jsonl".into()])
+            .unwrap();
+        assert!(s.load_history_index("codex").unwrap().is_empty());
+
+        let entry = HistoryEntry {
+            tool: ToolKind::Antigravity,
+            id: "agy-1".into(),
+            cwd: "/repo/b".into(),
+            title: "Agy chat".into(),
+            updated_at: 1700000500,
+            message_count: None,
+            readable: false,
+            imported_session_id: None,
+            project_root: None,
+            branch: None,
+            file_size: None,
+            noise: false,
+        };
+        s.save_history_acp_cache("antigravity", "default", 1700000600, &[entry])
+            .unwrap();
+        let (ts, entries) = s
+            .load_history_acp_cache("antigravity", "default")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ts, 1700000600);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].id, "agy-1");
+
+        s.save_session(&info("batch-1")).unwrap();
+        let last_seq = s
+            .append_events_batch(
+                "batch-1",
+                &[
+                    EventBody::UserMessage {
+                        text: "hello".into(),
+                        images: vec![],
+                        origin: None,
+                    },
+                    EventBody::AssistantText {
+                        id: "m1".into(),
+                        text: "world".into(),
+                    },
+                ],
+                123456,
+            )
+            .unwrap();
+        assert_eq!(last_seq, 2);
+        let evs = s.events_since("batch-1", 0, 10).unwrap();
+        assert_eq!(evs.len(), 2);
+        assert_eq!(evs[0].ts, 123456);
+        assert_eq!(evs[1].seq, 2);
+
+        let mut atomic_info = info("atomic-1");
+        atomic_info.last_seq = 2;
+        let atomic_last = s
+            .save_session_with_events(
+                &atomic_info,
+                &[
+                    EventBody::UserMessage {
+                        text: "q".into(),
+                        images: vec![],
+                        origin: None,
+                    },
+                    EventBody::AssistantText {
+                        id: "a".into(),
+                        text: "r".into(),
+                    },
+                ],
+                999000,
+            )
+            .unwrap();
+        assert_eq!(atomic_last, 2);
+        let sessions = s.load_sessions().unwrap();
+        assert!(sessions.iter().any(|x| x.id == "atomic-1"));
+        let atomic_evs = s.events_since("atomic-1", 0, 10).unwrap();
+        assert_eq!(atomic_evs.len(), 2);
+        assert_eq!(atomic_evs[0].ts, 999000);
     }
 }

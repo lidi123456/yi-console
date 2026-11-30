@@ -17,6 +17,8 @@
   },
   "actions": {
     "newSession": "New Session",
+    "continueCli": "Continue External CLI Session",
+    "continueCliSub": "Pick or silently batch-import local tool history",
     "overview": "Overview",
     "hosts": "Hosts",
     "prefs": "Preferences",
@@ -24,7 +26,7 @@
   },
   "host": {
     "browser": "{{name}}: New Web Browser",
-    "history": "{{name}}: Session History",
+    "history": "{{name}}: Import External History",
     "files": "{{name}}: Files",
     "stats": "{{name}}: Usage Stats",
     "ports": "{{name}}: Port Forwarding",

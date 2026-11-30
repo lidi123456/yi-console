@@ -109,6 +109,8 @@ export interface State {
   detectedProxy: string | null;
   /** Ctrl+K command palette */
   palette: boolean;
+  /** Quick modal to continue or batch-import external CLI sessions */
+  cliImportModal: { hostId: string; cwd?: string } | null;
   /** Desktop: sidebar collapsed */
   sidebarHidden: boolean;
   /** Whether back / forward are possible (title bar buttons) */
@@ -131,6 +133,7 @@ let state: State = {
   client: null,
   detectedProxy: null,
   palette: false,
+  cliImportModal: null,
   sidebarHidden: (() => {
     try {
       return localStorage.getItem('yi-console-sidebar-hidden') === '1';
@@ -1089,6 +1092,14 @@ export function replaceView(view: View) {
   future.length = 0;
   syncNav();
   show(next);
+}
+
+export function openCliImportModal(hostId: string, cwd?: string) {
+  setState({ cliImportModal: { hostId, cwd }, palette: false, sidebarOpen: false });
+}
+
+export function closeCliImportModal() {
+  setState({ cliImportModal: null });
 }
 
 function show(view: View) {

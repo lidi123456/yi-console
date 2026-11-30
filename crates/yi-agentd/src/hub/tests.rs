@@ -4204,3 +4204,162 @@ async fn browser_session_container_lifecycle_and_copilot_sharing() {
     hub.delete_with_opts(&s2.id, true).unwrap();
     assert!(hub.store.get_browser_profile(&p2_id).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn silent_batch_import_preserves_timestamps_dedups_and_spawns_zero_processes() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let orig_ts = 1_700_000_123_456i64;
+    let resp = hub
+        .import_history(
+            vec![
+                HistoryImportItem {
+                    tool: ToolKind::Claude,
+                    id: "ext-claude-1".into(),
+                    cwd: std::env::temp_dir().display().to_string(),
+                    title: Some("Old CLI session".into()),
+                    updated_at: Some(orig_ts),
+                    mode: None,
+                    account_id: None,
+                },
+                HistoryImportItem {
+                    tool: ToolKind::Cursor,
+                    id: "ext-cursor-1".into(),
+                    cwd: std::env::temp_dir().display().to_string(),
+                    title: Some("Cursor session".into()),
+                    updated_at: Some(orig_ts + 5000),
+                    mode: None,
+                    account_id: None,
+                },
+                // Duplicate within same batch must deduplicate idempotently
+                HistoryImportItem {
+                    tool: ToolKind::Claude,
+                    id: "ext-claude-1".into(),
+                    cwd: std::env::temp_dir().display().to_string(),
+                    title: Some("Old CLI session".into()),
+                    updated_at: Some(orig_ts),
+                    mode: None,
+                    account_id: None,
+                },
+            ],
+            false,
+        )
+        .await;
+
+    assert_eq!(resp.imported, 2);
+    assert_eq!(resp.skipped, 1);
+    assert_eq!(resp.failed, 0);
+    assert_eq!(resp.results.len(), 3);
+    assert_eq!(resp.results[0].session_id, resp.results[2].session_id);
+    assert!(resp.results[2].already_existed);
+
+    let info = hub.info(&resp.results[0].session_id).unwrap();
+    assert_eq!(info.status, SessionStatus::Exited);
+    assert_eq!(info.created_at, orig_ts);
+    assert_eq!(info.updated_at, orig_ts);
+    assert_eq!(info.external_id.as_deref(), Some("ext-claude-1"));
+
+    let imported_map = hub.imported_external_ids();
+    assert_eq!(
+        imported_map.get(&(ToolKind::Claude, "ext-claude-1".into())).map(String::as_str),
+        Some(info.id.as_str())
+    );
+    assert_eq!(
+        imported_map.get(&(ToolKind::Cursor, "ext-cursor-1".into())).map(String::as_str),
+        Some(resp.results[1].session_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn concurrent_import_and_create_dedup_by_tool_and_external_id() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let dir = std::env::temp_dir().display().to_string();
+    let item = HistoryImportItem {
+        tool: ToolKind::Claude,
+        id: "concurrent-ext-1".into(),
+        cwd: dir.clone(),
+        title: Some("Concurrent session".into()),
+        updated_at: Some(1_700_000_555_000),
+        mode: None,
+        account_id: None,
+    };
+    let (r1, r2) = tokio::join!(
+        hub.import_history(vec![item.clone()], false),
+        hub.import_history(vec![item], false),
+    );
+    assert_eq!(r1.failed + r2.failed, 0);
+    assert_eq!(r1.results[0].session_id, r2.results[0].session_id);
+    assert_ne!(r1.results[0].already_existed, r2.results[0].already_existed);
+    assert_eq!(hub.list().len(), 1);
+}
+
+#[tokio::test]
+async fn import_launch_failure_rolls_back_session_instead_of_leaving_starting() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    hub.fail_next_spec_for.store(true, Ordering::Release);
+    let resp = hub
+        .import_history(
+            vec![HistoryImportItem {
+                tool: ToolKind::Claude,
+                id: "ext-missing-tool".into(),
+                cwd: std::env::temp_dir().display().to_string(),
+                title: Some("Should rollback".into()),
+                updated_at: Some(1_700_000_777_000),
+                mode: None,
+                account_id: None,
+            }],
+            true,
+        )
+        .await;
+    assert_eq!(resp.imported, 0);
+    assert_eq!(resp.failed, 1);
+    assert!(resp.results[0].error.is_some());
+    assert!(hub.list().is_empty(), "rolled back session should not stay in hub");
+    assert!(hub.store.load_sessions().unwrap().is_empty(), "rolled back session should not stay in SQLite");
+    assert!(hub.imported_external_ids().is_empty());
+
+    // Subsequent retry must attempt import cleanly rather than returning already_existed
+    let resp_silent = hub
+        .import_history(
+            vec![HistoryImportItem {
+                tool: ToolKind::Claude,
+                id: "ext-missing-tool".into(),
+                cwd: std::env::temp_dir().display().to_string(),
+                title: Some("Retry silently".into()),
+                updated_at: Some(1_700_000_777_000),
+                mode: None,
+                account_id: None,
+            }],
+            false,
+        )
+        .await;
+    assert_eq!(resp_silent.imported, 1);
+    assert!(!resp_silent.results[0].already_existed);
+}
+
+#[tokio::test]
+async fn silent_imported_acp_session_requires_replay_while_offline_imported_does_not() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let resp = hub
+        .import_history(
+            vec![HistoryImportItem {
+                tool: ToolKind::Cursor,
+                id: "ext-cursor-replay".into(),
+                cwd: std::env::temp_dir().display().to_string(),
+                title: Some("Cursor ACP".into()),
+                updated_at: Some(1_700_000_888_000),
+                mode: None,
+                account_id: None,
+            }],
+            false,
+        )
+        .await;
+    let acp_info = hub.info(&resp.results[0].session_id).unwrap();
+    assert!(hub.needs_history_replay(&acp_info));
+
+    let offline_info = SessionInfo {
+        tool: ToolKind::Claude,
+        last_seq: 4,
+        ..acp_info
+    };
+    assert!(!hub.needs_history_replay(&offline_info));
+}

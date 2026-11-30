@@ -44,6 +44,7 @@ pub(crate) fn rpc_timeout_secs(method: &str) -> u64 {
         // Model lists and quota probes may start the tool to ask it (`probe::MODELS_BUDGET`, 100 s)
         "history.list"
         | "history.read"
+        | "history.import"
         | "session.history"
         | "session.create"
         | "hello"

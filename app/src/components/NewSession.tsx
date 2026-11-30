@@ -3,12 +3,13 @@ import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { permModes } from '../perm';
 import { errorToast, getState, hostStatus, navigate, onAccountsUpdated, redetectTools, replaceView, useStore, type NewSessionParams } from '../store';
+import { dismissDiscovery, isDiscoveryDismissed, mergeHistoryWithLiveSessions, normDir } from '../historyCache';
 import { setComposerText } from '../composerState';
 import { rpc } from '../transport';
 import { botCall, unmapHost } from '../bots';
 import { localHost } from './BotsSection';
 import { openAccountManager } from './AccountManagerModal';
-import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
+import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type BrowserProfileView, type DirEntry, type HistoryEntry, type HistoryListResponse, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
@@ -337,6 +338,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [browserName, setBrowserName] = useState('');
   const [browserColor, setBrowserColor] = useState<BrowserColor>('blue');
   const [browserPersist, setBrowserPersist] = useState(true);
+  const [discovery, setDiscovery] = useState<{ count: number; projects: number } | null>(null);
+  const [discoveryDismissed, setDiscoveryDismissed] = useState(() => (hostId ? isDiscoveryDismissed(hostId) : false));
   const ta = useRef<HTMLTextAreaElement>(null);
   const cmdInput = useRef<HTMLInputElement>(null);
   const browserUrlInput = useRef<HTMLInputElement>(null);
@@ -390,6 +393,41 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     ro.observe(el);
     return () => ro.disconnect();
   }, [text, hasInput, ns.handoff, bot]);
+
+  useEffect(() => {
+    setDiscovery(null);
+    if (!hostId) {
+      setDiscoveryDismissed(false);
+      return;
+    }
+    const dismissed = isDiscoveryDismissed(hostId);
+    setDiscoveryDismissed(dismissed);
+    if (dismissed || !connected || bot || ns.resumeId || ns.handoff) return;
+    let alive = true;
+    const sinceMs = Date.now() - 7 * 86_400_000;
+    rpc<HistoryListResponse | HistoryEntry[]>(hostId, 'history.list', {
+      sinceMs,
+      cachedFirst: true,
+      localOnly: true,
+      envelope: true,
+    })
+      .then((raw) => {
+        if (!alive) return;
+        const entries = Array.isArray(raw) ? raw : raw.entries;
+        const merged = mergeHistoryWithLiveSessions(entries, getState().sessions[hostId]);
+        const unimported = merged.filter((e) => !e.importedSessionId && e.updatedAt >= sinceMs);
+        if (unimported.length === 0) {
+          setDiscovery(null);
+          return;
+        }
+        const projs = new Set(unimported.map((e) => normDir(e.projectRoot || e.cwd || '__unknown__', home)));
+        setDiscovery({ count: unimported.length, projects: projs.size });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [hostId, connected, bot, ns.resumeId, ns.handoff, home, hostSessions]);
 
   useEffect(() => {
     setAccountSummary(null);
@@ -871,6 +909,32 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   return (
     <div className="page ns-page">
       <div className={`ns-center${showStats ? ' ns-with-stats' : ''}`}>
+        {discovery && !discoveryDismissed && !bot && !ns.resumeId && !ns.handoff && (
+          <div className="ns-discovery-banner">
+            <Icon name="sparkles" size={15} />
+            <span className="ns-discovery-txt">
+              {tx('historyDiscoveryBanner', { projects: discovery.projects, count: discovery.count })}
+            </span>
+            <button
+              type="button"
+              className="btn primary small"
+              onClick={() => navigate({ kind: 'history', hostId })}
+            >
+              {tx('historyDiscoveryAction')}
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title={tx('historyDiscoveryDismiss')}
+              onClick={() => {
+                dismissDiscovery(hostId);
+                setDiscoveryDismissed(true);
+              }}
+            >
+              <Icon name="x" size={13} />
+            </button>
+          </div>
+        )}
         <div className="ns-hero">
           {showStats ? (
             <button type="button" className="ns-title ns-title-toggle" aria-expanded={statsOpen} onClick={toggleStats}>

@@ -17,6 +17,7 @@ import { ConnectorsView } from './components/ConnectorsView';
 import { BotEventsView } from './components/BotActivity';
 import { BotSource } from './bots';
 import { Palette, useShortcuts } from './components/Palette';
+import { ContinueCliModalHost } from './components/ContinueCliModal';
 import { SearchView } from './components/SearchView';
 import { setState, skey, useStore } from './store';
 import { countPendingApprovalSessions } from './overview';
@@ -140,6 +141,7 @@ export function App() {
       <AccountManagerHost />
       <BrowserProfileModalHost />
       <Palette />
+      <ContinueCliModalHost />
       <Toasts />
       <Lightbox />
       <Overlays />

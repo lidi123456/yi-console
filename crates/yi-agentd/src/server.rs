@@ -881,6 +881,25 @@ pub async fn dispatch(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            let _import_guard = if let (Some(rid), Some(tool)) = (
+                params
+                    .resume_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                ToolKind::parse(&params.tool),
+            ) {
+                if !params.side_chat
+                    && params.parent_id.is_none()
+                    && params.handoff_from.is_none()
+                {
+                    Some(hub.lock_external_import(tool, rid).await)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let hub2 = hub.clone();
             let info = tokio::task::spawn_blocking(move || hub2.create(params)).await??;
             if let (Some(src), Some(dst)) = (clone_src.as_deref(), info.browser.as_ref().map(|b| b.profile_id.as_str())) {
@@ -1852,13 +1871,33 @@ pub async fn dispatch(
         }
         HISTORY_LIST => {
             let tool = p["tool"].as_str().and_then(ToolKind::parse);
+            let envelope = p["envelope"].as_bool().unwrap_or(false);
+            let opts = crate::history::HistoryListOpts {
+                tool,
+                cwd: p["cwd"].as_str().map(str::to_string).filter(|s| !s.trim().is_empty()),
+                since_ms: p["sinceMs"].as_i64().filter(|&v| v > 0),
+                limit: p["limit"].as_u64().map(|n| n as usize),
+                include_noise: p["includeNoise"].as_bool().unwrap_or(false),
+                refresh: p["refresh"].as_bool().unwrap_or(false),
+                cached_first: p["cachedFirst"].as_bool().unwrap_or(envelope),
+                local_only: p["localOnly"].as_bool().unwrap_or(false),
+            };
             let settings = hub.settings.read().unwrap().clone();
-            serde_json::to_value(crate::history::list(tool, &settings, Some(&hub.accounts)).await)?
+            let imported = hub.imported_external_ids();
+            let resp = crate::history::list_query(opts, &hub.store, &settings, Some(&hub.accounts), &imported).await;
+            if envelope {
+                serde_json::to_value(resp)?
+            } else {
+                serde_json::to_value(resp.entries)?
+            }
         }
         HISTORY_READ => {
             let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
             let id = s(&p, "id")?.to_string();
-            let evs = tokio::task::spawn_blocking(move || crate::history::read(tool, &id)).await??;
+            let limit = p["limit"].as_u64().map(|n| (n as usize).clamp(1, 5000));
+            let envelope = p["envelope"].as_bool().unwrap_or(false);
+            let (evs, truncated, file_size) =
+                tokio::task::spawn_blocking(move || crate::history::read_limited(tool, &id, limit)).await??;
             let events: Vec<Event> = evs
                 .into_iter()
                 .enumerate()
@@ -1868,7 +1907,24 @@ pub async fn dispatch(
                     body,
                 })
                 .collect();
-            serde_json::to_value(events)?
+            if envelope {
+                serde_json::to_value(HistoryReadResponse {
+                    events,
+                    truncated,
+                    file_size,
+                })?
+            } else {
+                serde_json::to_value(events)?
+            }
+        }
+        HISTORY_IMPORT => {
+            let launch = p["launch"].as_bool().unwrap_or(false);
+            let items: Vec<HistoryImportItem> = if let Some(arr) = p.get("items") {
+                serde_json::from_value(arr.clone())?
+            } else {
+                vec![serde_json::from_value(p.clone())?]
+            };
+            serde_json::to_value(hub.import_history(items, launch).await)?
         }
         FS_LIST => {
             let path = p["path"].as_str().unwrap_or("~").to_string();
@@ -2426,5 +2482,48 @@ mod tests {
         }
         assert!(!is_browser_admin_method(methods::BROWSER_USE_MCP));
         assert!(!is_browser_admin_method(methods::SESSION_LIST));
+    }
+
+    #[tokio::test]
+    async fn history_list_defaults_cached_first_off_for_legacy_array_clients() {
+        assert!(!json!({})["cachedFirst"].as_bool().unwrap_or(false));
+        let p_legacy = json!({});
+        let env_legacy = p_legacy["envelope"].as_bool().unwrap_or(false);
+        assert!(!p_legacy["cachedFirst"].as_bool().unwrap_or(env_legacy));
+
+        let p_new = json!({ "envelope": true });
+        let env_new = p_new["envelope"].as_bool().unwrap_or(false);
+        assert!(p_new["cachedFirst"].as_bool().unwrap_or(env_new));
+
+        // Verify over wire dispatch that legacy array request succeeds with an array
+        // while envelope request returns an object envelope with `fromCache`/`syncing`/`elapsedMs`.
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        let (client, server) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let mut reader = BufReader::new(client);
+
+        for (id, params) in [
+            (1, json!({ "tool": "kiro", "localOnly": true })),
+            (2, json!({ "tool": "kiro", "localOnly": true, "envelope": true })),
+        ] {
+            let req = json!({ "id": id, "method": methods::HISTORY_LIST, "params": params });
+            reader.get_mut().write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let resp: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(resp["id"], id);
+            if id == 1 {
+                assert!(resp["result"].is_array(), "legacy response should be array: {resp}");
+            } else {
+                assert!(resp["result"]["entries"].is_array(), "envelope response missing entries: {resp}");
+                assert!(resp["result"]["elapsedMs"].is_u64());
+            }
+        }
+        drop(reader);
+        task.await.unwrap();
     }
 }

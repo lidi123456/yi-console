@@ -89,5 +89,8 @@
   "browserContainerColor": "容器颜色",
   "sharingContainerSummary": "将复用容器「{{name}}」的 Cookie 与登录态（当前 {{count}} 个会话）",
   "browserPersistLabel": "删除会话后保留容器的 Cookie 与缓存",
-  "openBrowser": "打开浏览器"
+  "openBrowser": "打开浏览器",
+  "historyDiscoveryBanner": "发现本地 {{projects}} 个项目有 {{count}} 条近 7 天未导入的 CLI 会话",
+  "historyDiscoveryAction": "查看并导入",
+  "historyDiscoveryDismiss": "不再提醒"
 }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../i18n';
-import { getState, goBack, goForward, navigate, orderedSessions, openNewSession, setState, toggleSidebar, useStore } from '../store';
+import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessions, openNewSession, setState, toggleSidebar, useStore } from '../store';
 import { renameSession } from './SessionActions';
 import { TOOL_LABEL } from '../types';
 import { basename, fuzzyScore, timeAgo } from '../util';
@@ -161,8 +161,25 @@ export function Palette() {
       cls: sessionStatusClass(s),
       run: () => navigate({ kind: 'session', hostId, sessionId: s.id }),
     }));
+    const v = getState().view;
+    const activeHostId =
+      ('hostId' in v && v.hostId && hosts.some((h) => h.config.id === v.hostId && h.status.status === 'connected')
+        ? v.hostId
+        : null) ?? hosts.find((h) => h.status.status === 'connected')?.config.id;
+    const activeCwd = v.kind === 'session' ? sessions[v.hostId]?.find((x) => x.id === v.sessionId)?.cwd : undefined;
     const acts: Entry[] = [
       { key: 'a-new', label: t('actions.newSession'), icon: 'plus', sub: `${MOD}+N`, run: newSession },
+      ...(activeHostId
+        ? [
+            {
+              key: 'a-cli-import',
+              label: t('actions.continueCli'),
+              icon: 'history' as const,
+              sub: t('actions.continueCliSub'),
+              run: () => openCliImportModal(activeHostId, activeCwd),
+            },
+          ]
+        : []),
       { key: 'a-home', label: t('actions.overview'), icon: 'home', run: () => navigate({ kind: 'home' }) },
       { key: 'a-hosts', label: t('actions.hosts'), icon: 'server', run: () => navigate({ kind: 'hosts' }) },
       { key: 'a-prefs', label: t('actions.prefs'), icon: 'settings', sub: t('actions.prefsSub'), run: () => navigate({ kind: 'prefs' }) },

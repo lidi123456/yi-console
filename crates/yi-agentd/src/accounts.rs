@@ -1745,6 +1745,105 @@ impl AccountManager {
         candidates.first().map(|(_, a)| (*a).clone())
     }
 
+    /// Copy an explicit source session file into `to_id`'s isolated home so native resume
+    /// works even when history originated in host or another managed profile.
+    pub fn copy_session_history_from_path(
+        &self,
+        tool: ToolKind,
+        src_file: Option<&Path>,
+        to_id: &str,
+        external_id: &str,
+    ) -> Result<bool> {
+        let Some(src) = src_file.filter(|p| p.is_file()) else {
+            return self.copy_session_history_for_switch(tool, None, to_id, external_id);
+        };
+        let to_acc = self
+            .get_stored(tool, to_id)
+            .ok_or_else(|| anyhow!("目标账号不存在"))?;
+        if Self::effective_isolation(tool, to_acc.auth_kind) != AccountIsolation::Isolated {
+            return Ok(false);
+        }
+        self.copy_resolved_history_file(tool, &to_acc, to_id, src, external_id)
+    }
+
+    fn copy_resolved_history_file(
+        &self,
+        tool: ToolKind,
+        to_acc: &StoredAccount,
+        to_id: &str,
+        src_file: &Path,
+        external_id: &str,
+    ) -> Result<bool> {
+        match tool {
+            ToolKind::Codex => {
+                let dst_home = self.profile_home(ToolKind::Codex, to_id);
+                if to_acc.auth_kind == AccountAuthKind::ApiKey {
+                    let _ = ensure_codex_profile_files_with_label(
+                        &dst_home,
+                        to_acc.api_config.as_ref(),
+                        Some(&to_acc.label),
+                    );
+                }
+                let rel = tail_after_dir(src_file, "sessions")
+                    .or_else(|| src_file.file_name().map(PathBuf::from))
+                    .unwrap_or_else(|| PathBuf::from("migrated.jsonl"));
+                let dst_file = dst_home.join("sessions").join(rel);
+                let should_copy = if src_file == dst_file {
+                    false
+                } else if !dst_file.exists() || is_hard_linked(&dst_file) {
+                    true
+                } else {
+                    match (std::fs::metadata(src_file), std::fs::metadata(&dst_file)) {
+                        (Ok(sm), Ok(dm)) => match (sm.modified().ok(), dm.modified().ok()) {
+                            (Some(s), Some(d)) => s >= d || sm.len() > dm.len(),
+                            _ => true,
+                        },
+                        _ => true,
+                    }
+                };
+                if should_copy {
+                    if let Some(parent) = dst_file.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    // Never hard-link Codex rollouts: rewriting provider metadata or appending
+                    // later turns in one account must not mutate the source account's rollout.
+                    atomic_copy_restricted(src_file, &dst_file)?;
+                }
+                if let Err(e) = self.sync_codex_rollout_provider(Some(&dst_home), external_id) {
+                    crate::warn!("同步 Codex 会话提供商失败 {external_id}: {e:#}");
+                }
+                Ok(true)
+            }
+            ToolKind::Claude | ToolKind::Qoder => {
+                let dst_dir = self.profile_home(tool, to_id);
+                let filename = format!("{external_id}.jsonl");
+                let rel = tail_after_dir(src_file, "projects").unwrap_or_else(|| {
+                    src_file
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|d| PathBuf::from(d).join(&filename))
+                        .unwrap_or_else(|| PathBuf::from(&filename))
+                });
+                let dst_file = dst_dir.join("projects").join(rel);
+                if src_file == dst_file {
+                    return Ok(true);
+                }
+                if let Some(parent) = dst_file.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if !dst_file.exists() {
+                    if std::fs::hard_link(src_file, &dst_file).is_err() {
+                        atomic_copy_restricted(src_file, &dst_file)?;
+                    } else {
+                        crate::util::restrict_file(&dst_file);
+                    }
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Snapshot/copy Codex or Claude session log into `to_id`'s isolated home so native resume
     /// preserves full model context across accounts on the same session.
     pub fn copy_session_history_for_switch(
@@ -1760,51 +1859,13 @@ impl AccountManager {
         if Self::effective_isolation(tool, to_acc.auth_kind) != AccountIsolation::Isolated {
             return Ok(false);
         }
-        match tool {
+        let src_file = match tool {
             ToolKind::Codex => {
                 let src_home = match from_id {
                     Some(fid) => self.profile_home(ToolKind::Codex, fid),
                     None => self.native_codex_home(),
                 };
-                let dst_home = self.profile_home(ToolKind::Codex, to_id);
-                if to_acc.auth_kind == AccountAuthKind::ApiKey {
-                    let _ = ensure_codex_profile_files_with_label(
-                        &dst_home,
-                        to_acc.api_config.as_ref(),
-                        Some(&to_acc.label),
-                    );
-                }
-                let src_sessions = src_home.join("sessions");
-                let Some(src_file) = find_jsonl_containing_id(&src_sessions, external_id) else {
-                    return Ok(false);
-                };
-                let rel = src_file.strip_prefix(&src_sessions).unwrap_or(Path::new("migrated.jsonl"));
-                let dst_file = dst_home.join("sessions").join(rel);
-                let should_copy = if src_file == dst_file {
-                    false
-                } else if !dst_file.exists() || is_hard_linked(&dst_file) {
-                    true
-                } else {
-                    match (std::fs::metadata(&src_file), std::fs::metadata(&dst_file)) {
-                        (Ok(sm), Ok(dm)) => match (sm.modified().ok(), dm.modified().ok()) {
-                            (Some(s), Some(d)) => s >= d || sm.len() > dm.len(),
-                            _ => true,
-                        },
-                        _ => true,
-                    }
-                };
-                if should_copy {
-                    if let Some(parent) = dst_file.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    // Never hard-link Codex rollouts: rewriting provider metadata or appending
-                    // later turns in one account must not mutate the source account's rollout.
-                    atomic_copy_restricted(&src_file, &dst_file)?;
-                }
-                if let Err(e) = self.sync_codex_rollout_provider(Some(&dst_home), external_id) {
-                    crate::warn!("同步 Codex 会话提供商失败 {external_id}: {e:#}");
-                }
-                Ok(true)
+                find_jsonl_containing_id(&src_home.join("sessions"), external_id)
             }
             // Qoder's `<config dir>/projects/<dir>/<id>.jsonl` is laid out like Claude's
             ToolKind::Claude | ToolKind::Qoder => {
@@ -1813,28 +1874,14 @@ impl AccountManager {
                     (None, ToolKind::Qoder) => self.home_dir.join(".qoder"),
                     (None, _) => self.native_claude_dir(),
                 };
-                let dst_dir = self.profile_home(tool, to_id);
-                let src_projects = src_dir.join("projects");
-                let filename = format!("{external_id}.jsonl");
-                let Some(src_file) = find_exact_file_recursive(&src_projects, &filename) else {
-                    return Ok(false);
-                };
-                let rel = src_file.strip_prefix(&src_projects).unwrap_or(Path::new(&filename));
-                let dst_file = dst_dir.join("projects").join(rel);
-                if let Some(parent) = dst_file.parent() {
-                    std::fs::create_dir_all(parent)?;
-                }
-                if !dst_file.exists() {
-                    if std::fs::hard_link(&src_file, &dst_file).is_err() {
-                        atomic_copy_restricted(&src_file, &dst_file)?;
-                    } else {
-                        crate::util::restrict_file(&dst_file);
-                    }
-                }
-                Ok(true)
+                find_exact_file_recursive(&src_dir.join("projects"), &format!("{external_id}.jsonl"))
             }
-            _ => Ok(false),
-        }
+            _ => return Ok(false),
+        };
+        let Some(src_file) = src_file else {
+            return Ok(false);
+        };
+        self.copy_resolved_history_file(tool, &to_acc, to_id, &src_file, external_id)
     }
 
     /// Rewrite a Codex rollout's recorded provider (`session_meta.payload.model_provider` and
@@ -3279,6 +3326,13 @@ fn is_hard_linked(path: &Path) -> bool {
     }
 }
 
+fn tail_after_dir(path: &Path, marker: &str) -> Option<PathBuf> {
+    let comps: Vec<_> = path.components().collect();
+    let idx = comps.iter().rposition(|c| c.as_os_str() == marker)?;
+    let rest: PathBuf = comps[idx + 1..].iter().collect();
+    (!rest.as_os_str().is_empty()).then_some(rest)
+}
+
 fn find_jsonl_containing_id(dir: &Path, id: &str) -> Option<PathBuf> {
     let rd = std::fs::read_dir(dir).ok()?;
     for entry in rd.flatten() {
@@ -3288,9 +3342,7 @@ fn find_jsonl_containing_id(dir: &Path, id: &str) -> Option<PathBuf> {
                 return Some(found);
             }
         } else if p.extension().and_then(|e| e.to_str()) == Some("jsonl")
-            && p.file_stem()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.ends_with(id))
+            && crate::history::codex_stem_matches_id(&p, id)
         {
             return Some(p);
         }
@@ -4888,6 +4940,54 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
             .collect();
         assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn copy_session_history_from_path_copies_codex_rollout_and_syncs_provider() {
+        let (_t, base, home) = temp_dirs();
+        let host_sessions = home.join(".codex/sessions/2026/11/28");
+        std::fs::create_dir_all(&host_sessions).unwrap();
+        let ext_id = "ext-codex-9999";
+        let src_rollout = host_sessions.join(format!("rollout-2026-11-28T10-00-00-{ext_id}.jsonl"));
+        std::fs::write(
+            &src_rollout,
+            r#"{"type":"session_meta","payload":{"id":"ext-codex-9999","model_provider":"openai"}}
+"#,
+        )
+        .unwrap();
+
+        let mgr = AccountManager::with_dirs(base, home);
+        let api_acc = mgr
+            .save(SaveAccountRequest {
+                tool: ToolKind::Codex,
+                label: Some("Work API".into()),
+                auth_kind: Some(AccountAuthKind::ApiKey),
+                api_config: Some(ApiKeyConfig {
+                    api_key: "sk-test-123".into(),
+                    base_url: "https://api.example.com/v1".into(),
+                    provider_name: "custom_api".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!(mgr
+            .copy_session_history_from_path(ToolKind::Codex, Some(&src_rollout), &api_acc.id, ext_id)
+            .unwrap());
+
+        let dst_rollout = mgr
+            .profile_home(ToolKind::Codex, &api_acc.id)
+            .join(format!("sessions/2026/11/28/rollout-2026-11-28T10-00-00-{ext_id}.jsonl"));
+        assert!(dst_rollout.is_file());
+        let dst_text = std::fs::read_to_string(&dst_rollout).unwrap();
+        assert!(dst_text.contains("\"model_provider\":\"custom_api\""), "{dst_text}");
+
+        assert!(!crate::history::codex_stem_matches_id(
+            &src_rollout,
+            "ext-codex-999"
+        ));
+        assert!(crate::history::codex_stem_matches_id(&src_rollout, ext_id));
     }
 }
 
