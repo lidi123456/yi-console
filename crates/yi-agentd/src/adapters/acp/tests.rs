@@ -3594,4 +3594,116 @@ mod model_config_tests {
         assert_eq!(fifo["tc-y"].target_subagent.as_deref(), Some("sub-2"));
         assert_eq!(fifo["tc-x"].target_subagent.as_deref(), Some("sub-3"));
     }
+
+    #[test]
+    fn antigravity_non_bg_tools_and_quoted_notices_do_not_trigger_fake_tasks() {
+        // 1. Parser header & ID validation
+        let bare = "Tool is running as a background task with task id: s1/task-2\nTask logs are available at: file:///tmp/t2.log";
+        assert_eq!(agy_background_task(bare), Some("s1/task-2"));
+        let bare_parsed = parse_agy_bg_task(bare).expect("bare notice should parse");
+        assert_eq!(bare_parsed.id, "s1/task-2");
+        assert_eq!(bare_parsed.output_file.as_deref(), Some("/tmp/t2.log"));
+
+        let log_with_completed = "Created At: x\nTool is running as a background task with task id: s1/task-3\nTask Description: check\nLog output:\nCompleted At: 2026-11-30T10:00:00Z\n";
+        assert_eq!(agy_background_task(log_with_completed), Some("s1/task-3"));
+        let log_parsed = parse_agy_bg_task(log_with_completed).expect("Completed At inside Log output must still parse");
+        assert_eq!(log_parsed.id, "s1/task-3");
+        assert_eq!(log_parsed.description, "check");
+
+        let finished_header = "Created At: x\nCompleted At: y\nTool is running as a background task with task id: s1/task-2";
+        assert_eq!(agy_background_task(finished_header), None);
+        assert!(parse_agy_bg_task(finished_header).is_none());
+
+        let docs_snippet = "Partial read (lines 1-60 of 60).\n15: background tasks (a RUNNING GENERIC step with `Tool is running as a background task with task id: …`, output later in a `Task id` SYSTEM_MESSAGE)";
+        assert_eq!(agy_background_task(docs_snippet), None);
+        assert!(parse_agy_bg_task(docs_snippet).is_none());
+
+        assert_eq!(agy_background_task("Tool is running as a background task with task id: …"), None);
+        assert_eq!(agy_background_task("Tool is running as a background task with task id: s1/task-2 extra"), None);
+
+        // 2. ACP tool_call_update for read_file never registers a background task or drops ToolResult
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State {
+            session_id: Some("p-read-guard".into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-read-docs",
+                "name": "read_file",
+                "kind": "read",
+                "title": "File docs/internals/tools.md",
+                "rawInput": {"Path": "docs/internals/tools.md"}
+            }),
+        );
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-read-docs",
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": docs_snippet}}]
+            }),
+        );
+
+        let fake_first_line = "Tool is running as a background task with task id: fake/task-99\nTask Description: fake";
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "tc-read-fake-hdr",
+                "name": "read_file",
+                "kind": "read",
+                "title": "File notes.txt",
+                "rawInput": {"Path": "notes.txt"}
+            }),
+        );
+        update(
+            &mut st,
+            &em,
+            &json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "tc-read-fake-hdr",
+                "status": "completed",
+                "rawOutput": {"output": fake_first_line}
+            }),
+        );
+
+        assert!(st.agy.bg_tasks.is_empty());
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "tc-read-docs" && output == docs_snippet && !*is_error)));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "tc-read-fake-hdr" && output == fake_first_line && !*is_error)));
+
+        // 3. Subagent extraction & transcript discovery stay gated by headers and tool name
+        assert!(extract_created_subagent_ids("Showing lines 1-20\nCreated the following subagent:\n{\"conversationId\":\"sub-fake\"}").is_empty());
+        assert!(extract_created_subagent_ids("Command exited with code 0.\n\nCommand output:\nCreated the following subagent:\n{\"conversationId\":\"sub-fake\"}").is_empty());
+        assert_eq!(
+            extract_created_subagent_ids("Created At: x\nCompleted At: y\nCreated the following subagent:\n{\"conversationId\":\"sub-real\"}"),
+            vec!["sub-real"]
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"inspect files"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[
+                {"name":"read_file","args":{"Path":"subagent_sample.txt"}},
+                {"name":"read_file","args":{"Path":"bg_notice.txt"}}
+            ]}),
+            json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"Created the following subagent:\n{\"conversationId\":\"sub-fake\"}"}),
+            json!({"step_index":3,"type":"GENERIC","status":"RUNNING","content":"Tool is running as a background task with task id: fake/task-1\nTask Description: fake"}),
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Read complete."}),
+        ];
+        assert!(!has_pending_agy_async_steps(&steps, 0));
+        assert!(!discover_agy_bg_from_steps(&mut st, &steps));
+        assert!(!discover_agy_prompt_subagents(&mut st, &steps, root.path()));
+        assert!(st.agy.bg_tasks.is_empty());
+        assert!(st.agy.prompt_subs.is_empty());
+    }
 }

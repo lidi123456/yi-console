@@ -2,10 +2,11 @@ use super::antigravity::{
     agy_bg_meta, agy_brain_dir, agy_detached_permission, agy_detached_update,
     agy_model_supports_effort, agy_needs_watch_after_prompt, agy_recipient, agy_task_desc,
     agy_wake_end, antigravity_command_text, antigravity_limit, antigravity_models,
-    count_agy_transcript_steps, current_agy_tasks, is_agy_subagent_tool, mark_agy_prompt_error,
-    mark_watch_settled, parse_agy_bg_task, poll_agy_prompt_bg, read_thought_level,
-    record_agy_prompt_end, remember_agy_wake_progress, settle_agy_compactions,
-    settle_agy_prompt_bg, step_agy_watch, AgyBgTask, AgyPendingCall, AgyStep, AgyWatch,
+    count_agy_transcript_steps, current_agy_tasks, is_agy_bg_tool, is_agy_subagent_tool,
+    mark_agy_prompt_error, mark_watch_settled, parse_agy_bg_task, poll_agy_prompt_bg,
+    read_thought_level, record_agy_prompt_end, remember_agy_wake_progress,
+    settle_agy_compactions, settle_agy_prompt_bg, step_agy_watch, AgyBgTask, AgyPendingCall,
+    AgyStep, AgyWatch,
 };
 use super::cursor::{
     apply_config_options, base_model, config_params, cursor_compact_done, cursor_compact_fail,
@@ -995,7 +996,7 @@ pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
                     let seq = st.agy.next_call_seq();
                     st.agy.pending_calls.insert(id.clone(), AgyPendingCall { seq, name: agy_tool.to_string(), target_subagent: target, desc: agy_task_desc(&t.input) });
                 } else if !t.done
-                    && matches!(agy_tool.to_ascii_lowercase().as_str(), "run_command" | "run_workflow" | "schedule")
+                    && is_agy_bg_tool(agy_tool)
                     && !st.agy.open_bg_calls.iter().any(|(x, _)| x == &id)
                 {
                     st.agy.open_bg_calls.push_back((id.clone(), agy_tool.to_string()));
@@ -1023,7 +1024,11 @@ pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
                 // and background run_command / schedule / run_workflow with a "Tool is running as a background task" notice.
                 // Hold the ToolResult until the background work finishes and produces its real result.
                 let agy_tool = if t.name == "other" || t.name.is_empty() { t.title.as_str() } else { t.name.as_str() };
-                let bg_parsed = (st.agy.enabled && !st.loading && status == "completed" && !command_text)
+                let bg_parsed = (st.agy.enabled
+                    && !st.loading
+                    && status == "completed"
+                    && !command_text
+                    && is_agy_bg_tool(agy_tool))
                     .then(|| parse_agy_bg_task(&output))
                     .flatten();
                 let mut already_settled = false;
@@ -1032,7 +1037,7 @@ pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
                     && bg_parsed.is_none()
                     && !command_text
                     && (output.is_empty() || output == "{}")
-                    && matches!(agy_tool.to_ascii_lowercase().as_str(), "run_command" | "run_workflow" | "schedule")
+                    && is_agy_bg_tool(agy_tool)
                     && !st.agy.open_bg_calls.is_empty()
                 {
                     poll_agy_prompt_bg(st, em);

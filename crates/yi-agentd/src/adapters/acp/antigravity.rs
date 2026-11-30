@@ -1130,11 +1130,18 @@ pub(super) fn agy_recipient(v: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-pub(super) fn is_agy_subagent_tool(name: &str, input: &Value) -> bool {
+pub(super) fn is_agy_bg_tool(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(), "run_command" | "run_workflow" | "schedule")
+}
+
+pub(super) fn is_agy_spawn_tool(name: &str, input: &Value) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower == "invoke_subagent"
-        || (lower == "send_message" && agy_recipient(input).is_some())
-        || (lower == "swarm" && input["action"].as_str() == Some("add"))
+    lower == "invoke_subagent" || (lower == "swarm" && input["action"].as_str() == Some("add"))
+}
+
+pub(super) fn is_agy_subagent_tool(name: &str, input: &Value) -> bool {
+    is_agy_spawn_tool(name, input)
+        || (name.eq_ignore_ascii_case("send_message") && agy_recipient(input).is_some())
 }
 
 pub(super) fn is_agy_system(step: &Value) -> bool {
@@ -1407,10 +1414,23 @@ pub(super) fn agy_step_settled(step: &Value) -> bool {
     }
 }
 
+fn is_valid_agy_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/' | b'.'))
+}
+
 /// "Tool is running as a background task with task id: <conv>/task-2"
 pub(super) fn agy_background_task(content: &str) -> Option<&str> {
-    let rest = content.split_once("Tool is running as a background task with task id: ")?.1;
-    rest.split_whitespace().next().filter(|s| !s.is_empty())
+    for raw in content.lines() {
+        let line = raw.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with("Created At:") {
+            continue;
+        }
+        let rest = line.strip_prefix("Tool is running as a background task with task id: ")?;
+        let id = rest.trim();
+        return is_valid_agy_task_id(id).then_some(id);
+    }
+    None
 }
 
 pub(super) fn uri_to_path(uri: &str) -> String {
@@ -1443,9 +1463,7 @@ pub(super) struct AgyBgParsed {
 }
 
 pub(super) fn parse_agy_bg_task(content: &str) -> Option<AgyBgParsed> {
-    if content.contains("Completed At:") {
-        return None;
-    }
+    // `agy_background_task` already rejects `Completed At:` headers while allowing `"Completed At:"` inside `Log output:`.
     let id = agy_background_task(content)?.to_string();
     let description = content
         .split_once("Task Description: ")
@@ -1555,11 +1573,22 @@ pub(super) fn agy_task_finished(content: &str) -> Option<(&str, String)> {
 
 /// Extract spawned subagent conversation IDs from `"Created the following subagent:\n{...}"` GENERIC step content
 pub(super) fn extract_created_subagent_ids(content: &str) -> Vec<String> {
-    if !content.contains("Created the following subagent") {
+    let mut offset = 0usize;
+    let mut matched = false;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("Created At:") || trimmed.starts_with("Completed At:") {
+            offset += line.len();
+            continue;
+        }
+        matched = trimmed.starts_with("Created the following subagent");
+        break;
+    }
+    if !matched {
         return vec![];
     }
     let mut ids = vec![];
-    let mut rest = content;
+    let mut rest = &content[offset..];
     while let Some(pos) = rest.find("\"conversationId\"") {
         rest = &rest[pos + "\"conversationId\"".len()..];
         let Some(colon) = rest.find(':') else { break };
@@ -1567,7 +1596,8 @@ pub(super) fn extract_created_subagent_ids(content: &str) -> Vec<String> {
         let Some(after_quote) = rest.strip_prefix('"') else { continue };
         let Some(end_quote) = after_quote.find('"') else { break };
         let id = after_quote[..end_quote].trim();
-        if !id.is_empty() && !ids.iter().any(|x| x == id) {
+        let valid = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+        if valid && !ids.iter().any(|x| x == id) {
             ids.push(id.to_string());
         }
         rest = &after_quote[end_quote + 1..];
@@ -1628,10 +1658,9 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
                 open_calls.clear();
                 for tc in s["tool_calls"].as_array().into_iter().flatten() {
                     let name = tc["name"].as_str().unwrap_or("");
-                    let lower = name.to_ascii_lowercase();
-                    if lower == "invoke_subagent" || (lower == "swarm" && tc["args"]["action"].as_str() == Some("add")) {
+                    if is_agy_spawn_tool(name, &tc["args"]) {
                         unbound_spawn_calls += 1;
-                    } else if lower == "send_message" {
+                    } else if name.eq_ignore_ascii_case("send_message") {
                         if let Some(recip) = agy_recipient(&tc["args"]) {
                             if !sub_ids.iter().any(|id| id == recip) {
                                 sub_ids.push(recip.to_string());
@@ -1645,12 +1674,13 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
             "GENERIC" => {
                 let content = s["content"].as_str().unwrap_or("");
                 let call = open_calls.pop_front();
-                let created = extract_created_subagent_ids(content);
+                let is_spawn_call = call.as_ref().is_some_and(|(n, a)| is_agy_spawn_tool(n, a));
+                let created = if call.as_ref().is_none_or(|(n, a)| is_agy_spawn_tool(n, a)) {
+                    extract_created_subagent_ids(content)
+                } else {
+                    Vec::new()
+                };
                 if !created.is_empty() {
-                    let is_spawn_call = call.as_ref().is_some_and(|(n, a)| {
-                        let l = n.to_ascii_lowercase();
-                        l == "invoke_subagent" || (l == "swarm" && a["action"].as_str() == Some("add"))
-                    });
                     if is_spawn_call {
                         unbound_spawn_calls = unbound_spawn_calls.saturating_sub(1);
                     }
@@ -1659,15 +1689,12 @@ pub(super) fn has_pending_agy_async_steps_with_stopped(
                             sub_ids.push(sub_id);
                         }
                     }
-                } else if matches!(s["status"].as_str(), Some("ERROR" | "INVALID"))
-                    && call.as_ref().is_some_and(|(n, a)| {
-                        let l = n.to_ascii_lowercase();
-                        l == "invoke_subagent" || (l == "swarm" && a["action"].as_str() == Some("add"))
-                    })
-                {
+                } else if matches!(s["status"].as_str(), Some("ERROR" | "INVALID")) && is_spawn_call {
                     unbound_spawn_calls = unbound_spawn_calls.saturating_sub(1);
                 }
-                if s["status"].as_str() == Some("RUNNING") {
+                if s["status"].as_str() == Some("RUNNING")
+                    && call.as_ref().is_none_or(|(n, _)| is_agy_bg_tool(n))
+                {
                     if let Some(parsed) = parse_agy_bg_task(content) {
                         let (_, is_daemon, timer_cond, _) = match call {
                             Some((name, args)) => agy_bg_meta(&name, &args, &parsed.description),
@@ -1895,7 +1922,7 @@ impl AgyToolLane {
         }
         let call = self.open.remove(0);
         let content = step["content"].as_str().unwrap_or("");
-        if step["status"].as_str() == Some("RUNNING") {
+        if step["status"].as_str() == Some("RUNNING") && is_agy_bg_tool(&call.name) {
             if let Some(parsed) = parse_agy_bg_task(content) {
                 let (kind, is_daemon, timer_cond, desc) = agy_bg_meta(&call.name, &call.args, &parsed.description);
                 if !is_daemon {
@@ -2876,7 +2903,9 @@ pub(super) fn discover_agy_bg_from_steps(st: &mut State, steps: &[Value]) -> boo
             }
             "GENERIC" => {
                 let call = open_calls.pop_front();
-                if step["status"].as_str() == Some("RUNNING") {
+                if step["status"].as_str() == Some("RUNNING")
+                    && call.as_ref().is_none_or(|(n, _)| is_agy_bg_tool(n))
+                {
                     if let Some(parsed) = parse_agy_bg_task(step["content"].as_str().unwrap_or("")) {
                         if !st.agy.bg_tasks.iter().any(|b| b.id == parsed.id) {
                             let call_name = call.as_ref().map(|(n, _)| n.clone());
@@ -2969,24 +2998,26 @@ pub(super) fn discover_agy_prompt_subagents(st: &mut State, steps: &[Value], bra
             "GENERIC" => {
                 let call = open_calls.pop_front();
                 let content = step["content"].as_str().unwrap_or("");
-                for sub_id in extract_created_subagent_ids(content) {
-                    if !st.agy.carry.subs.iter().any(|(id, _)| id == &sub_id)
-                        && add_subagent_to_map(
-                            &mut st.agy.prompt_sub_order,
-                            &mut st.agy.prompt_subs,
-                            brain_dir,
-                            &parent_sid,
-                            sub_id.clone(),
-                            Some(0),
-                        )
-                    {
-                        added = true;
-                        bind_agy_pending_subagent_call(
-                            &mut st.agy.pending_calls,
-                            &sub_id,
-                            call.as_ref().map(|(n, _)| n.as_str()),
-                            call.as_ref().map(|(_, a)| a),
-                        );
+                if call.as_ref().is_none_or(|(n, a)| is_agy_spawn_tool(n, a)) {
+                    for sub_id in extract_created_subagent_ids(content) {
+                        if !st.agy.carry.subs.iter().any(|(id, _)| id == &sub_id)
+                            && add_subagent_to_map(
+                                &mut st.agy.prompt_sub_order,
+                                &mut st.agy.prompt_subs,
+                                brain_dir,
+                                &parent_sid,
+                                sub_id.clone(),
+                                Some(0),
+                            )
+                        {
+                            added = true;
+                            bind_agy_pending_subagent_call(
+                                &mut st.agy.pending_calls,
+                                &sub_id,
+                                call.as_ref().map(|(n, _)| n.as_str()),
+                                call.as_ref().map(|(_, a)| a),
+                            );
+                        }
                     }
                 }
             }
@@ -3498,16 +3529,20 @@ pub(super) fn step_agy_watch_inner(
             "GENERIC" => {
                 let call = watch.discover_open.pop_front();
                 let content = step["content"].as_str().unwrap_or("");
-                for sub_id in extract_created_subagent_ids(content) {
-                    watch.add_subagent(sub_id.clone(), Some(0));
-                    bind_agy_pending_subagent_call(
-                        &mut watch.pending_calls,
-                        &sub_id,
-                        call.as_ref().map(|(n, _)| n.as_str()),
-                        call.as_ref().map(|(_, a)| a),
-                    );
+                if call.as_ref().is_none_or(|(n, a)| is_agy_spawn_tool(n, a)) {
+                    for sub_id in extract_created_subagent_ids(content) {
+                        watch.add_subagent(sub_id.clone(), Some(0));
+                        bind_agy_pending_subagent_call(
+                            &mut watch.pending_calls,
+                            &sub_id,
+                            call.as_ref().map(|(n, _)| n.as_str()),
+                            call.as_ref().map(|(_, a)| a),
+                        );
+                    }
                 }
-                if step["status"].as_str() == Some("RUNNING") {
+                if step["status"].as_str() == Some("RUNNING")
+                    && call.as_ref().is_none_or(|(n, _)| is_agy_bg_tool(n))
+                {
                     if let Some(parsed) = parse_agy_bg_task(content) {
                         if !watch.bg_tasks.iter().any(|b| b.id == parsed.id) {
                             let call_name = call.as_ref().map(|(n, _)| n.clone());
@@ -3691,14 +3726,16 @@ pub(super) fn step_agy_watch_inner(
                 }
                 "GENERIC" => {
                     let content = step["content"].as_str().unwrap_or("");
-                    for sub_id in extract_created_subagent_ids(content) {
-                        bind_agy_pending_subagent_call(&mut watch.pending_calls, &sub_id, None, None);
-                        watch.add_subagent(sub_id, Some(0));
+                    if watch.parent_lane.skip > 0 || watch.parent_lane.open.is_empty() {
+                        for sub_id in extract_created_subagent_ids(content) {
+                            bind_agy_pending_subagent_call(&mut watch.pending_calls, &sub_id, None, None);
+                            watch.add_subagent(sub_id, Some(0));
+                        }
                     }
                     if watch.parent_lane.skip > 0 {
                         watch.parent_lane.skip -= 1;
                     } else if let Some(call) = (!watch.parent_lane.open.is_empty()).then(|| watch.parent_lane.open.remove(0)) {
-                        if step["status"].as_str() == Some("RUNNING") {
+                        if step["status"].as_str() == Some("RUNNING") && is_agy_bg_tool(&call.name) {
                             if let Some(parsed) = parse_agy_bg_task(content) {
                                 let (kind, is_daemon, timer_cond, desc) = agy_bg_meta(&call.name, &call.args, &parsed.description);
                                 if is_daemon {
