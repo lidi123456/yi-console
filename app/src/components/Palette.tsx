@@ -140,10 +140,12 @@ export function Palette() {
   const [q, setQ] = useState('');
   const [sel, setSel] = useState(0);
   const list = useRef<HTMLDivElement>(null);
+  const navMode = useRef<'key' | 'mouse'>('key');
 
   useEffect(() => {
     if (open) {
       setQ('');
+      navMode.current = 'key';
       setSel(0);
     }
   }, [open]);
@@ -196,8 +198,12 @@ export function Palette() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, q, hosts, sessions, lang]);
 
-  useEffect(() => setSel(0), [q]);
   useEffect(() => {
+    navMode.current = 'key';
+    setSel(0);
+  }, [q]);
+  useEffect(() => {
+    if (navMode.current !== 'key') return;
     list.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
   }, [sel]);
 
@@ -226,9 +232,11 @@ export function Palette() {
                 close();
               } else if (e.key === 'ArrowDown') {
                 e.preventDefault();
+                navMode.current = 'key';
                 setSel((sel + 1) % entries.length);
               } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
+                navMode.current = 'key';
                 setSel((sel - 1 + entries.length) % entries.length);
               } else if (e.key === 'Enter') {
                 e.preventDefault();
@@ -242,7 +250,12 @@ export function Palette() {
             <button
               key={e.key}
               className={`palette-item ${i === sel ? 'active' : ''}`}
-              onMouseEnter={() => setSel(i)}
+              onMouseMove={() => {
+                if (sel !== i) {
+                  navMode.current = 'mouse';
+                  setSel(i);
+                }
+              }}
               onClick={() => pick(e)}
             >
               {e.tool ? <ToolBadge tool={e.tool} size={18} /> : <Icon name={e.icon ?? 'chat'} size={16} />}

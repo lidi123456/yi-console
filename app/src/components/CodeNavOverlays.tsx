@@ -38,12 +38,14 @@ export function DefinitionPicker({
 }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const navMode = useRef<'key' | 'mouse'>('key');
   const [sel, setSel] = useState(0);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: coords.left, top: coords.bottom + 6 });
 
   useBack(true, onClose);
 
   useEffect(() => {
+    navMode.current = 'key';
     setSel(0);
   }, [symbol, locations.length]);
 
@@ -61,6 +63,7 @@ export function DefinitionPicker({
   }, [coords.left, coords.top, coords.bottom, locations.length]);
 
   useEffect(() => {
+    if (navMode.current !== 'key') return;
     listRef.current?.querySelector('.cn-pop-row.sel')?.scrollIntoView({ block: 'nearest' });
   }, [sel]);
 
@@ -77,10 +80,12 @@ export function DefinitionPicker({
       } else if (e.key === 'ArrowDown') {
         e.preventDefault();
         e.stopPropagation();
+        navMode.current = 'key';
         setSel((i) => (locations.length ? (i + 1) % locations.length : 0));
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
         e.stopPropagation();
+        navMode.current = 'key';
         setSel((i) => (locations.length ? (i - 1 + locations.length) % locations.length : 0));
       } else if (e.key === 'Enter') {
         const target = locations[sel];
@@ -115,7 +120,12 @@ export function DefinitionPicker({
               type="button"
               key={`${loc.absPath}:${loc.line}:${idx}`}
               className={`cn-pop-row ${idx === sel ? 'sel' : ''}`}
-              onMouseMove={() => setSel(idx)}
+              onMouseMove={() => {
+                if (sel !== idx) {
+                  navMode.current = 'mouse';
+                  setSel(idx);
+                }
+              }}
               onClick={() => onPick(loc)}
             >
               <div className="cn-pop-r1">
@@ -190,6 +200,7 @@ export function PeekReferences({
 }) {
   const boxRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const navMode = useRef<'key' | 'mouse'>('key');
   const [folded, setFolded] = useState<Set<string>>(new Set());
   const [selKey, setSelKey] = useState<string | null>(null);
 
@@ -216,6 +227,7 @@ export function PeekReferences({
 
   useEffect(() => {
     setFolded(new Set());
+    navMode.current = 'key';
     const first = result?.hits[0];
     setSelKey(first ? `${first.path}\n${first.line}\n${first.col}` : null);
   }, [result]);
@@ -248,7 +260,7 @@ export function PeekReferences({
   }, [coords.left, coords.top, coords.bottom, width, maxH, result?.hits.length, loading]);
 
   useEffect(() => {
-    if (!selKey) return;
+    if (!selKey || navMode.current !== 'key') return;
     listRef.current?.querySelector(`[data-rk="${CSS.escape(selKey)}"]`)?.scrollIntoView({ block: 'nearest' });
   }, [selKey]);
 
@@ -266,6 +278,7 @@ export function PeekReferences({
         if (!visibleHits.length) return;
         e.preventDefault();
         e.stopPropagation();
+        navMode.current = 'key';
         const idx = visibleHits.findIndex((h) => hitKey(h) === selKey);
         const delta = e.key === 'ArrowDown' ? 1 : -1;
         const nextIdx = idx < 0 ? 0 : (idx + delta + visibleHits.length) % visibleHits.length;
@@ -383,10 +396,18 @@ export function PeekReferences({
                           key={k}
                           data-rk={k}
                           className={`wp-row grep-hit cn-peek-hit ${isSel ? 'sel' : ''}`}
-                          onMouseEnter={() => !narrow && setSelKey(k)}
+                          onMouseMove={() => {
+                            if (!narrow && selKey !== k) {
+                              navMode.current = 'mouse';
+                              setSelKey(k);
+                            }
+                          }}
                           onClick={() => {
                             if (narrow) onJump(it);
-                            else setSelKey(k);
+                            else {
+                              navMode.current = 'mouse';
+                              setSelKey(k);
+                            }
                           }}
                           onDoubleClick={() => onJump(it)}
                         >

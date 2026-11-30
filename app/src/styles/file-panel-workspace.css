@@ -486,7 +486,7 @@
 .grep-hit:hover .grep-acts {
   display: flex;
 }
-.grep-head:hover .grep-n {
+.grep-head:has(.grep-acts):hover .grep-n {
   display: none;
 }
 .grep-text del {

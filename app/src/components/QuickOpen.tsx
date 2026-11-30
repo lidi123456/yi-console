@@ -54,6 +54,7 @@ export function QuickOpen({
   const [sel, setSel] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
+  const navMode = useRef<'key' | 'mouse'>('key');
   const mode: QuickMode = q.startsWith('@') ? '@' : q.startsWith(':') ? ':' : '';
   const term = mode ? q.slice(1).trim() : q.trim();
 
@@ -108,8 +109,12 @@ export function QuickOpen({
     return paths.map((p) => ({ key: p, label: base(p), detail: dirOf(p), file: p, run: () => onOpen(p) }));
   }, [mode, term, files, recent, symbols, current, onGoto, onOpen, lang]);
 
-  useEffect(() => setSel(0), [q]);
   useEffect(() => {
+    navMode.current = 'key';
+    setSel(0);
+  }, [q]);
+  useEffect(() => {
+    if (navMode.current !== 'key') return;
     list.current?.querySelector('.qo-item.sel')?.scrollIntoView({ block: 'nearest' });
   }, [sel]);
 
@@ -150,9 +155,11 @@ export function QuickOpen({
                 onClose();
               } else if (e.key === 'ArrowDown') {
                 e.preventDefault();
+                navMode.current = 'key';
                 setSel((s) => Math.min(items.length - 1, s + 1));
               } else if (e.key === 'ArrowUp') {
                 e.preventDefault();
+                navMode.current = 'key';
                 setSel((s) => Math.max(0, s - 1));
               } else if (e.key === 'Enter') {
                 e.preventDefault();
@@ -191,7 +198,12 @@ export function QuickOpen({
                 key={it.key}
                 className={`qo-item ${i === sel ? 'sel' : ''}`}
                 style={it.depth ? { paddingLeft: 10 + it.depth * 14 } : undefined}
-                onMouseMove={() => setSel(i)}
+                onMouseMove={() => {
+                  if (sel !== i) {
+                    navMode.current = 'mouse';
+                    setSel(i);
+                  }
+                }}
                 onClick={() => pick(it)}
               >
                 {it.file ? <FileIcon name={it.label} /> : it.badge ? <span className="qo-badge">{it.badge}</span> : null}

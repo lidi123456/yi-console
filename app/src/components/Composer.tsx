@@ -327,6 +327,7 @@ export function Composer({
   const [snippets, setSnippets] = useState<Snippet[]>([]);
   const [files, setFiles] = useState<{ path: string; isDir: boolean }[] | null>(null);
   const ta = useRef<HTMLTextAreaElement>(null);
+  const popNavMode = useRef<'key' | 'mouse'>('key');
   const fileInput = useRef<HTMLInputElement>(null);
   // On mobile, "+" first asks image or file: with accept=image/* the system opens the photo picker; only without accept does it open the file manager
   const imageInput = useRef<HTMLInputElement>(null);
@@ -342,6 +343,7 @@ export function Composer({
     setDrag(false);
     setPermOpen(false);
     setCaret(0);
+    popNavMode.current = 'key';
     setSel(0);
     setFiles(null);
   }, [key]);
@@ -619,9 +621,13 @@ export function Composer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [popOpen, trigger, files, commands, snippets, info.permissionMode, running, lang, canSideChat, sideChats, refSessions]);
 
-  useEffect(() => setSel(0), [trigger]);
+  useEffect(() => {
+    popNavMode.current = 'key';
+    setSel(0);
+  }, [trigger]);
   const listRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
+    if (popNavMode.current !== 'key') return;
     listRef.current?.querySelector('.active')?.scrollIntoView({ block: 'nearest' });
   }, [sel]);
 
@@ -925,11 +931,13 @@ export function Composer({
     if (popOpen && items.length > 0) {
       if (e.key === 'ArrowDown') {
         e.preventDefault();
+        popNavMode.current = 'key';
         setSel((sel + 1) % items.length);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
+        popNavMode.current = 'key';
         setSel((sel - 1 + items.length) % items.length);
         return;
       }
@@ -1027,7 +1035,12 @@ export function Composer({
                 {(i === 0 || items[i - 1].group !== it.group) && <div className="pop-group">{it.group}</div>}
                 <button
                   className={`pop-item ${i === sel ? 'active' : ''}`}
-                  onMouseEnter={() => setSel(i)}
+                  onMouseMove={() => {
+                    if (sel !== i) {
+                      popNavMode.current = 'mouse';
+                      setSel(i);
+                    }
+                  }}
                   onMouseDown={(e) => {
                     e.preventDefault();
                     it.apply();

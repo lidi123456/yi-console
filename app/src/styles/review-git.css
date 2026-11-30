@@ -386,7 +386,7 @@
   align-items: center;
   gap: 8px;
   min-height: 31px;
-  padding: 5px 8px;
+  padding: 4px 8px;
   border-radius: 7px;
   font-size: 12px;
   color: var(--text);
@@ -474,6 +474,7 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-height: 22px;
   margin-left: auto;
 }
 .wp-bw-stat {
