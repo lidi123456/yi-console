@@ -18,6 +18,8 @@ import {
   dayKey,
   fmtTokens,
   formatRangeShort,
+  HEATMAP_DAYS,
+  HEATMAP_RANGE,
   resolveRangeBounds,
   tokensOf,
   useMultiHostStats,
@@ -854,15 +856,24 @@ export function WeekPanel({ hosts }: { hosts: HostEntry[] }) {
   const [range, setRange] = useState<StatsRange>(loadOvRange);
   const [view, setView] = useState<'bars' | 'heatmap'>(() => (lsGet<string>(OV_VIEW_KEY, 'bars') === 'heatmap' ? 'heatmap' : 'bars'));
   const [force, setForce] = useState(0);
+  const [heatForce, setHeatForce] = useState(0);
   const [pickerAnchor, setPickerAnchor] = useState<DOMRect | null>(null);
   const customBtnRef = useRef<HTMLButtonElement>(null);
 
-  const { merged, loading } = useMultiHostStats({
+  const { merged, loading, errorCount } = useMultiHostStats({
     hosts,
     range,
     projectKey: null,
     enabled: inView,
     force,
+  });
+
+  const heatStats = useMultiHostStats({
+    hosts,
+    range: HEATMAP_RANGE,
+    projectKey: null,
+    enabled: inView && view === 'heatmap' && range.preset !== 'all',
+    force: Math.max(force, heatForce),
   });
 
   const setPreset = (preset: StatsRangePreset) => {
@@ -899,10 +910,18 @@ export function WeekPanel({ hosts }: { hosts: HostEntry[] }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [merged, range, metric, lang],
   );
+  const heatSource = range.preset === 'all' ? (merged ?? heatStats.merged) : heatStats.merged;
+  const heatLoading = range.preset === 'all' ? loading : heatStats.loading;
+  const heatFailed =
+    !heatSource && !heatLoading && (range.preset === 'all' ? errorCount > 0 : heatStats.errorCount > 0);
+  const heatUseCost =
+    !!heatSource &&
+    heatSource.daily.some((r) => r.usage.costUsd > 0) &&
+    heatSource.daily.every((r) => r.usage.costUsd > 0 || !tokensOf(r.usage));
   const heatGrid = useMemo(
-    () => (merged ? buildHeatmapGrid(merged, range, 18) : null),
+    () => (view === 'heatmap' && (heatSource || heatLoading) ? buildHeatmapGrid(heatSource, HEATMAP_DAYS) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [merged, range, lang],
+    [view, heatSource, heatLoading, lang],
   );
 
   const bounds = resolveRangeBounds(range);
@@ -984,28 +1003,43 @@ export function WeekPanel({ hosts }: { hosts: HostEntry[] }) {
             <span>{customShort}</span>
           </button>
         )}
-        {!merged ? (
+        {!merged && !(view === 'heatmap' && (heatSource || heatLoading || heatFailed)) ? (
           <div className="muted small">{loading ? t('loading') : t('noUsage')}</div>
         ) : (
           <>
             <div className="ov-week-top">
-              <span className="ov-big">{fmtTotal(totalVal)}</span>
-              <div className="ov-week-meta muted small">
-                {useCost && merged.totalTokens > 0 && <span>{`${fmtTokens(merged.totalTokens)} tokens`}</span>}
-                <span>{t('activeDaysShort', { n: merged.activeDays })}</span>
-                {merged.cacheHitRate != null && (
-                  <span>{t('cacheHitShort', { v: (merged.cacheHitRate * 100).toFixed(1) })}</span>
-                )}
-                {todayInRange && <span>{t('today', { v: fmt(todaySum) })}</span>}
-              </div>
+              <span className="ov-big">{merged ? fmtTotal(totalVal) : '—'}</span>
+              {merged && (
+                <div className="ov-week-meta muted small">
+                  {useCost && merged.totalTokens > 0 && <span>{`${fmtTokens(merged.totalTokens)} tokens`}</span>}
+                  <span>{t('activeDaysShort', { n: merged.activeDays })}</span>
+                  {merged.cacheHitRate != null && (
+                    <span>{t('cacheHitShort', { v: (merged.cacheHitRate * 100).toFixed(1) })}</span>
+                  )}
+                  {todayInRange && <span>{t('today', { v: fmt(todaySum) })}</span>}
+                </div>
+              )}
             </div>
-            {merged.tools.length === 0 ? (
+            {view === 'bars' ? (
+              !merged || merged.tools.length === 0 ? (
+                <div className="muted small">{loading && !merged ? t('loading') : t('noUsage')}</div>
+              ) : chart ? (
+                <UsageBarChart buckets={chart.buckets} max={chart.max} tools={merged.tools} metric={metric} compact />
+              ) : null
+            ) : heatFailed ? (
+              <div className="hm-err muted small">
+                <span>{tw('heatmapLoadFailed')}</span>
+                <button type="button" className="link-btn small" onClick={() => setHeatForce(Date.now())}>
+                  {tw('retry')}
+                </button>
+              </div>
+            ) : heatLoading && !heatSource ? (
+              heatGrid && <UsageHeatmap grid={heatGrid} compact useCost={heatUseCost} />
+            ) : heatSource && heatSource.tools.length > 0 && heatGrid ? (
+              <UsageHeatmap grid={heatGrid} compact useCost={heatUseCost} />
+            ) : (
               <div className="muted small">{t('noUsage')}</div>
-            ) : view === 'bars' && chart ? (
-              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={merged.tools} metric={metric} compact />
-            ) : heatGrid ? (
-              <UsageHeatmap grid={heatGrid} compact useCost={useCost} />
-            ) : null}
+            )}
           </>
         )}
       </div>

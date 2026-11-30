@@ -32,10 +32,13 @@
   "cancel": "Cancel",
   "apply": "Apply",
   "heatmapLess": "Less",
+  "heatmapLoadFailed": "Failed to load past-year heatmap",
   "heatmapMore": "More",
+  "heatmapPastYear": "Past year",
   "heatmapTip": "{{day}} · {{val}}",
   "heatmapTipTools": "{{day}} · {{val}} ({{tools}})",
   "heatmapEmpty": "{{day}} · No usage",
   "dailyUsage": "Usage breakdown",
-  "chartHover": "{{range}} · {{total}}"
+  "chartHover": "{{range}} · {{total}}",
+  "retry": "Retry"
 }

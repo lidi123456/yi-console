@@ -3,6 +3,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePageVisible } from './overview';
 import {
   buildStatsRpcParams,
+  dayKey,
   mergeHostStats,
   resolveRangeBounds,
   type HostStatsData,
@@ -15,7 +16,7 @@ import { rpc } from './transport';
 
 export * from './statsCore';
 
-const STATS_TTL = 10 * 60_000;
+export const STATS_TTL = 10 * 60_000;
 
 interface CacheEntry {
   at: number;
@@ -33,8 +34,8 @@ function notify() {
   listeners.forEach((f) => f());
 }
 
-function cacheKey(hostId: string, rangeKey: string, cwd: string) {
-  return `${hostId}::${rangeKey}::${cwd || '*'}`;
+function cacheKey(hostId: string, rangeKey: string, cwd: string, today: string) {
+  return `${hostId}::${rangeKey}::${today}::${cwd || '*'}`;
 }
 
 export function clearStatsCache() {
@@ -64,7 +65,8 @@ export function useMultiHostStats({
 } {
   const [, setTick] = useState(0);
   const visible = usePageVisible();
-  const bounds = resolveRangeBounds(range);
+  const today = dayKey(new Date());
+  const bounds = resolveRangeBounds(range, today);
   const rangeKey = bounds.key;
 
   useEffect(() => {
@@ -99,12 +101,12 @@ export function useMultiHostStats({
     if (!enabled || !visible || !targetHosts.length) return;
     for (const h of targetHosts) {
       const cwd = selected ? selected.cwd : '';
-      const key = cacheKey(h.config.id, rangeKey, cwd);
+      const key = cacheKey(h.config.id, rangeKey, cwd, today);
       const c = statsCache.get(key);
       const stale = !c || Date.now() - c.at >= STATS_TTL || (force > 0 && c.at < force);
       if (!stale || statsInflight.has(key)) continue;
       statsInflight.add(key);
-      const params = buildStatsRpcParams(rangeRef.current, cwd || undefined);
+      const params = buildStatsRpcParams(rangeRef.current, cwd || undefined, today);
       rpc<HostStatsData>(h.config.id, 'stats.usage', params)
         .then(
           (v) => {
@@ -124,7 +126,7 @@ export function useMultiHostStats({
                   weight: p.weight,
                 };
               });
-              projectsCache.set(`${h.config.id}::${rangeKey}`, opts);
+              projectsCache.set(`${h.config.id}::${rangeKey}::${today}`, opts);
             }
           },
           (e) => {
@@ -136,7 +138,7 @@ export function useMultiHostStats({
           notify();
         });
     }
-  }, [enabled, visible, targetHosts, rangeKey, selected, force]);
+  }, [enabled, visible, targetHosts, rangeKey, today, selected, force]);
 
   const cwd = selected ? selected.cwd : '';
   const loadedEntries: Array<{ hostId: string; hostName: string; home?: string; data: HostStatsData }> = [];
@@ -144,7 +146,7 @@ export function useMultiHostStats({
   let pendingCount = 0;
 
   for (const h of targetHosts) {
-    const key = cacheKey(h.config.id, rangeKey, cwd);
+    const key = cacheKey(h.config.id, rangeKey, cwd, today);
     const c = statsCache.get(key);
     if (!c) {
       if (statsInflight.has(key) || (enabled && visible)) pendingCount++;
@@ -160,12 +162,12 @@ export function useMultiHostStats({
     }
   }
 
-  const merged = loadedEntries.length > 0 ? mergeHostStats(loadedEntries, range) : null;
+  const merged = loadedEntries.length > 0 ? mergeHostStats(loadedEntries, range, today) : null;
 
   // Build full project dropdown options across all connected hosts (survives filtering to one project)
   const allProjects: ProjectOption[] = [];
   for (const h of connected) {
-    const cachedList = projectsCache.get(`${h.config.id}::${rangeKey}`);
+    const cachedList = projectsCache.get(`${h.config.id}::${rangeKey}::${today}`);
     if (cachedList) allProjects.push(...cachedList);
   }
   allProjects.sort((a, b) => b.weight - a.weight || a.cwd.localeCompare(b.cwd));
@@ -173,7 +175,7 @@ export function useMultiHostStats({
   return {
     merged,
     projects: allProjects.length > 0 ? allProjects : merged?.projects ?? [],
-    loading: targetHosts.length > 0 && loadedEntries.length === 0 && (pendingCount > 0 || errorCount === 0),
+    loading: targetHosts.length > 0 && loadedEntries.length === 0 && (pendingCount > 0 || (enabled && errorCount === 0)),
     loadedCount: loadedEntries.length,
     errorCount,
   };

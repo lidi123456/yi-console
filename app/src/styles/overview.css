@@ -1073,7 +1073,7 @@
 
 .ns-stats-card {
   width: 100%;
-  max-width: 520px;
+  max-width: 620px;
   align-self: center;
   border: 1px solid var(--border);
   border-radius: 11px;
@@ -1272,30 +1272,41 @@
   gap: 10px 14px;
 }
 
-.ns-stats-card .hm-wrap {
+.ns-stats-card .hm-wrap,
+.hm-wrap.is-compact {
   gap: 3px;
 }
 
-.ns-stats-card .hm-months {
-  gap: 2.5px;
+.ns-stats-card .hm-inner,
+.hm-wrap.is-compact .hm-inner {
+  gap: 3px;
+}
+
+.ns-stats-card .hm-months,
+.hm-wrap.is-compact .hm-months {
+  gap: 2px;
   font-size: 10px;
   min-height: 12px;
 }
 
-.ns-stats-card .hm-grid {
-  gap: 2.5px;
+.ns-stats-card .hm-grid,
+.hm-wrap.is-compact .hm-grid {
+  gap: 2px;
 }
 
-.ns-stats-card .hm-cell {
-  border-radius: 2px;
+.ns-stats-card .hm-cell,
+.hm-wrap.is-compact .hm-cell {
+  border-radius: 1.5px;
 }
 
-.ns-stats-card .hm-foot {
+.ns-stats-card .hm-foot,
+.hm-wrap.is-compact .hm-foot {
   min-height: 14px;
   font-size: 10.5px;
 }
 
-.ns-stats-card .hm-sw {
+.ns-stats-card .hm-sw,
+.hm-wrap.is-compact .hm-sw {
   width: 8px;
   height: 8px;
 }
@@ -1306,9 +1317,20 @@
   gap: 4px;
 }
 
+.hm-scroll {
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.hm-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .hm-months {
   display: grid;
-  gap: 3px;
+  gap: 2.5px;
   font-size: 10.5px;
   color: var(--text-3);
   line-height: 1.2;
@@ -1323,21 +1345,16 @@
   display: grid;
   grid-auto-flow: column;
   grid-template-rows: repeat(7, minmax(0, 1fr));
-  gap: 3px;
+  gap: 2.5px;
 }
 
 .hm-cell {
   display: block;
   width: 100%;
   aspect-ratio: 1;
-  border-radius: 2.5px;
+  border-radius: 2px;
   background: var(--hm-0);
   cursor: default;
-}
-
-.hm-cell[data-out='1'] {
-  background: var(--hm-out);
-  opacity: 0.65;
 }
 
 .hm-cell[data-level='1'] {
@@ -1356,15 +1373,24 @@
   background: var(--hm-4);
 }
 
-.hm-cell[data-level='future'] {
+.hm-cell[data-level='future'],
+.hm-cell[data-level='hidden'] {
   visibility: hidden;
   pointer-events: none;
 }
 
-.hm-cell:hover:not([data-level='future']),
-.hm-cell:focus-visible:not([data-level='future']) {
+.hm-cell:hover:not([data-level='future']):not([data-level='hidden']),
+.hm-cell:focus-visible:not([data-level='future']):not([data-level='hidden']) {
   outline: 1.5px solid var(--text-2);
   outline-offset: -1px;
+}
+
+.hm-err {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px 8px;
 }
 
 .hm-foot {
@@ -1380,6 +1406,10 @@
 
 .hm-readout {
   min-width: 0;
+}
+
+.hm-readout.is-caption {
+  color: var(--text-3);
 }
 
 .hm-scale {

@@ -4,11 +4,15 @@ import {
   buildChartBuckets,
   buildHeatmapGrid,
   buildStatsRpcParams,
+  dayKey,
   fmtTokens,
   formatRangeShort,
+  HEATMAP_DAYS,
+  HEATMAP_RANGE,
   mergeHostStats,
   normalizeHostStats,
   resolveRangeBounds,
+  STATS_TTL,
   tokensOf,
   TOOL_VAR,
   type HostStatsData,
@@ -27,6 +31,7 @@ export { QuotaBody, TOOL_VAR };
 export const errText = quotaErrText;
 
 const tx = getT('statsView');
+const tw = getT('statsWidgets');
 
 const QUOTA_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'];
 
@@ -172,42 +177,98 @@ export function StatsView({ hostId }: { hostId: string }) {
   const [data, setData] = useState<HostStatsData | null>(null);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [reloadSeq, setReloadSeq] = useState(0);
+  const [heatData, setHeatData] = useState<HostStatsData | null>(null);
+  const [heatError, setHeatError] = useState('');
+  const [heatLoading, setHeatLoading] = useState(false);
+  const [heatRetry, setHeatRetry] = useState(0);
+  const heatCacheRef = useRef<{ hostId: string; day: string; at: number; retry: number; data: HostStatsData | null }>({
+    hostId: '',
+    day: '',
+    at: 0,
+    retry: 0,
+    data: null,
+  });
+  const prevChartViewRef = useRef<'bars' | 'heatmap'>(chartView);
   const [pickerAnchor, setPickerAnchor] = useState<DOMRect | null>(null);
   const customBtnRef = useRef<HTMLButtonElement>(null);
 
-  const bounds = resolveRangeBounds(range);
+  const today = dayKey(new Date());
+  const bounds = resolveRangeBounds(range, today);
   const rangeKey = bounds.key;
+
+  useEffect(() => {
+    heatCacheRef.current = { hostId, day: '', at: 0, retry: 0, data: null };
+    setHeatData(null);
+    setHeatError('');
+    setHeatLoading(false);
+  }, [hostId]);
 
   useEffect(() => {
     let live = true;
     setLoading(true);
     setError('');
-    rpc<HostStatsData>(hostId, 'stats.usage', buildStatsRpcParams(range))
-      .then((d) => live && setData(normalizeHostStats(d, range)))
+    rpc<HostStatsData>(hostId, 'stats.usage', buildStatsRpcParams(range, undefined, today))
+      .then((d) => live && setData(normalizeHostStats(d, range, today)))
       .catch((e) => live && setError(errText(e)))
       .finally(() => live && setLoading(false));
     return () => {
       live = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hostId, rangeKey]);
+  }, [hostId, rangeKey, today, reloadSeq]);
+
+  useEffect(() => {
+    const reopened = prevChartViewRef.current !== 'heatmap' && chartView === 'heatmap';
+    prevChartViewRef.current = chartView;
+    if (chartView !== 'heatmap') return;
+    if (range.preset === 'all') {
+      if (reopened) setReloadSeq((n) => n + 1);
+      return;
+    }
+    const c = heatCacheRef.current;
+    const fresh = c.hostId === hostId && c.data !== null && c.day === today && Date.now() - c.at < STATS_TTL;
+    if (fresh && !reopened && c.retry === heatRetry) return;
+    let live = true;
+    setHeatLoading(true);
+    setHeatError('');
+    rpc<HostStatsData>(hostId, 'stats.usage', buildStatsRpcParams(HEATMAP_RANGE, undefined, today))
+      .then((d) => {
+        if (!live) return;
+        const norm = normalizeHostStats(d, HEATMAP_RANGE, today);
+        heatCacheRef.current = { hostId, day: today, at: Date.now(), retry: heatRetry, data: norm };
+        setHeatData(norm);
+      })
+      .catch((e) => live && setHeatError(errText(e)))
+      .finally(() => live && setHeatLoading(false));
+    return () => {
+      live = false;
+    };
+  }, [hostId, chartView, range.preset, today, heatRetry]);
 
   const merged = useMemo(
-    () => (data ? mergeHostStats([{ hostId, hostName: '', data }], range) : null),
+    () => (data ? mergeHostStats([{ hostId, hostName: '', data }], range, today) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [data, hostId, rangeKey],
+    [data, hostId, rangeKey, today],
   );
 
   const chart = useMemo(
-    () => (merged ? buildChartBuckets(merged, range, metric) : null),
+    () => (merged ? buildChartBuckets(merged, range, metric, today) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [merged, rangeKey, metric],
+    [merged, rangeKey, metric, today],
   );
 
+  const heatMerged = useMemo(
+    () => (heatData ? mergeHostStats([{ hostId, hostName: '', data: heatData }], HEATMAP_RANGE, today) : null),
+    [heatData, hostId, today],
+  );
+  const heatSource = range.preset === 'all' ? (merged ?? heatMerged) : heatMerged;
+  const heatBusy = range.preset === 'all' ? loading : heatLoading;
+  const heatFailed = !heatSource && !heatBusy && (range.preset === 'all' ? !!error : !!heatError);
   const heatGrid = useMemo(
-    () => (merged ? buildHeatmapGrid(merged, range, 26) : null),
+    () => (chartView === 'heatmap' && (heatSource || heatBusy) ? buildHeatmapGrid(heatSource, HEATMAP_DAYS, today) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [merged, rangeKey, lang],
+    [chartView, heatSource, heatBusy, today, lang],
   );
 
   const setPreset = (preset: StatsRangePreset) => {
@@ -330,7 +391,7 @@ export function StatsView({ hostId }: { hostId: string }) {
           );
         })}
       </div>
-      {tools.length > 0 && (
+      {((!loading && !error) || data !== null || chartView === 'heatmap') && (
         <div className="card chart-card">
           <div className="chart-card-head">
             <span className="chart-card-title">{tx('dailyUsage')}</span>
@@ -345,11 +406,32 @@ export function StatsView({ hostId }: { hostId: string }) {
               </button>
             </div>
           </div>
-          {chartView === 'bars' && chart ? (
-            <UsageBarChart buckets={chart.buckets} max={chart.max} tools={tools} metric={metric} />
-          ) : heatGrid ? (
+          {chartView === 'bars' ? (
+            loading && !data ? (
+              <div className="muted small">{tx('calculatingTheFirstReadOf')}</div>
+            ) : tools.length > 0 && chart ? (
+              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={tools} metric={metric} />
+            ) : (
+              <div className="muted small">{tx('noUsageInThisRange')}</div>
+            )
+          ) : heatFailed ? (
+            <div className="hm-err muted small">
+              <span>{tw('heatmapLoadFailed')}</span>
+              <button
+                type="button"
+                className="link-btn small"
+                onClick={() => (range.preset === 'all' ? setReloadSeq((n) => n + 1) : setHeatRetry((n) => n + 1))}
+              >
+                {tw('retry')}
+              </button>
+            </div>
+          ) : heatGrid && (heatBusy || (heatSource && heatSource.tools.length > 0)) ? (
             <UsageHeatmap grid={heatGrid} useCost={metric === 'cost'} />
-          ) : null}
+          ) : heatBusy ? (
+            <div className="muted small">{tx('calculatingTheFirstReadOf')}</div>
+          ) : (
+            <div className="muted small">{tx('noUsageInThisRange')}</div>
+          )}
         </div>
       )}
       <DateRangePopover

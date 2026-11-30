@@ -150,14 +150,24 @@ export function UsageHeatmap({
   grid,
   compact = false,
   useCost = false,
+  caption,
 }: {
   grid: HeatmapGrid;
   compact?: boolean;
   useCost?: boolean;
+  caption?: string;
 }) {
   const [, lang] = useLang();
   const [active, setActive] = useState<HeatmapCell | null>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
   const locale = lang === 'en' ? 'en-US' : 'zh-CN';
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (el && el.scrollWidth > el.clientWidth) {
+      el.scrollLeft = el.scrollWidth - el.clientWidth;
+    }
+  }, [grid.weeks]);
 
   const fmtCell = (c: HeatmapCell) => {
     if (useCost && c.costUsd > 0 && c.tokens === 0) return `$${c.costUsd.toFixed(2)}`;
@@ -168,13 +178,13 @@ export function UsageHeatmap({
   };
 
   const cellTitle = (c: HeatmapCell) => {
-    if (c.future) return '';
+    if (c.hidden || c.future) return '';
     const v = fmtCell(c);
     return v ? t('heatmapTip', { day: c.day, val: v }) : t('heatmapEmpty', { day: c.day });
   };
 
   const activeText = (() => {
-    if (!active || active.future) return '';
+    if (!active || active.hidden || active.future) return '';
     const v = fmtCell(active);
     if (!v) return t('heatmapEmpty', { day: active.day });
     const toolParts = Object.entries(active.byTool)
@@ -204,45 +214,58 @@ export function UsageHeatmap({
     return t('heatmapTip', { day: active.day, val: v });
   })();
 
-  // Deduplicate month labels that fall too close together (within 2 columns)
+  // Deduplicate month labels that fall too close together
+  const minMonthGap = grid.weeks >= 40 ? 3 : 2;
   const visibleMonths: { col: number; text: string }[] = [];
   for (const m of grid.monthLabels) {
+    if (grid.weeks >= 40 && grid.weeks - m.col < 3) continue;
     const label = new Date(Date.UTC(m.year, m.month - 1, 15)).toLocaleDateString(locale, { month: 'short' });
     const last = visibleMonths[visibleMonths.length - 1];
-    if (last && m.col - last.col < 2) {
-      // If col 0 is only a 1-week stub of the prior month, let the full month starting at col 1 own the label
+    if (last && m.col - last.col < minMonthGap) {
+      // If col 0 is only a short stub of the prior month, let the full month starting shortly after own the label
       if (last.col === 0) visibleMonths[visibleMonths.length - 1] = { col: m.col, text: label };
       continue;
     }
     visibleMonths.push({ col: m.col, text: label });
   }
 
+  const captionText = caption ?? t('heatmapPastYear');
+
   return (
     <div className={`hm-wrap${compact ? ' is-compact' : ''}`} onMouseLeave={() => setActive(null)}>
-      <div className="hm-months" style={{ gridTemplateColumns: `repeat(${grid.weeks}, minmax(0, 1fr))` }}>
-        {visibleMonths.map((m) => (
-          <span key={`${m.col}-${m.text}`} style={{ gridColumnStart: m.col + 1 }}>
-            {m.text}
-          </span>
-        ))}
-      </div>
-      <div className="hm-grid" style={{ gridTemplateColumns: `repeat(${grid.weeks}, minmax(0, 1fr))` }}>
-        {grid.cells.map((c) => (
-          <span
-            key={c.day}
-            className="hm-cell"
-            data-level={c.future ? 'future' : String(c.level)}
-            data-out={!c.inRange && !c.future ? '1' : undefined}
-            title={cellTitle(c)}
-            tabIndex={c.future ? undefined : 0}
-            onMouseEnter={() => !c.future && setActive(c)}
-            onFocus={() => !c.future && setActive(c)}
-            onClick={() => !c.future && setActive((prev) => (prev?.day === c.day ? null : c))}
-          />
-        ))}
+      <div className="hm-scroll" ref={scrollRef}>
+        <div
+          className="hm-inner"
+          style={{ minWidth: `${Math.round(grid.weeks * (compact ? 10 : 12.5))}px` }}
+        >
+          <div className="hm-months" style={{ gridTemplateColumns: `repeat(${grid.weeks}, minmax(0, 1fr))` }}>
+            {visibleMonths.map((m) => (
+              <span key={`${m.col}-${m.text}`} style={{ gridColumnStart: m.col + 1 }}>
+                {m.text}
+              </span>
+            ))}
+          </div>
+          <div className="hm-grid" style={{ gridTemplateColumns: `repeat(${grid.weeks}, minmax(0, 1fr))` }}>
+            {grid.cells.map((c) => {
+              const isHidden = c.hidden || c.future;
+              return (
+                <span
+                  key={c.day}
+                  className="hm-cell"
+                  data-level={c.future ? 'future' : c.hidden ? 'hidden' : String(c.level)}
+                  title={cellTitle(c)}
+                  tabIndex={isHidden ? undefined : 0}
+                  onMouseEnter={() => !isHidden && setActive(c)}
+                  onFocus={() => !isHidden && setActive(c)}
+                  onClick={() => !isHidden && setActive((prev) => (prev?.day === c.day ? null : c))}
+                />
+              );
+            })}
+          </div>
+        </div>
       </div>
       <div className="hm-foot">
-        <span className="hm-readout truncate">{activeText}</span>
+        <span className={`hm-readout truncate${activeText ? '' : ' is-caption'}`}>{activeText || captionText}</span>
         <span className="hm-scale" aria-hidden="true">
           <span>{t('heatmapLess')}</span>
           <i className="hm-sw" data-level="0" />

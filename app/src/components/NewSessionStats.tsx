@@ -4,6 +4,8 @@ import {
   buildHeatmapGrid,
   fmtTokens,
   formatRangeShort,
+  HEATMAP_DAYS,
+  HEATMAP_RANGE,
   resolveRangeBounds,
   TOOL_VAR,
   useMultiHostStats,
@@ -43,6 +45,7 @@ export function NewSessionStats({
   const [range, setRange] = useState<StatsRange>(loadSavedRange);
   const [projectKey, setProjectKey] = useState<string | null>(null);
   const [force, setForce] = useState(0);
+  const [heatForce, setHeatForce] = useState(0);
   const [pickerAnchor, setPickerAnchor] = useState<DOMRect | null>(null);
   const [quotaHostId, setQuotaHostId] = useState(currentHostId);
   const customBtnRef = useRef<HTMLButtonElement>(null);
@@ -61,6 +64,14 @@ export function NewSessionStats({
     force,
   });
 
+  const heatStats = useMultiHostStats({
+    hosts,
+    range: HEATMAP_RANGE,
+    projectKey,
+    enabled: !collapsed && tab === 'overview' && range.preset !== 'all',
+    force: Math.max(force, heatForce),
+  });
+
   // Clear project filter if its host disconnected
   useEffect(() => {
     if (!projectKey) return;
@@ -69,10 +80,14 @@ export function NewSessionStats({
     if (!hosts.some((h) => h.config.id === hid)) setProjectKey(null);
   }, [hosts, projectKey]);
 
+  const heatSource = range.preset === 'all' ? (merged ?? heatStats.merged) : heatStats.merged;
+  const heatLoading = range.preset === 'all' ? loading : heatStats.loading;
+  const heatFailed =
+    !heatSource && !heatLoading && (range.preset === 'all' ? errorCount > 0 : heatStats.errorCount > 0);
   const heatGrid = useMemo(
-    () => (merged ? buildHeatmapGrid(merged, range, 28) : null),
+    () => (heatSource || heatLoading ? buildHeatmapGrid(heatSource, HEATMAP_DAYS) : null),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [merged, range, lang],
+    [heatSource, heatLoading, lang],
   );
 
   if (collapsed || !hosts.length) return null;
@@ -188,9 +203,9 @@ export function NewSessionStats({
 
       {tab === 'overview' && (
         <div className="ns-stats-body">
-          {loading && !merged ? (
+          {loading && !merged && !heatSource ? (
             <div className="ns-stats-empty muted small">{t('loading')}</div>
-          ) : !merged && errorCount > 0 ? (
+          ) : !merged && errorCount > 0 && !heatSource ? (
             <div className="ns-stats-empty muted small">{t('loadFailed')}</div>
           ) : (
             <>
@@ -217,7 +232,7 @@ export function NewSessionStats({
                 </div>
                 <div className="ns-kpi">
                   <div className="ns-kpi-lbl">{t('activeDays')}</div>
-                  <div className="ns-kpi-val">{merged ? merged.activeDays : 0}</div>
+                  <div className="ns-kpi-val">{merged ? merged.activeDays : '—'}</div>
                 </div>
                 <div className="ns-kpi">
                   <div className="ns-kpi-lbl">{t('cacheHitRate')}</div>
@@ -239,7 +254,16 @@ export function NewSessionStats({
                   </div>
                 </div>
               </div>
-              {heatGrid && <UsageHeatmap grid={heatGrid} compact />}
+              {heatFailed ? (
+                <div className="hm-err muted small">
+                  <span>{t('heatmapLoadFailed')}</span>
+                  <button type="button" className="link-btn small" onClick={() => setHeatForce(Date.now())}>
+                    {t('retry')}
+                  </button>
+                </div>
+              ) : (
+                heatGrid && <UsageHeatmap grid={heatGrid} compact />
+              )}
             </>
           )}
         </div>

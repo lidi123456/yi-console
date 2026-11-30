@@ -6,6 +6,7 @@ import {
   buildStatsRpcParams,
   fmtTokens,
   formatRangeShort,
+  HEATMAP_DAYS,
   mergeHostStats,
   normalizeHostStats,
   quickCustomRange,
@@ -45,6 +46,13 @@ describe('date range & RPC params', () => {
       all: false,
       spanDays: 30,
       key: '30d',
+    });
+    assert.deepEqual(resolveRangeBounds({ preset: '365d' }, today), {
+      from: '2025-11-28',
+      to: '2026-11-27',
+      all: false,
+      spanDays: 365,
+      key: '365d',
     });
     assert.deepEqual(resolveRangeBounds({ preset: 'all' }, today), {
       from: null,
@@ -87,6 +95,10 @@ describe('date range & RPC params', () => {
     const allParams = buildStatsRpcParams({ preset: 'all' }, undefined, today, 480);
     assert.equal(allParams.all, true);
     assert.equal(allParams.days, 3650);
+
+    const yearParams = buildStatsRpcParams({ preset: '365d' }, undefined, today, 480);
+    assert.equal(yearParams.days, 365);
+    assert.equal(yearParams.tzOffset, 480);
   });
 
   test('normalizeHostStats slices daily and recomputes totals for legacy daemons without range field', () => {
@@ -213,7 +225,7 @@ describe('multi-host merge, chart buckets & heatmap', () => {
     assert.equal(merged.projects[1].label, '~/yi-console');
   });
 
-  test('buildChartBuckets switches from daily (<=62d) to weekly (>62d) and buildHeatmapGrid scales levels', () => {
+  test('buildChartBuckets switches from daily (<=62d) to weekly (>62d) and buildHeatmapGrid covers exact 365 days across 53 weeks', () => {
     const merged = mergeHostStats([hostA, hostB], { preset: '7d' }, '2026-11-27');
     const dailyChart = buildChartBuckets(merged, { preset: '7d' }, 'tokens', '2026-11-27');
     assert.equal(dailyChart.granularity, 'day');
@@ -224,16 +236,112 @@ describe('multi-host merge, chart buckets & heatmap', () => {
     assert.equal(weeklyChart.granularity, 'week');
     assert.ok(weeklyChart.buckets.length >= 13 && weeklyChart.buckets.length <= 15);
 
-    const grid = buildHeatmapGrid(merged, { preset: '7d' }, 24, '2026-11-27');
-    assert.equal(grid.cells.length, 24 * 7);
+    const yearMerged = mergeHostStats(
+      [
+        hostA,
+        {
+          ...hostB,
+          data: {
+            ...hostB.data,
+            daily: [
+              ...hostB.data.daily,
+              {
+                day: '2025-11-28',
+                tool: 'claude',
+                usage: { inputTokens: 900, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 0 },
+              },
+              {
+                day: '2026-06-15',
+                tool: 'claude',
+                usage: { inputTokens: 800, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 0 },
+              },
+            ],
+            range: { from: '2025-11-28', to: '2026-11-27', all: false },
+          },
+        },
+      ],
+      { preset: '365d' },
+      '2026-11-27',
+    );
+    const grid = buildHeatmapGrid(yearMerged, HEATMAP_DAYS, '2026-11-27');
+    assert.equal(grid.weeks, 53);
+    assert.equal(grid.cells.length, 53 * 7);
+    assert.equal(grid.cells.filter((c) => c.inRange && !c.hidden).length, 365);
+
+    const cellStart = grid.cells.find((c) => c.day === '2025-11-28');
+    const cellLead = grid.cells.find((c) => c.day === '2025-11-27');
     const cell26 = grid.cells.find((c) => c.day === '2026-11-26');
+    const cellJun = grid.cells.find((c) => c.day === '2026-06-15');
     const cell10 = grid.cells.find((c) => c.day === '2026-11-10');
     const cell28 = grid.cells.find((c) => c.day === '2026-11-28');
+    assert.equal(cellStart.inRange, true);
+    assert.equal(cellStart.hidden, false);
+    assert.ok(cellStart.level > 0);
+    assert.equal(cellLead.hidden, true);
+    assert.equal(cellLead.inRange, false);
+    assert.equal(cellLead.future, false);
     assert.equal(cell26.inRange, true);
     assert.equal(cell26.level, 4);
-    assert.equal(cell10.inRange, false);
+    assert.equal(cellJun.inRange, true);
+    assert.ok(cellJun.level > 0);
+    assert.equal(cell10.inRange, true);
     assert.equal(cell10.level, 0);
     assert.equal(cell28.future, true);
+    assert.equal(cell28.hidden, true);
+    assert.equal(cell28.inRange, false);
+
+    const emptyGrid = buildHeatmapGrid(null, HEATMAP_DAYS, '2026-11-27');
+    assert.equal(emptyGrid.weeks, 53);
+    assert.equal(emptyGrid.cells.length, 53 * 7);
+    assert.ok(emptyGrid.cells.every((c) => c.level === 0));
+  });
+
+  test('buildHeatmapGrid normalizes tokens, credits, and fallback costUsd independently', () => {
+    const mixedHost = {
+      hostId: 'mix',
+      hostName: 'Mix',
+      home: '/home/u',
+      data: {
+        daily: [
+          {
+            day: '2026-11-20',
+            tool: 'codex',
+            usage: { inputTokens: 10000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 0 },
+          },
+          {
+            day: '2026-11-21',
+            tool: 'claude',
+            usage: { inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 10, credits: 0 },
+          },
+          {
+            day: '2026-11-22',
+            tool: 'qoder',
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 20 },
+          },
+          {
+            day: '2026-11-23',
+            tool: 'claude',
+            usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 2, credits: 0 },
+          },
+        ],
+        totals: {
+          codex: { inputTokens: 10000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 0 },
+          claude: { inputTokens: 1000, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 12, credits: 0 },
+          qoder: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 20 },
+        },
+        range: { from: '2025-11-28', to: '2026-11-27', all: false },
+      },
+    };
+    const merged = mergeHostStats([mixedHost], { preset: '365d' }, '2026-11-27');
+    const grid = buildHeatmapGrid(merged, HEATMAP_DAYS, '2026-11-27');
+    const cTokMax = grid.cells.find((c) => c.day === '2026-11-20');
+    const cTokMedCostHigh = grid.cells.find((c) => c.day === '2026-11-21');
+    const cCreditsOnly = grid.cells.find((c) => c.day === '2026-11-22');
+    const cCostOnly = grid.cells.find((c) => c.day === '2026-11-23');
+    assert.equal(cTokMax.level, 4);
+    assert.equal(cTokMedCostHigh.level, 2); // sqrt(1000/10000) = 0.316 -> level 2, not distorted by $10
+    assert.equal(cCreditsOnly.level, 4); // normalized by maxCredits independently
+    assert.ok(cCostOnly.level >= 1);
   });
 
   test('mergeHostStats separates token and credit models within the same tool via modelUnits', () => {

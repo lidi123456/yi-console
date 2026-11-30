@@ -3,7 +3,11 @@
 
 import type { Usage } from './types';
 
-export type StatsRangePreset = '7d' | '30d' | '90d' | 'all' | 'custom';
+export type StatsRangePreset = '7d' | '30d' | '90d' | '365d' | 'all' | 'custom';
+
+export const HEATMAP_DAYS = 365;
+export const HEATMAP_WEEKS = 53;
+export const HEATMAP_RANGE: StatsRange = { preset: '365d' };
 
 export interface StatsRange {
   preset: StatsRangePreset;
@@ -87,6 +91,7 @@ export interface HeatmapCell {
   col: number;
   row: number;
   inRange: boolean;
+  hidden: boolean;
   future: boolean;
   tokens: number;
   credits: number;
@@ -211,6 +216,10 @@ export function resolveRangeBounds(
     const from = shiftDay(today, -89);
     return { from, to: today, all: false, spanDays: 90, key: '90d' };
   }
+  if (range.preset === '365d') {
+    const from = shiftDay(today, -364);
+    return { from, to: today, all: false, spanDays: 365, key: '365d' };
+  }
   // Custom
   let from = isValidDay(range.from) ? range.from : shiftDay(today, -29);
   let to = isValidDay(range.to) ? range.to : today;
@@ -264,6 +273,7 @@ export function buildStatsRpcParams(
   if (range.preset === '7d') return { ...base, days: 7 };
   if (range.preset === '30d') return { ...base, days: 30 };
   if (range.preset === '90d') return { ...base, days: 90 };
+  if (range.preset === '365d') return { ...base, days: 365 };
   if (range.preset === 'all') return { ...base, all: true, days: 3650 };
   const b = resolveRangeBounds(range, today);
   const days = Math.max(1, dayDiff(b.from!, today) + 1);
@@ -554,27 +564,29 @@ export function buildChartBuckets(
 }
 
 export function buildHeatmapGrid(
-  merged: MergedStats,
-  range: StatsRange,
-  weeksCount = 24,
+  merged: MergedStats | null,
+  days = HEATMAP_DAYS,
   today = dayKey(new Date()),
 ): HeatmapGrid {
-  const b = resolveRangeBounds(range, today);
-  const daysPresent = Object.keys(merged.byDayTool).sort();
-  const endDay = b.all && daysPresent.length && daysPresent[daysPresent.length - 1] > b.to ? daysPresent[daysPresent.length - 1] : b.to;
+  const spanDays = Math.max(1, Math.floor(days));
+  const endDay = today;
+  const startDay = shiftDay(endDay, -(spanDays - 1));
+  const firstMon = shiftDay(startDay, -weekdayMon0(startDay));
   const lastMon = shiftDay(endDay, -weekdayMon0(endDay));
-  const firstMon = shiftDay(lastMon, -(weeksCount - 1) * 7);
+  const weeksCount = Math.round(dayDiff(firstMon, lastMon) / 7) + 1;
 
   let maxTokens = 0;
   let maxCredits = 0;
+  let maxCostUsd = 0;
   const rawCells: Omit<HeatmapCell, 'level'>[] = [];
   const monthLabels: { col: number; month: number; year: number }[] = [];
   let prevMonth = -1;
 
   for (let col = 0; col < weeksCount; col++) {
     const colStart = shiftDay(firstMon, col * 7);
-    const colMonth = Number(colStart.slice(5, 7));
-    const colYear = Number(colStart.slice(0, 4));
+    const labelDay = col === 0 && startDay > colStart ? startDay : colStart;
+    const colMonth = Number(labelDay.slice(5, 7));
+    const colYear = Number(labelDay.slice(0, 4));
     if (colMonth !== prevMonth) {
       monthLabels.push({ col, month: colMonth, year: colYear });
       prevMonth = colMonth;
@@ -582,8 +594,9 @@ export function buildHeatmapGrid(
     for (let row = 0; row < 7; row++) {
       const day = shiftDay(colStart, row);
       const future = day > endDay;
-      const inRange = !future && (b.all || (b.from !== null && day >= b.from));
-      const byTool = merged.byDayTool[day] ?? {};
+      const hidden = day < startDay || future;
+      const inRange = !hidden;
+      const byTool = inRange ? (merged?.byDayTool[day] ?? {}) : {};
       let tokens = 0;
       let credits = 0;
       let costUsd = 0;
@@ -595,18 +608,24 @@ export function buildHeatmapGrid(
       if (inRange) {
         if (tokens > maxTokens) maxTokens = tokens;
         if (credits > maxCredits) maxCredits = credits;
+        if (costUsd > maxCostUsd) maxCostUsd = costUsd;
       }
-      rawCells.push({ day, col, row, inRange, future, tokens, credits, costUsd, byTool });
+      rawCells.push({ day, col, row, inRange, hidden, future, tokens, credits, costUsd, byTool });
     }
   }
 
-  const useCreditsScale = maxTokens <= 0 && maxCredits > 0;
-  const maxVal = useCreditsScale ? maxCredits : maxTokens;
+  // Normalize tokens and credits independently so a single token day never hides credits-only days;
+  // fall back to costUsd only on days with zero tokens and zero credits.
   const cells: HeatmapCell[] = rawCells.map((c) => {
-    const val = useCreditsScale ? c.credits : c.tokens;
+    let norm = 0;
+    if (c.inRange) {
+      if (c.tokens > 0 && maxTokens > 0) norm = Math.max(norm, c.tokens / maxTokens);
+      if (c.credits > 0 && maxCredits > 0) norm = Math.max(norm, c.credits / maxCredits);
+      if (norm === 0 && c.costUsd > 0 && maxCostUsd > 0) norm = c.costUsd / maxCostUsd;
+    }
     let level: 0 | 1 | 2 | 3 | 4 = 0;
-    if (c.inRange && val > 0 && maxVal > 0) {
-      const ratio = Math.sqrt(val / maxVal);
+    if (norm > 0) {
+      const ratio = Math.sqrt(norm);
       level = ratio <= 0.25 ? 1 : ratio <= 0.5 ? 2 : ratio <= 0.75 ? 3 : 4;
     }
     return { ...c, level };

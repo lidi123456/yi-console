@@ -32,10 +32,13 @@
   "cancel": "取消",
   "apply": "应用",
   "heatmapLess": "少",
+  "heatmapLoadFailed": "近一年热力图加载失败",
   "heatmapMore": "多",
+  "heatmapPastYear": "近一年",
   "heatmapTip": "{{day}} · {{val}}",
   "heatmapTipTools": "{{day}} · {{val}}（{{tools}}）",
   "heatmapEmpty": "{{day}} · 无用量",
   "dailyUsage": "用量分布",
-  "chartHover": "{{range}} · {{total}}"
+  "chartHover": "{{range}} · {{total}}",
+  "retry": "重试"
 }
