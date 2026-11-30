@@ -8,7 +8,7 @@ use yi_proto::*;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 
@@ -23,6 +23,74 @@ pub const MODELS_BUDGET: Duration = Duration::from_secs(100);
 const QUOTA_TTL_MS: i64 = 60_000;
 
 static QUOTA_CACHE: Mutex<Option<HashMap<String, (i64, Value)>>> = Mutex::new(None);
+
+type QuotaFlightRx = tokio::sync::watch::Receiver<Option<std::result::Result<Value, String>>>;
+
+#[derive(Default)]
+struct QuotaFlights {
+    map: Mutex<HashMap<String, QuotaFlightRx>>,
+}
+
+struct QuotaFlightGuard {
+    flights: Arc<QuotaFlights>,
+    key: String,
+}
+
+impl Drop for QuotaFlightGuard {
+    fn drop(&mut self) {
+        self.flights.map.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl QuotaFlights {
+    /// Deduplicate concurrent in-flight probes for the same key.
+    /// Runs `work` in a spawned task so cancelling one caller does not abort other waiters.
+    async fn run<F, Fut>(self: &Arc<Self>, key: String, work: F) -> Result<Value>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Value>> + Send + 'static,
+    {
+        let mut rx = {
+            let mut map = self.map.lock().unwrap();
+            if let Some(existing) = map.get(&key) {
+                existing.clone()
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(None);
+                map.insert(key.clone(), rx.clone());
+                let guard = QuotaFlightGuard {
+                    flights: Arc::clone(self),
+                    key,
+                };
+                drop(map);
+                let fut = work();
+                tokio::spawn(async move {
+                    let guard = guard;
+                    let res = fut.await.map_err(|e| e.to_string());
+                    drop(guard);
+                    let _ = tx.send(Some(res));
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(res) = rx.borrow_and_update().clone() {
+                return res.map_err(|msg| anyhow!("{msg}"));
+            }
+            if rx.changed().await.is_err() {
+                if let Some(res) = rx.borrow_and_update().clone() {
+                    return res.map_err(|msg| anyhow!("{msg}"));
+                }
+                bail!("查询额度被中断");
+            }
+        }
+    }
+}
+
+static QUOTA_INFLIGHT: OnceLock<Arc<QuotaFlights>> = OnceLock::new();
+
+fn quota_flights() -> &'static Arc<QuotaFlights> {
+    QUOTA_INFLIGHT.get_or_init(|| Arc::new(QuotaFlights::default()))
+}
 
 enum Step {
     Send(Vec<Value>),
@@ -954,26 +1022,22 @@ async fn codebuddy_account(settings: &DaemonSettings) -> Result<Value> {
     }
 }
 
-/// Antigravity: `agy -p /usage` and `/credits` answer without starting a turn, and `--output-format json`
+/// Antigravity: `agy -p /usage` answers without starting a turn, and `--output-format json`
 /// carries the data under `command.data` (the slash command never reaches the model)
 async fn antigravity_account(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Value> {
-    let ask = |cmd: &'static str| async move {
-        let mut data = Value::Null;
-        converse_env(ToolKind::Antigravity, settings, penv, &["-p", cmd, "--output-format", "json"], vec![], |v| {
-            if v.get("status").is_none() {
-                return Step::Wait;
-            }
-            data = v.clone();
-            Step::Done
-        })
-        .await?;
-        if data["status"] != "SUCCESS" {
-            bail!("{}", data["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("agy 没有返回额度"));
+    let mut data = Value::Null;
+    converse_env(ToolKind::Antigravity, settings, penv, &["-p", "/usage", "--output-format", "json"], vec![], |v| {
+        if v.get("status").is_none() {
+            return Step::Wait;
         }
-        anyhow::Ok(data["command"]["data"].clone())
-    };
-    let (usage, credits) = tokio::join!(ask("/usage"), ask("/credits"));
-    let mut q = antigravity_quota(&usage?, credits.as_ref().unwrap_or(&Value::Null));
+        data = v.clone();
+        Step::Done
+    })
+    .await?;
+    if data["status"] != "SUCCESS" {
+        bail!("{}", data["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("agy 没有返回额度"));
+    }
+    let mut q = antigravity_quota(&data["command"]["data"]);
     if let Some(email) = &penv.identity.email {
         q["account"]["email"] = json!(email);
     }
@@ -984,7 +1048,7 @@ async fn antigravity_account(settings: &DaemonSettings, penv: &ProbeEnv) -> Resu
 }
 
 /// `/usage` data: groups of models sharing a 5-hour and a weekly bucket, each with remaining_fraction and reset_time
-fn antigravity_quota(usage: &Value, credits: &Value) -> Value {
+fn antigravity_quota(usage: &Value) -> Value {
     let mut windows = vec![];
     for g in usage["groups"].as_array().into_iter().flatten() {
         // "Gemini Models" -> "Gemini", "Claude and GPT models" -> "Claude / GPT": the cards are narrow
@@ -996,18 +1060,19 @@ fn antigravity_quota(usage: &Value, credits: &Value) -> Value {
                 _ => b["name"].as_str().unwrap_or("").to_string(),
             };
             let used = b["remaining_fraction"].as_f64().map(|r| ((1.0 - r) * 1000.0).round() / 10.0);
+            let resets_at = match &b["reset_time"] {
+                Value::String(s) if crate::util::parse_iso(s).is_some_and(|ms| ms > 0) => Value::String(s.clone()),
+                Value::Number(n) if n.as_i64().is_some_and(|ms| ms > 0) => Value::Number(n.clone()),
+                _ => Value::Null,
+            };
             windows.push(json!({
                 "label": if group.is_empty() { window } else { format!("{group} {window}") },
                 "usedPercent": used,
-                "resetsAt": b["reset_time"],
+                "resetsAt": resets_at,
             }));
         }
     }
-    let note = match credits["remaining_credits"].as_f64() {
-        Some(c) if c > 0.0 => Some(format!("AI 积分剩余 {}", fmt_num(c))),
-        _ => None,
-    };
-    json!({ "account": {}, "windows": windows, "note": note })
+    json!({ "account": {}, "windows": windows, "note": Value::Null })
 }
 
 fn codebuddy_call(base: &str, path: &str, token: &str, ent_id: Option<&str>) -> Result<Value> {
@@ -1393,36 +1458,51 @@ pub async fn quota(
         }
     }
 
-    let p = match run_with_env(tool, settings, &penv, true).await {
-        Ok(p) => p,
-        Err(e) => {
-            if let Some(aid) = effective_id.as_deref().filter(|_| e.to_string() == CODEX_LOGIN_EXPIRED) {
-                hub.accounts.set_runtime_state(tool, aid, AccountState::NeedsLogin, Some(CODEX_LOGIN_EXPIRED.into()));
+    let hub = hub.clone();
+    let settings = settings.clone();
+    let flight_key = key.clone();
+    quota_flights()
+        .run(flight_key, move || async move {
+            if !refresh {
+                let cache = QUOTA_CACHE.lock().unwrap();
+                if let Some((at, v)) = cache.as_ref().and_then(|m| m.get(&key)) {
+                    if now_ms() - at < QUOTA_TTL_MS {
+                        return Ok(v.clone());
+                    }
+                }
             }
-            return Err(e);
-        }
-    };
-    if !p.models.is_empty() {
-        hub.remember_models_for(tool, effective_id.as_deref(), &p.models);
-    }
-    let raw_v = p
-        .quota
-        .ok_or_else(|| anyhow!("{} 没有返回额度信息", tool.as_str()))?;
-    let now = now_ms();
-    let v = enrich_quota(raw_v, tool, &penv, now);
-    store_quota_cache(hub.accounts.base_dir(), tool, effective_id.as_deref(), &v, now);
-    if let Some(aid) = &effective_id {
-        if v["error"].is_null() {
-            hub.accounts.set_runtime_state(tool, aid, AccountState::Ready, None);
-            hub.accounts.update_identity_if_missing(
-                tool,
-                aid,
-                v["account"]["email"].as_str(),
-                v["account"]["plan"].as_str(),
-            );
-        }
-    }
-    Ok(v)
+            let p = match run_with_env(tool, &settings, &penv, true).await {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(aid) = effective_id.as_deref().filter(|_| e.to_string() == CODEX_LOGIN_EXPIRED) {
+                        hub.accounts.set_runtime_state(tool, aid, AccountState::NeedsLogin, Some(CODEX_LOGIN_EXPIRED.into()));
+                    }
+                    return Err(e);
+                }
+            };
+            if !p.models.is_empty() {
+                hub.remember_models_for(tool, effective_id.as_deref(), &p.models);
+            }
+            let raw_v = p
+                .quota
+                .ok_or_else(|| anyhow!("{} 没有返回额度信息", tool.as_str()))?;
+            let now = now_ms();
+            let v = enrich_quota(raw_v, tool, &penv, now);
+            store_quota_cache(hub.accounts.base_dir(), tool, effective_id.as_deref(), &v, now);
+            if let Some(aid) = &effective_id {
+                if v["error"].is_null() {
+                    hub.accounts.set_runtime_state(tool, aid, AccountState::Ready, None);
+                    hub.accounts.update_identity_if_missing(
+                        tool,
+                        aid,
+                        v["account"]["email"].as_str(),
+                        v["account"]["plan"].as_str(),
+                    );
+                }
+            }
+            Ok(v)
+        })
+        .await
 }
 
 /// Probe/collect quotas across all configured accounts (and native host defaults where unconfigured).
@@ -1632,8 +1712,9 @@ pub async fn quotas(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Cut from `agy -p /usage --output-format json` (1.5.7)
+    /// Cut from `agy -p /usage --output-format json` (1.5.7 / 1.5.20)
     #[test]
     fn antigravity_quota_shape() {
         let usage = json!({"groups":[
@@ -1641,16 +1722,158 @@ mod tests {
                 {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9897445440292358,"reset_time":"2026-11-19T22:11:03Z"},
                 {"id":"gemini-5h","window":"5h","remaining_fraction":0.9891058206558228,"reset_time":"2026-11-13T03:11:03Z"}]},
             {"name":"Claude and GPT models","buckets":[
+                {"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
                 {"id":"3p-5h","window":"5h","remaining_fraction":0,"reset_time":"2026-11-13T03:16:47Z"}]}]});
-        let q = antigravity_quota(&usage, &json!({"remaining_credits":0}));
+        let q = antigravity_quota(&usage);
         assert_eq!(q["windows"][0]["label"], "Gemini 每周");
         assert_eq!(q["windows"][0]["usedPercent"], 1.0);
         assert_eq!(q["windows"][1]["label"], "Gemini 5 小时");
-        assert_eq!(q["windows"][2]["label"], "Claude / GPT 5 小时");
-        assert_eq!(q["windows"][2]["usedPercent"], 100.0);
-        assert_eq!(q["windows"][2]["resetsAt"], "2026-11-13T03:16:47Z");
+        assert_eq!(q["windows"][2]["label"], "Claude / GPT 每周");
+        assert_eq!(q["windows"][2]["usedPercent"], 0.0);
+        assert!(q["windows"][2]["resetsAt"].is_null());
+        assert_eq!(q["windows"][3]["label"], "Claude / GPT 5 小时");
+        assert_eq!(q["windows"][3]["usedPercent"], 100.0);
+        assert_eq!(q["windows"][3]["resetsAt"], "2026-11-13T03:16:47Z");
         assert!(q["note"].is_null());
-        assert_eq!(antigravity_quota(&usage, &json!({"remaining_credits":250}))["note"], "AI 积分剩余 250");
+    }
+
+    #[tokio::test]
+    async fn quota_flights_dedupes_concurrent_same_key() {
+        let flights = Arc::new(QuotaFlights::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&calls);
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release);
+        let f1 = Arc::clone(&flights);
+        let t1 = tokio::spawn(async move {
+            f1.run("antigravity:acc1".into(), move || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                e1.notify_one();
+                r1.notified().await;
+                Ok(json!({ "ok": 42 }))
+            })
+            .await
+        });
+
+        entered.notified().await;
+
+        let c2 = Arc::clone(&calls);
+        let f2 = Arc::clone(&flights);
+        let t2 = tokio::spawn(async move {
+            f2.run("antigravity:acc1".into(), move || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": 99 }))
+            })
+            .await
+        });
+
+        // Give t2 a chance to subscribe before releasing t1.
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(r1.unwrap().unwrap()["ok"], 42);
+        assert_eq!(r2.unwrap().unwrap()["ok"], 42);
+        assert!(flights.map.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_flights_propagates_error_and_allows_retry() {
+        let flights = Arc::new(QuotaFlights::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&calls);
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release);
+        let f1 = Arc::clone(&flights);
+        let t1 = tokio::spawn(async move {
+            f1.run("antigravity:acc1".into(), move || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                e1.notify_one();
+                r1.notified().await;
+                bail!("boom")
+            })
+            .await
+        });
+
+        entered.notified().await;
+
+        let c2 = Arc::clone(&calls);
+        let f2 = Arc::clone(&flights);
+        let t2 = tokio::spawn(async move {
+            f2.run("antigravity:acc1".into(), move || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": "unexpected" }))
+            })
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        release.notify_one();
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        assert!(r1.unwrap().unwrap_err().to_string().contains("boom"));
+        assert!(r2.unwrap().unwrap_err().to_string().contains("boom"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(flights.map.lock().unwrap().is_empty());
+
+        let c3 = Arc::clone(&calls);
+        let r3 = flights
+            .run("antigravity:acc1".into(), move || async move {
+                c3.fetch_add(1, Ordering::SeqCst);
+                Ok(json!({ "ok": "recovered" }))
+            })
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(r3["ok"], "recovered");
+        assert!(flights.map.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_flights_survives_leader_cancellation() {
+        let flights = Arc::new(QuotaFlights::default());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let entered_w = Arc::clone(&entered);
+        let release_w = Arc::clone(&release);
+
+        let f1 = Arc::clone(&flights);
+        let leader = tokio::spawn(async move {
+            f1.run("antigravity:acc1".into(), move || async move {
+                entered_w.notify_one();
+                release_w.notified().await;
+                Ok(json!({ "ok": true }))
+            })
+            .await
+        });
+
+        entered.notified().await;
+
+        let f2 = Arc::clone(&flights);
+        let follower = f2.run("antigravity:acc1".into(), || async {
+            panic!("follower should share leader's in-flight work");
+        });
+        tokio::pin!(follower);
+        tokio::select! {
+            biased;
+            _ = &mut follower => panic!("follower finished before release"),
+            _ = std::future::ready(()) => {}
+        }
+
+        leader.abort();
+        let _ = leader.await;
+
+        release.notify_one();
+        let r2 = follower.await.unwrap();
+        assert_eq!(r2["ok"], true);
+        assert!(flights.map.lock().unwrap().is_empty());
     }
 
     #[test]

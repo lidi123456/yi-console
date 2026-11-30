@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT } from '../i18n';
+import { isUnknownMethod } from '../rpcError';
 import { errorToast, onAccountsUpdated, toast } from '../store';
 import { rpc } from '../transport';
 import { TOOL_LABEL, supportsAccountsTool, type Quota, type SessionInfo, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
@@ -13,21 +14,63 @@ const t = getT('usageDialog');
 
 /** "Usage" on the session page: how much this session used, and how much quota is left on this tool account */
 export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: SessionInfo; onClose: () => void }) {
-  const [quota, setQuota] = useState<Quota | string | undefined>(undefined);
+  const [quota, setQuota] = useState<Quota | string | null | undefined>(undefined);
   const [allGroup, setAllGroup] = useState<ToolQuotasGroup | null>(null);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const reqRef = useRef(0);
   useBack(true, onClose);
   const load = useCallback(
     (refresh: boolean, refreshInactive = false) => {
+      const reqId = ++reqRef.current;
+      const stale = () => reqRef.current !== reqId;
+      const loadSingle = () => {
+        rpc<Quota>(hostId, 'tools.quota', { tool: info.tool, accountId: info.accountId ?? undefined, refresh })
+          .then((q) => {
+            if (!stale()) setQuota(q);
+          })
+          .catch((e) => {
+            if (!stale()) setQuota(errText(e));
+          });
+      };
       setQuota(undefined);
-      rpc<Quota>(hostId, 'tools.quota', { tool: info.tool, accountId: info.accountId ?? undefined, refresh })
-        .then(setQuota)
-        .catch((e) => setQuota(errText(e)));
-      if (supportsAccountsTool(info.tool)) {
-        rpc<ToolsQuotasResponse>(hostId, 'tools.quotas', { tool: info.tool, refresh, refreshInactive })
-          .then((r) => setAllGroup(r.tools?.[0] ?? null))
-          .catch(() => {});
+      if (!supportsAccountsTool(info.tool)) {
+        setAllGroup(null);
+        loadSingle();
+        return;
       }
+      rpc<ToolsQuotasResponse>(hostId, 'tools.quotas', { tool: info.tool, refresh, refreshInactive })
+        .then((r) => {
+          if (stale()) return;
+          const group = r.tools?.[0] ?? null;
+          setAllGroup(group);
+          if (!group) {
+            loadSingle();
+            return;
+          }
+          if (group.accounts.length > 0) {
+            const entry = info.accountId
+              ? group.accounts.find((a) => a.accountId === info.accountId)
+              : group.accounts.find((a) => a.accountId === group.activeAccountId) ??
+                group.accounts.find((a) => a.active) ??
+                group.accounts[0];
+            if (!entry) {
+              loadSingle();
+            } else {
+              setQuota(entry.error ? errText(entry.error) : entry.quota ?? null);
+            }
+          } else if (group.error) {
+            setQuota(errText(group.error));
+          } else if (group.nativeQuota) {
+            setQuota(group.nativeQuota);
+          } else {
+            loadSingle();
+          }
+        })
+        .catch((e) => {
+          if (stale()) return;
+          if (isUnknownMethod(e)) loadSingle();
+          else setQuota(errText(e));
+        });
     },
     [hostId, info.tool, info.accountId],
   );
@@ -98,7 +141,13 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
             info.accountLabel ||
             (quotaObj?.accountLabel && quotaObj.accountLabel !== quotaObj.account?.email ? quotaObj.accountLabel : null);
           // Exclude the account already displayed above (explicit session account, or resolved default/active account)
-          const shownAccountId = info.accountId ?? quotaObj?.accountId ?? allGroup?.activeAccountId ?? null;
+          const shownAccountId =
+            info.accountId ??
+            quotaObj?.accountId ??
+            allGroup?.activeAccountId ??
+            allGroup?.accounts.find((a) => a.active)?.accountId ??
+            allGroup?.accounts[0]?.accountId ??
+            null;
           const otherAccounts = allGroup ? allGroup.accounts.filter((acc) => acc.accountId !== shownAccountId) : [];
           return (
             <>

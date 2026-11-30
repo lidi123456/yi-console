@@ -13,8 +13,9 @@ export const quotaErrText = (e: unknown) => {
 export const fmtQuotaReset = (v: number | string | null | undefined) => {
   if (v == null) return '';
   const d = new Date(v);
-  if (isNaN(d.getTime())) return '';
-  const ms = d.getTime() - Date.now();
+  const ts = d.getTime();
+  if (isNaN(ts) || ts <= 0) return '';
+  const ms = ts - Date.now();
   if (ms <= 0) return tx('resetsSoon');
   const h = Math.floor(ms / 3600000);
   const mins = Math.ceil((ms % 3600000) / 60000);
