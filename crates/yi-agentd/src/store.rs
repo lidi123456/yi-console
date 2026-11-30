@@ -112,6 +112,37 @@ impl Store {
                 conn.execute(ddl, [])?;
             }
         }
+        // Backfill empty snapshot fields from still-existing sessions (never overwriting populated snapshots).
+        conn.execute(
+            "UPDATE usage_log
+             SET
+               cwd = CASE WHEN cwd != '' THEN cwd ELSE COALESCE(
+                 (SELECT COALESCE(NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), '')
+                  FROM sessions s WHERE s.id = usage_log.session_id),
+                 ''
+               ) END,
+               model = CASE WHEN model != '' THEN model ELSE COALESCE(
+                 (SELECT COALESCE(json_extract(s.info, '$.model'), '')
+                  FROM sessions s WHERE s.id = usage_log.session_id),
+                 ''
+               ) END,
+               external_id = CASE WHEN external_id != '' THEN external_id ELSE COALESCE(
+                 (SELECT COALESCE(json_extract(s.info, '$.externalId'), '')
+                  FROM sessions s WHERE s.id = usage_log.session_id),
+                 ''
+               ) END
+             WHERE (cwd = '' OR model = '' OR external_id = '')
+               AND EXISTS (
+                 SELECT 1 FROM sessions s
+                 WHERE s.id = usage_log.session_id
+                   AND (
+                     (usage_log.cwd = '' AND COALESCE(NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), '') != '')
+                     OR (usage_log.model = '' AND COALESCE(json_extract(s.info, '$.model'), '') != '')
+                     OR (usage_log.external_id = '' AND COALESCE(json_extract(s.info, '$.externalId'), '') != '')
+                   )
+               )",
+            [],
+        )?;
         conn.execute(
             "INSERT OR IGNORE INTO worktree_history(worktree_cwd, repo_root)
              SELECT json_extract(info, '$.cwd'), json_extract(info, '$.worktree.repoRoot')
@@ -1279,5 +1310,82 @@ mod tests {
         let left = s.list_browser_bookmarks().unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, "b-2");
+    }
+
+    #[test]
+    fn usage_log_migration_backfills_legacy_rows_without_overwriting_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (id TEXT PRIMARY KEY, info TEXT NOT NULL);
+                 CREATE TABLE usage_log (
+                     session_id TEXT NOT NULL,
+                     tool TEXT NOT NULL,
+                     ts INTEGER NOT NULL,
+                     input_tokens INTEGER NOT NULL,
+                     output_tokens INTEGER NOT NULL,
+                     cache_read_tokens INTEGER NOT NULL,
+                     cache_write_tokens INTEGER NOT NULL,
+                     cost_usd REAL NOT NULL,
+                     credits REAL NOT NULL
+                 );",
+            )
+            .unwrap();
+            let mut si = info("s-legacy");
+            si.tool = yi_proto::ToolKind::Kiro;
+            si.cwd = "/repo/wt".into();
+            si.model = Some("model-v1".into());
+            si.external_id = Some("ext-legacy".into());
+            si.worktree = Some(yi_proto::SessionWorktree {
+                repo_root: "/repo/main".into(),
+                branch: "feat".into(),
+                base_branch: None,
+                base_commit: None,
+                temporary_branch: false,
+                attached: false,
+            });
+            conn.execute(
+                "INSERT INTO sessions(id, info) VALUES (?1, ?2)",
+                params![si.id, serde_json::to_string(&si).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO usage_log(session_id, tool, ts, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost_usd, credits)
+                 VALUES (?1, 'kiro', 1000, 0, 0, 0, 0, 0.0, 1.25)",
+                params![si.id],
+            )
+            .unwrap();
+
+            // First open migrates and backfills the legacy row, and logs a new snapshot row before model switches
+            let mut updated = si;
+            updated.model = Some("model-v2".into());
+            let store = Store::open(&db_path).unwrap();
+            store
+                .log_usage(
+                    "s-legacy",
+                    "kiro",
+                    2000,
+                    &Usage { credits: 2.0, ..Default::default() },
+                    "/repo/other",
+                    "model-snapshot",
+                    "ext-snap",
+                )
+                .unwrap();
+            store.save_session(&updated).unwrap();
+        }
+
+        // Second open must preserve the explicit snapshot row, then delete_session leaves backfilled legacy metadata intact
+        let store = Store::open(&db_path).unwrap();
+        store.delete_session("s-legacy").unwrap();
+        let rows = store.usage_rows_range(0, None).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cwd, "/repo/main");
+        assert_eq!(rows[0].model, "model-v1");
+        assert_eq!(rows[0].external_id, "ext-legacy");
+        assert_eq!(rows[1].cwd, "/repo/other");
+        assert_eq!(rows[1].model, "model-snapshot");
+        assert_eq!(rows[1].external_id, "ext-snap");
     }
 }

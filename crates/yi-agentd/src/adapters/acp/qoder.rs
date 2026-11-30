@@ -215,6 +215,7 @@ fn find_codebuddy_session_file(projects_dir: Option<&Path>, sid: &str) -> Option
 pub(super) fn seed_codebuddy_usage(st: &mut State) {
     st.codebuddy.usage_seeded = true;
     st.codebuddy.turn_credits = 0.0;
+    st.codebuddy.acp_credited_advance = 0.0;
     let Some(sid) = st.session_id.as_deref() else {
         return;
     };
@@ -228,35 +229,43 @@ pub(super) fn seed_codebuddy_usage(st: &mut State) {
 }
 
 pub(super) fn sync_codebuddy_usage(st: &mut State, em: &Emitter) {
-    let fallback_credits = std::mem::take(&mut st.codebuddy.turn_credits);
+    let acp_credits = std::mem::take(&mut st.codebuddy.turn_credits);
     let path = st
         .session_id
         .as_deref()
         .and_then(|sid| find_codebuddy_session_file(st.codebuddy.projects_dir.as_deref(), sid));
-    if let Some(path) = path {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            let latest = crate::stats::codebuddy_session_usage(&text);
-            if !st.codebuddy.usage_seeded {
-                st.codebuddy.usage_seeded = true;
-                if st.resumed {
-                    st.codebuddy.seen_usage = latest;
-                    return;
-                }
+    let mut jsonl_delta = None;
+    if let Some(text) = path.and_then(|p| std::fs::read_to_string(p).ok()) {
+        let latest = crate::stats::codebuddy_session_usage(&text);
+        if !st.codebuddy.usage_seeded {
+            st.codebuddy.usage_seeded = true;
+            if st.resumed {
+                st.codebuddy.seen_usage = latest;
+            } else {
+                jsonl_delta = diff_session_usage(&mut st.codebuddy.seen_usage, latest);
             }
-            if let Some(usage) = diff_session_usage(&mut st.codebuddy.seen_usage, latest) {
-                em.event(EventBody::Usage { usage });
-            }
-            return;
+        } else {
+            jsonl_delta = diff_session_usage(&mut st.codebuddy.seen_usage, latest);
         }
+    } else {
+        st.codebuddy.usage_seeded = true;
     }
-    st.codebuddy.usage_seeded = true;
-    if fallback_credits > 0.0 {
-        em.event(EventBody::Usage {
-            usage: Usage {
-                credits: fallback_credits,
-                ..Default::default()
-            },
-        });
+
+    let mut out = jsonl_delta.unwrap_or_default();
+    let jsonl_credits = out.credits;
+    let offset = jsonl_credits.min(st.codebuddy.acp_credited_advance);
+    st.codebuddy.acp_credited_advance -= offset;
+    let net_jsonl = jsonl_credits - offset;
+    if net_jsonl >= acp_credits {
+        out.credits = net_jsonl;
+    } else {
+        out.credits = acp_credits;
+        st.codebuddy.acp_credited_advance += acp_credits - net_jsonl;
+    }
+    if out.input_tokens + out.output_tokens + out.cache_read_tokens + out.cache_write_tokens > 0
+        || out.credits > 1e-9
+    {
+        em.event(EventBody::Usage { usage: out });
     }
 }
 

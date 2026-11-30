@@ -1055,9 +1055,11 @@ fn usage_with_sources_and_agy(
         );
     }
 
-    let mut agy_log_conv_ids: HashSet<String> = HashSet::new();
+    let mut agy_log_first_ts: HashMap<String, i64> = HashMap::new();
     if let Some(root) = agy_brain_root.filter(|r| r.is_dir()) {
-        let files = crate::history::antigravity_transcript_files(root, since_ms);
+        // Scan all Antigravity transcripts (relying on cached_with_sid's mtime/size cache) so subagents run
+        // in the query window can still resolve older parent conversations and cwds across day boundaries.
+        let files = crate::history::antigravity_transcript_files(root, 0);
         let mut parsed_agy: Vec<(String, Arc<ParsedFile>)> = Vec::with_capacity(files.len());
         let mut child_to_parent: HashMap<String, String> = HashMap::new();
         for (conv_id, path) in files {
@@ -1067,30 +1069,40 @@ fn usage_with_sources_and_agy(
                     .entry(child.clone())
                     .or_insert_with(|| conv_id.clone());
             }
-            if !pf.recs.is_empty() {
-                agy_log_conv_ids.insert(conv_id.clone());
-            }
             parsed_agy.push((conv_id, pf));
         }
-        if !agy_log_conv_ids.is_empty() {
-            from_logs.push("antigravity");
-            let agy_cwds = store.tool_external_cwds("antigravity").unwrap_or_default();
-            let mut items = vec![];
-            for (conv_id, pf) in parsed_agy {
-                if pf.recs.is_empty() {
-                    continue;
-                }
-                let root_sid = resolve_root_conv(&conv_id, &child_to_parent);
-                let raw_cwd = agy_cwds
-                    .get(&conv_id)
-                    .or_else(|| agy_cwds.get(&root_sid))
-                    .map(String::as_str)
-                    .unwrap_or("");
-                let proj_cwd = resolve_project_cwd(raw_cwd, &wt_map);
-                for r in pf.recs.iter() {
-                    items.push((r.clone(), proj_cwd.clone(), root_sid.clone()));
-                }
+        let mut items = vec![];
+        let agy_cwds = store.tool_external_cwds("antigravity").unwrap_or_default();
+        for (conv_id, pf) in parsed_agy {
+            if pf.recs.is_empty() {
+                continue;
             }
+            let root_sid = resolve_root_conv(&conv_id, &child_to_parent);
+            if let Some(min_ts) = pf.recs.iter().map(|r| r.ts).min() {
+                agy_log_first_ts
+                    .entry(conv_id.clone())
+                    .and_modify(|t| *t = (*t).min(min_ts))
+                    .or_insert(min_ts);
+                agy_log_first_ts
+                    .entry(root_sid.clone())
+                    .and_modify(|t| *t = (*t).min(min_ts))
+                    .or_insert(min_ts);
+            }
+            if !pf.recs.iter().any(|r| r.ts >= since_ms) {
+                continue;
+            }
+            let raw_cwd = agy_cwds
+                .get(&conv_id)
+                .or_else(|| agy_cwds.get(&root_sid))
+                .map(String::as_str)
+                .unwrap_or("");
+            let proj_cwd = resolve_project_cwd(raw_cwd, &wt_map);
+            for r in pf.recs.iter() {
+                items.push((r.clone(), proj_cwd.clone(), root_sid.clone()));
+            }
+        }
+        if !agy_log_first_ts.is_empty() {
+            from_logs.push("antigravity");
             collect_tool_records(
                 "antigravity",
                 items,
@@ -1107,8 +1119,9 @@ fn usage_with_sources_and_agy(
     }
 
     // Yi Console's own records: for tools whose logs already include tokens and credits, take only cost (Claude);
-    // for Antigravity, skip rows whose external conversation ID already came from transcript logs, and keep
-    // older rows without local transcript tokens; take everything for Kiro / Cursor.
+    // for Antigravity, skip rows starting within transcript log coverage and retain earlier rows without local
+    // transcript tokens; take everything for Kiro / Cursor.
+    const AGY_LOG_COVER_SKEW_MS: i64 = 60_000;
     let mut non_log_rows: HashMap<String, u64> = HashMap::new();
     for row in store.usage_rows_range(since_ms, until_ms)? {
         let proj_cwd = resolve_project_cwd(&row.cwd, &wt_map);
@@ -1117,7 +1130,10 @@ fn usage_with_sources_and_agy(
             .map_or(true, |want| !proj_cwd.is_empty() && cwd_key(&proj_cwd) == *want);
 
         let covered_by_logs = if row.tool == "antigravity" {
-            !row.external_id.is_empty() && agy_log_conv_ids.contains(&row.external_id)
+            !row.external_id.is_empty()
+                && agy_log_first_ts
+                    .get(&row.external_id)
+                    .is_some_and(|&first_ts| row.ts >= first_ts.saturating_sub(AGY_LOG_COVER_SKEW_MS))
         } else {
             from_logs.contains(&row.tool.as_str())
         };
@@ -1143,7 +1159,12 @@ fn usage_with_sources_and_agy(
             &row.model,
             &row.usage,
         );
-        active_sessions.insert((row.tool.clone(), row.session_id.clone()));
+        let active_sid = if row.tool == "antigravity" && !row.external_id.is_empty() {
+            row.external_id.clone()
+        } else {
+            row.session_id.clone()
+        };
+        active_sessions.insert((row.tool.clone(), active_sid));
         *non_log_rows.entry(row.session_id).or_default() += 1;
     }
 
@@ -1813,6 +1834,88 @@ mod tests {
         assert_eq!(v["modelUnits"]["qoder"]["custom-byok"].as_str(), Some("tokens"));
         assert!((v["models"]["qoder"]["Sonus"].as_f64().unwrap() - 0.45).abs() < 1e-6);
         assert_eq!(v["models"]["qoder"]["custom-byok"].as_f64(), Some(400.0));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_partial_transcript_retains_earlier_db_usage_and_cross_day_subagent_keeps_cwd() {
+        let root = test_dir("agy-partial-crossday");
+        let brain = root.join("brain");
+
+        // 1. Conversation has DB usage on Day 1 and transcript tokens starting Day 2
+        let conv_split = brain.join("conv-split").join(".system_generated").join("logs");
+        std::fs::create_dir_all(&conv_split).unwrap();
+        let split_lines = r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-11T10:00:00Z","model":"gemini-4","input_tokens":80,"output_tokens":20,"cache_read_tokens":200}"#;
+        std::fs::write(conv_split.join("transcript.jsonl"), format!("{split_lines}\n")).unwrap();
+
+        // 2. Parent modified Day 1 spawned subagent whose transcript ran Day 2
+        let p_logs = brain.join("conv-old-parent").join(".system_generated").join("logs");
+        let c_logs = brain.join("conv-day2-sub").join(".system_generated").join("logs");
+        std::fs::create_dir_all(&p_logs).unwrap();
+        std::fs::create_dir_all(&c_logs).unwrap();
+        let p_file = p_logs.join("transcript.jsonl");
+        let p_lines = [
+            r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-10T09:00:00Z","model":"gemini-4","input_tokens":10,"output_tokens":5}"#,
+            r#"{"step_index":1,"type":"GENERIC","status":"DONE","created_at":"2026-11-10T09:00:05Z","content":"Created the following subagent:\n{\"conversationId\":\"conv-day2-sub\"}"}"#,
+        ].join("\n");
+        std::fs::write(&p_file, format!("{p_lines}\n")).unwrap();
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_millis(parse_iso("2026-11-10T09:00:10Z").unwrap() as u64);
+        std::fs::OpenOptions::new().write(true).open(&p_file).unwrap().set_modified(old_mtime).unwrap();
+        std::fs::write(
+            c_logs.join("transcript.jsonl"),
+            r#"{"step_index":0,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-11T12:00:00Z","model":"gemini-4","input_tokens":40,"output_tokens":10}"#,
+        ).unwrap();
+
+        let store = Store::open_memory().unwrap();
+        let mut s_split = session_info("yi-split", ToolKind::Antigravity, "/repo/split", Some("gemini-4"), None);
+        s_split.external_id = Some("conv-split".into());
+        store.save_session(&s_split).unwrap();
+        let day1_ts = parse_iso("2026-11-10T11:00:00Z").unwrap();
+        let day2_db_ts = parse_iso("2026-11-11T10:00:05Z").unwrap();
+        store.log_usage("yi-split", "antigravity", day1_ts, &Usage { input_tokens: 30, output_tokens: 15, ..Default::default() }, "/repo/split", "gemini-4", "conv-split").unwrap();
+        store.log_usage("yi-split", "antigravity", day2_db_ts, &Usage { input_tokens: 80, output_tokens: 20, cache_read_tokens: 200, ..Default::default() }, "/repo/split", "gemini-4", "conv-split").unwrap();
+
+        let mut s_old_p = session_info("yi-old-p", ToolKind::Antigravity, "/repo/alpha", Some("gemini-4"), None);
+        s_old_p.external_id = Some("conv-old-parent".into());
+        store.save_session(&s_old_p).unwrap();
+
+        let now = parse_iso("2026-11-12T00:00:00Z").unwrap();
+
+        // Day 1 query on /repo/split preserves pre-transcript DB usage
+        let q_day1 = UsageQuery {
+            from: Some("2026-11-10".into()),
+            to: Some("2026-11-10".into()),
+            cwd: Some("/repo/split".into()),
+            ..Default::default()
+        };
+        let v_day1 = usage_with_sources_and_agy(&store, &q_day1, now, &[], Some(&brain)).unwrap();
+        assert_eq!(v_day1["totals"]["antigravity"]["inputTokens"].as_u64(), Some(30));
+        assert_eq!(v_day1["totals"]["antigravity"]["outputTokens"].as_u64(), Some(15));
+
+        // All-time query on /repo/split combines Day 1 DB row + Day 2 transcript (no Day 2 DB double-count) as 1 session
+        let q_split_all = UsageQuery {
+            cwd: Some("/repo/split".into()),
+            all: true,
+            ..Default::default()
+        };
+        let v_split_all = usage_with_sources_and_agy(&store, &q_split_all, now, &[], Some(&brain)).unwrap();
+        assert_eq!(v_split_all["totals"]["antigravity"]["inputTokens"].as_u64(), Some(110));
+        assert_eq!(v_split_all["totals"]["antigravity"]["outputTokens"].as_u64(), Some(35));
+        assert_eq!(v_split_all["totals"]["antigravity"]["cacheReadTokens"].as_u64(), Some(200));
+        assert_eq!(v_split_all["summary"]["sessions"].as_u64(), Some(1));
+
+        // Day 2 query on /repo/alpha still resolves older parent's cwd for today's subagent
+        let q_day2_alpha = UsageQuery {
+            from: Some("2026-11-11".into()),
+            to: Some("2026-11-11".into()),
+            cwd: Some("/repo/alpha".into()),
+            ..Default::default()
+        };
+        let v_day2_alpha = usage_with_sources_and_agy(&store, &q_day2_alpha, now, &[], Some(&brain)).unwrap();
+        assert_eq!(v_day2_alpha["totals"]["antigravity"]["inputTokens"].as_u64(), Some(40));
+        assert_eq!(v_day2_alpha["totals"]["antigravity"]["outputTokens"].as_u64(), Some(10));
+        assert_eq!(v_day2_alpha["summary"]["sessions"].as_u64(), Some(1));
 
         let _ = std::fs::remove_dir_all(&root);
     }

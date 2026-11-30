@@ -1193,6 +1193,35 @@ pub(super) struct AgyPendingPromptFlush {
     pub(super) pre_turn_steps: usize,
     pub(super) reply: String,
     pub(super) finished_at: tokio::time::Instant,
+    pub(super) needs_usage: bool,
+    pub(super) emitted_usage_steps: HashSet<usize>,
+}
+
+pub(super) fn flush_agy_pending_usage(
+    pf: &mut AgyPendingPromptFlush,
+    steps: &[Value],
+    end: usize,
+) -> Option<Usage> {
+    if !pf.needs_usage {
+        return None;
+    }
+    let mut sum = Usage::default();
+    let mut any = false;
+    for (idx, step) in steps
+        .iter()
+        .enumerate()
+        .take(end.min(steps.len()))
+        .skip(pf.pre_turn_steps)
+    {
+        if !pf.emitted_usage_steps.contains(&idx) {
+            if let Some(u) = agy_step_usage(step) {
+                pf.emitted_usage_steps.insert(idx);
+                sum.add(&u);
+                any = true;
+            }
+        }
+    }
+    any.then_some(sum)
 }
 
 pub(super) fn find_agy_prompt_reply(steps: &[Value], pre_prompt: usize, reply: &str) -> Option<usize> {
@@ -1243,6 +1272,8 @@ pub(super) fn record_agy_prompt_end(st: &mut State, steps: &[Value]) {
                 pre_turn_steps: st.agy.pre_turn_steps,
                 reply: reply_trimmed.to_string(),
                 finished_at: tokio::time::Instant::now(),
+                needs_usage: false,
+                emitted_usage_steps: HashSet::new(),
             });
         }
     } else {
@@ -1252,6 +1283,8 @@ pub(super) fn record_agy_prompt_end(st: &mut State, steps: &[Value]) {
                 pre_turn_steps: st.agy.pre_turn_steps,
                 reply: String::new(),
                 finished_at: tokio::time::Instant::now(),
+                needs_usage: false,
+                emitted_usage_steps: HashSet::new(),
             });
         } else {
             st.agy.pending_flush = None;
@@ -1260,30 +1293,43 @@ pub(super) fn record_agy_prompt_end(st: &mut State, steps: &[Value]) {
     st.agy.last_streamed_steps = st.agy.wake_from;
 }
 
+fn finish_prompt_flush(
+    pending: &mut Option<AgyPendingPromptFlush>,
+    steps: &[Value],
+    wake_from: &mut usize,
+    last_streamed: Option<&mut usize>,
+    usage_end: usize,
+    commit_idx: Option<usize>,
+) -> (bool, Option<Usage>) {
+    let late = pending
+        .as_mut()
+        .and_then(|pf| flush_agy_pending_usage(pf, steps, usage_end));
+    if let Some(idx) = commit_idx {
+        *wake_from = (*wake_from).max(idx);
+        if let Some(ls) = last_streamed {
+            *ls = (*ls).max(idx);
+        }
+    }
+    *pending = None;
+    (false, late)
+}
+
 /// Reconcile a finished prompt whose transcript steps flushed after `session/prompt` returned.
-/// Returns `true` while still waiting for the prompt's own steps to finish flushing so idle/watch
-/// polling does not treat them as a detached wakeup and replay them.
+/// Returns `(still_waiting, late_usage)` where `still_waiting` stays `true` while awaiting the
+/// prompt's own steps so idle/watch polling does not treat them as a detached wakeup.
 pub(super) fn reconcile_agy_prompt_flush(
     pending: &mut Option<AgyPendingPromptFlush>,
     steps: &[Value],
     wake_from: &mut usize,
-    mut last_streamed: Option<&mut usize>,
-) -> bool {
+    last_streamed: Option<&mut usize>,
+) -> (bool, Option<Usage>) {
     let Some(pf) = pending.as_ref().cloned() else {
-        return false;
-    };
-    let mut commit = |idx: usize| {
-        *wake_from = (*wake_from).max(idx);
-        if let Some(ls) = last_streamed.as_deref_mut() {
-            *ls = (*ls).max(idx);
-        }
-        *pending = None;
-        false
+        return (false, None);
     };
 
     if !pf.reply.is_empty() {
         if let Some(boundary) = find_agy_prompt_reply(steps, pf.pre_turn_steps, &pf.reply) {
-            return commit(boundary);
+            return finish_prompt_flush(pending, steps, wake_from, last_streamed, boundary, Some(boundary));
         }
         if let Some((u_idx, _)) = steps
             .iter()
@@ -1304,7 +1350,8 @@ pub(super) fn reconcile_agy_prompt_flush(
                 .skip(u_idx + 1)
                 .find(|(_, s)| is_agy_final_reply(s))
             {
-                return commit(f_idx + 1);
+                let boundary = f_idx + 1;
+                return finish_prompt_flush(pending, steps, wake_from, last_streamed, boundary, Some(boundary));
             }
         }
     } else if let Some((u_idx, _)) = steps
@@ -1319,7 +1366,7 @@ pub(super) fn reconcile_agy_prompt_flush(
             .skip(u_idx + 1)
             .find(|(_, s)| is_agy_wakeup(s))
         {
-            return commit(w_idx);
+            return finish_prompt_flush(pending, steps, wake_from, last_streamed, w_idx, Some(w_idx));
         }
         if steps.len() > u_idx + 1
             && steps[u_idx..].iter().all(agy_step_settled)
@@ -1328,15 +1375,16 @@ pub(super) fn reconcile_agy_prompt_flush(
                     && s["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
             })
         {
-            return commit(steps.len());
+            let boundary = steps.len();
+            return finish_prompt_flush(pending, steps, wake_from, last_streamed, boundary, Some(boundary));
         }
     }
 
     if pf.finished_at.elapsed() >= AGY_PROMPT_FLUSH_GRACE {
-        *pending = None;
-        return false;
+        let usage_end = (*wake_from).min(steps.len());
+        return finish_prompt_flush(pending, steps, wake_from, last_streamed, usage_end, None);
     }
-    true
+    (true, None)
 }
 
 /// Newer agy sends parent updates outside session/prompt too. Use them to start or keep
@@ -3412,12 +3460,16 @@ pub(super) fn poll_agy_idle_transcript_with_change(
         return None;
     }
     let steps = st.agy.parent_transcript.steps.clone();
-    if reconcile_agy_prompt_flush(
+    let (waiting, late_usage) = reconcile_agy_prompt_flush(
         &mut st.agy.pending_flush,
         &steps,
         &mut st.agy.wake_from,
         Some(&mut st.agy.last_streamed_steps),
-    ) {
+    );
+    if let Some(usage) = late_usage {
+        em.event(EventBody::Usage { usage });
+    }
+    if waiting {
         return None;
     }
     let tail = steps.get(st.agy.wake_from..)?;
@@ -3508,8 +3560,11 @@ pub(super) fn step_agy_watch_inner(
         watch.parent.refresh(&watch.brain_dir, &watch.parent_sid)
     };
     let mut flushed_until = watch.prompt_flushed_until;
-    let waiting_prompt_flush =
+    let (waiting_prompt_flush, late_usage) =
         reconcile_agy_prompt_flush(&mut watch.pending_flush, &parent_steps, &mut watch.wake_from, Some(&mut flushed_until));
+    if let Some(usage) = late_usage {
+        watch.out.push(EventBody::Usage { usage });
+    }
     watch.prompt_flushed_until = watch.prompt_flushed_until.max(flushed_until);
     watch.next_parent_emit_step = watch.next_parent_emit_step.max(watch.wake_from);
     let idle_for = || {

@@ -20,8 +20,8 @@ use crate::hub::Emitter;
 use crate::util::now_ms;
 use antigravity::{
     agy_brain_dir, agy_last_step_tokens, antigravity_mode, carry_agy_watch,
-    count_agy_transcript_steps, drop_agy_watch, extract_agy_history, next_effort,
-    poll_agy_idle_transcript_with_change, poll_agy_prompt_bg_loaded, poll_agy_watch,
+    count_agy_transcript_steps, drop_agy_watch, extract_agy_history, flush_agy_pending_usage,
+    next_effort, poll_agy_idle_transcript_with_change, poll_agy_prompt_bg_loaded, poll_agy_watch,
     poll_agy_watch_with_cache, reset_effort_to_default, run_agy_refresh, snapshot_agy_refresh,
     stop_agy_subagent, AgyCompact, AgyRefreshBatch, AgyRefreshKind, AgyReplayAction,
     AgyReplayGuard, AgyState, AgyWatch,
@@ -81,6 +81,8 @@ pub(super) struct CodebuddyState {
     pub(super) seen_usage: HashMap<String, Usage>,
     pub(super) usage_seeded: bool,
     pub(super) turn_credits: f64,
+    /// ACP credits emitted early while waiting for CodeBuddy's JSONL log to flush matching records
+    pub(super) acp_credited_advance: f64,
 }
 
 /// Per-process ACP adapter state, with tool-specific fields isolated into per-tool sub-structs.
@@ -609,7 +611,11 @@ fn prompt_with_brain_dir(st: &mut State, em: &Emitter, p: &Prompt, brain_dir: Op
     st.agy.pre_turn_steps = pre_steps.len();
     st.agy.prompt_discover_step = st.agy.pre_turn_steps;
     st.agy.wake_from = st.agy.pre_turn_steps;
-    st.agy.pending_flush = None;
+    if let Some(mut pf) = st.agy.pending_flush.take() {
+        if let Some(usage) = flush_agy_pending_usage(&mut pf, &pre_steps, pre_steps.len()) {
+            em.event(EventBody::Usage { usage });
+        }
+    }
     st.agy.replay = if st.agy.enabled {
         let history = if st.agy.last_streamed_steps < pre_steps.len() {
             extract_agy_history(&pre_steps[st.agy.last_streamed_steps..])

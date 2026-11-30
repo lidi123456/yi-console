@@ -3855,4 +3855,190 @@ mod model_config_tests {
         assert_eq!((uc.input_tokens, uc.cache_read_tokens, uc.output_tokens), (1500, 500, 80));
         assert!((uc.credits - 2.0).abs() < 1e-6);
     }
+
+    #[test]
+    fn codebuddy_reconciles_delayed_jsonl_and_acp_credits() {
+        let cb_dir = tempfile::tempdir().unwrap();
+        let cb_proj = cb_dir.path().join("p1");
+        std::fs::create_dir_all(&cb_proj).unwrap();
+        let cb_file = cb_proj.join("cb-delay.jsonl");
+
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut cb_spec = agy_test_spec();
+        cb_spec.tool = ToolKind::Codebuddy;
+        let mut st = State {
+            codebuddy: CodebuddyState {
+                projects_dir: Some(cb_dir.path().to_path_buf()),
+                usage_seeded: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        st.pending.insert(1, Pending::Session);
+        handle(&mut st, &cb_spec, &json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"cb-delay"}}), &em).unwrap();
+
+        // Case A: Turn 1 has JSONL tokens only (credit=0) while ACP usage_update reports 2.0 credits -> keep both tokens and 2.0 credits
+        let cb1_tok = r#"{"type":"message","role":"assistant","cwd":"/repo/cb","sessionId":"cb-delay","timestamp":1793350000000,"providerData":{"messageId":"msg-1","requestModelId":"glm-5.3","rawUsage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_cache_hit_tokens":400,"credit":0.0}}}"#;
+        std::fs::write(&cb_file, format!("{cb1_tok}\n")).unwrap();
+        handle(&mut st, &cb_spec, &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cb-delay","update":{"sessionUpdate":"usage_update","used":1000,"size":10000,"cost":{"amount":2.0,"currency":"credits"}}}}), &em).unwrap();
+        st.pending.insert(2, Pending::Prompt);
+        handle(&mut st, &cb_spec, &json!({"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        let u1 = hub.info("s").unwrap().usage;
+        assert_eq!((u1.input_tokens, u1.cache_read_tokens, u1.output_tokens), (600, 400, 50));
+        assert!((u1.credits - 2.0).abs() < 1e-6);
+
+        // Case B: Turn 2 gets delayed credit-usage record for Turn 1 (2.0) + Turn 2's own record (1.5) while ACP sends 1.5 -> total 3.5, no double-count
+        let cb1_cred = r#"{"type":"credit-usage","timestamp":1793350001000,"providerData":{"conversationRequestId":"cr-1","stageId":"st-1","credit":2.0}}"#;
+        let cb2 = r#"{"type":"message","role":"assistant","cwd":"/repo/cb","sessionId":"cb-delay","timestamp":1793350005000,"providerData":{"messageId":"msg-2","requestModelId":"glm-5.3","rawUsage":{"prompt_tokens":500,"completion_tokens":20,"prompt_cache_hit_tokens":100,"credit":1.5}}}"#;
+        std::fs::write(&cb_file, format!("{cb1_tok}\n{cb1_cred}\n{cb2}\n")).unwrap();
+        handle(&mut st, &cb_spec, &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cb-delay","update":{"sessionUpdate":"usage_update","used":1500,"size":10000,"cost":{"amount":1.5,"currency":"credits"}}}}), &em).unwrap();
+        st.pending.insert(3, Pending::Prompt);
+        handle(&mut st, &cb_spec, &json!({"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        let u2 = hub.info("s").unwrap().usage;
+        assert_eq!((u2.input_tokens, u2.cache_read_tokens, u2.output_tokens), (1000, 500, 70));
+        assert!((u2.credits - 3.5).abs() < 1e-6);
+
+        // Case C: Turn 3 has unreadable/missing JSONL (use a missing sessionId) while ACP sends 1.25 -> emits 1.25 advance, reconciled later
+        let mut st2 = State {
+            session_id: Some("cb-missing".into()),
+            codebuddy: CodebuddyState {
+                projects_dir: Some(cb_dir.path().to_path_buf()),
+                usage_seeded: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        handle(&mut st2, &cb_spec, &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cb-missing","update":{"sessionUpdate":"usage_update","used":500,"size":10000,"cost":{"amount":1.25,"currency":"credits"}}}}), &em2).unwrap();
+        st2.pending.insert(1, Pending::Prompt);
+        handle(&mut st2, &cb_spec, &json!({"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}), &em2).unwrap();
+        assert!((hub2.info("s").unwrap().usage.credits - 1.25).abs() < 1e-6);
+        let delayed_file = cb_proj.join("cb-missing.jsonl");
+        let m1 = r#"{"type":"message","role":"assistant","cwd":"/repo/cb","sessionId":"cb-missing","timestamp":1793350010000,"providerData":{"messageId":"msg-a","requestModelId":"glm-5.3","rawUsage":{"prompt_tokens":300,"completion_tokens":10,"credit":1.25}}}"#;
+        let m2 = r#"{"type":"message","role":"assistant","cwd":"/repo/cb","sessionId":"cb-missing","timestamp":1793350020000,"providerData":{"messageId":"msg-b","requestModelId":"glm-5.3","rawUsage":{"prompt_tokens":200,"completion_tokens":15,"credit":0.75}}}"#;
+        std::fs::write(&delayed_file, format!("{m1}\n{m2}\n")).unwrap();
+        handle(&mut st2, &cb_spec, &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cb-missing","update":{"sessionUpdate":"usage_update","used":700,"size":10000,"cost":{"amount":0.75,"currency":"credits"}}}}), &em2).unwrap();
+        st2.pending.insert(2, Pending::Prompt);
+        handle(&mut st2, &cb_spec, &json!({"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}), &em2).unwrap();
+        let uf = hub2.info("s").unwrap().usage;
+        assert_eq!((uf.input_tokens, uf.output_tokens), (500, 25));
+        assert!((uf.credits - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn antigravity_late_flushed_prompt_usage_settles_across_idle_watch_and_next_prompt() {
+        // 1. Prompt ends before PLANNER_RESPONSE flushes -> idle transcript poll emits usage once without duplicate
+        let root = tempfile::tempdir().unwrap();
+        let pid1 = "p-late-idle";
+        write_agy_steps(
+            root.path(),
+            pid1,
+            &[json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"hi"})],
+        );
+        let (hub1, em1, _rx1) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st1 = State {
+            session_id: Some(pid1.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        st1.agy.last_reply = "Delayed answer.".into();
+        st1.agy.parent_transcript.refresh(root.path(), pid1);
+        let steps1 = st1.agy.parent_transcript.steps.clone();
+        record_agy_prompt_end(&mut st1, &steps1);
+        let pf = st1.agy.pending_flush.as_mut().unwrap();
+        pf.needs_usage = true;
+
+        write_agy_steps(
+            root.path(),
+            pid1,
+            &[
+                json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"hi"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":400,"cache_read_tokens":1000,"output_tokens":50,"content":"Delayed answer."}),
+            ],
+        );
+        assert!(poll_agy_idle_transcript(&mut st1, &spec, &em1, || root.path().to_path_buf()).is_none());
+        let u1 = hub1.info("s").unwrap().usage;
+        assert_eq!((u1.input_tokens, u1.cache_read_tokens, u1.output_tokens), (400, 1000, 50));
+        assert!(st1.agy.pending_flush.is_none());
+        // Repeat poll does not duplicate usage
+        assert!(poll_agy_idle_transcript(&mut st1, &spec, &em1, || root.path().to_path_buf()).is_none());
+        let u1_after = hub1.info("s").unwrap().usage;
+        assert_eq!((u1_after.input_tokens, u1_after.cache_read_tokens, u1_after.output_tokens), (400, 1000, 50));
+
+        // 2. Prompt ends before PLANNER_RESPONSE flushes while AgyWatch runs -> watch reconciles and emits usage once
+        let pid2 = "p-late-watch";
+        let pre_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":100,"cache_read_tokens":200,"output_tokens":20,"tool_calls":[{"name":"invoke_subagent"}]}),
+        ];
+        write_agy_steps(root.path(), pid2, &pre_steps);
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let mut st2 = State {
+            session_id: Some(pid2.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        st2.agy.last_reply = "Watch prompt reply.".into();
+        st2.agy.parent_transcript.refresh(root.path(), pid2);
+        let steps2 = st2.agy.parent_transcript.steps.clone();
+        record_agy_prompt_end(&mut st2, &steps2);
+        // Simulate step[1] already emitted at Prompt settle, leaving step[2] for late reconciliation
+        em2.event(EventBody::Usage { usage: agy_step_usage(&pre_steps[1]).unwrap() });
+        if let Some(pf2) = st2.agy.pending_flush.as_mut() {
+            pf2.needs_usage = true;
+            pf2.emitted_usage_steps.insert(1);
+        }
+        let mut watch = AgyWatch::new(
+            pid2.into(),
+            root.path().to_path_buf(),
+            st2.agy.pre_turn_steps,
+            st2.agy.wake_from,
+            Some("end_turn".into()),
+            HashMap::new(),
+            HashMap::new(),
+            true,
+        )
+        .with_pending_flush(st2.agy.pending_flush.take())
+        .with_parent_transcript(st2.agy.parent_transcript.clone());
+        watch.detached = true;
+        st2.agy.watch = Some(watch);
+
+        let mut post_steps = pre_steps.clone();
+        post_steps.push(json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":300,"cache_read_tokens":600,"output_tokens":40,"content":"Watch prompt reply."}));
+        write_agy_steps(root.path(), pid2, &post_steps);
+        let _ = poll_agy_watch(&mut st2, &spec, &em2);
+        let u2 = hub2.info("s").unwrap().usage;
+        assert_eq!((u2.input_tokens, u2.cache_read_tokens, u2.output_tokens), (400, 800, 60));
+
+        // 3. Next prompt sent before idle poll still settles late-flushed usage
+        let pid3 = "p-late-next";
+        write_agy_steps(
+            root.path(),
+            pid3,
+            &[json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"first"})],
+        );
+        let (hub3, em3, _rx3) = crate::hub::test_emitter();
+        let mut st3 = State {
+            session_id: Some(pid3.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        st3.agy.last_reply = "First late answer.".into();
+        st3.agy.parent_transcript.refresh(root.path(), pid3);
+        let steps3 = st3.agy.parent_transcript.steps.clone();
+        record_agy_prompt_end(&mut st3, &steps3);
+        st3.agy.pending_flush.as_mut().unwrap().needs_usage = true;
+        write_agy_steps(
+            root.path(),
+            pid3,
+            &[
+                json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"first"}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":250,"cache_read_tokens":500,"output_tokens":30,"content":"First late answer."}),
+            ],
+        );
+        let _ = prompt_with_brain_dir(&mut st3, &em3, &Prompt { text: "second".into(), images: vec![] }, Some(root.path()));
+        let u3 = hub3.info("s").unwrap().usage;
+        assert_eq!((u3.input_tokens, u3.cache_read_tokens, u3.output_tokens), (250, 500, 30));
+    }
 }

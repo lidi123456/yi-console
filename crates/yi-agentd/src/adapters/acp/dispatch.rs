@@ -317,6 +317,7 @@ fn handle_result(
                 } else if spec.tool == ToolKind::Codebuddy {
                     st.codebuddy.usage_seeded = true;
                     st.codebuddy.turn_credits = 0.0;
+                    st.codebuddy.acp_credited_advance = 0.0;
                 }
             } else if matches!(kind, Pending::Load | Pending::Resume) {
                 if spec.tool == ToolKind::Qoder {
@@ -488,11 +489,13 @@ fn handle_result(
                 } else if r["usage"].is_null() {
                     if let Some(steps) = steps_ref.as_deref() {
                         let end = st.agy.wake_from.min(steps.len());
+                        let mut emitted = std::collections::HashSet::new();
                         if st.agy.pre_turn_steps < end {
                             let mut sum = Usage::default();
                             let mut any = false;
-                            for step in &steps[st.agy.pre_turn_steps..end] {
+                            for (idx, step) in steps.iter().enumerate().take(end).skip(st.agy.pre_turn_steps) {
                                 if let Some(u) = agy_step_usage(step) {
+                                    emitted.insert(idx);
                                     sum.add(&u);
                                     any = true;
                                 }
@@ -500,6 +503,10 @@ fn handle_result(
                             if any {
                                 em.event(EventBody::Usage { usage: sum });
                             }
+                        }
+                        if let Some(pf) = st.agy.pending_flush.as_mut() {
+                            pf.needs_usage = true;
+                            pf.emitted_usage_steps = emitted;
                         }
                     }
                 }

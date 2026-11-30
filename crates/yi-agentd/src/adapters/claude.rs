@@ -178,6 +178,14 @@ struct PendingPerm {
 }
 
 #[derive(Default)]
+enum ModelUsageTrack {
+    #[default]
+    Fresh,
+    Synced((u64, u64, u64, u64)),
+    Gapped,
+}
+
+#[derive(Default)]
 struct State {
     /// Compacting: Claude resends status=compacting about every 30 s while compacting; only record the first
     compacting: bool,
@@ -188,7 +196,7 @@ struct State {
     perms: HashMap<String, PendingPerm>,
     last_cost: f64,
     /// Cumulative token totals from `modelUsage` when Claude reports cumulative per-model stats
-    last_model_usage: Option<(u64, u64, u64, u64)>,
+    model_usage: ModelUsageTrack,
     req_n: u64,
     /// The user clicked interrupt: this turn's error_during_execution isn't shown as an error
     interrupting: bool,
@@ -626,24 +634,29 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
             let u_out = u["output_tokens"].as_u64().unwrap_or(0);
             let u_cr = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
             let u_cw = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+            let prev_track = std::mem::replace(&mut st.model_usage, ModelUsageTrack::Gapped);
             let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
                 match sum_model_usage(&v["modelUsage"]) {
-                    Some((mi, mo, mcr, mcw, _mcost)) if st.last_model_usage.is_none() => {
-                        st.last_model_usage = Some((mi, mo, mcr, mcw));
+                    Some((mi, mo, mcr, mcw, _mcost)) if matches!(prev_track, ModelUsageTrack::Fresh) => {
+                        st.model_usage = ModelUsageTrack::Synced((mi, mo, mcr, mcw));
                         (mi, mo, mcr, mcw)
                     }
-                    Some((mi, mo, mcr, mcw, mcost)) if cost > 0.0 && mcost > 0.0 => {
+                    Some((mi, mo, mcr, mcw, mcost))
+                        if cost > 0.0 && mcost > 0.0 && (total - cost).abs() > 1e-9 =>
+                    {
                         let is_cumulative = (mcost - total).abs() < (mcost - cost).abs();
                         if is_cumulative {
-                            let prev_m = st.last_model_usage.replace((mi, mo, mcr, mcw));
-                            match prev_m {
-                                Some(p) if mi >= p.0 && mo >= p.1 && mcr >= p.2 && mcw >= p.3 => {
+                            st.model_usage = ModelUsageTrack::Synced((mi, mo, mcr, mcw));
+                            match prev_track {
+                                ModelUsageTrack::Synced(p)
+                                    if mi >= p.0 && mo >= p.1 && mcr >= p.2 && mcw >= p.3 =>
+                                {
                                     (mi - p.0, mo - p.1, mcr - p.2, mcw - p.3)
                                 }
                                 _ => (u_in, u_out, u_cr, u_cw),
                             }
                         } else {
-                            st.last_model_usage = Some((mi, mo, mcr, mcw));
+                            st.model_usage = ModelUsageTrack::Synced((mi, mo, mcr, mcw));
                             (mi, mo, mcr, mcw)
                         }
                     }
@@ -1217,6 +1230,85 @@ mod tests {
         let u2 = hub2.info("s").unwrap().usage;
         assert_eq!((u2.input_tokens, u2.output_tokens, u2.cache_read_tokens), (180, 45, 40));
         assert!((u2.cost_usd - 0.9).abs() < 1e-6);
+    }
+
+    #[test]
+    fn result_rebuilds_cumulative_baseline_after_gap() {
+        // Turn 1 cumulative (100) -> Turn 2 missing modelUsage (usage 50) -> Turn 3 cumulative (180, usage 30) -> Turn 4 cumulative (220)
+        let (hub1, em1, _rx1) = crate::hub::test_emitter();
+        let mut st1 = State::default();
+        handle(
+            &mut st1,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.2,
+                "usage": {"input_tokens": 100, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "modelUsage": {"claude-opus": {"inputTokens": 100, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "costUSD": 0.2}}
+            }),
+            &em1,
+        );
+        handle(
+            &mut st1,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.3,
+                "usage": {"input_tokens": 50, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+            }),
+            &em1,
+        );
+        assert_eq!(hub1.info("s").unwrap().usage.input_tokens, 150);
+        handle(
+            &mut st1,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.4,
+                "usage": {"input_tokens": 30, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "modelUsage": {"claude-opus": {"inputTokens": 180, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "costUSD": 0.4}}
+            }),
+            &em1,
+        );
+        assert_eq!(hub1.info("s").unwrap().usage.input_tokens, 180);
+        handle(
+            &mut st1,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.5,
+                "usage": {"input_tokens": 20, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "modelUsage": {"claude-opus": {"inputTokens": 220, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "costUSD": 0.5}}
+            }),
+            &em1,
+        );
+        assert_eq!(hub1.info("s").unwrap().usage.input_tokens, 220);
+
+        // Turn 1 missing modelUsage (50) -> Turn 2 cumulative (130, usage 80) = 130 total
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let mut st2 = State::default();
+        handle(
+            &mut st2,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.1,
+                "usage": {"input_tokens": 50, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+            }),
+            &em2,
+        );
+        handle(
+            &mut st2,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.3,
+                "usage": {"input_tokens": 80, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "modelUsage": {"claude-opus": {"inputTokens": 130, "outputTokens": 0, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "costUSD": 0.3}}
+            }),
+            &em2,
+        );
+        assert_eq!(hub2.info("s").unwrap().usage.input_tokens, 130);
     }
 }
 
