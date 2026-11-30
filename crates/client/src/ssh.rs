@@ -109,6 +109,8 @@ fn config() -> Arc<client::Config> {
     })
 }
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
 pub async fn connect(
     t: &SshTarget,
     jump: Option<&SshTarget>,
@@ -124,17 +126,21 @@ pub async fn connect(
     let (handle, jump_sess) = match jump {
         Some(j) => {
             let js = Box::pin(connect(j, None, known.clone())).await?;
-            let ch = js
-                .handle
-                .channel_open_direct_tcpip(t.host.clone(), t.port as u32, "127.0.0.1", 0)
-                .await
-                .map_err(|e| anyhow!("跳板机无法连到 {}:{}: {e}", t.host, t.port))?;
-            let r = client::connect_stream(config(), ch.into_stream(), handler).await;
+            let r = tokio::time::timeout(CONNECT_TIMEOUT, async {
+                let ch = js
+                    .handle
+                    .channel_open_direct_tcpip(t.host.clone(), t.port as u32, "127.0.0.1", 0)
+                    .await
+                    .map_err(|e| anyhow!("跳板机无法连到 {}:{}: {e}", t.host, t.port))?;
+                Ok::<_, anyhow::Error>(client::connect_stream(config(), ch.into_stream(), handler).await)
+            })
+            .await
+            .map_err(|_| anyhow!("经跳板机连接 {}:{} 超时", t.host, t.port))??;
             (r, Some(Box::new(js)))
         }
         None => {
             // In auto mode public addresses go through the proxy (CONNECT tunnel); internal addresses connect directly
-            let r = tokio::time::timeout(Duration::from_secs(20), async {
+            let r = tokio::time::timeout(CONNECT_TIMEOUT, async {
                 match yi_link::proxy::proxy_for_host(&t.host, true) {
                     Some(p) => {
                         // Corporate proxies often only allow 443; fall back to a direct connection if the tunnel can't be established
@@ -174,7 +180,9 @@ pub async fn connect(
             return Err(anyhow!("SSH 连接失败: {e}"));
         }
     };
-    authenticate(&mut handle, t).await?;
+    tokio::time::timeout(CONNECT_TIMEOUT, authenticate(&mut handle, t))
+        .await
+        .map_err(|_| anyhow!("SSH 认证 {}:{} 超时", t.host, t.port))??;
     Ok(SshSession {
         handle,
         _jump: jump_sess,
@@ -385,10 +393,14 @@ pub struct ExecOutput {
 
 impl SshSession {
     pub async fn exec(&self, cmd: &str) -> Result<ExecOutput> {
-        let mut ch = self.handle.channel_open_session().await?;
-        ch.exec(true, cmd).await?;
-        let (mut out, mut err, mut code) = (vec![], vec![], None);
-        let fut = async {
+        self.exec_timeout(cmd, Duration::from_secs(120)).await
+    }
+
+    pub async fn exec_timeout(&self, cmd: &str, timeout: Duration) -> Result<ExecOutput> {
+        tokio::time::timeout(timeout, async {
+            let mut ch = self.handle.channel_open_session().await?;
+            ch.exec(true, cmd).await?;
+            let (mut out, mut err, mut code) = (vec![], vec![], None);
             while let Some(msg) = ch.wait().await {
                 match msg {
                     ChannelMsg::Data { data } => out.extend_from_slice(&data),
@@ -397,15 +409,14 @@ impl SshSession {
                     _ => {}
                 }
             }
-        };
-        tokio::time::timeout(Duration::from_secs(120), fut)
-            .await
-            .map_err(|_| anyhow!("远程命令超时: {cmd}"))?;
-        Ok(ExecOutput {
-            code,
-            stdout: String::from_utf8_lossy(&out).to_string(),
-            stderr: String::from_utf8_lossy(&err).to_string(),
+            Ok::<_, anyhow::Error>(ExecOutput {
+                code,
+                stdout: String::from_utf8_lossy(&out).to_string(),
+                stderr: String::from_utf8_lossy(&err).to_string(),
+            })
         })
+        .await
+        .map_err(|_| anyhow!("远程命令超时: {cmd}"))?
     }
 
     /// exec a long-running command and return its stdin/stdout byte stream
@@ -413,8 +424,13 @@ impl SshSession {
         &self,
         cmd: &str,
     ) -> Result<russh::ChannelStream<client::Msg>> {
-        let ch = self.handle.channel_open_session().await?;
-        ch.exec(true, cmd).await?;
+        let ch = tokio::time::timeout(CONNECT_TIMEOUT, async {
+            let ch = self.handle.channel_open_session().await?;
+            ch.exec(true, cmd).await?;
+            Ok::<_, russh::Error>(ch)
+        })
+        .await
+        .map_err(|_| anyhow!("启动远程命令超时"))??;
         Ok(ch.into_stream())
     }
 
@@ -429,9 +445,13 @@ impl SshSession {
     }
 
     pub async fn sftp(&self) -> Result<russh_sftp::client::SftpSession> {
-        let ch = self.handle.channel_open_session().await?;
-        ch.request_subsystem(true, "sftp").await?;
-        Ok(russh_sftp::client::SftpSession::new(ch.into_stream()).await?)
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let ch = self.handle.channel_open_session().await?;
+            ch.request_subsystem(true, "sftp").await?;
+            Ok::<_, anyhow::Error>(russh_sftp::client::SftpSession::new(ch.into_stream()).await?)
+        })
+        .await
+        .map_err(|_| anyhow!("打开 SFTP 会话超时"))?
     }
 
     pub fn is_closed(&self) -> bool {

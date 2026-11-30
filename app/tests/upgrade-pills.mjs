@@ -154,6 +154,231 @@ try {
     await page.locator('.titlebar .tb-pill-x').click();
     assert.equal(await page.locator('.titlebar .tb-pill-split').count(), 0);
 
+    // 1b. SSH upgrade fails -> error modal with Close/Retry -> Close unlocks UI
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.setTheme('light');
+      window.__UPGRADE_TEST__.setLang('zh');
+      window.__UPGRADE_TEST__.setUpgrades({});
+      window.__UPGRADE_TEST__.clearHubCalls();
+      window.__UPGRADE_TEST__.setHubUpgradeBehavior('fail-with-event');
+      return window.__UPGRADE_TEST__.triggerHostUpgrade('gpu-01');
+    });
+    const upgModal = page.locator('.upgrade-modal');
+    await upgModal.waitFor({ state: 'visible' });
+    assert.match(await upgModal.innerText(), /gpu-dev-01/);
+    assert.match(await upgModal.innerText(), /升级失败：SSH 连接失败/);
+    await upgModal.getByRole('button', { name: '关闭' }).waitFor({ state: 'visible' });
+    await upgModal.getByRole('button', { name: '重试' }).waitFor({ state: 'visible' });
+    const blockedWhileModal = await page.evaluate(({ x, y }) => {
+      const el = document.elementFromPoint(x, y);
+      return Boolean(el?.closest('[data-testid="send-btn"]'));
+    }, { x: sendBox.x + sendBox.width / 2, y: sendBox.y + sendBox.height / 2 });
+    assert.equal(blockedWhileModal, false, 'Upgrade modal should block underlying UI while open');
+    await saveShot(page, 'e2e-06-ssh-upgrade-error.png');
+
+    await upgModal.getByRole('button', { name: '关闭' }).click();
+    assert.equal(await upgModal.count(), 0);
+    const unlockedAfterClose = await page.evaluate(({ x, y }) => {
+      const el = document.elementFromPoint(x, y);
+      return Boolean(el?.closest('[data-testid="send-btn"]'));
+    }, { x: sendBox.x + sendBox.width / 2, y: sendBox.y + sendBox.height / 2 });
+    assert.equal(unlockedAfterClose, true, 'Closing failed SSH upgrade must unlock UI');
+
+    // 1c. Background during uploading -> title-bar pill & popover -> immediate SSH reconnect failure -> Close
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.setHubUpgradeBehavior('hold');
+      void window.__UPGRADE_TEST__.triggerHostUpgrade('gpu-01');
+    });
+    await upgModal.waitFor({ state: 'visible' });
+    await upgModal.getByRole('button', { name: '取消' }).waitFor({ state: 'visible' });
+    await upgModal.getByRole('button', { name: '后台运行' }).waitFor({ state: 'visible' });
+    await saveShot(page, 'e2e-07-ssh-upgrade-uploading-actions.png');
+
+    await upgModal.getByRole('button', { name: '后台运行' }).click();
+    assert.equal(await upgModal.count(), 0);
+    const unlockedInBg = await page.evaluate(({ x, y }) => {
+      const el = document.elementFromPoint(x, y);
+      return Boolean(el?.closest('[data-testid="send-btn"]'));
+    }, { x: sendBox.x + sendBox.width / 2, y: sendBox.y + sendBox.height / 2 });
+    assert.equal(unlockedInBg, true, 'Running upgrade in background must keep UI usable');
+
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.emitHubEvent({
+        type: 'upgrade',
+        hostId: 'gpu-01',
+        phase: 'uploading',
+        message: '正在上传新版 yi-agentd（2.0 / 4.0 MB）',
+        progress: 0.5,
+      });
+    });
+    const activePill = page.locator('.titlebar .tb-status .tb-pill');
+    await activePill.waitFor({ state: 'visible' });
+    assert.match(await activePill.innerText(), /gpu-dev-01 · 50%/);
+
+    await activePill.click();
+    const bgPop = page.locator('.tb-daemon-pop');
+    await bgPop.waitFor({ state: 'visible' });
+    await saveShot(page, 'e2e-08-background-upgrade-popover.png');
+
+    await bgPop.getByRole('button', { name: '查看' }).click();
+    await upgModal.waitFor({ state: 'visible' });
+    await upgModal.getByRole('button', { name: '后台运行' }).click();
+    assert.equal(await upgModal.count(), 0);
+
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.emitHubEvent({
+        type: 'upgrade',
+        hostId: 'gpu-01',
+        phase: 'error',
+        message: '升级后重连失败：SSH 连接失败: Connection refused',
+        progress: null,
+      });
+      window.__UPGRADE_TEST__.resolveHeldUpgrade();
+    });
+    const bgErrPill = page.locator('.titlebar .tb-pill-err');
+    await bgErrPill.waitFor({ state: 'visible' });
+    assert.match(await bgErrPill.innerText(), /gpu-dev-01 · 升级失败/);
+    await bgErrPill.click();
+    await bgPop.waitFor({ state: 'visible' });
+    assert.match(await bgPop.innerText(), /升级后重连失败/);
+    await saveShot(page, 'e2e-09-background-upgrade-error-popover.png');
+    await bgPop.getByRole('button', { name: '关闭' }).click();
+    assert.equal(await page.locator('.titlebar .tb-pill-wrap').count(), 0);
+
+    // 1d. Cancel during uploading invokes hosts.cancelUpgrade and clears modal
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.clearHubCalls();
+      window.__UPGRADE_TEST__.setHubUpgradeBehavior('hold');
+      void window.__UPGRADE_TEST__.triggerHostUpgrade('gpu-01');
+    });
+    await upgModal.waitFor({ state: 'visible' });
+    await upgModal.getByRole('button', { name: '取消' }).click();
+    assert.equal(await upgModal.count(), 0);
+    await page.waitForFunction(() =>
+      window.__UPGRADE_TEST__.hubCalls.some((c) => c.method === 'hosts.cancelUpgrade' && c.params?.id === 'gpu-01'),
+    );
+
+    // 1e. English translation & Escape dismisses error modal; fallback error when RPC rejects without event
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.setLang('en');
+      window.__UPGRADE_TEST__.setUpgrades({
+        'gpu-01': { phase: 'error', message: '升级后重连失败：认证失败（用户 root，方式 key）' },
+      });
+    });
+    await upgModal.waitFor({ state: 'visible' });
+    assert.match(await upgModal.innerText(), /Reconnect failed after upgrade: Authentication failed \(user root, method key\)/);
+    await page.keyboard.press('Escape');
+    assert.equal(await upgModal.count(), 0);
+
+    await page.evaluate(async () => {
+      window.__UPGRADE_TEST__.setUpgrades({
+        'gpu-01': { phase: 'uploading', message: '正在检测远程平台…', progress: 0 },
+      });
+      window.__UPGRADE_TEST__.setHubUpgradeBehavior('fail-without-event');
+      await window.__UPGRADE_TEST__.triggerHostUpgrade('gpu-01');
+    });
+    await upgModal.waitFor({ state: 'visible' });
+    await upgModal.getByRole('button', { name: 'Close' }).waitFor({ state: 'visible' });
+    assert.match(await upgModal.innerText(), /Connection closed/);
+    await upgModal.getByRole('button', { name: 'Close' }).click();
+    assert.equal(await upgModal.count(), 0);
+
+    // 1f. Monotonic event seq & hosts.list snapshot watermark
+    await page.evaluate(async () => {
+      window.__UPGRADE_TEST__.setLang('zh');
+      window.__UPGRADE_TEST__.setUpgrades({});
+      // Live uploading(10) -> cancelled(11) -> late uploading(10) must stay cancelled
+      window.__UPGRADE_TEST__.emitHubEvent({
+        type: 'upgrade',
+        hostId: 'gpu-01',
+        phase: 'uploading',
+        message: '正在检测远程平台…',
+        progress: 0,
+        seq: 10,
+      });
+      window.__UPGRADE_TEST__.emitHubEvent({
+        type: 'upgrade',
+        hostId: 'gpu-01',
+        phase: 'cancelled',
+        message: '',
+        progress: null,
+        seq: 11,
+      });
+      window.__UPGRADE_TEST__.emitHubEvent({
+        type: 'upgrade',
+        hostId: 'gpu-01',
+        phase: 'uploading',
+        message: '正在上传新版 yi-agentd（1.0 / 4.0 MB）',
+        progress: 0.25,
+        seq: 10,
+      });
+    });
+    assert.equal(await upgModal.count(), 0, 'Out-of-order stale seq event must not reopen modal');
+
+    await page.evaluate(async () => {
+      // Stale hosts.list snapshot (seq 10) after cancelled(11) must not resurrect modal
+      window.__UPGRADE_TEST__.setMockHostsListResponse({
+        upgrades: {
+          'gpu-01': { phase: 'uploading', message: '正在检测远程平台…', progress: 0, seq: 10 },
+        },
+        upgradeSeq: 10,
+      });
+      await window.__UPGRADE_TEST__.refreshHosts();
+    });
+    assert.equal(await upgModal.count(), 0, 'Stale hosts.list snapshot must not resurrect cancelled modal');
+
+    await page.evaluate(async () => {
+      // Newer live event (seq 12) must not be wiped by an older snapshot (upgradeSeq 11)
+      window.__UPGRADE_TEST__.emitHubEvent({
+        type: 'upgrade',
+        hostId: 'gpu-01',
+        phase: 'uploading',
+        message: '正在上传新版 yi-agentd（1.0 / 4.0 MB）',
+        progress: 0.25,
+        seq: 12,
+      });
+      window.__UPGRADE_TEST__.setMockHostsListResponse({
+        upgrades: {},
+        upgradeSeq: 11,
+      });
+      await window.__UPGRADE_TEST__.refreshHosts();
+    });
+    await upgModal.waitFor({ state: 'visible' });
+    await page.evaluate(() => window.__UPGRADE_TEST__.setUpgrades({}));
+    assert.equal(await upgModal.count(), 0);
+
+    // 1g. Multi-host pill counts per actual phase
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.setUpgrades({
+        local: { phase: 'waiting', message: '有 1 个会话正在进行，结束后自动升级 yi-agentd' },
+        'gpu-01': { phase: 'error', message: '升级失败：SSH 连接失败', background: true },
+      });
+    });
+    const mixedErrPill = page.locator('.titlebar .tb-pill-err');
+    await mixedErrPill.waitFor({ state: 'visible' });
+    assert.match(await mixedErrPill.innerText(), /gpu-dev-01 · 升级失败/);
+
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.setUpgrades({
+        local: { phase: 'waiting', message: '有 1 个会话正在进行，结束后自动升级 yi-agentd' },
+        'gpu-01': { phase: 'uploading', message: '正在上传新版 yi-agentd（2.0 / 4.0 MB）', progress: 0.5, background: true },
+      });
+    });
+    const mixedActivePill = page.locator('.titlebar .tb-status .tb-pill');
+    await mixedActivePill.waitFor({ state: 'visible' });
+    assert.match(await mixedActivePill.innerText(), /gpu-dev-01 · 50%/);
+
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.setUpgrades({
+        local: { phase: 'waiting', message: '有 1 个会话正在进行，结束后自动升级 yi-agentd' },
+        'gpu-01': { phase: 'error', message: '升级失败：SSH 连接失败', background: true },
+        'gpu-02': { phase: 'error', message: '升级失败：SSH 连接失败', background: true },
+      });
+    });
+    await mixedErrPill.waitFor({ state: 'visible' });
+    assert.match(await mixedErrPill.innerText(), /2 台主机升级失败/);
+    await page.evaluate(() => window.__UPGRADE_TEST__.setUpgrades({}));
+
     assert.deepEqual(errors, [], `Desktop page errors: ${errors.join('; ')}`);
     await ctx.close();
 
@@ -194,6 +419,24 @@ try {
     const handled = await mpage.evaluate(() => window.__UPGRADE_TEST__.back());
     assert.equal(handled, true, 'Android back must close open status popover');
     assert.equal(await mpage.locator('.tb-status-pop').count(), 0);
+
+    // Mobile Android back backgrounds an active upgrade modal cleanly without overflowing 390px bar
+    await mpage.evaluate(() => {
+      window.__UPGRADE_TEST__.setUpgrades({
+        'gpu-01': { phase: 'uploading', message: '正在上传新版 yi-agentd（1.5 / 3.0 MB）', progress: 0.5 },
+      });
+    });
+    const mModal = mpage.locator('.upgrade-modal');
+    await mModal.waitFor({ state: 'visible' });
+    const bgHandled = await mpage.evaluate(() => window.__UPGRADE_TEST__.back());
+    assert.equal(bgHandled, true, 'Android back must collapse active upgrade modal to background');
+    assert.equal(await mModal.count(), 0);
+    const mActivePill = mpage.locator('.mobile-bar .tb-status button.tb-pill');
+    await mActivePill.waitFor({ state: 'visible' });
+    const mActiveBox = await mActivePill.boundingBox();
+    assert.ok(mActiveBox.x + mActiveBox.width <= 390, `Mobile active upgrade pill overflows viewport: ${JSON.stringify(mActiveBox)}`);
+    await saveShot(mpage, 'e2e-10-mobile-background-pill.png');
+    await mpage.evaluate(() => window.__UPGRADE_TEST__.setUpgrades({}));
 
     assert.deepEqual(merrors, [], `Mobile page errors: ${merrors.join('; ')}`);
     await mctx.close();

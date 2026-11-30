@@ -2,6 +2,9 @@
   "upgradingYiAgentd": "正在升级 yi-agentd",
   "close": "关闭",
   "retry": "重试",
+  "cancel": "取消",
+  "runInBackground": "后台运行",
+  "showProgress": "查看",
   "temporarilyUnavailableDuringUpgradeIt": "升级期间暂时无法使用，完成后会自动重新连接，会话都会保留。",
   "text": "：",
   "upgradeNow": "立即升级",
@@ -9,6 +12,17 @@
   "pillMultiWaiting_other": "{{count}} 台主机待升级",
   "pillWaitingShort": "待升级",
   "pillMultiWaitingShort": "{{count}} 待升级",
+  "pillHostUpgrading": "{{name}} · 升级中",
+  "pillHostUpgradingPct": "{{name}} · {{p}}%",
+  "pillMultiUpgrading_other": "{{count}} 台主机升级中",
+  "pillUpgradingShort": "升级中",
+  "pillUpgradingPctShort": "升级 {{p}}%",
+  "pillMultiUpgradingShort": "{{count}} 升级中",
+  "pillHostError": "{{name}} · 升级失败",
+  "pillMultiError_other": "{{count}} 台主机升级失败",
+  "pillErrorShort": "升级失败",
+  "pillMultiErrorShort": "{{count}} 失败",
   "waitingPopoverTitle": "yi-agentd 等待升级",
-  "waitingPopoverHint": "会话结束后自动升级"
+  "waitingPopoverHint": "会话结束后自动升级",
+  "popoverTitle": "yi-agentd 升级状态"
 }

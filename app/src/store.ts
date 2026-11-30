@@ -86,6 +86,8 @@ export interface Upgrade {
   phase: 'waiting' | 'uploading' | 'restarting' | 'done' | 'error';
   message: string;
   progress?: number | null;
+  /** Collapsed from UpgradeOverlay into the title-bar status pill */
+  background?: boolean;
 }
 
 export interface State {
@@ -495,6 +497,7 @@ function evictHost(hostId: string) {
   clearReviewPaneStateForHost(hostId);
   snippetCache.delete(hostId);
   dropRemoteHost(hostId);
+  upgradeHostSeq.delete(hostId);
   setState((s) => {
     const sessions = { ...s.sessions };
     const deploy = { ...s.deploy };
@@ -511,13 +514,55 @@ function evictHost(hostId: string) {
 
 export async function refreshHosts() {
   const prevIds = state.hosts.map((h) => h.config.id);
-  const r = await hubCall<{ hosts: HostEntry[]; localSupported: boolean }>('hosts.list');
+  const r = await hubCall<{
+    hosts: HostEntry[];
+    localSupported: boolean;
+    upgrades?: Record<string, { phase: Upgrade['phase']; message: string; progress?: number | null; seq?: number }>;
+    upgradeSeq?: number;
+  }>('hosts.list');
   const hosts = r.hosts.map((h) => ({ ...h, status: h.status ?? { status: 'disconnected' as const } }));
   const nextIds = new Set(hosts.map((h) => h.config.id));
   for (const id of prevIds) {
     if (!nextIds.has(id)) evictHost(id);
   }
-  setState({ hosts, hostsLoaded: true, localSupported: r.localSupported });
+  const snapSeq = typeof r.upgradeSeq === 'number' ? r.upgradeSeq : undefined;
+  setState((s) => {
+    const patch: Partial<State> = { hosts, hostsLoaded: true, localSupported: r.localSupported };
+    if (r.upgrades && typeof r.upgrades === 'object') {
+      const upgrades: Record<string, Upgrade> = {};
+      for (const [id, cur] of Object.entries(s.upgrades)) {
+        if (!nextIds.has(id)) continue;
+        const curHostSeq = upgradeHostSeq.get(id) ?? 0;
+        if (cur.phase === 'error' || (snapSeq !== undefined && curHostSeq > snapSeq)) {
+          upgrades[id] = cur;
+        }
+      }
+      for (const [id, active] of Object.entries(r.upgrades)) {
+        if (!nextIds.has(id)) continue;
+        const prev = s.upgrades[id];
+        if (typeof active.seq === 'number') {
+          const curHostSeq = upgradeHostSeq.get(id) ?? 0;
+          if (active.seq < curHostSeq) continue;
+          if (active.seq === curHostSeq && !prev) continue;
+          upgradeHostSeq.set(id, active.seq);
+        }
+        const background =
+          active.phase === 'waiting'
+            ? false
+            : prev && prev.phase !== 'waiting'
+              ? Boolean(prev.background)
+              : false;
+        upgrades[id] = {
+          phase: active.phase,
+          message: active.message,
+          progress: active.progress,
+          background,
+        };
+      }
+      patch.upgrades = upgrades;
+    }
+    return patch;
+  });
   for (const h of hosts) if (h.status.status === 'connected') {
     refreshSessions(h.config.id);
     reportLang(h.config.id);
@@ -1045,6 +1090,68 @@ function show(view: View) {
 
 // ---------- Event entry point ----------
 
+let upgradeEvSeq = 0;
+const upgradeHostSeq = new Map<string, number>();
+
+export function dismissHostUpgrade(hostId: string) {
+  setState((s) => {
+    if (!(hostId in s.upgrades)) return {};
+    const upgrades = { ...s.upgrades };
+    delete upgrades[hostId];
+    return { upgrades };
+  });
+}
+
+export function backgroundHostUpgrade(hostId: string) {
+  setState((s) => {
+    const cur = s.upgrades[hostId];
+    if (!cur || cur.phase === 'waiting') return {};
+    return { upgrades: { ...s.upgrades, [hostId]: { ...cur, background: true } } };
+  });
+}
+
+export function foregroundHostUpgrade(hostId: string) {
+  setState((s) => {
+    const cur = s.upgrades[hostId];
+    if (!cur || cur.phase === 'waiting') return {};
+    return { upgrades: { ...s.upgrades, [hostId]: { ...cur, background: false } } };
+  });
+}
+
+export async function cancelHostUpgrade(hostId: string) {
+  dismissHostUpgrade(hostId);
+  await hubCall('hosts.cancelUpgrade', { id: hostId }).catch(() => {});
+}
+
+export async function triggerHostUpgrade(hostId: string) {
+  foregroundHostUpgrade(hostId);
+  const beforeSeq = upgradeEvSeq;
+  try {
+    await hubCall('hosts.upgrade', { id: hostId });
+  } catch (e) {
+    let hasVisibleErrorModal = false;
+    const fallbackMsg = errText(e);
+    setState((s) => {
+      const cur = s.upgrades[hostId];
+      if (!cur) return {};
+      const shouldFallback =
+        cur.phase === 'uploading' || cur.phase === 'restarting' || (cur.phase === 'error' && upgradeEvSeq === beforeSeq);
+      if (shouldFallback) {
+        hasVisibleErrorModal = !cur.background;
+        return {
+          upgrades: {
+            ...s.upgrades,
+            [hostId]: { phase: 'error', message: fallbackMsg, progress: null, background: cur.background },
+          },
+        };
+      }
+      if (cur.phase === 'error' && !cur.background) hasVisibleErrorModal = true;
+      return {};
+    });
+    if (!hasVisibleErrorModal) errorToast(e);
+  }
+}
+
 export function startEventLoop() {
   onLangChange(() => {
     for (const h of state.hosts) if (h.status.status === 'connected') reportLang(h.config.id);
@@ -1080,16 +1187,36 @@ export function startEventLoop() {
         refreshHosts().catch(() => {});
         break;
       case 'upgrade': {
-        const { hostId, phase, message, progress } = ev;
+        const { hostId, phase, message, progress, seq } = ev;
+        if (typeof seq === 'number') {
+          const last = upgradeHostSeq.get(hostId) ?? 0;
+          if (seq <= last) break;
+          upgradeHostSeq.set(hostId, seq);
+        }
+        upgradeEvSeq++;
+        let notifyBgError = false;
         setState((s) => {
           const upgrades = { ...s.upgrades };
-          if (phase === 'done') delete upgrades[hostId];
-          else upgrades[hostId] = { phase, message, progress };
+          const prev = upgrades[hostId];
+          if (phase === 'done' || phase === 'cancelled') {
+            delete upgrades[hostId];
+          } else {
+            const background =
+              phase === 'waiting'
+                ? false
+                : prev && prev.phase !== 'waiting'
+                  ? Boolean(prev.background)
+                  : false;
+            if (phase === 'error' && background) notifyBgError = true;
+            upgrades[hostId] = { phase, message, progress, background };
+          }
           return { upgrades };
         });
         if (phase === 'done') {
           const name = state.hosts.find((h) => h.config.id === hostId)?.config.name ?? hostId;
           toast(t('yiAgentdOnHasBeen', { name }));
+        } else if (notifyBgError) {
+          toast(trErr(message), 'error');
         }
         break;
       }

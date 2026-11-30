@@ -565,6 +565,18 @@ button.tb-pill-err:hover {
   margin-top: 2px;
   line-height: 1.4;
 }
+.tb-host-msg.error-text {
+  color: var(--err);
+}
+.tb-host-bar {
+  margin-top: 6px;
+}
+.tb-host-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) .tb-pill {

@@ -1,6 +1,6 @@
 import QRCode from 'qrcode';
 import { useEffect, useRef, useState } from 'react';
-import { errorToast, navigate, refreshHosts, toast, useStore, type HostEntry } from '../store';
+import { errorToast, navigate, refreshHosts, toast, triggerHostUpgrade, useStore, type HostEntry } from '../store';
 import { hubCall, rpc } from '../transport';
 import type { HostConfig, SshTarget } from '../types';
 import { readClipboard, writeClipboard } from '../clipboard';
@@ -825,7 +825,7 @@ function HostCard({ h, onEdit }: { h: HostEntry; onEdit: () => void }) {
           {h.config.kind === 'relay' || h.config.kind === 'proxy' ? (
             <span className="muted">{tx('updateYiConsoleOnThe')}</span>
           ) : (
-            <button className="btn small" disabled={!!busy} onClick={() => run('upgrade', () => hubCall('hosts.upgrade', { id }))}>
+            <button className="btn small" disabled={!!busy} onClick={() => run('upgrade', () => triggerHostUpgrade(id))}>
               {h.config.kind === 'local' ? tx('restartDaemon') : tx('upgradeYiAgentd')}
             </button>
           )}

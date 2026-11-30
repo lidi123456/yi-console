@@ -3,7 +3,47 @@
 use crate::ssh::SshSession;
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+
+const DETECT_TIMEOUT: Duration = Duration::from_secs(20);
+const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
+const UNIX_ATOMIC_REPLACE_CMD: &str = r#"mv -f "$HOME/.yi-console/bin/yi-agentd.new" "$HOME/.yi-console/bin/yi-agentd""#;
+const WIN_ROLLBACK_CMD: &str = r#"if exist "%USERPROFILE%\.yi-console\bin\yi-agentd.exe" (echo YI_TARGET_OK) else (if exist "%USERPROFILE%\.yi-console\bin\yi-agentd.exe.old" move /Y "%USERPROFILE%\.yi-console\bin\yi-agentd.exe.old" "%USERPROFILE%\.yi-console\bin\yi-agentd.exe" >nul && echo YI_RESTORED)"#;
+
+pub struct StagedUpload {
+    sftp: Option<russh_sftp::client::SftpSession>,
+    platform: Platform,
+    tmp_path: String,
+    target_path: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WinRollback {
+    TargetOk,
+    Restored,
+    Failed,
+}
+
+fn classify_win_rollback(stdout: &str) -> WinRollback {
+    if stdout.contains("YI_TARGET_OK") {
+        WinRollback::TargetOk
+    } else if stdout.contains("YI_RESTORED") {
+        WinRollback::Restored
+    } else {
+        WinRollback::Failed
+    }
+}
+
+async fn sftp_timeout<T, E: std::fmt::Display>(
+    op: &'static str,
+    fut: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    tokio::time::timeout(SFTP_OP_TIMEOUT, fut)
+        .await
+        .map_err(|_| anyhow!("{op}超时"))?
+        .map_err(|e| anyhow!("{op}失败: {e}"))
+}
 
 #[derive(Debug, Clone)]
 pub struct Platform {
@@ -47,7 +87,10 @@ fn norm_arch(a: &str) -> String {
 
 pub async fn detect(s: &SshSession) -> Result<Platform> {
     let out = s
-        .exec(r#"uname -sm; test -x "$HOME/.yi-console/bin/yi-agentd" && echo YI_AGENTD_OK"#)
+        .exec_timeout(
+            r#"uname -sm; test -x "$HOME/.yi-console/bin/yi-agentd" && echo YI_AGENTD_OK"#,
+            DETECT_TIMEOUT,
+        )
         .await?;
     let first = out.stdout.lines().next().unwrap_or("").trim().to_string();
     let mut parts = first.split_whitespace();
@@ -61,7 +104,10 @@ pub async fn detect(s: &SshSession) -> Result<Platform> {
     }
     // The default shell of Windows OpenSSH is cmd
     let out = s
-        .exec(r#"echo WIN %PROCESSOR_ARCHITECTURE% & if exist "%USERPROFILE%\.yi-console\bin\yi-agentd.exe" echo YI_AGENTD_OK"#)
+        .exec_timeout(
+            r#"echo WIN %PROCESSOR_ARCHITECTURE% & if exist "%USERPROFILE%\.yi-console\bin\yi-agentd.exe" echo YI_AGENTD_OK"#,
+            DETECT_TIMEOUT,
+        )
         .await?;
     if out.stdout.contains("WIN ") {
         let arch = out
@@ -95,43 +141,113 @@ pub fn local_binary(dir: Option<&Path>, os: &str, arch: &str) -> Option<PathBuf>
     cands.into_iter().find(|p| p.is_file())
 }
 
-/// Upload (or upgrade) yi-agentd. Writes a temp file and renames it, so a running old process is unaffected.
-pub async fn upload(s: &SshSession, p: &Platform, local: &Path, progress: impl Fn(u64, u64)) -> Result<()> {
+/// Upload the new yi-agentd to a `.new` temp path without touching the active binary yet.
+pub async fn stage_upload(
+    s: &SshSession,
+    p: &Platform,
+    local: &Path,
+    progress: impl Fn(u64, u64),
+) -> Result<StagedUpload> {
     let data = tokio::fs::read(local).await?;
     let sftp = s.sftp().await?;
     for d in [".yi-console", ".yi-console/bin"] {
-        if !sftp.try_exists(d).await.unwrap_or(false) {
-            sftp.create_dir(d).await.map_err(|e| anyhow!("创建 {d} 失败: {e}"))?;
+        let exists = tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.try_exists(d))
+            .await
+            .map_err(|_| anyhow!("检查目录 {d} 超时"))?
+            .unwrap_or(false);
+        if !exists {
+            sftp_timeout("创建远程目录", sftp.create_dir(d)).await?;
         }
     }
-    let target = p.rel_path();
+    let target = p.rel_path().to_string();
     let tmp = format!("{target}.new");
     {
-        let mut f = sftp.create(&tmp).await.map_err(|e| anyhow!("上传失败: {e}"))?;
+        let mut f = sftp_timeout("上传", sftp.create(&tmp)).await?;
         let total = data.len() as u64;
         let mut sent = 0u64;
         for chunk in data.chunks(256 * 1024) {
-            f.write_all(chunk).await?;
+            sftp_timeout("上传数据", f.write_all(chunk)).await?;
             sent += chunk.len() as u64;
             progress(sent, total);
         }
-        f.flush().await?;
-        f.shutdown().await?;
+        sftp_timeout("刷新上传文件", f.flush()).await?;
+        sftp_timeout("关闭上传文件", f.shutdown()).await?;
     }
     if !p.is_windows() {
         let mut attrs = russh_sftp::protocol::FileAttributes::empty();
         attrs.permissions = Some(0o755);
-        sftp.set_metadata(&tmp, attrs).await?;
+        sftp_timeout("设置文件权限", sftp.set_metadata(&tmp, attrs)).await?;
+        let _ = tokio::time::timeout(Duration::from_secs(5), sftp.close()).await;
     }
-    if sftp.try_exists(target).await.unwrap_or(false) {
+    Ok(StagedUpload {
+        sftp: if p.is_windows() { Some(sftp) } else { None },
+        platform: p.clone(),
+        tmp_path: tmp,
+        target_path: target,
+    })
+}
+
+/// Atomically swap the staged `.new` binary into place (or on Windows, move `.old` aside and roll back if the second rename fails).
+pub async fn commit_upload(s: &SshSession, mut staged: StagedUpload) -> Result<()> {
+    if !staged.platform.is_windows() {
+        let out = s.exec_timeout(UNIX_ATOMIC_REPLACE_CMD, DETECT_TIMEOUT).await?;
+        if out.code != Some(0) {
+            bail!("替换目标文件失败: {}{}", out.stdout, out.stderr);
+        }
+        return Ok(());
+    }
+    let sftp = match staged.sftp.take() {
+        Some(sftp) => sftp,
+        None => s.sftp().await?,
+    };
+    let target = &staged.target_path;
+    let tmp = &staged.tmp_path;
+    let old = format!("{target}.old");
+    let target_exists = tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.try_exists(target))
+        .await
+        .map_err(|_| anyhow!("检查目标文件超时"))?
+        .unwrap_or(false);
+    let mut moved_old = false;
+    if target_exists {
         // Windows can't overwrite a running exe, but can rename it
-        let old = format!("{target}.old");
-        let _ = sftp.remove_file(&old).await;
-        sftp.rename(target, &old).await?;
+        let _ = tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.remove_file(&old)).await;
+        sftp_timeout("备份旧文件", sftp.rename(target, &old)).await?;
+        moved_old = true;
     }
-    sftp.rename(&tmp, target).await?;
-    let _ = sftp.close().await;
+    if let Err(err) = sftp_timeout("替换目标文件", sftp.rename(tmp, target)).await {
+        if moved_old {
+            if let Ok(Ok(true)) = tokio::time::timeout(Duration::from_secs(10), sftp.try_exists(target)).await {
+                let _ = tokio::time::timeout(Duration::from_secs(5), sftp.close()).await;
+                return Ok(());
+            }
+            let sftp_restored = matches!(
+                tokio::time::timeout(Duration::from_secs(15), sftp.rename(&old, target)).await,
+                Ok(Ok(()))
+            );
+            let _ = tokio::time::timeout(Duration::from_secs(5), sftp.close()).await;
+            if sftp_restored {
+                return Err(err);
+            }
+            if let Ok(out) = s.exec_timeout(WIN_ROLLBACK_CMD, DETECT_TIMEOUT).await {
+                match classify_win_rollback(&out.stdout) {
+                    WinRollback::TargetOk => return Ok(()),
+                    WinRollback::Restored => return Err(err),
+                    WinRollback::Failed => {}
+                }
+            }
+            return Err(anyhow!("{err:#}；恢复旧版 yi-agentd.exe 失败，请检查远端目录"));
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), sftp.close()).await;
+        return Err(err);
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(5), sftp.close()).await;
     Ok(())
+}
+
+/// Upload (or upgrade) yi-agentd. Writes a temp file and swaps it into place.
+pub async fn upload(s: &SshSession, p: &Platform, local: &Path, progress: impl Fn(u64, u64)) -> Result<()> {
+    let staged = stage_upload(s, p, local, progress).await?;
+    commit_upload(s, staged).await
 }
 
 pub async fn install_service(s: &SshSession, p: &Platform) -> Result<String> {
@@ -140,4 +256,23 @@ pub async fn install_service(s: &SshSession, p: &Platform) -> Result<String> {
         bail!("注册服务失败: {}{}", out.stdout, out.stderr);
     }
     Ok(out.stdout.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_win_rollback, WinRollback, UNIX_ATOMIC_REPLACE_CMD, WIN_ROLLBACK_CMD};
+
+    #[test]
+    fn atomic_replace_and_rollback_commands() {
+        assert!(UNIX_ATOMIC_REPLACE_CMD.contains("mv -f"));
+        assert!(UNIX_ATOMIC_REPLACE_CMD.contains("yi-agentd.new"));
+        assert!(UNIX_ATOMIC_REPLACE_CMD.contains("yi-agentd\""));
+        assert!(WIN_ROLLBACK_CMD.contains("YI_TARGET_OK"));
+        assert!(WIN_ROLLBACK_CMD.contains("YI_RESTORED"));
+        assert!(WIN_ROLLBACK_CMD.contains("yi-agentd.exe.old"));
+
+        assert_eq!(classify_win_rollback("YI_TARGET_OK\r\n"), WinRollback::TargetOk);
+        assert_eq!(classify_win_rollback("YI_RESTORED\r\n"), WinRollback::Restored);
+        assert_eq!(classify_win_rollback(""), WinRollback::Failed);
+    }
 }

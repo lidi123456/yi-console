@@ -23,6 +23,13 @@ let nextCheckResponse: {
 let installBehavior: 'hold' | 'fail' = 'hold';
 let resolveInstall: (() => void) | null = null;
 let rejectInstall: ((err: Error) => void) | null = null;
+let hubUpgradeBehavior: 'ok' | 'fail-with-event' | 'fail-without-event' | 'hold' = 'ok';
+let resolveHubUpgrade: (() => void) | null = null;
+let rejectHubUpgrade: ((err: Error) => void) | null = null;
+let mockHostsListResponse: {
+  upgrades?: Record<string, { phase: string; message: string; progress?: number | null; seq?: number }>;
+  upgradeSeq?: number;
+} = {};
 
 function emitTauriEvent(name: string, payload: unknown) {
   const set = eventHandlers.get(name);
@@ -98,7 +105,73 @@ if (/Android/i.test(navigator.userAgent)) {
       });
     }
     if (cmd === 'hub_call') {
-      hubCalls.push({ method: String(args.cmd ?? ''), params: args.args });
+      const method = String(args.cmd ?? '');
+      const params = (args.args ?? {}) as Record<string, unknown>;
+      const isBgSync =
+        method === 'bots.list' ||
+        (method === 'rpc' &&
+          (params.method === 'settings.uiLang' || params.method === 'session.list' || params.method === 'clients.list'));
+      if (!isBgSync) {
+        hubCalls.push({ method, params });
+      }
+      if (method === 'bots.list') {
+        return { bots: [], clientId: 'test-client' };
+      }
+      if (method === 'rpc' && (params.method === 'session.list' || params.method === 'clients.list')) {
+        return [];
+      }
+      if (method === 'hosts.upgrade') {
+        const hostId = String(params.id ?? '');
+        if (hubUpgradeBehavior === 'fail-with-event') {
+          emitTauriEvent('hub-event', {
+            type: 'upgrade',
+            hostId,
+            phase: 'uploading',
+            message: '正在检测远程平台…',
+            progress: 0,
+          });
+          emitTauriEvent('hub-event', {
+            type: 'upgrade',
+            hostId,
+            phase: 'error',
+            message: '升级失败：SSH 连接失败: Connection refused',
+            progress: null,
+          });
+          throw new Error('SSH 连接失败: Connection refused');
+        }
+        if (hubUpgradeBehavior === 'fail-without-event') {
+          throw new Error('连接已断开');
+        }
+        if (hubUpgradeBehavior === 'hold') {
+          emitTauriEvent('hub-event', {
+            type: 'upgrade',
+            hostId,
+            phase: 'uploading',
+            message: '正在检测远程平台…',
+            progress: 0,
+          });
+          return await new Promise<Record<string, never>>((resolve, reject) => {
+            resolveHubUpgrade = () => resolve({});
+            rejectHubUpgrade = reject;
+          });
+        }
+      }
+      if (method === 'hosts.cancelUpgrade') {
+        resolveHubUpgrade?.();
+        rejectHubUpgrade = null;
+        resolveHubUpgrade = null;
+      }
+      if (method === 'hosts.list') {
+        return {
+          hosts: [
+            { config: { id: 'local', name: '本地主机', kind: 'local' }, status: { status: 'connected' } },
+            { config: { id: 'gpu-01', name: 'gpu-dev-01', kind: 'ssh' }, status: { status: 'connected' } },
+            { config: { id: 'gpu-02', name: 'gpu-dev-02', kind: 'ssh' }, status: { status: 'connected' } },
+          ],
+          localSupported: true,
+          ...mockHostsListResponse,
+        };
+      }
       return {};
     }
     return null;
@@ -106,13 +179,14 @@ if (/Android/i.test(navigator.userAgent)) {
 };
 
 (async () => {
-  const [{ createRoot }, { default: React }, backMod, i18nMod, storeMod, themeMod, updateMod, titleMod, statusMod, upgMod, iconMod] =
+  const [{ createRoot }, { default: React }, backMod, i18nMod, storeMod, transportMod, themeMod, updateMod, titleMod, statusMod, upgMod, iconMod] =
     await Promise.all([
       import('react-dom/client'),
       import('react'),
       import('../src/back'),
       import('../src/i18n'),
       import('../src/store'),
+      import('../src/transport'),
       import('../src/theme'),
       import('../src/update'),
       import('../src/components/TitleBar'),
@@ -123,13 +197,17 @@ if (/Android/i.test(navigator.userAgent)) {
     ]);
 
   const { setLangPref, useLang } = i18nMod;
-  const { setState } = storeMod;
+  const { setState, startEventLoop, triggerHostUpgrade, refreshHosts, getState } = storeMod;
+  const { initTransport } = transportMod;
   const { setTheme } = themeMod;
   const { checkUpdate } = updateMod;
   const { TitleBar } = titleMod;
   const { TitleBarStatus } = statusMod;
   const { UpgradeOverlay } = upgMod;
   const { Icon } = iconMod;
+
+  startEventLoop();
+  await initTransport();
 
   const isMobileViewport = new URLSearchParams(location.search).get('mobile') === '1';
   const { customFrame } = titleMod;
@@ -138,6 +216,7 @@ if (/Android/i.test(navigator.userAgent)) {
     hosts: [
       { config: { id: 'local', name: '本地主机', kind: 'local' }, status: { status: 'connected' } },
       { config: { id: 'gpu-01', name: 'gpu-dev-01', kind: 'ssh' }, status: { status: 'connected' } },
+      { config: { id: 'gpu-02', name: 'gpu-dev-02', kind: 'ssh' }, status: { status: 'connected' } },
     ],
     upgrades: {},
   });
@@ -211,7 +290,7 @@ if (/Android/i.test(navigator.userAgent)) {
     back: backMod.handleBack,
     setTheme,
     setLang: setLangPref,
-    setUpgrades(upgrades: Record<string, { phase: string; message: string; progress?: number }>) {
+    setUpgrades(upgrades: Record<string, { phase: string; message: string; progress?: number; background?: boolean }>) {
       setState({ upgrades: upgrades as never });
     },
     async triggerUpdateAvailable(version = '1.4.2') {
@@ -246,6 +325,40 @@ if (/Android/i.test(navigator.userAgent)) {
     },
     setInstallBehavior(mode: 'hold' | 'fail') {
       installBehavior = mode;
+    },
+    setHubUpgradeBehavior(mode: 'ok' | 'fail-with-event' | 'fail-without-event' | 'hold') {
+      hubUpgradeBehavior = mode;
+    },
+    emitHubEvent(ev: unknown) {
+      emitTauriEvent('hub-event', ev);
+    },
+    triggerHostUpgrade(id: string) {
+      return triggerHostUpgrade(id);
+    },
+    resolveHeldUpgrade() {
+      resolveHubUpgrade?.();
+      resolveHubUpgrade = null;
+      rejectHubUpgrade = null;
+    },
+    rejectHeldUpgrade(msg = 'SSH 连接失败') {
+      rejectHubUpgrade?.(new Error(msg));
+      resolveHubUpgrade = null;
+      rejectHubUpgrade = null;
+    },
+    clearHubCalls() {
+      hubCalls.length = 0;
+    },
+    setMockHostsListResponse(resp: {
+      upgrades?: Record<string, { phase: string; message: string; progress?: number | null; seq?: number }>;
+      upgradeSeq?: number;
+    }) {
+      mockHostsListResponse = resp;
+    },
+    refreshHosts() {
+      return refreshHosts();
+    },
+    getUpgrades() {
+      return getState().upgrades;
     },
   };
 
