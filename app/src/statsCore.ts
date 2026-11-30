@@ -29,6 +29,7 @@ export interface HostStatsData {
   daily: { day: string; tool: string; usage: Usage }[];
   totals: Record<string, Usage>;
   models?: Record<string, Record<string, number>>;
+  modelUnits?: Record<string, Record<string, 'tokens' | 'credits'>>;
   fromLogs?: string[];
   summary?: StatsSummary;
   projects?: StatsProjectRaw[];
@@ -303,7 +304,8 @@ export function mergeHostStats(
 ): MergedStats {
   const byDayTool: Record<string, Record<string, Usage>> = {};
   const totals: Record<string, Usage> = {};
-  const models: Record<string, Record<string, number>> = {};
+  const tokenModelsMap: Record<string, Record<string, number>> = {};
+  const creditModelsMap: Record<string, Record<string, number>> = {};
   const projects: ProjectOption[] = [];
   let fromLogs = false;
   let hasLegacyDaemon = false;
@@ -325,8 +327,13 @@ export function mergeHostStats(
       totals[tool] = addUsage(totals[tool] ?? ZERO_USAGE, u);
     }
     for (const [tool, mMap] of Object.entries(data.models ?? {})) {
-      const dst = (models[tool] ??= {});
+      const tu = data.totals?.[tool];
+      const fallbackCredits = tu ? tokensOf(tu) === 0 && tu.credits > 0 : false;
       for (const [model, val] of Object.entries(mMap)) {
+        if (val <= 0) continue;
+        const unit = data.modelUnits?.[tool]?.[model] ?? (fallbackCredits ? 'credits' : 'tokens');
+        const dstMap = unit === 'credits' ? creditModelsMap : tokenModelsMap;
+        const dst = (dstMap[tool] ??= {});
         dst[model] = (dst[model] ?? 0) + val;
       }
     }
@@ -383,13 +390,14 @@ export function mergeHostStats(
 
   const tokenModels: Omit<ModelRankItem, 'share'>[] = [];
   const creditModels: Omit<ModelRankItem, 'share'>[] = [];
-  for (const [tool, mMap] of Object.entries(models)) {
-    const tu = totals[tool];
-    const isCreditsOnly = tu ? tokensOf(tu) === 0 && tu.credits > 0 : false;
+  for (const [tool, mMap] of Object.entries(tokenModelsMap)) {
     for (const [model, value] of Object.entries(mMap)) {
-      if (value <= 0) continue;
-      if (isCreditsOnly) creditModels.push({ tool, model, value, unit: 'credits' });
-      else tokenModels.push({ tool, model, value, unit: 'tokens' });
+      if (value > 0) tokenModels.push({ tool, model, value, unit: 'tokens' });
+    }
+  }
+  for (const [tool, mMap] of Object.entries(creditModelsMap)) {
+    for (const [model, value] of Object.entries(mMap)) {
+      if (value > 0) creditModels.push({ tool, model, value, unit: 'credits' });
     }
   }
   tokenModels.sort((a, b) => b.value - a.value);

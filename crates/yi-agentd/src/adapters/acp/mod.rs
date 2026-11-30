@@ -11,6 +11,7 @@ mod qoder;
 mod tests;
 
 pub use antigravity::antigravity_models;
+pub(crate) use antigravity::extract_created_subagent_ids as extract_agy_subagent_ids;
 pub(crate) use cursor::config_params;
 pub use cursor::is_compact_command;
 
@@ -32,6 +33,7 @@ use kiro::KiroState;
 use qoder::{qoder_wake_settle, QoderState};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use tokio::sync::mpsc;
 use yi_proto::*;
 
@@ -73,6 +75,14 @@ struct ToolState {
 }
 
 
+#[derive(Default)]
+pub(super) struct CodebuddyState {
+    pub(super) projects_dir: Option<PathBuf>,
+    pub(super) seen_usage: HashMap<String, Usage>,
+    pub(super) usage_seeded: bool,
+    pub(super) turn_credits: f64,
+}
+
 /// Per-process ACP adapter state, with tool-specific fields isolated into per-tool sub-structs.
 #[derive(Default)]
 struct State {
@@ -80,6 +90,7 @@ struct State {
     agy: AgyState,
     cursor: CursorState,
     kiro: KiroState,
+    codebuddy: CodebuddyState,
     /// The computer use notice still has to go out with the next prompt (once per launch)
     desktop_notice: bool,
     /// The same for the AI browser (yi_browser)
@@ -1065,7 +1076,8 @@ fn prompt_usage(u: &Value) -> Option<Usage> {
         cache_write_tokens: n("cachedWriteTokens"),
         ..Default::default()
     };
-    (usage.input_tokens + usage.output_tokens + usage.cache_read_tokens > 0).then_some(usage)
+    (usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens > 0)
+        .then_some(usage)
 }
 
 /// CodeBuddy command results are a "Command / Stdout / Stderr / Exit Code / Signal" text block; keep only the output,

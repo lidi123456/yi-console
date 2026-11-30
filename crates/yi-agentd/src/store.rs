@@ -14,6 +14,7 @@ pub struct UsageRow {
     pub tool: String,
     pub cwd: String,
     pub model: String,
+    pub external_id: String,
     pub usage: Usage,
 }
 
@@ -91,7 +92,35 @@ impl Store {
                  created_at INTEGER NOT NULL,
                  updated_at INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_parent_pos ON browser_bookmarks(parent_id, position, created_at);",
+             CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_parent_pos ON browser_bookmarks(parent_id, position, created_at);
+             CREATE TABLE IF NOT EXISTS worktree_history (
+                 worktree_cwd TEXT PRIMARY KEY,
+                 repo_root TEXT NOT NULL
+             );",
+        )?;
+        let usage_cols: std::collections::HashSet<String> = {
+            let mut st = conn.prepare("PRAGMA table_info(usage_log)")?;
+            let cols = st.query_map([], |r| r.get::<_, String>(1))?;
+            cols.filter_map(|r| r.ok()).collect()
+        };
+        for (col, ddl) in [
+            ("cwd", "ALTER TABLE usage_log ADD COLUMN cwd TEXT NOT NULL DEFAULT ''"),
+            ("model", "ALTER TABLE usage_log ADD COLUMN model TEXT NOT NULL DEFAULT ''"),
+            ("external_id", "ALTER TABLE usage_log ADD COLUMN external_id TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !usage_cols.contains(col) {
+                conn.execute(ddl, [])?;
+            }
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO worktree_history(worktree_cwd, repo_root)
+             SELECT json_extract(info, '$.cwd'), json_extract(info, '$.worktree.repoRoot')
+             FROM sessions
+             WHERE json_extract(info, '$.worktree.repoRoot') IS NOT NULL
+               AND json_extract(info, '$.worktree.repoRoot') != ''
+               AND json_extract(info, '$.cwd') IS NOT NULL
+               AND json_extract(info, '$.cwd') != ''",
+            [],
         )?;
         Ok(Store {
             conn: Mutex::new(conn),
@@ -164,6 +193,14 @@ impl Store {
              ON CONFLICT(id) DO UPDATE SET info = excluded.info",
             params![info.id, serde_json::to_string(info)?],
         )?;
+        if let Some(wt) = info.worktree.as_ref().filter(|w| !w.repo_root.is_empty()) {
+            if !info.cwd.is_empty() {
+                c.execute(
+                    "INSERT OR REPLACE INTO worktree_history(worktree_cwd, repo_root) VALUES(?1, ?2)",
+                    params![info.cwd, wt.repo_root],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -563,10 +600,23 @@ impl Store {
         Ok((current_updated_at > restored).then_some(restored))
     }
 
-    pub fn log_usage(&self, session_id: &str, tool: &str, ts: i64, u: &Usage) -> Result<()> {
+    pub fn log_usage(
+        &self,
+        session_id: &str,
+        tool: &str,
+        ts: i64,
+        u: &Usage,
+        cwd: &str,
+        model: &str,
+        external_id: &str,
+    ) -> Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute(
-            "INSERT INTO usage_log VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO usage_log(
+                 session_id, tool, ts,
+                 input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
+                 cost_usd, credits, cwd, model, external_id
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 session_id,
                 tool,
@@ -576,7 +626,10 @@ impl Store {
                 u.cache_read_tokens as i64,
                 u.cache_write_tokens as i64,
                 u.cost_usd,
-                u.credits
+                u.credits,
+                cwd,
+                model,
+                external_id
             ],
         )?;
         Ok(())
@@ -596,8 +649,9 @@ impl Store {
         let c = self.conn.lock().unwrap();
         let mut st = c.prepare(
             "SELECT u.ts, u.session_id, u.tool,
-                    COALESCE(NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), ''),
-                    COALESCE(json_extract(s.info, '$.model'), ''),
+                    COALESCE(NULLIF(u.cwd, ''), NULLIF(json_extract(s.info, '$.worktree.repoRoot'), ''), json_extract(s.info, '$.cwd'), ''),
+                    COALESCE(NULLIF(u.model, ''), json_extract(s.info, '$.model'), ''),
+                    COALESCE(NULLIF(u.external_id, ''), json_extract(s.info, '$.externalId'), ''),
                     u.input_tokens, u.output_tokens, u.cache_read_tokens, u.cache_write_tokens,
                     u.cost_usd, u.credits
              FROM usage_log u
@@ -612,13 +666,14 @@ impl Store {
                 tool: r.get(2)?,
                 cwd: r.get(3)?,
                 model: r.get(4)?,
+                external_id: r.get(5)?,
                 usage: Usage {
-                    input_tokens: r.get::<_, i64>(5)? as u64,
-                    output_tokens: r.get::<_, i64>(6)? as u64,
-                    cache_read_tokens: r.get::<_, i64>(7)? as u64,
-                    cache_write_tokens: r.get::<_, i64>(8)? as u64,
-                    cost_usd: r.get(9)?,
-                    credits: r.get(10)?,
+                    input_tokens: r.get::<_, i64>(6)? as u64,
+                    output_tokens: r.get::<_, i64>(7)? as u64,
+                    cache_read_tokens: r.get::<_, i64>(8)? as u64,
+                    cache_write_tokens: r.get::<_, i64>(9)? as u64,
+                    cost_usd: r.get(10)?,
+                    credits: r.get(11)?,
                 },
             })
         })?;
@@ -628,6 +683,16 @@ impl Store {
     /// Map managed worktree directories (session cwd) to their parent repository root
     pub fn worktree_roots(&self) -> Result<HashMap<String, String>> {
         let c = self.conn.lock().unwrap();
+        let mut out = HashMap::new();
+        {
+            let mut st = c.prepare("SELECT worktree_cwd, repo_root FROM worktree_history")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows.flatten() {
+                if !r.0.is_empty() && !r.1.is_empty() {
+                    out.insert(r.0, r.1);
+                }
+            }
+        }
         let mut st = c.prepare(
             "SELECT json_extract(info, '$.cwd'), json_extract(info, '$.worktree.repoRoot')
              FROM sessions
@@ -637,9 +702,41 @@ impl Store {
                AND json_extract(info, '$.cwd') != ''",
         )?;
         let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-        let mut out = HashMap::new();
         for r in rows.flatten() {
             out.insert(r.0, r.1);
+        }
+        Ok(out)
+    }
+
+    /// Map external tool conversation IDs to their project cwd (preserving deleted sessions from usage_log)
+    pub fn tool_external_cwds(&self, tool: &str) -> Result<HashMap<String, String>> {
+        let c = self.conn.lock().unwrap();
+        let mut out = HashMap::new();
+        {
+            let mut st = c.prepare(
+                "SELECT external_id, cwd
+                 FROM usage_log
+                 WHERE tool = ?1 AND external_id != '' AND cwd != ''
+                 ORDER BY ts",
+            )?;
+            let rows = st.query_map(params![tool], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows.flatten() {
+                out.insert(r.0, r.1);
+            }
+        }
+        let mut st = c.prepare(
+            "SELECT json_extract(info, '$.externalId'),
+                    COALESCE(NULLIF(json_extract(info, '$.worktree.repoRoot'), ''), json_extract(info, '$.cwd'), '')
+             FROM sessions
+             WHERE json_extract(info, '$.tool') = ?1
+               AND json_extract(info, '$.externalId') IS NOT NULL
+               AND json_extract(info, '$.externalId') != ''",
+        )?;
+        let rows = st.query_map(params![tool], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows.flatten() {
+            if !r.1.is_empty() {
+                out.insert(r.0, r.1);
+            }
         }
         Ok(out)
     }

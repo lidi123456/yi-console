@@ -629,6 +629,24 @@ pub(super) fn is_agy_checkpoint(step: &Value) -> bool {
     step["type"].as_str() == Some("CHECKPOINT") && step["status"].as_str() == Some("DONE")
 }
 
+pub(super) fn agy_step_usage(step: &Value) -> Option<Usage> {
+    if step["status"].as_str() != Some("DONE")
+        || !matches!(step["type"].as_str(), Some("PLANNER_RESPONSE" | "CHECKPOINT"))
+    {
+        return None;
+    }
+    let usage = Usage {
+        input_tokens: step["input_tokens"].as_u64().unwrap_or(0),
+        output_tokens: step["output_tokens"].as_u64().unwrap_or(0),
+        cache_read_tokens: step["cache_read_tokens"].as_u64().unwrap_or(0),
+        cache_write_tokens: step["cache_write_tokens"].as_u64().unwrap_or(0),
+        cost_usd: 0.0,
+        credits: 0.0,
+    };
+    (usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens > 0)
+        .then_some(usage)
+}
+
 pub(super) fn agy_step_input_tokens(step: &Value) -> Option<u64> {
     let total = step["input_tokens"].as_u64().unwrap_or(0) + step["cache_read_tokens"].as_u64().unwrap_or(0);
     (total > 0).then_some(total)
@@ -1572,7 +1590,7 @@ pub(super) fn agy_task_finished(content: &str) -> Option<(&str, String)> {
 }
 
 /// Extract spawned subagent conversation IDs from `"Created the following subagent:\n{...}"` GENERIC step content
-pub(super) fn extract_created_subagent_ids(content: &str) -> Vec<String> {
+pub(crate) fn extract_created_subagent_ids(content: &str) -> Vec<String> {
     let mut offset = 0usize;
     let mut matched = false;
     for line in content.split_inclusive('\n') {
@@ -2483,6 +2501,9 @@ fn poll_agy_subagent_tracker(
         let step_idx = tracker.next_step;
         match step["type"].as_str().unwrap_or("") {
             "PLANNER_RESPONSE" => {
+                if let Some(usage) = agy_step_usage(step) {
+                    out.push(EventBody::Usage { usage });
+                }
                 if let Some(tcs) = step["tool_calls"].as_array().filter(|a| !a.is_empty()) {
                     for (tc_idx, tc) in tcs.iter().enumerate() {
                         let tc_name = tc["name"].as_str().unwrap_or("tool");
@@ -2510,6 +2531,11 @@ fn poll_agy_subagent_tracker(
                     }
                 } else if let Some(text) = step["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                     tracker.last_text = Some(text.to_string());
+                }
+            }
+            "CHECKPOINT" => {
+                if let Some(usage) = agy_step_usage(step) {
+                    out.push(EventBody::Usage { usage });
                 }
             }
             "GENERIC" => {
@@ -3688,6 +3714,9 @@ pub(super) fn step_agy_watch_inner(
             }
             let emitted = match step["type"].as_str().unwrap_or("") {
                 "PLANNER_RESPONSE" => {
+                    if let Some(usage) = agy_step_usage(step) {
+                        watch.out.push(EventBody::Usage { usage });
+                    }
                     if let Some(thinking) = step["thinking"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                         watch.unresumed_items.push_back(AgyWakeReplayItem::Thinking(thinking.to_string()));
                         watch.out.push(EventBody::Thinking { id: watch.thinking_id(step, step_idx), text: thinking.to_string() });
@@ -3781,6 +3810,9 @@ pub(super) fn step_agy_watch_inner(
                 }
                 "CHECKPOINT" => {
                     if is_agy_checkpoint(step) {
+                        if let Some(usage) = agy_step_usage(step) {
+                            watch.out.push(EventBody::Usage { usage });
+                        }
                         let pre_tokens = agy_last_step_tokens(&parent_steps[..step_idx])
                             .or_else(|| agy_step_input_tokens(step));
                         let post_tokens = agy_post_checkpoint_tokens(&parent_steps[step_idx + 1..]);

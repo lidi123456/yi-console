@@ -1,7 +1,7 @@
 use super::antigravity::{
     agy_bg_meta, agy_brain_dir, agy_detached_permission, agy_detached_update,
-    agy_model_supports_effort, agy_needs_watch_after_prompt, agy_recipient, agy_task_desc,
-    agy_wake_end, antigravity_command_text, antigravity_limit, antigravity_models,
+    agy_model_supports_effort, agy_needs_watch_after_prompt, agy_recipient, agy_step_usage,
+    agy_task_desc, agy_wake_end, antigravity_command_text, antigravity_limit, antigravity_models,
     count_agy_transcript_steps, current_agy_tasks, is_agy_bg_tool, is_agy_subagent_tool,
     mark_agy_prompt_error, mark_watch_settled, parse_agy_bg_task, poll_agy_prompt_bg,
     read_thought_level, record_agy_prompt_end, remember_agy_wake_progress,
@@ -14,7 +14,10 @@ use super::cursor::{
 };
 use super::elicitation::{elicit_title, parse_elicitation, PendingElicit};
 use super::kiro::{compaction_status, kiro_lock_holder, kiro_mcp_identity};
-use super::qoder::{qoder_context, qoder_wake_touch};
+use super::qoder::{
+    qoder_context, qoder_wake_touch, seed_codebuddy_usage, seed_qoder_usage, sync_codebuddy_usage,
+    sync_qoder_usage,
+};
 use super::{
     apply_mode, chunk, clean_diff_texts, content_text, flush, gateway_tool, is_auth_error,
     is_missing_session, load_session, login_hint, meta_error, meta_tool_name, new_or_load,
@@ -117,6 +120,20 @@ fn handle_error(
             st.prompting = false;
             st.end_subagents();
             flush(st, em);
+            if st.kiro.turn_credits > 0.0 {
+                em.event(EventBody::Usage {
+                    usage: Usage {
+                        credits: st.kiro.turn_credits,
+                        ..Default::default()
+                    },
+                });
+                st.kiro.turn_credits = 0.0;
+            }
+            if spec.tool == ToolKind::Qoder {
+                sync_qoder_usage(st, em);
+            } else if spec.tool == ToolKind::Codebuddy {
+                sync_codebuddy_usage(st, em);
+            }
             st.agy.replay = None;
             st.agy.replay_hidden.clear();
             st.agy.prompt_subs.clear();
@@ -294,6 +311,20 @@ fn handle_result(
                     em.context(p);
                 }
             }
+            if kind == Pending::Session {
+                if spec.tool == ToolKind::Qoder {
+                    st.qoder.usage_seeded = true;
+                } else if spec.tool == ToolKind::Codebuddy {
+                    st.codebuddy.usage_seeded = true;
+                    st.codebuddy.turn_credits = 0.0;
+                }
+            } else if matches!(kind, Pending::Load | Pending::Resume) {
+                if spec.tool == ToolKind::Qoder {
+                    seed_qoder_usage(st);
+                } else if spec.tool == ToolKind::Codebuddy {
+                    seed_codebuddy_usage(st);
+                }
+            }
             let agy = spec.tool == ToolKind::Antigravity;
             let models = if agy { antigravity_models(r) } else { parse_models(r) };
             if agy { read_thought_level(st, r); }
@@ -421,11 +452,10 @@ fn handle_result(
                 });
                 st.kiro.turn_credits = 0.0;
             }
-            // Antigravity reports the turn's tokens in the prompt result (and keeps no usage log of its own)
-            if spec.tool == ToolKind::Antigravity {
-                if let Some(usage) = prompt_usage(&r["usage"]) {
-                    em.event(EventBody::Usage { usage });
-                }
+            if spec.tool == ToolKind::Qoder {
+                sync_qoder_usage(st, em);
+            } else if spec.tool == ToolKind::Codebuddy {
+                sync_codebuddy_usage(st, em);
             }
             let ctx = match spec.tool {
                 ToolKind::Cursor => st.session_id.as_deref().and_then(cursor_context),
@@ -452,6 +482,28 @@ fn handle_result(
             } else {
                 None
             };
+            if spec.tool == ToolKind::Antigravity {
+                if let Some(usage) = prompt_usage(&r["usage"]) {
+                    em.event(EventBody::Usage { usage });
+                } else if r["usage"].is_null() {
+                    if let Some(steps) = steps_ref.as_deref() {
+                        let end = st.agy.wake_from.min(steps.len());
+                        if st.agy.pre_turn_steps < end {
+                            let mut sum = Usage::default();
+                            let mut any = false;
+                            for step in &steps[st.agy.pre_turn_steps..end] {
+                                if let Some(u) = agy_step_usage(step) {
+                                    sum.add(&u);
+                                    any = true;
+                                }
+                            }
+                            if any {
+                                em.event(EventBody::Usage { usage: sum });
+                            }
+                        }
+                    }
+                }
+            }
             let should_watch = st.agy.enabled
                 && steps_ref.as_deref().is_some_and(|steps| {
                     agy_needs_watch_after_prompt(
@@ -871,9 +923,15 @@ pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
                     em.context(used / size * 100.0);
                 }
             }
-            if !st.loading {
-                if let Some(c) = u["cost"]["amount"].as_f64().filter(|c| *c > 0.0) {
-                    st.kiro.turn_credits += c;
+            if !st.loading && !st.agy.enabled && st.qoder.config_dir.is_none() {
+                let currency = u["cost"]["currency"].as_str().unwrap_or("").trim();
+                let is_credits = currency.is_empty()
+                    || currency.eq_ignore_ascii_case("credit")
+                    || currency.eq_ignore_ascii_case("credits");
+                if is_credits {
+                    if let Some(c) = u["cost"]["amount"].as_f64().filter(|c| *c > 0.0) {
+                        st.codebuddy.turn_credits += c;
+                    }
                 }
             }
         }

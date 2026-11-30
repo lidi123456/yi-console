@@ -621,9 +621,17 @@ impl Hub {
                 }
                 EventBody::Usage { usage } => {
                     info.usage.add(usage);
+                    let proj_cwd = info
+                        .worktree
+                        .as_ref()
+                        .map(|w| w.repo_root.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(info.cwd.as_str());
+                    let model = info.model.as_deref().unwrap_or("");
+                    let ext_id = info.external_id.as_deref().unwrap_or("");
                     let _ = self
                         .store
-                        .log_usage(sid, info.tool.as_str(), ts, usage);
+                        .log_usage(sid, info.tool.as_str(), ts, usage, proj_cwd, model, ext_id);
                     changed = true;
                 }
                 EventBody::UserMessage { text, .. } => {

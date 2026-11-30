@@ -1,10 +1,11 @@
 //! Usage statistics: aggregated by day, by tool, and optionally by date range and project.
 //!
-//! Claude Code, Codex, Qoder, and CodeBuddy log the tokens/credits of every request locally
-//! (`~/.claude/projects`, `~/.codex/sessions`, `~/.qoder/projects`, `~/.codebuddy/projects`), including direct
-//! terminal use, so for these four tools the logs are authoritative; sessions run through Yi Console write
-//! those logs too and aren't counted twice. Cursor / Kiro / Antigravity keep no local records we scan,
-//! so Yi Console's own `usage_log` (joined with `sessions`) is used.
+//! Claude Code, Codex, Antigravity, Qoder, and CodeBuddy log the tokens/credits of every request locally
+//! (`~/.claude/projects`, `~/.codex/sessions`, `~/.gemini/antigravity-cli/brain`, `~/.qoder/projects`,
+//! `~/.codebuddy/projects`), including direct terminal use, so for these tools the logs are authoritative
+//! (Antigravity falls back to `usage_log` for sessions without local transcript tokens). Sessions run
+//! through Yi Console write those logs too and aren't counted twice. Kiro / Cursor keep no local records
+//! we scan, so Yi Console's own `usage_log` (joined with `sessions`) is used.
 //! Only Claude Code reports cost in Yi Console sessions, taken from `usage_log`.
 
 use crate::store::Store;
@@ -43,13 +44,18 @@ struct ParsedFile {
     cwd: String,
     session_id: String,
     recs: Vec<Rec>,
+    child_conv_ids: Vec<String>,
 }
 
 /// Parsed log files: (mtime, size, parsed); not reread if the file hasn't changed
 type Cache = HashMap<PathBuf, (SystemTime, u64, Arc<ParsedFile>)>;
 static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
 
-fn cached(path: &Path, parse: fn(&str, &str) -> ParsedFile) -> Arc<ParsedFile> {
+fn cached_with_sid(
+    path: &Path,
+    default_sid: &str,
+    parse: fn(&str, &str) -> ParsedFile,
+) -> Arc<ParsedFile> {
     let meta = std::fs::metadata(path).ok();
     let stamp = meta
         .as_ref()
@@ -67,12 +73,7 @@ fn cached(path: &Path, parse: fn(&str, &str) -> ParsedFile) -> Arc<ParsedFile> {
         }
     }
     let text = std::fs::read_to_string(path).unwrap_or_default();
-    let default_sid = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-    let parsed = Arc::new(parse(&text, &default_sid));
+    let parsed = Arc::new(parse(&text, default_sid));
     if let Some((mt, len)) = stamp {
         CACHE
             .lock()
@@ -83,6 +84,14 @@ fn cached(path: &Path, parse: fn(&str, &str) -> ParsedFile) -> Arc<ParsedFile> {
     parsed
 }
 
+fn cached(path: &Path, parse: fn(&str, &str) -> ParsedFile) -> Arc<ParsedFile> {
+    let default_sid = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    cached_with_sid(path, default_sid, parse)
+}
+
 fn u(v: &Value) -> u64 {
     v.as_u64().unwrap_or(0)
 }
@@ -91,8 +100,38 @@ fn usage_tokens(us: &Usage) -> u64 {
     us.input_tokens + us.output_tokens + us.cache_read_tokens + us.cache_write_tokens
 }
 
+fn merge_rec(dst: &mut Rec, src: Rec) {
+    let src_tok = usage_tokens(&src.usage);
+    let dst_tok = usage_tokens(&dst.usage);
+    if (dst.model.is_empty() && !src.model.is_empty())
+        || (!src.model.is_empty() && src_tok > dst_tok)
+    {
+        dst.model = src.model;
+    }
+    dst.ts = dst.ts.max(src.ts);
+    dst.is_message |= src.is_message;
+    dst.usage.input_tokens = dst.usage.input_tokens.max(src.usage.input_tokens);
+    dst.usage.output_tokens = dst.usage.output_tokens.max(src.usage.output_tokens);
+    dst.usage.cache_read_tokens = dst.usage.cache_read_tokens.max(src.usage.cache_read_tokens);
+    dst.usage.cache_write_tokens = dst.usage.cache_write_tokens.max(src.usage.cache_write_tokens);
+    dst.usage.cost_usd = dst.usage.cost_usd.max(src.usage.cost_usd);
+    dst.usage.credits = dst.usage.credits.max(src.usage.credits);
+}
+
+fn push_deduped(recs: &mut Vec<Rec>, key_idx: &mut HashMap<String, usize>, r: Rec) {
+    if let Some(k) = &r.key {
+        if let Some(&idx) = key_idx.get(k) {
+            merge_rec(&mut recs[idx], r);
+            return;
+        }
+        key_idx.insert(k.clone(), recs.len());
+    }
+    recs.push(r);
+}
+
 fn parse_claude(text: &str, default_sid: &str) -> ParsedFile {
     let mut recs = vec![];
+    let mut key_idx = HashMap::new();
     let mut cwd = String::new();
     let mut session_id = default_sid.to_string();
     let mut sid_from_log = false;
@@ -138,25 +177,30 @@ fn parse_claude(text: &str, default_sid: &str) -> ParsedFile {
             (Some(a), None) => Some(a.to_string()),
             _ => None,
         };
-        recs.push(Rec {
-            ts,
-            model,
-            key,
-            is_message: true,
-            usage: Usage {
-                input_tokens: u(&us["input_tokens"]),
-                output_tokens: u(&us["output_tokens"]),
-                cache_read_tokens: u(&us["cache_read_input_tokens"]),
-                cache_write_tokens: u(&us["cache_creation_input_tokens"]),
-                cost_usd: 0.0,
-                credits: 0.0,
+        push_deduped(
+            &mut recs,
+            &mut key_idx,
+            Rec {
+                ts,
+                model,
+                key,
+                is_message: true,
+                usage: Usage {
+                    input_tokens: u(&us["input_tokens"]),
+                    output_tokens: u(&us["output_tokens"]),
+                    cache_read_tokens: u(&us["cache_read_input_tokens"]),
+                    cache_write_tokens: u(&us["cache_creation_input_tokens"]),
+                    cost_usd: 0.0,
+                    credits: 0.0,
+                },
             },
-        });
+        );
     }
     ParsedFile {
         cwd,
         session_id,
         recs,
+        child_conv_ids: vec![],
     }
 }
 
@@ -166,11 +210,11 @@ fn parse_codex(text: &str, default_sid: &str) -> ParsedFile {
     let mut model = String::new();
     let mut cwd = String::new();
     let mut session_id = default_sid.to_string();
-    let mut prev: Option<(u64, u64, u64)> = None;
+    let mut prev: Option<(u64, u64, u64, u64)> = None;
     for line in text.lines() {
         let tc = line.contains("\"token_count\"");
         let turn_ctx = line.contains("\"turn_context\"");
-        let sess_meta = (cwd.is_empty() || session_id == default_sid) && line.contains("\"session_meta\"");
+        let sess_meta = line.contains("\"session_meta\"");
         if !tc && !turn_ctx && !sess_meta {
             continue;
         }
@@ -179,8 +223,16 @@ fn parse_codex(text: &str, default_sid: &str) -> ParsedFile {
         };
         let p = &v["payload"];
         if v["type"] == "session_meta" {
-            if let Some(id) = p["id"].as_str().filter(|s| !s.is_empty()) {
-                session_id = id.to_string();
+            if let Some(parent_id) = p["source"]["subagent"]["thread_spawn"]["parent_thread_id"]
+                .as_str()
+                .or_else(|| p["source"]["subagent"]["parent_thread_id"].as_str())
+                .filter(|s| !s.is_empty())
+            {
+                session_id = parent_id.to_string();
+            } else if session_id == default_sid {
+                if let Some(id) = p["id"].as_str().filter(|s| !s.is_empty()) {
+                    session_id = id.to_string();
+                }
             }
             if cwd.is_empty() {
                 if let Some(c) = p["cwd"].as_str().filter(|s| !s.is_empty()) {
@@ -214,32 +266,59 @@ fn parse_codex(text: &str, default_sid: &str) -> ParsedFile {
             u(&t["input_tokens"]),
             u(&t["cached_input_tokens"]),
             u(&t["output_tokens"]),
+            u(&t["cache_write_input_tokens"]),
         );
-        let base = match prev {
+        let last_obj = &p["info"]["last_token_usage"];
+        let (input, cached, output, cache_write) = match prev {
             // A smaller total means a different thread (context compaction etc.), so start over
-            Some(b) if cur.0 >= b.0 && cur.2 >= b.2 => b,
-            _ => (0, 0, 0),
+            Some(b) if cur.0 >= b.0 && cur.2 >= b.2 => (
+                cur.0 - b.0,
+                cur.1.saturating_sub(b.1),
+                cur.2 - b.2,
+                cur.3.saturating_sub(b.3),
+            ),
+            _ => {
+                let last = last_obj.is_object().then(|| {
+                    (
+                        u(&last_obj["input_tokens"]),
+                        u(&last_obj["cached_input_tokens"]),
+                        u(&last_obj["output_tokens"]),
+                        u(&last_obj["cache_write_input_tokens"]),
+                    )
+                });
+                match last {
+                    Some(l) if (l.0 > 0 || l.2 > 0) && l.0 <= cur.0 && l.2 <= cur.2 => {
+                        (l.0, l.1.min(l.0), l.2, l.3)
+                    }
+                    _ => cur,
+                }
+            }
         };
         prev = Some(cur);
-        let (input, cached, output) = (
-            cur.0 - base.0,
-            cur.1.saturating_sub(base.1),
-            cur.2 - base.2,
-        );
-        if input == 0 && output == 0 {
+        if input == 0 && output == 0 && cached == 0 && cache_write == 0 {
             continue;
         }
+        let raw_ts = v["timestamp"].as_str().unwrap_or("");
+        let key = Some(format!(
+            "cx:{}:{}:{}:{}:{}:{}",
+            cwd_key(&cwd),
+            raw_ts,
+            cur.0,
+            cur.1,
+            cur.2,
+            cur.3
+        ));
         recs.push(Rec {
             ts,
             model: model.clone(),
-            key: None,
+            key,
             is_message: true,
             usage: Usage {
                 // OpenAI's input_tokens includes the cached part
                 input_tokens: input.saturating_sub(cached),
                 output_tokens: output,
                 cache_read_tokens: cached,
-                cache_write_tokens: u(&t["cache_write_input_tokens"]).min(input),
+                cache_write_tokens: cache_write,
                 cost_usd: 0.0,
                 credits: 0.0,
             },
@@ -249,6 +328,7 @@ fn parse_codex(text: &str, default_sid: &str) -> ParsedFile {
         cwd,
         session_id,
         recs,
+        child_conv_ids: vec![],
     }
 }
 
@@ -280,6 +360,7 @@ fn qoder_model_name(m: &str) -> &str {
 /// Qoder session logs share Claude's format, but token fields are all 0 for built-in models; usage is recorded in credits
 fn parse_qoder(text: &str, default_sid: &str) -> ParsedFile {
     let mut recs = vec![];
+    let mut key_idx = HashMap::new();
     let mut cwd = String::new();
     let mut session_id = default_sid.to_string();
     let mut sid_from_log = false;
@@ -346,31 +427,37 @@ fn parse_qoder(text: &str, default_sid: &str) -> ParsedFile {
         {
             continue;
         }
-        recs.push(Rec {
-            ts,
-            model,
-            key,
-            is_message: true,
-            usage: Usage {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                cost_usd: 0.0,
-                credits,
+        push_deduped(
+            &mut recs,
+            &mut key_idx,
+            Rec {
+                ts,
+                model,
+                key,
+                is_message: true,
+                usage: Usage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cost_usd: 0.0,
+                    credits,
+                },
             },
-        });
+        );
     }
     ParsedFile {
         cwd,
         session_id,
         recs,
+        child_conv_ids: vec![],
     }
 }
 
 /// CodeBuddy session logs: providerData.rawUsage of assistant messages records both tokens and credits
 fn parse_codebuddy(text: &str, default_sid: &str) -> ParsedFile {
     let mut recs = vec![];
+    let mut key_idx = HashMap::new();
     let mut cwd = String::new();
     let mut session_id = default_sid.to_string();
     let mut sid_from_log = false;
@@ -417,19 +504,23 @@ fn parse_codebuddy(text: &str, default_sid: &str) -> ParsedFile {
                 .as_str()
                 .map(|s| format!("{}:{s}", pd["conversationRequestId"].as_str().unwrap_or("")))
                 .or_else(|| v["id"].as_str().map(str::to_string));
-            recs.push(Rec {
-                ts,
-                model: String::new(),
-                key,
-                is_message: false,
-                usage: Usage {
-                    credits,
-                    ..Default::default()
+            push_deduped(
+                &mut recs,
+                &mut key_idx,
+                Rec {
+                    ts,
+                    model: String::new(),
+                    key,
+                    is_message: false,
+                    usage: Usage {
+                        credits,
+                        ..Default::default()
+                    },
                 },
-            });
+            );
             continue;
         }
-        if v["type"] != "message" || v["role"] != "assistant" || pd["agent"] == "compact" {
+        if v["type"] != "message" || v["role"] != "assistant" {
             continue;
         }
         let ru = if pd["rawUsage"].is_object() {
@@ -461,20 +552,25 @@ fn parse_codebuddy(text: &str, default_sid: &str) -> ParsedFile {
             &ru["prompt_tokens_details"]["cached_tokens"],
             &ru["prompt_cache_hit_tokens"],
             &ru["inputTokensDetails"][0]["cached_tokens"],
+            &ru["inputTokensDetails"][0]["cachedTokens"],
         ]);
         let cache_write_tokens = first_pos(&[
             &ru["cache_creation_input_tokens"],
             &ru["cacheCreationInputTokens"],
             &ru["prompt_cache_write_tokens"],
         ]);
-        // prompt_tokens includes the cached part (same as the OpenAI format)
+        // prompt_tokens includes the cached part (OpenAI Chat format);
+        // inputTokens with inputTokensDetails also includes cached tokens (OpenAI Responses format).
         let has_prompt = ru.get("prompt_tokens").is_some()
             || ru.get("prompt_tokens_details").is_some()
             || ru.get("prompt_cache_hit_tokens").is_some();
+        let has_responses_cached = !has_prompt && ru["inputTokensDetails"].is_array();
         let input_tokens = if has_prompt {
             raw_in
                 .saturating_sub(cache_read_tokens)
                 .saturating_sub(cache_write_tokens)
+        } else if has_responses_cached {
+            raw_in.saturating_sub(cache_read_tokens)
         } else {
             raw_in
         };
@@ -493,26 +589,140 @@ fn parse_codebuddy(text: &str, default_sid: &str) -> ParsedFile {
             .or_else(|| pd["requestModelName"].as_str())
             .unwrap_or("")
             .to_string();
-        recs.push(Rec {
-            ts,
-            model,
-            key,
-            is_message: true,
-            usage: Usage {
-                input_tokens,
-                output_tokens,
-                cache_read_tokens,
-                cache_write_tokens,
-                cost_usd: 0.0,
-                credits,
+        push_deduped(
+            &mut recs,
+            &mut key_idx,
+            Rec {
+                ts,
+                model,
+                key,
+                is_message: true,
+                usage: Usage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cost_usd: 0.0,
+                    credits,
+                },
             },
-        });
+        );
     }
     ParsedFile {
         cwd,
         session_id,
         recs,
+        child_conv_ids: vec![],
     }
+}
+
+fn parse_antigravity(text: &str, conv_id: &str) -> ParsedFile {
+    let mut recs = vec![];
+    let mut key_idx = HashMap::new();
+    let mut child_conv_ids = vec![];
+    let mut last_ts: Option<i64> = None;
+    for line in text.lines() {
+        let want_tokens = line.contains("\"input_tokens\"")
+            || line.contains("\"output_tokens\"")
+            || line.contains("\"cache_read_tokens\"")
+            || line.contains("\"cache_write_tokens\"");
+        let want_sub = line.contains("Created the following subagent");
+        let want_ts = line.contains("\"USER_INPUT\"") || line.contains("\"PLANNER_RESPONSE\"");
+        if !want_tokens && !want_sub && !want_ts {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let ts_opt = v["created_at"]
+            .as_str()
+            .and_then(parse_iso)
+            .or_else(|| v["timestamp"].as_str().and_then(parse_iso));
+        if let Some(t) = ts_opt {
+            last_ts = Some(t);
+        }
+        if want_sub && v["type"].as_str() == Some("GENERIC") {
+            if let Some(c) = v["content"].as_str() {
+                for cid in crate::adapters::acp::extract_agy_subagent_ids(c) {
+                    if !child_conv_ids.iter().any(|x| x == &cid) {
+                        child_conv_ids.push(cid);
+                    }
+                }
+            }
+        }
+        if !want_tokens || v["status"].as_str() != Some("DONE") {
+            continue;
+        }
+        let input_tokens = u(&v["input_tokens"]);
+        let output_tokens = u(&v["output_tokens"]);
+        let cache_read_tokens = u(&v["cache_read_tokens"]);
+        let cache_write_tokens = u(&v["cache_write_tokens"]);
+        if input_tokens == 0
+            && output_tokens == 0
+            && cache_read_tokens == 0
+            && cache_write_tokens == 0
+        {
+            continue;
+        }
+        let Some(ts) = ts_opt.or(last_ts) else {
+            continue;
+        };
+        let model = v["model"].as_str().unwrap_or("").to_string();
+        let key = v["step_index"]
+            .as_u64()
+            .map(|idx| format!("agy:{conv_id}:{idx}"));
+        let is_message = v["type"].as_str() == Some("PLANNER_RESPONSE");
+        push_deduped(
+            &mut recs,
+            &mut key_idx,
+            Rec {
+                ts,
+                model,
+                key,
+                is_message,
+                usage: Usage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cost_usd: 0.0,
+                    credits: 0.0,
+                },
+            },
+        );
+    }
+    ParsedFile {
+        cwd: String::new(),
+        session_id: conv_id.to_string(),
+        recs,
+        child_conv_ids,
+    }
+}
+
+fn parsed_session_usage_map(pf: ParsedFile) -> HashMap<String, Usage> {
+    let mut out = HashMap::new();
+    for (i, r) in pf.recs.into_iter().enumerate() {
+        let k = r.key.unwrap_or_else(|| format!("_idx:{i}"));
+        out.entry(k)
+            .and_modify(|u: &mut Usage| {
+                u.input_tokens = u.input_tokens.max(r.usage.input_tokens);
+                u.output_tokens = u.output_tokens.max(r.usage.output_tokens);
+                u.cache_read_tokens = u.cache_read_tokens.max(r.usage.cache_read_tokens);
+                u.cache_write_tokens = u.cache_write_tokens.max(r.usage.cache_write_tokens);
+                u.cost_usd = u.cost_usd.max(r.usage.cost_usd);
+                u.credits = u.credits.max(r.usage.credits);
+            })
+            .or_insert(r.usage);
+    }
+    out
+}
+
+pub(crate) fn qoder_session_usage(text: &str) -> HashMap<String, Usage> {
+    parsed_session_usage_map(parse_qoder(text, ""))
+}
+
+pub(crate) fn codebuddy_session_usage(text: &str) -> HashMap<String, Usage> {
+    parsed_session_usage_map(parse_codebuddy(text, ""))
 }
 
 /// Files modified before since can't contain records from that period
@@ -643,7 +853,8 @@ fn resolve_range(q: &UsageQuery, now: i64) -> (i64, Option<i64>, Value) {
 struct Agg {
     by_day: BTreeMap<(String, String), Usage>,
     totals: BTreeMap<String, Usage>,
-    models: BTreeMap<String, BTreeMap<String, f64>>,
+    model_tokens: BTreeMap<String, BTreeMap<String, u64>>,
+    model_credits: BTreeMap<String, BTreeMap<String, f64>>,
 }
 
 impl Agg {
@@ -652,14 +863,21 @@ impl Agg {
         self.totals.entry(tool.to_string()).or_default().add(us);
         if !model.is_empty() {
             let tokens = usage_tokens(us);
-            let v = if tokens > 0 { tokens as f64 } else { us.credits };
-            if v > 0.0 {
+            if tokens > 0 {
                 *self
-                    .models
+                    .model_tokens
                     .entry(tool.to_string())
                     .or_default()
                     .entry(model.to_string())
-                    .or_default() += v;
+                    .or_default() += tokens;
+            }
+            if us.credits > 0.0 {
+                *self
+                    .model_credits
+                    .entry(tool.to_string())
+                    .or_default()
+                    .entry(model.to_string())
+                    .or_default() += us.credits;
             }
         }
     }
@@ -698,14 +916,90 @@ pub fn usage(store: &Store, q: &UsageQuery) -> anyhow::Result<Value> {
         ("qoder", crate::history::qoder_roots(), parse_qoder),
         ("codebuddy", vec![crate::history::codebuddy_root()], parse_codebuddy),
     ];
-    usage_with_sources(store, q, now_ms(), &sources)
+    let agy_root = crate::history::antigravity_brain_root();
+    usage_with_sources_and_agy(store, q, now_ms(), &sources, Some(&agy_root))
 }
 
+#[cfg(test)]
 fn usage_with_sources(
     store: &Store,
     q: &UsageQuery,
     now: i64,
     sources: &[(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile)],
+) -> anyhow::Result<Value> {
+    usage_with_sources_and_agy(store, q, now, sources, None)
+}
+
+fn resolve_root_conv(id: &str, child_to_parent: &HashMap<String, String>) -> String {
+    let mut cur = id;
+    let mut seen = HashSet::new();
+    while let Some(parent) = child_to_parent.get(cur) {
+        if !seen.insert(cur) || parent == cur || parent.is_empty() {
+            break;
+        }
+        cur = parent.as_str();
+    }
+    cur.to_string()
+}
+
+fn collect_tool_records(
+    tool: &str,
+    items: Vec<(Rec, String, String)>,
+    since_ms: i64,
+    until_ms: Option<i64>,
+    want_cwd: Option<&str>,
+    tz_offset_min: i64,
+    agg: &mut Agg,
+    project_weights: &mut HashMap<String, (String, f64)>,
+    active_sessions: &mut HashSet<(String, String)>,
+    messages: &mut u64,
+) {
+    let mut merged_keyed: HashMap<String, (Rec, String, String)> = HashMap::new();
+    let mut unkeyed: Vec<(Rec, String, String)> = vec![];
+    for (rec, proj_cwd, session_id) in items {
+        if let Some(k) = &rec.key {
+            if let Some((dst_rec, dst_cwd, dst_sid)) = merged_keyed.get_mut(k) {
+                merge_rec(dst_rec, rec);
+                if dst_cwd.is_empty() && !proj_cwd.is_empty() {
+                    *dst_cwd = proj_cwd;
+                }
+                if dst_sid.is_empty() && !session_id.is_empty() {
+                    *dst_sid = session_id;
+                }
+            } else {
+                merged_keyed.insert(k.clone(), (rec, proj_cwd, session_id));
+            }
+        } else {
+            unkeyed.push((rec, proj_cwd, session_id));
+        }
+    }
+
+    for (r, proj_cwd, session_id) in merged_keyed.into_values().chain(unkeyed.into_iter()) {
+        if r.ts < since_ms || until_ms.map_or(false, |u| r.ts >= u) {
+            continue;
+        }
+        add_project_weight(project_weights, &proj_cwd, &r.usage);
+        let cwd_matches = want_cwd
+            .map_or(true, |want| !proj_cwd.is_empty() && cwd_key(&proj_cwd) == want);
+        if !cwd_matches {
+            continue;
+        }
+        agg.add(tool, day_of(r.ts, tz_offset_min), &r.model, &r.usage);
+        if !session_id.is_empty() {
+            active_sessions.insert((tool.to_string(), session_id));
+        }
+        if r.is_message {
+            *messages += 1;
+        }
+    }
+}
+
+fn usage_with_sources_and_agy(
+    store: &Store,
+    q: &UsageQuery,
+    now: i64,
+    sources: &[(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile)],
+    agy_brain_root: Option<&Path>,
 ) -> anyhow::Result<Value> {
     let (since_ms, until_ms, range_val) = resolve_range(q, now);
     let want_cwd = q
@@ -737,42 +1031,84 @@ fn usage_with_sources(
             continue;
         }
         from_logs.push(tool);
-        let mut seen = HashSet::new();
+        let mut items = vec![];
         for root in existing {
             for f in recent_files(&root, since_ms) {
                 let pf = cached(&f, parse);
                 let proj_cwd = resolve_project_cwd(&pf.cwd, &wt_map);
-                let cwd_matches = want_cwd
-                    .as_ref()
-                    .map_or(true, |want| !proj_cwd.is_empty() && cwd_key(&proj_cwd) == *want);
-
                 for r in pf.recs.iter() {
-                    if r.ts < since_ms || until_ms.map_or(false, |u| r.ts >= u) {
-                        continue;
-                    }
-                    if let Some(k) = &r.key {
-                        if !seen.insert(k.clone()) {
-                            continue;
-                        }
-                    }
-                    add_project_weight(&mut project_weights, &proj_cwd, &r.usage);
-                    if !cwd_matches {
-                        continue;
-                    }
-                    agg.add(tool, day_of(r.ts, q.tz_offset_min), &r.model, &r.usage);
-                    if !pf.session_id.is_empty() {
-                        active_sessions.insert((tool.to_string(), pf.session_id.clone()));
-                    }
-                    if r.is_message {
-                        messages += 1;
-                    }
+                    items.push((r.clone(), proj_cwd.clone(), pf.session_id.clone()));
                 }
             }
+        }
+        collect_tool_records(
+            tool,
+            items,
+            since_ms,
+            until_ms,
+            want_cwd.as_deref(),
+            q.tz_offset_min,
+            &mut agg,
+            &mut project_weights,
+            &mut active_sessions,
+            &mut messages,
+        );
+    }
+
+    let mut agy_log_conv_ids: HashSet<String> = HashSet::new();
+    if let Some(root) = agy_brain_root.filter(|r| r.is_dir()) {
+        let files = crate::history::antigravity_transcript_files(root, since_ms);
+        let mut parsed_agy: Vec<(String, Arc<ParsedFile>)> = Vec::with_capacity(files.len());
+        let mut child_to_parent: HashMap<String, String> = HashMap::new();
+        for (conv_id, path) in files {
+            let pf = cached_with_sid(&path, &conv_id, parse_antigravity);
+            for child in &pf.child_conv_ids {
+                child_to_parent
+                    .entry(child.clone())
+                    .or_insert_with(|| conv_id.clone());
+            }
+            if !pf.recs.is_empty() {
+                agy_log_conv_ids.insert(conv_id.clone());
+            }
+            parsed_agy.push((conv_id, pf));
+        }
+        if !agy_log_conv_ids.is_empty() {
+            from_logs.push("antigravity");
+            let agy_cwds = store.tool_external_cwds("antigravity").unwrap_or_default();
+            let mut items = vec![];
+            for (conv_id, pf) in parsed_agy {
+                if pf.recs.is_empty() {
+                    continue;
+                }
+                let root_sid = resolve_root_conv(&conv_id, &child_to_parent);
+                let raw_cwd = agy_cwds
+                    .get(&conv_id)
+                    .or_else(|| agy_cwds.get(&root_sid))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let proj_cwd = resolve_project_cwd(raw_cwd, &wt_map);
+                for r in pf.recs.iter() {
+                    items.push((r.clone(), proj_cwd.clone(), root_sid.clone()));
+                }
+            }
+            collect_tool_records(
+                "antigravity",
+                items,
+                since_ms,
+                until_ms,
+                want_cwd.as_deref(),
+                q.tz_offset_min,
+                &mut agg,
+                &mut project_weights,
+                &mut active_sessions,
+                &mut messages,
+            );
         }
     }
 
     // Yi Console's own records: for tools whose logs already include tokens and credits, take only cost (Claude);
-    // take everything for the rest (Antigravity, Kiro, Cursor).
+    // for Antigravity, skip rows whose external conversation ID already came from transcript logs, and keep
+    // older rows without local transcript tokens; take everything for Kiro / Cursor.
     let mut non_log_rows: HashMap<String, u64> = HashMap::new();
     for row in store.usage_rows_range(since_ms, until_ms)? {
         let proj_cwd = resolve_project_cwd(&row.cwd, &wt_map);
@@ -780,7 +1116,12 @@ fn usage_with_sources(
             .as_ref()
             .map_or(true, |want| !proj_cwd.is_empty() && cwd_key(&proj_cwd) == *want);
 
-        if from_logs.contains(&row.tool.as_str()) {
+        let covered_by_logs = if row.tool == "antigravity" {
+            !row.external_id.is_empty() && agy_log_conv_ids.contains(&row.external_id)
+        } else {
+            from_logs.contains(&row.tool.as_str())
+        };
+        if covered_by_logs {
             if row.usage.cost_usd == 0.0 || !cwd_matches {
                 continue;
             }
@@ -842,25 +1183,71 @@ fn usage_with_sources(
     let cache_denom = total_in + total_cr + total_cw;
     let cache_hit_rate = (cache_denom > 0).then(|| total_cr as f64 / cache_denom as f64);
 
-    let mut top_model: Option<(String, String, f64)> = None;
-    for (tool, models) in &agg.models {
-        let tool_has_tokens = agg
-            .totals
-            .get(tool)
-            .map(|us| usage_tokens(us) > 0)
-            .unwrap_or(false);
-        if has_any_tokens && !tool_has_tokens {
-            continue;
+    let mut models_out: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+    let mut model_units_out: BTreeMap<String, BTreeMap<String, &'static str>> = BTreeMap::new();
+    for (tool, tok_map) in &agg.model_tokens {
+        for (model, &toks) in tok_map {
+            if toks > 0 {
+                models_out
+                    .entry(tool.clone())
+                    .or_default()
+                    .insert(model.clone(), toks as f64);
+                model_units_out
+                    .entry(tool.clone())
+                    .or_default()
+                    .insert(model.clone(), "tokens");
+            }
         }
-        for (model, &val) in models {
-            if val <= 0.0 {
+    }
+    for (tool, cred_map) in &agg.model_credits {
+        for (model, &creds) in cred_map {
+            if creds <= 0.0 {
                 continue;
             }
-            if top_model
-                .as_ref()
-                .map_or(true, |(_, _, best)| val > *best)
-            {
-                top_model = Some((tool.clone(), model.clone(), val));
+            let has_tok = agg
+                .model_tokens
+                .get(tool)
+                .and_then(|m| m.get(model))
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            if !has_tok {
+                models_out
+                    .entry(tool.clone())
+                    .or_default()
+                    .insert(model.clone(), creds);
+                model_units_out
+                    .entry(tool.clone())
+                    .or_default()
+                    .insert(model.clone(), "credits");
+            }
+        }
+    }
+
+    let mut top_model: Option<(String, String, f64)> = None;
+    if has_any_tokens {
+        for (tool, tok_map) in &agg.model_tokens {
+            for (model, &toks) in tok_map {
+                let val = toks as f64;
+                if val > 0.0
+                    && top_model
+                        .as_ref()
+                        .map_or(true, |(_, _, best)| val > *best)
+                {
+                    top_model = Some((tool.clone(), model.clone(), val));
+                }
+            }
+        }
+    } else {
+        for (tool, cred_map) in &agg.model_credits {
+            for (model, &creds) in cred_map {
+                if creds > 0.0
+                    && top_model
+                        .as_ref()
+                        .map_or(true, |(_, _, best)| creds > *best)
+                {
+                    top_model = Some((tool.clone(), model.clone(), creds));
+                }
             }
         }
     }
@@ -895,7 +1282,8 @@ fn usage_with_sources(
     Ok(json!({
         "daily": daily,
         "totals": agg.totals,
-        "models": agg.models,
+        "models": models_out,
+        "modelUnits": model_units_out,
         "fromLogs": from_logs,
         "summary": summary,
         "projects": projects_json,
@@ -978,14 +1366,16 @@ mod tests {
 
     #[test]
     fn claude_dedupe_fields() {
-        let line = r#"{"type":"assistant","cwd":"/repo/a","sessionId":"sess-1","timestamp":"2026-10-27T12:27:05.677Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":30}}}"#;
-        let text = format!("{line}\n{line}\n");
+        let line1 = r#"{"type":"assistant","cwd":"/repo/a","sessionId":"sess-1","timestamp":"2026-10-27T12:27:05.677Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":3}}}"#;
+        let line2 = r#"{"type":"assistant","cwd":"/repo/a","sessionId":"sess-1","timestamp":"2026-10-27T12:27:06.677Z","requestId":"r1","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":2,"cache_creation_input_tokens":10,"cache_read_input_tokens":20,"output_tokens":30}}}"#;
+        let text = format!("{line1}\n{line2}\n");
         let pf = parse_claude(&text, "file-stem");
         assert_eq!(pf.cwd, "/repo/a");
         assert_eq!(pf.session_id, "sess-1");
-        assert_eq!(pf.recs.len(), 2);
+        assert_eq!(pf.recs.len(), 1);
         assert_eq!(pf.recs[0].key.as_deref(), Some("m1:r1"));
         assert_eq!(pf.recs[0].usage.cache_read_tokens, 20);
+        assert_eq!(pf.recs[0].usage.output_tokens, 30);
         assert_eq!(pf.recs[0].model, "claude-opus-5-5");
         assert!(pf.recs[0].is_message);
     }
@@ -1114,6 +1504,9 @@ mod tests {
                     cost_usd: 0.0,
                     credits: 0.0,
                 },
+                "/repo/beta",
+                "gemini-4",
+                "",
             )
             .unwrap();
         store
@@ -1189,6 +1582,237 @@ mod tests {
         assert_eq!(v3["range"]["all"].as_bool(), Some(true));
         assert_eq!(v3["summary"]["sessions"].as_u64(), Some(3));
         assert_eq!(v3["summary"]["activeDays"].as_u64(), Some(3));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn claude_merges_streamed_blocks_keeping_final_output_and_cross_day() {
+        let root = test_dir("claude-merge");
+        let acc_a = root.join("acc_a");
+        let acc_b = root.join("acc_b");
+        std::fs::create_dir_all(&acc_a).unwrap();
+        std::fs::create_dir_all(&acc_b).unwrap();
+
+        let b1 = r#"{"type":"assistant","cwd":"/repo/c","sessionId":"s-1","timestamp":"2026-11-10T23:59:59Z","requestId":"req-1","message":{"id":"msg-1","model":"claude-opus-4-6","usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":100,"output_tokens":3}}}"#;
+        let b2 = r#"{"type":"assistant","cwd":"/repo/c","sessionId":"s-1","timestamp":"2026-11-11T00:00:01Z","requestId":"req-1","message":{"id":"msg-1","model":"claude-opus-4-6","usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":100,"output_tokens":850}}}"#;
+        std::fs::write(acc_a.join("s-1.jsonl"), format!("{b1}\n{b2}\n")).unwrap();
+        // Account switch copy in second root with identical first block and final block
+        std::fs::write(acc_b.join("s-1.jsonl"), format!("{b1}\n{b2}\n")).unwrap();
+
+        let store = Store::open_memory().unwrap();
+        let sources: [(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile); 1] =
+            [("claude", vec![acc_a, acc_b], parse_claude)];
+        let q = UsageQuery {
+            from: Some("2026-11-10".into()),
+            to: Some("2026-11-11".into()),
+            ..Default::default()
+        };
+        let now = parse_iso("2026-11-12T00:00:00Z").unwrap();
+        let v = usage_with_sources(&store, &q, now, &sources).unwrap();
+        assert_eq!(v["totals"]["claude"]["outputTokens"].as_u64(), Some(850));
+        assert_eq!(v["totals"]["claude"]["inputTokens"].as_u64(), Some(10));
+        assert_eq!(v["summary"]["messages"].as_u64(), Some(1));
+        let daily = v["daily"].as_array().unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0]["day"].as_str(), Some("2026-11-11"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codex_dedupes_account_switch_and_fork_diffs_cache_write_and_merges_subagent_session() {
+        let root = test_dir("codex-dedupe");
+        let acc_a = root.join("acc_a");
+        let acc_b = root.join("acc_b");
+        std::fs::create_dir_all(&acc_a).unwrap();
+        std::fs::create_dir_all(&acc_b).unwrap();
+
+        let meta_main = r#"{"timestamp":"2026-11-10T10:00:00Z","type":"session_meta","payload":{"id":"cx-main","cwd":"/repo/x"}}"#;
+        let ctx = r#"{"timestamp":"2026-11-10T10:00:01Z","type":"turn_context","payload":{"model":"gpt-5.4","cwd":"/repo/x"}}"#;
+        let tc1 = r#"{"timestamp":"2026-11-10T10:00:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":20,"cache_write_input_tokens":10},"last_token_usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":20,"cache_write_input_tokens":10}}}}"#;
+        let tc2 = r#"{"timestamp":"2026-11-10T10:01:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":260,"cached_input_tokens":180,"output_tokens":50,"cache_write_input_tokens":25},"last_token_usage":{"input_tokens":160,"cached_input_tokens":120,"output_tokens":30,"cache_write_input_tokens":15}}}}"#;
+        let tc3 = r#"{"timestamp":"2026-11-10T10:02:05Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":360,"cached_input_tokens":240,"output_tokens":70,"cache_write_input_tokens":25},"last_token_usage":{"input_tokens":100,"cached_input_tokens":60,"output_tokens":20,"cache_write_input_tokens":0}}}}"#;
+
+        std::fs::write(acc_a.join("rollout-main.jsonl"), format!("{meta_main}\n{ctx}\n{tc1}\n{tc2}\n")).unwrap();
+        // Account B copied rollout (tc1, tc2) + one new turn (tc3)
+        std::fs::write(acc_b.join("rollout-main.jsonl"), format!("{meta_main}\n{ctx}\n{tc1}\n{tc2}\n{tc3}\n")).unwrap();
+
+        // Forked rollout starting with cumulative totals from parent plus its own first turn
+        let meta_fork = r#"{"timestamp":"2026-11-10T10:05:00Z","type":"session_meta","payload":{"id":"cx-fork","cwd":"/repo/x"}}"#;
+        let tc_fork = r#"{"timestamp":"2026-11-10T10:05:10Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":310,"cached_input_tokens":200,"output_tokens":60,"cache_write_input_tokens":25},"last_token_usage":{"input_tokens":50,"cached_input_tokens":20,"output_tokens":10,"cache_write_input_tokens":0}}}}"#;
+        std::fs::write(acc_a.join("rollout-fork.jsonl"), format!("{meta_fork}\n{ctx}\n{tc_fork}\n")).unwrap();
+
+        // Subagent rollout belonging to cx-main should merge into cx-main's session count
+        let meta_sub = r#"{"timestamp":"2026-11-10T10:06:00Z","type":"session_meta","payload":{"id":"cx-sub","cwd":"/repo/x","source":{"subagent":{"thread_spawn":{"parent_thread_id":"cx-main","depth":1}}}}}"#;
+        let tc_sub = r#"{"timestamp":"2026-11-10T10:06:10Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":40,"cached_input_tokens":10,"output_tokens":5},"last_token_usage":{"input_tokens":40,"cached_input_tokens":10,"output_tokens":5}}}}"#;
+        std::fs::write(acc_a.join("rollout-sub.jsonl"), format!("{meta_sub}\n{ctx}\n{tc_sub}\n")).unwrap();
+
+        let store = Store::open_memory().unwrap();
+        let sources: [(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile); 1] =
+            [("codex", vec![acc_a, acc_b], parse_codex)];
+        let q = UsageQuery {
+            all: true,
+            ..Default::default()
+        };
+        let now = parse_iso("2026-11-12T00:00:00Z").unwrap();
+        let v = usage_with_sources(&store, &q, now, &sources).unwrap();
+        let tot = &v["totals"]["codex"];
+        // Non-cached input: (100-60) + (160-120) + (100-60) + (50-20) + (40-10) = 40 + 40 + 40 + 30 + 30 = 180
+        assert_eq!(tot["inputTokens"].as_u64(), Some(180));
+        // Cached read: 60 + 120 + 60 + 20 + 10 = 270
+        assert_eq!(tot["cacheReadTokens"].as_u64(), Some(270));
+        // Output: 20 + 30 + 20 + 10 + 5 = 85
+        assert_eq!(tot["outputTokens"].as_u64(), Some(85));
+        // Cache write (properly diffed): 10 + 15 + 0 + 0 + 0 = 25
+        assert_eq!(tot["cacheWriteTokens"].as_u64(), Some(25));
+        // Sessions: cx-main (including cx-sub) + cx-fork = 2
+        assert_eq!(v["summary"]["sessions"].as_u64(), Some(2));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn codebuddy_includes_compact_and_handles_camel_case_cached_input() {
+        let compact_line = r#"{"type":"message","role":"assistant","cwd":"/repo/cb","sessionId":"cb-1","timestamp":1793350000000,"providerData":{"agent":"compact","messageId":"msg-c","requestModelId":"glm-5.3","rawUsage":{"prompt_tokens":500,"completion_tokens":40,"prompt_cache_hit_tokens":100,"credit":0.5}}}"#;
+        let responses_line = r#"{"type":"message","role":"assistant","cwd":"/repo/cb","sessionId":"cb-1","timestamp":1793350001000,"providerData":{"messageId":"msg-r","requestModelId":"gpt-5","rawUsage":{"inputTokens":1000,"outputTokens":50,"inputTokensDetails":[{"cached_tokens":400}],"credit":1.0}}}"#;
+        let pf = parse_codebuddy(&format!("{compact_line}\n{responses_line}\n"), "fallback");
+        assert_eq!(pf.recs.len(), 2);
+        assert_eq!(pf.recs[0].usage.input_tokens, 400);
+        assert_eq!(pf.recs[0].usage.output_tokens, 40);
+        assert_eq!(pf.recs[1].usage.input_tokens, 600);
+        assert_eq!(pf.recs[1].usage.cache_read_tokens, 400);
+        assert_eq!(pf.recs[1].usage.output_tokens, 50);
+    }
+
+    #[test]
+    fn antigravity_transcripts_subagents_and_legacy_usage_log_fallback() {
+        let root = test_dir("agy-logs");
+        let brain = root.join("brain");
+        let p_logs = brain.join("conv-parent").join(".system_generated").join("logs");
+        let s_logs = brain.join("conv-sub").join(".system_generated").join("logs");
+        std::fs::create_dir_all(&p_logs).unwrap();
+        std::fs::create_dir_all(&s_logs).unwrap();
+
+        let parent_lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-11T10:00:00Z","content":"hi"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-11T10:00:05Z","model":"gemini-4","input_tokens":100,"cache_read_tokens":300,"output_tokens":40}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-11T10:00:06Z","content":"Created At: t1\nCompleted At: t2\nCreated the following subagent:\n{\"conversationId\":\"conv-sub\"}"}"#,
+        ].join("\n");
+        std::fs::write(p_logs.join("transcript.jsonl"), format!("{parent_lines}\n")).unwrap();
+        // Write transcript_full.jsonl too; must NOT be double counted
+        std::fs::write(p_logs.join("transcript_full.jsonl"), format!("{parent_lines}\n")).unwrap();
+
+        let sub_lines = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-11T10:00:07Z","content":"subtask"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-11T10:00:10Z","model":"gemini-4-flash","input_tokens":50,"cache_read_tokens":150,"output_tokens":20}"#,
+        ].join("\n");
+        std::fs::write(s_logs.join("transcript.jsonl"), format!("{sub_lines}\n")).unwrap();
+
+        let store = Store::open_memory().unwrap();
+        let mut s_new = session_info("yi-new", ToolKind::Antigravity, "/repo/alpha", Some("gemini-4"), None);
+        s_new.external_id = Some("conv-parent".into());
+        store.save_session(&s_new).unwrap();
+        let ts = parse_iso("2026-11-11T10:00:05Z").unwrap();
+        // Active session also wrote usage_log -> must be skipped in favor of brain transcripts
+        store.log_usage("yi-new", "antigravity", ts, &Usage { input_tokens: 100, output_tokens: 40, cache_read_tokens: 300, ..Default::default() }, "/repo/alpha", "gemini-4", "conv-parent").unwrap();
+
+        // Legacy session without transcript logs -> must still be counted from usage_log
+        let mut s_old = session_info("yi-old", ToolKind::Antigravity, "/repo/alpha", Some("gemini-3"), None);
+        s_old.external_id = Some("conv-legacy".into());
+        store.save_session(&s_old).unwrap();
+        store.log_usage("yi-old", "antigravity", ts, &Usage { input_tokens: 20, output_tokens: 10, ..Default::default() }, "/repo/alpha", "gemini-3", "conv-legacy").unwrap();
+
+        let q = UsageQuery {
+            cwd: Some("/repo/alpha".into()),
+            all: true,
+            ..Default::default()
+        };
+        let now = parse_iso("2026-11-12T00:00:00Z").unwrap();
+        let v = usage_with_sources_and_agy(&store, &q, now, &[], Some(&brain)).unwrap();
+        let tot = &v["totals"]["antigravity"];
+        // parent (100) + sub (50) + legacy (20) = 170
+        assert_eq!(tot["inputTokens"].as_u64(), Some(170));
+        assert_eq!(tot["cacheReadTokens"].as_u64(), Some(450));
+        assert_eq!(tot["outputTokens"].as_u64(), Some(70));
+        // Sessions: conv-parent (includes conv-sub) + yi-old = 2
+        assert_eq!(v["summary"]["sessions"].as_u64(), Some(2));
+        assert_eq!(v["models"]["antigravity"]["gemini-4"].as_f64(), Some(440.0));
+        assert_eq!(v["models"]["antigravity"]["gemini-4-flash"].as_f64(), Some(220.0));
+        assert_eq!(v["models"]["antigravity"]["gemini-3"].as_f64(), Some(30.0));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn usage_log_preserves_model_and_cwd_across_model_switch_and_delete_and_deleted_worktree() {
+        let root = test_dir("usage-snapshot");
+        let claude_dir = root.join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("wt-sess.jsonl"),
+            r#"{"type":"assistant","cwd":"/repo/main-wt","sessionId":"wt-sess","timestamp":"2026-11-11T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-sonnet-4-6","usage":{"input_tokens":50,"cache_creation_input_tokens":0,"cache_read_input_tokens":150,"output_tokens":20}}}"#,
+        ).unwrap();
+
+        let store = Store::open_memory().unwrap();
+        // Create & delete a managed worktree session: worktree_history keeps mapping /repo/main-wt -> /repo/main
+        store.save_session(&session_info("s-wt", ToolKind::Claude, "/repo/main-wt", Some("claude-sonnet-4-6"), Some("/repo/main"))).unwrap();
+        store.delete_session("s-wt").unwrap();
+
+        // Kiro/Agy-style session switching model mid-session, then deleted
+        let mut s_k = session_info("s-kiro", ToolKind::Kiro, "/repo/main", Some("model-a"), None);
+        store.save_session(&s_k).unwrap();
+        let ts = parse_iso("2026-11-11T12:00:00Z").unwrap();
+        store.log_usage("s-kiro", "kiro", ts, &Usage { credits: 1.5, ..Default::default() }, "/repo/main", "model-a", "").unwrap();
+        s_k.model = Some("model-b".into());
+        store.save_session(&s_k).unwrap();
+        store.log_usage("s-kiro", "kiro", ts + 1000, &Usage { credits: 2.5, ..Default::default() }, "/repo/main", "model-b", "").unwrap();
+        store.delete_session("s-kiro").unwrap();
+
+        let sources: [(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile); 1] =
+            [("claude", vec![claude_dir], parse_claude)];
+        let q = UsageQuery {
+            cwd: Some("/repo/main".into()),
+            all: true,
+            ..Default::default()
+        };
+        let now = parse_iso("2026-11-12T00:00:00Z").unwrap();
+        let v = usage_with_sources(&store, &q, now, &sources).unwrap();
+        assert_eq!(v["totals"]["claude"]["inputTokens"].as_u64(), Some(50));
+        assert!((v["totals"]["kiro"]["credits"].as_f64().unwrap() - 4.0).abs() < 1e-6);
+        assert_eq!(v["models"]["kiro"]["model-a"].as_f64(), Some(1.5));
+        assert_eq!(v["models"]["kiro"]["model-b"].as_f64(), Some(2.5));
+        assert_eq!(v["modelUnits"]["kiro"]["model-a"].as_str(), Some("credits"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_model_units_separated() {
+        let root = test_dir("mixed-units");
+        let qoder_dir = root.join("qoder");
+        std::fs::create_dir_all(&qoder_dir).unwrap();
+        std::fs::write(
+            qoder_dir.join("q1.jsonl"),
+            [
+                r#"{"type":"assistant","cwd":"/repo/q","timestamp":"2026-11-11T10:00:00Z","message":{"id":"m1","model":"smodel","usage":{"input_tokens":0,"output_tokens":0,"credits":0.45,"billable":true,"request_id":"req-1"}}}"#,
+                r#"{"type":"assistant","cwd":"/repo/q","timestamp":"2026-11-11T10:05:00Z","message":{"id":"m2","model":"custom-byok","usage":{"input_tokens":300,"output_tokens":100,"credits":0.0,"request_id":"req-2"}}}"#,
+            ].join("\n"),
+        ).unwrap();
+
+        let store = Store::open_memory().unwrap();
+        let sources: [(&str, Vec<PathBuf>, fn(&str, &str) -> ParsedFile); 1] =
+            [("qoder", vec![qoder_dir], parse_qoder)];
+        let q = UsageQuery {
+            all: true,
+            ..Default::default()
+        };
+        let now = parse_iso("2026-11-12T00:00:00Z").unwrap();
+        let v = usage_with_sources(&store, &q, now, &sources).unwrap();
+        assert_eq!(v["modelUnits"]["qoder"]["Sonus"].as_str(), Some("credits"));
+        assert_eq!(v["modelUnits"]["qoder"]["custom-byok"].as_str(), Some("tokens"));
+        assert!((v["models"]["qoder"]["Sonus"].as_f64().unwrap() - 0.45).abs() < 1e-6);
+        assert_eq!(v["models"]["qoder"]["custom-byok"].as_f64(), Some(400.0));
 
         let _ = std::fs::remove_dir_all(&root);
     }

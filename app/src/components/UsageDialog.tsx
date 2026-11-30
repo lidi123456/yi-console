@@ -94,18 +94,21 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
 
   const u = info.usage;
   const total = u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
-  const rows: [string, string][] = [
-    [t('input'), fmtTokens(u.inputTokens)],
-    [t('output'), fmtTokens(u.outputTokens)],
-    [t('cacheRead'), fmtTokens(u.cacheReadTokens)],
-    [t('cacheWrite'), fmtTokens(u.cacheWriteTokens)],
-    [t('total'), fmtTokens(total)],
-  ];
+  const noTokens = total === 0 && u.credits === 0 && (info.tool === 'cursor' || info.mode === 'terminal');
+  const creditsOnly = !noTokens && total === 0 && (u.credits > 0 || info.tool === 'kiro' || info.tool === 'qoder');
+  const rows: [string, string][] = creditsOnly
+    ? []
+    : [
+        [t('input'), fmtTokens(u.inputTokens)],
+        [t('output'), fmtTokens(u.outputTokens)],
+        [t('cacheRead'), fmtTokens(u.cacheReadTokens)],
+        [t('cacheWrite'), fmtTokens(u.cacheWriteTokens)],
+        [t('total'), fmtTokens(total)],
+      ];
   if (u.costUsd) rows.push([t('cost'), `$${u.costUsd.toFixed(u.costUsd < 1 ? 3 : 2)}`]);
-  if (u.credits) rows.push(['Credits', u.credits.toFixed(2)]);
+  if (u.credits || creditsOnly) rows.push(['Credits', u.credits.toFixed(2)]);
   if (info.contextPercent != null) rows.push([t('context'), `${Math.round(info.contextPercent)}%`]);
   if (info.model) rows.push([t('model'), info.model]);
-  const noTokens = total === 0 && (info.tool === 'cursor' || info.mode === 'terminal');
 
   return (
     <div className="modal-bg" onClick={onClose}>
@@ -124,16 +127,23 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
               : t('cursorDoesNotReportPer')}
           </div>
         ) : (
-          <div className="usage-grid">
-            {rows.map(([k, v]) => (
-              <div key={k} className="usage-cell">
-                <span className="muted small">{k}</span>
-                <b className="truncate" title={v}>
-                  {v}
-                </b>
+          <>
+            <div className="usage-grid">
+              {rows.map(([k, v]) => (
+                <div key={k} className="usage-cell">
+                  <span className="muted small">{k}</span>
+                  <b className="truncate" title={v}>
+                    {v}
+                  </b>
+                </div>
+              ))}
+            </div>
+            {creditsOnly && (
+              <div className="muted small" style={{ marginTop: 6 }}>
+                {t('billedInCreditsNote')}
               </div>
-            ))}
-          </div>
+            )}
+          </>
         )}
         {info.tool !== 'shell' && (() => {
           const quotaObj = typeof quota === 'object' ? quota : null;

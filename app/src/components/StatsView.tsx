@@ -302,6 +302,7 @@ export function StatsView({ hostId }: { hostId: string }) {
                   <div className="tile-num">{fmtTokens(tok)}</div>
                   <div className="muted small">
                     {tx('in')} {fmtTokens(u.inputTokens)} · {tx('out')} {fmtTokens(u.outputTokens)} · {tx('cache')} {fmtTokens(u.cacheReadTokens)}
+                    {u.cacheWriteTokens > 0 ? ` · ${tx('cacheWrite')} ${fmtTokens(u.cacheWriteTokens)}` : ''}
                   </div>
                   {u.costUsd > 0 && <div className="small">{tx('cost')} ${u.costUsd.toFixed(2)}</div>}
                   {u.credits > 0 && <div className="small">{u.credits.toFixed(2)} credits</div>}
@@ -313,11 +314,16 @@ export function StatsView({ hostId }: { hostId: string }) {
                 </>
               )}
               {Object.entries(data!.models?.[t] ?? {})
-                .sort((a, b) => b[1] - a[1])
+                .map(([m, n]) => ({
+                  m,
+                  n,
+                  unit: data!.modelUnits?.[t]?.[m] ?? (tok > 0 ? 'tokens' : 'credits'),
+                }))
+                .sort((a, b) => (a.unit === b.unit ? b.n - a.n : a.unit === 'tokens' ? -1 : 1))
                 .slice(0, 3)
-                .map(([m, n]) => (
+                .map(({ m, n, unit }) => (
                   <div key={m} className="muted small truncate" title={m}>
-                    {m} · {tok > 0 ? fmtTokens(n) : `${n.toFixed(2)} credits`}
+                    {m} · {unit === 'credits' ? `${n.toFixed(2)} credits` : fmtTokens(n)}
                   </div>
                 ))}
             </div>

@@ -235,4 +235,39 @@ describe('multi-host merge, chart buckets & heatmap', () => {
     assert.equal(cell10.level, 0);
     assert.equal(cell28.future, true);
   });
+
+  test('mergeHostStats separates token and credit models within the same tool via modelUnits', () => {
+    const hostMixed = {
+      hostId: 'hm',
+      hostName: 'Mixed',
+      home: '/home/u',
+      data: {
+        daily: [
+          {
+            day: '2026-11-27',
+            tool: 'qoder',
+            usage: { inputTokens: 300, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 1.5 },
+          },
+        ],
+        totals: {
+          qoder: { inputTokens: 300, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 1.5 },
+        },
+        models: {
+          qoder: { Sonus: 1.5, 'custom-byok': 400 },
+        },
+        modelUnits: {
+          qoder: { Sonus: 'credits', 'custom-byok': 'tokens' },
+        },
+        range: { from: '2026-11-21', to: '2026-11-27', all: false },
+      },
+    };
+    const merged = mergeHostStats([hostMixed], { preset: '7d' }, '2026-11-27');
+    const byok = merged.modelRanking.find((m) => m.model === 'custom-byok');
+    const sonus = merged.modelRanking.find((m) => m.model === 'Sonus');
+    assert.equal(byok?.unit, 'tokens');
+    assert.equal(byok?.value, 400);
+    assert.equal(sonus?.unit, 'credits');
+    assert.equal(sonus?.value, 1.5);
+    assert.equal(merged.topModel, 'custom-byok');
+  });
 });

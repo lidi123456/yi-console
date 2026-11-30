@@ -11,6 +11,7 @@
   "thisSession": "This session",
   "terminalModeDoesNotReport": "Terminal mode does not report token usage. Turns after switching to chat are counted.",
   "cursorDoesNotReportPer": "Cursor does not report per-turn tokens. Account quota is below.",
+  "billedInCreditsNote": "Billed in credits; this tool does not report per-turn token counts.",
   "quota": "quota",
   "refresh": "Refresh",
   "thisToolDidNotReport": "This tool did not report quota",

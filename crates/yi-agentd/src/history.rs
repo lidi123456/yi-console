@@ -199,7 +199,10 @@ fn projects_root(dir: &str) -> PathBuf {
 }
 
 pub(crate) fn qoder_root() -> PathBuf {
-    projects_root(".qoder")
+    std::env::var("QODER_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| crate::paths::home().join(".qoder"))
+        .join("projects")
 }
 
 /// All Qoder projects directories (host default plus every managed account's `QODER_CONFIG_DIR`)
@@ -223,6 +226,63 @@ fn qoder_files() -> Vec<PathBuf> {
 
 pub(crate) fn codebuddy_root() -> PathBuf {
     projects_root(".codebuddy")
+}
+
+pub(crate) fn find_jsonl_by_stem(root: &Path, id: &str) -> Option<PathBuf> {
+    jsonl_files(root)
+        .into_iter()
+        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(id))
+}
+
+pub(crate) fn find_codebuddy_file(id: &str) -> Option<PathBuf> {
+    find_jsonl_by_stem(&codebuddy_root(), id)
+}
+
+pub(crate) fn antigravity_brain_root() -> PathBuf {
+    crate::paths::home()
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("brain")
+}
+
+/// One transcript file per Antigravity brain conversation directory (preferring `transcript.jsonl`, falling back to `transcript_full.jsonl`).
+pub(crate) fn antigravity_transcript_files(root: &Path, since_ms: i64) -> Vec<(String, PathBuf)> {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return vec![];
+    };
+    let mut out = vec![];
+    for e in rd.flatten() {
+        let dir = e.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(conv_id) = dir.file_name().and_then(|s| s.to_str()).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let logs_dir = dir.join(".system_generated").join("logs");
+        let compact = logs_dir.join("transcript.jsonl");
+        let full = logs_dir.join("transcript_full.jsonl");
+        let path = if compact.is_file() {
+            compact
+        } else if full.is_file() {
+            full
+        } else {
+            continue;
+        };
+        if since_ms > 0 {
+            let keep = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64 >= since_ms)
+                .unwrap_or(true);
+            if !keep {
+                continue;
+            }
+        }
+        out.push((conv_id.to_string(), path));
+    }
+    out
 }
 
 /// Qoder session files have the same format as Claude's, so reuse the Claude parser
@@ -333,16 +393,11 @@ pub fn session_file(tool: ToolKind, id: &str) -> Option<PathBuf> {
     if id.is_empty() || id.contains(['/', '\\']) || id.contains("..") {
         return None;
     }
-    let by_stem = |root: PathBuf| {
-        jsonl_files(&root)
-            .into_iter()
-            .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(id))
-    };
     match tool {
         ToolKind::Claude => find_claude_file(id),
         ToolKind::Codex => find_codex_file(id),
         ToolKind::Qoder => find_qoder_file(id),
-        ToolKind::Codebuddy => by_stem(codebuddy_root()),
+        ToolKind::Codebuddy => find_codebuddy_file(id),
         // Kiro's chat (ACP) and terminal UI both log to ~/.kiro/sessions/cli/<id>.jsonl
         ToolKind::Kiro => {
             let p = crate::paths::home().join(".kiro").join("sessions").join("cli").join(format!("{id}.jsonl"));

@@ -989,11 +989,24 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
             }
             let total = params["tokenUsage"]["total"].clone();
             let prev = st.last_total.replace(total.clone());
-            // The first report after resume is the historical total; don't count it as usage for this run
-            if prev.is_none() && st.resumed {
+            // Before any new turn on resume/fork, the first update is the historical total; once a turn is active, use `last`.
+            if prev.is_none() && (st.resumed || st.forked) {
+                if st.turn_id.is_none() {
+                    return out;
+                }
+                if let Some(usage) = usage_from_snapshot(&tu["last"]).or_else(|| {
+                    usage_delta_with_last(&total, None, &tu["last"]).and_then(|e| match e {
+                        EventBody::Usage { usage } => Some(usage),
+                        _ => None,
+                    })
+                }) {
+                    em.event(EventBody::Usage { usage });
+                }
                 return out;
             }
-            em.event(usage_delta(&total, prev.as_ref()));
+            if let Some(ev) = usage_delta_with_last(&total, prev.as_ref(), &tu["last"]) {
+                em.event(ev);
+            }
         }
         "account/rateLimits/updated" => st.rate_limits = params["rateLimits"].clone(),
         "error" => {
@@ -1018,21 +1031,50 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
     out
 }
 
-/// Usage event for the increase from `prev` to `total` (cumulative thread totals)
-fn usage_delta(total: &Value, prev: Option<&Value>) -> EventBody {
-    let g = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
-    let d = |k: &str| g(total, k).saturating_sub(prev.map(|p| g(p, k)).unwrap_or(0));
-    let cached = d("cachedInputTokens");
-    EventBody::Usage {
-        usage: Usage {
-            input_tokens: d("inputTokens").saturating_sub(cached),
-            output_tokens: d("outputTokens"),
-            cache_read_tokens: cached,
-            cache_write_tokens: d("cacheWriteInputTokens"),
-            cost_usd: 0.0,
-            credits: 0.0,
-        },
+fn usage_from_snapshot(v: &Value) -> Option<Usage> {
+    if !v.is_object() {
+        return None;
     }
+    let g = |k: &str| v[k].as_u64().unwrap_or(0);
+    let raw_in = g("inputTokens");
+    let cached = g("cachedInputTokens").min(raw_in);
+    let usage = Usage {
+        input_tokens: raw_in.saturating_sub(cached),
+        output_tokens: g("outputTokens"),
+        cache_read_tokens: cached,
+        cache_write_tokens: g("cacheWriteInputTokens"),
+        cost_usd: 0.0,
+        credits: 0.0,
+    };
+    (usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens > 0)
+        .then_some(usage)
+}
+
+/// Usage event for the increase from `prev` to `total` (cumulative thread totals), falling back to `last` on reset
+fn usage_delta_with_last(total: &Value, prev: Option<&Value>, last: &Value) -> Option<EventBody> {
+    let g = |v: &Value, k: &str| v[k].as_u64().unwrap_or(0);
+    if let Some(p) = prev {
+        let reset = g(total, "inputTokens") < g(p, "inputTokens")
+            || g(total, "outputTokens") < g(p, "outputTokens");
+        if reset {
+            return usage_from_snapshot(last)
+                .or_else(|| usage_from_snapshot(total))
+                .map(|usage| EventBody::Usage { usage });
+        }
+    }
+    let d = |k: &str| g(total, k).saturating_sub(prev.map(|p| g(p, k)).unwrap_or(0));
+    let d_in = d("inputTokens");
+    let cached = d("cachedInputTokens").min(d_in);
+    let usage = Usage {
+        input_tokens: d_in.saturating_sub(cached),
+        output_tokens: d("outputTokens"),
+        cache_read_tokens: cached,
+        cache_write_tokens: d("cacheWriteInputTokens"),
+        cost_usd: 0.0,
+        credits: 0.0,
+    };
+    (usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens > 0)
+        .then_some(EventBody::Usage { usage })
 }
 
 /// The notification's thread when it is a subagent's rather than the main thread's
@@ -1143,10 +1185,13 @@ fn sub_notification(st: &mut State, sub: &str, method: &str, params: &Value, em:
             }
         }
         "thread/tokenUsage/updated" => {
-            let total = params["tokenUsage"]["total"].clone();
+            let tu = &params["tokenUsage"];
+            let total = tu["total"].clone();
             let s = st.subs.entry(sub.to_string()).or_default();
             let prev = s.last_total.replace(total.clone());
-            em.event(usage_delta(&total, prev.as_ref()));
+            if let Some(ev) = usage_delta_with_last(&total, prev.as_ref(), &tu["last"]) {
+                em.event(ev);
+            }
         }
         _ => {}
     }
@@ -2027,5 +2072,42 @@ mod tests {
             .position(|e| matches!(&e.body, EventBody::PermissionResolved { request_id, option_id, .. } if request_id == "5" && option_id == "cancelled"))
             .unwrap();
         assert!(resolved_5_idx < main_end_idx);
+    }
+
+    #[test]
+    fn fork_and_resume_token_usage_baseline_and_reset() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let usage_sum = || hub.info("s").unwrap().usage;
+
+        // 1. Forked thread before any active turn skips historical total baseline
+        let mut st = State { thread_id: Some("fork-1".into()), forked: true, ..Default::default() };
+        let baseline = json!({"tokenUsage":{"total":{"inputTokens":1000,"cachedInputTokens":400,"outputTokens":200},"last":{"inputTokens":100,"cachedInputTokens":50,"outputTokens":20},"modelContextWindow":10000}});
+        handle(&mut st, &sp, &note("thread/tokenUsage/updated", "fork-1", baseline), &em);
+        assert_eq!(usage_sum().input_tokens, 0);
+        assert_eq!(usage_sum().output_tokens, 0);
+
+        // Next turn adds only the increment above baseline
+        let after = json!({"tokenUsage":{"total":{"inputTokens":1120,"cachedInputTokens":480,"outputTokens":230},"last":{"inputTokens":120,"cachedInputTokens":80,"outputTokens":30},"modelContextWindow":10000}});
+        handle(&mut st, &sp, &note("thread/tokenUsage/updated", "fork-1", after), &em);
+        assert_eq!((usage_sum().input_tokens, usage_sum().cache_read_tokens, usage_sum().output_tokens), (40, 80, 30));
+
+        // Duplicate identical total emits no extra Usage event
+        let before_cnt = hub.store.events_since("s", 0, 100).unwrap().len();
+        handle(&mut st, &sp, &note("thread/tokenUsage/updated", "fork-1", json!({"tokenUsage":{"total":{"inputTokens":1120,"cachedInputTokens":480,"outputTokens":230},"last":{},"modelContextWindow":10000}})), &em);
+        assert_eq!(hub.store.events_since("s", 0, 100).unwrap().len(), before_cnt);
+
+        // Compaction reset (total < prev) uses `last` rather than clamping to 0
+        let reset = json!({"tokenUsage":{"total":{"inputTokens":300,"cachedInputTokens":100,"outputTokens":50},"last":{"inputTokens":300,"cachedInputTokens":100,"outputTokens":50},"modelContextWindow":10000}});
+        handle(&mut st, &sp, &note("thread/tokenUsage/updated", "fork-1", reset), &em);
+        assert_eq!((usage_sum().input_tokens, usage_sum().cache_read_tokens, usage_sum().output_tokens), (240, 180, 80));
+
+        // 2. Resumed thread whose first tokenUsage arrives while turn_id is already active uses `last`
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let mut st2 = State { thread_id: Some("res-1".into()), resumed: true, turn_id: Some("t1".into()), ..Default::default() };
+        let resumed_turn = json!({"tokenUsage":{"total":{"inputTokens":5000,"cachedInputTokens":4000,"outputTokens":500},"last":{"inputTokens":150,"cachedInputTokens":50,"outputTokens":25},"modelContextWindow":10000}});
+        handle(&mut st2, &sp, &note("thread/tokenUsage/updated", "res-1", resumed_turn), &em2);
+        let u2 = hub2.info("s").unwrap().usage;
+        assert_eq!((u2.input_tokens, u2.cache_read_tokens, u2.output_tokens), (100, 50, 25));
     }
 }

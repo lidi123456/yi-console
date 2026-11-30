@@ -3118,8 +3118,9 @@ export default interface Resources {
     "barChart": "柱状图",
     "billedInCreditsNoTokens": "按积分计费（未上报 token）",
     "cache": "缓存",
+    "cacheWrite": "缓存写",
     "calculatingTheFirstReadOf": "统计中…（第一次要读一遍工具日志，可能要几秒）",
-    "claudeCodeCodexQoderAnd": "Claude Code、Codex、Qoder、CodeBuddy 的用量读自这台主机上工具自己的日志，终端里直接用的也算在内；Kiro、Antigravity 只统计 Yi Console 里的会话。Qoder、Kiro 按积分（credits）计，CodeBuddy 同时记录 token 与积分，费用只有 Claude Code 在 Yi Console 会话里会上报。",
+    "claudeCodeCodexQoderAnd": "Claude Code、Codex、Antigravity、Qoder、CodeBuddy 的用量读自这台主机上工具自己的日志，终端里直接用的也算在内（Antigravity 的旧版记录会回退到 Yi Console 数据库）；Kiro 只统计 Yi Console 里的会话，Cursor 暂不上报单轮用量。Qoder、Kiro 按积分（credits）计，CodeBuddy 同时记录 token 与积分，费用仅统计 Claude Code 在 Yi Console 对话模式里上报的值。",
     "cost": "费用",
     "credits": "积分",
     "custom": "自定义",
@@ -3289,6 +3290,7 @@ export default interface Resources {
   },
   "usageDialog": {
     "allAccountsQuota": "该工具已配置的全部账号额度",
+    "billedInCreditsNote": "按积分（credits）计费，工具未上报 token 明细。",
     "cacheRead": "缓存读取",
     "cacheWrite": "缓存写入",
     "context": "上下文",

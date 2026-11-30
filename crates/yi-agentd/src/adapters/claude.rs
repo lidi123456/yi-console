@@ -187,6 +187,8 @@ struct State {
     block_n: HashMap<String, u32>,
     perms: HashMap<String, PendingPerm>,
     last_cost: f64,
+    /// Cumulative token totals from `modelUsage` when Claude reports cumulative per-model stats
+    last_model_usage: Option<(u64, u64, u64, u64)>,
     req_n: u64,
     /// The user clicked interrupt: this turn's error_during_execution isn't shown as an error
     interrupting: bool,
@@ -620,16 +622,45 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                 total
             };
             st.last_cost = total;
-            em.event(EventBody::Usage {
-                usage: Usage {
-                    input_tokens: u["input_tokens"].as_u64().unwrap_or(0),
-                    output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
-                    cache_read_tokens: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
-                    cache_write_tokens: u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
-                    cost_usd: cost,
-                    credits: 0.0,
-                },
-            });
+            let u_in = u["input_tokens"].as_u64().unwrap_or(0);
+            let u_out = u["output_tokens"].as_u64().unwrap_or(0);
+            let u_cr = u["cache_read_input_tokens"].as_u64().unwrap_or(0);
+            let u_cw = u["cache_creation_input_tokens"].as_u64().unwrap_or(0);
+            let (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) =
+                match sum_model_usage(&v["modelUsage"]) {
+                    Some((mi, mo, mcr, mcw, _mcost)) if st.last_model_usage.is_none() => {
+                        st.last_model_usage = Some((mi, mo, mcr, mcw));
+                        (mi, mo, mcr, mcw)
+                    }
+                    Some((mi, mo, mcr, mcw, mcost)) if cost > 0.0 && mcost > 0.0 => {
+                        let is_cumulative = (mcost - total).abs() < (mcost - cost).abs();
+                        if is_cumulative {
+                            let prev_m = st.last_model_usage.replace((mi, mo, mcr, mcw));
+                            match prev_m {
+                                Some(p) if mi >= p.0 && mo >= p.1 && mcr >= p.2 && mcw >= p.3 => {
+                                    (mi - p.0, mo - p.1, mcr - p.2, mcw - p.3)
+                                }
+                                _ => (u_in, u_out, u_cr, u_cw),
+                            }
+                        } else {
+                            st.last_model_usage = Some((mi, mo, mcr, mcw));
+                            (mi, mo, mcr, mcw)
+                        }
+                    }
+                    _ => (u_in, u_out, u_cr, u_cw),
+                };
+            if input_tokens + output_tokens + cache_read_tokens + cache_write_tokens > 0 || cost > 0.0 {
+                em.event(EventBody::Usage {
+                    usage: Usage {
+                        input_tokens,
+                        output_tokens,
+                        cache_read_tokens,
+                        cache_write_tokens,
+                        cost_usd: cost,
+                        credits: 0.0,
+                    },
+                });
+            }
             let interrupted = std::mem::take(&mut st.interrupting) && v["subtype"] == "error_during_execution";
             if v["is_error"].as_bool().unwrap_or(false) && !interrupted {
                 let msg = v["result"]
@@ -662,6 +693,26 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
         _ => {}
     }
     out
+}
+
+fn sum_model_usage(mu: &Value) -> Option<(u64, u64, u64, u64, f64)> {
+    let obj = mu.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let mut input = 0u64;
+    let mut output = 0u64;
+    let mut cache_read = 0u64;
+    let mut cache_write = 0u64;
+    let mut cost = 0.0f64;
+    for v in obj.values() {
+        input += v["inputTokens"].as_u64().unwrap_or(0);
+        output += v["outputTokens"].as_u64().unwrap_or(0);
+        cache_read += v["cacheReadInputTokens"].as_u64().unwrap_or(0);
+        cache_write += v["cacheCreationInputTokens"].as_u64().unwrap_or(0);
+        cost += v["costUSD"].as_f64().unwrap_or(0.0);
+    }
+    (input + output + cache_read + cache_write > 0).then_some((input, output, cache_read, cache_write, cost))
 }
 
 /// models in the initialize response
@@ -1099,6 +1150,73 @@ mod tests {
         assert!(st.perms.contains_key("r3"));
         let evs = hub.store.events_since("s", 0, 20).unwrap();
         assert_eq!(evs.len(), 1);
+    }
+
+    #[test]
+    fn result_uses_model_usage_for_both_cumulative_and_per_turn() {
+        // 1. Cumulative modelUsage (includes subagent model calls)
+        let (hub1, em1, _rx1) = crate::hub::test_emitter();
+        let mut st1 = State::default();
+        handle(
+            &mut st1,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.5,
+                "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "modelUsage": {
+                    "claude-opus": {"inputTokens": 100, "outputTokens": 20, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "costUSD": 0.3},
+                    "claude-haiku": {"inputTokens": 200, "outputTokens": 50, "cacheReadInputTokens": 100, "cacheCreationInputTokens": 0, "costUSD": 0.2}
+                }
+            }),
+            &em1,
+        );
+        handle(
+            &mut st1,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.8,
+                "usage": {"input_tokens": 50, "output_tokens": 10, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "modelUsage": {
+                    "claude-opus": {"inputTokens": 150, "outputTokens": 30, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "costUSD": 0.45},
+                    "claude-haiku": {"inputTokens": 250, "outputTokens": 60, "cacheReadInputTokens": 200, "cacheCreationInputTokens": 0, "costUSD": 0.35}
+                }
+            }),
+            &em1,
+        );
+        let u1 = hub1.info("s").unwrap().usage;
+        assert_eq!((u1.input_tokens, u1.output_tokens, u1.cache_read_tokens), (400, 90, 200));
+        assert!((u1.cost_usd - 0.8).abs() < 1e-6);
+
+        // 2. Per-turn modelUsage (mcost == turn cost < cumulative total_cost_usd)
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let mut st2 = State::default();
+        handle(
+            &mut st2,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.5,
+                "usage": {"input_tokens": 100, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "modelUsage": {"claude-opus": {"inputTokens": 100, "outputTokens": 20, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0, "costUSD": 0.5}}
+            }),
+            &em2,
+        );
+        handle(
+            &mut st2,
+            &json!({
+                "type": "result",
+                "subtype": "success",
+                "total_cost_usd": 0.9,
+                "usage": {"input_tokens": 60, "output_tokens": 15, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                "modelUsage": {"claude-opus": {"inputTokens": 80, "outputTokens": 25, "cacheReadInputTokens": 40, "cacheCreationInputTokens": 0, "costUSD": 0.4}}
+            }),
+            &em2,
+        );
+        let u2 = hub2.info("s").unwrap().usage;
+        assert_eq!((u2.input_tokens, u2.output_tokens, u2.cache_read_tokens), (180, 45, 40));
+        assert!((u2.cost_usd - 0.9).abs() < 1e-6);
     }
 }
 

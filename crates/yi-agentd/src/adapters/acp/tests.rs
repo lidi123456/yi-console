@@ -3706,4 +3706,153 @@ mod model_config_tests {
         assert!(st.agy.bg_tasks.is_empty());
         assert!(st.agy.prompt_subs.is_empty());
     }
+
+    #[test]
+    fn antigravity_watch_and_subagent_emit_incremental_usage() {
+        let root = tempfile::tempdir().unwrap();
+        let p_logs = root.path().join("p-1").join(".system_generated").join("logs");
+        let s_logs = root.path().join("sub-1").join(".system_generated").join("logs");
+        std::fs::create_dir_all(&p_logs).unwrap();
+        std::fs::create_dir_all(&s_logs).unwrap();
+
+        let parent_pre = [
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":100,"cache_read_tokens":200,"output_tokens":30,"content":"spawning"}),
+        ];
+        std::fs::write(
+            p_logs.join("transcript_full.jsonl"),
+            parent_pre.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+        ).unwrap();
+        let sub_steps = [
+            json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"sub"}),
+            json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":100,"cache_read_tokens":300,"output_tokens":40,"content":"sub done"}),
+        ];
+        std::fs::write(
+            s_logs.join("transcript_full.jsonl"),
+            sub_steps.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+        ).unwrap();
+
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st = State { session_id: Some("p-1".into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
+        let mut watch = AgyWatch::new("p-1".into(), root.path().to_path_buf(), 2, 2, Some("end_turn".into()), HashMap::new(), HashMap::new(), false);
+        watch.add_subagent("sub-1".into(), Some(0));
+        watch.detached = true;
+        st.agy.watch = Some(watch);
+
+        // Tick 1: subagent usage emitted once
+        poll_agy_watch(&mut st, &spec, &em);
+        let u1 = hub.info("s").unwrap().usage;
+        assert_eq!((u1.input_tokens, u1.cache_read_tokens, u1.output_tokens), (100, 300, 40));
+
+        // Tick 2 without new steps: no duplicate usage
+        poll_agy_watch(&mut st, &spec, &em);
+        let u2 = hub.info("s").unwrap().usage;
+        assert_eq!((u2.input_tokens, u2.cache_read_tokens, u2.output_tokens), (100, 300, 40));
+
+        // Parent wakeup step appears on disk -> emitted once
+        let mut parent_post = parent_pre.to_vec();
+        parent_post.push(json!({"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] sender=sub-1 content=ok\n</SYSTEM_MESSAGE>"}));
+        parent_post.push(json!({"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","input_tokens":200,"cache_read_tokens":500,"output_tokens":60,"content":"all done"}));
+        std::fs::write(
+            p_logs.join("transcript_full.jsonl"),
+            parent_post.iter().map(|v| v.to_string()).collect::<Vec<_>>().join("\n") + "\n",
+        ).unwrap();
+        poll_agy_watch(&mut st, &spec, &em);
+        let u3 = hub.info("s").unwrap().usage;
+        assert_eq!((u3.input_tokens, u3.cache_read_tokens, u3.output_tokens), (300, 800, 100));
+    }
+
+    #[test]
+    fn prompt_error_resets_kiro_turn_credits() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = kiro_spec();
+        let mut st = State { session_id: Some("k-err".into()), ..Default::default() };
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","method":"_kiro.dev/metadata","params":{"meteringUsage":[{"unit":"credit","value":1.5}]}}),
+            &em,
+        ).unwrap();
+        st.pending.insert(1, Pending::Prompt);
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"boom"}}),
+            &em,
+        ).unwrap();
+        assert_eq!(st.kiro.turn_credits, 0.0);
+        assert!((hub.info("s").unwrap().usage.credits - 1.5).abs() < f64::EPSILON);
+
+        // Next prompt ending with 0 new credits does not re-emit 1.5
+        st.pending.insert(2, Pending::Prompt);
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!((hub.info("s").unwrap().usage.credits - 1.5).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn qoder_and_codebuddy_incremental_session_usage() {
+        // 1. Qoder: seed on Load, emit increment on Prompt and wakeup
+        let q_dir = tempfile::tempdir().unwrap();
+        let q_proj = q_dir.path().join("projects").join("p1");
+        std::fs::create_dir_all(&q_proj).unwrap();
+        let q_file = q_proj.join("q-sess.jsonl");
+        let q1 = r#"{"type":"assistant","cwd":"/repo/q","timestamp":"2026-11-11T10:00:00Z","message":{"id":"m1","model":"smodel","usage":{"input_tokens":0,"output_tokens":0,"credits":0.4,"billable":true,"request_id":"req-1"}}}"#;
+        std::fs::write(&q_file, format!("{q1}\n")).unwrap();
+
+        let (hub_q, em_q, _rx_q) = crate::hub::test_emitter();
+        let mut q_spec = agy_test_spec();
+        q_spec.tool = ToolKind::Qoder;
+        q_spec.resume = Some("q-sess".into());
+        let mut st_q = State {
+            resumed: true,
+            qoder: QoderState { config_dir: Some(q_dir.path().to_path_buf()), ..Default::default() },
+            ..Default::default()
+        };
+        st_q.pending.insert(1, Pending::Load);
+        handle(&mut st_q, &q_spec, &json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"q-sess"}}), &em_q).unwrap();
+        assert_eq!(hub_q.info("s").unwrap().usage.credits, 0.0);
+
+        let q2 = r#"{"type":"assistant","cwd":"/repo/q","timestamp":"2026-11-11T10:01:00Z","message":{"id":"m2","model":"smodel","usage":{"input_tokens":0,"output_tokens":0,"credits":0.6,"billable":true,"request_id":"req-2"}}}"#;
+        std::fs::write(&q_file, format!("{q1}\n{q2}\n")).unwrap();
+        st_q.pending.insert(2, Pending::Prompt);
+        handle(&mut st_q, &q_spec, &json!({"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}), &em_q).unwrap();
+        assert!((hub_q.info("s").unwrap().usage.credits - 0.6).abs() < 1e-6);
+
+        let q3 = r#"{"type":"assistant","cwd":"/repo/q","timestamp":"2026-11-11T10:02:00Z","message":{"id":"m3","model":"smodel","usage":{"input_tokens":0,"output_tokens":0,"credits":0.25,"billable":true,"request_id":"req-3"}}}"#;
+        std::fs::write(&q_file, format!("{q1}\n{q2}\n{q3}\n")).unwrap();
+        st_q.qoder.wake = Some(QoderWake { last: now_ms() - 60_000, trailing_text: true, pre_open: std::collections::HashSet::new() });
+        qoder_wake_settle(&mut st_q, &em_q);
+        assert!((hub_q.info("s").unwrap().usage.credits - 0.85).abs() < 1e-6);
+
+        // 2. CodeBuddy: seed on Load, emit tokens + credits from jsonl without double-counting usage_update
+        let cb_dir = tempfile::tempdir().unwrap();
+        let cb_proj = cb_dir.path().join("p1");
+        std::fs::create_dir_all(&cb_proj).unwrap();
+        let cb_file = cb_proj.join("cb-sess.jsonl");
+        let cb1 = r#"{"type":"message","role":"assistant","cwd":"/repo/cb","sessionId":"cb-sess","timestamp":1793350000000,"providerData":{"messageId":"msg-1","requestModelId":"glm-5.3","rawUsage":{"prompt_tokens":1000,"completion_tokens":50,"prompt_cache_hit_tokens":400,"credit":1.0}}}"#;
+        std::fs::write(&cb_file, format!("{cb1}\n")).unwrap();
+
+        let (hub_c, em_c, _rx_c) = crate::hub::test_emitter();
+        let mut cb_spec = agy_test_spec();
+        cb_spec.tool = ToolKind::Codebuddy;
+        cb_spec.resume = Some("cb-sess".into());
+        let mut st_c = State {
+            resumed: true,
+            codebuddy: CodebuddyState { projects_dir: Some(cb_dir.path().to_path_buf()), ..Default::default() },
+            ..Default::default()
+        };
+        st_c.pending.insert(1, Pending::Load);
+        handle(&mut st_c, &cb_spec, &json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"cb-sess"}}), &em_c).unwrap();
+        assert_eq!(hub_c.info("s").unwrap().usage.input_tokens, 0);
+
+        handle(&mut st_c, &cb_spec, &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"cb-sess","update":{"sessionUpdate":"usage_update","used":2000,"size":10000,"cost":{"amount":2.0,"currency":"credits"}}}}), &em_c).unwrap();
+        let cb2 = r#"{"type":"message","role":"assistant","cwd":"/repo/cb","sessionId":"cb-sess","timestamp":1793350005000,"providerData":{"messageId":"msg-2","requestModelId":"glm-5.3","rawUsage":{"prompt_tokens":2000,"completion_tokens":80,"prompt_cache_hit_tokens":500,"credit":2.0}}}"#;
+        std::fs::write(&cb_file, format!("{cb1}\n{cb2}\n")).unwrap();
+        st_c.pending.insert(2, Pending::Prompt);
+        handle(&mut st_c, &cb_spec, &json!({"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}), &em_c).unwrap();
+        let uc = hub_c.info("s").unwrap().usage;
+        assert_eq!((uc.input_tokens, uc.cache_read_tokens, uc.output_tokens), (1500, 500, 80));
+        assert!((uc.credits - 2.0).abs() < 1e-6);
+    }
 }
