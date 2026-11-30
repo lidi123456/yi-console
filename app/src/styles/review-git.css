@@ -645,6 +645,125 @@
   }
 }
 
+/* Proposal A Worktree selector popover (NewSession & Overview QuickStart) */
+.wt-pick-main {
+  width: 100%;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 11px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-2);
+  color: var(--text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s;
+}
+.wt-pick-main:hover {
+  background: var(--bg-3);
+}
+.wt-pick-main.current-pin {
+  background: color-mix(in srgb, var(--link) 8%, var(--bg-2));
+  box-shadow: inset 2.5px 0 0 var(--link);
+}
+.wt-pick-main > .icon {
+  flex: none;
+  color: var(--text-2);
+}
+.wt-pick-main.current-pin > .icon {
+  color: var(--link);
+}
+.wt-pick-main-label {
+  font-weight: 500;
+  flex: none;
+}
+.wt-pick-busy {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+.wt-pick-sec {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 8px 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--text-3);
+}
+.wt-pick-wt-row {
+  padding: 6px 8px;
+}
+.wt-pick-loading-inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+.wt-pick-foot {
+  flex: none;
+  padding: 7px 8px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-2);
+}
+.wt-pick-foot-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 6px 0 9px;
+  border: 1px solid var(--border-2);
+  border-radius: 7px;
+  background: var(--panel);
+  color: var(--text-3);
+}
+.wt-pick-foot-box:focus-within {
+  border-color: var(--link);
+  box-shadow: 0 0 0 2px var(--focus);
+}
+.wt-pick-foot-box input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  padding: 0;
+  background: transparent;
+  box-shadow: none !important;
+  color: var(--text);
+  font-size: 12px;
+}
+.wt-pick-foot-box .icon-btn {
+  width: 20px;
+  height: 20px;
+  color: var(--text-3);
+}
+.wt-pick-foot-box .icon-btn:hover {
+  color: var(--text);
+}
+.wt-pick-foot-apply {
+  flex: none;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 5px;
+  background: var(--link);
+  color: #fff;
+  font-size: 11px;
+  font-weight: 500;
+}
+.wt-pick-foot-apply:hover {
+  opacity: 0.92;
+}
+.wt-pick-pop .wp-bw-item:hover .wp-bw-stat,
+.wt-pick-pop .wp-bw-item:focus-within .wp-bw-stat {
+  display: inline-flex;
+}
+
 /* Changes view: minimalist scope strip & slim single-row bottom Git action dock */
 .wp-scope-strip {
   display: flex;
@@ -2709,19 +2828,6 @@
   }
 }
 
-.ns-wt-auto-hint {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
-  margin-bottom: 10px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--ok) 10%, var(--panel));
-  border: 1px solid color-mix(in srgb, var(--ok) 28%, transparent);
-  color: var(--ok);
-  font-size: 12px;
-}
-
 .ns-wt-chip {
   max-width: 220px;
 }
@@ -2732,6 +2838,14 @@
   border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
   color: var(--ok);
   font-weight: 500;
+}
+.ns-wt-chip[aria-expanded='true'],
+.ov-pick.ov-wt-pick[aria-expanded='true'] {
+  box-shadow: 0 0 0 2px var(--focus);
+}
+.ns-wt-chip.active[aria-expanded='true'],
+.ov-pick.ov-wt-pick.active[aria-expanded='true'] {
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 22%, transparent);
 }
 
 .wt-head-pill {

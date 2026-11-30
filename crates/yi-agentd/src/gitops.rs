@@ -2453,6 +2453,11 @@ fn parse_track(track: &str) -> (Option<u64>, Option<u64>) {
 
 /// List local branches, remote branches, the current branch, and the detected default branch
 pub fn branches(cwd: &str) -> Result<Value> {
+    branches_with(cwd, true)
+}
+
+/// List local branches, optional remote branches, the current branch, and the detected default branch
+pub fn branches_with(cwd: &str, include_remote: bool) -> Result<Value> {
     let dir = crate::paths::expand(cwd);
     let Some(root) = repo_root(&dir) else {
         return Ok(json!({ "repo": null, "current": null, "defaultBranch": null, "branches": [], "remoteBranches": [] }));
@@ -2489,16 +2494,20 @@ pub fn branches(cwd: &str) -> Result<Value> {
             "merged": merged,
         }));
     }
-    let remote_branches: Vec<String> = git_ok(
-        &root,
-        &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes"],
-    )
-    .unwrap_or_default()
-    .lines()
-    .map(str::trim)
-    .filter(|s| !s.is_empty() && s.contains('/') && !s.ends_with("/HEAD"))
-    .map(str::to_string)
-    .collect();
+    let remote_branches: Vec<String> = if include_remote {
+        git_ok(
+            &root,
+            &["for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/remotes"],
+        )
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.contains('/') && !s.ends_with("/HEAD"))
+        .map(str::to_string)
+        .collect()
+    } else {
+        Vec::new()
+    };
     Ok(json!({
         "repo": root.display().to_string(),
         "current": current,
@@ -5142,6 +5151,17 @@ mod tests {
         assert!(remotes.contains(&"origin/main"), "{remotes:?}");
         assert!(remotes.contains(&"origin/release/1.0"), "{remotes:?}");
         assert!(!remotes.contains(&"origin/HEAD"), "{remotes:?}");
+
+        let local_only = branches_with(&cwd, false).unwrap();
+        assert!(local_only["remoteBranches"].as_array().unwrap().is_empty());
+        let locals: Vec<&str> = local_only["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v["name"].as_str())
+            .collect();
+        assert!(locals.contains(&"main"), "{locals:?}");
+        assert!(locals.contains(&"release/1.0"), "{locals:?}");
     }
 
     #[test]

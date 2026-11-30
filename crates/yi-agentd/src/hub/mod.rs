@@ -22,7 +22,7 @@ use models::{base_model, models_path, sanitize_effort, SessionModels};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use terminal::{norm_cwd, start_when_sized};
 use tokio::sync::{broadcast, mpsc};
@@ -522,6 +522,8 @@ pub struct Hub {
     pub accounts: Arc<crate::accounts::AccountManager>,
     /// Interactive / device-auth account login manager
     pub logins: Arc<crate::account_login::LoginManager>,
+    /// Monotonic generation bumped whenever a worktree branch is mutated or authoritatively synced so stale background snapshots are discarded before persisting
+    worktree_sync_gen: AtomicU64,
     #[cfg(test)]
     pub(crate) after_user_emit_hook: Mutex<Option<Box<dyn FnOnce(&str) + Send>>>,
 }
@@ -629,6 +631,7 @@ impl Hub {
             config_checked: Mutex::new(HashSet::new()),
             accounts,
             logins,
+            worktree_sync_gen: AtomicU64::new(0),
             #[cfg(test)]
             after_user_emit_hook: Mutex::new(None),
         });
@@ -662,6 +665,7 @@ impl Hub {
             config_checked: Mutex::new(HashSet::new()),
             accounts,
             logins,
+            worktree_sync_gen: AtomicU64::new(0),
             #[cfg(test)]
             after_user_emit_hook: Mutex::new(None),
         });

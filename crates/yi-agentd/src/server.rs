@@ -884,9 +884,10 @@ pub async fn dispatch(
         }
         GIT_STATUS => {
             let cwd = s(&p, "cwd")?;
+            let start_gen = hub.worktree_sync_gen();
             let val = crate::statusline::git_info(cwd).await.unwrap_or(Value::Null);
             if let Some(branch) = val["branch"].as_str() {
-                hub.sync_worktree_branch_for_cwd(cwd, branch);
+                hub.sync_worktree_branch_for_cwd_if_fresh(cwd, branch, start_gen);
             }
             val
         }
@@ -1004,23 +1005,16 @@ pub async fn dispatch(
         GIT_WORKTREES => {
             let cwd = s(&p, "cwd")?.to_string();
             let details = p["details"].as_bool().unwrap_or(false);
+            let start_gen = hub.worktree_sync_gen();
             let val = tokio::task::spawn_blocking(move || crate::gitops::worktrees_with(&cwd, details)).await??;
-            if let Some(items) = val["worktrees"].as_array() {
-                for item in items {
-                    if item["detached"].as_bool() != Some(true) {
-                        if let (Some(wt_path), Some(wt_branch)) =
-                            (item["path"].as_str(), item["branch"].as_str())
-                        {
-                            hub.sync_worktree_branch_for_cwd(wt_path, wt_branch);
-                        }
-                    }
-                }
-            }
+            let pairs = collect_worktree_branch_pairs(&val);
+            hub.sync_worktree_branches_async(pairs, start_gen);
             val
         }
         GIT_BRANCHES => {
             let cwd = s(&p, "cwd")?.to_string();
-            tokio::task::spawn_blocking(move || crate::gitops::branches(&cwd)).await??
+            let include_remote = p["includeRemote"].as_bool().unwrap_or(true);
+            tokio::task::spawn_blocking(move || crate::gitops::branches_with(&cwd, include_remote)).await??
         }
         GIT_CHECKOUT => {
             let cwd = s(&p, "cwd")?.to_string();
@@ -1028,7 +1022,9 @@ pub async fn dispatch(
             let branch = s(&p, "branch")?.to_string();
             let create = p["create"].as_bool().unwrap_or(false);
             let base = p["base"].as_str().map(str::to_string);
+            hub.bump_worktree_sync_gen();
             let val = tokio::task::spawn_blocking(move || crate::gitops::checkout(&cwd, &branch, create, base.as_deref())).await??;
+            hub.bump_worktree_sync_gen();
             crate::statusline::invalidate_all();
             if let Some(live) = val["branch"].as_str() {
                 hub.sync_worktree_branch_for_cwd(&cwd_sync, live);
@@ -1041,6 +1037,7 @@ pub async fn dispatch(
             let old_branch = p["oldBranch"].as_str().map(str::to_string);
             let old_given = old_branch.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
             let new_branch = s(&p, "newBranch")?.to_string();
+            hub.bump_worktree_sync_gen();
             let (val, worktrees_opt) = tokio::task::spawn_blocking(move || {
                 let val = crate::gitops::rename_branch(&cwd, old_branch.as_deref(), &new_branch, false)?;
                 let wts = if old_given {
@@ -1051,19 +1048,11 @@ pub async fn dispatch(
                 Ok::<_, anyhow::Error>((val, wts))
             })
             .await??;
+            hub.bump_worktree_sync_gen();
             crate::statusline::invalidate_all();
             if let Some(wts) = worktrees_opt {
-                if let Some(items) = wts["worktrees"].as_array() {
-                    for item in items {
-                        if item["detached"].as_bool() != Some(true) {
-                            if let (Some(wt_path), Some(wt_branch)) =
-                                (item["path"].as_str(), item["branch"].as_str())
-                            {
-                                hub.sync_worktree_branch_for_cwd(wt_path, wt_branch);
-                            }
-                        }
-                    }
-                }
+                let pairs = collect_worktree_branch_pairs(&wts);
+                hub.sync_worktree_branches_batch(&pairs);
             } else if let Some(live) = val["branch"].as_str() {
                 hub.sync_worktree_branch_for_cwd(&cwd_sync, live);
             }
@@ -1912,6 +1901,23 @@ fn grep_opts(p: &Value) -> crate::fsapi::GrepOpts {
         preserve_case: p["preserveCase"].as_bool().unwrap_or(false),
         overrides,
     }
+}
+
+fn collect_worktree_branch_pairs(val: &Value) -> Vec<(String, String)> {
+    val["worktrees"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| item["detached"].as_bool() != Some(true))
+                .filter_map(|item| {
+                    let wt_path = item["path"].as_str()?;
+                    let wt_branch = item["branch"].as_str()?;
+                    Some((wt_path.to_string(), wt_branch.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -21,6 +21,7 @@ import { NewSessionStats } from './NewSessionStats';
 import { askText, openMenu, type MenuItem } from './Overlay';
 import { nextPerm, PermPicker } from './PermPicker';
 import { useWorktreeChoice } from './WorktreePicker';
+import { WorktreePopover } from './WorktreePopover';
 
 const tx = getT('newSession');
 const tb = getT('bots');
@@ -319,6 +320,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [detecting, setDetecting] = useState(false);
   const [models, setModels] = useState<ModelOption[] | null>(null);
   const [permOpen, setPermOpen] = useState(false);
+  const [wtOpen, setWtOpen] = useState(false);
   const [drag, setDrag] = useState(false);
   const [statsOpen, setStatsOpen] = useState(() =>
     isMobile() ? lsGet<boolean>('ns-stats-open-mobile', false) : lsGet<boolean>('ns-stats-open', true),
@@ -327,6 +329,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const cmdInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const imageInput = useRef<HTMLInputElement>(null);
+  const wtChipRef = useRef<HTMLButtonElement>(null);
 
   const host = hosts.find((h) => h.config.id === hostId);
   const st = host?.status ?? {};
@@ -523,7 +526,25 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     cwd,
     enabled: wtEnabled,
     hostSessions: hostSessions[hostId] ?? [],
+    defaultToMain: !!ns.handoff,
   });
+  useEffect(() => {
+    setWtOpen(false);
+  }, [hostId, cwd, wtEnabled, wt.canUseWorktree, busy]);
+
+  const wtChipSnapshotRef = useRef<{ visible: boolean; active: boolean; label: string }>({
+    visible: false,
+    active: false,
+    label: '',
+  });
+  if (!busy) {
+    wtChipSnapshotRef.current = {
+      visible: wtEnabled && wt.canUseWorktree,
+      active: wt.choice.kind !== 'main',
+      label: wt.chipLabel,
+    };
+  }
+  const wtChipView = wtChipSnapshotRef.current;
 
   const switchHost = (id: string) => {
     if (id === hostId) return;
@@ -618,12 +639,15 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     let info: SessionInfo | null = null;
     let message = prompt;
     try {
+      const resolved = wtEnabled ? await wt.resolveForSubmit() : null;
       const targetCwd =
-        wtEnabled && wt.choice.kind === 'existing'
-          ? wt.choice.path
-          : wtEnabled && wt.choice.kind === 'main' && wt.isGitRepo
-            ? wt.mainDir
-            : cwd.trim();
+        resolved && resolved.choice.kind === 'existing'
+          ? resolved.choice.path
+          : resolved && resolved.choice.kind === 'new' && resolved.isGitRepo
+            ? resolved.mainDir
+            : resolved && resolved.choice.kind === 'main' && resolved.isGitRepo && resolved.curLinkedWt
+              ? resolved.mainDir
+              : cwd.trim();
       info = await rpc<SessionInfo>(hostId, 'session.create', {
         tool,
         cwd: targetCwd,
@@ -639,9 +663,13 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         resumeId: ns.resumeId,
         handoffFrom: ns.handoff?.fromId,
         title: ns.title,
-        worktree: wtEnabled && wt.choice.kind === 'new' ? true : undefined,
-        worktreeBranch: wtEnabled && wt.choice.kind === 'new' && wt.choice.branch ? wt.choice.branch : undefined,
-        worktreeBase: wtEnabled && wt.choice.kind === 'new' && wt.choice.base ? wt.choice.base : undefined,
+        worktree: resolved && resolved.choice.kind === 'new' ? true : undefined,
+        worktreeBranch:
+          resolved && resolved.choice.kind === 'new' && resolved.choice.branch ? resolved.choice.branch : undefined,
+        worktreeBase:
+          resolved && resolved.choice.kind === 'new' && resolved.choice.base && resolved.choice.base !== 'HEAD'
+            ? resolved.choice.base
+            : undefined,
         cols: 120,
         rows: 32,
       });
@@ -749,12 +777,6 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     <div className="page ns-page">
       <div className={`ns-center${showStats ? ' ns-with-stats' : ''}`}>
         <div className="ns-hero">
-          {wt.autoSelected && (
-            <div className="ns-wt-auto-hint" role="status">
-              <Icon name="git-branch" size={13} />
-              <span>{tx('worktreeAutoSelectedHint')}</span>
-            </div>
-          )}
           {showStats ? (
             <button type="button" className="ns-title ns-title-toggle" aria-expanded={statsOpen} onClick={toggleStats}>
               <Icon name={statsOpen ? 'up' : 'down'} size={14} />
@@ -819,17 +841,44 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
             <span className="truncate">{baseName(shortPath(cwd, home))}</span>
             <Icon name="down" size={11} />
           </button>
-          {wtEnabled && wt.isGitRepo && (
-            <button
-              type="button"
-              className={`ns-chip ns-wt-chip ${wt.choice.kind !== 'main' ? 'active' : ''}`}
-              title={tx('worktreeChipTip')}
-              onClick={(e) => menuUnder(e, wt.buildMenuItems(home))}
-            >
-              <Icon name="git-branch" size={14} />
-              <span className="truncate">{wt.chipLabel}</span>
-              <Icon name="down" size={11} />
-            </button>
+          {wtChipView.visible && (
+            <>
+              <button
+                ref={wtChipRef}
+                type="button"
+                disabled={busy}
+                className={`ns-chip ns-wt-chip ${wtChipView.active ? 'active' : ''}`}
+                title={tx('worktreeChipTip')}
+                aria-expanded={!busy && wtOpen}
+                aria-haspopup="dialog"
+                onClick={() => setWtOpen((v) => !v)}
+              >
+                <Icon name="git-branch" size={14} />
+                <span className="truncate">{wtChipView.label}</span>
+                <Icon name="down" size={11} />
+              </button>
+              {!busy && wtOpen && wtChipRef.current && (
+                <WorktreePopover
+                  anchor={wtChipRef.current}
+                  home={home}
+                  currentBranch={wt.currentBranch}
+                  defaultBranch={wt.defaultBranch}
+                  detachedHead={wt.detachedHead}
+                  detachedSha={wt.detachedSha}
+                  hasCommits={wt.hasCommits}
+                  busyInMain={wt.busyInMain}
+                  choice={wt.choice}
+                  branches={wt.branches}
+                  branchesLoading={wt.branchesLoading}
+                  existingWorktrees={wt.existingWorktrees}
+                  detailsLoading={wt.detailsLoading}
+                  hostSessions={hostSessions[hostId] ?? []}
+                  onOpenTab={wt.ensureExpandedData}
+                  onSelect={wt.selectChoice}
+                  onClose={() => setWtOpen(false)}
+                />
+              )}
+            </>
           )}
           <button
             type="button"

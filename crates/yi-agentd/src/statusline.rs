@@ -50,10 +50,11 @@ pub async fn query(hub: &Arc<Hub>, sid: &str, want_git: bool) -> Result<Value> {
     }
     let info = hub.info(sid)?;
     let st = hub.settings.read().unwrap().status_line.clone();
+    let start_gen = hub.worktree_sync_gen();
     let git = if want_git { git_info(&info.cwd).await } else { None };
     if info.worktree.is_some() {
         if let Some(b) = git.as_ref().and_then(|g| g["branch"].as_str()) {
-            hub.sync_worktree_branch_for_cwd(&info.cwd, b);
+            hub.sync_worktree_branch_for_cwd_if_fresh(&info.cwd, b, start_gen);
         }
     }
 

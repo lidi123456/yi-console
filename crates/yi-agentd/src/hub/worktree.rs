@@ -129,6 +129,7 @@ impl Hub {
                 drop(busy_guard.take());
                 return Err(e);
             }
+            self.bump_worktree_sync_gen();
             let has_history = cur.external_id.is_some() || self.store.count_user_messages(id).unwrap_or(0) > 0;
             if has_history {
                 let note = format!(
@@ -159,6 +160,16 @@ impl Hub {
         Ok(updated)
     }
 
+    /// Current worktree branch-sync generation (incremented on every explicit branch mutation)
+    pub fn worktree_sync_gen(&self) -> u64 {
+        self.worktree_sync_gen.load(Ordering::Acquire)
+    }
+
+    /// Increment the worktree branch-sync generation to invalidate in-flight passive branch snapshots
+    pub fn bump_worktree_sync_gen(&self) -> u64 {
+        self.worktree_sync_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
     /// Rename the Git branch bound to this session's worktree (`git branch -m`), keeping its directory intact
     pub fn rename_worktree_branch(self: &Arc<Self>, id: &str, new_branch: &str) -> Result<SessionInfo> {
         let rt = self.get(id)?;
@@ -166,7 +177,9 @@ impl Hub {
         if cur.worktree.is_none() {
             bail!("当前会话没有绑定独立 Worktree");
         }
+        self.bump_worktree_sync_gen();
         let res = crate::gitops::rename_branch(&cur.cwd, None, new_branch, false)?;
+        self.bump_worktree_sync_gen();
         let old_branch = res["oldBranch"].as_str().unwrap_or("");
         let final_branch = res["branch"].as_str().unwrap_or(new_branch);
         let changed = res["changed"].as_bool().unwrap_or(false);
@@ -183,30 +196,176 @@ impl Hub {
         self.info(id)
     }
 
-    /// Reconcile `SessionInfo.worktree.branch` for every session bound to the worktree checkout at `cwd`
+    /// Authoritatively reconcile `SessionInfo.worktree.branch` for every session bound to `cwd`
     pub fn sync_worktree_branch_for_cwd(&self, cwd: &str, live_branch: &str) {
-        let branch = live_branch.trim();
-        if branch.is_empty() || branch == "HEAD" || branch == "HEAD（游离）" {
+        self.bump_worktree_sync_gen();
+        self.sync_worktree_branch_for_cwd_inner(cwd, live_branch, None);
+    }
+
+    /// Passively reconcile `SessionInfo.worktree.branch` for `cwd` only if `expected_gen` still matches and on-disk HEAD confirms drift
+    pub fn sync_worktree_branch_for_cwd_if_fresh(&self, cwd: &str, live_branch: &str, expected_gen: u64) {
+        self.sync_worktree_branch_for_cwd_inner(cwd, live_branch, Some(expected_gen));
+    }
+
+    fn reconcile_session_branch(
+        &self,
+        rt: &SessionRt,
+        sess_cwd: &str,
+        cur_branch: &str,
+        proposed_branch: &str,
+        expected_gen: Option<u64>,
+        cwd_keys: Option<(&str, &str)>,
+    ) -> bool {
+        let verified_branch = if let Some(g) = expected_gen {
+            let Some(actual) = crate::gitops::current_branch(Path::new(sess_cwd)) else {
+                return true;
+            };
+            let Some(trimmed) = valid_synced_branch_name(&actual) else {
+                return true;
+            };
+            if trimmed == cur_branch {
+                return true;
+            }
+            if self.worktree_sync_gen() != g {
+                return false;
+            }
+            trimmed.to_string()
+        } else {
+            proposed_branch.to_string()
+        };
+        if let Some(info) = self.persist_info_best_effort(rt, |i| {
+            if expected_gen.is_some_and(|g| self.worktree_sync_gen() != g) {
+                return false;
+            }
+            let cwd_ok = cwd_keys.is_none_or(|(raw_key, canon_key)| {
+                norm_cwd(&i.cwd) == raw_key || canonical_cwd_key(&i.cwd) == canon_key
+            });
+            if cwd_ok && i.worktree.as_ref().is_some_and(|w| w.branch != verified_branch) {
+                if let Some(wt) = i.worktree.as_mut() {
+                    wt.branch = verified_branch;
+                    wt.temporary_branch = false;
+                    return true;
+                }
+            }
+            false
+        }) {
+            crate::statusline::invalidate_session(&info.id);
+        }
+        true
+    }
+
+    fn sync_worktree_branch_for_cwd_inner(&self, cwd: &str, live_branch: &str, expected_gen: Option<u64>) {
+        if expected_gen.is_some_and(|g| self.worktree_sync_gen() != g) {
             return;
         }
+        let Some(branch) = valid_synced_branch_name(live_branch) else {
+            return;
+        };
         let raw_key = norm_cwd(cwd);
         let canon_key = canonical_cwd_key(cwd);
         let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
         for rt in list {
-            if let Some(info) = self.persist_info_best_effort(&rt, |i| {
-                let matches_cwd = i.worktree.as_ref().is_some_and(|w| w.branch != branch)
-                    && (norm_cwd(&i.cwd) == raw_key || canonical_cwd_key(&i.cwd) == canon_key);
-                if matches_cwd {
-                    if let Some(wt) = i.worktree.as_mut() {
-                        wt.branch = branch.to_string();
-                        wt.temporary_branch = false;
-                        return true;
-                    }
-                }
-                false
-            }) {
-                crate::statusline::invalidate_session(&info.id);
+            if expected_gen.is_some_and(|g| self.worktree_sync_gen() != g) {
+                return;
             }
+            let candidate = {
+                let i = rt.info.lock().unwrap();
+                i.worktree.as_ref().map(|w| (i.cwd.clone(), w.branch.clone()))
+            };
+            let Some((sess_cwd, cur_branch)) = candidate else {
+                continue;
+            };
+            if cur_branch == branch {
+                continue;
+            }
+            if norm_cwd(&sess_cwd) != raw_key && canonical_cwd_key(&sess_cwd) != canon_key {
+                continue;
+            }
+            if !self.reconcile_session_branch(
+                &rt,
+                &sess_cwd,
+                &cur_branch,
+                branch,
+                expected_gen,
+                Some((&raw_key, &canon_key)),
+            ) {
+                return;
+            }
+        }
+    }
+
+    /// Authoritatively batch-reconcile `SessionInfo.worktree.branch` for `(cwd, live_branch)` pairs in O(W + S_wt)
+    pub fn sync_worktree_branches_batch(&self, pairs: &[(String, String)]) {
+        self.bump_worktree_sync_gen();
+        self.sync_worktree_branches_batch_inner(pairs, None);
+    }
+
+    /// Passively batch-reconcile `SessionInfo.worktree.branch` only while `expected_gen` matches and on-disk HEAD confirms drift
+    pub fn sync_worktree_branches_batch_if_fresh(&self, pairs: &[(String, String)], expected_gen: u64) {
+        self.sync_worktree_branches_batch_inner(pairs, Some(expected_gen));
+    }
+
+    fn sync_worktree_branches_batch_inner(&self, pairs: &[(String, String)], expected_gen: Option<u64>) {
+        if expected_gen.is_some_and(|g| self.worktree_sync_gen() != g) {
+            return;
+        }
+        let valid: Vec<(&str, &str)> = pairs
+            .iter()
+            .filter_map(|(cwd, branch)| valid_synced_branch_name(branch).map(|b| (cwd.as_str(), b)))
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        let mut by_raw: std::collections::HashMap<String, &str> = std::collections::HashMap::with_capacity(valid.len());
+        let mut by_canon: std::collections::HashMap<String, &str> = std::collections::HashMap::with_capacity(valid.len());
+        for &(cwd, branch) in &valid {
+            by_raw.entry(norm_cwd(cwd)).or_insert(branch);
+        }
+        let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+        let mut canon_built = false;
+        for rt in list {
+            if expected_gen.is_some_and(|g| self.worktree_sync_gen() != g) {
+                return;
+            }
+            let candidate = {
+                let i = rt.info.lock().unwrap();
+                i.worktree.as_ref().map(|w| (i.cwd.clone(), w.branch.clone()))
+            };
+            let Some((sess_cwd, cur_branch)) = candidate else {
+                continue;
+            };
+            let raw_key = norm_cwd(&sess_cwd);
+            let live_opt = by_raw.get(&raw_key).copied().or_else(|| {
+                if !canon_built {
+                    for &(cwd, branch) in &valid {
+                        by_canon.entry(canonical_cwd_key(cwd)).or_insert(branch);
+                    }
+                    canon_built = true;
+                }
+                by_canon.get(&canonical_cwd_key(&sess_cwd)).copied()
+            });
+            let Some(live_branch) = live_opt else {
+                continue;
+            };
+            if cur_branch == live_branch {
+                continue;
+            }
+            if !self.reconcile_session_branch(&rt, &sess_cwd, &cur_branch, live_branch, expected_gen, None) {
+                return;
+            }
+        }
+    }
+
+    /// Background batch reconciliation for `git.worktrees` responses so RPC returns without waiting on session locks or disk canonicalization
+    pub(crate) fn sync_worktree_branches_async(self: &Arc<Self>, pairs: Vec<(String, String)>, expected_gen: u64) {
+        if pairs.is_empty() || self.worktree_sync_gen() != expected_gen {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let hub = self.clone();
+            handle.spawn_blocking(move || hub.sync_worktree_branches_batch_if_fresh(&pairs, expected_gen));
+        } else {
+            self.sync_worktree_branches_batch_if_fresh(&pairs, expected_gen);
         }
     }
 
@@ -223,12 +382,13 @@ impl Hub {
         };
         let hub = self.clone();
         let cwd = info.cwd;
+        let start_gen = self.worktree_sync_gen();
         handle.spawn(async move {
             let cwd_bg = cwd.clone();
             if let Ok(Some(branch)) =
                 tokio::task::spawn_blocking(move || crate::gitops::current_branch(Path::new(&cwd_bg))).await
             {
-                hub.sync_worktree_branch_for_cwd(&cwd, &branch);
+                hub.sync_worktree_branch_for_cwd_if_fresh(&cwd, &branch, start_gen);
             }
         });
     }
@@ -252,7 +412,9 @@ impl Hub {
         }
         let prefix = crate::gitops::effective_worktree_branch_prefix(&self.settings.read().unwrap());
         let desired = crate::gitops::format_worktree_branch(&prefix, slug);
+        self.bump_worktree_sync_gen();
         let res = crate::gitops::rename_branch(&cur.cwd, Some(&wt.branch), &desired, true)?;
+        self.bump_worktree_sync_gen();
         let final_branch = res["branch"].as_str().unwrap_or(&desired);
         self.sync_worktree_branch_for_cwd(&cur.cwd, final_branch);
         Ok(res["changed"].as_bool().unwrap_or(false))
@@ -320,6 +482,15 @@ impl Hub {
                 let _ = tokio::task::spawn_blocking(move || hub2.apply_auto_worktree_branch_slug(&sid2, &slug)).await;
             }
         });
+    }
+}
+
+fn valid_synced_branch_name(s: &str) -> Option<&str> {
+    let b = s.trim();
+    if b.is_empty() || b == "HEAD" || b == "HEAD（游离）" {
+        None
+    } else {
+        Some(b)
     }
 }
 

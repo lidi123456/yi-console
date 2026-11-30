@@ -2780,6 +2780,54 @@ async fn worktree_rename_sync_prefix_and_auto_rename() {
         "feat/external-cli"
     );
 
+    // 2b. Batch sync reconciles drifted sessions while leaving non-worktree / unmatched sessions untouched
+    let sid_plain = "55555555-5555-5555-5555-555555555556";
+    let _rx_plain = live(&hub, sid_plain, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_plain).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    run(Path::new(&orig_dir), &["branch", "-m", "feat/batch-synced"]);
+    hub.sync_worktree_branches_batch(&[
+        (repo.to_string_lossy().to_string(), "main".to_string()),
+        (orig_dir.clone(), "feat/batch-synced".to_string()),
+    ]);
+    assert_eq!(
+        hub.info(sid1).unwrap().worktree.as_ref().unwrap().branch,
+        "feat/batch-synced"
+    );
+    assert_eq!(
+        hub.info(sid2).unwrap().worktree.as_ref().unwrap().branch,
+        "feat/batch-synced"
+    );
+    assert!(hub.info(sid_plain).unwrap().worktree.is_none());
+
+    // 2c. Generation-guarded passive sync drops stale snapshots after renames and re-verifies on-disk branch
+    let stale_gen = hub.worktree_sync_gen();
+    let stale_pairs = vec![(orig_dir.clone(), "feat/batch-synced".to_string())];
+    hub.rename_worktree_branch(sid1, "feat/post-rename").unwrap();
+    hub.sync_worktree_branches_batch_if_fresh(&stale_pairs, stale_gen);
+    assert_eq!(
+        hub.info(sid1).unwrap().worktree.as_ref().unwrap().branch,
+        "feat/post-rename"
+    );
+    assert_eq!(
+        hub.info(sid2).unwrap().worktree.as_ref().unwrap().branch,
+        "feat/post-rename"
+    );
+
+    run(Path::new(&orig_dir), &["branch", "-m", "feat/ext-live"]);
+    let gen_now = hub.worktree_sync_gen();
+    hub.sync_worktree_branches_batch_if_fresh(
+        &[(orig_dir.clone(), "feat/outdated-guess".to_string())],
+        gen_now,
+    );
+    assert_eq!(
+        hub.info(sid1).unwrap().worktree.as_ref().unwrap().branch,
+        "feat/ext-live"
+    );
+    assert_eq!(
+        hub.info(sid2).unwrap().worktree.as_ref().unwrap().branch,
+        "feat/ext-live"
+    );
+
     // 3. Auto-rename skips manually renamed (non-temporary) branches, works on temporary ones, and respects prefix=""
     assert!(!hub.apply_auto_worktree_branch_slug(sid1, "should-skip").unwrap());
     {
