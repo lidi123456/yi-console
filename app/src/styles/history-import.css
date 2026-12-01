@@ -1,5 +1,5 @@
 /* ======================================================================
-   External History Import Workspace, Continue CLI Modal & Discovery Banner
+   External History Import Workspace & Continue CLI Modal
    ====================================================================== */
 
 .hi-page {
@@ -869,31 +869,6 @@
   flex: none;
 }
 
-/* NewSession Discovery Banner */
-.ns-discovery-banner {
-  width: 100%;
-  max-width: 720px;
-  margin: 0 auto 14px;
-  padding: 9px 13px;
-  border-radius: 10px;
-  background: var(--bg-2);
-  border: 1px solid var(--border-2);
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-
-.ns-discovery-banner > svg {
-  color: var(--link);
-}
-
-.ns-discovery-txt {
-  flex: 1;
-  min-width: 0;
-  font-size: 12.5px;
-  color: var(--text);
-}
-
 @media (max-width: 760px) {
   .hi-head {
     padding: 12px 14px 10px;
@@ -927,18 +902,9 @@
   :root:not([data-theme='light']) .qm-act.imported-btn {
     border: 1px solid rgba(63, 185, 80, 0.3);
   }
-  :root:not([data-theme='light']) .ns-discovery-banner {
-    background: rgba(68, 147, 248, 0.1);
-    border-color: rgba(68, 147, 248, 0.28);
-  }
 }
 
 :root[data-theme='dark'] .hi-row-cta.hi-row-open,
 :root[data-theme='dark'] .qm-act.imported-btn {
   border: 1px solid rgba(63, 185, 80, 0.3);
-}
-
-:root[data-theme='dark'] .ns-discovery-banner {
-  background: rgba(68, 147, 248, 0.1);
-  border-color: rgba(68, 147, 248, 0.28);
 }

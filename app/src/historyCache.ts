@@ -24,7 +24,6 @@ export interface HostHistoryCache {
 }
 
 const hostCache = new Map<string, HostHistoryCache>();
-const DISMISS_KEY = 'history-discovery-dismissed';
 
 export function getHostHistoryCache(hostId: string): HostHistoryCache | undefined {
   return hostCache.get(hostId);
@@ -36,28 +35,6 @@ export function setHostHistoryCache(hostId: string, cache: HostHistoryCache) {
 
 export function clearHostHistoryCache(hostId: string) {
   hostCache.delete(hostId);
-}
-
-export function isDiscoveryDismissed(hostId: string): boolean {
-  try {
-    const raw = localStorage.getItem(DISMISS_KEY);
-    if (!raw) return false;
-    const map = JSON.parse(raw) as Record<string, number>;
-    return !!map[hostId];
-  } catch {
-    return false;
-  }
-}
-
-export function dismissDiscovery(hostId: string) {
-  try {
-    const raw = localStorage.getItem(DISMISS_KEY);
-    const map = raw ? (JSON.parse(raw) as Record<string, number>) : {};
-    map[hostId] = Date.now();
-    localStorage.setItem(DISMISS_KEY, JSON.stringify(map));
-  } catch {
-    // ignore storage errors
-  }
 }
 
 export interface FetchHostHistoryOpts {
