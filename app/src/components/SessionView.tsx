@@ -937,10 +937,16 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 hostId={hostId}
                 sessionId={sessionId}
                 cwd={info.cwd}
+                jumpingSeq={jumpingSeq}
+                fullIndexed={data.userMessagesLoaded && !data.userMessagesUnsupported}
+                hasMore={data.hasMore}
+                loadingIndex={data.userMessagesLoading}
+                loadingOlder={data.loadingOlder}
                 onJump={jumpToPrompt}
                 onStep={stepPrompt}
                 onToggleOutline={toggleOutlineBtn}
                 onRefill={refillPrompt}
+                onLoadOlder={() => loadOlder(hostId, sessionId).catch(errorToast)}
               />
               {showRail && (
                 <PromptTickRail

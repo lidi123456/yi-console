@@ -12,6 +12,8 @@
   "earlierHistoryHeader": "Earlier history · Full session indexed",
   "earlierRange": "#{{from}}–#{{to}}",
   "expandPrompt": "Expand full prompt",
+  "expandHistory": "Show prompt history",
+  "historyList": "Prompt history",
   "collapsePrompt": "Collapse full prompt",
   "collapseShort": "Collapse",
   "locatePrompt": "Jump to bubble",

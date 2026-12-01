@@ -4,6 +4,12 @@ import { useBack } from '../back';
 import { writeClipboard } from '../clipboard';
 import { parseContextMessage, type ContextRef } from '../contextRefs';
 import { getT, useLang } from '../i18n';
+import {
+  formatPromptFullTime,
+  formatPromptTime,
+  orderPromptsNewestFirst,
+  shouldShowPromptFullDetail,
+} from '../promptNavHelpers';
 import { toast } from '../store';
 import type { UserMessageSummary } from '../types';
 import { clock } from '../util';
@@ -103,10 +109,17 @@ function useCopyFlash() {
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopiedKey(null), 1500);
   };
-  return { copiedKey, copy };
+  const resetCopy = () => {
+    if (timer.current) {
+      clearTimeout(timer.current);
+      timer.current = null;
+    }
+    setCopiedKey(null);
+  };
+  return { copiedKey, copy, resetCopy };
 }
 
-/** Floating bar pinned at the top of the chat viewport when the current prompt bubble scrolls out of view; expands downward in place. */
+/** Floating bar pinned at the top of the chat viewport when the current prompt bubble scrolls out of view; expands downward into reverse-chronological prompt history (and full current detail when needed). */
 export function PromptStickyBar({
   prompts,
   activeSeq,
@@ -117,10 +130,16 @@ export function PromptStickyBar({
   hostId,
   sessionId,
   cwd,
+  jumpingSeq = null,
+  hasMore = false,
+  fullIndexed = true,
+  loadingIndex = false,
+  loadingOlder = false,
   onJump,
   onStep,
   onToggleOutline,
   onRefill,
+  onLoadOlder,
 }: {
   prompts: readonly PromptEntry[];
   activeSeq: number | null;
@@ -131,18 +150,37 @@ export function PromptStickyBar({
   hostId: string;
   sessionId: string;
   cwd?: string;
+  jumpingSeq?: number | null;
+  hasMore?: boolean;
+  fullIndexed?: boolean;
+  loadingIndex?: boolean;
+  loadingOlder?: boolean;
   onJump: (seq: number) => void;
   onStep: (delta: -1 | 1) => void;
   onToggleOutline: () => void;
   onRefill: (entry: PromptEntry) => void;
+  onLoadOlder?: () => void;
 }) {
   useLang();
   const [expanded, setExpanded] = useState(false);
+  const [textTruncated, setTextTruncated] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
-  const { copiedKey, copy } = useCopyFlash();
+  const textRef = useRef<HTMLSpanElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const { copiedKey, copy, resetCopy } = useCopyFlash();
 
   const activeIdx = useMemo(() => resolveActiveIndex(prompts, activeSeq), [prompts, activeSeq]);
   const activePrompt = activeIdx >= 0 ? prompts[activeIdx] : undefined;
+  const historyPrompts = useMemo(() => (prompts.length >= 2 ? orderPromptsNewestFirst(prompts) : []), [prompts]);
+
+  const measureTruncated = () => {
+    const el = textRef.current;
+    setTextTruncated(!!el && el.scrollWidth > el.clientWidth + 1);
+  };
+
+  useEffect(() => {
+    resetCopy();
+  }, [sessionId]);
 
   useEffect(() => {
     setExpanded(false);
@@ -151,6 +189,31 @@ export function PromptStickyBar({
   useEffect(() => {
     if (outlineOpen) setExpanded(false);
   }, [outlineOpen]);
+
+  useEffect(() => {
+    if (!visible || !activePrompt) {
+      setTextTruncated(false);
+      return;
+    }
+    measureTruncated();
+    const el = textRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(measureTruncated);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [visible, expanded, activePrompt?.seq, activePrompt?.singleLine, mobile]);
+
+  useEffect(() => {
+    if (!expanded || !listRef.current || !activePrompt) return;
+    const list = listRef.current;
+    if (list.scrollHeight <= list.clientHeight) return;
+    const row = list.querySelector(`[data-seq="${activePrompt.seq}"]`) as HTMLElement | null;
+    if (!row) return;
+    const listRect = list.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    if (rowRect.top < listRect.top) list.scrollTop -= listRect.top - rowRect.top + 5;
+    else if (rowRect.bottom > listRect.bottom) list.scrollTop += rowRect.bottom - listRect.bottom + 5;
+  }, [expanded, activePrompt?.seq]);
 
   useBack(expanded, () => setExpanded(false));
 
@@ -183,6 +246,27 @@ export function PromptStickyBar({
   const canNext = activeIdx < prompts.length - 1;
   const copyPayload = activePrompt.displayText || activePrompt.rawText;
   const isCopied = copiedKey === activePrompt.seq;
+  const showDetail = shouldShowPromptFullDetail(activePrompt, textTruncated, prompts.length);
+  const showLoadMore = hasMore && !fullIndexed && !!onLoadOlder;
+  const expandTitle = expanded
+    ? t('collapsePrompt')
+    : prompts.length >= 2 || showLoadMore
+      ? t('expandHistory')
+      : t('expandPrompt');
+  const toggleExpanded = () => {
+    if (!expanded) measureTruncated();
+    setExpanded((v) => !v);
+  };
+  const loadMoreButton = showLoadMore ? (
+    <button
+      type="button"
+      className="ps-hist-more"
+      disabled={loadingIndex || loadingOlder}
+      onClick={onLoadOlder}
+    >
+      {loadingIndex ? t('loadingIndex') : t('loadEarlier')}
+    </button>
+  ) : null;
 
   return (
     <div className={`prompt-sticky-wrap ${hasRail ? '' : 'no-rail'} ${mobile ? 'mobile' : ''}`}>
@@ -192,10 +276,12 @@ export function PromptStickyBar({
             type="button"
             className="ps-body"
             aria-expanded={expanded}
-            title={expanded ? t('collapsePrompt') : t('expandPrompt')}
-            onClick={() => setExpanded((v) => !v)}
+            title={expandTitle}
+            onClick={toggleExpanded}
           >
-            <span className="ps-text">{activePrompt.singleLine}</span>
+            <span ref={textRef} className="ps-text">
+              {activePrompt.singleLine}
+            </span>
             {(activePrompt.refs.length > 0 || activePrompt.images > 0) && (
               <span className="ps-meta">
                 {activePrompt.refs.length > 0 && (
@@ -214,11 +300,17 @@ export function PromptStickyBar({
             </span>
           </button>
           <div className="ps-actions">
-            <span className="ps-idx">
+            <button
+              type="button"
+              className="ps-idx"
+              aria-expanded={expanded}
+              title={expandTitle}
+              onClick={toggleExpanded}
+            >
               {mobile
                 ? t('indexOfTotalCompact', { index: activePrompt.index, total: prompts.length })
                 : t('indexOfTotal', { index: activePrompt.index, total: prompts.length })}
-            </span>
+            </button>
             {!mobile && (
               <button
                 type="button"
@@ -272,67 +364,153 @@ export function PromptStickyBar({
           </div>
         </div>
         {expanded && (
-          <div className="ps-expand">
-            <div className="ps-expand-text">{activePrompt.displayText || activePrompt.singleLine}</div>
-            {activePrompt.refs.length > 0 && (
-              <ContextRefBar refs={activePrompt.refs} hostId={hostId} sessionId={sessionId} cwd={cwd} className="ps-expand-refs" />
-            )}
-            {activePrompt.images > 0 && (
-              <div className="ps-expand-imgs">
-                <span className="ps-chip">
-                  <Icon name="image" size={11} />
-                  <span>{t('imagesSummary', { count: activePrompt.images })}</span>
-                </span>
+          <>
+            {showDetail && (
+              <div className="ps-expand">
+                <div className="ps-expand-text">{activePrompt.displayText || activePrompt.singleLine}</div>
+                {activePrompt.refs.length > 0 && (
+                  <ContextRefBar refs={activePrompt.refs} hostId={hostId} sessionId={sessionId} cwd={cwd} className="ps-expand-refs" />
+                )}
+                {activePrompt.images > 0 && (
+                  <div className="ps-expand-imgs">
+                    <span className="ps-chip">
+                      <Icon name="image" size={11} />
+                      <span>{t('imagesSummary', { count: activePrompt.images })}</span>
+                    </span>
+                  </div>
+                )}
+                {prompts.length <= 1 && (
+                  <div className="ps-expand-foot">
+                    <span className="muted small" title={formatPromptFullTime(activePrompt.ts)}>
+                      {formatPromptTime(activePrompt.ts) || clock(activePrompt.ts)}
+                    </span>
+                    <div className="ps-expand-acts">
+                      <button
+                        type="button"
+                        className="ol-nav-btn"
+                        title={t('locatePrompt')}
+                        onClick={() => {
+                          setExpanded(false);
+                          onJump(activePrompt.seq);
+                        }}
+                      >
+                        <Icon name="locate" size={12} />
+                        <span>{t('locateShort')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ol-nav-btn"
+                        title={t('copyPrompt')}
+                        onClick={() => copy(activePrompt.seq, copyPayload)}
+                      >
+                        <Icon name={isCopied ? 'check' : 'copy'} size={12} />
+                        <span>{isCopied ? t('copied') : t('copyShort')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ol-nav-btn"
+                        title={t('refillPrompt')}
+                        onClick={() => {
+                          setExpanded(false);
+                          onRefill(activePrompt);
+                        }}
+                      >
+                        <Icon name="reply" size={12} />
+                        <span>{t('refillShort')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="ol-nav-btn"
+                        title={t('collapsePrompt')}
+                        onClick={() => setExpanded(false)}
+                      >
+                        <Icon name="up" size={12} />
+                        <span>{t('collapseShort')}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
-            <div className="ps-expand-foot">
-              <span className="muted small">{clock(activePrompt.ts)}</span>
-              <div className="ps-expand-acts">
-                <button
-                  type="button"
-                  className="ol-nav-btn"
-                  title={t('locatePrompt')}
-                  onClick={() => {
-                    setExpanded(false);
-                    onJump(activePrompt.seq);
-                  }}
-                >
-                  <Icon name="locate" size={12} />
-                  <span>{t('locateShort')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ol-nav-btn"
-                  title={t('copyPrompt')}
-                  onClick={() => copy(activePrompt.seq, copyPayload)}
-                >
-                  <Icon name={isCopied ? 'check' : 'copy'} size={12} />
-                  <span>{isCopied ? t('copied') : t('copyShort')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ol-nav-btn"
-                  title={t('refillPrompt')}
-                  onClick={() => {
-                    setExpanded(false);
-                    onRefill(activePrompt);
-                  }}
-                >
-                  <Icon name="reply" size={12} />
-                  <span>{t('refillShort')}</span>
-                </button>
-                <button
-                  type="button"
-                  className="ol-nav-btn"
-                  title={t('collapsePrompt')}
-                  onClick={() => setExpanded(false)}
-                >
-                  <Icon name="up" size={12} />
-                  <span>{t('collapseShort')}</span>
-                </button>
+            {historyPrompts.length >= 2 && (
+              <div ref={listRef} className="ps-hist-list" role="listbox" aria-label={t('historyList')}>
+                {historyPrompts.map((p) => {
+                  const active = p.seq === activePrompt.seq;
+                  const jumping = jumpingSeq === p.seq;
+                  const rowCopied = copiedKey === p.seq;
+                  const timeLabel = formatPromptTime(p.ts);
+                  const timeFull = formatPromptFullTime(p.ts);
+                  return (
+                    <div
+                      key={p.seq}
+                      role="option"
+                      aria-selected={active}
+                      tabIndex={0}
+                      data-seq={p.seq}
+                      className={`ps-hist-row ${active ? 'active' : ''} ${!p.loaded ? 'earlier' : ''} ${rowCopied ? 'copied' : ''}`}
+                      onClick={() => {
+                        setExpanded(false);
+                        onJump(p.seq);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.target !== e.currentTarget) return;
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setExpanded(false);
+                          onJump(p.seq);
+                        }
+                      }}
+                    >
+                      <span className="ps-hist-num">{t('indexTag', { index: p.index })}</span>
+                      <span className="ps-hist-text" title={p.singleLine}>
+                        {p.singleLine}
+                      </span>
+                      <div className="ps-hist-end">
+                        {jumping ? (
+                          <span className="spinner ol-spin" />
+                        ) : (
+                          timeLabel && (
+                            <span className="ps-hist-time" title={timeFull}>
+                              {timeLabel}
+                            </span>
+                          )
+                        )}
+                        <div className="ps-hist-acts">
+                          <button
+                            type="button"
+                            className={`ps-hist-act ${rowCopied ? 'copied' : ''}`}
+                            title={rowCopied ? t('copied') : t('copyPrompt')}
+                            aria-label={rowCopied ? t('copied') : t('copyPrompt')}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void copy(p.seq, p.displayText || p.rawText);
+                            }}
+                          >
+                            <Icon name={rowCopied ? 'check' : 'copy'} size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="ps-hist-act"
+                            title={t('refillPrompt')}
+                            aria-label={t('refillPrompt')}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setExpanded(false);
+                              onRefill(p);
+                            }}
+                          >
+                            <Icon name="reply" size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+                {loadMoreButton}
               </div>
-            </div>
-          </div>
+            )}
+            {historyPrompts.length < 2 && loadMoreButton && <div className="ps-hist-more-wrap">{loadMoreButton}</div>}
+          </>
         )}
       </div>
     </div>

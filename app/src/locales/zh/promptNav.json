@@ -12,6 +12,8 @@
   "earlierHistoryHeader": "更早历史 · 完整会话已索引",
   "earlierRange": "#{{from}}–#{{to}}",
   "expandPrompt": "展开查看完整提问",
+  "expandHistory": "展开历史提问",
+  "historyList": "历史提问",
   "collapsePrompt": "收起完整提问",
   "collapseShort": "收起",
   "locatePrompt": "定位到原提问",
