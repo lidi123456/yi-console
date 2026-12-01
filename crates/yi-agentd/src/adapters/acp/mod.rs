@@ -19,12 +19,11 @@ use super::{qoder_tasks, AdapterCmd, JsonProc, Prompt, StartSpec};
 use crate::hub::Emitter;
 use crate::util::now_ms;
 use antigravity::{
-    agy_brain_dir, agy_last_step_tokens, antigravity_mode, carry_agy_watch,
-    count_agy_transcript_steps, drop_agy_watch, extract_agy_history, flush_agy_pending_usage,
-    next_effort, poll_agy_idle_transcript_with_change, poll_agy_prompt_bg_loaded, poll_agy_watch,
-    poll_agy_watch_with_cache, reset_effort_to_default, run_agy_refresh, snapshot_agy_refresh,
-    stop_agy_subagent, AgyCompact, AgyRefreshBatch, AgyRefreshKind, AgyReplayAction,
-    AgyReplayGuard, AgyState, AgyWatch,
+    agy_brain_dir, agy_last_step_tokens, antigravity_mode, apply_agy_idle_batch,
+    apply_agy_prompt_bg_batch, apply_agy_watch_batch, carry_agy_watch, count_agy_transcript_steps,
+    drop_agy_watch, extract_agy_history, flush_agy_pending_usage, next_effort, poll_agy_watch,
+    reset_effort_to_default, run_agy_refresh, snapshot_agy_refresh, stop_agy_subagent, AgyCompact,
+    AgyRefreshBatch, AgyRefreshKind, AgyReplayAction, AgyReplayGuard, AgyState, AgyWatch,
 };
 use cursor::{base_model, config_pending, next_config, retry_failed_model, split_compact, cursor_compact_start, CursorState};
 use dispatch::handle;
@@ -336,44 +335,21 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                     if st.session_id.as_deref() == Some(batch.parent_sid.as_str()) {
                         match batch.kind {
                             AgyRefreshKind::Watch => {
-                                let now = tokio::time::Instant::now();
-                                let mut preloaded_subs = HashSet::new();
-                                if let Some(watch) = st.agy.watch.as_mut() {
-                                    watch.parent.apply_delta(batch.parent, now);
-                                    for (sub_id, delta) in batch.subs {
-                                        if let Some(tracker) = watch.subagents.get_mut(&sub_id) {
-                                            tracker.transcript.apply_delta(delta, now);
-                                            preloaded_subs.insert(sub_id);
-                                        }
-                                    }
-                                }
-                                if st.agy.watch.is_some() {
-                                    if let Some(m) = poll_agy_watch_with_cache(&mut st, &spec, &em, true, Some(&preloaded_subs)) {
+                                let (applied, req) = apply_agy_watch_batch(&mut st, &spec, &em, batch);
+                                if applied {
+                                    if let Some(m) = req {
                                         let _ = p.send(&m).await;
                                     }
                                     drain_queued_prompt(&mut st, &em, &mut p).await;
                                 }
                             }
                             AgyRefreshKind::PromptBg => {
-                                let now = tokio::time::Instant::now();
-                                st.agy.parent_transcript.apply_delta(batch.parent, now);
-                                let mut preloaded_subs = HashSet::new();
-                                for (sub_id, delta) in batch.subs {
-                                    if let Some(tracker) = st.agy.prompt_subs.get_mut(&sub_id) {
-                                        tracker.transcript.apply_delta(delta, now);
-                                        preloaded_subs.insert(sub_id);
-                                    } else if let Some((_, tracker)) = st.agy.carry.subs.iter_mut().find(|(id, _)| id == &sub_id) {
-                                        tracker.transcript.apply_delta(delta, now);
-                                        preloaded_subs.insert(sub_id);
-                                    }
+                                if apply_agy_prompt_bg_batch(&mut st, &em, batch) {
+                                    drain_queued_prompt(&mut st, &em, &mut p).await;
                                 }
-                                poll_agy_prompt_bg_loaded(&mut st, &em, &batch.brain_dir, Some(&preloaded_subs));
-                                drain_queued_prompt(&mut st, &em, &mut p).await;
                             }
                             AgyRefreshKind::Idle => {
-                                let now = tokio::time::Instant::now();
-                                let changed = st.agy.parent_transcript.apply_delta(batch.parent, now);
-                                if let Some(m) = poll_agy_idle_transcript_with_change(&mut st, &spec, &em, &batch.brain_dir, changed) {
+                                if let Some(m) = apply_agy_idle_batch(&mut st, &spec, &em, batch) {
                                     let _ = p.send(&m).await;
                                 }
                             }
@@ -458,7 +434,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                         if let Some(sid) = st.session_id.as_deref() {
                             let dir = agy_brain_dir();
                             st.agy.parent_transcript.seed_stamp(&dir, sid);
-                            st.agy.wake_from = count_agy_transcript_steps(&dir, sid);
+                            st.agy.wake_from = st.agy.wake_from.max(count_agy_transcript_steps(&dir, sid));
                         }
                         st.agy.pending_flush = None;
                         st.prompting = false;
@@ -470,7 +446,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                                 let mut w = AgyWatch::new(sid, agy_brain_dir(), steps, steps, None, HashMap::new(), HashMap::new(), st.perm != "bypass");
                                 w.adopt(std::mem::take(&mut st.agy.carry));
                                 w.detached = true;
-                                st.agy.watch = Some(w);
+                                st.agy.install_watch(w);
                             }
                         }
                         em.watch_active(keep_watch);
@@ -576,6 +552,7 @@ fn prompt(st: &mut State, em: &Emitter, p: &Prompt) -> Value {
 
 fn prompt_with_brain_dir(st: &mut State, em: &Emitter, p: &Prompt, brain_dir: Option<&std::path::Path>) -> Value {
     st.prompting = true;
+    st.agy.prompt_gen = st.agy.prompt_gen.wrapping_add(1);
     // A real prompt now owns the turn: drop any reopened wakeup so it doesn't add a stray TurnEnd later
     if st.qoder.wake.take().is_some() {
         flush(st, em);
@@ -608,9 +585,18 @@ fn prompt_with_brain_dir(st: &mut State, em: &Emitter, p: &Prompt, brain_dir: Op
         (Some(sid), Some(dir)) if st.agy.enabled => st.agy.parent_transcript.refresh(dir, sid),
         _ => std::sync::Arc::new(vec![]),
     };
-    st.agy.pre_turn_steps = pre_steps.len();
-    st.agy.prompt_discover_step = st.agy.pre_turn_steps;
-    st.agy.wake_from = st.agy.pre_turn_steps;
+    let pre_turn_steps = if st.agy.enabled
+        && (st.agy.parent_transcript.seeded
+            || (st.agy.parent_transcript.stamp.is_none() && pre_steps.is_empty()))
+    {
+        // Transient read error on a baseline-seeded or unloaded transcript: keep known watermark instead of rewinding to 0.
+        st.agy.wake_from.max(pre_steps.len())
+    } else {
+        pre_steps.len()
+    };
+    st.agy.pre_turn_steps = pre_turn_steps;
+    st.agy.prompt_discover_step = pre_turn_steps;
+    st.agy.wake_from = pre_turn_steps;
     if let Some(mut pf) = st.agy.pending_flush.take() {
         if let Some(usage) = flush_agy_pending_usage(&mut pf, &pre_steps, pre_steps.len()) {
             em.event(EventBody::Usage { usage });

@@ -47,6 +47,10 @@ pub(super) struct AgyState {
     pub(super) bg_tasks: Vec<AgyBgTask>,
     pub(super) parent_transcript: AgyTranscript,
     pub(super) seen_system_steps: HashSet<usize>,
+    /// Monotonic prompt counter used to fence in-flight `PromptBg`, `Watch`, and `Idle` refresh batches.
+    pub(super) prompt_gen: u64,
+    /// Monotonic watch counter bumped whenever a new `AgyWatch` is installed or replaced.
+    pub(super) watch_gen: u64,
     pub(super) watch: Option<AgyWatch>,
     /// Subagents / background tasks still running when a new prompt went out: the prompt's own watch picks them up when it returns
     pub(super) carry: AgyCarry,
@@ -59,6 +63,17 @@ impl AgyState {
     pub(super) fn next_call_seq(&mut self) -> u64 {
         self.next_call_seq += 1;
         self.next_call_seq
+    }
+
+    pub(super) fn install_watch(&mut self, watch: AgyWatch) -> &mut AgyWatch {
+        self.watch_gen = self.watch_gen.wrapping_add(1);
+        self.watch.insert(watch)
+    }
+
+    pub(super) fn preserve_parent_from(&mut self, watch: &mut AgyWatch) {
+        if !watch.parent.steps.is_empty() && !watch.parent.seeded {
+            self.parent_transcript = std::mem::take(&mut watch.parent);
+        }
     }
 }
 
@@ -117,6 +132,8 @@ pub(super) enum AgyRefreshKind {
 
 pub(super) struct AgyRefreshRequest {
     pub(super) kind: AgyRefreshKind,
+    pub(super) prompt_gen: u64,
+    pub(super) watch_gen: u64,
     pub(super) brain_dir: PathBuf,
     pub(super) parent_sid: String,
     pub(super) parent: AgyTranscriptCursor,
@@ -125,6 +142,8 @@ pub(super) struct AgyRefreshRequest {
 
 pub(super) struct AgyRefreshBatch {
     pub(super) kind: AgyRefreshKind,
+    pub(super) prompt_gen: u64,
+    pub(super) watch_gen: u64,
     pub(super) brain_dir: PathBuf,
     pub(super) parent_sid: String,
     pub(super) parent: AgyTranscriptDelta,
@@ -132,17 +151,26 @@ pub(super) struct AgyRefreshBatch {
 }
 
 pub(super) fn snapshot_agy_refresh(st: &State, idle: bool) -> Option<AgyRefreshRequest> {
+    snapshot_agy_refresh_with_dir(st, idle, agy_brain_dir())
+}
+
+pub(super) fn snapshot_agy_refresh_with_dir(
+    st: &State,
+    idle: bool,
+    brain_dir: PathBuf,
+) -> Option<AgyRefreshRequest> {
     if !st.agy.enabled {
         return None;
     }
     let parent_sid = st.session_id.clone()?;
-    let brain_dir = agy_brain_dir();
     if idle {
         return Some(AgyRefreshRequest {
             kind: AgyRefreshKind::Idle,
+            prompt_gen: st.agy.prompt_gen,
+            watch_gen: st.agy.watch_gen,
             brain_dir,
             parent_sid,
-            parent: st.agy.parent_transcript.cursor(),
+            parent: st.agy.parent_transcript.idle_cursor(),
             subs: Vec::new(),
         });
     }
@@ -154,14 +182,16 @@ pub(super) fn snapshot_agy_refresh(st: &State, idle: bool) -> Option<AgyRefreshR
                 watch
                     .subagents
                     .get(id)
-                    .map(|tracker| (id.clone(), tracker.transcript.cursor()))
+                    .map(|tracker| (id.clone(), tracker.transcript.loaded_cursor()))
             })
             .collect();
         return Some(AgyRefreshRequest {
             kind: AgyRefreshKind::Watch,
+            prompt_gen: st.agy.prompt_gen,
+            watch_gen: st.agy.watch_gen,
             brain_dir: watch.brain_dir.clone(),
             parent_sid: watch.parent_sid.clone(),
-            parent: watch.parent.cursor(),
+            parent: watch.parent.loaded_cursor(),
             subs,
         });
     }
@@ -170,20 +200,22 @@ pub(super) fn snapshot_agy_refresh(st: &State, idle: bool) -> Option<AgyRefreshR
     for id in &st.agy.prompt_sub_order {
         if let Some(tracker) = st.agy.prompt_subs.get(id).filter(|t| !t.done) {
             if seen.insert(id.clone()) {
-                subs.push((id.clone(), tracker.transcript.cursor()));
+                subs.push((id.clone(), tracker.transcript.loaded_cursor()));
             }
         }
     }
     for (id, tracker) in &st.agy.carry.subs {
         if !tracker.done && seen.insert(id.clone()) {
-            subs.push((id.clone(), tracker.transcript.cursor()));
+            subs.push((id.clone(), tracker.transcript.loaded_cursor()));
         }
     }
     Some(AgyRefreshRequest {
         kind: AgyRefreshKind::PromptBg,
+        prompt_gen: st.agy.prompt_gen,
+        watch_gen: st.agy.watch_gen,
         brain_dir,
         parent_sid,
-        parent: st.agy.parent_transcript.cursor(),
+        parent: st.agy.parent_transcript.loaded_cursor(),
         subs,
     })
 }
@@ -200,6 +232,8 @@ pub(super) fn run_agy_refresh(req: AgyRefreshRequest) -> AgyRefreshBatch {
         .collect();
     AgyRefreshBatch {
         kind: req.kind,
+        prompt_gen: req.prompt_gen,
+        watch_gen: req.watch_gen,
         brain_dir: req.brain_dir,
         parent_sid: req.parent_sid,
         parent,
@@ -890,6 +924,8 @@ pub(super) struct AgyTranscriptCursor {
     pub(super) settled_offset: u64,
     pub(super) prefix_head: Vec<u8>,
     pub(super) prefix_tail: Vec<u8>,
+    /// True when steps have not been loaded for `stamp` (e.g. after `seed_stamp()`), requiring a full parse.
+    pub(super) force_full: bool,
 }
 
 #[derive(Debug)]
@@ -934,11 +970,12 @@ pub(super) fn compute_agy_transcript_delta(
         return AgyTranscriptDelta::Unchanged;
     };
     let stamp = (meta.len(), meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH));
-    if cursor.path.as_deref() == Some(path.as_path()) && cursor.stamp == Some(stamp) {
+    if !cursor.force_full && cursor.path.as_deref() == Some(path.as_path()) && cursor.stamp == Some(stamp) {
         return AgyTranscriptDelta::Unchanged;
     }
 
-    if cursor.path.as_deref() == Some(path.as_path())
+    if !cursor.force_full
+        && cursor.path.as_deref() == Some(path.as_path())
         && cursor.settled_steps > 0
         && cursor.settled_offset > 0
         && meta.len() >= cursor.settled_offset
@@ -1027,6 +1064,8 @@ pub(super) struct AgyTranscript {
     pub(super) settled_offset: u64,
     pub(super) prefix_head: Vec<u8>,
     pub(super) prefix_tail: Vec<u8>,
+    /// True after `seed_stamp()`: `path`/`stamp` hold an idle change-detection baseline without loaded steps for that stamp.
+    pub(super) seeded: bool,
     /// When the file last changed, for spotting a subagent that stopped moving
     pub(super) changed_at: Option<tokio::time::Instant>,
 }
@@ -1035,13 +1074,15 @@ impl AgyTranscript {
     pub(super) fn seed_stamp(&mut self, brain_dir: &std::path::Path, conv_id: &str) {
         self.path = agy_transcript_path(brain_dir, conv_id);
         self.stamp = agy_transcript_stamp(brain_dir, conv_id);
+        self.steps = std::sync::Arc::default();
         self.settled_steps = 0;
         self.settled_offset = 0;
         self.prefix_head.clear();
         self.prefix_tail.clear();
+        self.seeded = self.stamp.is_some();
     }
 
-    pub(super) fn cursor(&self) -> AgyTranscriptCursor {
+    pub(super) fn idle_cursor(&self) -> AgyTranscriptCursor {
         AgyTranscriptCursor {
             path: self.path.clone(),
             stamp: self.stamp,
@@ -1049,7 +1090,25 @@ impl AgyTranscript {
             settled_offset: self.settled_offset,
             prefix_head: self.prefix_head.clone(),
             prefix_tail: self.prefix_tail.clone(),
+            force_full: false,
         }
+    }
+
+    pub(super) fn loaded_cursor(&self) -> AgyTranscriptCursor {
+        AgyTranscriptCursor {
+            path: self.path.clone(),
+            stamp: self.stamp,
+            settled_steps: self.settled_steps,
+            settled_offset: self.settled_offset,
+            prefix_head: self.prefix_head.clone(),
+            prefix_tail: self.prefix_tail.clone(),
+            force_full: self.seeded,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cursor(&self) -> AgyTranscriptCursor {
+        self.loaded_cursor()
     }
 
     pub(super) fn apply_delta(&mut self, delta: AgyTranscriptDelta, now: tokio::time::Instant) -> bool {
@@ -1069,7 +1128,8 @@ impl AgyTranscript {
                 prefix_head,
                 prefix_tail,
             } => {
-                if self.stamp != base_stamp
+                if self.seeded
+                    || self.stamp != base_stamp
                     || self.settled_steps != keep_settled
                     || keep_settled > self.steps.len()
                 {
@@ -1085,6 +1145,7 @@ impl AgyTranscript {
                 self.prefix_head = prefix_head;
                 self.prefix_tail = prefix_tail;
                 self.changed_at = Some(now);
+                self.seeded = false;
                 true
             }
             AgyTranscriptDelta::Full {
@@ -1108,9 +1169,23 @@ impl AgyTranscript {
                 self.prefix_head = prefix_head;
                 self.prefix_tail = prefix_tail;
                 self.changed_at = Some(now);
+                self.seeded = false;
                 true
             }
         }
+    }
+
+    /// Apply a computed delta and return `(changed, accepted)`.
+    /// `accepted` is false when a stale `Incremental`/`Full` delta was rejected or `Unchanged` arrived for a seeded transcript.
+    pub(super) fn apply_delta_checked(
+        &mut self,
+        delta: AgyTranscriptDelta,
+        now: tokio::time::Instant,
+    ) -> (bool, bool) {
+        let unchanged = matches!(delta, AgyTranscriptDelta::Unchanged);
+        let changed = self.apply_delta(delta, now);
+        let accepted = changed || (unchanged && !self.seeded);
+        (changed, accepted)
     }
 
     #[cfg(test)]
@@ -1122,7 +1197,7 @@ impl AgyTranscript {
 
     pub(super) fn refresh(&mut self, brain_dir: &std::path::Path, conv_id: &str) -> std::sync::Arc<Vec<Value>> {
         let now = tokio::time::Instant::now();
-        let delta = compute_agy_transcript_delta(&self.cursor(), brain_dir, conv_id);
+        let delta = compute_agy_transcript_delta(&self.loaded_cursor(), brain_dir, conv_id);
         self.apply_delta(delta, now);
         self.changed_at.get_or_insert(now);
         self.steps.clone()
@@ -1453,7 +1528,7 @@ pub(super) fn agy_detached_permission(st: &mut State, params: &Value) {
 
 pub(super) fn note_agy_detached_activity(st: &mut State, brain_dir: impl FnOnce() -> PathBuf) -> Option<&mut AgyWatch> {
     let sid = st.session_id.as_deref()?;
-    let watch = st.agy.watch.get_or_insert_with(|| {
+    if st.agy.watch.is_none() {
         let mut watch = AgyWatch::new(
             sid.to_string(), brain_dir(), st.agy.wake_from, st.agy.wake_from, None,
             std::mem::take(&mut st.agy.pending_calls), std::mem::take(&mut st.agy.send_baselines),
@@ -1464,8 +1539,9 @@ pub(super) fn note_agy_detached_activity(st: &mut State, brain_dir: impl FnOnce(
         watch.adopt(std::mem::take(&mut st.agy.carry));
         watch.adopt_bg(std::mem::take(&mut st.agy.bg_tasks), std::mem::take(&mut st.agy.seen_system_steps));
         watch.detached = true;
-        watch
-    });
+        st.agy.install_watch(watch);
+    }
+    let watch = st.agy.watch.as_mut()?;
     watch.last_acp_activity = Some(tokio::time::Instant::now());
     Some(watch)
 }
@@ -2744,6 +2820,7 @@ pub(super) fn carry_agy_watch(st: &mut State, em: &Emitter) {
     finish_agy_watch(&mut watch);
     watch.flush_out(em);
     mark_watch_settled(st, None, em, &mut watch);
+    st.agy.preserve_parent_from(&mut watch);
     em.watch_active(false);
     em.background_tasks(current_agy_tasks(st));
 }
@@ -3226,6 +3303,87 @@ pub(super) fn poll_agy_prompt_bg_loaded(
     }
 }
 
+pub(super) fn apply_agy_prompt_bg_batch(st: &mut State, em: &Emitter, batch: AgyRefreshBatch) -> bool {
+    if !st.prompting || st.agy.watch.is_some() || st.agy.prompt_gen != batch.prompt_gen {
+        return false;
+    }
+    let now = tokio::time::Instant::now();
+    st.agy.parent_transcript.apply_delta(batch.parent, now);
+    let mut preloaded_subs = HashSet::new();
+    for (sub_id, delta) in batch.subs {
+        if let Some(tracker) = st.agy.prompt_subs.get_mut(&sub_id) {
+            if tracker.transcript.apply_delta_checked(delta, now).1 {
+                preloaded_subs.insert(sub_id);
+            }
+        } else if let Some((_, tracker)) = st.agy.carry.subs.iter_mut().find(|(id, _)| id == &sub_id) {
+            if tracker.transcript.apply_delta_checked(delta, now).1 {
+                preloaded_subs.insert(sub_id);
+            }
+        }
+    }
+    poll_agy_prompt_bg_loaded(st, em, &batch.brain_dir, Some(&preloaded_subs));
+    true
+}
+
+pub(super) fn apply_agy_watch_batch(
+    st: &mut State,
+    spec: &StartSpec,
+    em: &Emitter,
+    batch: AgyRefreshBatch,
+) -> (bool, Option<Value>) {
+    if st.agy.watch.is_none()
+        || st.agy.prompt_gen != batch.prompt_gen
+        || st.agy.watch_gen != batch.watch_gen
+    {
+        return (false, None);
+    }
+    let now = tokio::time::Instant::now();
+    let mut preloaded_subs = HashSet::new();
+    let preloaded_parent = {
+        let Some(watch) = st.agy.watch.as_mut() else {
+            return (false, None);
+        };
+        let (_, parent_ok) = watch.parent.apply_delta_checked(batch.parent, now);
+        for (sub_id, delta) in batch.subs {
+            if let Some(tracker) = watch.subagents.get_mut(&sub_id) {
+                if tracker.transcript.apply_delta_checked(delta, now).1 {
+                    preloaded_subs.insert(sub_id);
+                }
+            }
+        }
+        parent_ok
+    };
+    let req = poll_agy_watch_with_cache(st, spec, em, preloaded_parent, Some(&preloaded_subs));
+    (true, req)
+}
+
+pub(super) fn apply_agy_idle_batch(
+    st: &mut State,
+    spec: &StartSpec,
+    em: &Emitter,
+    batch: AgyRefreshBatch,
+) -> Option<Value> {
+    if !st.agy.enabled
+        || st.prompting
+        || st.loading
+        || st.agy.watch.is_some()
+        || !st.queue.is_empty()
+        || st.agy.prompt_gen != batch.prompt_gen
+        || st.agy.watch_gen != batch.watch_gen
+        || st.pending.values().any(|p| {
+            matches!(
+                p,
+                Pending::AgyResume | Pending::Session | Pending::Load | Pending::Resume | Pending::Prompt
+            )
+        })
+    {
+        return None;
+    }
+    let now = tokio::time::Instant::now();
+    let changed = st.agy.parent_transcript.apply_delta(batch.parent, now);
+    poll_agy_idle_transcript_with_change(st, spec, em, &batch.brain_dir, changed)
+}
+
 pub(super) fn poll_agy_prompt_bg(st: &mut State, em: &Emitter) {
     let Some(sid) = st.session_id.as_deref() else {
         return;
@@ -3375,7 +3533,7 @@ pub(super) fn poll_agy_watch_with_cache(
         }
         AgyStep::Done(req) => {
             remember_agy_wake_progress(st, &watch);
-            st.agy.parent_transcript = std::mem::take(&mut watch.parent);
+            st.agy.preserve_parent_from(&mut watch);
             // A queued prompt can start before the resume RPC is acknowledged or after it fails.
             st.agy.carry.unresumed_items.append(&mut watch.unresumed_items);
             if !watch.detached {
@@ -3499,7 +3657,7 @@ pub(super) fn poll_agy_idle_transcript_with_change(
         std::mem::take(&mut st.agy.seen_system_steps),
     );
     watch.detached = true;
-    st.agy.watch = Some(watch);
+    st.agy.install_watch(watch);
     poll_agy_watch_with_cache(st, spec, em, true, None)
 }
 

@@ -559,7 +559,7 @@ fn handle_result(
                     match step {
                         AgyStep::Done(req) => {
                             remember_agy_wake_progress(st, &watch);
-                            st.agy.parent_transcript = std::mem::take(&mut watch.parent);
+                            st.agy.preserve_parent_from(&mut watch);
                             st.agy.carry.unresumed_items.append(&mut watch.unresumed_items);
                             out.extend(req);
                             if reopened {
@@ -574,9 +574,11 @@ fn handle_result(
                             }
                             watch.wake = false;
                             watch.wake_failed = false;
-                            st.agy.watch = Some(watch);
+                            st.agy.install_watch(watch);
                         }
-                        AgyStep::Wait => st.agy.watch = Some(watch),
+                        AgyStep::Wait => {
+                            st.agy.install_watch(watch);
+                        }
                     }
                     return Ok(out);
                 }

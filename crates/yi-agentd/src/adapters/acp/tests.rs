@@ -4044,4 +4044,480 @@ mod model_config_tests {
         let u3 = hub3.info("s").unwrap().usage;
         assert_eq!((u3.input_tokens, u3.cache_read_tokens, u3.output_tokens), (250, 500, 30));
     }
+
+    #[test]
+    fn antigravity_resume_seed_stamp_preserves_pre_turn_steps_and_ignores_historical_tasks_and_subagents() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-resume-seed-stamp-reg";
+        let sub_id = "sub-hist-1";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+
+        // Historical transcript before process restart: a completed background run_command,
+        // a completed subagent with its own tool calls & usage, and a CHECKPOINT compaction step.
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nhistorical turn\n</USER_REQUEST>"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo old","toolSummary":"Old Windows build"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: t0\nTool is running as a background task with task id: p-resume-seed-stamp-reg/task-old\nTask Description: Old Windows build\n"}),
+            json!({"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-resume-seed-stamp-reg/task-old priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-resume-seed-stamp-reg/task-old\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nold ok\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"research","Role":"Old Researcher","Prompt":"inspect"}}]}),
+            json!({"step_index":5,"type":"GENERIC","status":"DONE","content":format!("Created At: t1\nCompleted At: t2\nCreated the following subagent:\n{{\n  \"conversationId\": \"{sub_id}\"\n}}\n")}),
+            json!({"step_index":6,"type":"SYSTEM_MESSAGE","status":"DONE","content":format!("<SYSTEM_MESSAGE>\n[Message] timestamp=x sender={sub_id} priority=MESSAGE_PRIORITY_HIGH content=old sub report\n</SYSTEM_MESSAGE>")}),
+            json!({"step_index":7,"type":"CHECKPOINT","status":"DONE","input_tokens":500,"cache_read_tokens":100,"output_tokens":20}),
+            json!({"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"Historical work finished."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        write_agy_steps(
+            root.path(),
+            sub_id,
+            &[
+                json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":format!("<SYSTEM_MESSAGE>sender={parent_id}</SYSTEM_MESSAGE>")}),
+                json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","input_tokens":42,"output_tokens":7,"tool_calls":[{"name":"read_file","args":{"Path":"old.rs"}}]}),
+                json!({"step_index":2,"type":"GENERIC","status":"DONE","content":"old file"}),
+                json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"send_message","args":{"Recipient":parent_id,"Message":"old sub report"}}]}),
+                json!({"step_index":4,"type":"GENERIC","status":"DONE","content":"Message sent."}),
+                json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+            ],
+        );
+
+        let hist_len = steps.len();
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState {
+                enabled: true,
+                last_streamed_steps: 0,
+                wake_from: count_agy_transcript_steps(root.path(), parent_id),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        st.agy.parent_transcript.seed_stamp(root.path(), parent_id);
+        assert!(st.agy.parent_transcript.seeded);
+        assert!(matches!(
+            compute_agy_transcript_delta(&st.agy.parent_transcript.idle_cursor(), root.path(), parent_id),
+            AgyTranscriptDelta::Unchanged
+        ));
+
+        // Resumed prompt must load full history once and anchor baselines at `hist_len`.
+        let prompt_req = prompt_with_brain_dir(
+            &mut st,
+            &em,
+            &Prompt { text: "check webview switch".into(), images: vec![] },
+            Some(root.path()),
+        );
+        assert_eq!(st.agy.pre_turn_steps, hist_len);
+        assert_eq!(st.agy.prompt_discover_step, hist_len);
+        assert_eq!(st.agy.wake_from, hist_len);
+        assert!(!st.agy.parent_transcript.seeded);
+        assert!(st.agy.replay.is_some());
+
+        // 1. Live foreground run_command opens `open_bg_calls`, triggering PromptBg refresh on disk.
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "fg-cmd-1",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "grep check",
+            "rawInput": {"CommandLine": "grep -n webtab app/src/lib.rs", "toolSummary": "Search webtab calls"}
+        }));
+
+        steps.push(json!({"step_index":9,"type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\ncheck webview switch\n</USER_REQUEST>"}));
+        steps.push(json!({"step_index":10,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"grep -n webtab app/src/lib.rs","toolSummary":"Search webtab calls"}}]}));
+        steps.push(json!({"step_index":11,"type":"GENERIC","status":"DONE","content":"Created At: t3\nCompleted At: t4\nCommand exited with code 0.\n\nCommand output:\nmatched line 12"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        let req = snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap();
+        let batch = run_agy_refresh(req);
+        assert!(
+            matches!(batch.parent, AgyTranscriptDelta::Incremental { keep_settled, .. } if keep_settled == hist_len),
+            "subsequent PromptBg refresh should incrementally parse from hist_len, got {:?}",
+            batch.parent
+        );
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, batch));
+
+        // Foreground command completes synchronously with its own output (never stolen by historical task).
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "fg-cmd-1",
+            "status": "completed",
+            "rawOutput": {"output": "Created At: t3\nCompleted At: t4\nCommand exited with code 0.\n\nCommand output:\nmatched line 12"}
+        }));
+
+        // 2. Genuine new background command in the resumed turn is discovered and settled once.
+        update(&mut st, &em, &json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "bg-cmd-1",
+            "name": "run_command",
+            "kind": "execute",
+            "title": "New turn build",
+            "rawInput": {"CommandLine": "echo new", "toolSummary": "New turn build"}
+        }));
+        steps.push(json!({"step_index":12,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo new","toolSummary":"New turn build"}}]}));
+        steps.push(json!({"step_index":13,"type":"GENERIC","status":"RUNNING","content":"Created At: t4\nTool is running as a background task with task id: p-resume-seed-stamp-reg/task-new\nTask Description: New turn build\n"}));
+        steps.push(json!({"step_index":14,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-resume-seed-stamp-reg/task-new priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-resume-seed-stamp-reg/task-new\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nnew ok\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        let batch2 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, batch2));
+
+        update(&mut st, &em, &json!({"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "check webview switch"}}));
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Found it."}}));
+        steps.push(json!({"step_index":15,"type":"PLANNER_RESPONSE","status":"DONE","content":"Found it."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        let batch3 = run_agy_refresh(snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap());
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, batch3));
+        let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":prompt_req["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+
+        let evs = hub.store.events_since("s", 0, 200).unwrap();
+        let systems: Vec<&str> = evs.iter().filter_map(|e| match &e.body {
+            EventBody::System { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(systems, vec!["后台任务完成：New turn build"]);
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { id, .. } if id.starts_with("agy-sub:"))));
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::Compact { .. })));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error: false } if id == "fg-cmd-1" && output == "matched line 12")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error: false } if id == "bg-cmd-1" && output == "new ok")));
+        assert!(hub.info("s").unwrap().background_tasks.is_empty());
+    }
+
+    #[test]
+    fn antigravity_prompt_error_seed_stamp_does_not_rewind_next_prompt_baseline() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-error-seed-stamp";
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"earlier"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"Earlier ok."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let _ = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "first".into(), images: vec![] }, Some(root.path()));
+        assert_eq!(st.agy.pre_turn_steps, 2);
+
+        // Failed turn appends steps on disk before failing.
+        steps.extend([
+            json!({"step_index":2,"type":"USER_INPUT","status":"DONE","content":"first"}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo fail","toolSummary":"Failing turn task"}}]}),
+            json!({"step_index":4,"type":"GENERIC","status":"RUNNING","content":"Created At: t0\nTool is running as a background task with task id: p-error-seed-stamp/task-fail\nTask Description: Failing turn task\n"}),
+            json!({"step_index":5,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-error-seed-stamp/task-fail priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-error-seed-stamp/task-fail\" finished with result:\nCommand exited with code 1.\n\nCommand output:\nboom\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":6,"type":"ERROR_MESSAGE","status":"DONE","content":"Error: stream failed"}),
+        ]);
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        mark_agy_prompt_error(&mut st, root.path());
+        st.prompting = false;
+        assert_eq!(st.agy.wake_from, steps.len());
+        assert!(st.agy.parent_transcript.seeded);
+        assert!(matches!(
+            compute_agy_transcript_delta(&st.agy.parent_transcript.idle_cursor(), root.path(), parent_id),
+            AgyTranscriptDelta::Unchanged
+        ));
+
+        // Next prompt must start at step 7, not 0 or 2, and ignore the failed turn's task.
+        let _ = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "retry".into(), images: vec![] }, Some(root.path()));
+        assert_eq!(st.agy.pre_turn_steps, steps.len());
+        assert_eq!(st.agy.prompt_discover_step, steps.len());
+        assert!(!st.agy.parent_transcript.seeded);
+
+        steps.push(json!({"step_index":7,"type":"USER_INPUT","status":"DONE","content":"retry"}));
+        steps.push(json!({"step_index":8,"type":"PLANNER_RESPONSE","status":"DONE","content":"Recovered."}));
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        let req = snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap();
+        let batch = run_agy_refresh(req);
+        assert!(apply_agy_prompt_bg_batch(&mut st, &em, batch));
+        let evs = _hub.store.events_since("s", 0, 100).unwrap();
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::System { .. })));
+    }
+
+    #[test]
+    fn antigravity_stale_prompt_bg_batch_ignored_after_prompt_ends() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-stale-prompt-bg";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let req1 = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "go".into(), images: vec![] }, Some(root.path()));
+        let gen1 = st.agy.prompt_gen;
+        assert_eq!(st.agy.pre_turn_steps, 0);
+
+        let mut steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo build","toolSummary":"Single build"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: t0\nTool is running as a background task with task id: p-stale-prompt-bg/task-1\nTask Description: Single build\n"}),
+            json!({"step_index":3,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-stale-prompt-bg/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-stale-prompt-bg/task-1\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nok\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","content":"Done."}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+        let bg_req = snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap();
+        let stale_batch_ended = run_agy_refresh(bg_req);
+
+        // Prompt ends synchronously and settles via the same steps before the in-flight batch lands.
+        st.agy.parent_transcript.refresh(root.path(), parent_id);
+        settle_agy_prompt_bg_with_dir(&mut st, &em, root.path());
+        update(&mut st, &em, &json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Done."}}));
+        let _ = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":req1["id"],"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(!st.prompting);
+
+        // 1. Late batch arriving after prompt finished must be ignored (no duplicate System notice).
+        assert!(!apply_agy_prompt_bg_batch(&mut st, &em, stale_batch_ended));
+
+        // 2. Late batch from prompt_gen 1 arriving during prompt_gen 2 must also be ignored.
+        steps.push(json!({"step_index":5,"type":"USER_INPUT","status":"DONE","content":"next"}));
+        steps.push(json!({"step_index":6,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo next","toolSummary":"Next build"}}]}));
+        steps.push(json!({"step_index":7,"type":"GENERIC","status":"RUNNING","content":"Created At: t1\nTool is running as a background task with task id: p-stale-prompt-bg/task-2\nTask Description: Next build\n"}));
+        steps.push(json!({"step_index":8,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-stale-prompt-bg/task-2 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-stale-prompt-bg/task-2\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nok2\n</SYSTEM_MESSAGE>"}));
+        write_agy_steps(root.path(), parent_id, &steps);
+        let stale_gen1_batch = run_agy_refresh(AgyRefreshRequest {
+            kind: AgyRefreshKind::PromptBg,
+            prompt_gen: gen1,
+            watch_gen: st.agy.watch_gen,
+            brain_dir: root.path().to_path_buf(),
+            parent_sid: parent_id.into(),
+            parent: st.agy.parent_transcript.loaded_cursor(),
+            subs: vec![],
+        });
+        let _ = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "next".into(), images: vec![] }, Some(root.path()));
+        assert!(!apply_agy_prompt_bg_batch(&mut st, &em, stale_gen1_batch));
+
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        let notices: Vec<&str> = evs.iter().filter_map(|e| match &e.body {
+            EventBody::System { text } => Some(text.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(notices, vec!["后台任务完成：Single build"]);
+    }
+
+    #[test]
+    fn antigravity_stale_watch_and_idle_batches_ignored_across_generations() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-watch-idle-gen";
+        let sub_id = "sub-stale-delta";
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+
+        let p_steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"hi"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo w","toolSummary":"Watch 1"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":"Created At: t0\nTool is running as a background task with task id: p-watch-idle-gen/task-1\nTask Description: Watch 1\n"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &p_steps);
+
+        // 1. Stale Watch batch from W1 (watch_gen=1) must be ignored after W2 (watch_gen=2) is installed.
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let mut w1 = AgyWatch::new(
+            parent_id.into(),
+            root.path().to_path_buf(),
+            0,
+            p_steps.len(),
+            Some("end_turn".into()),
+            HashMap::new(),
+            HashMap::new(),
+            true,
+        );
+        w1.detached = true;
+        st.agy.install_watch(w1);
+        assert_eq!(st.agy.watch_gen, 1);
+
+        let w1_req = snapshot_agy_refresh_with_dir(&st, false, root.path().to_path_buf()).unwrap();
+        assert_eq!(w1_req.watch_gen, 1);
+        let w1_batch = run_agy_refresh(w1_req);
+
+        let mut w2 = AgyWatch::new(
+            parent_id.into(),
+            root.path().to_path_buf(),
+            0,
+            p_steps.len(),
+            Some("end_turn".into()),
+            HashMap::new(),
+            HashMap::new(),
+            true,
+        );
+        w2.detached = true;
+        w2.wakeup_stable_ticks = 1;
+        st.agy.install_watch(w2);
+        assert_eq!(st.agy.watch_gen, 2);
+
+        let (applied, req) = apply_agy_watch_batch(&mut st, &spec, &em, w1_batch);
+        assert!(!applied);
+        assert!(req.is_none());
+        assert_eq!(st.agy.watch.as_ref().unwrap().wakeup_stable_ticks, 1);
+
+        // 2. Stale subagent delta rejected by apply_delta_checked must NOT be marked preloaded.
+        let mut sub_steps = vec![
+            json!({"step_index":0,"type":"SYSTEM_MESSAGE","status":"DONE","content":"start"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"working"}),
+        ];
+        write_agy_steps(root.path(), sub_id, &sub_steps);
+
+        let mut seeded_tr = AgyTranscript::default();
+        seeded_tr.seed_stamp(root.path(), sub_id);
+        assert_eq!(
+            seeded_tr.apply_delta_checked(AgyTranscriptDelta::Unchanged, tokio::time::Instant::now()),
+            (false, false)
+        );
+
+        let mut t_v1 = AgyTranscript::default();
+        t_v1.refresh(root.path(), sub_id);
+        let cursor_v1 = t_v1.loaded_cursor();
+
+        // Advance tracker on W2 to v2 on disk, then write v3 without refreshing W2.
+        sub_steps.push(json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"step v2"}));
+        write_agy_steps(root.path(), sub_id, &sub_steps);
+        let mut t_v2 = AgyTranscript::default();
+        t_v2.refresh(root.path(), sub_id);
+        let stale_sub_delta = compute_agy_transcript_delta(&cursor_v1, root.path(), sub_id);
+        let mut check_v2 = t_v2.clone();
+        assert_eq!(check_v2.apply_delta_checked(stale_sub_delta, tokio::time::Instant::now()), (false, false));
+
+        let stale_batch_sub_delta = compute_agy_transcript_delta(&cursor_v1, root.path(), sub_id);
+        sub_steps.push(json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"step v3"}));
+        write_agy_steps(root.path(), sub_id, &sub_steps);
+
+        let watch = st.agy.watch.as_mut().unwrap();
+        watch.parent.refresh(root.path(), parent_id);
+        watch.subagent_order.push(sub_id.into());
+        watch.subagents.insert(
+            sub_id.into(),
+            AgySubagentTracker {
+                transcript: t_v2,
+                desc: "Sub".into(),
+                started_at: 1,
+                ..Default::default()
+            },
+        );
+        let batch_with_stale_sub = AgyRefreshBatch {
+            kind: AgyRefreshKind::Watch,
+            prompt_gen: st.agy.prompt_gen,
+            watch_gen: st.agy.watch_gen,
+            brain_dir: root.path().to_path_buf(),
+            parent_sid: parent_id.into(),
+            parent: AgyTranscriptDelta::Unchanged,
+            subs: vec![(sub_id.into(), stale_batch_sub_delta)],
+        };
+        let (applied_w2, _) = apply_agy_watch_batch(&mut st, &spec, &em, batch_with_stale_sub);
+        assert!(applied_w2);
+        // Because the stale v1->v2 subagent delta was rejected, preloaded_subs excluded sub_id and Watch reloaded v3.
+        assert_eq!(st.agy.watch.as_ref().unwrap().subagents[sub_id].transcript.steps.len(), 4);
+
+        // 3. Stale Idle batch is ignored across both prompt_gen and watch_gen changes.
+        st.agy.watch = None;
+        st.agy.parent_transcript.refresh(root.path(), parent_id);
+        let idle_req_p = snapshot_agy_refresh_with_dir(&st, true, root.path().to_path_buf()).unwrap();
+        let idle_req_w = snapshot_agy_refresh_with_dir(&st, true, root.path().to_path_buf()).unwrap();
+        let mut p_after = p_steps.clone();
+        p_after.push(json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Detached wakeup"}));
+        write_agy_steps(root.path(), parent_id, &p_after);
+        let idle_batch_p = run_agy_refresh(idle_req_p);
+        let idle_batch_w = run_agy_refresh(idle_req_w);
+
+        let mut st_prompt_moved = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState {
+                enabled: true,
+                prompt_gen: st.agy.prompt_gen + 1,
+                watch_gen: st.agy.watch_gen,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(apply_agy_idle_batch(&mut st_prompt_moved, &spec, &em, idle_batch_p).is_none());
+        assert!(st_prompt_moved.agy.watch.is_none());
+        assert!(st_prompt_moved.agy.parent_transcript.steps.is_empty());
+
+        let mut st_watch_moved = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState {
+                enabled: true,
+                prompt_gen: st.agy.prompt_gen,
+                watch_gen: st.agy.watch_gen + 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(apply_agy_idle_batch(&mut st_watch_moved, &spec, &em, idle_batch_w).is_none());
+        assert!(st_watch_moved.agy.watch.is_none());
+        assert!(st_watch_moved.agy.parent_transcript.steps.is_empty());
+    }
+
+    #[test]
+    fn antigravity_watch_done_and_transient_read_failure_preserve_watermark() {
+        let root = tempfile::tempdir().unwrap();
+        let parent_id = "p-preserve-wm";
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+
+        let steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"one"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","content":"two"}),
+            json!({"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","content":"three"}),
+        ];
+        write_agy_steps(root.path(), parent_id, &steps);
+
+        // 1. Watch exiting with empty watch.parent via AgyStep::Done must NOT clobber loaded parent_transcript.
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, wake_from: 3, ..Default::default() },
+            ..Default::default()
+        };
+        st.agy.parent_transcript.refresh(root.path(), parent_id);
+        assert_eq!(st.agy.parent_transcript.steps.len(), 3);
+
+        let missing_dir = root.path().join("missing-brain");
+        let mut unloaded_watch = AgyWatch::new(
+            parent_id.into(),
+            missing_dir.clone(),
+            3,
+            3,
+            None,
+            HashMap::new(),
+            HashMap::new(),
+            true,
+        );
+        unloaded_watch.detached = true;
+        unloaded_watch.started_at = tokio::time::Instant::now() - std::time::Duration::from_secs(5);
+        st.agy.install_watch(unloaded_watch);
+        assert!(poll_agy_watch_with_cache(&mut st, &spec, &em, true, None).is_none());
+        assert!(st.agy.watch.is_none());
+        assert_eq!(st.agy.parent_transcript.steps.len(), 3);
+        assert!(!st.agy.parent_transcript.seeded);
+
+        // 2. mark_agy_prompt_error + prompt_with_brain_dir on unreadable dir (stamp=None, seeded=false) preserves wake_from.
+        st.agy.wake_from = 5;
+        mark_agy_prompt_error(&mut st, &missing_dir);
+        assert!(st.agy.parent_transcript.stamp.is_none());
+        assert!(!st.agy.parent_transcript.seeded);
+        assert!(st.agy.parent_transcript.steps.is_empty());
+        assert_eq!(st.agy.wake_from, 5);
+
+        let _ = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "retry".into(), images: vec![] }, Some(&missing_dir));
+        assert_eq!(st.agy.pre_turn_steps, 5);
+        assert_eq!(st.agy.prompt_discover_step, 5);
+        assert_eq!(st.agy.wake_from, 5);
+
+        // 3. Genuinely truncated 0-byte transcript sets stamp=Some((0, _)) and resets pre_turn_steps/wake_from to 0.
+        let transcript_path = agy_transcript_path(root.path(), parent_id).unwrap();
+        std::fs::write(&transcript_path, b"").unwrap();
+        let _ = prompt_with_brain_dir(&mut st, &em, &Prompt { text: "after truncate".into(), images: vec![] }, Some(root.path()));
+        assert!(st.agy.parent_transcript.stamp.is_some());
+        assert!(!st.agy.parent_transcript.seeded);
+        assert_eq!(st.agy.pre_turn_steps, 0);
+        assert_eq!(st.agy.prompt_discover_step, 0);
+        assert_eq!(st.agy.wake_from, 0);
+    }
 }
