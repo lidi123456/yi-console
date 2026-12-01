@@ -1,6 +1,8 @@
 //! Tauri shell: the frontend calls ClientHub through `hub_call`, and ClientHub events are pushed to the frontend as `hub-event`.
 //! Browser mode (yi-web) goes through the same ClientHub.call, so both behave the same.
 
+#[cfg(target_os = "android")]
+mod android_bg;
 mod clipfiles;
 #[cfg(windows)]
 mod dropfiles;
@@ -142,7 +144,38 @@ use yi_client::ClientHub;
 use serde_json::Value;
 use tauri::{Emitter, Manager, State};
 
-struct Hub(Arc<ClientHub>);
+#[derive(Clone)]
+enum HubBackend {
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    Local(Arc<ClientHub>),
+    #[cfg(target_os = "android")]
+    Proxy(Arc<yi_client::ipc_bridge::HubProxy>),
+}
+
+impl HubBackend {
+    async fn call(&self, cmd: &str, args: Value) -> Result<Value, HubCallError> {
+        let res = match self {
+            Self::Local(h) => h.call(cmd, args).await,
+            #[cfg(target_os = "android")]
+            Self::Proxy(p) => p.call(cmd, args).await,
+        };
+        res.map_err(|e| HubCallError {
+            message: format!("{e:#}"),
+            code: yi_client::error_code(&e),
+        })
+    }
+
+    async fn serve_preview(&self, path: &str) -> Result<(Vec<u8>, String), String> {
+        let res = match self {
+            Self::Local(h) => h.serve_preview(path).await.map(|(b, m)| (b, m.to_string())),
+            #[cfg(target_os = "android")]
+            Self::Proxy(p) => p.serve_preview(path).await,
+        };
+        res.map_err(|e| format!("{e:#}"))
+    }
+}
+
+struct Hub(HubBackend);
 
 #[derive(serde::Serialize)]
 struct HubCallError {
@@ -154,10 +187,7 @@ struct HubCallError {
 #[tauri::command]
 async fn hub_call(hub: State<'_, Hub>, cmd: String, args: Value) -> Result<Value, HubCallError> {
     let hub = hub.0.clone();
-    hub.call(&cmd, args).await.map_err(|e| HubCallError {
-        message: format!("{e:#}"),
-        code: yi_client::error_code(&e),
-    })
+    hub.call(&cmd, args).await
 }
 
 /// Show the system "Save as" dialog and write the base64 content to the chosen location; returns false if the user cancels
@@ -221,10 +251,16 @@ fn show_main(app: &tauri::AppHandle) {
 }
 
 /// There's no local yi-agentd on mobile; it can only connect to SSH hosts or to computers via a relay
+#[cfg_attr(target_os = "android", allow(dead_code))]
 const LOCAL_SUPPORTED: bool = cfg!(not(any(target_os = "android", target_os = "ios")));
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "ios")]
+    let ios_hub: Arc<std::sync::Mutex<Option<Arc<ClientHub>>>> = Default::default();
+    #[cfg(target_os = "ios")]
+    let ios_hub_setup = ios_hub.clone();
+
     let builder = tauri::Builder::default();
     // Register first so duplicate launches exit before starting clients or Bots.
     #[cfg(desktop)]
@@ -243,7 +279,7 @@ pub fn run() {
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updater::Pending::default());
-    builder
+    let builder = builder
         // Browser tabs previewing web pages on the host: ahfs://localhost/<token>/<relative path> (http://ahfs.localhost/… on Windows / Android)
         .register_asynchronous_uri_scheme_protocol("ahfs", |ctx, req, responder| {
             let hub = ctx.app_handle().state::<Hub>().0.clone();
@@ -251,7 +287,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let (code, ctype, body) = match hub.serve_preview(&path).await {
                     Ok((b, m)) => (200, m, b),
-                    Err(e) => (404, "text/plain; charset=utf-8", format!("{e:#}").into_bytes()),
+                    Err(e) => (404, "text/plain; charset=utf-8".into(), e.into_bytes()),
                 };
                 let resp = tauri::http::Response::builder()
                     .status(code)
@@ -263,7 +299,7 @@ pub fn run() {
                 responder.respond(resp);
             });
         })
-        .setup(|app| {
+        .setup(move |app| {
             #[cfg(desktop)]
             if let Some(w) = app.get_webview_window("main") {
                 fit_to_screen(&w);
@@ -271,38 +307,61 @@ pub fn run() {
                 dropfiles::setup(app.handle(), &w);
             }
             let data_dir = app.path().app_data_dir()?;
-            // yi-agentd builds for every platform bundled in the installer, for automatic deployment to SSH hosts; not shipped on mobile
-            let yi_agentd_dir = if LOCAL_SUPPORTED {
-                app.path().resource_dir().ok().map(|d| d.join("yi-agentd-dist"))
-            } else {
-                None
-            };
             let handle = app.handle().clone();
             let sink = Arc::new(move |v: Value| {
                 let _ = handle.emit("hub-event", v);
             });
-            // ClientHub::new spawns background tasks for auto-connecting hosts, so it must be called inside the tokio runtime
-            let dir = data_dir.clone();
-            let hub = tauri::async_runtime::block_on(async move {
-                ClientHub::new(dir, yi_agentd_dir, LOCAL_SUPPORTED, sink)
-            });
-            #[cfg(desktop)]
+            #[cfg(target_os = "android")]
             {
-                // Bots run only in the desktop app; phones and yi-web will reach them through the desktop
-                let h = hub.clone();
-                // Feishu / GitHub ship with the app (scripts/bundle-connectors.py fills resources/connectors)
-                let bundled = app.path().resource_dir().ok().map(|d| d.join("connectors"));
-                // On success the ClientHub keeps the Bots alive as its extension
-                let bots = tauri::async_runtime::block_on(async move {
-                    yi_bots::start(&h, &data_dir, &yi_client::api::device_name(), bundled.as_deref())
+                // On Android, the single ClientHub lives in the `:background` process behind `bg-hub.sock`.
+                let sock = data_dir.join("bg-hub.sock");
+                let proxy = tauri::async_runtime::block_on(async move {
+                    yi_client::ipc_bridge::connect_unix_proxy(sock, sink)
                 });
-                if let Err(e) = bots {
-                    eprintln!("Bots 启动失败: {e:#}");
-                }
+                app.manage(Hub(HubBackend::Proxy(proxy)));
             }
-            #[cfg(mobile)]
-            let _ = data_dir;
-            app.manage(Hub(hub));
+            #[cfg(not(target_os = "android"))]
+            {
+                // yi-agentd builds for every platform bundled in the installer, for automatic deployment to SSH hosts; not shipped on mobile
+                let yi_agentd_dir = if LOCAL_SUPPORTED {
+                    app.path().resource_dir().ok().map(|d| d.join("yi-agentd-dist"))
+                } else {
+                    None
+                };
+                // ClientHub::new spawns background tasks for auto-connecting hosts, so it must be called inside the tokio runtime
+                let dir = data_dir.clone();
+                let hub = tauri::async_runtime::block_on(async move {
+                    #[cfg(target_os = "ios")]
+                    {
+                        ClientHub::new_mobile(dir, yi_agentd_dir, LOCAL_SUPPORTED, sink, false, true, false)
+                    }
+                    #[cfg(not(target_os = "ios"))]
+                    {
+                        ClientHub::new(dir, yi_agentd_dir, LOCAL_SUPPORTED, sink)
+                    }
+                });
+                #[cfg(target_os = "ios")]
+                {
+                    *ios_hub_setup.lock().unwrap() = Some(hub.clone());
+                }
+                #[cfg(desktop)]
+                {
+                    // Bots run only in the desktop app; phones and yi-web will reach them through the desktop
+                    let h = hub.clone();
+                    // Feishu / GitHub ship with the app (scripts/bundle-connectors.py fills resources/connectors)
+                    let bundled = app.path().resource_dir().ok().map(|d| d.join("connectors"));
+                    // On success the ClientHub keeps the Bots alive as its extension
+                    let bots = tauri::async_runtime::block_on(async move {
+                        yi_bots::start(&h, &data_dir, &yi_client::api::device_name(), bundled.as_deref())
+                    });
+                    if let Err(e) = bots {
+                        eprintln!("Bots 启动失败: {e:#}");
+                    }
+                }
+                #[cfg(mobile)]
+                let _ = data_dir;
+                app.manage(Hub(HubBackend::Local(hub)));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -331,7 +390,60 @@ pub fn run() {
             webtab::webtab_profile_size,
             webtab::webtab_profile_clone,
             webtab::webtab_profile_delete
-        ])
+        ]);
+
+    #[cfg(target_os = "ios")]
+    {
+        let suspended_at: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Default::default();
+        let suspend_timer: Arc<std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> = Default::default();
+        let app = builder.build(tauri::generate_context!()).expect("启动 Yi Console 失败");
+        app.run(move |_handle, event| {
+            let Some(hub) = ios_hub.lock().unwrap().clone() else { return };
+            match event {
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Suspended,
+                    ..
+                } => {
+                    {
+                        let mut sat = suspended_at.lock().unwrap();
+                        if sat.is_none() {
+                            *sat = Some(std::time::Instant::now());
+                        }
+                    }
+                    let hub_bg = hub.clone();
+                    tauri::async_runtime::spawn(async move {
+                        hub_bg.set_lifecycle(false, None);
+                    });
+                    let hub_t = hub;
+                    let handle = tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                        hub_t.on_background_suspend();
+                    });
+                    if let Some(prev) = suspend_timer.lock().unwrap().replace(handle) {
+                        prev.abort();
+                    }
+                }
+                tauri::RunEvent::WindowEvent {
+                    event: tauri::WindowEvent::Resumed | tauri::WindowEvent::Focused(true),
+                    ..
+                }
+                | tauri::RunEvent::Resumed => {
+                    if let Some(prev) = suspend_timer.lock().unwrap().take() {
+                        prev.abort();
+                    }
+                    if let Some(at) = suspended_at.lock().unwrap().take() {
+                        let secs = at.elapsed().as_secs();
+                        tauri::async_runtime::spawn(async move {
+                            hub.on_foreground_resume(secs);
+                        });
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+    #[cfg(not(target_os = "ios"))]
+    builder
         .run(tauri::generate_context!())
         .expect("启动 Yi Console 失败");
 }

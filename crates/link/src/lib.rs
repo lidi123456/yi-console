@@ -22,7 +22,10 @@ pub mod e2e;
 pub mod proxy;
 mod wire;
 
-pub use e2e::{agent_accept, client_connect, client_pair, Hello};
+pub use e2e::{
+    agent_accept, agent_accept_with_ctrl, client_connect, client_connect_with_ctrl, client_pair,
+    HeartbeatPolicy, Hello, StreamCtrl,
+};
 pub use wire::{agent_control, next_control, send_control, ws_connect, AgentLink, Control, OpenReq, Ws};
 
 // ---------------- Helpers ----------------

@@ -98,6 +98,7 @@ class BuildTests(unittest.TestCase):
             native = root / "app/src-tauri"
             (native / "android").mkdir(parents=True)
             (native / "android/MainActivity.kt").write_text("current activity")
+            (native / "android/BackgroundService.kt").write_text("current service")
             (native / "icons/android/mipmap").mkdir(parents=True)
             (native / "icons/android/mipmap/icon.png").write_bytes(b"current icon")
             (native / "tauri.conf.json").write_text('{"version":"0.3.0"}')
@@ -113,6 +114,8 @@ class BuildTests(unittest.TestCase):
                 self.invoke("android")
             self.assertEqual((native / "gen/android/app/src/main/java/dev/yiconsole/app/MainActivity.kt").read_text(),
                              "current activity")
+            self.assertEqual((native / "gen/android/app/src/main/java/dev/yiconsole/app/BackgroundService.kt").read_text(),
+                             "current service")
             self.assertEqual((native / "gen/android/app/src/main/res/mipmap/icon.png").read_bytes(), b"current icon")
             self.assertEqual(len(list((root / "out").glob("*-unsigned.apk"))), 1)
 

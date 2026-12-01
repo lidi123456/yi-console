@@ -88,9 +88,15 @@ pub struct SshSession {
 }
 
 fn config() -> Arc<client::Config> {
+    // Relax SSH keepalives on mobile so cellular radios are not woken every 15 seconds.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let (keepalive_interval, keepalive_max) = (Some(Duration::from_secs(60)), 2);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let (keepalive_interval, keepalive_max) = (Some(Duration::from_secs(15)), 3);
+
     Arc::new(client::Config {
-        keepalive_interval: Some(Duration::from_secs(15)),
-        keepalive_max: 3,
+        keepalive_interval: keepalive_interval,
+        keepalive_max: keepalive_max,
         inactivity_timeout: None,
         // Streaming replies are a series of small packets; with Nagle on they'd be held back waiting for the peer's ACK
         nodelay: true,

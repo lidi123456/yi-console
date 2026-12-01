@@ -107,6 +107,7 @@ where
     let (ev_tx, mut ev_rx) = mpsc::channel::<String>(EV_CHAN_CAP);
     let resync_needed = Arc::new(AtomicBool::new(false));
     let resync_wake = Arc::new(Notify::new());
+    let background = Arc::new(AtomicBool::new(false));
     let (dead_tx, mut dead_rx) = watch::channel(false);
     let subs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     // Live views of AI browsers on this connection; dropping one stops its frames
@@ -184,10 +185,24 @@ where
     let ev_tx2 = ev_tx.clone();
     let resync_needed_f = resync_needed.clone();
     let resync_wake_f = resync_wake.clone();
+    let bg_f = background.clone();
     let forward = tokio::spawn(async move {
         loop {
             match bus.recv().await {
                 Ok(ob) => {
+                    if bg_f.load(Ordering::Acquire) {
+                        let keep = match ob.method {
+                            methods::EV_NOTIFY => true,
+                            methods::EV_CLIENT_EVENT => matches!(
+                                ob.params["event"]["type"].as_str(),
+                                Some("bots.notify" | "bots.attention")
+                            ),
+                            _ => false,
+                        };
+                        if !keep {
+                            continue;
+                        }
+                    }
                     if let Some(sid) = &ob.session_id {
                         if !subs2.lock().unwrap().contains(sid) {
                             continue;
@@ -200,16 +215,20 @@ where
                     match ev_tx2.try_send(serde_json::to_string(&n).unwrap()) {
                         Ok(()) => {}
                         Err(mpsc::error::TrySendError::Full(_)) => {
-                            resync_needed_f.store(true, Ordering::Release);
-                            resync_wake_f.notify_one();
+                            if !bg_f.load(Ordering::Acquire) {
+                                resync_needed_f.store(true, Ordering::Release);
+                                resync_wake_f.notify_one();
+                            }
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // The client was too slow and dropped messages: have it resubscribe from lastSeq
-                    resync_needed_f.store(true, Ordering::Release);
-                    resync_wake_f.notify_one();
+                    // The client was too slow and dropped messages: have it resubscribe from lastSeq (deferred until foreground when backgrounded)
+                    if !bg_f.load(Ordering::Acquire) {
+                        resync_needed_f.store(true, Ordering::Release);
+                        resync_wake_f.notify_one();
+                    }
                 }
                 Err(_) => break,
             }
@@ -242,6 +261,22 @@ where
         };
         let local = peer == "local";
         let peer_pid = crate::transport::PEER_PID.try_with(|pid| *pid).ok().flatten();
+        if req.method == methods::CLIENT_STATE {
+            let bg = req.params["background"].as_bool().unwrap_or(false);
+            background.store(bg, Ordering::Release);
+            if bg {
+                views.lock().unwrap().clear();
+            }
+            let resp = Response {
+                id: req.id,
+                result: Some(json!({ "background": bg })),
+                error: None,
+            };
+            if resp_tx.send(serde_json::to_string(&resp).unwrap()).await.is_err() {
+                break;
+            }
+            continue;
+        }
         if matches!(
             req.method.as_str(),
             methods::BROWSER_VIEW_ATTACH | methods::BROWSER_VIEW_DETACH | methods::BROWSER_VIEW_ACK
@@ -543,6 +578,7 @@ pub async fn dispatch(
                 build_time: build_time(),
             })?
         }
+        PING => json!({ "ok": true }),
         TOOLS_DETECT => {
             let hub2 = hub.clone();
             // Rebuild PATH first so tools installed after the daemon started are found
@@ -2523,6 +2559,91 @@ mod tests {
                 assert!(resp["result"]["elapsedMs"].is_u64());
             }
         }
+        drop(reader);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ping_and_background_client_state_filtering() {
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        let (client, server) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(serve_conn(hub.clone(), r, w, "local"));
+        let mut reader = BufReader::new(client);
+
+        // Warmup + ping check
+        let req_ping = json!({ "id": 1, "method": methods::PING, "params": {} });
+        reader.get_mut().write_all(format!("{req_ping}\n").as_bytes()).await.unwrap();
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["id"], 1);
+        assert_eq!(resp["result"]["ok"], true);
+
+        // Enter background mode
+        let req_bg = json!({ "id": 2, "method": methods::CLIENT_STATE, "params": { "background": true } });
+        reader.get_mut().write_all(format!("{req_bg}\n").as_bytes()).await.unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["id"], 2);
+        assert_eq!(resp["result"]["background"], true);
+
+        // Emit noisy events + notify + bots events on the bus
+        for (method, params) in [
+            (methods::EV_SESSION_EVENT, json!({ "sessionId": "s1" })),
+            (methods::EV_SESSION_UPDATED, json!({ "id": "s1" })),
+            (methods::EV_PTY_OUTPUT, json!({ "sessionId": "s1", "data": "AA==" })),
+            (methods::EV_BROWSER_FRAME, json!({ "sessionId": "s1" })),
+            (methods::EV_CLIENT_EVENT, json!({ "clientId": "c1", "event": { "type": "bots.changed" } })),
+            (methods::EV_NOTIFY, json!({ "sessionId": "s1", "title": "done", "body": "ok", "kind": "turn_end" })),
+            (methods::EV_CLIENT_EVENT, json!({ "clientId": "c1", "event": { "type": "bots.notify", "title": "bot", "body": "hi" } })),
+            (methods::EV_CLIENT_EVENT, json!({ "clientId": "c1", "event": { "type": "bots.attention", "text": "check" } })),
+        ] {
+            let _ = hub.bus.send(Arc::new(crate::hub::Outbound {
+                session_id: None,
+                method,
+                params,
+            }));
+        }
+
+        // Only EV_NOTIFY and bots.notify / bots.attention should be forwarded
+        let mut methods_seen = Vec::new();
+        for _ in 0..3 {
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            methods_seen.push((v["method"].as_str().unwrap().to_string(), v["params"]["event"]["type"].as_str().map(str::to_string)));
+        }
+        assert_eq!(
+            methods_seen,
+            vec![
+                (methods::EV_NOTIFY.into(), None),
+                (methods::EV_CLIENT_EVENT.into(), Some("bots.notify".into())),
+                (methods::EV_CLIENT_EVENT.into(), Some("bots.attention".into())),
+            ]
+        );
+
+        // Return to foreground mode -> EV_SESSION_UPDATED resumes normally
+        let req_fg = json!({ "id": 3, "method": methods::CLIENT_STATE, "params": { "background": false } });
+        reader.get_mut().write_all(format!("{req_fg}\n").as_bytes()).await.unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
+        let resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(resp["id"], 3);
+        assert_eq!(resp["result"]["background"], false);
+
+        let _ = hub.bus.send(Arc::new(crate::hub::Outbound {
+            session_id: None,
+            method: methods::EV_SESSION_UPDATED,
+            params: json!({ "id": "s2" }),
+        }));
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["method"], methods::EV_SESSION_UPDATED);
+        assert_eq!(v["params"]["id"], "s2");
+
         drop(reader);
         task.await.unwrap();
     }

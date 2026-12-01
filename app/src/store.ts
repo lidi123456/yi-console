@@ -27,9 +27,11 @@ import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { markSeen, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
 import { dropRemoteHost, findBot, mapHost, refreshBots, refreshRemote, refreshRemoteHost, remoteKey, sourceOf } from './bots';
 import { recordSessionVisit, resolveAfterSessionRemoval, type SessionRef } from './sessionNav';
-import { isHostSession, isSideChatSession, type AccountLoginUpdate, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type NotifyPrefs, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
+import { isHostSession, isSideChatSession, type AccountLoginUpdate, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type NotifyPrefs, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
+import { getAndroidBridge, hasAndroidBg } from './androidBridge';
 
 const t = getT('store');
+const isMobile = isTauri && typeof navigator !== 'undefined' && /Android|iPhone|iPad/i.test(navigator.userAgent);
 
 export type View =
   | { kind: 'home' }
@@ -458,10 +460,37 @@ function catchUpHost(hostId: string) {
 
 // Catch up once when returning to the foreground (phone back from background, desktop restored from minimized)
 if (typeof document !== 'undefined') {
+  let hiddenAt = 0;
+  const iosLifecycle = isMobile && !hasAndroidBg();
   document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      if (iosLifecycle) {
+        hiddenAt = Date.now();
+        hubCall('client.setUiState', {
+          foreground: false,
+          activeHostId: '',
+          activeSessionId: '',
+          lang: getLang(),
+        }).catch(() => {});
+      }
+      return;
+    }
     if (document.visibilityState !== 'visible') return;
+    if (iosLifecycle) {
+      const suspendedSecs = hiddenAt ? Math.max(0, Math.floor((Date.now() - hiddenAt) / 1000)) : 0;
+      hiddenAt = 0;
+      hubCall('client.foregroundResume', { suspendedSecs }).catch(() => {});
+    }
+    syncUiState();
     for (const h of state.hosts) if (h.status.status === 'connected') catchUpHost(h.config.id);
   });
+  if (iosLifecycle && typeof window !== 'undefined') {
+    const pushNet = () => {
+      hubCall('client.networkChanged', { available: navigator.onLine, kind: 'other' }).catch(() => {});
+    };
+    window.addEventListener('online', pushNet);
+    window.addEventListener('offline', pushNet);
+  }
 }
 
 // ---------- Hosts and session list ----------
@@ -723,12 +752,46 @@ export function errorToast(e: unknown) {
   toast(errText(e), 'error');
 }
 
-export const DEFAULT_NOTIFY: NotifyPrefs = { enabled: true, onTurnEnd: true, onPermission: true, when: 'away' };
+export const DEFAULT_NOTIFY: NotifyPrefs = {
+  enabled: true,
+  onTurnEnd: true,
+  onPermission: true,
+  when: 'away',
+  showPreview: true,
+};
+
+export const DEFAULT_BACKGROUND: BackgroundPrefs = {
+  enabled: true,
+  backToBackground: true,
+  excludeFromRecents: false,
+};
+
+function syncUiState(foreground?: boolean) {
+  if (!isMobile) return;
+  const v = state.view;
+  const activeHostId = v.kind === 'session' ? v.hostId : '';
+  const activeSessionId = v.kind === 'session' ? v.sessionId : '';
+  // Omit `foreground` on normal UI navigation so native Activity/Window lifecycle stays authoritative; pass it explicitly on IPC reconnect.
+  hubCall('client.setUiState', {
+    ...(foreground !== undefined ? { foreground } : {}),
+    activeHostId,
+    activeSessionId,
+    lang: getLang(),
+  }).catch(() => {});
+}
 
 export async function loadClientSettings() {
   try {
     const r = await hubCall<{ settings: ClientSettings; detectedProxy: string | null }>('client.getSettings');
-    setState({ client: { ...r.settings, notify: { ...DEFAULT_NOTIFY, ...(r.settings.notify ?? {}) } }, detectedProxy: r.detectedProxy });
+    setState({
+      client: {
+        ...r.settings,
+        notify: { ...DEFAULT_NOTIFY, ...(r.settings.notify ?? {}) },
+        background: { ...DEFAULT_BACKGROUND, ...(r.settings.background ?? {}) },
+      },
+      detectedProxy: r.detectedProxy,
+    });
+    syncUiState();
   } catch {
     /* older client core doesn't have this command */
   }
@@ -737,7 +800,22 @@ export async function loadClientSettings() {
 /** Only change the given parts; returns the full settings after saving */
 export async function saveClientSettings(patch: Partial<ClientSettings>) {
   const r = await hubCall<{ settings: ClientSettings; detectedProxy: string | null }>('client.setSettings', { settings: patch });
-  setState({ client: { ...r.settings, notify: { ...DEFAULT_NOTIFY, ...(r.settings.notify ?? {}) } }, detectedProxy: r.detectedProxy });
+  const background = { ...DEFAULT_BACKGROUND, ...(r.settings.background ?? {}) };
+  setState({
+    client: {
+      ...r.settings,
+      notify: { ...DEFAULT_NOTIFY, ...(r.settings.notify ?? {}) },
+      background,
+    },
+    detectedProxy: r.detectedProxy,
+  });
+  if (patch.background) {
+    getAndroidBridge()?.syncBackgroundPrefs?.(
+      background.enabled,
+      background.backToBackground,
+      background.excludeFromRecents,
+    );
+  }
   return r.settings;
 }
 
@@ -934,6 +1012,30 @@ function openTarget(t: NotifyTarget) {
   openSessionTarget(t);
 }
 
+if (typeof window !== 'undefined') {
+  (window as unknown as { __yiOpenTarget?: (target: NotifyTarget) => void }).__yiOpenTarget = (target) => {
+    if (target?.hostId && target?.sessionId) openSessionTarget(target);
+  };
+}
+
+export function consumePendingAndroidNav() {
+  const raw = getAndroidBridge()?.takePendingNav?.();
+  if (!raw) return;
+  try {
+    const target = JSON.parse(raw) as Partial<NotifyTarget>;
+    if (target?.hostId && target?.sessionId) {
+      openSessionTarget({
+        hostId: target.hostId,
+        sessionId: target.sessionId,
+        ...(typeof target.parentId === 'string' && target.parentId ? { parentId: target.parentId } : {}),
+        ...(typeof target.sideChat === 'boolean' ? { sideChat: target.sideChat } : {}),
+      });
+    }
+  } catch {
+    /* ignore malformed nav payload */
+  }
+}
+
 /** On desktop, clicks are only reported if an onAction listener exists when the notification is sent, so register before the first one */
 let actionListener: Promise<unknown> | null = null;
 function listenNotifyClick(n: typeof import('@tauri-apps/plugin-notification')) {
@@ -1116,6 +1218,7 @@ function show(view: View) {
     recentSessions = recordSessionVisit(recentSessions, { hostId: view.hostId, sessionId: view.sessionId });
   }
   setState({ view, sidebarOpen: false, palette: false });
+  syncUiState();
 }
 
 // ---------- Event entry point ----------
@@ -1184,16 +1287,33 @@ export async function triggerHostUpgrade(hostId: string) {
 
 export function startEventLoop() {
   onLangChange(() => {
+    syncUiState();
     for (const h of state.hosts) if (h.status.status === 'connected') reportLang(h.config.id);
   });
   onHubEvent((ev) => {
     switch (ev.type) {
+      case 'lifecycle.resumed': {
+        syncUiState();
+        refreshHosts().catch(() => {});
+        const v = state.view;
+        if (v.kind === 'session' && hostStatus(v.hostId).status === 'connected') {
+          catchUp(v.hostId, v.sessionId);
+        }
+        for (const h of state.hosts) if (h.status.status === 'connected') catchUpHost(h.config.id);
+        break;
+      }
       case 'transport':
         setState({ transport: ev.status });
         if (ev.status === 'open') {
+          if (isMobile && typeof document !== 'undefined' && !document.hidden) {
+            syncUiState(true);
+          } else {
+            syncUiState();
+          }
           refreshHosts()
             .then((hosts) => {
               for (const h of hosts) if (h.status.status === 'connected') catchUpHost(h.config.id);
+              consumePendingAndroidNav();
             })
             .catch(() => {});
           loadClientSettings();
@@ -1344,7 +1464,10 @@ function botToast(ev: any, src: string) {
   const body: string = (ev.type === 'bots.notify' ? ev.body : ev.text) ?? '';
   const prefs = state.client?.notify ?? DEFAULT_NOTIFY;
   const away = document.hidden || !document.hasFocus();
-  if (prefs.enabled && (prefs.when === 'always' || away)) systemNotify(title, body);
+  if (!hasAndroidBg() && prefs.enabled && (prefs.when === 'always' || away)) {
+    const showPreview = prefs.showPreview ?? true;
+    systemNotify(showPreview ? title : t('botNeedsYou'), showPreview ? body : t('newBotMessageHidden'));
+  }
   const botId: string | undefined = ev.botId;
   const go = botId ? { label: t('view'), run: () => navigate({ kind: 'bot', botId, src: src || undefined }) } : undefined;
   toast(body ? `${title} · ${body}` : title, 'info', go);
@@ -1468,7 +1591,19 @@ function onNotification(hostId: string, method: string, p: any) {
         ...(parentId ? { parentId } : {}),
         ...(sideChat ? { sideChat: true } : {}),
       };
-      if (prefs.enabled && want && (prefs.when === 'always' || away)) systemNotify(title, body, target);
+      const showPreview = prefs.showPreview ?? true;
+      const hostName = state.hosts.find((h) => h.config.id === hostId)?.config.name;
+      const sysTitle = showPreview ? title : hostName || 'Yi Console';
+      const sysBody = showPreview
+        ? body
+        : p.kind === 'permission'
+          ? t('newPermissionHidden')
+          : p.kind === 'rate_limit'
+            ? t('usageLimitHidden')
+            : t('newReplyHidden');
+      if (!hasAndroidBg() && prefs.enabled && want && (prefs.when === 'always' || away)) {
+        systemNotify(sysTitle, sysBody, target);
+      }
       // In-app toast: remind the user when they're in another session (review side chats stay quiet while viewing their parent session)
       if (!viewing && !(isReview && viewingParent)) {
         toast(title, 'info', {

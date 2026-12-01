@@ -42,11 +42,33 @@ fn main() {
             r#"<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />"#.to_string(),
         )
         .expect("更新 AndroidManifest.xml 失败");
+        // Dual-process background service (BackgroundService.kt) & notifications
+        tauri_utils::build::update_android_manifest(
+            "yi-console-background",
+            "manifest",
+            [
+                r#"<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />"#,
+                r#"<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />"#,
+                r#"<uses-permission android:name="android.permission.FOREGROUND_SERVICE_REMOTE_MESSAGING" />"#,
+                r#"<uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />"#,
+                r#"<uses-permission android:name="android.permission.WAKE_LOCK" />"#,
+                r#"<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />"#,
+            ]
+            .join("\n"),
+        )
+        .expect("更新 AndroidManifest.xml 失败");
+        tauri_utils::build::update_android_manifest(
+            "yi-console-bg-service",
+            "application",
+            r#"<service android:name=".BackgroundService" android:process=":background" android:foregroundServiceType="remoteMessaging" android:exported="false" />"#.to_string(),
+        )
+        .expect("更新 AndroidManifest.xml 失败");
 
         if let Some(dir) = std::env::var_os("TAURI_ANDROID_PROJECT_PATH") {
             let manifest_path = std::path::Path::new(&dir).join("app/src/main/AndroidManifest.xml");
             if manifest_path.exists() {
-                let manifest = std::fs::read_to_string(&manifest_path).expect("读取 AndroidManifest.xml 失败");
+                let mut manifest = std::fs::read_to_string(&manifest_path).expect("读取 AndroidManifest.xml 失败");
+                let mut changed = false;
                 if !manifest.contains("android:networkSecurityConfig=") {
                     if let Some(app_start) = manifest.find("<application") {
                         if let Some(rel_end) = manifest[app_start..].find('>') {
@@ -55,9 +77,32 @@ fn main() {
                             patched.push_str(&manifest[..tag_end]);
                             patched.push_str("\n        android:networkSecurityConfig=\"@xml/network_security_config\"");
                             patched.push_str(&manifest[tag_end..]);
-                            std::fs::write(&manifest_path, patched).expect("写入 AndroidManifest.xml 失败");
+                            manifest = patched;
+                            changed = true;
                         }
                     }
+                }
+                let mut pos = 0;
+                while let Some(rel_act) = manifest[pos..].find("<activity") {
+                    let act_start = pos + rel_act;
+                    let Some(rel_end) = manifest[act_start..].find('>') else { break };
+                    let tag_end = act_start + rel_end;
+                    let tag = &manifest[act_start..tag_end];
+                    if tag.contains("MainActivity") {
+                        if !tag.contains("android:launchMode=") {
+                            let mut patched = String::with_capacity(manifest.len() + 64);
+                            patched.push_str(&manifest[..tag_end]);
+                            patched.push_str("\n            android:launchMode=\"singleTop\"");
+                            patched.push_str(&manifest[tag_end..]);
+                            manifest = patched;
+                            changed = true;
+                        }
+                        break;
+                    }
+                    pos = tag_end + 1;
+                }
+                if changed {
+                    std::fs::write(&manifest_path, manifest).expect("写入 AndroidManifest.xml 失败");
                 }
             }
         }

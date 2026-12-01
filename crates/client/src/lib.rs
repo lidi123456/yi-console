@@ -6,6 +6,7 @@ pub mod devtools;
 pub mod ext;
 pub mod forward;
 pub mod hosts;
+pub mod ipc_bridge;
 pub mod localbin;
 pub mod localipc;
 pub mod preview;

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  DEFAULT_BACKGROUND,
   DEFAULT_NOTIFY,
   errorToast,
   notifyPermission,
@@ -9,7 +10,8 @@ import {
   useStore,
 } from '../store';
 import { isTauri } from '../transport';
-import type { NotifyPrefs } from '../types';
+import { getAndroidBridge, hasAndroidBg } from '../androidBridge';
+import type { BackgroundPrefs, NotifyPrefs } from '../types';
 import { setTermPrefs, useTermPrefs, type TermScheme } from './TerminalView';
 import { setChatStyle, useChatStyle, type ChatStyle } from './ChatView';
 import { historyTail, setHistoryTail, TAIL_OPTIONS } from '../store';
@@ -53,7 +55,16 @@ const SECTIONS: Section[] = [
       </>
     ),
   },
-  { id: 'notifications', title: () => tx('notifications'), body: () => <NotifyCard /> },
+  {
+    id: 'notifications',
+    title: () => tx('notifications'),
+    body: () => (
+      <>
+        <NotifyCard />
+        {hasAndroidBg() && <BackgroundCard />}
+      </>
+    ),
+  },
   { id: 'network', title: () => tx('catNetwork'), body: () => <ProxyCard /> },
   { id: 'about', title: () => tx('about'), body: () => <AboutCard /> },
 ];
@@ -475,6 +486,12 @@ function NotifyCard() {
         >
           <Switch checked={n.onPermission} disabled={off} onChange={(v) => set({ onPermission: v })} />
         </PrefRow>
+        <PrefRow
+          title={tx('showNotificationPreview')}
+          desc={tx('showNotificationPreviewDesc')}
+        >
+          <Switch checked={n.showPreview ?? true} disabled={off} onChange={(v) => set({ showPreview: v })} />
+        </PrefRow>
         <PrefRow title={tx('whenToNotify')}>
           <div className="seg">
             <button className={n.when === 'away' ? 'active' : ''} disabled={off} onClick={() => set({ when: 'away' })}>
@@ -501,9 +518,103 @@ function NotifyCard() {
         </span>
       </div>
       <p className="muted small">
-        {tx('notificationSoundFollowsOsSettings')}
+        {hasAndroidBg() ? tx('notificationSoundFollowsOsSettingsAndroid') : tx('notificationSoundFollowsOsSettings')}
         {!isTauri && tx('webVersionRequiresTheTab')}
       </p>
+    </div>
+  );
+}
+
+function manufacturerGuide(mfr: string): string {
+  const m = mfr.toLowerCase();
+  if (m.includes('xiaomi') || m.includes('redmi') || m.includes('poco')) return tx('bgGuideXiaomi');
+  if (m.includes('huawei') || m.includes('honor')) return tx('bgGuideHuawei');
+  if (m.includes('oppo') || m.includes('oneplus') || m.includes('realme')) return tx('bgGuideOppo');
+  if (m.includes('vivo') || m.includes('iqoo')) return tx('bgGuideVivo');
+  if (m.includes('samsung')) return tx('bgGuideSamsung');
+  return tx('bgGuideGeneric');
+}
+
+function BackgroundCard() {
+  const bridge = getAndroidBridge();
+  const client = useStore((s) => s.client);
+  const bg = client?.background ?? DEFAULT_BACKGROUND;
+  const [ignoringBattery, setIgnoringBattery] = useState<boolean>(
+    () => bridge?.isIgnoringBatteryOptimizations?.() ?? false,
+  );
+
+  useEffect(() => {
+    const refresh = () => {
+      try {
+        setIgnoringBattery(bridge?.isIgnoringBatteryOptimizations?.() ?? false);
+      } catch {
+        /* ignore bridge errors */
+      }
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [bridge]);
+
+  if (!bridge?.hasBackgroundService?.()) return null;
+
+  const setBg = async (p: Partial<BackgroundPrefs>) => {
+    try {
+      await saveClientSettings({ background: { ...bg, ...p } });
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const off = !bg.enabled;
+  const mfr = bridge.getDeviceManufacturer?.() ?? '';
+  return (
+    <div className="card">
+      <div className="card-title">
+        <Icon name="shield" size={16} /> {tx('backgroundRunning')}
+      </div>
+      <PrefRow
+        title={tx('enableBackgroundService')}
+        desc={tx('enableBackgroundServiceDesc')}
+      >
+        <Switch checked={bg.enabled} onChange={(v) => setBg({ enabled: v })} />
+      </PrefRow>
+      <div className={`pref-group ${off ? 'disabled' : ''}`}>
+        <PrefRow
+          title={tx('backKeyToBackground')}
+          desc={tx('backKeyToBackgroundDesc')}
+        >
+          <Switch checked={bg.backToBackground} disabled={off} onChange={(v) => setBg({ backToBackground: v })} />
+        </PrefRow>
+        <PrefRow
+          title={tx('excludeFromRecents')}
+          desc={tx('excludeFromRecentsDesc')}
+        >
+          <Switch checked={bg.excludeFromRecents} disabled={off} onChange={(v) => setBg({ excludeFromRecents: v })} />
+        </PrefRow>
+      </div>
+      <PrefRow
+        title={tx('batteryOptimization')}
+        desc={ignoringBattery ? tx('batteryOptIgnored') : tx('batteryOptRestricted')}
+      >
+        {!ignoringBattery && (
+          <button className="btn small" onClick={() => bridge.requestIgnoreBatteryOptimizations?.()}>
+            {tx('allowUnrestrictedBattery')}
+          </button>
+        )}
+      </PrefRow>
+      <div className="row wrap">
+        <button className="btn small" onClick={() => bridge.openAppNotificationSettings?.()}>
+          {tx('openNotificationSettings')}
+        </button>
+        <button className="btn small" onClick={() => bridge.openAppDetailsSettings?.()}>
+          {tx('openAppSettings')}
+        </button>
+      </div>
+      <p className="muted small">{manufacturerGuide(mfr)}</p>
     </div>
   );
 }

@@ -5,6 +5,7 @@
 import { useEffect, useRef } from 'react';
 import { getT } from './i18n';
 import { getState, goBack, setState, toast } from './store';
+import { hasAndroidBg } from './androidBridge';
 
 const t = getT('back');
 
@@ -45,7 +46,8 @@ export function handleBack(): boolean {
   const now = Date.now();
   if (now - lastTry < 2000) return false;
   lastTry = now;
-  toast(t('pressBackAgainToExit'));
+  const toBg = hasAndroidBg() && (s.client?.background?.enabled ?? true) && (s.client?.background?.backToBackground ?? true);
+  toast(toBg ? t('pressBackAgainToBackground') : t('pressBackAgainToExit'));
   return true;
 }
 

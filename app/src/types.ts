@@ -972,11 +972,20 @@ export interface NotifyPrefs {
   onPermission: boolean;
   /** away: notify only when the window isn't in front or another session is being viewed; always: always notify */
   when: 'away' | 'always';
+  /** false: hide reply text and command details from system/lock-screen notifications */
+  showPreview?: boolean;
+}
+
+export interface BackgroundPrefs {
+  enabled: boolean;
+  backToBackground: boolean;
+  excludeFromRecents: boolean;
 }
 
 export interface ClientSettings {
   proxy: { mode: string; url: string };
   notify: NotifyPrefs;
+  background?: BackgroundPrefs;
 }
 
 export interface NavLocation {

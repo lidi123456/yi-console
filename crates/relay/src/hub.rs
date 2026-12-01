@@ -489,39 +489,78 @@ async fn client(state: Arc<State>, device: String, client_key: [u8; 32], ticket:
     }
 }
 
+enum SpliceOut {
+    Frame(Message),
+    Flush,
+    Sync(oneshot::Sender<()>),
+}
+
+async fn pump_splice_read<S>(
+    mut rx: S,
+    peer_tx: mpsc::Sender<SpliceOut>,
+    self_tx: mpsc::Sender<SpliceOut>,
+) where
+    S: futures_util::Stream<Item = std::result::Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    while let Some(Ok(m)) = rx.next().await {
+        match m {
+            Message::Binary(_) | Message::Text(_) => {
+                if peer_tx.send(SpliceOut::Frame(m)).await.is_err() {
+                    return;
+                }
+            }
+            Message::Ping(_) => {
+                // tokio-tungstenite queues the Pong reply internally; flush this leg's sink so idle streams emit Pong right away
+                let _ = self_tx.try_send(SpliceOut::Flush);
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+    let (tx, ack) = oneshot::channel();
+    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+        if peer_tx.send(SpliceOut::Sync(tx)).await.is_ok() {
+            let _ = ack.await;
+        }
+    })
+    .await;
+}
+
+async fn pump_splice_write<S>(mut tx: S, mut rx: mpsc::Receiver<SpliceOut>)
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    while let Some(item) = rx.recv().await {
+        let res = match item {
+            SpliceOut::Frame(m) => tx.send(m).await,
+            SpliceOut::Flush => tx.flush().await,
+            SpliceOut::Sync(ack) => {
+                let r = tx.flush().await;
+                let _ = ack.send(());
+                r
+            }
+        };
+        if res.is_err() {
+            break;
+        }
+    }
+}
+
 /// Forward data frames both ways (each leg handles its own Ping/Pong, not forwarded); when `stop` fires, both sides disconnect
 async fn splice(a: WsIo, b: WsIo, stop: impl std::future::Future<Output = ()>) {
-    let (mut a_tx, mut a_rx) = a.split();
-    let (mut b_tx, mut b_rx) = b.split();
-    let ab = async {
-        while let Some(Ok(m)) = a_rx.next().await {
-            match m {
-                Message::Binary(_) | Message::Text(_) => {
-                    if b_tx.send(m).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-    };
-    let ba = async {
-        while let Some(Ok(m)) = b_rx.next().await {
-            match m {
-                Message::Binary(_) | Message::Text(_) => {
-                    if a_tx.send(m).await.is_err() {
-                        break;
-                    }
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-    };
+    let (mut a_tx, a_rx) = a.split();
+    let (mut b_tx, b_rx) = b.split();
+    let (a_out_tx, a_out_rx) = mpsc::channel::<SpliceOut>(64);
+    let (b_out_tx, b_out_rx) = mpsc::channel::<SpliceOut>(64);
+    let ab = pump_splice_read(a_rx, b_out_tx.clone(), a_out_tx.clone());
+    let ba = pump_splice_read(b_rx, a_out_tx, b_out_tx);
+    let write_a = pump_splice_write(&mut a_tx, a_out_rx);
+    let write_b = pump_splice_write(&mut b_tx, b_out_rx);
     let revoked = tokio::select! {
         _ = ab => false,
         _ = ba => false,
+        _ = write_a => false,
+        _ = write_b => false,
         _ = stop => true,
     };
     let frame = revoked.then(|| CloseFrame { code: CloseCode::from(auth::CLOSE_REVOKED), reason: "连接已被移除".into() });
@@ -797,5 +836,54 @@ mod tests {
         r.state.store.revoke(&dev_id, false).unwrap();
         assert!(r.state.reload());
         assert!(client_connect(&cred).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn idle_splice_flushes_pong_immediately_on_ping() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (s1, _) = l.accept().await.unwrap();
+            let ws1 = tokio_tungstenite::accept_async(Box::new(s1) as BoxIo).await.unwrap();
+            let (s2, _) = l.accept().await.unwrap();
+            let ws2 = tokio_tungstenite::accept_async(Box::new(s2) as BoxIo).await.unwrap();
+            splice(ws1, ws2, std::future::pending::<()>()).await;
+        });
+
+        let c1 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut ws_a, _) = tokio_tungstenite::client_async(format!("ws://{addr}/a"), c1).await.unwrap();
+        let c2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut ws_b, _) = tokio_tungstenite::client_async(format!("ws://{addr}/b"), c2).await.unwrap();
+
+        ws_a.send(Message::Ping(b"hb".to_vec().into())).await.unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(Ok(m)) = ws_a.next().await {
+                if let Message::Pong(p) = m {
+                    return p;
+                }
+            }
+            panic!("stream closed without pong");
+        })
+        .await
+        .expect("idle splice should flush Pong within 1s");
+        assert_eq!(pong.as_ref(), b"hb");
+
+        ws_b.send(Message::Ping(b"b2".to_vec().into())).await.unwrap();
+        let pong_b = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(Ok(m)) = ws_b.next().await {
+                if let Message::Pong(p) = m {
+                    return p;
+                }
+            }
+            panic!("stream b closed without pong");
+        })
+        .await
+        .expect("idle splice leg b should flush Pong within 1s");
+        assert_eq!(pong_b.as_ref(), b"b2");
+
+        let _ = ws_a.close(None).await;
+        let _ = ws_b.close(None).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), srv).await;
     }
 }

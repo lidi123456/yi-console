@@ -24,8 +24,130 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{oneshot, Notify};
+use tokio::time::Instant;
 
 pub type Sink = Arc<dyn Fn(Value) + Send + Sync>;
+
+/// Native notification payload emitted by `ClientHub` on mobile background/away events.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeNotification {
+    pub host_id: String,
+    pub host_name: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub side_chat: bool,
+    /// turn_end | permission | rate_limit | bot
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub tag: String,
+}
+
+pub type NotifyHook = Arc<dyn Fn(NativeNotification) + Send + Sync>;
+pub type CancelNotifyHook = Arc<dyn Fn(&str) + Send + Sync>;
+pub type StatusSummaryHook = Arc<dyn Fn(usize, usize) + Send + Sync>;
+pub type SettingsHook = Arc<dyn Fn(&ClientSettings) + Send + Sync>;
+pub type HeartbeatScheduleHook = Arc<dyn Fn(u64) + Send + Sync>;
+
+#[derive(Debug, Clone)]
+struct LifecycleState {
+    foreground: bool,
+    active_session: Option<(String, String)>,
+    lang: String,
+    network_available: bool,
+    network_kind: String,
+    suspended: bool,
+    background_since: Option<Instant>,
+    last_resume_at: Option<Instant>,
+}
+
+impl Default for LifecycleState {
+    fn default() -> Self {
+        Self {
+            foreground: true,
+            active_session: None,
+            lang: "zh".into(),
+            network_available: true,
+            network_kind: "wifi".into(),
+            suspended: false,
+            background_since: None,
+            last_resume_at: None,
+        }
+    }
+}
+
+const HB_STEPS: [u64; 5] = [45, 90, 150, 210, 240];
+const HB_HOLD_SECS: u64 = 120;
+
+#[derive(Debug, Clone)]
+struct NetHbTrack {
+    idx: usize,
+    ceiling: usize,
+    consecutive_ok: u32,
+}
+
+impl Default for NetHbTrack {
+    fn default() -> Self {
+        Self {
+            idx: 0,
+            ceiling: HB_STEPS.len() - 1,
+            consecutive_ok: 0,
+        }
+    }
+}
+
+/// Adaptive background heartbeat scheduler (Mars-style stepped NAT probing per network type).
+#[derive(Debug, Default)]
+struct AdaptiveHeartbeat {
+    tracks: HashMap<String, NetHbTrack>,
+}
+
+impl AdaptiveHeartbeat {
+    fn on_enter_background(&mut self) {
+        for t in self.tracks.values_mut() {
+            t.idx = 0;
+            t.consecutive_ok = 0;
+        }
+    }
+
+    fn current_secs(&self, kind: &str, bg_elapsed_secs: u64) -> u64 {
+        if bg_elapsed_secs < HB_HOLD_SECS {
+            return HB_STEPS[0];
+        }
+        let idx = self.tracks.get(kind).map_or(0, |t| t.idx.min(t.ceiling));
+        HB_STEPS[idx]
+    }
+
+    fn record_ok(&mut self, kind: &str, bg_elapsed_secs: u64) -> u64 {
+        let t = self.tracks.entry(kind.to_string()).or_default();
+        if bg_elapsed_secs < HB_HOLD_SECS {
+            t.idx = 0;
+            t.consecutive_ok = 0;
+            return HB_STEPS[0];
+        }
+        t.consecutive_ok += 1;
+        if t.consecutive_ok >= 2 && t.idx < t.ceiling {
+            t.idx += 1;
+            t.consecutive_ok = 0;
+        }
+        HB_STEPS[t.idx]
+    }
+
+    fn record_fail(&mut self, kind: &str) -> u64 {
+        let t = self.tracks.entry(kind.to_string()).or_default();
+        t.consecutive_ok = 0;
+        if t.idx > 0 {
+            t.idx -= 1;
+            t.ceiling = t.ceiling.min(t.idx);
+        } else {
+            t.ceiling = 0;
+        }
+        HB_STEPS[t.idx]
+    }
+}
 
 type BoxR = Box<dyn AsyncRead + Unpin + Send>;
 type BoxW = Box<dyn AsyncWrite + Unpin + Send>;
@@ -54,7 +176,12 @@ struct HostConn {
     ssh: Mutex<Option<BoundSsh>>,
     child: Mutex<Option<tokio::process::Child>>,
     bulk: tokio::sync::Mutex<Bulk>,
+    client_state_lock: tokio::sync::Mutex<()>,
     config_ver: AtomicU64,
+    stream_ctrl: Mutex<Option<yi_link::StreamCtrl>>,
+    reset_backoff: AtomicBool,
+    legacy_no_client_state: AtomicBool,
+    paused_subs: Mutex<Vec<(String, i64)>>,
 }
 
 impl HostConn {
@@ -64,6 +191,22 @@ impl HostConn {
 
     fn bound_rpc(&self) -> Option<BoundRpc> {
         self.rpc.lock().unwrap().clone()
+    }
+
+    fn take_transport_handles_matching(
+        &self,
+        expected: Option<&Arc<RpcConn>>,
+    ) -> Option<(Option<BoundRpc>, Option<BoundSsh>, Option<yi_link::StreamCtrl>)> {
+        let mut g = self.rpc.lock().unwrap();
+        if let Some(exp) = expected {
+            if !g.as_ref().is_some_and(|b| Arc::ptr_eq(&b.rpc, exp)) {
+                return None;
+            }
+        }
+        let bound = g.take();
+        let ssh = self.ssh.lock().unwrap().take();
+        let ctrl = self.stream_ctrl.lock().unwrap().take();
+        Some((bound, ssh, ctrl))
     }
 
     fn ssh_session(&self) -> Option<Arc<SshSession>> {
@@ -85,6 +228,8 @@ impl HostConn {
 /// requests and live events on the main channel. Opened on first use; reset whenever the transport is reopened
 #[derive(Default)]
 struct Bulk {
+    /// Host attempt generation that owns this bulk config (`0` for unassociated / legacy defaults)
+    conn_id: u64,
     /// Command that starts the bridge on the host; only set for SSH transports
     cmd: Option<String>,
     /// Local host uses direct local IPC sockets/pipes for bulk requests once connected
@@ -162,6 +307,11 @@ enum ReconnectOutcome {
     None,
 }
 
+enum AttemptOutcome {
+    Connected(Arc<RpcConn>, Value),
+    Aborted,
+}
+
 pub struct ClientHub {
     yi_agentd_dir: Option<PathBuf>,
     data_dir: PathBuf,
@@ -186,6 +336,17 @@ pub struct ClientHub {
     previews: crate::preview::Previews,
     /// Local services of the desktop app (Bots), see ext.rs
     ext: std::sync::OnceLock<Arc<dyn crate::ext::Extension>>,
+    /// Mobile power-saving & native notification behavior enabled
+    mobile_mode: AtomicBool,
+    /// Platform keeps a persistent background service alive when UI leaves foreground (Android)
+    has_bg_service: AtomicBool,
+    lifecycle: Mutex<LifecycleState>,
+    adaptive_hb: Mutex<AdaptiveHeartbeat>,
+    notify_hook: Mutex<Option<NotifyHook>>,
+    cancel_notify_hook: Mutex<Option<CancelNotifyHook>>,
+    status_summary_hook: Mutex<Option<StatusSummaryHook>>,
+    settings_hook: Mutex<Option<SettingsHook>>,
+    heartbeat_schedule_hook: Mutex<Option<HeartbeatScheduleHook>>,
 }
 
 /// Extract a structured JSON-RPC / application error code attached to an anyhow error chain, if any.
@@ -213,6 +374,41 @@ impl ClientHub {
         local_supported: bool,
         sink: Sink,
     ) -> Arc<ClientHub> {
+        Self::new_inner(data_dir, yi_agentd_dir, local_supported, sink, false, false, true, false)
+    }
+
+    pub fn new_mobile(
+        data_dir: PathBuf,
+        yi_agentd_dir: Option<PathBuf>,
+        local_supported: bool,
+        sink: Sink,
+        has_bg_service: bool,
+        initial_foreground: bool,
+        initial_suspended: bool,
+    ) -> Arc<ClientHub> {
+        Self::new_inner(
+            data_dir,
+            yi_agentd_dir,
+            local_supported,
+            sink,
+            true,
+            has_bg_service,
+            initial_foreground,
+            initial_suspended,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        data_dir: PathBuf,
+        yi_agentd_dir: Option<PathBuf>,
+        local_supported: bool,
+        sink: Sink,
+        mobile_mode: bool,
+        has_bg_service: bool,
+        initial_foreground: bool,
+        initial_suspended: bool,
+    ) -> Arc<ClientHub> {
         let _ = std::fs::create_dir_all(&data_dir);
         let settings = ClientSettings::load(&data_dir);
         if let Err(e) = settings.apply() {
@@ -236,6 +432,12 @@ impl ClientHub {
             });
             let _ = store.save();
         }
+        let lc = LifecycleState {
+            foreground: initial_foreground,
+            suspended: initial_suspended,
+            background_since: (!initial_foreground).then(Instant::now),
+            ..LifecycleState::default()
+        };
         let hub = Arc::new(ClientHub {
             yi_agentd_dir,
             data_dir: data_dir.clone(),
@@ -255,6 +457,15 @@ impl ClientHub {
             devtools: Mutex::new(HashMap::new()),
             previews: Default::default(),
             ext: std::sync::OnceLock::new(),
+            mobile_mode: AtomicBool::new(mobile_mode),
+            has_bg_service: AtomicBool::new(has_bg_service),
+            lifecycle: Mutex::new(lc),
+            adaptive_hb: Mutex::new(AdaptiveHeartbeat::default()),
+            notify_hook: Mutex::new(None),
+            cancel_notify_hook: Mutex::new(None),
+            status_summary_hook: Mutex::new(None),
+            settings_hook: Mutex::new(None),
+            heartbeat_schedule_hook: Mutex::new(None),
         });
         let auto: Vec<String> = hub
             .store
@@ -349,6 +560,104 @@ impl ClientHub {
             .clone()
     }
 
+    pub fn set_notify_hook(&self, hook: NotifyHook) {
+        *self.notify_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn set_cancel_notify_hook(&self, hook: CancelNotifyHook) {
+        *self.cancel_notify_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn set_status_summary_hook(&self, hook: StatusSummaryHook) {
+        *self.status_summary_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn set_settings_hook(&self, hook: SettingsHook) {
+        *self.settings_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn set_heartbeat_schedule_hook(&self, hook: HeartbeatScheduleHook) {
+        *self.heartbeat_schedule_hook.lock().unwrap() = Some(hook);
+    }
+
+    pub fn enable_mobile_mode(&self) {
+        self.mobile_mode.store(true, Ordering::Release);
+    }
+
+    pub fn status_summary(&self) -> (usize, usize) {
+        let hosts = self.store.lock().unwrap().hosts.clone();
+        let mut connected = 0usize;
+        let mut auto_total = 0usize;
+        for h in &hosts {
+            if !self.local_supported && h.kind == HostKind::Local {
+                continue;
+            }
+            if h.auto_connect {
+                auto_total += 1;
+            }
+            if self.connected(&h.id) {
+                connected += 1;
+            }
+        }
+        (connected, auto_total.max(connected))
+    }
+
+    fn stream_policy(&self) -> yi_link::HeartbeatPolicy {
+        if !self.mobile_mode.load(Ordering::Acquire) {
+            return yi_link::HeartbeatPolicy::default();
+        }
+        let fg = self.lifecycle.lock().unwrap().foreground;
+        if fg {
+            yi_link::HeartbeatPolicy {
+                interval: Some(Duration::from_secs(25)),
+                pong_timeout: Duration::from_secs(15),
+            }
+        } else {
+            // In mobile background, AlarmManager drives low-frequency probes so Tokio timers never wake the radio.
+            yi_link::HeartbeatPolicy {
+                interval: None,
+                pong_timeout: Duration::from_secs(15),
+            }
+        }
+    }
+
+    fn apply_stream_policy_all(&self) {
+        let policy = self.stream_policy();
+        let list: Vec<Arc<HostConn>> = self.conns.lock().unwrap().values().cloned().collect();
+        for c in list {
+            if let Some(ctrl) = c.stream_ctrl.lock().unwrap().as_ref() {
+                ctrl.set_policy(policy);
+            }
+        }
+    }
+
+    fn is_reconnect_paused(&self) -> bool {
+        let lc = self.lifecycle.lock().unwrap();
+        lc.suspended || !lc.network_available
+    }
+
+    pub fn sync_heartbeat_schedule(&self) {
+        if !self.mobile_mode.load(Ordering::Acquire) {
+            return;
+        }
+        let secs = {
+            let lc = self.lifecycle.lock().unwrap();
+            if lc.foreground || lc.suspended || !lc.network_available {
+                0
+            } else {
+                let elapsed = lc.background_since.map_or(0, |t| t.elapsed().as_secs());
+                self.adaptive_hb.lock().unwrap().current_secs(&lc.network_kind, elapsed)
+            }
+        };
+        self.schedule_heartbeat_hook(secs);
+    }
+
+    fn schedule_heartbeat_hook(&self, secs: u64) {
+        if let Some(hook) = self.heartbeat_schedule_hook.lock().unwrap().clone() {
+            hook(secs);
+        }
+    }
+
     fn set_status(&self, id: &str, v: Value) {
         let mut v = v;
         v["type"] = json!("host.status");
@@ -358,6 +667,10 @@ impl ClientHub {
             ext.host_status(id, &v);
         }
         self.emit(v);
+        if let Some(hook) = self.status_summary_hook.lock().unwrap().clone() {
+            let (connected, total) = self.status_summary();
+            hook(connected, total);
+        }
     }
 
     fn host(&self, id: &str) -> Result<HostConfig> {
@@ -808,8 +1121,43 @@ impl ClientHub {
                 s.apply()?;
                 s.save(&self.data_dir)?;
                 *self.settings.lock().unwrap() = s.clone();
+                if let Some(hook) = self.settings_hook.lock().unwrap().clone() {
+                    hook(&s);
+                }
                 // Only affects connections made later; existing ones aren't interrupted
                 json!({ "settings": s, "detectedProxy": yi_link::proxy::describe() })
+            }
+            "client.setUiState" => {
+                let fg = args.get("foreground").and_then(|v| v.as_bool());
+                let active = if args.get("activeHostId").is_some() || args.get("activeSessionId").is_some() {
+                    Some(
+                        args["activeHostId"]
+                            .as_str()
+                            .zip(args["activeSessionId"].as_str())
+                            .filter(|(h, s)| !h.is_empty() && !s.is_empty())
+                            .map(|(h, s)| (h.to_string(), s.to_string())),
+                    )
+                } else {
+                    None
+                };
+                let lang = args["lang"].as_str().map(str::to_string);
+                self.set_ui_state(fg, active, lang);
+                Value::Null
+            }
+            "client.foregroundResume" => {
+                let secs = args["suspendedSecs"].as_u64().unwrap_or(0);
+                self.on_foreground_resume(secs);
+                Value::Null
+            }
+            "client.networkChanged" => {
+                let available = args["available"].as_bool().unwrap_or(true);
+                let kind = args["kind"].as_str().unwrap_or("other").to_string();
+                self.on_network_changed(available, kind);
+                Value::Null
+            }
+            "client.statusSummary" => {
+                let (connected, total) = self.status_summary();
+                json!({ "connected": connected, "total": total })
             }
             "pairing.parse" => {
                 let p = yi_link::PairOffer::parse(args["uri"].as_str().unwrap_or(""))?;
@@ -938,14 +1286,23 @@ impl ClientHub {
         Ok(r)
     }
 
-    async fn disconnect(&self, id: &str) {
-        self.cancel_upgrade(id);
-        let c = self.conn(id);
-        c.stop.store(true, Ordering::SeqCst);
-        c.kick.notify_waiters();
-        if let Some(bound) = c.rpc.lock().unwrap().take() {
-            bound.rpc.close();
+    async fn clear_bulk_if_unowned(c: &HostConn, target_conn_id: Option<u64>) {
+        let mut b = c.bulk.lock().await;
+        let matches_conn = target_conn_id.is_none_or(|cid| b.conn_id == 0 || b.conn_id == cid);
+        if c.rpc.lock().unwrap().is_none() && matches_conn {
+            if let Some(brpc) = b.rpc.take() {
+                brpc.close();
+            }
+            *b = Bulk::default();
         }
+    }
+
+    async fn teardown_conn(c: &Arc<HostConn>) {
+        let Some((bound, ssh, ctrl)) = c.take_transport_handles_matching(None) else {
+            return;
+        };
+        drop(ctrl);
+        drop(ssh);
         {
             let mut b = c.bulk.lock().await;
             if let Some(brpc) = b.rpc.take() {
@@ -953,13 +1310,568 @@ impl ClientHub {
             }
             *b = Bulk::default();
         }
-        c.ssh.lock().unwrap().take();
+        if let Some(bound) = bound {
+            bound.rpc.close();
+        }
+    }
+
+    async fn teardown_if_same(c: &Arc<HostConn>, expected: &Arc<RpcConn>) -> bool {
+        let Some((bound, ssh, ctrl)) = c.take_transport_handles_matching(Some(expected)) else {
+            return false;
+        };
+        let target_conn_id = bound.as_ref().map(|b| b.conn_id);
+        drop(ctrl);
+        drop(ssh);
+        // Wait for bulk cleanup while the caller still holds reconnect closed; close rpc last so
+        // ensure_loop cannot start a replacement connection while old bulk/ssh handles are tearing down.
+        Self::clear_bulk_if_unowned(c, target_conn_id).await;
+        if let Some(bound) = bound {
+            bound.rpc.close();
+        }
+        true
+    }
+
+    fn restore_paused_subs(c: &HostConn) {
+        let paused: Vec<(String, i64)> = {
+            let mut g = c.paused_subs.lock().unwrap();
+            std::mem::take(&mut *g)
+        };
+        if !paused.is_empty() {
+            let mut subs = c.subs.lock().unwrap();
+            for (sid, seq) in paused {
+                let e = subs.entry(sid).or_insert(0);
+                *e = (*e).max(seq);
+            }
+        }
+    }
+
+    async fn probe_rpc(rpc: &RpcConn, timeout: Duration) -> bool {
+        match tokio::time::timeout(
+            timeout,
+            rpc.call_timeout(yi_proto::methods::PING, json!({}), timeout),
+        )
+        .await
+        {
+            Ok(Ok(_)) => true,
+            Ok(Err(e)) => error_code(&e) == Some(yi_proto::error_codes::METHOD_NOT_FOUND),
+            Err(_) => false,
+        }
+    }
+
+    async fn apply_client_state_rpc(c: &HostConn, rpc: &RpcConn, background: bool) {
+        if !background {
+            Self::restore_paused_subs(c);
+        }
+        if c.legacy_no_client_state.load(Ordering::Acquire) {
+            if background {
+                let list: Vec<(String, i64)> = c.subs.lock().unwrap().drain().collect();
+                if !list.is_empty() {
+                    c.paused_subs.lock().unwrap().extend(list.iter().cloned());
+                    for (sid, _) in list {
+                        let _ = rpc
+                            .call_timeout(
+                                yi_proto::methods::SESSION_UNSUBSCRIBE,
+                                json!({ "sessionId": sid }),
+                                Duration::from_secs(5),
+                            )
+                            .await;
+                    }
+                }
+            }
+            return;
+        }
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            rpc.call_timeout(
+                yi_proto::methods::CLIENT_STATE,
+                json!({ "background": background }),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) if error_code(&e) == Some(yi_proto::error_codes::METHOD_NOT_FOUND) => {
+                c.legacy_no_client_state.store(true, Ordering::SeqCst);
+                if background {
+                    let list: Vec<(String, i64)> = c.subs.lock().unwrap().drain().collect();
+                    if !list.is_empty() {
+                        c.paused_subs.lock().unwrap().extend(list.iter().cloned());
+                        for (sid, _) in list {
+                            let _ = rpc
+                                .call_timeout(
+                                    yi_proto::methods::SESSION_UNSUBSCRIBE,
+                                    json!({ "sessionId": sid }),
+                                    Duration::from_secs(5),
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_lifecycle_state(&self, foreground: bool, active_session: Option<(String, String)>) -> bool {
+        let (changed, schedule_secs) = {
+            let mut lc = self.lifecycle.lock().unwrap();
+            let prev = lc.foreground;
+            lc.foreground = foreground;
+            if foreground {
+                lc.background_since = None;
+                if active_session.is_some() {
+                    lc.active_session = active_session;
+                }
+            } else {
+                lc.active_session = None;
+                if prev {
+                    lc.background_since = Some(Instant::now());
+                    self.adaptive_hb.lock().unwrap().on_enter_background();
+                }
+            }
+            let secs = if foreground || lc.suspended || !lc.network_available {
+                0
+            } else {
+                let elapsed = lc.background_since.map_or(0, |t| t.elapsed().as_secs());
+                self.adaptive_hb.lock().unwrap().current_secs(&lc.network_kind, elapsed)
+            };
+            (prev != foreground, secs)
+        };
+        if changed {
+            if foreground {
+                let conns: Vec<Arc<HostConn>> = self.conns.lock().unwrap().values().cloned().collect();
+                for c in conns {
+                    Self::restore_paused_subs(&c);
+                }
+            }
+            self.apply_stream_policy_all();
+            self.schedule_heartbeat_hook(schedule_secs);
+        }
+        changed
+    }
+
+    fn is_attempt_aborted(&self, c: &HostConn) -> bool {
+        c.stop.load(Ordering::SeqCst) || self.lifecycle.lock().unwrap().suspended
+    }
+
+    async fn wait_aborted(&self, c: &HostConn) {
+        loop {
+            let kick = c.kick.notified();
+            tokio::pin!(kick);
+            kick.as_mut().enable();
+            if self.is_attempt_aborted(c) {
+                return;
+            }
+            kick.await;
+        }
+    }
+
+    async fn sync_rpc_lifecycle(
+        self: &Arc<Self>,
+        id: &str,
+        c: &Arc<HostConn>,
+        rpc: &Arc<RpcConn>,
+        resubscribe_on_fg: bool,
+    ) {
+        let should_resub = {
+            let _guard = c.client_state_lock.lock().await;
+            loop {
+                if rpc.is_closed() || !c.rpc().is_some_and(|cur| Arc::ptr_eq(&cur, rpc)) {
+                    return;
+                }
+                let (fg, suspended) = {
+                    let lc = self.lifecycle.lock().unwrap();
+                    (lc.foreground, lc.suspended)
+                };
+                if suspended || c.stop.load(Ordering::SeqCst) {
+                    let _ = Self::teardown_if_same(c, rpc).await;
+                    return;
+                }
+                if let Some(ctrl) = c.stream_ctrl.lock().unwrap().as_ref() {
+                    ctrl.set_policy(self.stream_policy());
+                }
+                Self::apply_client_state_rpc(c, rpc, !fg).await;
+                let (fg_after, susp_after) = {
+                    let lc = self.lifecycle.lock().unwrap();
+                    (lc.foreground, lc.suspended)
+                };
+                if susp_after || c.stop.load(Ordering::SeqCst) {
+                    let _ = Self::teardown_if_same(c, rpc).await;
+                    return;
+                }
+                if fg_after != fg {
+                    continue;
+                }
+                break fg && resubscribe_on_fg;
+            }
+        };
+        if should_resub
+            && c.rpc().is_some_and(|cur| Arc::ptr_eq(&cur, rpc))
+            && !self.is_attempt_aborted(c)
+        {
+            self.resubscribe(id, c, rpc).await;
+        }
+    }
+
+    pub fn set_lifecycle(self: &Arc<Self>, foreground: bool, active_session: Option<(String, String)>) {
+        if !self.mobile_mode.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.set_lifecycle_state(foreground, active_session) {
+            return;
+        }
+        let hosts: Vec<(String, Arc<HostConn>, Arc<RpcConn>)> = self
+            .conns
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, c)| c.rpc().filter(|r| !r.is_closed()).map(|r| (id.clone(), c.clone(), r)))
+            .collect();
+        for (id, c, rpc) in hosts {
+            let me = self.clone();
+            tokio::spawn(async move {
+                me.sync_rpc_lifecycle(&id, &c, &rpc, true).await;
+            });
+        }
+    }
+
+    pub fn set_ui_state(
+        self: &Arc<Self>,
+        foreground: Option<bool>,
+        active_session: Option<Option<(String, String)>>,
+        lang: Option<String>,
+    ) {
+        let mut cancel_tag: Option<String> = None;
+        {
+            let mut lc = self.lifecycle.lock().unwrap();
+            if let Some(l) = lang {
+                if !l.trim().is_empty() {
+                    lc.lang = l;
+                }
+            }
+            if let Some(next) = active_session.clone() {
+                lc.active_session = next;
+            }
+            let fg_effective = foreground.unwrap_or(lc.foreground);
+            if fg_effective {
+                if let Some((ref hid, ref sid)) = lc.active_session {
+                    cancel_tag = Some(format!("{hid}::{sid}"));
+                }
+            }
+        }
+        if let Some(fg) = foreground {
+            self.set_lifecycle(fg, active_session.flatten());
+        }
+        if let Some(tag) = cancel_tag {
+            if let Some(hook) = self.cancel_notify_hook.lock().unwrap().clone() {
+                hook(&tag);
+            }
+        }
+    }
+
+    pub fn on_foreground_resume(self: &Arc<Self>, suspended_secs: u64) {
+        let was_suspended = {
+            let mut lc = self.lifecycle.lock().unwrap();
+            let was = lc.suspended;
+            if lc.foreground && !was && lc.last_resume_at.is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
+                return;
+            }
+            lc.last_resume_at = Some(Instant::now());
+            lc.suspended = false;
+            was
+        };
+        let force_teardown = was_suspended || (!self.has_bg_service.load(Ordering::Acquire) && suspended_secs >= 20);
+        self.set_lifecycle_state(true, None);
+        self.emit(json!({ "type": "lifecycle.resumed", "suspendedSecs": suspended_secs }));
+
+        if !self.lifecycle.lock().unwrap().network_available {
+            return;
+        }
+
+        let hosts = self.store.lock().unwrap().hosts.clone();
+        for h in hosts {
+            if !self.local_supported && h.kind == HostKind::Local {
+                continue;
+            }
+            let c = self.conn(&h.id);
+            c.reset_backoff.store(true, Ordering::SeqCst);
+            if let Some(rpc) = c.rpc().filter(|r| !r.is_closed()) {
+                let me = self.clone();
+                let hid = h.id.clone();
+                tokio::spawn(async move {
+                    if force_teardown {
+                        if Self::teardown_if_same(&c, &rpc).await {
+                            c.reset_backoff.store(true, Ordering::SeqCst);
+                            c.kick.notify_waiters();
+                        }
+                        return;
+                    }
+                    if let Some(ctrl) = c.stream_ctrl.lock().unwrap().as_ref() {
+                        ctrl.ping_now();
+                    }
+                    if Self::probe_rpc(&rpc, Duration::from_millis(1500)).await {
+                        me.sync_rpc_lifecycle(&hid, &c, &rpc, true).await;
+                    } else if Self::teardown_if_same(&c, &rpc).await {
+                        c.reset_backoff.store(true, Ordering::SeqCst);
+                        c.kick.notify_waiters();
+                    }
+                });
+            } else if h.auto_connect && !c.stop.load(Ordering::SeqCst) {
+                if c.running.load(Ordering::SeqCst) {
+                    c.kick.notify_waiters();
+                } else if c.status.lock().unwrap()["code"].is_null() {
+                    self.clone().ensure_loop(&h.id, None);
+                }
+            }
+        }
+    }
+
+    pub fn on_background_suspend(&self) {
+        {
+            let mut lc = self.lifecycle.lock().unwrap();
+            lc.suspended = true;
+            lc.foreground = false;
+            lc.active_session = None;
+            lc.background_since.get_or_insert_with(Instant::now);
+        }
+        self.apply_stream_policy_all();
+        self.schedule_heartbeat_hook(0);
+    }
+
+    pub fn suspend_and_disconnect(&self) {
+        self.on_background_suspend();
+        let list: Vec<(String, Arc<HostConn>)> = self
+            .conns
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (id, c) in list {
+            let (bound, ssh, ctrl) = c
+                .take_transport_handles_matching(None)
+                .unwrap_or((None, None, None));
+            let target_conn_id = bound.as_ref().map(|b| b.conn_id);
+            drop(ctrl);
+            drop(ssh);
+            if let Some(bound) = bound {
+                bound.rpc.close();
+            }
+            if let Some(cid) = target_conn_id {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let c_bulk = c.clone();
+                    rt.spawn(async move {
+                        Self::clear_bulk_if_unowned(&c_bulk, Some(cid)).await;
+                    });
+                }
+            }
+            c.kick.notify_waiters();
+            let active_st = matches!(
+                c.status.lock().unwrap()["status"].as_str(),
+                Some("connected" | "connecting")
+            );
+            if active_st {
+                self.set_status(&id, json!({"status":"disconnected"}));
+            }
+        }
+    }
+
+    pub fn on_network_changed(self: &Arc<Self>, available: bool, kind: String) {
+        let (suspended, hb_secs) = {
+            let mut lc = self.lifecycle.lock().unwrap();
+            lc.network_available = available;
+            lc.network_kind = if kind.is_empty() { "other".into() } else { kind };
+            let secs = if lc.suspended || !available || lc.foreground {
+                0
+            } else {
+                let elapsed = lc.background_since.map_or(0, |t| t.elapsed().as_secs());
+                self.adaptive_hb.lock().unwrap().current_secs(&lc.network_kind, elapsed)
+            };
+            (lc.suspended, secs)
+        };
+        self.schedule_heartbeat_hook(hb_secs);
+        if !available || suspended {
+            return;
+        }
+        let hosts = self.store.lock().unwrap().hosts.clone();
+        for h in hosts {
+            if !self.local_supported && h.kind == HostKind::Local {
+                continue;
+            }
+            let c = self.conn(&h.id);
+            c.reset_backoff.store(true, Ordering::SeqCst);
+            if let Some(rpc) = c.rpc().filter(|r| !r.is_closed()) {
+                let me = self.clone();
+                let hid = h.id.clone();
+                tokio::spawn(async move {
+                    if let Some(ctrl) = c.stream_ctrl.lock().unwrap().as_ref() {
+                        ctrl.ping_now();
+                    }
+                    if Self::probe_rpc(&rpc, Duration::from_secs(2)).await {
+                        me.sync_rpc_lifecycle(&hid, &c, &rpc, true).await;
+                    } else if Self::teardown_if_same(&c, &rpc).await {
+                        c.reset_backoff.store(true, Ordering::SeqCst);
+                        c.kick.notify_waiters();
+                    }
+                });
+            } else if h.auto_connect && !c.stop.load(Ordering::SeqCst) {
+                if c.running.load(Ordering::SeqCst) {
+                    c.kick.notify_waiters();
+                } else if c.status.lock().unwrap()["code"].is_null() {
+                    self.clone().ensure_loop(&h.id, None);
+                }
+            }
+        }
+    }
+
+    pub async fn on_heartbeat_tick(self: &Arc<Self>) -> u64 {
+        let (fg, suspended, net_ok, kind, bg_elapsed) = {
+            let lc = self.lifecycle.lock().unwrap();
+            (
+                lc.foreground,
+                lc.suspended,
+                lc.network_available,
+                lc.network_kind.clone(),
+                lc.background_since.map_or(0, |t| t.elapsed().as_secs()),
+            )
+        };
+        if fg || suspended || !net_ok {
+            return 0;
+        }
+        let (hosts, has_auto) = {
+            let st = self.store.lock().unwrap();
+            let mut connected = Vec::new();
+            let mut has_auto = false;
+            for h in &st.hosts {
+                if !self.local_supported && h.kind == HostKind::Local {
+                    continue;
+                }
+                if h.auto_connect {
+                    has_auto = true;
+                }
+                let c = self.conn(&h.id);
+                if let Some(rpc) = c.rpc().filter(|r| !r.is_closed()) {
+                    connected.push((c, rpc));
+                }
+            }
+            (connected, has_auto)
+        };
+        if hosts.is_empty() {
+            return if has_auto {
+                self.adaptive_hb.lock().unwrap().current_secs(&kind, bg_elapsed)
+            } else {
+                0
+            };
+        }
+        let mut handles = Vec::with_capacity(hosts.len());
+        for (c, rpc) in hosts {
+            if let Some(ctrl) = c.stream_ctrl.lock().unwrap().as_ref() {
+                ctrl.ping_now();
+            }
+            handles.push(tokio::spawn(async move {
+                let alive = Self::probe_rpc(&rpc, Duration::from_secs(10)).await;
+                if !alive && Self::teardown_if_same(&c, &rpc).await {
+                    c.reset_backoff.store(true, Ordering::SeqCst);
+                    c.kick.notify_waiters();
+                }
+                alive
+            }));
+        }
+        let mut any_ok = false;
+        let mut any_fail = false;
+        for h in handles {
+            match h.await {
+                Ok(true) => any_ok = true,
+                _ => any_fail = true,
+            }
+        }
+        let (fg_now, susp_now, net_now, kind_now, elapsed_now) = {
+            let lc = self.lifecycle.lock().unwrap();
+            (
+                lc.foreground,
+                lc.suspended,
+                lc.network_available,
+                lc.network_kind.clone(),
+                lc.background_since.map_or(0, |t| t.elapsed().as_secs()),
+            )
+        };
+        if fg_now || susp_now || !net_now {
+            return 0;
+        }
+        let mut hb = self.adaptive_hb.lock().unwrap();
+        if any_fail && !any_ok {
+            hb.record_fail(&kind_now)
+        } else if any_fail {
+            hb.current_secs(&kind_now, elapsed_now)
+        } else {
+            hb.record_ok(&kind_now, elapsed_now)
+        }
+    }
+
+    pub fn stop_all(&self) {
+        let list: Vec<Arc<HostConn>> = self.conns.lock().unwrap().values().cloned().collect();
+        for c in list {
+            c.stop.store(true, Ordering::SeqCst);
+            c.kick.notify_waiters();
+            c.stream_ctrl.lock().unwrap().take();
+            if let Some(bound) = c.rpc.lock().unwrap().take() {
+                bound.rpc.close();
+            }
+            if let Some(mut ch) = c.child.lock().unwrap().take() {
+                let _ = ch.start_kill();
+            }
+        }
+        self.forwards.lock().unwrap().clear();
+        self.devtools.lock().unwrap().clear();
+    }
+
+    async fn disconnect(&self, id: &str) {
+        self.cancel_upgrade(id);
+        let c = self.conn(id);
+        c.stop.store(true, Ordering::SeqCst);
+        c.kick.notify_waiters();
+        Self::teardown_conn(&c).await;
         let prefix = format!("{id}/");
         self.devtools.lock().unwrap().retain(|k, _| !k.starts_with(&prefix));
         let child = c.child.lock().unwrap().take();
         if let Some(mut ch) = child {
             let _ = ch.start_kill();
         }
+    }
+
+    async fn wait_if_paused(&self, c: &HostConn) -> bool {
+        let mut waited = false;
+        loop {
+            if c.stop.load(Ordering::SeqCst) {
+                return waited;
+            }
+            let kick = c.kick.notified();
+            tokio::pin!(kick);
+            kick.as_mut().enable();
+            if !self.is_reconnect_paused() || c.stop.load(Ordering::SeqCst) {
+                return waited;
+            }
+            kick.await;
+            waited = true;
+        }
+    }
+
+    async fn finish_aborted_step(
+        &self,
+        id: &str,
+        c: &Arc<HostConn>,
+        first: &mut Option<oneshot::Sender<Result<Value, String>>>,
+    ) -> bool {
+        Self::teardown_conn(c).await;
+        if let Some(tx) = first.take() {
+            let _ = tx.send(Ok(json!({"status":"disconnected"})));
+        }
+        if c.stop.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.set_status(id, json!({"status":"disconnected"}));
+        false
     }
 
     fn ensure_loop(self: Arc<Self>, id: &str, first: Option<oneshot::Sender<Result<Value, String>>>) {
@@ -975,6 +1887,9 @@ impl ClientHub {
             let mut first = first;
             let mut backoff = 1u64;
             loop {
+                if self.wait_if_paused(&c).await {
+                    backoff = 1;
+                }
                 if c.stop.load(Ordering::SeqCst) {
                     break;
                 }
@@ -982,67 +1897,99 @@ impl ClientHub {
                 let conn_id = self.conn_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 let config_ver = c.config_ver.load(Ordering::SeqCst);
                 match self.attempt(&id, &c, conn_id, config_ver).await {
-                    Ok((rpc, status)) => {
+                    Ok(AttemptOutcome::Connected(rpc, status)) => {
                         backoff = 1;
-                        if let Some(tx) = first.take() {
-                            let _ = tx.send(Ok(status));
-                        }
-                        tokio::select! {
-                            _ = rpc.wait_closed() => {}
-                            _ = c.kick.notified() => {}
-                        }
-                        rpc.close();
-                        if let Some(old) = c.rpc.lock().unwrap().take() {
-                            old.rpc.close();
-                        }
-                        {
-                            let mut b = c.bulk.lock().await;
-                            if let Some(brpc) = b.rpc.take() {
-                                brpc.close();
+                        let kick = c.kick.notified();
+                        tokio::pin!(kick);
+                        kick.as_mut().enable();
+                        if self.is_attempt_aborted(&c) {
+                            rpc.close();
+                            if self.finish_aborted_step(&id, &c, &mut first).await {
+                                break;
                             }
-                            *b = Bulk::default();
+                        } else {
+                            if let Some(tx) = first.take() {
+                                let _ = tx.send(Ok(status));
+                            }
+                            if !rpc.is_closed() {
+                                tokio::select! {
+                                    _ = rpc.wait_closed() => {}
+                                    _ = kick => {}
+                                }
+                            }
+                            rpc.close();
+                            Self::teardown_conn(&c).await;
+                            if c.stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            if self.is_reconnect_paused() {
+                                self.set_status(&id, json!({"status":"disconnected"}));
+                            } else {
+                                self.set_status(&id, json!({"status":"disconnected","error":"连接中断，正在重连"}));
+                            }
                         }
-                        c.ssh.lock().unwrap().take();
-                        if c.stop.load(Ordering::SeqCst) {
+                    }
+                    Ok(AttemptOutcome::Aborted) => {
+                        backoff = 1;
+                        if self.finish_aborted_step(&id, &c, &mut first).await {
                             break;
                         }
-                        self.set_status(&id, json!({"status":"disconnected","error":"连接中断，正在重连"}));
                     }
                     Err(e) => {
                         let ssh_was_opened = c.ssh.lock().unwrap().take().is_some();
-                        {
-                            let mut b = c.bulk.lock().await;
-                            if let Some(brpc) = b.rpc.take() {
-                                brpc.close();
+                        Self::teardown_conn(&c).await;
+                        if self.is_attempt_aborted(&c) {
+                            if self.finish_aborted_step(&id, &c, &mut first).await {
+                                break;
                             }
-                            *b = Bulk::default();
-                        }
-                        let msg = format!("{e:#}");
-                        let code = fatal_code(&msg);
-                        let is_ssh = self.host(&id).is_ok_and(|h| h.kind == HostKind::Ssh);
-                        self.handle_reconnect_failure_during_upgrade(
-                            &id,
-                            conn_id,
-                            config_ver,
-                            &msg,
-                            code,
-                            is_ssh,
-                            ssh_was_opened,
-                        );
-                        self.set_status(&id, json!({"status":"error","error":msg,"code":code}));
-                        if let Some(tx) = first.take() {
-                            let _ = tx.send(Err(msg.clone()));
-                        }
-                        if code.is_some() {
-                            break;
+                        } else {
+                            let msg = format!("{e:#}");
+                            let code = fatal_code(&msg);
+                            let is_ssh = self.host(&id).is_ok_and(|h| h.kind == HostKind::Ssh);
+                            self.handle_reconnect_failure_during_upgrade(
+                                &id,
+                                conn_id,
+                                config_ver,
+                                &msg,
+                                code,
+                                is_ssh,
+                                ssh_was_opened,
+                            );
+                            self.set_status(&id, json!({"status":"error","error":msg,"code":code}));
+                            if let Some(tx) = first.take() {
+                                let _ = tx.send(Err(msg.clone()));
+                            }
+                            if code.is_some() {
+                                break;
+                            }
                         }
                     }
                 }
+                if self.wait_if_paused(&c).await {
+                    backoff = 1;
+                    continue;
+                }
+                if c.stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if c.reset_backoff.swap(false, Ordering::SeqCst) {
+                    backoff = 1;
+                    continue;
+                }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(backoff)) => {}
-                    _ = c.kick.notified() => {}
+                    _ = c.kick.notified() => {
+                        if c.reset_backoff.swap(false, Ordering::SeqCst) {
+                            backoff = 1;
+                            continue;
+                        }
+                    }
                 }
-                backoff = (backoff * 2).min(30);
+                backoff = if c.reset_backoff.swap(false, Ordering::SeqCst) {
+                    1
+                } else {
+                    (backoff * 2).min(30)
+                };
             }
             c.running.store(false, Ordering::SeqCst);
             if c.stop.load(Ordering::SeqCst) {
@@ -1057,9 +2004,29 @@ impl ClientHub {
         c: &Arc<HostConn>,
         conn_id: u64,
         config_ver: u64,
-    ) -> Result<(Arc<RpcConn>, Value)> {
+    ) -> Result<AttemptOutcome> {
+        c.stream_ctrl.lock().unwrap().take();
+        c.legacy_no_client_state.store(false, Ordering::SeqCst);
         let h = self.host(id)?;
-        let (r, w) = self.open_transport(&h, c, config_ver).await?;
+        let (r, w) = self.open_transport(&h, c, conn_id, config_ver).await?;
+        self.finish_attempt(id, &h, c, conn_id, config_ver, r, w).await
+    }
+
+    async fn finish_attempt(
+        self: &Arc<Self>,
+        id: &str,
+        h: &HostConfig,
+        c: &Arc<HostConn>,
+        conn_id: u64,
+        config_ver: u64,
+        r: BoxR,
+        w: BoxW,
+    ) -> Result<AttemptOutcome> {
+        if self.is_attempt_aborted(c) {
+            drop((r, w));
+            Self::teardown_conn(c).await;
+            return Ok(AttemptOutcome::Aborted);
+        }
         let me = self.clone();
         let hid = id.to_string();
         let conn = c.clone();
@@ -1068,13 +2035,32 @@ impl ClientHub {
             w,
             Arc::new(move |n: Notification| me.on_notify(&hid, &conn, n)),
         );
-        let hello = match rpc.call("hello", json!({"client": "yi-console"})).await {
-            Ok(v) => v,
-            Err(e) => {
-                rpc.close();
-                return Err(e);
+        let hello = {
+            let hello_fut = rpc.call("hello", json!({"client": "yi-console"}));
+            tokio::select! {
+                res = hello_fut => match res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        rpc.close();
+                        if self.is_attempt_aborted(c) {
+                            Self::teardown_conn(c).await;
+                            return Ok(AttemptOutcome::Aborted);
+                        }
+                        return Err(e);
+                    }
+                },
+                _ = self.wait_aborted(c) => {
+                    rpc.close();
+                    Self::teardown_conn(c).await;
+                    return Ok(AttemptOutcome::Aborted);
+                }
             }
         };
+        if self.is_attempt_aborted(c) {
+            rpc.close();
+            Self::teardown_conn(c).await;
+            return Ok(AttemptOutcome::Aborted);
+        }
         if config_ver != c.config_ver.load(Ordering::SeqCst) {
             rpc.close();
             c.ssh.lock().unwrap().take();
@@ -1087,7 +2073,26 @@ impl ClientHub {
         }) {
             old.rpc.close();
         }
+        if self.is_attempt_aborted(c) {
+            let _ = Self::teardown_if_same(c, &rpc).await;
+            rpc.close();
+            return Ok(AttemptOutcome::Aborted);
+        }
         self.client_hello(&rpc).await;
+        if self.is_attempt_aborted(c) {
+            let _ = Self::teardown_if_same(c, &rpc).await;
+            rpc.close();
+            return Ok(AttemptOutcome::Aborted);
+        }
+        let fg = self.lifecycle.lock().unwrap().foreground;
+        if !fg {
+            self.sync_rpc_lifecycle(id, c, &rpc, false).await;
+            if self.is_attempt_aborted(c) {
+                let _ = Self::teardown_if_same(c, &rpc).await;
+                rpc.close();
+                return Ok(AttemptOutcome::Aborted);
+            }
+        }
         // The same version string can still be two different builds (builds from copied sources are all +dev, and uncommitted changes keep the commit hash), so compare the build time too
         let mismatch = hello["daemonVersion"].as_str() != Some(DAEMON_VERSION)
             || hello["buildTime"].as_u64().unwrap_or(0) != yi_proto::build_time();
@@ -1114,7 +2119,7 @@ impl ClientHub {
             ReconnectOutcome::None => {
                 if mismatch
                     && config_ver == c.config_ver.load(Ordering::SeqCst)
-                    && self.should_auto_upgrade(&h, &hello)
+                    && self.should_auto_upgrade(h, &hello)
                     && self.auto_tried.lock().unwrap().insert(id.to_string())
                 {
                     tokio::spawn(self.clone().auto_upgrade(id.to_string(), conn_id, config_ver));
@@ -1128,8 +2133,23 @@ impl ClientHub {
             "clientVersion": DAEMON_VERSION,
         });
         self.set_status(id, status.clone());
-        self.resubscribe(id, c, &rpc).await;
-        Ok((rpc, status))
+        if self.is_attempt_aborted(c) {
+            let _ = Self::teardown_if_same(c, &rpc).await;
+            rpc.close();
+            return Ok(AttemptOutcome::Aborted);
+        }
+        let fg_now = self.lifecycle.lock().unwrap().foreground;
+        if fg_now != fg {
+            self.sync_rpc_lifecycle(id, c, &rpc, true).await;
+        } else if fg_now {
+            self.resubscribe(id, c, &rpc).await;
+        }
+        if self.is_attempt_aborted(c) {
+            let _ = Self::teardown_if_same(c, &rpc).await;
+            rpc.close();
+            return Ok(AttemptOutcome::Aborted);
+        }
+        Ok(AttemptOutcome::Connected(rpc, status))
     }
 
     /// Sync shareable hosts (and their jump hosts) and trusted host fingerprints to the local yi-agentd, so paired devices can be forwarded through this machine
@@ -1781,13 +2801,28 @@ impl ClientHub {
 
     /// After reconnecting, catch up events from the largest contiguous seq received for each session
     async fn resubscribe(&self, id: &str, c: &HostConn, rpc: &RpcConn) {
-        let subs: Vec<(String, i64)> = c
+        if !self.lifecycle.lock().unwrap().foreground {
+            return;
+        }
+        Self::restore_paused_subs(c);
+        let active_sid = self
+            .lifecycle
+            .lock()
+            .unwrap()
+            .active_session
+            .as_ref()
+            .filter(|(h, _)| h == id)
+            .map(|(_, s)| s.clone());
+        let mut subs: Vec<(String, i64)> = c
             .subs
             .lock()
             .unwrap()
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect();
+        if let Some(ref active) = active_sid {
+            subs.sort_by_key(|(sid, _)| sid != active);
+        }
         self.resubscribe_list(id, c, rpc, subs).await;
     }
 
@@ -1907,7 +2942,161 @@ impl ClientHub {
             });
             return;
         }
+        if self.mobile_mode.load(Ordering::Acquire) {
+            self.maybe_emit_native_notify(id, &n.method, &n.params);
+        }
         self.emit(json!({"type":"notification","hostId":id,"method":n.method,"params":n.params}));
+    }
+
+    fn maybe_emit_native_notify(&self, host_id: &str, method: &str, p: &Value) {
+        let Some(hook) = self.notify_hook.lock().unwrap().clone() else {
+            return;
+        };
+        let prefs = self.settings.lock().unwrap().notify.clone();
+        if !prefs.enabled {
+            return;
+        }
+        let lc = self.lifecycle.lock().unwrap().clone();
+        let en = lc.lang.starts_with("en");
+        let host_name = self
+            .host(host_id)
+            .map(|h| h.name)
+            .unwrap_or_else(|_| host_id.to_string());
+
+        match method {
+            "notify" => {
+                let kind = p["kind"].as_str().unwrap_or("turn_end");
+                let want = if kind == "permission" {
+                    prefs.on_permission
+                } else {
+                    prefs.on_turn_end
+                };
+                if !want {
+                    return;
+                }
+                let sid = p["sessionId"].as_str().unwrap_or("").to_string();
+                let viewing = lc.foreground
+                    && lc
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|(h, s)| h == host_id && s == &sid);
+                if prefs.when != "always" && viewing {
+                    return;
+                }
+                let (title, body) = if prefs.show_preview {
+                    if kind == "rate_limit" && p["limit"].is_object() {
+                        let name = p["limit"]["name"].as_str().unwrap_or("");
+                        let at = p["limit"]["resumeAt"].as_i64();
+                        let probing = p["limit"]["probing"].as_bool().unwrap_or(false);
+                        let t = if en {
+                            format!("{name} reached usage limit")
+                        } else {
+                            format!("{name} 额度已用完")
+                        };
+                        let b = if en {
+                            if at.is_some() || probing {
+                                "Will continue automatically once the limit resets"
+                            } else {
+                                "Won't continue automatically"
+                            }
+                        } else if at.is_some() || probing {
+                            "额度恢复后会自动继续"
+                        } else {
+                            "不会自动继续"
+                        };
+                        (t, b.to_string())
+                    } else {
+                        (
+                            p["title"].as_str().unwrap_or("Yi Console").to_string(),
+                            p["body"].as_str().unwrap_or("").to_string(),
+                        )
+                    }
+                } else {
+                    let t = if host_name.trim().is_empty() {
+                        "Yi Console".to_string()
+                    } else {
+                        host_name.clone()
+                    };
+                    let b = match (kind, en) {
+                        ("permission", true) => "A session is waiting for your approval",
+                        ("permission", false) => "有会话等待你审批",
+                        ("rate_limit", true) => "A session reached its usage limit",
+                        ("rate_limit", false) => "有会话已达额度上限",
+                        (_, true) => "New reply received",
+                        (_, false) => "收到一条新回复",
+                    };
+                    (t, b.to_string())
+                };
+                let parent_id = p["parentId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let side_chat = p["sideChat"].as_bool().unwrap_or(false) || p["review"].as_bool().unwrap_or(false);
+                hook(NativeNotification {
+                    host_id: host_id.to_string(),
+                    host_name,
+                    session_id: sid.clone(),
+                    parent_id,
+                    side_chat,
+                    kind: kind.to_string(),
+                    title,
+                    body,
+                    tag: format!("{host_id}::{sid}"),
+                });
+            }
+            "client.event" => {
+                let Some(ev) = p.get("event") else { return };
+                let Some(ev_type) = ev["type"].as_str() else { return };
+                if ev_type != "bots.notify" && ev_type != "bots.attention" {
+                    return;
+                }
+                if prefs.when != "always" && lc.foreground {
+                    return;
+                }
+                let (title, body) = if prefs.show_preview {
+                    let t = if ev_type == "bots.notify" {
+                        ev["title"].as_str().unwrap_or("Bot")
+                    } else if en {
+                        "Bot needs your attention"
+                    } else {
+                        "Bot 需要你处理"
+                    };
+                    let b = if ev_type == "bots.notify" {
+                        ev["body"].as_str().unwrap_or("")
+                    } else {
+                        ev["text"].as_str().unwrap_or("")
+                    };
+                    (t.to_string(), b.to_string())
+                } else {
+                    let t = if host_name.trim().is_empty() {
+                        "Yi Console".to_string()
+                    } else {
+                        host_name.clone()
+                    };
+                    let b = if en { "New Bot notification" } else { "收到一条 Bot 提醒" };
+                    (t, b.to_string())
+                };
+                let sid = ev["sessionId"].as_str().unwrap_or("").to_string();
+                let bot_id = ev["botId"].as_str().unwrap_or("");
+                let tag = if !sid.is_empty() {
+                    format!("{host_id}::{sid}")
+                } else {
+                    format!("{host_id}::bot::{bot_id}")
+                };
+                hook(NativeNotification {
+                    host_id: host_id.to_string(),
+                    host_name,
+                    session_id: sid,
+                    parent_id: None,
+                    side_chat: false,
+                    kind: "bot".into(),
+                    title,
+                    body,
+                    tag,
+                });
+            }
+            _ => {}
+        }
     }
 
     /// The yi-agentd used by the local daemon: first sync the one bundled in the installer to `~/.yi-console/bin`, then use that copy
@@ -2005,19 +3194,22 @@ impl ClientHub {
             HostKind::Relay | HostKind::Proxy => {
                 // Open a new connection to yi-agentd (hosts forwarded through a computer go through proxy.connect first); the first message says which port to connect to
                 let c = HostConn::default();
-                let (r, w) = self.open_transport(&h, &c, 0).await?;
+                let (r, w) = self.open_transport(&h, &c, 0, 0).await?;
                 handshake(r, w, &req, &h.name).await
             }
         }
     }
 
-    async fn open_transport(&self, h: &HostConfig, c: &HostConn, config_ver: u64) -> Result<(BoxR, BoxW)> {
+    async fn open_transport(&self, h: &HostConfig, c: &HostConn, conn_id: u64, config_ver: u64) -> Result<(BoxR, BoxW)> {
         {
             let mut b = c.bulk.lock().await;
             if let Some(brpc) = b.rpc.take() {
                 brpc.close();
             }
-            *b = Bulk::default();
+            *b = Bulk {
+                conn_id,
+                ..Bulk::default()
+            };
         }
         match h.kind {
             HostKind::Local => {
@@ -2054,8 +3246,9 @@ impl ClientHub {
             HostKind::Proxy => {
                 // Forwarded through that computer's yi-agentd: open a new relay connection whose first message says which host to reach; after that it's the target yi-agentd itself
                 let via = self.host(h.via_host_id.as_deref().unwrap_or(""))?;
-                let c = yi_link::Credential::parse(via.pairing.as_deref().unwrap_or(""))?;
-                let d = yi_link::client_connect(&c).await?;
+                let cred = yi_link::Credential::parse(via.pairing.as_deref().unwrap_or(""))?;
+                let (d, ctrl) = yi_link::client_connect_with_ctrl(&cred, self.stream_policy()).await?;
+                *c.stream_ctrl.lock().unwrap() = Some(ctrl);
                 let (r, mut w) = tokio::io::split(d);
                 let req = json!({"id": 0, "method": yi_proto::methods::PROXY_CONNECT,
                     "params": {"hostId": h.target_id}});
@@ -2073,8 +3266,9 @@ impl ClientHub {
                 Ok((Box::new(br), Box::new(w)))
             }
             HostKind::Relay => {
-                let c = yi_link::Credential::parse(h.pairing.as_deref().unwrap_or(""))?;
-                let d = yi_link::client_connect(&c).await?;
+                let cred = yi_link::Credential::parse(h.pairing.as_deref().unwrap_or(""))?;
+                let (d, ctrl) = yi_link::client_connect_with_ctrl(&cred, self.stream_policy()).await?;
+                *c.stream_ctrl.lock().unwrap() = Some(ctrl);
                 let (r, w) = tokio::io::split(d);
                 Ok((Box::new(r), Box::new(w)))
             }
@@ -2882,5 +4076,670 @@ mod tests {
             .unwrap()
             .iter()
             .any(|e| e["type"] == "upgrade" && e["hostId"] == "ssh-1" && e["phase"] == "uploading"));
+    }
+
+    #[test]
+    fn adaptive_heartbeat_ramps_up_and_backs_off_per_network() {
+        let mut hb = super::AdaptiveHeartbeat::default();
+        // Holds at 45s during first 2 minutes in background
+        assert_eq!(hb.current_secs("cellular", 30), 45);
+        assert_eq!(hb.record_ok("cellular", 60), 45);
+        // After 2 minutes, 2 consecutive oks step through 45 -> 90 -> 150 -> 210 -> 240
+        assert_eq!(hb.record_ok("cellular", 130), 45);
+        assert_eq!(hb.record_ok("cellular", 180), 90);
+        assert_eq!(hb.record_ok("cellular", 270), 90);
+        assert_eq!(hb.record_ok("cellular", 360), 150);
+        // Failure steps back and clamps ceiling for cellular without affecting wifi
+        assert_eq!(hb.record_fail("cellular"), 90);
+        assert_eq!(hb.record_ok("cellular", 450), 90);
+        assert_eq!(hb.record_ok("cellular", 540), 90);
+        assert_eq!(hb.record_ok("wifi", 130), 45);
+        assert_eq!(hb.record_ok("wifi", 180), 90);
+    }
+
+    #[tokio::test]
+    async fn mobile_notify_hook_filters_active_session_and_respects_show_preview() {
+        let (_dir, hub, _events) = test_hub();
+        add_ssh_host(&hub, "h1", 22).await;
+        hub.enable_mobile_mode();
+
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<super::NativeNotification>::new()));
+        let notes_c = notes.clone();
+        hub.set_notify_hook(std::sync::Arc::new(move |n| notes_c.lock().unwrap().push(n)));
+
+        let cancelled = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cancelled_c = cancelled.clone();
+        hub.set_cancel_notify_hook(std::sync::Arc::new(move |tag| cancelled_c.lock().unwrap().push(tag.to_string())));
+
+        let conn = hub.conn("h1");
+        let n_turn = yi_proto::Notification {
+            method: "notify".into(),
+            params: serde_json::json!({
+                "sessionId": "s1",
+                "title": "Claude 回复完成",
+                "body": "Secret code diff",
+                "kind": "turn_end"
+            }),
+        };
+
+        // Foreground + viewing h1::s1 + when=away -> suppressed
+        hub.set_ui_state(Some(true), Some(Some(("h1".into(), "s1".into()))), Some("zh".into()));
+        assert_eq!(cancelled.lock().unwrap().as_slice(), &["h1::s1"]);
+        hub.on_notify("h1", &conn, n_turn.clone());
+        assert!(notes.lock().unwrap().is_empty());
+
+        // Background + show_preview=true -> emits full title & body
+        hub.set_ui_state(Some(false), Some(None), None);
+        hub.on_notify("h1", &conn, n_turn.clone());
+        {
+            let g = notes.lock().unwrap();
+            assert_eq!(g.len(), 1);
+            assert_eq!(g[0].title, "Claude 回复完成");
+            assert_eq!(g[0].body, "Secret code diff");
+            assert_eq!(g[0].tag, "h1::s1");
+        }
+
+        // Disable showPreview -> hides sensitive details
+        notes.lock().unwrap().clear();
+        hub.call("client.setSettings", serde_json::json!({ "settings": { "notify": { "showPreview": false } } }))
+            .await
+            .unwrap();
+        let n_perm = yi_proto::Notification {
+            method: "notify".into(),
+            params: serde_json::json!({
+                "sessionId": "s2",
+                "title": "Bash 等待审批",
+                "body": "rm -rf secret",
+                "kind": "permission"
+            }),
+        };
+        hub.on_notify("h1", &conn, n_perm);
+        {
+            let g = notes.lock().unwrap();
+            assert_eq!(g.len(), 1);
+            assert_eq!(g[0].title, "Test SSH");
+            assert_eq!(g[0].body, "有会话等待你审批");
+            assert!(!g[0].body.contains("rm -rf"));
+        }
+    }
+
+    fn attach_fake_rpc(
+        hub: &std::sync::Arc<super::ClientHub>,
+        id: &str,
+        respond_to_ping: bool,
+    ) -> (tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client_s, server_s) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_s);
+        let rpc = crate::rpc::RpcConn::start(cr, cw, std::sync::Arc::new(|_| {}));
+        let conn = hub.conn(id);
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc {
+            conn_id: 1,
+            config_ver: 0,
+            rpc,
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_c = seen.clone();
+        let handle = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let method = v["method"].as_str().unwrap_or("").to_string();
+                seen_c.lock().unwrap().push(method.clone());
+                if method == "ping" && !respond_to_ping {
+                    // Simulate blackholed half-open TCP socket
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    break;
+                }
+                let result = match method.as_str() {
+                    "ping" => serde_json::json!({ "ok": true }),
+                    "client.state" => serde_json::json!({ "background": v["params"]["background"] }),
+                    _ => serde_json::json!({}),
+                };
+                let resp = serde_json::json!({ "id": v["id"], "result": result });
+                if sw.write_all(format!("{resp}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = sw.flush().await;
+            }
+        });
+        (handle, seen)
+    }
+
+    #[tokio::test]
+    async fn foreground_resume_and_heartbeat_tick_probe_and_teardown_dead_connections() {
+        let (_dir, hub, events) = test_hub();
+        add_ssh_host(&hub, "h-ok", 22).await;
+        add_ssh_host(&hub, "h-dead", 22).await;
+        hub.enable_mobile_mode();
+
+        let (t1, seen1) = attach_fake_rpc(&hub, "h-ok", true);
+        let (t2, _seen2) = attach_fake_rpc(&hub, "h-dead", false);
+
+        // Background + heartbeat tick: h-ok survives, h-dead is torn down
+        hub.set_lifecycle_state(false, None);
+        let next_secs = hub.on_heartbeat_tick().await;
+        assert_eq!(next_secs, 45);
+        assert!(hub.connected("h-ok"));
+        assert!(!hub.connected("h-dead"));
+        assert!(seen1.lock().unwrap().iter().any(|m| m == "ping"));
+
+        // Re-attach healthy h-ok and test short vs long foreground resume
+        hub.on_foreground_resume(5);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(hub.connected("h-ok"));
+        assert!(seen1.lock().unwrap().iter().any(|m| m == "client.state"));
+        assert!(events.lock().unwrap().iter().any(|e| e["type"] == "lifecycle.resumed" && e["suspendedSecs"] == 5));
+
+        // Long suspend (>= 20s) forces immediate teardown without waiting for ping timeout
+        hub.set_lifecycle_state(false, None);
+        hub.on_foreground_resume(25);
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(!hub.connected("h-ok"));
+
+        // Network offline pauses reconnect & schedules 0s heartbeat; online unpauses
+        hub.on_network_changed(false, "cellular".into());
+        assert!(hub.is_reconnect_paused());
+        assert_eq!(hub.on_heartbeat_tick().await, 0);
+        hub.on_network_changed(true, "wifi".into());
+        assert!(!hub.is_reconnect_paused());
+
+        t1.abort();
+        t2.abort();
+    }
+
+    fn attach_delayed_methods_rpc(
+        hub: &std::sync::Arc<super::ClientHub>,
+        id: &str,
+        conn_id: u64,
+        ping_delay: std::time::Duration,
+        client_state_delay: std::time::Duration,
+        legacy_no_client_state: bool,
+    ) -> (tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>, std::sync::Arc<crate::rpc::RpcConn>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client_s, server_s) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_s);
+        let rpc = crate::rpc::RpcConn::start(cr, cw, std::sync::Arc::new(|_| {}));
+        let conn = hub.conn(id);
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc {
+            conn_id,
+            config_ver: 0,
+            rpc: rpc.clone(),
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_c = seen.clone();
+        let handle = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_s);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let writer = tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if sw.write_all(msg.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = sw.flush().await;
+                }
+            });
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let method = v["method"].as_str().unwrap_or("").to_string();
+                seen_c.lock().unwrap().push((method.clone(), v["params"].clone()));
+                let delay = if method == "ping" {
+                    ping_delay
+                } else if method == "client.state" {
+                    client_state_delay
+                } else {
+                    std::time::Duration::ZERO
+                };
+                let tx_c = tx.clone();
+                tokio::spawn(async move {
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
+                    let resp = if legacy_no_client_state && method == "client.state" {
+                        serde_json::json!({
+                            "id": v["id"],
+                            "error": { "code": yi_proto::error_codes::METHOD_NOT_FOUND, "message": "not found" }
+                        })
+                    } else {
+                        let result = match method.as_str() {
+                            "ping" => serde_json::json!({ "ok": true }),
+                            "session.subscribe" => serde_json::json!({ "events": [], "hasMore": false }),
+                            _ => serde_json::json!({}),
+                        };
+                        serde_json::json!({ "id": v["id"], "result": result })
+                    };
+                    let _ = tx_c.send(format!("{resp}\n"));
+                });
+            }
+            writer.abort();
+        });
+        (handle, seen, rpc)
+    }
+
+    fn attach_delayed_ping_rpc(
+        hub: &std::sync::Arc<super::ClientHub>,
+        id: &str,
+        ping_delay: std::time::Duration,
+        legacy_no_client_state: bool,
+    ) -> (tokio::task::JoinHandle<()>, std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>, std::sync::Arc<crate::rpc::RpcConn>) {
+        attach_delayed_methods_rpc(hub, id, 1, ping_delay, std::time::Duration::ZERO, legacy_no_client_state)
+    }
+
+    #[tokio::test]
+    async fn mobile_headless_start_and_suspend_disconnect_respects_network_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new_mobile(
+            dir.path().to_path_buf(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+            true,
+            false,
+            false,
+        );
+        assert!(hub.stream_policy().interval.is_none());
+
+        let scheduled = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u64>::new()));
+        let sched_c = scheduled.clone();
+        hub.set_heartbeat_schedule_hook(std::sync::Arc::new(move |s| sched_c.lock().unwrap().push(s)));
+        hub.sync_heartbeat_schedule();
+        assert_eq!(scheduled.lock().unwrap().as_slice(), &[45]);
+
+        let notes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<super::NativeNotification>::new()));
+        let notes_c = notes.clone();
+        hub.set_notify_hook(std::sync::Arc::new(move |n| notes_c.lock().unwrap().push(n)));
+        add_ssh_host(&hub, "h1", 22).await;
+        let conn = hub.conn("h1");
+        hub.on_notify(
+            "h1",
+            &conn,
+            yi_proto::Notification {
+                method: "client.event".into(),
+                params: serde_json::json!({
+                    "event": { "type": "bots.notify", "title": "Bot", "body": "Ready", "botId": "b1" }
+                }),
+            },
+        );
+        assert_eq!(notes.lock().unwrap().len(), 1);
+
+        let (t, _seen, _rpc) = attach_delayed_ping_rpc(&hub, "h1", std::time::Duration::ZERO, false);
+        assert!(hub.connected("h1"));
+        hub.suspend_and_disconnect();
+        assert!(!hub.connected("h1"));
+        assert!(hub.is_reconnect_paused());
+        assert_eq!(scheduled.lock().unwrap().last().copied(), Some(0));
+
+        // Network changes while explicitly suspended must NOT resume reconnect or reschedule alarms
+        hub.on_network_changed(false, "wifi".into());
+        hub.on_network_changed(true, "wifi".into());
+        assert!(hub.is_reconnect_paused());
+        assert_eq!(scheduled.lock().unwrap().last().copied(), Some(0));
+
+        hub.on_foreground_resume(0);
+        assert!(!hub.is_reconnect_paused());
+        t.abort();
+    }
+
+    #[tokio::test]
+    async fn foreground_resume_with_bg_service_keeps_conn_and_restores_legacy_paused_subs() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new_mobile(
+            dir.path().to_path_buf(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+            true,
+            false,
+            false,
+        );
+        add_ssh_host(&hub, "h1", 22).await;
+        let (t1, seen1, rpc1) = attach_delayed_ping_rpc(&hub, "h1", std::time::Duration::ZERO, true);
+
+        // Simulate legacy daemon entering background -> moves subs to paused_subs
+        let conn = hub.conn("h1");
+        conn.subs.lock().unwrap().insert("s-legacy".into(), 12);
+        super::ClientHub::apply_client_state_rpc(&conn, &rpc1, true).await;
+        assert!(conn.subs.lock().unwrap().is_empty());
+        assert_eq!(conn.paused_subs.lock().unwrap().len(), 1);
+
+        // Even after >= 20s in background, Android bg_service probes instead of blind teardown
+        hub.on_foreground_resume(120);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(hub.connected("h1"));
+        assert!(seen1.lock().unwrap().iter().any(|(m, p)| m == "session.subscribe" && p["sessionId"] == "s-legacy"));
+
+        // And if legacy sub was paused and connection later dropped before resume, resubscribe still restores it
+        super::ClientHub::apply_client_state_rpc(&conn, &rpc1, true).await;
+        assert_eq!(conn.paused_subs.lock().unwrap().len(), 1);
+        assert!(super::ClientHub::teardown_if_same(&conn, &rpc1).await);
+        t1.abort();
+
+        let (t2, seen2, rpc2) = attach_delayed_ping_rpc(&hub, "h1", std::time::Duration::ZERO, true);
+        hub.set_lifecycle(false, None);
+        hub.on_foreground_resume(5);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(!rpc2.is_closed());
+        assert!(seen2.lock().unwrap().iter().any(|(m, p)| m == "session.subscribe" && p["sessionId"] == "s-legacy"));
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn teardown_if_same_spares_replaced_conn_and_heartbeat_rechecks_foreground() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new_mobile(
+            dir.path().to_path_buf(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+            true,
+            false,
+            false,
+        );
+        add_ssh_host(&hub, "h1", 22).await;
+
+        let (t_old, _s_old, rpc_old) = attach_delayed_ping_rpc(&hub, "h1", std::time::Duration::ZERO, false);
+        let (t_new, _s_new, rpc_new) = attach_delayed_ping_rpc(&hub, "h1", std::time::Duration::from_millis(120), false);
+        let conn = hub.conn("h1");
+        assert!(!super::ClientHub::teardown_if_same(&conn, &rpc_old).await);
+        assert!(hub.connected("h1"));
+        assert!(!rpc_new.is_closed());
+
+        // Move to foreground while heartbeat tick is mid-probe -> tick must return 0
+        let hub_c = hub.clone();
+        let tick = tokio::spawn(async move { hub_c.on_heartbeat_tick().await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        hub.set_lifecycle(true, None);
+        assert_eq!(tick.await.unwrap(), 0);
+
+        t_old.abort();
+        t_new.abort();
+    }
+
+    #[tokio::test]
+    async fn attempt_aborts_cleanly_when_suspended_during_hello() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new_mobile(
+            dir.path().to_path_buf(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+            true,
+            false,
+            false,
+        );
+        add_ssh_host(&hub, "h1", 22).await;
+        let h = hub.host("h1").unwrap();
+        let conn = hub.conn("h1");
+
+        // Case A: suspend_and_disconnect fires while `hello` handshake is still in flight
+        let (client_s, server_s) = tokio::io::duplex(8192);
+        let peer = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            if let Ok(Some(line)) = lines.next_line().await {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                let resp = serde_json::json!({
+                    "id": v["id"],
+                    "result": { "daemonVersion": super::DAEMON_VERSION, "buildTime": yi_proto::build_time() }
+                });
+                let _ = sw.write_all(format!("{resp}\n").as_bytes()).await;
+                let _ = sw.flush().await;
+            }
+        });
+
+        let (cr, cw) = tokio::io::split(client_s);
+        let attempt_task = tokio::spawn({
+            let hub = hub.clone();
+            let h = h.clone();
+            let conn = conn.clone();
+            async move {
+                hub.finish_attempt("h1", &h, &conn, 1, 0, Box::new(cr), Box::new(cw))
+                    .await
+            }
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        hub.suspend_and_disconnect();
+        let res = attempt_task.await.unwrap();
+        assert!(matches!(res, Ok(super::AttemptOutcome::Aborted)));
+        assert!(!hub.connected("h1"));
+        assert!(conn.rpc().is_none());
+        let st = conn.status.lock().unwrap()["status"].as_str().map(str::to_string);
+        assert!(!matches!(st.as_deref(), Some("connected" | "error")));
+        peer.abort();
+
+        // Case B: already suspended right before finish_attempt installs c.rpc
+        let (client_s2, _server_s2) = tokio::io::duplex(8192);
+        let (cr2, cw2) = tokio::io::split(client_s2);
+        let res2 = hub
+            .finish_attempt("h1", &h, &conn, 2, 0, Box::new(cr2), Box::new(cw2))
+            .await;
+        assert!(matches!(res2, Ok(super::AttemptOutcome::Aborted)));
+        assert!(!hub.connected("h1"));
+        assert!(conn.rpc().is_none());
+    }
+
+    #[tokio::test]
+    async fn network_probe_and_concurrent_lifecycle_use_latest_state() {
+        async fn wait_until(mut pred: impl FnMut() -> bool) {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !pred() {
+                assert!(tokio::time::Instant::now() < deadline, "timed out waiting for test condition");
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new_mobile(
+            dir.path().to_path_buf(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+            true,
+            false,
+            false,
+        );
+        add_ssh_host(&hub, "h1", 22).await;
+
+        // Part A: move to foreground during in-flight network ping probe -> must sync background=false + resubscribe
+        let (t1, seen1, rpc1) = attach_delayed_methods_rpc(
+            &hub,
+            "h1",
+            1,
+            std::time::Duration::from_millis(120),
+            std::time::Duration::ZERO,
+            false,
+        );
+        let conn = hub.conn("h1");
+        conn.subs.lock().unwrap().insert("s1".into(), 5);
+        hub.on_network_changed(true, "wifi".into());
+        wait_until(|| seen1.lock().unwrap().iter().any(|(m, _)| m == "ping")).await;
+        hub.on_foreground_resume(0);
+        wait_until(|| {
+            let log = seen1.lock().unwrap();
+            log.iter().any(|(m, p)| m == "client.state" && p["background"] == false)
+                && log.iter().any(|(m, p)| m == "session.subscribe" && p["sessionId"] == "s1")
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        {
+            let log = seen1.lock().unwrap();
+            let last_bg = log
+                .iter()
+                .rev()
+                .find(|(m, _)| m == "client.state")
+                .and_then(|(_, p)| p["background"].as_bool());
+            assert_eq!(last_bg, Some(false));
+            assert!(log.iter().any(|(m, p)| m == "session.subscribe" && p["sessionId"] == "s1"));
+        }
+
+        // Part B: suspend_and_disconnect during in-flight network ping probe -> tears down rather than re-applying state
+        hub.set_lifecycle(false, None);
+        wait_until(|| {
+            seen1
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(m, p)| m == "client.state" && p["background"] == true)
+        })
+        .await;
+        let ping_before = seen1.lock().unwrap().iter().filter(|(m, _)| m == "ping").count();
+        hub.on_network_changed(true, "wifi".into());
+        wait_until(|| seen1.lock().unwrap().iter().filter(|(m, _)| m == "ping").count() > ping_before).await;
+        hub.suspend_and_disconnect();
+        wait_until(|| rpc1.is_closed()).await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!hub.connected("h1"));
+        assert!(conn.rpc().is_none());
+        assert!(rpc1.is_closed());
+        t1.abort();
+
+        // Part C: concurrent set_lifecycle(false) -> set_lifecycle(true) while client.state is slow -> ends in foreground
+        hub.on_foreground_resume(0);
+        let (t2, seen2, _rpc2) = attach_delayed_methods_rpc(
+            &hub,
+            "h1",
+            2,
+            std::time::Duration::ZERO,
+            std::time::Duration::from_millis(60),
+            false,
+        );
+        hub.set_lifecycle(false, None);
+        wait_until(|| {
+            seen2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "client.state" && p["background"] == true)
+        })
+        .await;
+        hub.set_lifecycle(true, None);
+        wait_until(|| {
+            seen2
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(m, p)| m == "client.state" && p["background"] == false)
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let last_bg2 = seen2
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(m, _)| m == "client.state")
+            .and_then(|(_, p)| p["background"].as_bool());
+        assert_eq!(last_bg2, Some(false));
+        t2.abort();
+    }
+
+    #[tokio::test]
+    async fn teardown_if_same_waits_for_bulk_before_closing_rpc_and_spares_new_bulk() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new_mobile(
+            dir.path().to_path_buf(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+            true,
+            false,
+            false,
+        );
+        add_ssh_host(&hub, "h1", 22).await;
+        let conn = hub.conn("h1");
+
+        let make_bulk_rpc = || {
+            let (c_s, s_s) = tokio::io::duplex(4096);
+            let (cr, cw) = tokio::io::split(c_s);
+            let rpc = crate::rpc::RpcConn::start(cr, cw, std::sync::Arc::new(|_| {}));
+            (rpc, s_s)
+        };
+
+        // Part A: rpc.close() must wait for bulk cleanup instead of waking ensure_loop early
+        let (t1, _seen1, rpc1) = attach_delayed_methods_rpc(
+            &hub,
+            "h1",
+            1,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            false,
+        );
+        let (bulk1, _bulk1_peer) = make_bulk_rpc();
+        *conn.bulk.lock().await = super::Bulk {
+            conn_id: 1,
+            cmd: None,
+            local: true,
+            rpc: Some(bulk1.clone()),
+        };
+        let bulk_guard = conn.bulk.lock().await;
+        let td1 = tokio::spawn({
+            let conn = conn.clone();
+            let rpc1 = rpc1.clone();
+            async move { super::ClientHub::teardown_if_same(&conn, &rpc1).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(conn.rpc().is_none());
+        assert!(!rpc1.is_closed());
+        drop(bulk_guard);
+        assert!(td1.await.unwrap());
+        assert!(rpc1.is_closed());
+        assert!(bulk1.is_closed());
+        t1.abort();
+
+        // Part B: replacement rpc/bulk installed while waiting on bulk lock must NOT be clobbered
+        let (t2, _seen2, rpc2) = attach_delayed_methods_rpc(
+            &hub,
+            "h1",
+            2,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            false,
+        );
+        let (bulk2, _bulk2_peer) = make_bulk_rpc();
+        *conn.bulk.lock().await = super::Bulk {
+            conn_id: 2,
+            cmd: None,
+            local: true,
+            rpc: Some(bulk2.clone()),
+        };
+        let mut bulk_guard2 = conn.bulk.lock().await;
+        let td2 = tokio::spawn({
+            let conn = conn.clone();
+            let rpc2 = rpc2.clone();
+            async move { super::ClientHub::teardown_if_same(&conn, &rpc2).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(conn.rpc().is_none());
+
+        let (t3, _seen3, rpc3) = attach_delayed_methods_rpc(
+            &hub,
+            "h1",
+            3,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            false,
+        );
+        let (bulk3, _bulk3_peer) = make_bulk_rpc();
+        *bulk_guard2 = super::Bulk {
+            conn_id: 3,
+            cmd: None,
+            local: true,
+            rpc: Some(bulk3.clone()),
+        };
+        drop(bulk_guard2);
+
+        assert!(td2.await.unwrap());
+        assert!(rpc2.is_closed());
+        assert!(!rpc3.is_closed());
+        assert!(!bulk3.is_closed());
+        assert_eq!(conn.bulk.lock().await.conn_id, 3);
+        t2.abort();
+        t3.abort();
     }
 }

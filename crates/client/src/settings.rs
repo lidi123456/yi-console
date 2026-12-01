@@ -36,6 +36,9 @@ pub struct NotifyPrefs {
     /// away: notify only when the window isn't in front or another session is being viewed; always: always notify
     #[serde(default = "away")]
     pub when: String,
+    /// Show message / approval details in system notifications (hide on lock screen when false)
+    #[serde(default = "yes")]
+    pub show_preview: bool,
 }
 
 fn yes() -> bool {
@@ -48,7 +51,38 @@ fn away() -> String {
 
 impl Default for NotifyPrefs {
     fn default() -> Self {
-        NotifyPrefs { enabled: true, on_turn_end: true, on_permission: true, when: away() }
+        NotifyPrefs {
+            enabled: true,
+            on_turn_end: true,
+            on_permission: true,
+            when: away(),
+            show_preview: true,
+        }
+    }
+}
+
+/// Mobile background operation preferences
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundPrefs {
+    /// Keep a lightweight background service alive on Android
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    /// Pressing back on root view moves app to background instead of exiting
+    #[serde(default = "yes")]
+    pub back_to_background: bool,
+    /// Hide the app card from Android recent tasks list
+    #[serde(default)]
+    pub exclude_from_recents: bool,
+}
+
+impl Default for BackgroundPrefs {
+    fn default() -> Self {
+        BackgroundPrefs {
+            enabled: true,
+            back_to_background: true,
+            exclude_from_recents: false,
+        }
     }
 }
 
@@ -59,6 +93,8 @@ pub struct ClientSettings {
     pub proxy: ProxySettings,
     #[serde(default)]
     pub notify: NotifyPrefs,
+    #[serde(default)]
+    pub background: BackgroundPrefs,
 }
 
 fn file(dir: &Path) -> PathBuf {

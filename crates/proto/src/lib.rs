@@ -1698,6 +1698,8 @@ pub const BRIDGE_REMOTE_MARK: &str = r#"{"yiConsolePeer":"ssh"}"#;
 
 pub mod methods {
     pub const HELLO: &str = "hello";
+    /// Lightweight liveness check -> {ok: true}
+    pub const PING: &str = "ping";
     pub const TOOLS_DETECT: &str = "tools.detect";
     pub const SESSION_LIST: &str = "session.list";
     pub const COMPUTER_USE_STATUS: &str = "computerUse.status";
@@ -1979,6 +1981,8 @@ pub mod methods {
     pub const CLIENT_RESULT: &str = "client.result";
     /// {event}: a registered desktop app pushes a state change (`bots.changed`, ...) to every connected client
     pub const CLIENT_EVENT: &str = "client.event";
+    /// {background: bool, heartbeatSecs?: u64} -> {background: bool}: tell the daemon this client is in background so it suppresses noisy streams
+    pub const CLIENT_STATE: &str = "client.state";
 
     /// Host personal long-term memory (`yi_memory`)
     /// {cwd?, projectKey?} -> {resolvedProject?, projects, global, project, byProject, pending, settings}

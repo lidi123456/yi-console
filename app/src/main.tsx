@@ -1,6 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import { App } from './App';
-import { errorToast, loadClientSettings, refreshHosts, startEventLoop } from './store';
+import { consumePendingAndroidNav, errorToast, loadClientSettings, refreshHosts, startEventLoop } from './store';
 import { initTransport } from './transport';
 // Inter (variable, latin subsets via unicode-range) is bundled; CJK falls back to the system fonts in --font
 import '@fontsource-variable/inter';
@@ -65,4 +65,5 @@ initTransport()
     loadClientSettings();
     return refreshHosts();
   })
-  .catch(errorToast);
+  .catch(errorToast)
+  .finally(() => consumePendingAndroidNav());

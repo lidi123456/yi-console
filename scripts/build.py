@@ -109,11 +109,12 @@ def android_build(args):
     tauri = ["npm", "run", "tauri", "--", "android"]
     if not project.is_dir():
         run([*tauri, "init", "--ci"], cwd=app, dry_run=args.dry_run)
-    activity = project / "app/src/main/java/dev/yiconsole/app/MainActivity.kt"
-    print("Sync Android MainActivity.kt and launcher icons", flush=True)
+    java_dir = project / "app/src/main/java/dev/yiconsole/app"
+    print("Sync Android Kotlin sources and launcher icons", flush=True)
     if not args.dry_run:
-        activity.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(app / "src-tauri/android/MainActivity.kt", activity)
+        java_dir.mkdir(parents=True, exist_ok=True)
+        for kt in (app / "src-tauri/android").glob("*.kt"):
+            shutil.copy2(kt, java_dir / kt.name)
         shutil.copytree(app / "src-tauri/icons/android", project / "app/src/main/res", dirs_exist_ok=True)
     command = [*tauri, "build", "--apk", "--ci"]
     for target in targets:

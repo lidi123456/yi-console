@@ -10,5 +10,9 @@
   "pluginSecretsNeeded": "Connector configurations the Bot uses need secrets: {{names}}. Fill them in on the card in the Bot's session.",
   "fillIn": "Fill in",
   "botWantsConfirm": "Bot \"{{name}}\" has a settings change waiting for you",
-  "taskUpgraded": "Task upgraded in place to a worktree session; switched to the new phase"
+  "taskUpgraded": "Task upgraded in place to a worktree session; switched to the new phase",
+  "newReplyHidden": "New reply received",
+  "newPermissionHidden": "A session is waiting for your approval",
+  "usageLimitHidden": "A session reached its usage limit",
+  "newBotMessageHidden": "New Bot message received"
 }
