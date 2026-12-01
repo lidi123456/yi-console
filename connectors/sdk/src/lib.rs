@@ -96,12 +96,19 @@ impl<P: Connector> Guest for Adapter<P> {
     }
 }
 
-/// Export a [`Connector`] as the component's `yi:connector/connector` interface
+/// Export a [`Connector`] as the component's `yi:connector/connector` interface.
+/// Only wasm builds export anything: host builds (`cargo test`) would otherwise emit the `yi:connector/...#...`
+/// symbols from the cdylib, and the GNU / lld version script can't parse names containing `:`.
 #[macro_export]
 macro_rules! export {
     ($t:ty) => {
+        #[cfg(target_arch = "wasm32")]
         type __YiConnectorAdapter = $crate::Adapter<$t>;
+        #[cfg(target_arch = "wasm32")]
         $crate::export_bindings!(__YiConnectorAdapter with_types_in $crate);
+        // Keep the connector type referenced on host builds so it isn't reported as dead code
+        #[cfg(not(target_arch = "wasm32"))]
+        const _: ::std::marker::PhantomData<$t> = ::std::marker::PhantomData;
     };
 }
 
