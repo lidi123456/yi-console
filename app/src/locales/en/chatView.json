@@ -36,6 +36,7 @@
   "waitingForReply": "Waiting for reply",
   "theModelIsSlowPress": ". The model is slow — press Esc to interrupt and resend",
   "compactingContext": "Compacting context…",
+  "compactingContextWait": "Large contexts may take 1–2 minutes; interrupting will re-trigger compaction next time",
   "compactionDidNotFinish": "Compaction did not finish",
   "contextCompactionFailed": "Context compaction failed",
   "auto": "auto",

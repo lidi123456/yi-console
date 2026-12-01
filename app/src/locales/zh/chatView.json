@@ -36,6 +36,7 @@
   "waitingForReply": "等待回复",
   "theModelIsSlowPress": "，模型响应较慢，可以按 Esc 中断后重发",
   "compactingContext": "正在压缩上下文…",
+  "compactingContextWait": "上下文较大时可能需要 1–2 分钟，中断后下次继续会重新压缩",
   "compactionDidNotFinish": "上下文压缩未完成",
   "contextCompactionFailed": "上下文压缩失败",
   "auto": "自动",

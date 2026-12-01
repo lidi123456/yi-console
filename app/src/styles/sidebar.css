@@ -581,13 +581,19 @@ body.resizing .side-resizer::after {
 /* Context compaction row: spinner and text side by side, centered */
 .compact-note {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 6px;
+  text-align: center;
 }
 
 .compact-note .spinner {
   width: 11px;
   height: 11px;
+}
+
+.compact-note-hint {
+  opacity: 0.85;
 }
 

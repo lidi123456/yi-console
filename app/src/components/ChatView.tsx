@@ -30,6 +30,7 @@ import { Icon } from './Icon';
 import { asyncAnswer, asyncAnswers, QuestionCard } from './QuestionCard';
 import { isPlanTool, PlanTracker, viewEntries, type PlanState } from '../plan';
 import { limitHead, limitOutcome, limitResumeAt, type LimitEvent } from '../limit';
+import { createCompactTracker, isCompactLive, isCompactingAtTail } from '../compactTimeline';
 import {
   applyGatewayEvent,
   browserToolName,
@@ -138,8 +139,9 @@ function desktopStatus(ev?: GatewayEvent) {
 }
 
 /** hideCompactCmd: when the tool reports compaction progress (Claude, Codex, Cursor's emulated one, Antigravity), don't show the user's "/compact" bubble */
-function buildItems(events: HubEvent[], hideCompactCmd = false): Item[] {
+function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCompact = false): { items: Item[]; activeCompactKey: string | null } {
   const items: Item[] = [];
+  const compact = createCompactTracker(allowPostTurnCompact);
   const tools = new Map<string, Item & { k: 'tool' }>();
   const desktopTools = new Map<string, Item & { k: 'tool' }>();
   // Gateway actions that started or settled before their tool row arrived (preserving first-seen order within a turn)
@@ -302,32 +304,29 @@ function buildItems(events: HubEvent[], hideCompactCmd = false): Item[] {
         break;
       }
       case 'handoff':
+        compact.close();
         items.push({ k: 'handoff', key, ev: e });
         break;
       case 'account_switched':
+        compact.close();
         items.push({ k: 'account_switched', key, ev: e });
         break;
       case 'memory':
         items.push({ k: 'memory', key, ev: e });
         break;
       case 'interrupted':
+        compact.close();
         items.push({ k: 'note', key, text: t('turnCutOffByRestart'), tone: 'muted' });
         break;
       case 'compact': {
-        // On completion, replace the "compacting" line in place with the result
-        let last: Item | undefined;
-        let lastIdx = -1;
-        for (let i = items.length - 1; i >= 0 && !last; i--) if (items[i].k === 'compact') { last = items[i]; lastIdx = i; }
-        // Older yi-agentd recorded every repeated compacting event from Claude as a start: skip it if one in the same turn hasn't finished yet
-        if (e.phase === 'start' && last?.k === 'compact' && last.ev.phase === 'start' && !items.slice(lastIdx + 1).some((x) => x.k === 'turn' || x.k === 'user')) break;
-        if (e.phase !== 'start' && last?.k === 'compact' && last.ev.phase === 'start') {
-        // If the tool didn't report a duration (Codex), use the time between start and end
-          last.ev = e.durationMs == null ? { ...e, durationMs: e.ts - last.ev.ts } : e;
-        }
-        else items.push({ k: 'compact', key, ev: e });
+        const item = compact.onCompact(key, e);
+        if (item) items.push(item);
         break;
       }
       case 'status':
+        if (e.status === 'starting' || e.status === 'error' || e.status === 'exited') {
+          compact.close();
+        }
         // The error for an abnormal process exit: if the process was started again afterwards (session resumed, or auto-restarted on send), turn it into a grey "recovered" line instead of red
         if (e.status === 'error') {
           const last = items[items.length - 1];
@@ -337,7 +336,9 @@ function buildItems(events: HubEvent[], hideCompactCmd = false): Item[] {
           exitNote.text = `${exitNote.text.split('\n')[0]}${t('resumed')}`;
           exitNote = null;
         }
-        if (e.status === 'exited') items.push({ k: 'note', key, text: t('sessionProcessEndedSendingA'), tone: 'muted' });
+        if (e.status === 'exited') {
+          items.push({ k: 'note', key, text: t('sessionProcessEndedSendingA'), tone: 'muted' });
+        }
         break;
       case 'usage': {
         const u = e.usage;
@@ -351,6 +352,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false): Item[] {
         break;
       }
       case 'turn_end':
+        compact.onTurnEnd(e.stopReason);
         items.push({
           k: 'turn',
           key,
@@ -370,7 +372,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false): Item[] {
         break;
     }
   }
-  return items;
+  return { items, activeCompactKey: compact.active?.key ?? null };
 }
 
 const NORMAL_END = ['end_turn', 'completed', 'stop_sequence'];
@@ -1217,12 +1219,35 @@ function AccountSwitchedNote({ ev }: { ev: HubEvent & { kind: 'account_switched'
 
 /** Context compaction: a spinner while running, replaced in place with the result when done (auto/manual, tokens before/after, duration) */
 function CompactNote({ ev, live }: { ev: HubEvent & { kind: 'compact' }; live: boolean }) {
+  useLang();
+  const active = live && ev.phase === 'start';
+  const sinceRef = useRef<number | null>(active ? Date.now() : null);
+  if (active && sinceRef.current == null) sinceRef.current = Date.now();
+  if (!active && sinceRef.current != null) sinceRef.current = null;
+  const now = useNow(active);
+
   if (ev.phase === 'start') {
+    const sec = active ? Math.max(0, Math.floor((now - (sinceRef.current ?? now)) / 1000)) : 0;
+    const elapsed =
+      sec >= 1
+        ? sec >= 60
+          ? isEn()
+            ? `${Math.floor(sec / 60)}m ${sec % 60}s`
+            : `${Math.floor(sec / 60)}分${sec % 60}秒`
+          : isEn()
+            ? `${sec}s`
+            : `${sec}秒`
+        : '';
     return (
       <div className="note note-muted compact-note">
         {live ? (
           <>
-            <span className="spinner" /> {t('compactingContext')}
+            <span className="spinner" />
+            <span>
+              {t('compactingContext')}
+              {elapsed ? ` ${elapsed}` : ''}
+            </span>
+            {sec >= 30 && <span className="compact-note-hint">· {t('compactingContextWait')}</span>}
           </>
         ) : (
           t('compactionDidNotFinish')
@@ -1820,6 +1845,7 @@ function useNow(on: boolean) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!on) return;
+    setNow(Date.now());
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
   }, [on]);
@@ -2226,7 +2252,10 @@ export const ChatView = memo(function ChatView({
     if (copyUserTimer.current) clearTimeout(copyUserTimer.current);
     copyUserTimer.current = setTimeout(() => setCopiedUserKey(null), 1500);
   };
-  const items = useMemo(() => buildItems(events, hideCompactCmd), [events, events.length, hideCompactCmd, lang]);
+  const { items, activeCompactKey } = useMemo(
+    () => buildItems(events, hideCompactCmd, info?.tool === 'kiro'),
+    [events, events.length, hideCompactCmd, info?.tool, lang],
+  );
   const ckptByEndSeq = useMemo(() => {
     const byEnd = new Map<number, TurnCheckpoint>();
     for (const c of info?.checkpoints ?? []) {
@@ -2275,6 +2304,7 @@ export const ChatView = memo(function ChatView({
   const lastTurnEnd = useMemo(() => shown.map((x) => x.k).lastIndexOf('turn'), [shown]);
   const liveKeys = useMemo(() => new Set(shown.slice(lastTurnEnd + 1).map((x) => x.key)), [shown, lastTurnEnd]);
   const busy = info && (info.status === 'running' || info.status === 'starting');
+  const compactingTail = info?.status === 'running' && isCompactingAtTail(blocks, activeCompactKey);
   // When new content last arrived (in local time, unaffected by the host's clock skew)
   const lastChange = useRef(Date.now());
   const changeKey = `${events.length}:${liveText.length}:${liveThought.length}:${busy}`;
@@ -2838,8 +2868,15 @@ export const ChatView = memo(function ChatView({
                 </div>
               );
             case 'compact':
+              // Only a still-open compaction (not closed by turn_end / interrupted / process exit or new start) is live;
               // Kiro compacts after its /compact turn has ended, while the session is idle
-              return <CompactNote key={it.key} ev={it.ev} live={!!busy || (info?.tool === 'kiro' && info.status === 'idle')} />;
+              return (
+                <CompactNote
+                  key={it.key}
+                  ev={it.ev}
+                  live={isCompactLive(it.key, activeCompactKey, info?.tool, info?.status)}
+                />
+              );
             case 'limit':
               return <LimitNote key={it.key} it={it} live={it.key === lastLimitKey} hostId={hostId} info={info} />;
             case 'handoff':
@@ -2853,8 +2890,10 @@ export const ChatView = memo(function ChatView({
         {liveThought && !liveText && !modern && <Thinking text={liveThought} live />}
         {liveThought && !liveText && modern && !tailGroup && <ActGroup key="live-think" items={[]} running end={null} liveThought={liveThought} />}
         {liveText.trim() && <LiveMarkdown text={liveText} />}
-        {busy && !liveText.trim() && !liveThought && !modern && <Waiting key={lastChange.current} since={lastChange.current} starting={info?.status === 'starting'} />}
-        {busy && !liveText.trim() && !liveThought && modern && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
+        {busy && !compactingTail && !liveText.trim() && !liveThought && !modern && (
+          <Waiting key={lastChange.current} since={lastChange.current} starting={info?.status === 'starting'} />
+        )}
+        {busy && !compactingTail && !liveText.trim() && !liveThought && modern && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
           <ModernWaiting key={lastChange.current} since={lastChange.current} starting={info?.status === 'starting'} />
         )}
         {items.length === 0 && !busy && !loading && <div className="empty">{t('sendAMessageToStart')}</div>}

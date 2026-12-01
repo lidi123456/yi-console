@@ -975,6 +975,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     em.event(super::limit_hit(limit_reset(&st.rate_limits), None));
                 }
                 st.turn_id = None;
+                st.manual_compact = false;
                 em.event(EventBody::TurnEnd {
                     stop_reason: Some("error".into()),
                     model: None,
@@ -1303,6 +1304,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
         }
         "turn/completed" => {
             st.turn_id = None;
+            st.manual_compact = false;
             let turn = &params["turn"];
             if turn["status"] == "failed" {
                 let msg = turn["error"]["message"].as_str().unwrap_or("");
@@ -2731,5 +2733,38 @@ mod tests {
         assert_eq!(t_ra["method"], "turn/start");
         assert_eq!(t_ra["params"]["input"][0]["text"], "$review-agent check diff");
         assert_eq!(t_ra["params"]["input"][1]["name"], "review-agent");
+    }
+
+    #[test]
+    fn turn_completed_resets_manual_compact_flag() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let mut st = State { thread_id: Some("main".into()), ..Default::default() };
+
+        let t_compact = start_turn(&mut st, &Prompt { text: "/compact".into(), images: vec![] });
+        assert_eq!(t_compact["method"], "thread/compact/start");
+        assert!(st.manual_compact);
+
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t1"}})), &em);
+        // Interrupted before contextCompaction item/completed arrived
+        handle(&mut st, &sp, &note("turn/completed", "main", json!({"turn": {"id": "t1", "status": "interrupted"}})), &em);
+        assert!(!st.manual_compact);
+
+        // Later turn triggers automatic compaction: must be labeled "auto", not "manual"
+        handle(&mut st, &sp, &note("turn/started", "main", json!({"turn": {"id": "t2"}})), &em);
+        handle(&mut st, &sp, &note("item/started", "main", json!({"item": {"type": "contextCompaction", "id": "cc-2"}})), &em);
+        handle(&mut st, &sp, &note("item/completed", "main", json!({"item": {"type": "contextCompaction", "id": "cc-2"}})), &em);
+
+        let compacts: Vec<(String, Option<String>)> = hub
+            .store
+            .events_since("s", 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::Compact { phase, trigger, .. } => Some((phase, trigger)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(compacts, vec![("start".into(), None), ("done".into(), Some("auto".into()))]);
     }
 }

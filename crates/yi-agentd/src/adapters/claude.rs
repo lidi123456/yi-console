@@ -434,6 +434,9 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                     st.compacting = false;
                     em.event(compact_event("failed"))
                 }
+                "status" if v.get("status").is_some_and(Value::is_null) => {
+                    st.compacting = false;
+                }
                 _ => {}
             }
             // Permission mode changed (switched by us, or Claude leaving plan after planning)
@@ -630,6 +633,7 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
         "rate_limit_event" => st.rejected = rejected_limit(&v["rate_limit_info"]),
         "result" => {
             st.in_turn = false;
+            st.compacting = false;
             let u = &v["usage"];
             let total = v["total_cost_usd"].as_f64().unwrap_or(0.0);
             // total_cost_usd is cumulative within the process; convert to this turn's increment
@@ -1318,6 +1322,107 @@ mod tests {
             &em2,
         );
         assert_eq!(hub2.info("s").unwrap().usage.input_tokens, 130);
+    }
+
+    #[test]
+    fn compaction_resets_on_interrupt_and_next_turn_emits_new_start() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State::default();
+
+        // Turn 1 starts compacting; status message omitting "status" key and repeated status=compacting stay deduplicated
+        handle(&mut st, &json!({"type": "system", "subtype": "status", "status": "compacting"}), &em);
+        handle(&mut st, &json!({"type": "system", "subtype": "status", "permissionMode": "acceptEdits"}), &em);
+        assert!(st.compacting);
+        handle(&mut st, &json!({"type": "system", "subtype": "status", "status": "compacting"}), &em);
+        assert!(st.compacting);
+
+        // User interrupts before compact_boundary arrives
+        st.interrupting = true;
+        handle(&mut st, &json!({"type": "result", "subtype": "error_during_execution", "is_error": true}), &em);
+        assert!(!st.compacting);
+
+        // Turn 2 triggers compaction again: must emit a fresh Compact { phase: "start" }
+        handle(&mut st, &json!({"type": "system", "subtype": "status", "status": "compacting"}), &em);
+        assert!(st.compacting);
+
+        // Claude clears status with null before compact_boundary: clears flag without emitting failed
+        handle(&mut st, &json!({"type": "system", "subtype": "status", "status": null}), &em);
+        assert!(!st.compacting);
+
+        handle(
+            &mut st,
+            &json!({
+                "type": "system",
+                "subtype": "compact_boundary",
+                "compact_metadata": {
+                    "trigger": "auto",
+                    "pre_tokens": 170000,
+                    "post_tokens": 45000,
+                    "duration_ms": 12000
+                }
+            }),
+            &em,
+        );
+        assert!(!st.compacting);
+
+        let evs = hub.store.events_since("s", 0, 50).unwrap();
+        assert!(!evs.iter().any(|e| matches!(e.body, EventBody::Error { .. })));
+        let summary: Vec<String> = evs
+            .iter()
+            .filter_map(|e| match &e.body {
+                EventBody::Compact { phase, trigger, pre_tokens, post_tokens, duration_ms } => Some(format!(
+                    "compact:{phase}:{}:{}:{}:{}",
+                    trigger.as_deref().unwrap_or(""),
+                    pre_tokens.map_or(String::new(), |v| v.to_string()),
+                    post_tokens.map_or(String::new(), |v| v.to_string()),
+                    duration_ms.map_or(String::new(), |v| v.to_string()),
+                )),
+                EventBody::TurnEnd { stop_reason, .. } => {
+                    Some(format!("turn_end:{}", stop_reason.as_deref().unwrap_or("")))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                "compact:start::::",
+                "turn_end:interrupted",
+                "compact:start::::",
+                "compact:done:auto:170000:45000:12000",
+            ]
+        );
+    }
+
+    #[test]
+    fn compaction_status_null_with_compact_result_error_emits_failed() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State::default();
+
+        handle(&mut st, &json!({"type": "system", "subtype": "status", "status": "compacting"}), &em);
+        assert!(st.compacting);
+
+        handle(
+            &mut st,
+            &json!({"type": "system", "subtype": "status", "status": null, "compact_result": "error"}),
+            &em,
+        );
+        assert!(!st.compacting);
+
+        handle(&mut st, &json!({"type": "system", "subtype": "status", "status": "compacting"}), &em);
+        assert!(st.compacting);
+
+        let phases: Vec<String> = hub
+            .store
+            .events_since("s", 0, 50)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::Compact { phase, .. } => Some(phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(phases, vec!["start", "failed", "start"]);
     }
 }
 
