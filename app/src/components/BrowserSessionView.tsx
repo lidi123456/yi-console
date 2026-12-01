@@ -31,7 +31,6 @@ import {
   NATIVE_WEB,
   NativeWeb,
   nativeClearProfileData,
-  nativeCookiesImport,
   nativeCookiesList,
   nativeOpenDevTools,
   nativeProfileStorageId,
@@ -328,7 +327,8 @@ export function BrowserSessionView({
   const [nativeResolved, setNativeResolved] = useState<
     { src: string; via?: string; back?: string; forwardOrigin?: string; forTab: string; navSeq?: number } | { error: string; forTab: string } | null
   >(null);
-  const pendingNativeImportRef = useRef<BrowserCookie[] | null>(null);
+  const pendingNativeImportRef = useRef<{ cookies: BrowserCookie[]; switchNotified: boolean } | null>(null);
+  const deferredImportToastRef = useRef(false);
   const selfNavRef = useRef<{ tabId: string; url: string } | null>(null);
   const pendingNavByTabRef = useRef(new Map<string, { url: string; navSeq: number }>());
   useEffect(() => {
@@ -434,23 +434,35 @@ export function BrowserSessionView({
     [nativeResolved],
   );
 
-  // Import pending CDP cookies when Native WebView2 becomes ready after engine switch
   const handleNativeLabelReady = useCallback((label: string) => {
     setActiveNativeLabel(label);
+  }, []);
+
+  const consumePendingNativeCookies = useCallback(() => {
     const pending = pendingNativeImportRef.current;
-    if (label && pending && pending.length > 0) {
-      pendingNativeImportRef.current = null;
-      void nativeCookiesImport(label, pending)
-        .then((res) => {
-          setNativeReload((n) => n + 1);
-          toast(
-            res.skipped > 0
-              ? t('switchedToNativeMigratedSkipped', { count: res.imported, skipped: res.skipped })
-              : t('switchedToNativeMigrated', { count: res.imported }),
-          );
-        })
-        .catch(errorToast);
+    pendingNativeImportRef.current = null;
+    if (!pending || pending.cookies.length === 0) return null;
+    deferredImportToastRef.current = pending.switchNotified;
+    return pending.cookies;
+  }, []);
+
+  const handleInitialCookiesImported = useCallback((res: { imported: number; skipped: number }) => {
+    const alreadyNotified = deferredImportToastRef.current;
+    deferredImportToastRef.current = false;
+    if (alreadyNotified) {
+      toast(t('cookiesImported', { imported: res.imported, skipped: res.skipped }));
+      return;
     }
+    toast(
+      res.skipped > 0
+        ? t('switchedToNativeMigratedSkipped', { count: res.imported, skipped: res.skipped })
+        : t('switchedToNativeMigrated', { count: res.imported }),
+    );
+  }, []);
+
+  const handleInitialCookiesError = useCallback((e: unknown) => {
+    deferredImportToastRef.current = false;
+    errorToast(e);
   }, []);
 
   const handleNativeNavSettled = useCallback((tabId: string, settledSeq: number) => {
@@ -570,6 +582,8 @@ export function BrowserSessionView({
   const { triggerAutoPop, cancelAutoPop } = useDownloadsAutoPop(handleDlOpenChange);
 
   useEffect(() => {
+    pendingNativeImportRef.current = null;
+    deferredImportToastRef.current = false;
     setNativeLoading(false);
     setNativeZoom(1);
     setNativeDownloads(getNativeDownloads(key));
@@ -1258,6 +1272,8 @@ export function BrowserSessionView({
     setEngineErr('');
     try {
       if (to === 'cdp') {
+        pendingNativeImportRef.current = null;
+        deferredImportToastRef.current = false;
         cancelPersistTabs();
         nativeTabsCache.delete(key);
         const startKey = `${key}:cdp:${retrySeq}`;
@@ -1308,7 +1324,12 @@ export function BrowserSessionView({
         const snapshotTabs = cdpTabs.map((x) => ({ id: x.id, url: x.url, title: x.title }));
         const nextNativeTabs = snapshotTabs.length ? snapshotTabs : [{ id: 'tab-1', url: '', title: '' }];
         const snapshotActive = curTab.id || nextNativeTabs[0].id;
-        pendingNativeImportRef.current = res.cookies ?? [];
+        const activeTabObj = nextNativeTabs.find((x) => x.id === snapshotActive) ?? nextNativeTabs[0];
+        const activeHasHttp = /^https?:/i.test(activeTabObj?.url ?? '');
+        const cookies = res.cookies ?? [];
+        const shouldNotifySwitchNow = cookies.length === 0 || !activeHasHttp;
+        pendingNativeImportRef.current = cookies.length > 0 ? { cookies, switchNotified: shouldNotifySwitchNow } : null;
+        deferredImportToastRef.current = false;
         if (meta.profileId) {
           nativeTabsCache.set(key, { profileId: meta.profileId, tabs: nextNativeTabs, activeId: snapshotActive });
         }
@@ -1321,11 +1342,13 @@ export function BrowserSessionView({
           tabs: nextNativeTabs,
           activeTab: snapshotActive,
         });
-        if (!(res.cookies?.length) || !nextNativeTabs.some((x) => /^https?:/i.test(x.url))) {
+        if (shouldNotifySwitchNow) {
           toast(t('switchedToNative'));
         }
       }
     } catch (e) {
+      pendingNativeImportRef.current = null;
+      deferredImportToastRef.current = false;
       setEngineErr(String((e as Error)?.message ?? e));
       errorToast(e);
     } finally {
@@ -1359,6 +1382,10 @@ export function BrowserSessionView({
       });
       if (NATIVE_WEB && nativeStorageId) {
         await nativeClearProfileData(nativeStorageId, target);
+      }
+      if (target === 'cookies' || target === 'all') {
+        pendingNativeImportRef.current = null;
+        deferredImportToastRef.current = false;
       }
       if (effectiveEngine === 'native' && activeNativeLabel) {
         setNativeReload((n) => n + 1);
@@ -1835,6 +1862,9 @@ export function BrowserSessionView({
                 onEvent={handleNativeWebEvent}
                 onLabelReady={handleNativeLabelReady}
                 onNavSettled={(seq) => handleNativeNavSettled(activeNativeTab.id, seq)}
+                consumeInitialCookies={consumePendingNativeCookies}
+                onInitialCookiesImported={handleInitialCookiesImported}
+                onInitialCookiesError={handleInitialCookiesError}
               />
             ) : (
               <div className="wb-native" />
@@ -1960,7 +1990,11 @@ export function BrowserSessionView({
                   switching={switching}
                   onSwitchEngine={switchEngine}
                   onOpenProfiles={() => openBrowserProfileModal(hostId)}
-                  onDataCleared={() => {
+                  onDataCleared={(scope) => {
+                    if (scope === 'cookies' || scope === 'all') {
+                      pendingNativeImportRef.current = null;
+                      deferredImportToastRef.current = false;
+                    }
                     if (effectiveEngine === 'native' && activeNativeLabel) {
                       setNativeReload((n) => n + 1);
                     }

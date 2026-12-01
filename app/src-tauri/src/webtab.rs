@@ -278,6 +278,16 @@ impl NavTracker {
             return NavAction::Ignore;
         }
         if clean_url.is_none() {
+            if self.active_nav_id == Some(nav_id) {
+                return NavAction::Emit {
+                    kind: "loaded",
+                    url: None,
+                    title: None,
+                    nav_seq: None,
+                    nav_done: false,
+                    ok: Some(is_success),
+                };
+            }
             return NavAction::Ignore;
         }
         NavAction::Emit {
@@ -793,6 +803,10 @@ fn rect(b: &Bounds) -> Rect {
     }
 }
 
+fn should_reload_current_url(current_url: Option<&Url>) -> bool {
+    current_url.is_some_and(|u| matches!(u.scheme(), "http" | "https"))
+}
+
 /// Create the child webview (async: building a webview from a sync command deadlocks on Windows)
 #[tauri::command]
 pub async fn webtab_open(
@@ -802,7 +816,8 @@ pub async fn webtab_open(
     bounds: Bounds,
     profile_id: Option<String>,
     nav_seq: Option<u64>,
-) -> Result<(), String> {
+    cookies: Option<Vec<NativeCookie>>,
+) -> Result<serde_json::Value, String> {
     check_label(&label)?;
     let u = parse(&app, &url)?;
     let seq_opt = nav_seq.filter(|&s| s > 0);
@@ -812,6 +827,10 @@ pub async fn webtab_open(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     if let Some(w) = app.get_webview(&label) {
+        let (mut imported, mut skipped) = (0usize, 0usize);
+        if let Some(list) = cookies.filter(|c| !c.is_empty()) {
+            (imported, skipped) = import_cookies_into_webview(w.clone(), list).await?;
+        }
         if let Some(seq) = seq_opt {
             nav_begin_explicit(&label, seq, u.as_str());
         } else {
@@ -828,7 +847,8 @@ pub async fn webtab_open(
             }
             return Err(e.to_string());
         }
-        return w.set_bounds(rect(&bounds)).map_err(|e| e.to_string());
+        w.set_bounds(rect(&bounds)).map_err(|e| e.to_string())?;
+        return Ok(serde_json::json!({ "imported": imported, "skipped": skipped }));
     }
     let window = app.get_window("main").ok_or("找不到主窗口")?;
     let origin = app_origin(&app);
@@ -1227,6 +1247,16 @@ pub async fn webtab_open(
         Ok(Ok(Err(e))) => return Err(cleanup_open_err(e)),
         Ok(Err(_)) | Err(_) => return Err(cleanup_open_err("初始化原生网页事件超时".into())),
     }
+    let (mut imported, mut skipped) = (0usize, 0usize);
+    if let Some(list) = cookies.filter(|c| !c.is_empty()) {
+        match import_cookies_into_webview(webview.clone(), list).await {
+            Ok(counts) => {
+                imported = counts.0;
+                skipped = counts.1;
+            }
+            Err(e) => return Err(cleanup_open_err(e)),
+        }
+    }
     if let Some(seq) = seq_opt {
         nav_begin_explicit(&label, seq, u.as_str());
     } else {
@@ -1238,7 +1268,7 @@ pub async fn webtab_open(
         }
         return Err(cleanup_open_err(format!("打开网页失败: {e}")));
     }
-    Ok(())
+    Ok(serde_json::json!({ "imported": imported, "skipped": skipped }))
 }
 
 #[tauri::command]
@@ -1367,20 +1397,28 @@ pub async fn webtab_nav(
     check_label(&label)?;
     let w = app.get_webview(&label).ok_or("网页已关闭")?;
     let seq_opt = nav_seq.filter(|&s| s > 0);
-    let r = match action.as_str() {
+    match action.as_str() {
         "back" => {
             nav_clear_explicit(&label);
-            w.eval("history.back()")
+            w.eval("history.back()").map_err(|e| e.to_string())
         }
         "forward" => {
             nav_clear_explicit(&label);
-            w.eval("history.forward()")
+            w.eval("history.forward()").map_err(|e| e.to_string())
         }
         "reload" => {
             nav_clear_explicit(&label);
-            w.reload()
+            let cur = w.url().ok();
+            if should_reload_current_url(cur.as_ref()) {
+                w.reload().map_err(|e| e.to_string())
+            } else if let Some(raw) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let u = parse(&app, raw)?;
+                w.navigate(u).map_err(|e| e.to_string())
+            } else {
+                w.reload().map_err(|e| e.to_string())
+            }
         }
-        "focus" => w.set_focus(),
+        "focus" => w.set_focus().map_err(|e| e.to_string()),
         "go" => {
             let u = parse(&app, url.as_deref().unwrap_or(""))?;
             if let Some(seq) = seq_opt {
@@ -1401,9 +1439,8 @@ pub async fn webtab_nav(
             }
             Ok(())
         }
-        _ => return Err("未知操作".into()),
-    };
-    r.map_err(|e| e.to_string())
+        _ => Err("未知操作".into()),
+    }
 }
 
 #[tauri::command]
@@ -1616,14 +1653,7 @@ pub async fn webtab_cookies_set(
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub async fn webtab_cookies_import(
-    app: AppHandle,
-    label: String,
-    cookies: Vec<NativeCookie>,
-) -> Result<serde_json::Value, String> {
-    check_label(&label)?;
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+async fn import_cookies_into_webview(w: tauri::Webview, cookies: Vec<NativeCookie>) -> Result<(usize, usize), String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -1647,10 +1677,22 @@ pub async fn webtab_cookies_import(
                 Err(_) => skipped += 1,
             }
         }
-        serde_json::json!({ "imported": imported, "skipped": skipped })
+        (imported, skipped)
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn webtab_cookies_import(
+    app: AppHandle,
+    label: String,
+    cookies: Vec<NativeCookie>,
+) -> Result<serde_json::Value, String> {
+    check_label(&label)?;
+    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let (imported, skipped) = import_cookies_into_webview(w, cookies).await?;
+    Ok(serde_json::json!({ "imported": imported, "skipped": skipped }))
 }
 
 #[tauri::command]
@@ -2192,6 +2234,36 @@ mod tests {
                 nav_seq: None,
                 nav_done: false,
                 ok: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn reload_guard_and_blank_abort_settlement() {
+        assert!(!should_reload_current_url(None));
+        assert!(!should_reload_current_url(Some(&Url::parse("about:blank").unwrap())));
+        assert!(should_reload_current_url(Some(&Url::parse("http://localhost:3000/").unwrap())));
+        assert!(should_reload_current_url(Some(&Url::parse("https://app.example/dashboard").unwrap())));
+
+        let mut tracker = NavTracker::default();
+        // Initial about:blank completion before any real navigation must remain ignored
+        assert_eq!(tracker.on_navigation_completed(1, Some("about:blank"), true), NavAction::Ignore);
+
+        // Started navigation aborted before committing while Source is still about:blank must settle loading state
+        let _ = tracker.on_navigation_starting(2, "https://app.example/dashboard", false, true);
+        assert_eq!(
+            tracker.on_navigation_completed(1, Some("about:blank"), false),
+            NavAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_navigation_completed(2, Some("about:blank"), false),
+            NavAction::Emit {
+                kind: "loaded",
+                url: None,
+                title: None,
+                nav_seq: None,
+                nav_done: false,
+                ok: Some(false),
             }
         );
     }

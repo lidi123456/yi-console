@@ -19,8 +19,15 @@ mod webtab {
     pub struct NativeCookie {}
     const NO: &str = "这个平台不支持原生网页标签";
     #[tauri::command]
-    pub async fn webtab_open(label: String, url: String, bounds: Bounds, profile_id: Option<String>) -> Result<(), String> {
-        let _ = (label, url, bounds, profile_id);
+    pub async fn webtab_open(
+        label: String,
+        url: String,
+        bounds: Bounds,
+        profile_id: Option<String>,
+        nav_seq: Option<u64>,
+        cookies: Option<Vec<NativeCookie>>,
+    ) -> Result<serde_json::Value, String> {
+        let _ = (label, url, bounds, profile_id, nav_seq, cookies);
         Err(NO.into())
     }
     #[tauri::command]
@@ -29,8 +36,8 @@ mod webtab {
         Err(NO.into())
     }
     #[tauri::command]
-    pub async fn webtab_nav(label: String, action: String, url: Option<String>) -> Result<(), String> {
-        let _ = (label, action, url);
+    pub async fn webtab_nav(label: String, action: String, url: Option<String>, nav_seq: Option<u64>) -> Result<(), String> {
+        let _ = (label, action, url, nav_seq);
         Err(NO.into())
     }
     #[tauri::command]

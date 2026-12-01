@@ -69,7 +69,7 @@ export function BrowserCookieDrawer({
   switching?: boolean;
   onSwitchEngine?: (to: 'native' | 'cdp') => Promise<void>;
   onOpenProfiles?: () => void;
-  onDataCleared?: () => void;
+  onDataCleared?: (scope: 'cache' | 'cookies' | 'all') => void;
 }) {
   useLang();
   const profileId = meta?.profileId ?? '';
@@ -337,7 +337,7 @@ export function BrowserCookieDrawer({
       }
       await refresh();
       await loadSizes();
-      onDataCleared?.();
+      onDataCleared?.(target);
       toast(t('dataCleared'));
     } catch (e) {
       errorToast(e);

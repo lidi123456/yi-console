@@ -205,6 +205,9 @@ export function NativeWeb({
   onEvent,
   onLabelReady,
   onNavSettled,
+  consumeInitialCookies,
+  onInitialCookiesImported,
+  onInitialCookiesError,
 }: {
   src: string;
   /** Monotonic sequence incremented only by explicit user navigation (address bar / bookmark / new tab). */
@@ -220,6 +223,9 @@ export function NativeWeb({
   onEvent: (e: WebEvent) => void;
   onLabelReady?: (label: string) => void;
   onNavSettled?: (navSeq: number, ok: boolean) => void;
+  consumeInitialCookies?: () => BrowserCookie[] | null;
+  onInitialCookiesImported?: (res: { imported: number; skipped: number }) => void;
+  onInitialCookiesError?: (error: unknown) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const labelRef = useRef('');
@@ -229,6 +235,12 @@ export function NativeWeb({
   onReadyRef.current = onLabelReady;
   const onNavSettledRef = useRef(onNavSettled);
   onNavSettledRef.current = onNavSettled;
+  const consumeInitialCookiesRef = useRef(consumeInitialCookies);
+  consumeInitialCookiesRef.current = consumeInitialCookies;
+  const onInitialCookiesRef = useRef(onInitialCookiesImported);
+  onInitialCookiesRef.current = onInitialCookiesImported;
+  const onInitialCookiesErrorRef = useRef(onInitialCookiesError);
+  onInitialCookiesErrorRef.current = onInitialCookiesError;
   const keyRef = useRef(poolKey);
   keyRef.current = poolKey;
   const mountedRef = useRef(false);
@@ -312,20 +324,40 @@ export function NativeWeb({
       return { r, z, b: { x: r.left * z, y: r.top * z, w: r.width * z, h: r.height * z } };
     };
     const first = rect();
+    const initialCookies = consumeInitialCookiesRef.current?.() ?? null;
+    const hasInitialCookies = !!(initialCookies && initialCookies.length > 0);
+    const importInitialCookiesOnReuse = (targetLabel: string) =>
+      hasInitialCookies
+        ? nativeCookiesImport(targetLabel, initialCookies!).then(
+            (res) => {
+              onInitialCookiesRef.current?.({ imported: res?.imported ?? 0, skipped: res?.skipped ?? 0 });
+            },
+            (err) => {
+              onInitialCookiesErrorRef.current?.(err);
+            },
+          )
+        : Promise.resolve();
     if (!reused) {
       webState.beginNav(label, src, navSeq);
       webState.markLoading(label, true);
       ev.current({ kind: 'loading' });
       const openLabel = label;
-      ready.current = invoke('webtab_open', {
+      ready.current = invoke<{ imported?: number; skipped?: number }>('webtab_open', {
         label: openLabel,
         url: src,
         bounds: first?.b ?? { x: 0, y: 0, w: 1, h: 1 },
         ...(profileId ? { profileId } : {}),
         ...(typeof navSeq === 'number' && navSeq > 0 ? { navSeq } : {}),
+        ...(hasInitialCookies ? { cookies: initialCookies } : {}),
       }).then(
-        () => {
+        (res) => {
           webState.finishNav(openLabel, src, navSeq, true);
+          if (hasInitialCookies) {
+            onInitialCookiesRef.current?.({
+              imported: res?.imported ?? 0,
+              skipped: res?.skipped ?? 0,
+            });
+          }
         },
         (e) => {
           openFailed = true;
@@ -358,26 +390,30 @@ export function NativeWeb({
       const navLabel = label;
       ready.current = prevReady!.then(
         () =>
-          invoke('webtab_nav', {
-            label: navLabel,
-            action: 'go',
-            url: src,
-            ...(typeof navSeq === 'number' && navSeq > 0 ? { navSeq } : {}),
-          }).then(
-            () => {
-              webState.finishNav(navLabel, src, navSeq, true);
-            },
-            () => {
-              webState.finishNav(navLabel, src, navSeq, false);
-              webState.markLoading(navLabel, false);
-              if (!dead) {
-                if (typeof navSeq === 'number' && navSeq > 0) {
-                  onNavSettledRef.current?.(navSeq, false);
+          importInitialCookiesOnReuse(navLabel)
+            .then(() =>
+              invoke('webtab_nav', {
+                label: navLabel,
+                action: 'go',
+                url: src,
+                ...(typeof navSeq === 'number' && navSeq > 0 ? { navSeq } : {}),
+              }),
+            )
+            .then(
+              () => {
+                webState.finishNav(navLabel, src, navSeq, true);
+              },
+              () => {
+                webState.finishNav(navLabel, src, navSeq, false);
+                webState.markLoading(navLabel, false);
+                if (!dead) {
+                  if (typeof navSeq === 'number' && navSeq > 0) {
+                    onNavSettledRef.current?.(navSeq, false);
+                  }
+                  ev.current({ kind: 'loaded' });
                 }
-                ev.current({ kind: 'loaded' });
-              }
-            },
-          ),
+              },
+            ),
         (e) => {
           openFailed = true;
           webState.finishNav(navLabel, src, navSeq, false);
@@ -386,6 +422,44 @@ export function NativeWeb({
             if (typeof navSeq === 'number' && navSeq > 0) {
               onNavSettledRef.current?.(navSeq, false);
             }
+            ev.current({ kind: 'error', title: String(e?.message ?? e) });
+          }
+          throw e;
+        },
+      );
+      ready.current.catch(() => {});
+    } else if (hasInitialCookies) {
+      const reuseLabel = label;
+      const lastZoom = webState.lastZoom(reuseLabel);
+      webState.clearPendingNav(reuseLabel);
+      if (typeof navSeq === 'number' && navSeq > 0) {
+        onNavSettledRef.current?.(navSeq, true);
+      }
+      webState.markLoading(reuseLabel, true);
+      ev.current({ kind: 'loading' });
+      if (lastZoom !== undefined) {
+        ev.current({ kind: 'zoom', zoom: lastZoom });
+      }
+      ready.current = prevReady!.then(
+        () =>
+          importInitialCookiesOnReuse(reuseLabel)
+            .then(() =>
+              invoke('webtab_nav', {
+                label: reuseLabel,
+                action: 'reload',
+                ...(src ? { url: src } : {}),
+              }),
+            )
+            .catch(() => {
+              webState.markLoading(reuseLabel, false);
+              if (!dead) {
+                ev.current({ kind: 'loaded' });
+              }
+            }),
+        (e) => {
+          openFailed = true;
+          webState.markLoading(reuseLabel, false);
+          if (!dead) {
             ev.current({ kind: 'error', title: String(e?.message ?? e) });
           }
           throw e;
@@ -589,14 +663,24 @@ export function NativeWeb({
     if (reload === lastReload.current) return;
     lastReload.current = reload;
     const label = labelRef.current;
+    if (!label) return;
+    const fallbackUrl = shownSrc.current || src;
     webState.clearPendingNav(label);
     webState.markLoading(label, true);
     ev.current({ kind: 'loading' });
     void ready.current
-      ?.then(() => invoke('webtab_nav', { label, action: 'reload' }))
+      ?.then(() =>
+        invoke('webtab_nav', {
+          label,
+          action: 'reload',
+          ...(fallbackUrl ? { url: fallbackUrl } : {}),
+        }),
+      )
       .catch(() => {
         webState.markLoading(label, false);
-        ev.current({ kind: 'loaded' });
+        if (mountedRef.current && labelRef.current === label) {
+          ev.current({ kind: 'loaded' });
+        }
       });
   }, [reload]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
