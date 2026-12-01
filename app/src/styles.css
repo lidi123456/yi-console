@@ -19,6 +19,7 @@
 @import './styles/memory.css';
 @import './styles/prompt-nav.css';
 @import './styles/chat-refresh.css';
+@import './styles/math.css';
 @import './styles/review-git.css';
 @import './styles/code-nav.css';
 @import './styles/browser-session.css';

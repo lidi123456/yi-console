@@ -103,6 +103,7 @@
   "accountContextSummary": "Context summary handoff",
   "accountContextFresh": "Fresh context",
   "copyCode": "Copy code",
+  "copyFormula": "Copy formula",
   "copyTable": "Copy table",
   "expandTable": "View table fullscreen",
   "tablePreviewTitle": "Table · {{cols}} cols × {{rows}} rows",

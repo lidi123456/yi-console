@@ -32,7 +32,8 @@ export function makeSvgIcon(d: string, size = 14): SVGSVGElement {
 }
 
 export function setCopyBtnState(btn: HTMLButtonElement, copied: boolean) {
-  const idleLabel = btn.dataset.copyKind === 'table' ? t('copyTable') : t('copyCode');
+  const kind = btn.dataset.copyKind;
+  const idleLabel = kind === 'table' ? t('copyTable') : kind === 'math' ? t('copyFormula') : t('copyCode');
   const label = copied ? t('copied') : idleLabel;
   btn.classList.toggle('copied', copied);
   btn.title = label;
@@ -40,7 +41,7 @@ export function setCopyBtnState(btn: HTMLButtonElement, copied: boolean) {
   btn.replaceChildren(makeSvgIcon(copied ? CHECK_PATH : COPY_PATH));
 }
 
-export function makeCopyBtn(kind: 'code' | 'table', key: string, copied: boolean): HTMLButtonElement {
+export function makeCopyBtn(kind: 'code' | 'table' | 'math', key: string, copied: boolean): HTMLButtonElement {
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = kind === 'table' ? 'copy-float-btn table-copy-btn' : 'copy-float-btn';
@@ -66,6 +67,9 @@ function cellToMarkdown(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? '';
   if (node.nodeType !== Node.ELEMENT_NODE) return '';
   const el = node as HTMLElement;
+  if (el.dataset.mathTex != null) {
+    return el.dataset.mathDisplay === '1' ? `$$${el.dataset.mathTex}$$` : `$${el.dataset.mathTex}$`;
+  }
   const tag = el.tagName.toLowerCase();
   if (tag === 'br') return '<br>';
   if (tag === 'code') return `\`${(el.textContent ?? '').replace(/`/g, '\\`')}\``;
@@ -88,6 +92,9 @@ function cellToHtml(node: Node): string {
   if (node.nodeType === Node.TEXT_NODE) return escHtml(node.nodeValue ?? '');
   if (node.nodeType !== Node.ELEMENT_NODE) return '';
   const el = node as HTMLElement;
+  if (el.dataset.mathTex != null) {
+    return escHtml(el.dataset.mathDisplay === '1' ? `$$${el.dataset.mathTex}$$` : `$${el.dataset.mathTex}$`);
+  }
   const tag = el.tagName.toLowerCase();
   if (tag === 'svg' || el.classList.contains('md-file-icon')) return '';
   if (tag === 'br') return '<br>';
@@ -178,6 +185,9 @@ export function handleBlockActionClick(
   if (kind === 'table') {
     const table = copyBtn.closest('.md-table-wrap')?.querySelector<HTMLTableElement>('table');
     if (table) write = copyTableElement(table);
+  } else if (kind === 'math') {
+    const tex = copyBtn.closest<HTMLElement>('.md-math-wrap')?.dataset.mathTex;
+    if (tex != null) write = writeClipboard(tex);
   } else {
     const pre = copyBtn.closest('.md-code-wrap')?.querySelector('pre');
     if (pre) {
@@ -255,7 +265,7 @@ function tableMeasureKey(table: HTMLTableElement): string {
   let sig = `${cs.fontSize}|${cs.fontFamily}|${table.rows.length}`;
   for (const r of Array.from(table.rows)) {
     for (const c of Array.from(r.cells)) {
-      const icons = c.querySelectorAll('.md-file-icon, img, .md-rimg').length;
+      const icons = c.querySelectorAll('.md-file-icon, img, .md-rimg, .katex').length;
       sig += `|${(c.textContent ?? '').trim()}${icons ? `#${icons}` : ''}`;
     }
   }

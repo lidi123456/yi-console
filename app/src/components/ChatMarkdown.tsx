@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { hydrateImages, type ImgCtx } from '../chatImages';
 import { hydrateFileLinks, hydratePaths, openFileLink } from '../chatFiles';
 import { useLang } from '../i18n';
+import { getKatexSync, hydrateMath, loadKatex } from '../math';
 import { enhanceTables, fitTables, handleBlockActionClick, makeCopyBtn } from '../tableEnhance';
 import { renderDiagramMarkdown } from '../util';
 import { MermaidBlock } from './MermaidBlock';
@@ -61,7 +62,25 @@ export const ChatMarkdown = memo(function ChatMarkdown({
   const copiedUntil = useRef<Map<string, number>>(new Map());
   const timers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const [expandedTable, setExpandedTable] = useState<HTMLTableElement | null>(null);
+  const [katexTick, setKatexTick] = useState(0);
+  const needsKatexRef = useRef(false);
   const targets = useMemo(() => model.diagrams.map((_, index) => previous.current[index] ?? document.createElement('div')), [model]);
+
+  useEffect(() => {
+    if (!needsKatexRef.current) return;
+    if (getKatexSync()) {
+      setKatexTick((n) => n + 1);
+      return;
+    }
+    let active = true;
+    void loadKatex().then(
+      () => active && setKatexTick((n) => n + 1),
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [model, targets, ctx, lang, streaming, katexTick]);
 
   useLayoutEffect(() => {
     return () => {
@@ -109,8 +128,13 @@ export const ChatMarkdown = memo(function ChatMarkdown({
     hydrateImages(root, ctx);
     hydrateFileLinks(root, ctx);
     hydratePaths(root, ctx);
+    needsKatexRef.current = !hydrateMath(root, model.marker, model.maths, {
+      streaming,
+      copiedUntil: copiedUntil.current,
+      withCopy: true,
+    });
     hydrateCopyBlocks(root, copiedUntil.current);
-  }, [model, targets, ctx, lang]);
+  }, [model, targets, ctx, lang, streaming, katexTick]);
 
   return (
     <>

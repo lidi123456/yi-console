@@ -103,6 +103,7 @@
   "accountContextSummary": "上下文摘要接力",
   "accountContextFresh": "新进程启动",
   "copyCode": "复制代码",
+  "copyFormula": "复制公式",
   "copyTable": "复制表格",
   "expandTable": "全屏查看表格",
   "tablePreviewTitle": "表格 · {{cols}} 列 × {{rows}} 行",

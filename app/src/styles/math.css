@@ -1,0 +1,91 @@
+/* Mathematical typesetting (KaTeX) for chat replies and Markdown preview */
+
+.msg-assistant > .md {
+  min-width: 0;
+}
+
+.md .katex {
+  font-size: 1.08em;
+  word-break: normal;
+  overflow-wrap: normal;
+}
+
+.md-math-inline {
+  display: inline;
+  max-width: 100%;
+}
+
+.md-math-block {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.md-math-wrap {
+  position: relative;
+  display: block;
+  margin: 0.85em 0;
+  border-radius: 8px;
+  min-width: 0;
+  max-width: 100%;
+  transition: background-color 0.15s;
+}
+
+.md-math-wrap:hover,
+.md-math-wrap:focus-within {
+  background: color-mix(in srgb, var(--bg-2) 45%, transparent);
+}
+
+.md-math-scroll {
+  display: block;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 0.45em 0.6em;
+  text-align: center;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.md-math-scroll .katex-display {
+  margin: 0;
+  padding: 0.15em 0;
+}
+
+.md-math-scroll .katex {
+  font-size: 1.12em;
+}
+
+.md-math-wrap > .copy-float-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  z-index: 2;
+}
+
+.md-math-wrap:hover > .copy-float-btn,
+.md-math-wrap:focus-within > .copy-float-btn,
+.md-math-wrap > .copy-float-btn.copied {
+  opacity: 1;
+}
+
+.md-math-raw {
+  font-family: var(--mono);
+  font-size: 0.92em;
+  color: var(--text-2);
+}
+
+.md-math-err {
+  border-bottom: 1px dashed var(--err);
+  cursor: help;
+}
+
+.streaming .md > .md-math-wrap:last-child::after {
+  content: none;
+}
+
+@media (hover: none) {
+  .md-math-wrap:has(> .copy-float-btn) > .md-math-scroll {
+    padding-right: 38px;
+  }
+}

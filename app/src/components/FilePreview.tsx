@@ -1,8 +1,10 @@
 import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../i18n';
 import { resolveImageDimensions } from '../previewSupport';
-import { marked, type Token, type TokensList } from 'marked';
+import { Marked, type Token, type Tokens, type TokensList } from 'marked';
 import DOMPurify from 'dompurify';
+import { getKatexSync, hydrateMath, loadKatex } from '../math';
+import { createMathMarkdownExtensions, isClosedMathFence, type MathItem } from '../mathMarkdown';
 import { rpc } from '../transport';
 import { enhanceTables, fitTables, handleBlockActionClick } from '../tableEnhance';
 import { Icon } from './Icon';
@@ -344,21 +346,48 @@ const IMG_MIME: Record<string, string> = {
   ico: 'image/x-icon',
 };
 
-/** Render top-level blocks, inserting an empty anchor with the source line number before each: used to sync scrolling in split view and to jump to headings from the outline */
-export function renderMdLines(src: string): string {
-  const tokens = marked.lexer(src);
+/** Render top-level blocks with math placeholders and source-line anchors for split scroll sync and outline jumps */
+export function renderMdPreview(src: string): { html: string; maths: MathItem[]; marker: string } {
+  const maths: MathItem[] = [];
+  const marker = `yi-${Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join('')}`;
+  const parser = new Marked(
+    {
+      gfm: true,
+      breaks: true,
+      renderer: {
+        code(token: Tokens.Code) {
+          const lang = token.lang?.trim().split(/\s+/)[0].toLowerCase() ?? '';
+          if (lang === 'math' && isClosedMathFence(token.raw)) {
+            const tex = token.text.trim();
+            if (!tex) return false;
+            const index = maths.push({ tex, display: true, raw: token.raw.trimEnd() }) - 1;
+            return `<div class="md-math-block" data-math="${marker}" data-index="${index}"></div>\n`;
+          }
+          return false;
+        },
+      },
+    },
+    createMathMarkdownExtensions(marker, maths),
+  );
+  const tokens = parser.lexer(src);
   let line = 1;
   let html = '';
   for (const t of tokens) {
     if (t.type !== 'space') {
       const sub = [t] as Token[] as TokensList;
       sub.links = tokens.links;
-      html += `<a class="md-ln" data-line="${line}"></a>` + (marked.parser(sub) as string);
+      html += `<a class="md-ln" data-line="${line}"></a>` + (parser.parser(sub) as string);
     }
     line += (t.raw.match(/\n/g) ?? []).length;
   }
   // Don't let the browser load relative-path images; the component reads them via yi-agentd and fills them in
-  return DOMPurify.sanitize(html).replace(/<img([^>]*?) src="(?![a-zA-Z][a-zA-Z0-9+.-]*:|\/\/|#)([^"]*)"/g, '<img$1 data-src="$2"');
+  const clean = DOMPurify.sanitize(html).replace(/<img([^>]*?) src="(?![a-zA-Z][a-zA-Z0-9+.-]*:|\/\/|#)([^"]*)"/g, '<img$1 data-src="$2"');
+  return { html: clean, maths, marker };
+}
+
+/** Render top-level blocks, inserting an empty anchor with the source line number before each */
+export function renderMdLines(src: string): string {
+  return renderMdPreview(src).html;
 }
 
 const isAbs = (p: string) => /^([a-zA-Z]:)?[\\/]/.test(p);
@@ -433,14 +462,32 @@ export function MdPreview({
   const [, lang] = useLang();
   const box = useRef<HTMLDivElement>(null);
   const src = useDeferredValue(text);
-  const html = useMemo(() => renderMdLines(src), [src]);
+  const model = useMemo(() => renderMdPreview(src), [src]);
   const imgs = useRef(new Map<string, Promise<string>>());
   const anchors = useRef<Anchor[]>([]);
   const muted = useRef(false);
   const copiedUntil = useRef<Map<string, number>>(new Map());
   const timers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const [expandedTable, setExpandedTable] = useState<HTMLTableElement | null>(null);
+  const [katexTick, setKatexTick] = useState(0);
+  const needsKatexRef = useRef(false);
   const dir = path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')));
+
+  useEffect(() => {
+    if (!needsKatexRef.current) return;
+    if (getKatexSync()) {
+      setKatexTick((n) => n + 1);
+      return;
+    }
+    let active = true;
+    void loadKatex().then(
+      () => active && setKatexTick((n) => n + 1),
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [model, lang, katexTick]);
 
   useLayoutEffect(() => {
     return () => {
@@ -462,6 +509,11 @@ export function MdPreview({
   useLayoutEffect(() => {
     const el = box.current;
     if (!el) return;
+    needsKatexRef.current = !hydrateMath(el, model.marker, model.maths, {
+      streaming: false,
+      copiedUntil: copiedUntil.current,
+      withCopy: true,
+    });
     enhanceTables(el, copiedUntil.current);
     measure();
     for (const img of el.querySelectorAll<HTMLImageElement>('img[data-src]')) {
@@ -499,7 +551,7 @@ export function MdPreview({
         { once: true },
       );
     }
-  }, [html, lang]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [model, lang, katexTick]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Width changed (panel dragged, rewrapped): refit tables and re-measure anchors (coalesced during drag)
   useEffect(() => {
@@ -581,7 +633,7 @@ export function MdPreview({
 
   return (
     <>
-      <div ref={box} className="wp-md md" onScroll={onScroll} onClick={onClick} dangerouslySetInnerHTML={{ __html: html }} />
+      <div ref={box} className="wp-md md" onScroll={onScroll} onClick={onClick} dangerouslySetInnerHTML={{ __html: model.html }} />
       {expandedTable && <TableViewer table={expandedTable} onLinkClick={onLinkClick} onClose={() => setExpandedTable(null)} />}
     </>
   );

@@ -2,6 +2,7 @@ import DOMPurify from 'dompurify';
 import { Marked, marked, type MarkedExtension, type Tokens } from 'marked';
 import { formatLineRange, parseContextMessage } from './contextRefs';
 import { getT, isEn } from './i18n';
+import { createMathMarkdownExtensions, isClosedMathFence, type MathItem } from './mathMarkdown';
 import { fmtTokens } from './statsCore';
 import type { HubEvent, SessionInfo, SessionStatus, Usage } from './types';
 
@@ -176,23 +177,41 @@ export function renderMarkdown(src: string): string {
   return sanitizeChat(chatMarked.parse(src, { async: false }) as string);
 }
 
-/** Preserve code token boundaries (including fences nested in lists/quotes) during streaming. */
+/** Preserve code, diagram and math token boundaries (including fences/blocks nested in lists/quotes) during streaming. */
 export function renderDiagramMarkdown(src: string) {
   const diagrams: { source: string; closed: boolean }[] = [];
+  const maths: MathItem[] = [];
   const marker = `yi-${Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join('')}`;
-  const parser = new Marked({ ...chatOptions, renderer: {
-    ...chatOptions.renderer,
-    code(token: Tokens.Code) {
-      if (token.lang?.trim().split(/\s+/)[0].toLowerCase() !== 'mermaid') return false;
-      const lines = token.raw.trimEnd().split('\n');
-      const fence = /^ {0,3}(`{3,}|~{3,})/.exec(lines[0]);
-      const closed = !!fence && lines.length > 1 &&
-        new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \t]*$`).test(lines[lines.length - 1]);
-      const index = diagrams.push({ source: token.text, closed }) - 1;
-      return `<div data-diagram="${marker}" data-index="${index}"></div>`;
+  const parser = new Marked(
+    {
+      ...chatOptions,
+      renderer: {
+        ...chatOptions.renderer,
+        code(token: Tokens.Code) {
+          const lang = token.lang?.trim().split(/\s+/)[0].toLowerCase() ?? '';
+          if (lang === 'mermaid') {
+            const lines = token.raw.trimEnd().split('\n');
+            const fence = /^ {0,3}(`{3,}|~{3,})/.exec(lines[0]);
+            const closed =
+              !!fence &&
+              lines.length > 1 &&
+              new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}[ \t]*$`).test(lines[lines.length - 1]);
+            const index = diagrams.push({ source: token.text, closed }) - 1;
+            return `<div data-diagram="${marker}" data-index="${index}"></div>`;
+          }
+          if (lang === 'math' && isClosedMathFence(token.raw)) {
+            const tex = token.text.trim();
+            if (!tex) return false;
+            const index = maths.push({ tex, display: true, raw: token.raw.trimEnd() }) - 1;
+            return `<div class="md-math-block" data-math="${marker}" data-index="${index}"></div>\n`;
+          }
+          return false;
+        },
+      },
     },
-  }});
-  return { html: sanitizeChat(parser.parse(src, { async: false }) as string), diagrams, marker };
+    createMathMarkdownExtensions(marker, maths),
+  );
+  return { html: sanitizeChat(parser.parse(src, { async: false }) as string), diagrams, maths, marker };
 }
 
 export function basename(p: string): string {

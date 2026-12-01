@@ -1019,6 +1019,7 @@ export default interface Resources {
     "copyCode": "复制代码",
     "copyCommand": "复制命令",
     "copyFailed": "复制失败",
+    "copyFormula": "复制公式",
     "copyInput": "复制输入",
     "copyMessage": "复制消息",
     "copyOutput": "复制输出",
