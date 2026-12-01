@@ -3,5 +3,9 @@
   "moreLines": "… {{v}} more lines",
   "bothSidesAreTheSame": "Both sides are the same.",
   "moreLinesNotShown": "… {{more}} more lines not shown",
-  "dragToResizeDoubleClick": "Drag to resize, double-click to reset to half and half"
+  "dragToResizeDoubleClick": "Drag to resize, double-click to reset to half and half",
+  "overviewRuler": "Diff overview ruler",
+  "rulerChunkTitle": "#{{index}}/{{total}} · L{{lines}} ({{stats}})",
+  "rulerReviewTitle": "AI Review L{{line}}: {{title}}",
+  "rulerReviewTitleSimple": "AI Review L{{line}}"
 }

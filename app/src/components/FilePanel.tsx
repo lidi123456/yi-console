@@ -42,6 +42,7 @@ import { IS_MAC } from './EditorCodeNav';
 import { CodeNavNotice, DefinitionPicker, PeekReferences } from './CodeNavOverlays';
 import { PaneDiff } from './DiffView';
 import { MergeDiff, oneSided, type MergeDiffHandle } from './MergeDiff';
+import type { DiffRulerStats } from '../diffOverviewModel';
 import { CsvView, ImageView, MdPreview, PdfView } from './FilePreview';
 import { GrepPanel } from './GrepPanel';
 import { QuickOpen, type QuickMode } from './QuickOpen';
@@ -336,6 +337,7 @@ export function FilePanel({
   const [diffLayout, setDiffLayout] = useState<'split' | 'unified'>(() => lsGet('wp-diff-mode', 'unified'));
   const [diffCollapse, setDiffCollapse] = useState(() => lsGet('wp-diff-fold', false));
   const mergeRef = useRef<MergeDiffHandle>(null);
+  const [diffStats, setDiffStats] = useState<DiffRulerStats>({ activeIndex: -1, total: 0 });
   const codeRef = useRef<CodeEditorHandle>(null);
   const [treeLoading, setTreeLoading] = useState(false);
   const [loadingDirs, setLoadingDirs] = useState<Set<string>>(() => new Set());
@@ -3313,6 +3315,10 @@ export function FilePanel({
       ? { a: texts[0]!, b: texts[1]! }
       : { a: texts[0]!, b: file.kind === 'deleted' ? '' : hasTextBuffer(file) ? file.draft : '' };
   })();
+  const hasFullMerge = !!full;
+  useEffect(() => {
+    setDiffStats((cur) => (cur.activeIndex === -1 && cur.total === 0 ? cur : { activeIndex: -1, total: 0 }));
+  }, [file?.path, viewing, diffBaseRev, diffEndRev, compare?.path, hasFullMerge]);
   const flipCollapse = () => {
     flushActiveEditor();
     lsSet('wp-diff-fold', !diffCollapse);
@@ -3465,7 +3471,24 @@ export function FilePanel({
           onAddContext={standalone ? undefined : (snip) => pushContextRef(refPath, snip, commitHash)}
           onAddReview={standalone ? undefined : (snip, comment) => pushReviewComment(refPath, snip, comment, commitHash)}
           onCopyHunk={(content) => void copy(content, tx('diffCopied'))}
-          inlineReviews={showInlineReviews && activeReviewId ? fileIssues.map((it) => ({ id: it.id, line: it.line ?? 1 })) : undefined}
+          onChunksChange={setDiffStats}
+          onFocusReview={(id, line) => {
+            const idx = fileIssues.findIndex((it) => it.id === id);
+            if (idx >= 0) setDiffIssueCursor(idx);
+            setShowInlineReviews(true);
+            setHighlightedFindingId(id);
+            setGoto({ line, n: Date.now() });
+          }}
+          inlineReviews={
+            showInlineReviews && activeReviewId
+              ? fileIssues.map((it) => ({ id: it.id, line: it.line ?? 1, severity: it.severity, title: it.title }))
+              : undefined
+          }
+          reviewMarkers={
+            activeReviewId && fileIssues.length > 0
+              ? fileIssues.map((it) => ({ id: it.id, line: it.line ?? 1, severity: it.severity, title: it.title }))
+              : undefined
+          }
           renderInlineReview={
             showInlineReviews && activeReviewId
               ? (fid) => {
@@ -3502,6 +3525,14 @@ export function FilePanel({
   const singleFile = !!full && oneSided(full.a, full.b);
   const mergeBtns = full && !singleFile ? (
     <>
+      {diffStats.total > 0 && (
+        <span
+          className="wp-diff-cnt"
+          title={tx('diffChangeProgress', { cur: Math.max(1, diffStats.activeIndex + 1), total: diffStats.total })}
+        >
+          {`${Math.max(1, diffStats.activeIndex + 1)} / ${diffStats.total}`}
+        </span>
+      )}
       <button className="icon-btn" title={tx('previousChange')} onClick={() => mergeRef.current?.prev()}>
         <Icon name="up" size={14} />
       </button>

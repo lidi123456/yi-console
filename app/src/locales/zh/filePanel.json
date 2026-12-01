@@ -156,6 +156,7 @@
   "loadingFiles": "正在加载文件…",
   "previousChange": "上一个更改 (Shift+Alt+F5)",
   "nextChange": "下一个更改 (Alt+F5)",
+  "diffChangeProgress": "第 {{cur}} / {{total}} 处更改",
   "showUnchangedRegions": "显示未更改的区域",
   "collapseUnchangedRegions": "折叠未更改的区域",
   "saveAs": "另存为",

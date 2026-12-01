@@ -712,17 +712,111 @@
 .wp-merge {
   flex: 1;
   min-height: 0;
+  display: flex;
+  flex-direction: row;
+  position: relative;
+  isolation: isolate;
+}
+.wp-merge-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  position: relative;
 }
 .wp-merge .cm-mergeView,
 .wp-merge-unified .cm-editor {
   height: 100%;
 }
-.wp-merge {
-  position: relative;
-  isolation: isolate;
-}
 .wp-merge-host {
   height: 100%;
+}
+/* VS Code-style 14px flat dual-lane diff overview ruler on the left edge */
+.wp-diff-ruler {
+  flex: 0 0 15px;
+  width: 15px;
+  height: 100%;
+  box-sizing: border-box;
+  position: relative;
+  overflow: hidden;
+  background: var(--bg);
+  border-right: 1px solid var(--border);
+  user-select: none;
+  touch-action: none;
+  cursor: pointer;
+  z-index: 2;
+}
+.wp-diff-ruler-del {
+  position: absolute;
+  left: 0;
+  width: 7px;
+  min-height: 3px;
+  border-radius: 0;
+  background: var(--df-ruler-del);
+  pointer-events: none;
+}
+.wp-diff-ruler-add {
+  position: absolute;
+  left: 7px;
+  width: 7px;
+  min-height: 3px;
+  border-radius: 0;
+  background: var(--df-ruler-add);
+  pointer-events: none;
+}
+.wp-diff-ruler-hit {
+  position: absolute;
+  left: 0;
+  right: 0;
+  min-height: 3px;
+  z-index: 2;
+}
+.wp-diff-ruler-rev {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 2px;
+  border-radius: 0;
+  transform: translateY(-1px);
+  z-index: 3;
+}
+.wp-diff-ruler-rev.sev-high {
+  background: var(--df-ruler-rev-high);
+}
+.wp-diff-ruler-rev.sev-medium {
+  background: var(--df-ruler-rev-med);
+}
+.wp-diff-ruler-rev.sev-low {
+  background: var(--df-ruler-rev-low);
+}
+.wp-diff-ruler-viewport {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  border-radius: 0;
+  background: var(--df-ruler-view);
+  pointer-events: none;
+  z-index: 4;
+  will-change: transform;
+  transition: background-color 0.12s ease;
+}
+.wp-diff-ruler:hover .wp-diff-ruler-viewport {
+  background: var(--df-ruler-view-hover);
+}
+.wp-diff-ruler.scrubbing .wp-diff-ruler-viewport {
+  background: var(--df-ruler-view-active);
+}
+.wp-merge.has-ruler .cm-lineNumbers .cm-gutterElement {
+  padding-left: 10px;
+}
+.wp-diff-cnt {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+  white-space: nowrap;
+  padding: 0 2px;
+  user-select: none;
 }
 .wp-merge.wp-merge-split .cm-mergeView {
   overflow: hidden;

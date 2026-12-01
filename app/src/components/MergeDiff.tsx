@@ -3,8 +3,10 @@ import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { ChangeSet, Compartment, EditorState, StateEffect, StateField, Text, type Extension } from '@codemirror/state';
 import {
+  BlockType,
   crosshairCursor,
   Decoration,
+  type BlockInfo,
   type DecorationSet,
   drawSelection,
   EditorView,
@@ -23,7 +25,7 @@ import { history, historyKeymap, indentWithTab } from '@codemirror/commands';
 import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit, LanguageDescription, syntaxHighlighting } from '@codemirror/language';
 import { highlightSelectionMatches, searchPanelOpen } from '@codemirror/search';
 import { languages } from '@codemirror/language-data';
-import { Chunk, getChunks, getOriginalDoc, goToNextChunk, goToPreviousChunk, MergeView, originalDocChangeEffect, unifiedMergeView } from '@codemirror/merge';
+import { Chunk, getChunks, getOriginalDoc, MergeView, originalDocChangeEffect, unifiedMergeView } from '@codemirror/merge';
 import { getT, isEn, useLang } from '../i18n';
 import { detectEol, detectIndent } from '../textFormat';
 import {
@@ -40,6 +42,14 @@ import {
 } from './CodeEditor';
 import { editorSearchExtension, editorSearchKeymap } from './EditorSearchPanel';
 import { editorCodeNavExtension, isNavMod, type NavTrigger } from './EditorCodeNav';
+import { DiffOverviewRuler, type DiffOverviewRulerHandle } from './DiffOverviewRuler';
+import {
+  computeActiveChunkIndex,
+  shouldShowDiffMarks,
+  type DiffRulerChunk,
+  type DiffRulerReview,
+  type DiffRulerStats,
+} from '../diffOverviewModel';
 import { Icon } from './Icon';
 import type { MenuItem } from './Overlay';
 
@@ -59,6 +69,82 @@ const CTX_LINES = 3;
 export interface InlineReviewPlacement {
   id: string;
   line: number;
+  severity?: 'high' | 'medium' | 'low';
+  title?: string;
+}
+
+function textSpanOfBlock(blk: BlockInfo): { top: number; bottom: number } {
+  if (Array.isArray(blk.type)) {
+    let minTop = Infinity;
+    let maxBottom = -Infinity;
+    for (const part of blk.type) {
+      if (part.type === BlockType.Text) {
+        if (part.top < minTop) minTop = part.top;
+        if (part.bottom > maxBottom) maxBottom = part.bottom;
+      }
+    }
+    if (Number.isFinite(minTop)) return { top: minTop, bottom: maxBottom };
+  }
+  return { top: blk.top, bottom: blk.bottom };
+}
+
+function beforeWidgetSpanOfBlock(blk: BlockInfo): { top: number; bottom: number } | null {
+  if (Array.isArray(blk.type)) {
+    let minTop = Infinity;
+    let maxBottom = -Infinity;
+    for (const part of blk.type) {
+      if (part.type === BlockType.WidgetBefore) {
+        if (part.top < minTop) minTop = part.top;
+        if (part.bottom > maxBottom) maxBottom = part.bottom;
+      }
+    }
+    if (Number.isFinite(minTop)) return { top: minTop, bottom: maxBottom };
+  } else if (blk.type === BlockType.WidgetBefore) {
+    return { top: blk.top, bottom: blk.bottom };
+  }
+  return null;
+}
+
+function rulerChunksEqual(a: readonly DiffRulerChunk[], b: readonly DiffRulerChunk[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.index !== y.index ||
+      x.hasDel !== y.hasDel ||
+      x.hasAdd !== y.hasAdd ||
+      x.fromLine !== y.fromLine ||
+      x.toLine !== y.toLine ||
+      x.added !== y.added ||
+      x.deleted !== y.deleted ||
+      Math.abs(x.topRatio - y.topRatio) > 0.0005 ||
+      Math.abs(x.heightRatio - y.heightRatio) > 0.0005 ||
+      Math.abs(x.docTop - y.docTop) > 0.5 ||
+      Math.abs(x.docBottom - y.docBottom) > 0.5
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function rulerReviewsEqual(a: readonly DiffRulerReview[], b: readonly DiffRulerReview[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.line !== y.line ||
+      x.severity !== y.severity ||
+      x.title !== y.title ||
+      Math.abs(x.topRatio - y.topRatio) > 0.0005
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 class ReviewSlotWidget extends WidgetType {
@@ -517,11 +603,14 @@ export const MergeDiff = forwardRef<
     onAddReview?: (ref: DiffSnippet, comment: string) => void;
     onCopyHunk?: (content: string) => void;
     inlineReviews?: InlineReviewPlacement[];
+    reviewMarkers?: InlineReviewPlacement[];
     renderInlineReview?: (id: string) => ReactNode;
     sideAFilename?: string;
     sideBFilename?: string;
     onNav?: (t: NavTrigger) => void;
     onCursorPos?: (line: number, col: number, side: 'a' | 'b' | 'del-file') => void;
+    onChunksChange?: (stats: DiffRulerStats) => void;
+    onFocusReview?: (id: string, line: number) => void;
   }
 >(function MergeDiff(
   {
@@ -542,17 +631,20 @@ export const MergeDiff = forwardRef<
     onAddReview,
     onCopyHunk,
     inlineReviews,
+    reviewMarkers,
     renderInlineReview,
     sideAFilename,
     sideBFilename,
     onNav,
     onCursorPos,
+    onChunksChange,
+    onFocusReview,
   },
   ref,
 ) {
   const host = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
-  const nav = useRef<EditorView | null>(null);
+  const rulerRef = useRef<DiffOverviewRulerHandle>(null);
   const [, lang] = useLang();
   const mountedSlots = useRef(new Map<string, HTMLElement>());
   const slotSyncRaf = useRef<number | null>(null);
@@ -579,6 +671,25 @@ export const MergeDiff = forwardRef<
   const inlineItemsRef = useRef<InlineReviewPlacement[]>(inlineItems);
   inlineItemsRef.current = inlineItems;
 
+  const reviewMarkerItems = useMemo(() => reviewMarkers ?? inlineItems, [reviewMarkers, inlineItems]);
+  const reviewMarkerKey = useMemo(
+    () => reviewMarkerItems.map((x) => `${x.id}@${x.line}:${x.severity ?? 'medium'}:${x.title ?? ''}`).join('|'),
+    [reviewMarkerItems],
+  );
+  const reviewMarkerItemsRef = useRef<InlineReviewPlacement[]>(reviewMarkerItems);
+  reviewMarkerItemsRef.current = reviewMarkerItems;
+
+  const [rulerChunks, setRulerChunks] = useState<DiffRulerChunk[]>([]);
+  const [rulerReviews, setRulerReviews] = useState<DiffRulerReview[]>([]);
+  const [showDiffMarks, setShowDiffMarks] = useState(false);
+  const rulerChunksRef = useRef<DiffRulerChunk[]>([]);
+  const rulerReviewsRef = useRef<DiffRulerReview[]>([]);
+  const showDiffMarksRef = useRef(false);
+  const activeChunkRef = useRef(-1);
+  const lastEmittedStatsRef = useRef<DiffRulerStats | null>(null);
+  const rulerRaf = useRef(0);
+  const rulerScrollRaf = useRef(0);
+
   const allViews = (l: Live | null): EditorView[] => (!l ? [] : l.kind === 'split' ? [l.a, l.b] : [l.view]);
 
   const flush = (): string | undefined => {
@@ -598,11 +709,291 @@ export const MergeDiff = forwardRef<
     return nextVal;
   };
 
+  const emitStats = (activeIndex: number, total: number) => {
+    const prev = lastEmittedStatsRef.current;
+    if (prev && prev.activeIndex === activeIndex && prev.total === total) return;
+    lastEmittedStatsRef.current = { activeIndex, total };
+    cb.current.onChunksChange?.({ activeIndex, total });
+  };
+
+  const syncRulerScrollNow = () => {
+    const l = live.current;
+    if (!l) return;
+    const v = l.kind === 'split' ? l.b : l.view;
+    rulerRef.current?.syncScroll(v.scrollDOM.scrollTop, v.scrollDOM.scrollHeight, v.scrollDOM.clientHeight);
+    if (l.kind === 'del-file' || !showDiffMarksRef.current || !rulerChunksRef.current.length) {
+      activeChunkRef.current = -1;
+      emitStats(-1, 0);
+      return;
+    }
+    let cursorDocY: number | null = null;
+    try {
+      const head = Math.max(0, Math.min(v.state.doc.length, v.state.selection.main.head));
+      cursorDocY = v.lineBlockAt(head).top;
+    } catch {
+      cursorDocY = null;
+    }
+    const active = computeActiveChunkIndex(rulerChunksRef.current, v.scrollDOM.scrollTop, v.scrollDOM.clientHeight, cursorDocY);
+    activeChunkRef.current = active;
+    emitStats(active, rulerChunksRef.current.length);
+  };
+
+  const scheduleSyncRulerScroll = () => {
+    if (rulerScrollRaf.current) return;
+    rulerScrollRaf.current = requestAnimationFrame(() => {
+      rulerScrollRaf.current = 0;
+      syncRulerScrollNow();
+    });
+  };
+
+  const measureRuler = () => {
+    const l = live.current;
+    if (!l) {
+      if (rulerChunksRef.current.length) {
+        rulerChunksRef.current = [];
+        setRulerChunks([]);
+      }
+      if (rulerReviewsRef.current.length) {
+        rulerReviewsRef.current = [];
+        setRulerReviews([]);
+      }
+      if (showDiffMarksRef.current) {
+        showDiffMarksRef.current = false;
+        setShowDiffMarks(false);
+      }
+      activeChunkRef.current = -1;
+      emitStats(-1, 0);
+      return;
+    }
+
+    const reviewView = l.kind === 'split' ? l.b : l.view;
+    const reviewDoc = reviewView.state.doc;
+    const reviewTotalH = Math.max(1, reviewView.contentHeight);
+    const nextReviews: DiffRulerReview[] = reviewMarkerItemsRef.current.map((item) => {
+      let topRatio = 0;
+      if (reviewDoc.lines >= 1) {
+        const ln = Math.max(1, Math.min(reviewDoc.lines, Math.floor(item.line || 1)));
+        const pos = reviewDoc.line(ln).from;
+        const blk = textSpanOfBlock(reviewView.lineBlockAt(pos));
+        topRatio = Math.max(0, Math.min(1, blk.top / reviewTotalH));
+      }
+      return {
+        id: item.id,
+        line: item.line,
+        severity: item.severity ?? 'medium',
+        title: item.title,
+        topRatio,
+      };
+    });
+
+    let nextChunks: DiffRulerChunk[] = [];
+    let nextShowDiff = false;
+    if (l.kind !== 'del-file') {
+      const v = l.kind === 'split' ? l.b : l.view;
+      const docB = v.state.doc;
+      const docA = l.kind === 'split' ? l.a.state.doc : getOriginalDoc(v.state);
+      const chunks = getChunks(v.state)?.chunks ?? [];
+      const totalH = Math.max(1, v.contentHeight);
+      nextShowDiff = shouldShowDiffMarks(chunks.length, docA.length, docB.length);
+
+      nextChunks = chunks.map((ch, index) => {
+        const hasDel = ch.fromA < ch.toA;
+        const hasAdd = ch.fromB < ch.toB;
+        let deleted = 0;
+        if (hasDel) {
+          if (docA.length === 0) deleted = 1;
+          else {
+            const ds = docA.lineAt(Math.min(ch.fromA, docA.length)).number;
+            const de = docA.lineAt(Math.min(ch.endA, docA.length)).number;
+            deleted = Math.max(1, de - ds + 1);
+          }
+        }
+        let added = 0;
+        let fromLine = 1;
+        let toLine = 1;
+        if (hasAdd) {
+          if (docB.length === 0) {
+            added = 1;
+          } else {
+            const as = docB.lineAt(Math.min(ch.fromB, docB.length)).number;
+            const ae = docB.lineAt(Math.min(ch.endB, docB.length)).number;
+            added = Math.max(1, ae - as + 1);
+            fromLine = as;
+            toLine = ae;
+          }
+        } else {
+          const anchorLine = docB.length === 0 ? 1 : ch.fromB > docB.length ? docB.lines : docB.lineAt(ch.fromB).number;
+          fromLine = anchorLine;
+          toLine = anchorLine;
+        }
+
+        let docTop = 0;
+        let docBottom = 0;
+        if (l.kind === 'split') {
+          let minT = Infinity;
+          let maxB = -Infinity;
+          if (hasDel) {
+            const a0 = textSpanOfBlock(l.a.lineBlockAt(Math.min(ch.fromA, docA.length)));
+            const a1 = textSpanOfBlock(l.a.lineBlockAt(Math.min(ch.endA, docA.length)));
+            minT = Math.min(minT, a0.top);
+            maxB = Math.max(maxB, a1.bottom);
+          }
+          if (hasAdd) {
+            const b0 = textSpanOfBlock(l.b.lineBlockAt(Math.min(ch.fromB, docB.length)));
+            const b1 = textSpanOfBlock(l.b.lineBlockAt(Math.min(ch.endB, docB.length)));
+            minT = Math.min(minT, b0.top);
+            maxB = Math.max(maxB, b1.bottom);
+          }
+          if (!hasAdd && hasDel) {
+            const bAnchor = l.b.lineBlockAt(Math.min(ch.fromB, docB.length));
+            maxB = Math.max(maxB, bAnchor.top);
+          }
+          if (!Number.isFinite(minT)) {
+            const fb = textSpanOfBlock(l.b.lineBlockAt(Math.min(ch.fromB, docB.length)));
+            minT = fb.top;
+            maxB = fb.bottom;
+          }
+          docTop = minT;
+          docBottom = Math.max(minT, maxB);
+        } else {
+          const posStart = Math.min(ch.fromB, docB.length);
+          const blkStart = v.lineBlockAt(posStart);
+          const delSpan = hasDel ? beforeWidgetSpanOfBlock(blkStart) : null;
+          if (!hasAdd) {
+            if (ch.fromB > docB.length) {
+              const tStart = textSpanOfBlock(blkStart);
+              docTop = tStart.bottom;
+              docBottom = Math.max(tStart.bottom, totalH);
+            } else if (delSpan) {
+              docTop = delSpan.top;
+              docBottom = delSpan.bottom;
+            } else {
+              const tStart = textSpanOfBlock(blkStart);
+              docTop = tStart.top;
+              docBottom = tStart.top;
+            }
+          } else {
+            const posEnd = Math.min(ch.endB, docB.length);
+            const blkEnd = v.lineBlockAt(posEnd);
+            docTop = delSpan ? delSpan.top : textSpanOfBlock(blkStart).top;
+            docBottom = Math.max(docTop, textSpanOfBlock(blkEnd).bottom);
+          }
+        }
+
+        const topRatio = Math.max(0, Math.min(1, docTop / totalH));
+        const heightRatio = Math.max(0, Math.min(1 - topRatio, (docBottom - docTop) / totalH));
+        return {
+          index,
+          topRatio,
+          heightRatio,
+          hasDel,
+          hasAdd,
+          fromLine,
+          toLine,
+          added,
+          deleted,
+          docTop,
+          docBottom,
+        };
+      });
+    }
+
+    if (showDiffMarksRef.current !== nextShowDiff) {
+      showDiffMarksRef.current = nextShowDiff;
+      setShowDiffMarks(nextShowDiff);
+    }
+    if (!rulerChunksEqual(rulerChunksRef.current, nextChunks)) {
+      rulerChunksRef.current = nextChunks;
+      setRulerChunks(nextChunks);
+    }
+    if (!rulerReviewsEqual(rulerReviewsRef.current, nextReviews)) {
+      rulerReviewsRef.current = nextReviews;
+      setRulerReviews(nextReviews);
+    }
+    syncRulerScrollNow();
+  };
+
+  const scheduleMeasureRuler = () => {
+    if (rulerRaf.current) return;
+    rulerRaf.current = requestAnimationFrame(() => {
+      rulerRaf.current = 0;
+      measureRuler();
+    });
+  };
+
+  const jumpToChunk = (idx: number) => {
+    const l = live.current;
+    if (!l || l.kind === 'del-file') return;
+    const v = l.kind === 'split' ? l.b : l.view;
+    const chunks = getChunks(v.state)?.chunks ?? [];
+    if (!chunks.length) return;
+    const safeIdx = Math.max(0, Math.min(chunks.length - 1, idx));
+    const ch = chunks[safeIdx];
+    const anchor = Math.min(ch.fromB, v.state.doc.length);
+    const docA = l.kind === 'split' ? l.a.state.doc : getOriginalDoc(v.state);
+    const canEmit = shouldShowDiffMarks(chunks.length, docA.length, v.state.doc.length);
+    activeChunkRef.current = canEmit ? safeIdx : -1;
+    if (canEmit) emitStats(safeIdx, chunks.length);
+    v.dispatch({
+      selection: { anchor },
+      userEvent: 'select.byChunk',
+      effects: EditorView.scrollIntoView(anchor, { y: 'center' }),
+    });
+    v.focus();
+    scheduleSyncRulerScroll();
+  };
+
+  const stepChunk = (delta: -1 | 1): boolean => {
+    const l = live.current;
+    if (!l || l.kind === 'del-file') return false;
+    const v = l.kind === 'split' ? l.b : l.view;
+    const chunks = getChunks(v.state)?.chunks ?? [];
+    if (!chunks.length) return false;
+    let cur = activeChunkRef.current;
+    if (cur < 0 || cur >= chunks.length) {
+      let cursorDocY: number | null = null;
+      try {
+        cursorDocY = v.lineBlockAt(Math.max(0, Math.min(v.state.doc.length, v.state.selection.main.head))).top;
+      } catch {
+        cursorDocY = null;
+      }
+      cur = computeActiveChunkIndex(rulerChunksRef.current, v.scrollDOM.scrollTop, v.scrollDOM.clientHeight, cursorDocY);
+    }
+    const nextIdx =
+      chunks.length === 1
+        ? 0
+        : cur < 0
+          ? delta > 0
+            ? 0
+            : chunks.length - 1
+          : (cur + delta + chunks.length) % chunks.length;
+    jumpToChunk(nextIdx);
+    return true;
+  };
+
+  const scrubToScrollTop = (scrollTop: number) => {
+    const l = live.current;
+    if (!l) return;
+    if (l.kind === 'split') {
+      l.b.scrollDOM.scrollTop = scrollTop;
+      if (Math.abs(l.a.scrollDOM.scrollTop - l.b.scrollDOM.scrollTop) > 0.5) {
+        l.a.scrollDOM.scrollTop = l.b.scrollDOM.scrollTop;
+      }
+    } else {
+      l.view.scrollDOM.scrollTop = scrollTop;
+    }
+    syncRulerScrollNow();
+  };
+
   useImperativeHandle(
     ref,
     () => ({
-      next: () => nav.current && goToNextChunk(nav.current),
-      prev: () => nav.current && goToPreviousChunk(nav.current),
+      next: () => {
+        stepChunk(1);
+      },
+      prev: () => {
+        stepChunk(-1);
+      },
       flush,
       getValue: () => {
         const l = live.current;
@@ -612,6 +1003,7 @@ export const MergeDiff = forwardRef<
       },
       isDirty: () => dirtyRef.current && !committedRef.current.readOnly && !!committedRef.current.onChange,
     }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
@@ -670,8 +1062,8 @@ export const MergeDiff = forwardRef<
   sideAFilenameRef.current = sideAFilename ?? filename;
   const sideBFilenameRef = useRef(sideBFilename ?? filename);
   sideBFilenameRef.current = sideBFilename ?? filename;
-  const cb = useRef({ onChange, onSave, onToggleWrap, onAddContext, onAddReview, onCopyHunk, menu, onNav, onCursorPos });
-  cb.current = { onChange, onSave, onToggleWrap, onAddContext, onAddReview, onCopyHunk, menu, onNav, onCursorPos };
+  const cb = useRef({ onChange, onSave, onToggleWrap, onAddContext, onAddReview, onCopyHunk, menu, onNav, onCursorPos, onChunksChange, onFocusReview });
+  cb.current = { onChange, onSave, onToggleWrap, onAddContext, onAddReview, onCopyHunk, menu, onNav, onCursorPos, onChunksChange, onFocusReview };
 
   const applyMergeGoto = (l: Live, g: GotoTarget) => {
     if (l.kind === 'del-file') {
@@ -828,6 +1220,8 @@ export const MergeDiff = forwardRef<
     const el = host.current;
     if (emptyReadOnly || !el) return;
     let alive = true;
+    activeChunkRef.current = -1;
+    lastEmittedStatsRef.current = null;
     setHoveredHunk(null);
     setSelChip(null);
     committedRef.current = { docKey, onChange, readOnly };
@@ -856,13 +1250,48 @@ export const MergeDiff = forwardRef<
         cancelAnimationFrame(selRaf.current);
         selRaf.current = 0;
       }
+      if (rulerRaf.current) {
+        cancelAnimationFrame(rulerRaf.current);
+        rulerRaf.current = 0;
+      }
+      if (rulerScrollRaf.current) {
+        cancelAnimationFrame(rulerScrollRaf.current);
+        rulerScrollRaf.current = 0;
+      }
+      activeChunkRef.current = -1;
+      lastEmittedStatsRef.current = null;
       pendingMove.current = null;
-      nav.current = null;
       live.current = null;
       destroy();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [docKey, layout, collapse, emptyReadOnly, deletedFile]);
+
+  const showRuler = showDiffMarks || rulerReviews.length > 0;
+
+  useEffect(() => {
+    if (!showRuler) return;
+    syncRulerScrollNow();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showRuler]);
+
+  useEffect(() => {
+    if (!emptyReadOnly) return;
+    rulerChunksRef.current = [];
+    rulerReviewsRef.current = [];
+    showDiffMarksRef.current = false;
+    activeChunkRef.current = -1;
+    setRulerChunks([]);
+    setRulerReviews([]);
+    setShowDiffMarks(false);
+    emitStats(-1, 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [emptyReadOnly]);
+
+  useEffect(() => {
+    scheduleMeasureRuler();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reviewMarkerKey]);
 
   useEffect(() => {
     if (filename === builtFilenameRef.current) return;
@@ -923,6 +1352,7 @@ export const MergeDiff = forwardRef<
     } finally {
       patchingRef.current = false;
     }
+    if (aChanged || (bChanged && !ownEdit)) scheduleMeasureRuler();
   }, [a, b]);
 
   useEffect(() => {
@@ -962,8 +1392,8 @@ export const MergeDiff = forwardRef<
     const ind = detectIndent(initB || a);
 
     const commonKeys = [
-      { key: 'Alt-F5', run: goToNextChunk },
-      { key: 'Shift-Alt-F5', run: goToPreviousChunk },
+      { key: 'Alt-F5', run: () => stepChunk(1) },
+      { key: 'Shift-Alt-F5', run: () => stepChunk(-1) },
       { key: 'Mod-s', preventDefault: true, run: () => (flush(), cb.current.onSave?.(), !!cb.current.onSave) },
       { key: 'Alt-z', preventDefault: true, run: () => (cb.current.onToggleWrap?.(), !!cb.current.onToggleWrap) },
       { key: 'Mod-l', preventDefault: true, run: () => triggerSelectionAdd() },
@@ -1021,12 +1451,19 @@ export const MergeDiff = forwardRef<
             flush();
           }, 200);
         }
-        if (u.transactions.some((tr) => tr.isUserEvent('select.search'))) {
+        const isSearchSelect = u.transactions.some((tr) => tr.isUserEvent('select.search'));
+        if (isSearchSelect) {
           setSelChip(null);
-          return;
+        } else {
+          if (u.selectionSet && !u.state.selection.main.empty) activeSelSide.current = selSide;
+          if (u.selectionSet || u.docChanged || u.geometryChanged) scheduleSyncSelChip();
         }
-        if (u.selectionSet && !u.state.selection.main.empty) activeSelSide.current = selSide;
-        if (u.selectionSet || u.docChanged || u.geometryChanged) scheduleSyncSelChip();
+        const chunksChanged = getChunks(u.startState)?.chunks !== getChunks(u.state)?.chunks;
+        if (u.docChanged || chunksChanged || u.geometryChanged || u.heightChanged || u.viewportChanged) {
+          scheduleMeasureRuler();
+        } else if (u.selectionSet) {
+          scheduleSyncRulerScroll();
+        }
       }),
     ];
 
@@ -1050,16 +1487,25 @@ export const MergeDiff = forwardRef<
           effects: setInlineReviewsEffect.of({ items: inlineItemsRef.current, mount: mountSlot, unmount: unmountSlot }),
         });
       }
-      const onSc = () => scheduleSyncSelChip();
+      const onSc = () => {
+        scheduleSyncSelChip();
+        scheduleSyncRulerScroll();
+      };
       const stopObserve = observeReviewViewport(v);
+      const rulerRo = new ResizeObserver(() => scheduleMeasureRuler());
+      rulerRo.observe(v.scrollDOM);
+      rulerRo.observe(v.contentDOM);
       v.scrollDOM.addEventListener('scroll', onSc, { passive: true });
-      const delRaf = goto ? requestAnimationFrame(() => applyMergeGoto({ kind: 'del-file', view: v }, goto)) : null;
+      const delRaf = requestAnimationFrame(() => {
+        if (goto) applyMergeGoto({ kind: 'del-file', view: v }, goto);
+        measureRuler();
+      });
       return () => {
         if (changeTimer.current !== null) {
           window.clearTimeout(changeTimer.current);
           changeTimer.current = null;
         }
-        if (delRaf != null) cancelAnimationFrame(delRaf);
+        cancelAnimationFrame(delRaf);
         if (slotSyncRaf.current != null) {
           cancelAnimationFrame(slotSyncRaf.current);
           slotSyncRaf.current = null;
@@ -1069,6 +1515,7 @@ export const MergeDiff = forwardRef<
         window.removeEventListener('pointerup', onUp);
         window.removeEventListener('pointercancel', onUp);
         v.scrollDOM.removeEventListener('scroll', onSc);
+        rulerRo.disconnect();
         stopObserve();
         v.destroy();
       };
@@ -1095,9 +1542,14 @@ export const MergeDiff = forwardRef<
       }
       const unsync = syncScroll(mv.a, mv.b);
       const stopObserve = observeReviewViewport(mv.b);
+      const rulerRo = new ResizeObserver(() => scheduleMeasureRuler());
+      rulerRo.observe(mv.b.scrollDOM);
+      rulerRo.observe(mv.b.contentDOM);
+      rulerRo.observe(mv.a.contentDOM);
       const onSc = () => {
         scheduleSyncSelChip();
         setHoveredHunk(null);
+        scheduleSyncRulerScroll();
       };
       mv.a.scrollDOM.addEventListener('scroll', onSc, { passive: true });
       mv.b.scrollDOM.addEventListener('scroll', onSc, { passive: true });
@@ -1110,6 +1562,7 @@ export const MergeDiff = forwardRef<
         setSlotNodes([]);
         mv.a.scrollDOM.removeEventListener('scroll', onSc);
         mv.b.scrollDOM.removeEventListener('scroll', onSc);
+        rulerRo.disconnect();
         stopObserve();
         unsync();
         mv.destroy();
@@ -1142,9 +1595,13 @@ export const MergeDiff = forwardRef<
         });
       }
       const stopObserve = observeReviewViewport(v);
+      const rulerRo = new ResizeObserver(() => scheduleMeasureRuler());
+      rulerRo.observe(v.scrollDOM);
+      rulerRo.observe(v.contentDOM);
       const onSc = () => {
         scheduleSyncSelChip();
         setHoveredHunk(null);
+        scheduleSyncRulerScroll();
       };
       v.scrollDOM.addEventListener('scroll', onSc, { passive: true });
       destroy = () => {
@@ -1155,20 +1612,22 @@ export const MergeDiff = forwardRef<
         mountedSlots.current.clear();
         setSlotNodes([]);
         v.scrollDOM.removeEventListener('scroll', onSc);
+        rulerRo.disconnect();
         stopObserve();
         v.destroy();
       };
     }
 
     const target = views[views.length - 1];
-    nav.current = target;
     const raf = requestAnimationFrame(() => {
       if (goto && live.current) {
         applyMergeGoto(live.current, goto);
+        measureRuler();
         return;
       }
       const first = getChunks(target.state)?.chunks[0];
       if (first) target.dispatch({ effects: EditorView.scrollIntoView(Math.min(first.fromB, target.state.doc.length), { y: 'start', yMargin: 48 }) });
+      measureRuler();
     });
     return () => {
       if (changeTimer.current !== null) {
@@ -1334,142 +1793,159 @@ export const MergeDiff = forwardRef<
   const mod = typeof navigator !== 'undefined' && navigator.platform.includes('Mac') ? '⌘L' : 'Ctrl+L';
 
   return (
-    <div
-      ref={box}
-      className={`wp-merge wp-merge-${split ? 'split' : 'unified'} ${deletedFile ? 'wp-merge-all-del' : ''}`}
-      style={split ? ({ '--split': ratio } as React.CSSProperties) : undefined}
-      onPointerMove={onPointerMove}
-      onPointerLeave={() => {
-        if (moveRaf.current) {
-          cancelAnimationFrame(moveRaf.current);
-          moveRaf.current = 0;
-        }
-        pendingMove.current = null;
-        setHoveredHunk(null);
-      }}
-      onPointerDown={(e) => {
-        if (e.button === 0 && !isNavMod(e.nativeEvent) && !(e.target as Element | null)?.closest('.cm-sel-act, .cm-sel-group, .wp-comment-pop, .wp-hunk-bar, .wp-merge-sash, .ed-find, .cm-review-widget-slot')) {
-          dragging.current = true;
-          setSelChip(null);
-        }
-      }}
-      onContextMenu={onContextMenu}
-    >
-      <div className="wp-merge-host" ref={host} />
-      {renderInlineReview &&
-        slotNodes.map(([id, slotEl]) => createPortal(renderInlineReview(id), slotEl, `rev-slot-${id}`))}
-      {split && <div className="wp-merge-sash" title={t('dragToResizeDoubleClick')} onPointerDown={drag} onDoubleClick={() => setRatio(0.5)} />}
-      {hoveredHunk && !selChip && !commentDraft && (onAddContext || onAddReview || onCopyHunk) && (
-        <div className="wp-hunk-bar" style={{ top: hoveredHunk.top }} onMouseDown={(e) => e.preventDefault()}>
-          {onAddReview && (
-            <button
-              type="button"
-              className="wp-hunk-btn review"
-              title={tx('addReviewComment')}
-              onClick={() => {
-                const snip = currentHunkSnippet(hoveredHunk.index);
-                if (snip) openCommentPopover(hoveredHunk.top + 30, snip);
-              }}
-            >
-              <Icon name="comment" size={12} />
-              <span>{tx('comment')}</span>
-            </button>
-          )}
-          {onAddContext && (
-            <button
-              type="button"
-              className="wp-hunk-btn primary"
-              title={tx('addDiffHunkToChat')}
-              onClick={() => {
-                const snip = currentHunkSnippet(hoveredHunk.index);
-                if (snip) onAddContext(snip);
-              }}
-            >
-              <Icon name="chat" size={12} />
-              <span>{tx('addToChat')}</span>
-            </button>
-          )}
-          {onCopyHunk && (
-            <button
-              type="button"
-              className="wp-hunk-btn"
-              title={tx('copyDiffHunk')}
-              onClick={() => {
-                const snip = currentHunkSnippet(hoveredHunk.index);
-                if (snip) onCopyHunk(snip.content);
-              }}
-            >
-              <Icon name="copy" size={12} />
-              <span>{tx('copy')}</span>
-            </button>
-          )}
-        </div>
+    <div className={`wp-merge wp-merge-${split ? 'split' : 'unified'} ${deletedFile ? 'wp-merge-all-del' : ''} ${showRuler ? 'has-ruler' : ''}`}>
+      {showRuler && (
+        <DiffOverviewRuler
+          ref={rulerRef}
+          chunks={rulerChunks}
+          showDiffMarks={showDiffMarks}
+          reviews={rulerReviews}
+          totalChunks={rulerChunks.length}
+          onJumpChunk={jumpToChunk}
+          onJumpReview={(id, line) => {
+            if (cb.current.onFocusReview) cb.current.onFocusReview(id, line);
+            else if (live.current) applyMergeGoto(live.current, { line, n: Date.now() });
+          }}
+          onScrubScroll={scrubToScrollTop}
+        />
       )}
-      {selChip && !commentDraft && (onAddContext || onAddReview) && (
-        <div className="cm-sel-group" style={{ top: selChip.top, left: selChip.left }} onMouseDown={(e) => e.preventDefault()}>
-          {onAddReview && (
-            <button
-              type="button"
-              className="cm-sel-act review"
-              onClick={() => {
-                const got = getSelectionSnippet();
-                if (got) openCommentPopover(selChip.top + 30, got.snip);
-              }}
-            >
-              <Icon name="comment" size={12} />
-              <span>{tx('comment')}</span>
-            </button>
-          )}
-          {onAddContext && (
-            <button type="button" className="cm-sel-act" onClick={() => triggerSelectionAdd()}>
-              <Icon name="plus" size={12} />
-              <span>{tx('addToChat')}</span>
-              <kbd>{mod}</kbd>
-            </button>
-          )}
-        </div>
-      )}
-      {commentDraft && onAddReview && (
-        <div className="wp-comment-pop" style={{ top: commentDraft.top }} onKeyDown={(e) => e.stopPropagation()}>
-          <div className="wp-comment-head">
-            <span className="wp-comment-loc mono">
-              <Icon name="comment" size={12} />
-              {`${filename}:${commentDraft.snippet.fromLine === commentDraft.snippet.toLine ? commentDraft.snippet.fromLine : `${commentDraft.snippet.fromLine}-${commentDraft.snippet.toLine}`}`}
-            </span>
-            <button type="button" className="icon-btn" title={tx('close')} onClick={() => setCommentDraft(null)}>
-              <Icon name="x" size={12} />
-            </button>
-          </div>
-          <textarea
-            ref={commentRef}
-            className="wp-comment-input"
-            rows={3}
-            value={commentDraft.text}
-            placeholder={tx('reviewCommentPlaceholder')}
-            onChange={(e) => setCommentDraft((c) => c && { ...c, text: e.target.value })}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                setCommentDraft(null);
-              } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                submitComment();
-              }
-            }}
-          />
-          <div className="wp-comment-foot">
-            <span className="muted small">{tx('reviewCommentHint')}</span>
-            <div className="row">
-              <button type="button" className="btn small" onClick={() => setCommentDraft(null)}>
-                {tx('cancel')}
+      <div
+        ref={box}
+        className="wp-merge-stage"
+        style={split ? ({ '--split': ratio } as React.CSSProperties) : undefined}
+        onPointerMove={onPointerMove}
+        onPointerLeave={() => {
+          if (moveRaf.current) {
+            cancelAnimationFrame(moveRaf.current);
+            moveRaf.current = 0;
+          }
+          pendingMove.current = null;
+          setHoveredHunk(null);
+        }}
+        onPointerDown={(e) => {
+          if (e.button === 0 && !isNavMod(e.nativeEvent) && !(e.target as Element | null)?.closest('.cm-sel-act, .cm-sel-group, .wp-comment-pop, .wp-hunk-bar, .wp-merge-sash, .ed-find, .cm-review-widget-slot')) {
+            dragging.current = true;
+            setSelChip(null);
+          }
+        }}
+        onContextMenu={onContextMenu}
+      >
+        <div className="wp-merge-host" ref={host} />
+        {renderInlineReview &&
+          slotNodes.map(([id, slotEl]) => createPortal(renderInlineReview(id), slotEl, `rev-slot-${id}`))}
+        {split && <div className="wp-merge-sash" title={t('dragToResizeDoubleClick')} onPointerDown={drag} onDoubleClick={() => setRatio(0.5)} />}
+        {hoveredHunk && !selChip && !commentDraft && (onAddContext || onAddReview || onCopyHunk) && (
+          <div className="wp-hunk-bar" style={{ top: hoveredHunk.top }} onMouseDown={(e) => e.preventDefault()}>
+            {onAddReview && (
+              <button
+                type="button"
+                className="wp-hunk-btn review"
+                title={tx('addReviewComment')}
+                onClick={() => {
+                  const snip = currentHunkSnippet(hoveredHunk.index);
+                  if (snip) openCommentPopover(hoveredHunk.top + 30, snip);
+                }}
+              >
+                <Icon name="comment" size={12} />
+                <span>{tx('comment')}</span>
               </button>
-              <button type="button" className="btn small primary" disabled={!commentDraft.text.trim()} onClick={submitComment}>
-                {tx('addReviewCommentBtn')}
+            )}
+            {onAddContext && (
+              <button
+                type="button"
+                className="wp-hunk-btn primary"
+                title={tx('addDiffHunkToChat')}
+                onClick={() => {
+                  const snip = currentHunkSnippet(hoveredHunk.index);
+                  if (snip) onAddContext(snip);
+                }}
+              >
+                <Icon name="chat" size={12} />
+                <span>{tx('addToChat')}</span>
+              </button>
+            )}
+            {onCopyHunk && (
+              <button
+                type="button"
+                className="wp-hunk-btn"
+                title={tx('copyDiffHunk')}
+                onClick={() => {
+                  const snip = currentHunkSnippet(hoveredHunk.index);
+                  if (snip) onCopyHunk(snip.content);
+                }}
+              >
+                <Icon name="copy" size={12} />
+                <span>{tx('copy')}</span>
+              </button>
+            )}
+          </div>
+        )}
+        {selChip && !commentDraft && (onAddContext || onAddReview) && (
+          <div className="cm-sel-group" style={{ top: selChip.top, left: selChip.left }} onMouseDown={(e) => e.preventDefault()}>
+            {onAddReview && (
+              <button
+                type="button"
+                className="cm-sel-act review"
+                onClick={() => {
+                  const got = getSelectionSnippet();
+                  if (got) openCommentPopover(selChip.top + 30, got.snip);
+                }}
+              >
+                <Icon name="comment" size={12} />
+                <span>{tx('comment')}</span>
+              </button>
+            )}
+            {onAddContext && (
+              <button type="button" className="cm-sel-act" onClick={() => triggerSelectionAdd()}>
+                <Icon name="plus" size={12} />
+                <span>{tx('addToChat')}</span>
+                <kbd>{mod}</kbd>
+              </button>
+            )}
+          </div>
+        )}
+        {commentDraft && onAddReview && (
+          <div className="wp-comment-pop" style={{ top: commentDraft.top }} onKeyDown={(e) => e.stopPropagation()}>
+            <div className="wp-comment-head">
+              <span className="wp-comment-loc mono">
+                <Icon name="comment" size={12} />
+                {`${filename}:${commentDraft.snippet.fromLine === commentDraft.snippet.toLine ? commentDraft.snippet.fromLine : `${commentDraft.snippet.fromLine}-${commentDraft.snippet.toLine}`}`}
+              </span>
+              <button type="button" className="icon-btn" title={tx('close')} onClick={() => setCommentDraft(null)}>
+                <Icon name="x" size={12} />
               </button>
             </div>
+            <textarea
+              ref={commentRef}
+              className="wp-comment-input"
+              rows={3}
+              value={commentDraft.text}
+              placeholder={tx('reviewCommentPlaceholder')}
+              onChange={(e) => setCommentDraft((c) => c && { ...c, text: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  setCommentDraft(null);
+                } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  submitComment();
+                }
+              }}
+            />
+            <div className="wp-comment-foot">
+              <span className="muted small">{tx('reviewCommentHint')}</span>
+              <div className="row">
+                <button type="button" className="btn small" onClick={() => setCommentDraft(null)}>
+                  {tx('cancel')}
+                </button>
+                <button type="button" className="btn small primary" disabled={!commentDraft.text.trim()} onClick={submitComment}>
+                  {tx('addReviewCommentBtn')}
+                </button>
+              </div>
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 });

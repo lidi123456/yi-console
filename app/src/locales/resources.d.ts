@@ -1279,7 +1279,11 @@ export default interface Resources {
     "dragToResizeDoubleClick": "拖动调整左右宽度，双击恢复一半一半",
     "moreLines": "… 还有 {{v}} 行",
     "moreLinesNotShown": "… 还有 {{more}} 行没显示",
-    "newFile": "新文件"
+    "newFile": "新文件",
+    "overviewRuler": "差异概览标尺",
+    "rulerChunkTitle": "#{{index}}/{{total}} · L{{lines}} ({{stats}})",
+    "rulerReviewTitle": "AI 审查 L{{line}}：{{title}}",
+    "rulerReviewTitleSimple": "AI 审查 L{{line}}"
   },
   "filePanel": {
     "addDiffHunkToChat": "将这一处改动添加到对话",
@@ -1378,6 +1382,7 @@ export default interface Resources {
     "deletedBranchToast": "已删除分支 {{branch}}",
     "deletedWorktreeToast": "已删除 Worktree {{name}}",
     "deny": "拒绝",
+    "diffChangeProgress": "第 {{cur}} / {{total}} 处更改",
     "diffCopied": "已复制 diff 片段",
     "diffScopeBranch": "分支总览",
     "diffScopeBranchVs": "对比 {{base}}",

@@ -156,6 +156,7 @@
   "loadingFiles": "Loading files…",
   "previousChange": "Previous change (Shift+Alt+F5)",
   "nextChange": "Next change (Alt+F5)",
+  "diffChangeProgress": "Change {{cur}} of {{total}}",
   "showUnchangedRegions": "Show unchanged regions",
   "collapseUnchangedRegions": "Collapse unchanged regions",
   "saveAs": "Save As",
