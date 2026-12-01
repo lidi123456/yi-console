@@ -1033,8 +1033,7 @@ pub async fn dispatch(
         }
         SESSION_COMMANDS => {
             let sid = s(&p, "sessionId")?.to_string();
-            let hub2 = hub.clone();
-            let cmds = tokio::task::spawn_blocking(move || hub2.session_commands(&sid)).await??;
+            let cmds = hub.session_commands_async(&sid).await?;
             serde_json::to_value(cmds)?
         }
         SESSION_SET_MODE => {

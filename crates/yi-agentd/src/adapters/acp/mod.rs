@@ -160,6 +160,13 @@ struct State {
     muted_tools: HashSet<String>,
     /// Strictly read-only code review side chat guard
     read_only_review: bool,
+    /// Tool identity, working dir, and optional isolated config dir (for command/skill classification)
+    #[allow(dead_code)]
+    tool: Option<ToolKind>,
+    #[allow(dead_code)]
+    cwd: PathBuf,
+    #[allow(dead_code)]
+    config_dir: Option<PathBuf>,
 }
 
 impl State {
@@ -270,6 +277,9 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
             memory_enabled: spec.memory_prompt.is_some()
             || spec.mcp_servers.iter().any(|server| server["name"] == crate::mcp::MEMORY_SERVER),
             read_only_review: spec.read_only_review,
+            tool: Some(spec.tool),
+            cwd: spec.cwd.clone(),
+            config_dir: spec.data_dir.clone(),
             agy: AgyState { enabled: spec.tool == ToolKind::Antigravity, effort: spec.effort.clone().filter(|e| !e.is_empty() && spec.tool == ToolKind::Antigravity), ..Default::default() },
             cursor: CursorState { enabled: spec.tool == ToolKind::Cursor, ..Default::default() },
             qoder: QoderState { config_dir: (spec.tool == ToolKind::Qoder).then(|| qoder_tasks::config_dir(&spec.cwd, &spec.env, &spec.env_unset)), ..Default::default() },

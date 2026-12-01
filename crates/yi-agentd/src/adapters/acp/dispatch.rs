@@ -13,7 +13,7 @@ use super::cursor::{
     cursor_compact_summarized, cursor_context, publish_config,
 };
 use super::elicitation::{elicit_title, parse_elicitation, PendingElicit};
-use super::kiro::{compaction_status, kiro_lock_holder, kiro_mcp_identity};
+use super::kiro::{compaction_status, kiro_lock_holder, kiro_mcp_identity, parse_kiro_commands};
 use super::qoder::{
     qoder_context, qoder_wake_touch, seed_codebuddy_usage, seed_qoder_usage, sync_codebuddy_usage,
     sync_qoder_usage,
@@ -49,7 +49,7 @@ pub(super) fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) 
         return handle_request(st, spec, v, method, params, em);
     }
 
-    handle_notification(st, em, method, params);
+    handle_notification(st, spec, em, method, params);
     Ok(vec![])
 }
 
@@ -849,7 +849,7 @@ fn handle_request(
     Ok(out)
 }
 
-fn handle_notification(st: &mut State, em: &Emitter, method: &str, params: &Value) {
+fn handle_notification(st: &mut State, spec: &StartSpec, em: &Emitter, method: &str, params: &Value) {
     match method {
         "session/update" => {
             if agy_detached_update(st, params, agy_brain_dir) {
@@ -858,9 +858,10 @@ fn handle_notification(st: &mut State, em: &Emitter, method: &str, params: &Valu
                 }
             } else {
                 qoder_wake_touch(st, em, &params["update"]);
-                update(st, em, &params["update"]);
+                update_with(st, Some(spec.tool), &spec.cwd, spec.data_dir.as_deref(), em, &params["update"]);
             }
         }
+        "_kiro.dev/commands/available" => em.commands(parse_kiro_commands(params, &spec.cwd)),
         "_kiro.dev/compaction/status" => compaction_status(st, em, &params["status"]["type"]),
         "_kiro.dev/metadata" => {
             if let Some(p) = params["contextUsagePercentage"].as_f64() {
@@ -876,23 +877,60 @@ fn handle_notification(st: &mut State, em: &Emitter, method: &str, params: &Valu
     }
 }
 
+#[cfg(test)]
 pub(super) fn update(st: &mut State, em: &Emitter, u: &Value) {
+    let tool = st.tool;
+    let cwd = st.cwd.clone();
+    let cfg = st.config_dir.clone();
+    update_with(st, tool, &cwd, cfg.as_deref(), em, u);
+}
+
+fn update_with(
+    st: &mut State,
+    tool: Option<ToolKind>,
+    cwd: &std::path::Path,
+    config_dir: Option<&std::path::Path>,
+    em: &Emitter,
+    u: &Value,
+) {
     match u["sessionUpdate"].as_str().unwrap_or("") {
         "config_option_update" if st.cursor.parameterized => apply_config_options(st, u),
         "config_option_update" => read_thought_level(st, u),
         "available_commands_update" => {
-            let list = u["availableCommands"]
+            let mut list: Vec<SlashCommand> = u["availableCommands"]
                 .as_array()
                 .into_iter()
                 .flatten()
                 .filter_map(|c| {
+                    let meta = &c["_meta"];
+                    let raw_desc = c["description"].as_str().unwrap_or("");
+                    let mut kind = (meta["type"].as_str() == Some("skill")).then(|| "skill".to_string());
+                    let mut scope = kind.as_ref().and_then(|_| {
+                        meta["source"].as_str().map(|s| match s {
+                            "project" => "repo".to_string(),
+                            "bundled" => "system".to_string(),
+                            other => other.to_string(),
+                        })
+                    });
+                    if kind.is_none() && tool == Some(ToolKind::Cursor) {
+                        if let Some(sc) = crate::skills::cursor_skill_scope(raw_desc) {
+                            kind = Some("skill".to_string());
+                            scope = Some(sc.to_string());
+                        }
+                    }
                     Some(SlashCommand {
                         name: c["name"].as_str()?.trim_start_matches('/').to_string(),
-                        description: crate::util::truncate(c["description"].as_str().unwrap_or(""), 200),
+                        description: crate::util::truncate(raw_desc, 200),
                         hint: c["input"]["hint"].as_str().unwrap_or("").to_string(),
+                        kind,
+                        display_name: None,
+                        scope,
                     })
                 })
                 .collect();
+            if let Some(t) = tool {
+                crate::skills::classify_commands(t, &mut list, cwd, config_dir);
+            }
             em.commands(list);
         }
         "current_mode_update" if st.native_modes => {

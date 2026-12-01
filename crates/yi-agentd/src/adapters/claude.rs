@@ -165,6 +165,9 @@ fn parse_commands(r: &Value) -> Vec<SlashCommand> {
                 description: crate::util::truncate(c["description"].as_str().unwrap_or(""), 200),
                 hint: c["argumentHint"].as_str().unwrap_or("").to_string(),
                 name,
+                kind: None,
+                display_name: None,
+                scope: None,
             })
         })
         .collect()
@@ -208,6 +211,8 @@ struct State {
     rejected: Option<(Option<i64>, Option<String>)>,
     /// Strictly read-only code review side chat guard
     read_only_review: bool,
+    cwd: std::path::PathBuf,
+    config_dir: Option<std::path::PathBuf>,
 }
 
 pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<AdapterCmd>) {
@@ -221,6 +226,8 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
         let mut st = State {
             queue: std::mem::take(&mut carry_queue),
             read_only_review: spec.read_only_review,
+            cwd: spec.cwd.clone(),
+            config_dir: spec.data_dir.clone(),
             ..Default::default()
         };
         if !st.queue.is_empty() {
@@ -440,7 +447,9 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
             if rid == "init" && !st.ready {
                 st.ready = true;
                 em.models(parse_models(r));
-                em.commands(parse_commands(r));
+                let mut cmds = parse_commands(r);
+                crate::skills::classify_commands(ToolKind::Claude, &mut cmds, &st.cwd, st.config_dir.as_deref());
+                em.commands(cmds);
                 st.req_n += 1;
                 out.push(json!({"type":"control_request","request_id":format!("ctx{}", st.req_n),
                     "request":{"subtype":"get_context_usage"}}));

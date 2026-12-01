@@ -103,6 +103,18 @@ impl Engine {
         out.trim_end().to_string()
     }
 
+    fn bypass_bot_sync(tool: &str, text: &str) -> bool {
+        let trimmed = text.trim_start();
+        if tool.eq_ignore_ascii_case("codex") {
+            matches!(
+                trimmed.split_whitespace().next(),
+                Some("/compact" | "/review" | "/init")
+            )
+        } else {
+            trimmed.starts_with('/')
+        }
+    }
+
     /// Direct owner message typed in a Bot session: attach any pending `<notes>` / `<memories>` / `<sops>` /
     /// `<sops-updated>` sync blocks (without draining waking external events) so direct chat stays in sync too.
     pub(super) async fn send_owner_message(
@@ -121,7 +133,7 @@ impl Engine {
             .filter(|sr| sr.session_id == sid)
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("Bot 会话不存在或不匹配"))?;
-        let slash = text.trim_start().starts_with('/');
+        let slash = Self::bypass_bot_sync(&row.config.bot.tool, &text);
         if slash || !row.config.enabled {
             let mut msg = json!({"sessionId": sid, "text": text, "queue": queue});
             if !images.is_null() {

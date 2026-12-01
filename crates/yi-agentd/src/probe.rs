@@ -324,6 +324,101 @@ async fn codex(settings: &DaemonSettings, penv: &ProbeEnv, want_quota: bool) -> 
     Ok(out)
 }
 
+fn parse_codex_skills_rpc(v: &Value, cwd_str: &str) -> Result<Vec<adapters::codex::CodexSkill>> {
+    if let Some(e) = v.get("error") {
+        // Older Codex builds without `skills/list` return -32601; treat that as an empty skill list.
+        if e["code"].as_i64() == Some(-32601) {
+            return Ok(vec![]);
+        }
+        let msg = e["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| e.to_string());
+        bail!("Codex 读取 Skill 列表失败: {msg}");
+    }
+    Ok(adapters::codex::parse_skills(&v["result"], cwd_str))
+}
+
+/// Probe Codex skills for a specific cwd and account when a session has not launched yet.
+pub async fn codex_skills(
+    hub: &Hub,
+    cwd: &Path,
+    account_id: Option<&str>,
+) -> Result<Vec<adapters::codex::CodexSkill>> {
+    let settings = hub.settings.read().unwrap().clone();
+    let resolved = account_id
+        .and_then(|aid| hub.accounts.resolve_exact(ToolKind::Codex, aid))
+        .or_else(|| hub.accounts.resolve(ToolKind::Codex, None));
+    let penv = resolved.as_ref().map(ProbeEnv::from_resolved).unwrap_or_default();
+    let cwd_str = cwd.display().to_string();
+    let extra_roots = adapters::codex::extra_skill_roots_for_env(&penv.env);
+    let init = json!({
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "clientInfo": {
+                "name": adapters::codex::CLIENT_NAME,
+                "title": "Yi Console",
+                "version": DAEMON_VERSION
+            }
+        }
+    });
+    let mut skills_res: Option<Result<Vec<adapters::codex::CodexSkill>>> = None;
+    let mut init_err = false;
+    converse_in_env(
+        ToolKind::Codex,
+        &settings,
+        &penv,
+        &["app-server"],
+        cwd,
+        Duration::from_secs(10),
+        vec![init],
+        |v| {
+            let Some(id) = v["id"].as_u64().filter(|_| v.get("method").is_none()) else {
+                return Step::Wait;
+            };
+            match id {
+                1 => {
+                    if v.get("error").is_some() {
+                        init_err = true;
+                        return Step::Done;
+                    }
+                    let mut msgs = vec![json!({"method": "initialized"})];
+                    if extra_roots.is_empty() {
+                        msgs.push(json!({
+                            "id": 3,
+                            "method": "skills/list",
+                            "params": {"cwds": [cwd_str]}
+                        }));
+                    } else {
+                        msgs.push(json!({
+                            "id": 2,
+                            "method": "skills/extraRoots/set",
+                            "params": {"extraRoots": extra_roots}
+                        }));
+                    }
+                    Step::Send(msgs)
+                }
+                2 => Step::Send(vec![json!({
+                    "id": 3,
+                    "method": "skills/list",
+                    "params": {"cwds": [cwd_str], "forceReload": true}
+                })]),
+                3 => {
+                    skills_res = Some(parse_codex_skills_rpc(v, &cwd_str));
+                    Step::Done
+                }
+                _ => Step::Wait,
+            }
+        },
+    )
+    .await?;
+    if init_err {
+        bail!("Codex initialize 失败");
+    }
+    skills_res.unwrap_or_else(|| Err(anyhow!("Codex 未返回 Skill 列表")))
+}
+
 fn window_label(mins: u64) -> String {
     match mins {
         300 => "5 小时".into(),
@@ -1968,6 +2063,29 @@ mod tests {
         penv.env
             .insert("CURSOR_API_ENDPOINT".into(), "https://custom.cursor.example/".into());
         assert_eq!(cursor_api_endpoint(&penv), "https://custom.cursor.example");
+    }
+
+    #[test]
+    fn codex_skills_rpc_handles_result_not_found_and_errors() {
+        let ok = json!({
+            "id": 3,
+            "result": {
+                "data": [{
+                    "cwd": "/repo",
+                    "skills": [{"name": "lint", "description": "Lint code", "path": "/repo/.agents/skills/lint/SKILL.md", "scope": "repo", "enabled": true}]
+                }]
+            }
+        });
+        let parsed = parse_codex_skills_rpc(&ok, "/repo").unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "lint");
+
+        let unsupported = json!({"id": 3, "error": {"code": -32601, "message": "Method not found"}});
+        assert!(parse_codex_skills_rpc(&unsupported, "/repo").unwrap().is_empty());
+
+        let transient = json!({"id": 3, "error": {"code": -32000, "message": "temporary timeout"}});
+        let err = parse_codex_skills_rpc(&transient, "/repo").unwrap_err();
+        assert!(err.to_string().contains("temporary timeout"));
     }
 }
 

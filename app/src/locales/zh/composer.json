@@ -23,6 +23,7 @@
   "interruptCurrentTurnEsc": "中断当前回合（Esc）",
   "snippets": "提示词片段",
   "toolCommands": "工具命令",
+  "skillsGroup": "技能",
   "exceeds50mb": "{{name}} 超过 50MB，太大了",
   "isAFolderOrEmpty": "{{name}} 是文件夹或空文件，没法引用",
   "image": "（图片）",

@@ -23,6 +23,7 @@
   "interruptCurrentTurnEsc": "Interrupt current turn (Esc)",
   "snippets": "Snippets",
   "toolCommands": "Tool Commands",
+  "skillsGroup": "Skills",
   "exceeds50mb": "{{name}} exceeds 50MB",
   "isAFolderOrEmpty": "{{name}} is a folder or empty file",
   "image": "(Image)",

@@ -1609,3 +1609,110 @@ async fn existing_bot_session_syncs_sops_on_reuse_pause_resume_and_bots_send() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn bots_send_routes_codex_skills_with_sync_blocks_and_defers_non_codex_slash() {
+    let dir = std::env::temp_dir().join(format!("yi-bots-skill-route-{}", short_id("t")));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Store::open(&dir.join("bots.db")).unwrap();
+    let engine = Engine::for_tests(store);
+
+    let rpc_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let log_ref = rpc_log.clone();
+    *engine.rpc_mock.lock().unwrap() = Some(std::sync::Arc::new(move |_, method, params| {
+        log_ref.lock().unwrap().push((method.to_string(), params));
+        Ok(json!({"id": "bot-sid", "status": "idle"}))
+    }));
+
+    // 1. Codex Bot: built-in control commands bypass sync blocks, whereas /<skill> carries them cleanly
+    let mut codex_cfg: BotConfig = serde_json::from_value(json!({
+        "id": "",
+        "name": "CodexSkillBot",
+        "enabled": true,
+        "bot": {"host": "local", "tool": "codex"},
+        "sops": [{"id": "s1", "name": "Ops", "when": "alert", "how": "check", "delivery": "report"}]
+    }))
+    .unwrap();
+    codex_cfg.normalize();
+    let codex_bot = engine.save_with(codex_cfg, "create", false).await.unwrap();
+    engine
+        .store
+        .set_bot_session(&codex_bot.id, Some(&SessionRef { host: "local".into(), session_id: "codex-sid".into() }))
+        .unwrap();
+    engine.store.set_notes(&codex_bot.id, "Keep logs").unwrap();
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(codex_bot.id.clone()).or_default();
+        rt.notes_due = true;
+        rt.sops_due = true;
+    }
+
+    for ctrl in ["/compact", "/review branch main", "/init"] {
+        rpc_log.lock().unwrap().clear();
+        engine
+            .command("bots.send", json!({"botId": codex_bot.id, "sessionId": "codex-sid", "text": ctrl}))
+            .await
+            .unwrap();
+        let log = rpc_log.lock().unwrap();
+        let send = log.iter().rfind(|(m, _)| m == "session.send").unwrap();
+        assert_eq!(send.1["text"], ctrl);
+        assert!(send.1.get("origin").is_none());
+    }
+    assert!(engine.bots.lock().unwrap().get(&codex_bot.id).unwrap().notes_due);
+    assert!(engine.bots.lock().unwrap().get(&codex_bot.id).unwrap().sops_due);
+
+    rpc_log.lock().unwrap().clear();
+    engine
+        .command("bots.send", json!({"botId": codex_bot.id, "sessionId": "codex-sid", "text": "/my-skill run audit"}))
+        .await
+        .unwrap();
+    {
+        let log = rpc_log.lock().unwrap();
+        let send = log.iter().rfind(|(m, _)| m == "session.send").unwrap();
+        let txt = send.1["text"].as_str().unwrap();
+        assert_eq!(send.1["origin"], "bot-owner");
+        assert!(txt.contains("<notes>\nYour notes from before:\nKeep logs\n</notes>"));
+        assert!(txt.contains("<sops>"));
+        assert!(txt.ends_with("\n\n/my-skill run audit"));
+    }
+    assert!(!engine.bots.lock().unwrap().get(&codex_bot.id).unwrap().notes_due);
+
+    // 2. Non-Codex (Claude) Bot: both /compact and /<skill> keep leading `/` at char 0 and defer sync blocks
+    let mut claude_cfg: BotConfig = serde_json::from_value(json!({
+        "id": "",
+        "name": "ClaudeSkillBot",
+        "enabled": true,
+        "bot": {"host": "local", "tool": "claude"},
+        "sops": [{"id": "s1", "name": "Ops", "when": "alert", "how": "check", "delivery": "report"}]
+    }))
+    .unwrap();
+    claude_cfg.normalize();
+    let claude_bot = engine.save_with(claude_cfg, "create", false).await.unwrap();
+    engine
+        .store
+        .set_bot_session(&claude_bot.id, Some(&SessionRef { host: "local".into(), session_id: "claude-sid".into() }))
+        .unwrap();
+    engine.store.set_notes(&claude_bot.id, "Claude note").unwrap();
+    {
+        let mut bots = engine.bots.lock().unwrap();
+        let rt = bots.entry(claude_bot.id.clone()).or_default();
+        rt.notes_due = true;
+        rt.sops_due = true;
+    }
+
+    rpc_log.lock().unwrap().clear();
+    engine
+        .command("bots.send", json!({"botId": claude_bot.id, "sessionId": "claude-sid", "text": "/my-skill run audit"}))
+        .await
+        .unwrap();
+    {
+        let log = rpc_log.lock().unwrap();
+        let send = log.iter().rfind(|(m, _)| m == "session.send").unwrap();
+        assert_eq!(send.1["text"], "/my-skill run audit");
+        assert!(send.1.get("origin").is_none());
+    }
+    assert!(engine.bots.lock().unwrap().get(&claude_bot.id).unwrap().notes_due);
+    assert!(engine.bots.lock().unwrap().get(&claude_bot.id).unwrap().sops_due);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

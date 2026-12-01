@@ -139,7 +139,11 @@ impl Hub {
                 let handoff = self.workspace_handoff_digest(id, &note);
                 rt.turn.lock().unwrap().pending_handoff = handoff;
             }
-            rt.proc.lock().unwrap().restart_pending = false;
+            {
+                let mut proc = rt.proc.lock().unwrap();
+                proc.restart_pending = false;
+                proc.clear_commands();
+            }
             crate::statusline::invalidate_session(id);
             self.broadcast_updated(&updated);
             drop(busy_guard.take());

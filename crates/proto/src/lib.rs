@@ -714,7 +714,7 @@ pub struct UserMessageSummary {
     pub origin: Option<String>,
 }
 
-/// A slash command provided by the tool
+/// A slash command or skill provided by the tool
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SlashCommand {
@@ -724,6 +724,15 @@ pub struct SlashCommand {
     /// Argument hint
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hint: String,
+    /// Optional item kind ("skill" for tool skills; omitted for regular commands)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Optional human-readable display name for search matching (e.g. Codex interface.displayName)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    /// Optional origin scope ("repo" | "user" | "system" | "admin")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
 }
 
 /// A select parameter reported by an ACP tool. Model and permission-mode selectors are handled separately.

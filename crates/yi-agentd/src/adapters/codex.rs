@@ -5,17 +5,29 @@ use super::{AdapterCmd, JsonProc, Prompt, StartSpec};
 use crate::hub::Emitter;
 use yi_proto::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use tokio::sync::mpsc;
 
 /// Request ids we sent -> purpose
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Pending {
     Init,
+    ExtraRoots,
+    Skills,
     Thread,
     Turn,
     Models,
     Other,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CodexSkill {
+    pub name: String,
+    pub display_name: String,
+    pub description: String,
+    pub path: String,
+    pub scope: String,
 }
 
 struct PendingApproval {
@@ -39,6 +51,12 @@ struct State {
     effort: Option<String>,
     /// Models reported by model/list, used to omit unsupported thinking levels
     models: Vec<ModelOption>,
+    /// Enabled skills reported by skills/list (sorted Repo > User > System > Admin)
+    skills: Vec<CodexSkill>,
+    /// Whether the initial skills/list request has finished (result or error)
+    skills_loaded: bool,
+    /// skills/changed arrived while a skills/list request was already in flight
+    skills_dirty: bool,
     /// Permission mode switched during the session; every turn/start afterwards carries the matching approval policy and sandbox
     perm: Option<String>,
     approvals: HashMap<String, PendingApproval>,
@@ -269,7 +287,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                 for out in handle(&mut st, &spec, &v, &em) {
                     let _ = p.send(&out).await;
                 }
-                if st.thread_id.is_some() && st.turn_id.is_none() && !st.queue.is_empty() {
+                if ready_for_turn(&st) && !st.queue.is_empty() {
                     let prompt = st.queue.remove(0);
                     let m = start_turn(&mut st, &prompt);
                     let _ = p.send(&m).await;
@@ -278,18 +296,18 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
             cmd = rx.recv() => match cmd {
                 Some(AdapterCmd::Send(prompt)) => {
                     em.status(SessionStatus::Running, None);
-                    if st.thread_id.is_some() && st.turn_id.is_none() {
+                    if ready_for_turn(&st) {
                         let m = start_turn(&mut st, &prompt);
                         let _ = p.send(&m).await;
-                    } else if let (Some(tid), Some(turn)) = (st.thread_id.clone(), st.turn_id.clone().filter(|t| !t.is_empty() && !prompt.text.starts_with('/'))) {
+                    } else if let (Some(tid), Some(turn)) = (st.thread_id.clone(), st.turn_id.clone().filter(|t| !t.is_empty() && !is_slash_command(&prompt.text))) {
                         // Turn in progress: use turn/steer to insert the message into the current turn
                         let m = st.req(Pending::Other, "turn/steer", json!({"threadId":tid,"expectedTurnId":turn,
-                            "input":input_items(&prompt)}));
+                            "input":input_items(&st, &prompt)}));
                         st.steers.insert(st.next_id, prompt);
                         let _ = p.send(&m).await;
                     } else {
                         let needs_thread = st.thread_id.is_none()
-                            && !st.pending.values().any(|k| matches!(k, Pending::Init | Pending::Thread))
+                            && !st.pending.values().any(|k| matches!(k, Pending::Init | Pending::ExtraRoots | Pending::Thread))
                             && st.thread_params.is_object();
                         st.queue.push(prompt);
                         if needs_thread {
@@ -353,14 +371,286 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     em.exited(msg);
 }
 
-fn input_items(p: &Prompt) -> Vec<Value> {
+fn ready_for_turn(st: &State) -> bool {
+    st.thread_id.is_some()
+        && st.turn_id.is_none()
+        && (st.skills_loaded
+            || !st
+                .pending
+                .values()
+                .any(|k| matches!(k, Pending::ExtraRoots | Pending::Skills)))
+}
+
+/// Only the three explicit TUI-compatible `/` commands act as slash commands for Codex;
+/// `/<skill-name>` prompts run as normal chat turns with `$<skill-name>` + `UserInput::Skill`.
+pub fn is_slash_command(text: &str) -> bool {
+    matches!(
+        text.trim_start().split_whitespace().next(),
+        Some("/compact" | "/review" | "/init")
+    )
+}
+
+fn norm_dir_cmp(p: &Path) -> String {
+    let resolved = std::fs::canonicalize(p).unwrap_or_else(|_| {
+        p.parent()
+            .and_then(|par| {
+                std::fs::canonicalize(par)
+                    .ok()
+                    .map(|c| c.join(p.file_name().unwrap_or_default()))
+            })
+            .unwrap_or_else(|| p.to_path_buf())
+    });
+    norm_cwd_cmp(&resolved.to_string_lossy())
+}
+
+fn norm_cwd_cmp(p: &str) -> String {
+    let stripped = p
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .unwrap_or_else(|| p.strip_prefix(r"\\?\").unwrap_or(p).to_string());
+    let mut norm = stripped.replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') {
+        norm.pop();
+    }
+    if cfg!(windows) || (norm.len() >= 2 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':') {
+        norm.to_ascii_lowercase()
+    } else {
+        norm
+    }
+}
+
+pub(crate) fn extra_skill_roots_for_env(env: &BTreeMap<String, String>) -> Vec<String> {
+    extra_skill_roots_with_home(env, &crate::paths::home())
+}
+
+fn extra_skill_roots_with_home(env: &BTreeMap<String, String>, host_home: &Path) -> Vec<String> {
+    let Some(codex_home) = env.get("CODEX_HOME").filter(|s| !s.trim().is_empty()) else {
+        return vec![];
+    };
+    let host_skills = host_home.join(".codex").join("skills");
+    if !host_skills.is_dir() {
+        return vec![];
+    }
+    if norm_dir_cmp(&Path::new(codex_home).join("skills")) == norm_dir_cmp(&host_skills) {
+        return vec![];
+    }
+    vec![host_skills.display().to_string()]
+}
+
+fn skill_scope_rank(scope: &str) -> u8 {
+    match scope {
+        "repo" => 0,
+        "user" => 1,
+        "system" => 2,
+        "admin" => 3,
+        _ => 4,
+    }
+}
+
+pub(crate) fn parse_skills(r: &Value, cwd: &str) -> Vec<CodexSkill> {
+    let Some(entries) = r["data"].as_array() else {
+        return vec![];
+    };
+    let target = norm_cwd_cmp(cwd);
+    let entry = entries
+        .iter()
+        .find(|e| e["cwd"].as_str().is_some_and(|c| norm_cwd_cmp(c) == target))
+        .or_else(|| entries.first());
+    let Some(entry) = entry else {
+        return vec![];
+    };
+    let mut skills: Vec<CodexSkill> = entry["skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["enabled"].as_bool().unwrap_or(true))
+        .filter_map(|s| {
+            let name = s["name"].as_str()?.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let raw_desc = s["interface"]["shortDescription"]
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    s["shortDescription"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                })
+                .or_else(|| {
+                    s["description"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                })
+                .unwrap_or("");
+            Some(CodexSkill {
+                name: name.to_string(),
+                display_name: s["interface"]["displayName"]
+                    .as_str()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .to_string(),
+                description: crate::util::truncate(raw_desc, 200),
+                path: s["path"].as_str().unwrap_or("").trim().to_string(),
+                scope: s["scope"].as_str().unwrap_or("").trim().to_string(),
+            })
+        })
+        .collect();
+    skills.sort_by(|a, b| {
+        (
+            skill_scope_rank(&a.scope),
+            a.name.to_ascii_lowercase(),
+            &a.path,
+        )
+            .cmp(&(
+                skill_scope_rank(&b.scope),
+                b.name.to_ascii_lowercase(),
+                &b.path,
+            ))
+    });
+    let mut seen = HashSet::new();
+    skills.retain(|s| seen.insert(s.name.clone()));
+    skills
+}
+
+pub(crate) fn merge_commands(skills: &[CodexSkill]) -> Vec<SlashCommand> {
+    let mut list = slash_commands();
+    let mut seen: HashSet<String> = list.iter().map(|c| c.name.clone()).collect();
+    for s in skills {
+        if !seen.insert(s.name.clone()) {
+            continue;
+        }
+        list.push(SlashCommand {
+            name: s.name.clone(),
+            description: s.description.clone(),
+            hint: String::new(),
+            kind: Some("skill".into()),
+            display_name: (!s.display_name.is_empty()).then(|| s.display_name.clone()),
+            scope: (!s.scope.is_empty()).then(|| s.scope.clone()),
+        });
+    }
+    list
+}
+
+fn emit_commands(st: &State, em: &Emitter) {
+    em.commands(merge_commands(&st.skills));
+}
+
+fn match_prefix_block_end(trimmed: &str) -> Option<usize> {
+    const PREFIX_TAGS: &[&str] = &[
+        "yi-account-handoff",
+        "yi-workspace-handoff",
+        "yi-side-context",
+        "notes",
+        "memories",
+        "sops",
+        "sops-updated",
+    ];
+    let inner = trimmed.strip_prefix('<')?;
+    let tag = PREFIX_TAGS.iter().copied().find(|t| {
+        inner
+            .strip_prefix(t)
+            .is_some_and(|after| after.starts_with('>') || after.starts_with(char::is_whitespace))
+    })?;
+    let close = format!("</{tag}>");
+    trimmed.find(&close).map(|end| end + close.len())
+}
+
+fn handoff_body_start(text: &str) -> usize {
+    let mut pos = 0;
+    loop {
+        let rest = &text[pos..];
+        let ws = rest.len() - rest.trim_start().len();
+        let trimmed = &rest[ws..];
+        let Some(end) = match_prefix_block_end(trimmed) else {
+            break;
+        };
+        pos += ws + end;
+    }
+    let rest = &text[pos..];
+    pos + (rest.len() - rest.trim_start().len())
+}
+
+fn is_skill_mention_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':')
+}
+
+fn prepare_skill_inputs(text: &str, skills: &[CodexSkill]) -> (String, Vec<Value>) {
+    let mut rewritten = text.to_string();
+    let mut selected = Vec::new();
+    let mut seen_paths = HashSet::new();
+    let body_start = handoff_body_start(&rewritten);
+    if body_start >= rewritten.len() || skills.is_empty() {
+        return (rewritten, selected);
+    }
+
+    let body = &rewritten[body_start..];
+    if body.starts_with('/') {
+        let first_tok = body.split_whitespace().next().unwrap_or("");
+        let cmd = &first_tok[1..];
+        if !matches!(cmd, "compact" | "review" | "init") {
+            if let Some(skill) = skills.iter().find(|s| s.name == cmd) {
+                rewritten.replace_range(body_start..body_start + 1, "$");
+                if !skill.path.is_empty() && seen_paths.insert(skill.path.clone()) {
+                    selected.push(json!({"type":"skill","name":skill.name,"path":skill.path}));
+                }
+            }
+        }
+    }
+
+    let scan = &rewritten[body_start..];
+    let mut idx = 0;
+    while idx < scan.len() {
+        let Some(rel) = scan[idx..].find('$') else {
+            break;
+        };
+        let dollar_idx = idx + rel;
+        let preceded_by_ident = scan[..dollar_idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+        let after = &scan[dollar_idx + 1..];
+        let token_len = after
+            .char_indices()
+            .take_while(|(_, c)| is_skill_mention_char(*c))
+            .last()
+            .map(|(i, c)| i + c.len_utf8())
+            .unwrap_or(0);
+        if !preceded_by_ident && token_len > 0 {
+            let token = &after[..token_len];
+            let matched = skills.iter().find(|s| s.name == token).or_else(|| {
+                let trimmed = token.trim_end_matches(['.', ':']);
+                (!trimmed.is_empty() && trimmed != token)
+                    .then(|| skills.iter().find(|s| s.name == trimmed))
+                    .flatten()
+            });
+            if let Some(skill) = matched {
+                if !skill.path.is_empty() && seen_paths.insert(skill.path.clone()) {
+                    selected.push(json!({"type":"skill","name":skill.name,"path":skill.path}));
+                }
+            }
+            idx = dollar_idx + 1 + token_len;
+        } else {
+            idx = dollar_idx + 1;
+        }
+    }
+
+    (rewritten, selected)
+}
+
+fn input_items(st: &State, p: &Prompt) -> Vec<Value> {
     let mut items = vec![];
-    if !p.text.trim().is_empty() {
-        items.push(json!({"type":"text","text":p.text,"text_elements":[]}));
+    let (rewritten, skill_items) = prepare_skill_inputs(&p.text, &st.skills);
+    if !rewritten.trim().is_empty() {
+        items.push(json!({"type":"text","text":rewritten,"text_elements":[]}));
     }
     for i in &p.images {
         items.push(json!({"type":"localImage","path":i.path.display().to_string()}));
     }
+    items.extend(skill_items);
     items
 }
 
@@ -370,6 +660,9 @@ pub fn slash_commands() -> Vec<SlashCommand> {
         name: name.into(),
         description: description.into(),
         hint: hint.into(),
+        kind: None,
+        display_name: None,
+        scope: None,
     };
     vec![
         c("review", "代码审查：默认审查未提交的改动", "[branch <分支> | commit <sha> | 审查要求]"),
@@ -429,7 +722,7 @@ fn drop_unsupported_effort(st: &mut State, fallback_model: Option<&str>) {
 }
 
 fn start_turn_with(st: &mut State, tid: String, prompt: &Prompt) -> Value {
-    let mut params = json!({"threadId":tid,"input":input_items(prompt)});
+    let mut params = json!({"threadId":tid,"input":input_items(st, prompt)});
     if let Some(m) = &st.model {
         params["model"] = json!(m);
     }
@@ -565,6 +858,35 @@ fn is_provider_mismatch(err: &Value, msg: &str) -> bool {
         || (msg.contains("This chat uses ") && msg.contains("current provider is"))
 }
 
+fn build_thread_request(st: &mut State, spec: &StartSpec) -> Value {
+    let mut params = st.thread_params.clone();
+    if let Some(tid) = &spec.resume {
+        params["threadId"] = json!(tid);
+        if spec.fork_session {
+            st.forked = true;
+            st.replaying = false;
+            st.req(Pending::Thread, "thread/fork", params)
+        } else {
+            st.resumed = true;
+            st.replaying = spec.replay;
+            st.req(Pending::Thread, "thread/resume", params)
+        }
+    } else {
+        st.req(Pending::Thread, "thread/start", params)
+    }
+}
+
+fn finish_extra_roots(st: &mut State, spec: &StartSpec) -> Vec<Value> {
+    vec![
+        st.req(
+            Pending::Skills,
+            "skills/list",
+            json!({"cwds":[spec.cwd.display().to_string()],"forceReload":true}),
+        ),
+        build_thread_request(st, spec),
+    ]
+}
+
 fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Value> {
     let mut out = vec![];
     // 1) Responses to our requests
@@ -579,6 +901,19 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
         if let Some(err) = v.get("error") {
             // Older versions lack model/list; don't show that as an error
             if kind == Pending::Models {
+                return out;
+            }
+            if kind == Pending::ExtraRoots {
+                out.extend(finish_extra_roots(st, spec));
+                return out;
+            }
+            if kind == Pending::Skills {
+                let first_load = !std::mem::replace(&mut st.skills_loaded, true);
+                st.skills_dirty = false;
+                emit_commands(st, em);
+                if first_load && st.thread_id.is_some() && st.turn_id.is_none() && st.queue.is_empty() {
+                    em.status(SessionStatus::Idle, None);
+                }
                 return out;
             }
             let msg = err["message"].as_str().unwrap_or("codex 返回错误").to_string();
@@ -667,22 +1002,41 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 if mode == "auto" {
                     params["approvalsReviewer"] = json!("auto_review");
                 }
-                st.thread_params = params.clone();
-                let msg = if let Some(tid) = &spec.resume {
-                    params["threadId"] = json!(tid);
-                    if spec.fork_session {
-                        st.forked = true;
-                        st.replaying = false;
-                        st.req(Pending::Thread, "thread/fork", params)
-                    } else {
-                        st.resumed = true;
-                        st.replaying = spec.replay;
-                        st.req(Pending::Thread, "thread/resume", params)
-                    }
+                st.thread_params = params;
+                let extra_roots = extra_skill_roots_for_env(&spec.env);
+                if extra_roots.is_empty() {
+                    out.push(st.req(
+                        Pending::Skills,
+                        "skills/list",
+                        json!({"cwds":[spec.cwd.display().to_string()]}),
+                    ));
+                    out.push(build_thread_request(st, spec));
                 } else {
-                    st.req(Pending::Thread, "thread/start", params)
-                };
-                out.push(msg);
+                    // Register host ~/.codex/skills before thread/start and skills/list so isolated CODEX_HOME sees them
+                    out.push(st.req(
+                        Pending::ExtraRoots,
+                        "skills/extraRoots/set",
+                        json!({"extraRoots": extra_roots}),
+                    ));
+                }
+            }
+            Pending::ExtraRoots => {
+                out.extend(finish_extra_roots(st, spec));
+            }
+            Pending::Skills => {
+                st.skills = parse_skills(&v["result"], &spec.cwd.display().to_string());
+                let first_load = !std::mem::replace(&mut st.skills_loaded, true);
+                emit_commands(st, em);
+                if std::mem::take(&mut st.skills_dirty) {
+                    out.push(st.req(
+                        Pending::Skills,
+                        "skills/list",
+                        json!({"cwds":[spec.cwd.display().to_string()],"forceReload":true}),
+                    ));
+                }
+                if first_load && st.thread_id.is_some() && st.turn_id.is_none() && st.queue.is_empty() {
+                    em.status(SessionStatus::Idle, None);
+                }
             }
             Pending::Thread => {
                 let th = &v["result"]["thread"];
@@ -690,7 +1044,6 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     st.thread_id = Some(tid.to_string());
                     em.external_id(tid);
                 }
-                em.commands(slash_commands());
                 if let Some(m) = v["result"]["model"].as_str() {
                     em.model(m);
                 }
@@ -718,8 +1071,16 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     }
                 }
                 st.replaying = false;
-                if st.queue.is_empty() {
-                    em.status(SessionStatus::Idle, None);
+                let skills_ready = st.skills_loaded
+                    || !st
+                        .pending
+                        .values()
+                        .any(|k| matches!(k, Pending::ExtraRoots | Pending::Skills));
+                if skills_ready {
+                    emit_commands(st, em);
+                    if st.queue.is_empty() {
+                        em.status(SessionStatus::Idle, None);
+                    }
                 }
             }
             Pending::Turn => {
@@ -1024,6 +1385,19 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
         "thread/name/updated" => {
             if let Some(n) = params["name"].as_str().or(params["threadName"].as_str()) {
                 em.title_if_empty(n);
+            }
+        }
+        "skills/changed" => {
+            if st.pending.values().any(|k| matches!(k, Pending::ExtraRoots)) {
+                // Pending::ExtraRoots already follows up with skills/list forceReload: true
+            } else if st.pending.values().any(|k| matches!(k, Pending::Skills)) {
+                st.skills_dirty = true;
+            } else {
+                out.push(st.req(
+                    Pending::Skills,
+                    "skills/list",
+                    json!({"cwds":[spec.cwd.display().to_string()],"forceReload":true}),
+                ));
             }
         }
         _ => {}
@@ -1787,9 +2161,10 @@ mod tests {
         let init = st.req(Pending::Init, "initialize", json!({}));
         let init_resp = json!({"id": init["id"], "result": {}});
         let init_out = handle(&mut st, &sp, &init_resp, &em);
-        assert_eq!(init_out.len(), 3);
-        let resume_id = init_out[2]["id"].as_u64().unwrap();
-        assert_eq!(init_out[2]["method"], "thread/resume");
+        assert_eq!(init_out.len(), 4);
+        assert_eq!(init_out[2]["method"], "skills/list");
+        let resume_id = init_out[3]["id"].as_u64().unwrap();
+        assert_eq!(init_out[3]["method"], "thread/resume");
 
         let mismatch = json!({
             "id": resume_id,
@@ -1833,10 +2208,11 @@ mod tests {
 
         let init = st.req(Pending::Init, "initialize", json!({}));
         let init_out = handle(&mut st, &sp, &json!({"id": init["id"], "result": {}}), &em);
-        assert_eq!(init_out.len(), 3);
-        let fork_id = init_out[2]["id"].as_u64().unwrap();
-        assert_eq!(init_out[2]["method"], "thread/fork");
-        assert_eq!(init_out[2]["params"]["threadId"], "parent-thread-1");
+        assert_eq!(init_out.len(), 4);
+        assert_eq!(init_out[2]["method"], "skills/list");
+        let fork_id = init_out[3]["id"].as_u64().unwrap();
+        assert_eq!(init_out[3]["method"], "thread/fork");
+        assert_eq!(init_out[3]["params"]["threadId"], "parent-thread-1");
         assert!(st.forked);
 
         let unsupported = json!({
@@ -1870,9 +2246,9 @@ mod tests {
         };
         let init = st.req(Pending::Init, "initialize", json!({}));
         let out = handle(&mut st, &sp, &json!({"id": init["id"], "result": {}}), &em);
-        assert_eq!(out[2]["method"], "thread/start");
-        assert_eq!(out[2]["params"]["approvalPolicy"], "never");
-        assert_eq!(out[2]["params"]["sandbox"], "danger-full-access");
+        assert_eq!(out[3]["method"], "thread/start");
+        assert_eq!(out[3]["params"]["approvalPolicy"], "never");
+        assert_eq!(out[3]["params"]["sandbox"], "danger-full-access");
     }
 
     #[test]
@@ -2109,5 +2485,251 @@ mod tests {
         handle(&mut st2, &sp, &note("thread/tokenUsage/updated", "res-1", resumed_turn), &em2);
         let u2 = hub2.info("s").unwrap().usage;
         assert_eq!((u2.input_tokens, u2.cache_read_tokens, u2.output_tokens), (100, 50, 25));
+    }
+
+    #[test]
+    fn parse_skills_filters_sorts_dedupes_and_merges_commands() {
+        assert_eq!(norm_cwd_cmp(r"D:\Repo\"), "d:/repo");
+        assert_eq!(norm_cwd_cmp(r"\\?\D:\Repo\"), "d:/repo");
+        assert_eq!(norm_cwd_cmp("/"), "/");
+        #[cfg(not(windows))]
+        assert_ne!(norm_cwd_cmp("/Tmp/Repo"), norm_cwd_cmp("/tmp/repo"));
+
+        let resp = json!({
+            "data": [
+                {"cwd": "/other", "skills": [{"name": "wrong-cwd", "description": "no", "path": "/other/SKILL.md", "scope": "repo", "enabled": true}]},
+                {
+                    "cwd": r"D:\Repo\",
+                    "skills": [
+                        {"name": "disabled-skill", "description": "skip", "path": "/x/SKILL.md", "scope": "repo", "enabled": false},
+                        {"name": "imagegen", "description": "long fallback", "interface": {"displayName": "Image Gen", "shortDescription": "Generate images"}, "path": "/sys/imagegen/SKILL.md", "scope": "system", "enabled": true},
+                        {"name": "shared-skill", "description": "user version", "path": "/user/shared/SKILL.md", "scope": "user", "enabled": true},
+                        {"name": "shared-skill", "shortDescription": "repo short desc", "description": "repo full", "path": "/repo/shared/SKILL.md", "scope": "repo", "enabled": true},
+                        {"name": "admin-tool", "shortDescription": "", "description": "fallback body", "path": "/admin/SKILL.md", "scope": "admin", "enabled": true},
+                        {"name": "init", "description": "collides with built-in /init", "path": "/user/init/SKILL.md", "scope": "user", "enabled": true}
+                    ]
+                }
+            ]
+        });
+        let skills = parse_skills(&resp, "d:/repo");
+        let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["shared-skill", "init", "imagegen", "admin-tool"]);
+        assert_eq!(skills[0].scope, "repo");
+        assert_eq!(skills[0].description, "repo short desc");
+        assert_eq!(skills[0].path, "/repo/shared/SKILL.md");
+        assert_eq!(skills[2].display_name, "Image Gen");
+        assert_eq!(skills[2].description, "Generate images");
+        assert_eq!(skills[3].description, "fallback body");
+
+        let merged = merge_commands(&skills);
+        assert_eq!(merged[0].name, "review");
+        assert_eq!(merged[0].kind, None);
+        assert_eq!(merged[1].name, "init");
+        assert_eq!(merged[2].name, "compact");
+        // Skill named "init" is deduplicated against built-in /init
+        assert_eq!(merged.iter().filter(|c| c.name == "init").count(), 1);
+        assert_eq!(merged[3].name, "shared-skill");
+        assert_eq!(merged[3].kind.as_deref(), Some("skill"));
+        assert_eq!(merged[3].scope.as_deref(), Some("repo"));
+        assert_eq!(merged[4].name, "imagegen");
+        assert_eq!(merged[4].display_name.as_deref(), Some("Image Gen"));
+    }
+
+    #[test]
+    fn skills_init_order_and_changed_refresh() {
+        // Case A: skills/list finishes before thread/start
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let mut st = State::default();
+        let init = st.req(Pending::Init, "initialize", json!({}));
+        let out = handle(&mut st, &sp, &json!({"id": init["id"], "result": {}}), &em);
+        let skills_id = out[2]["id"].as_u64().unwrap();
+        let thread_id = out[3]["id"].as_u64().unwrap();
+        assert!(!ready_for_turn(&st));
+
+        let skill_payload = json!({
+            "id": skills_id,
+            "result": {"data": [{"cwd": "/tmp", "skills": [{"name": "my-skill", "description": "Mine", "path": "/u/my-skill/SKILL.md", "scope": "user", "enabled": true}]}]}
+        });
+        assert!(handle(&mut st, &sp, &skill_payload, &em).is_empty());
+        assert!(st.skills_loaded);
+        assert!(!ready_for_turn(&st)); // thread_id still None
+
+        handle(&mut st, &sp, &json!({"id": thread_id, "result": {"thread": {"id": "thr-a"}}}), &em);
+        assert!(ready_for_turn(&st));
+        assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
+        assert!(hub.session_commands("s").unwrap().iter().any(|c| c.name == "my-skill" && c.kind.as_deref() == Some("skill")));
+
+        // Case B: thread/start finishes before skills/list -> Idle & commands wait for skills/list
+        let (hub2, em2, _rx2) = crate::hub::test_emitter();
+        let mut st2 = State::default();
+        let init2 = st2.req(Pending::Init, "initialize", json!({}));
+        let out2 = handle(&mut st2, &sp, &json!({"id": init2["id"], "result": {}}), &em2);
+        let skills2_id = out2[2]["id"].as_u64().unwrap();
+        let thread2_id = out2[3]["id"].as_u64().unwrap();
+
+        handle(&mut st2, &sp, &json!({"id": thread2_id, "result": {"thread": {"id": "thr-b"}}}), &em2);
+        assert!(!ready_for_turn(&st2));
+        assert_eq!(hub2.info("s").unwrap().status, SessionStatus::Running);
+
+        handle(&mut st2, &sp, &json!({
+            "id": skills2_id,
+            "result": {"data": [{"cwd": "/tmp", "skills": [{"name": "late-skill", "description": "Late", "path": "/u/late/SKILL.md", "scope": "user", "enabled": true}]}]}
+        }), &em2);
+        assert!(ready_for_turn(&st2));
+        assert_eq!(hub2.info("s").unwrap().status, SessionStatus::Idle);
+        assert!(hub2.session_commands("s").unwrap().iter().any(|c| c.name == "late-skill"));
+
+        // skills/changed refreshes with forceReload: true and coalesces concurrent changes without emitting extra Status::Idle
+        let status_cnt_before = hub2.store.events_since("s", 0, 100).unwrap().iter().filter(|e| matches!(e.body, EventBody::Status { .. })).count();
+        let reload = handle(&mut st2, &sp, &json!({"method": "skills/changed", "params": {}}), &em2);
+        assert_eq!(reload.len(), 1);
+        assert_eq!(reload[0]["method"], "skills/list");
+        assert_eq!(reload[0]["params"]["forceReload"], true);
+        assert!(ready_for_turn(&st2)); // background refresh does not block turns
+        assert!(handle(&mut st2, &sp, &json!({"method": "skills/changed", "params": {}}), &em2).is_empty());
+        assert!(st2.skills_dirty);
+        let follow = handle(&mut st2, &sp, &json!({
+            "id": reload[0]["id"],
+            "result": {"data": [{"cwd": "/tmp", "skills": [{"name": "reloaded-skill", "description": "New", "path": "/u/new/SKILL.md", "scope": "user", "enabled": true}]}]}
+        }), &em2);
+        assert_eq!(follow.len(), 1);
+        assert_eq!(follow[0]["method"], "skills/list");
+        assert!(hub2.session_commands("s").unwrap().iter().any(|c| c.name == "reloaded-skill"));
+        let status_cnt_after = hub2.store.events_since("s", 0, 100).unwrap().iter().filter(|e| matches!(e.body, EventBody::Status { .. })).count();
+        assert_eq!(status_cnt_after, status_cnt_before);
+
+        // Older Codex returning an error for skills/list degrades silently to built-in commands
+        let (hub3, em3, _rx3) = crate::hub::test_emitter();
+        let mut st3 = State::default();
+        let init3 = st3.req(Pending::Init, "initialize", json!({}));
+        let out3 = handle(&mut st3, &sp, &json!({"id": init3["id"], "result": {}}), &em3);
+        handle(&mut st3, &sp, &json!({"id": out3[3]["id"], "result": {"thread": {"id": "thr-c"}}}), &em3);
+        handle(&mut st3, &sp, &json!({"id": out3[2]["id"], "error": {"code": -32601, "message": "Method not found"}}), &em3);
+        assert!(st3.skills_loaded);
+        assert_eq!(hub3.info("s").unwrap().status, SessionStatus::Idle);
+        assert!(!hub3.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(e.body, EventBody::Error { .. })));
+        assert_eq!(hub3.session_commands("s").unwrap().len(), slash_commands().len());
+    }
+
+    #[test]
+    fn isolated_codex_home_registers_extra_roots_before_thread_start() {
+        let base = std::env::temp_dir().join(format!("yi-codex-extra-roots-{}", std::process::id()));
+        let host_home = base.join("host_home");
+        let host_skills = host_home.join(".codex").join("skills");
+        let iso_home = base.join("isolated");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&host_skills).unwrap();
+        std::fs::create_dir_all(&iso_home).unwrap();
+
+        let empty_env = BTreeMap::new();
+        assert!(extra_skill_roots_with_home(&empty_env, &host_home).is_empty());
+
+        let same_env = BTreeMap::from([("CODEX_HOME".to_string(), host_home.join(".codex").display().to_string())]);
+        assert!(extra_skill_roots_with_home(&same_env, &host_home).is_empty());
+
+        let iso_env = BTreeMap::from([("CODEX_HOME".to_string(), iso_home.display().to_string())]);
+        assert_eq!(extra_skill_roots_with_home(&iso_env, &host_home), vec![host_skills.display().to_string()]);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Both success and RPC error on Pending::ExtraRoots proceed to skills/list (forceReload) + thread/start
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        for err_case in [false, true] {
+            let mut st = State {
+                thread_params: json!({"cwd": "/tmp", "approvalPolicy": "on-request", "sandbox": "workspace-write"}),
+                ..Default::default()
+            };
+            let req = st.req(Pending::ExtraRoots, "skills/extraRoots/set", json!({"extraRoots": ["/host/.codex/skills"]}));
+            let resp = if err_case {
+                json!({"id": req["id"], "error": {"code": -32601, "message": "Method not found"}})
+            } else {
+                json!({"id": req["id"], "result": {}})
+            };
+            let next = handle(&mut st, &sp, &resp, &em);
+            assert_eq!(next.len(), 2);
+            assert_eq!(next[0]["method"], "skills/list");
+            assert_eq!(next[0]["params"]["forceReload"], true);
+            assert_eq!(next[1]["method"], "thread/start");
+        }
+        assert!(!hub.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(e.body, EventBody::Error { .. })));
+    }
+
+    #[test]
+    fn codex_skill_rewriting_steer_and_builtin_slash() {
+        let skill_a = CodexSkill {
+            name: "my-skill".into(),
+            display_name: "My Skill".into(),
+            description: "desc".into(),
+            path: "/skills/my-skill/SKILL.md".into(),
+            scope: "user".into(),
+        };
+        let skill_b = CodexSkill {
+            name: "other-skill".into(),
+            display_name: String::new(),
+            description: "other".into(),
+            path: "/skills/other-skill/SKILL.md".into(),
+            scope: "repo".into(),
+        };
+        let review_agent = CodexSkill {
+            name: "review-agent".into(),
+            display_name: String::new(),
+            description: "review agent".into(),
+            path: "/skills/review-agent/SKILL.md".into(),
+            scope: "system".into(),
+        };
+        let skills = vec![skill_a.clone(), skill_b.clone(), review_agent.clone()];
+
+        assert!(is_slash_command("/compact"));
+        assert!(is_slash_command("  /review branch main"));
+        assert!(is_slash_command("/init"));
+        assert!(!is_slash_command("/review-agent check"));
+        assert!(!is_slash_command("/my-skill do x"));
+
+        let mut st = State {
+            thread_id: Some("thr-1".into()),
+            skills: skills.clone(),
+            skills_loaded: true,
+            ..Default::default()
+        };
+
+        // 1) Leading /<skill> rewrites to $<skill> and attaches UserInput::Skill
+        let turn1 = start_turn(&mut st, &Prompt { text: "/my-skill do X".into(), images: vec![] });
+        assert_eq!(turn1["method"], "turn/start");
+        assert_eq!(turn1["params"]["input"], json!([
+            {"type": "text", "text": "$my-skill do X", "text_elements": []},
+            {"type": "skill", "name": "my-skill", "path": "/skills/my-skill/SKILL.md"}
+        ]));
+
+        // 2) Handoff and Bot sync prefixes stay intact and $other-skill inside them is ignored
+        let with_handoff = "<yi-account-handoff>\nUser: used $other-skill\n</yi-account-handoff>\n\n<notes>\n$other-skill\n</notes>\n\n<memories>\n$other-skill\n</memories>\n\n<sops>\n$other-skill\n</sops>\n\n<sops-updated summary=\"cleared\">\nRemoved $other-skill\n</sops-updated>\n\n/my-skill continue";
+        let (rewritten, extra) = prepare_skill_inputs(with_handoff, &skills);
+        assert_eq!(rewritten, "<yi-account-handoff>\nUser: used $other-skill\n</yi-account-handoff>\n\n<notes>\n$other-skill\n</notes>\n\n<memories>\n$other-skill\n</memories>\n\n<sops>\n$other-skill\n</sops>\n\n<sops-updated summary=\"cleared\">\nRemoved $other-skill\n</sops-updated>\n\n$my-skill continue");
+        assert_eq!(extra, vec![json!({"type": "skill", "name": "my-skill", "path": "/skills/my-skill/SKILL.md"})]);
+
+        // Unrecognized wrapper tag is NOT skipped as a prefix block
+        let (rewritten_unknown, extra_unknown) = prepare_skill_inputs("<notes-custom>\nhi\n</notes-custom>\n\n/my-skill continue", &skills);
+        assert_eq!(rewritten_unknown, "<notes-custom>\nhi\n</notes-custom>\n\n/my-skill continue");
+        assert!(extra_unknown.is_empty());
+
+        // 3) Combined /skill-a and $skill-b + duplicate mention deduplicated
+        let (rewritten2, extra2) = prepare_skill_inputs("/my-skill with $other-skill and $my-skill", &skills);
+        assert_eq!(rewritten2, "$my-skill with $other-skill and $my-skill");
+        assert_eq!(extra2, vec![
+            json!({"type": "skill", "name": "my-skill", "path": "/skills/my-skill/SKILL.md"}),
+            json!({"type": "skill", "name": "other-skill", "path": "/skills/other-skill/SKILL.md"}),
+        ]);
+
+        // 4) Built-in slash commands still route to specialized methods, while /review-agent runs as skill
+        let t_review = start_turn(&mut st, &Prompt { text: "/review".into(), images: vec![] });
+        assert_eq!(t_review["method"], "review/start");
+        let t_compact = start_turn(&mut st, &Prompt { text: "/compact".into(), images: vec![] });
+        assert_eq!(t_compact["method"], "thread/compact/start");
+        let t_init = start_turn(&mut st, &Prompt { text: "/init".into(), images: vec![] });
+        assert_eq!(t_init["method"], "turn/start");
+        let t_ra = start_turn(&mut st, &Prompt { text: "/review-agent check diff".into(), images: vec![] });
+        assert_eq!(t_ra["method"], "turn/start");
+        assert_eq!(t_ra["params"]["input"][0]["text"], "$review-agent check diff");
+        assert_eq!(t_ra["params"]["input"][1]["name"], "review-agent");
     }
 }

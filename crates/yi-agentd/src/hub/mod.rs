@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use terminal::{norm_cwd, start_when_sized};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 use worktree::{derive_worktree_name, plan_session_worktree_naming};
 use yi_proto::*;
 
@@ -138,6 +138,8 @@ struct ProcessRt {
     models: SessionModels,
     /// Slash commands reported by the tool
     commands: Vec<SlashCommand>,
+    /// Cache key `(tool, cwd, account_id)` matching `commands` so account or cwd shifts never leak stale entries
+    commands_key: Option<String>,
     /// Terminal-mode process runs (memory only), for matching the tool session each run created (`guess_terminal_session`)
     runs: Vec<TermRun>,
     /// Last terminal viewport dimensions reported via `pty.resize`
@@ -158,11 +160,17 @@ impl ProcessRt {
             mcp_fingerprint: mcp_fingerprint(&[], false),
             models: SessionModels::default(),
             commands: vec![],
+            commands_key: None,
             runs: vec![],
             term_size: None,
             prompt_dirty: false,
             restart_pending: false,
         }
+    }
+
+    fn clear_commands(&mut self) {
+        self.commands.clear();
+        self.commands_key = None;
     }
 
     fn running_tx(&self) -> Option<mpsc::UnboundedSender<AdapterCmd>> {
@@ -175,6 +183,7 @@ impl ProcessRt {
         if tx.is_some() {
             self.generation += 1;
         }
+        self.clear_commands();
         tx
     }
 
@@ -182,6 +191,7 @@ impl ProcessRt {
     fn invalidate(&mut self) -> Option<mpsc::UnboundedSender<AdapterCmd>> {
         let tx = self.cmd.take();
         self.generation += 1;
+        self.clear_commands();
         tx
     }
 
@@ -194,6 +204,7 @@ impl ProcessRt {
             mcp_fingerprint: _,
             models: _,
             commands,
+            commands_key,
             runs: _,
             term_size: _,
             prompt_dirty: _,
@@ -202,6 +213,7 @@ impl ProcessRt {
         *restart_pending = false;
         if matches!(kind, ResetKind::ModeSwitch) {
             commands.clear();
+            *commands_key = None;
         }
     }
 }
@@ -516,6 +528,8 @@ pub struct Hub {
     tool_models: Mutex<HashMap<String, Vec<ModelOption>>>,
     /// Each tool's most recently reported slash commands (memory only)
     tool_commands: Mutex<HashMap<String, Vec<SlashCommand>>>,
+    /// Single-flight deduplication for concurrent Codex cold-session skill probes
+    command_flights: Arc<CommandFlights>,
     /// Cursor models whose cached "no parameters" was confirmed by Cursor since this daemon started (see `stored_config`)
     config_checked: Mutex<HashSet<String>>,
     /// Per-tool multi-account credential profiles & failover configuration
@@ -650,6 +664,7 @@ impl Hub {
                     .unwrap_or_default(),
             ),
             tool_commands: Mutex::new(HashMap::new()),
+            command_flights: Arc::new(CommandFlights::default()),
             config_checked: Mutex::new(HashSet::new()),
             accounts,
             logins,
@@ -687,6 +702,7 @@ impl Hub {
             clients: Default::default(),
             tool_models: Mutex::new(HashMap::new()),
             tool_commands: Mutex::new(HashMap::new()),
+            command_flights: Arc::new(CommandFlights::default()),
             config_checked: Mutex::new(HashSet::new()),
             accounts,
             logins,
@@ -1808,6 +1824,10 @@ impl Hub {
             let (tx, rx) = mpsc::unbounded_channel();
             proc.cmd = Some(tx.clone());
             proc.launched_mode = spec.permission_mode.clone();
+            let launch_key = command_cache_key(spec.tool, &spec.cwd.to_string_lossy(), spec.account_id.as_deref());
+            if proc.commands_key.as_deref() != Some(launch_key.as_str()) {
+                proc.clear_commands();
+            }
             proc.launched_account = spec.account_id.clone();
             proc.mcp_fingerprint = spec.mcp_fingerprint.clone();
             proc.restart_pending = false;
@@ -2340,22 +2360,227 @@ impl Hub {
         Ok(())
     }
 
-    /// Slash commands: those the tool reported on this start, otherwise the tool's last list
-    pub fn session_commands(&self, id: &str) -> Result<Vec<SlashCommand>> {
-        let rt = self.get(id)?;
-        let tool = rt.info.lock().unwrap().tool;
-        let c = rt.proc.lock().unwrap().commands.clone();
-        if !c.is_empty() {
-            return Ok(c);
+    pub(super) fn skill_config_dir(&self, tool: ToolKind, eff_acc: Option<&str>) -> Option<PathBuf> {
+        eff_acc
+            .filter(|_| matches!(tool, ToolKind::Claude | ToolKind::Qoder))
+            .map(|id| self.accounts.profile_home(tool, id))
+    }
+
+    fn is_skill_invocation(&self, rt: &Arc<SessionRt>, info: &SessionInfo, text: &str) -> bool {
+        let Some(tok) = text.trim_start().split_whitespace().next() else {
+            return false;
+        };
+        let Some(name) = tok.strip_prefix('/').filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let eff_acc = self.model_account(info.tool, info.account_id.as_deref());
+        let expected_key = command_cache_key(info.tool, &info.cwd, eff_acc.as_deref());
+        let live_cmds = {
+            let proc = rt.proc.lock().unwrap();
+            if proc.commands_key.as_deref() == Some(expected_key.as_str()) {
+                proc.commands.clone()
+            } else {
+                vec![]
+            }
+        };
+        let cmds = if !live_cmds.is_empty() {
+            live_cmds
+        } else {
+            self.cached_commands(info.tool, &info.cwd, eff_acc.as_deref())
+                .unwrap_or_default()
+        };
+        if let Some(entry) = cmds.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+            return entry.kind.as_deref() == Some("skill");
         }
-        Ok(self
-            .tool_commands
+        let cfg_dir = self.skill_config_dir(info.tool, eff_acc.as_deref());
+        crate::skills::scan_tool_skills_with_home(
+            info.tool,
+            Path::new(&info.cwd),
+            cfg_dir.as_deref(),
+            self.accounts.home_dir(),
+        )
+        .iter()
+        .any(|s| s.name.eq_ignore_ascii_case(name))
+    }
+
+    fn resolve_session_commands(&self, id: &str) -> Result<CommandLookup> {
+        let rt = self.get(id)?;
+        let (tool, mode, cwd, account_id) = {
+            let i = rt.info.lock().unwrap();
+            (i.tool, i.mode, i.cwd.clone(), i.account_id.clone())
+        };
+        let eff_acc = self.model_account(tool, account_id.as_deref());
+        let expected_key = command_cache_key(tool, &cwd, eff_acc.as_deref());
+        let (c, is_running) = {
+            let proc = rt.proc.lock().unwrap();
+            let running = proc.running_tx().is_some();
+            let cmds = if proc.commands_key.as_deref() == Some(expected_key.as_str()) {
+                proc.commands.clone()
+            } else {
+                vec![]
+            };
+            (cmds, running)
+        };
+        if !c.is_empty() {
+            return Ok(CommandLookup::Ready(c));
+        }
+        if let Some(cached) = self.cached_commands(tool, &cwd, eff_acc.as_deref()) {
+            return Ok(CommandLookup::Ready(cached));
+        }
+        if tool == ToolKind::Codex && mode == SessionMode::Structured && !is_running {
+            return Ok(CommandLookup::NeedsProbe { cwd, account_id: eff_acc });
+        }
+        if tool == ToolKind::Codex && mode == SessionMode::Structured {
+            return Ok(CommandLookup::Ready(crate::adapters::codex::slash_commands()));
+        }
+        if mode == SessionMode::Structured && tool.has_process() && tool != ToolKind::Shell {
+            let cfg_dir = self.skill_config_dir(tool, eff_acc.as_deref());
+            let local = crate::skills::scan_tool_skills_with_home(
+                tool,
+                Path::new(&cwd),
+                cfg_dir.as_deref(),
+                self.accounts.home_dir(),
+            );
+            return Ok(CommandLookup::Ready(crate::skills::to_slash_commands(&local)));
+        }
+        Ok(CommandLookup::Ready(vec![]))
+    }
+
+    /// Slash commands: those the tool reported on this start, otherwise the tool's last list
+    #[allow(dead_code)]
+    pub fn session_commands(&self, id: &str) -> Result<Vec<SlashCommand>> {
+        match self.resolve_session_commands(id)? {
+            CommandLookup::Ready(cmds) => Ok(cmds),
+            CommandLookup::NeedsProbe { .. } => Ok(crate::adapters::codex::slash_commands()),
+        }
+    }
+
+    /// Async slash commands + skills query: probes Codex skills once on demand for stopped/cold sessions without a cache
+    pub async fn session_commands_async(self: &Arc<Self>, id: &str) -> Result<Vec<SlashCommand>> {
+        let (cwd, account_id) = match self.resolve_session_commands(id)? {
+            CommandLookup::Ready(cmds) => return Ok(cmds),
+            CommandLookup::NeedsProbe { cwd, account_id } => (cwd, account_id),
+        };
+        let key = command_cache_key(ToolKind::Codex, &cwd, account_id.as_deref());
+        let hub = Arc::clone(self);
+        let cache_key = key.clone();
+        match self
+            .command_flights
+            .run(key, move || async move {
+                if let Some(cached) = hub.cached_commands(ToolKind::Codex, &cwd, account_id.as_deref()) {
+                    return Ok(cached);
+                }
+                let skills = crate::probe::codex_skills(&hub, Path::new(&cwd), account_id.as_deref()).await?;
+                let merged = crate::adapters::codex::merge_commands(&skills);
+                hub.tool_commands.lock().unwrap().insert(cache_key, merged.clone());
+                Ok(merged)
+            })
+            .await
+        {
+            Ok(cmds) => Ok(cmds),
+            Err(e) => {
+                crate::warn!("Codex 冷会话探测 Skill 列表失败: {e}");
+                Ok(crate::adapters::codex::slash_commands())
+            }
+        }
+    }
+
+    pub(super) fn cached_commands(
+        &self,
+        tool: ToolKind,
+        cwd: &str,
+        effective_account: Option<&str>,
+    ) -> Option<Vec<SlashCommand>> {
+        let key = command_cache_key(tool, cwd, effective_account);
+        self.tool_commands
             .lock()
             .unwrap()
-            .get(tool.as_str())
+            .get(&key)
+            .filter(|c| !c.is_empty())
             .cloned()
-            .unwrap_or_default())
     }
+}
+
+type CommandFlightRx = watch::Receiver<Option<std::result::Result<Vec<SlashCommand>, String>>>;
+
+#[derive(Default)]
+pub(super) struct CommandFlights {
+    map: Mutex<HashMap<String, CommandFlightRx>>,
+}
+
+struct CommandFlightGuard {
+    flights: Arc<CommandFlights>,
+    key: String,
+}
+
+impl Drop for CommandFlightGuard {
+    fn drop(&mut self) {
+        self.flights.map.lock().unwrap().remove(&self.key);
+    }
+}
+
+impl CommandFlights {
+    /// Deduplicate concurrent cold-session probes for the same `(tool, cwd, account_id)` key.
+    /// Runs `work` in a spawned task so cancelling one caller does not abort other waiters.
+    pub(super) async fn run<F, Fut>(self: &Arc<Self>, key: String, work: F) -> Result<Vec<SlashCommand>>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<SlashCommand>>> + Send + 'static,
+    {
+        let mut rx = {
+            let mut map = self.map.lock().unwrap();
+            if let Some(existing) = map.get(&key) {
+                existing.clone()
+            } else {
+                let (tx, rx) = watch::channel(None);
+                map.insert(key.clone(), rx.clone());
+                let guard = CommandFlightGuard {
+                    flights: Arc::clone(self),
+                    key,
+                };
+                drop(map);
+                let fut = work();
+                tokio::spawn(async move {
+                    let guard = guard;
+                    let res = fut.await.map_err(|e| e.to_string());
+                    drop(guard);
+                    let _ = tx.send(Some(res));
+                });
+                rx
+            }
+        };
+        loop {
+            if let Some(res) = rx.borrow_and_update().clone() {
+                return res.map_err(|msg| anyhow!("{msg}"));
+            }
+            if rx.changed().await.is_err() {
+                if let Some(res) = rx.borrow_and_update().clone() {
+                    return res.map_err(|msg| anyhow!("{msg}"));
+                }
+                bail!("查询 Skill 列表被中断");
+            }
+        }
+    }
+}
+
+pub(super) fn command_cache_key(tool: ToolKind, cwd: &str, account_id: Option<&str>) -> String {
+    let mut norm = cwd.trim().trim_start_matches(r"\\?\").replace('\\', "/");
+    while norm.len() > 1 && norm.ends_with('/') {
+        norm.pop();
+    }
+    if cfg!(windows) || (norm.len() >= 2 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':') {
+        norm.make_ascii_lowercase();
+    }
+    format!("{}|{}|{}", tool.as_str(), norm, account_id.unwrap_or(""))
+}
+
+enum CommandLookup {
+    Ready(Vec<SlashCommand>),
+    /// Codex structured session with no running process and no cached skill list yet
+    NeedsProbe { cwd: String, account_id: Option<String> },
+}
+
+impl Hub {
 
     pub fn command(&self, id: &str, cmd: AdapterCmd) -> Result<()> {
         let rt = self.get(id)?;

@@ -293,6 +293,9 @@ export interface SlashCommand {
   name: string;
   description?: string;
   hint?: string;
+  kind?: 'command' | 'skill';
+  displayName?: string;
+  scope?: string;
 }
 
 export interface Snippet {

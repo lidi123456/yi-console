@@ -4520,4 +4520,101 @@ mod model_config_tests {
         assert_eq!(st.agy.prompt_discover_step, 0);
         assert_eq!(st.agy.wake_from, 0);
     }
+
+    #[test]
+    fn kiro_available_commands_filters_hidden_local_and_merges_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host = tmp.path().join("host");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo_skill = repo.join(".kiro/skills/deploy-service/SKILL.md");
+        std::fs::create_dir_all(repo_skill.parent().unwrap()).unwrap();
+        std::fs::write(&repo_skill, "---\nname: deploy-service\ndescription: Deploy service\n---\n").unwrap();
+        let user_skill = host.join(".kiro/skills/personal-helper/SKILL.md");
+        std::fs::create_dir_all(user_skill.parent().unwrap()).unwrap();
+        std::fs::write(&user_skill, "---\nname: personal-helper\ndescription: User helper\n---\n").unwrap();
+
+        let params = json!({
+            "sessionId": "s1",
+            "commands": [
+                {"name": "/agent", "description": "Switch agent", "meta": {"hint": "[swap <name>]"}},
+                {"name": "/quit", "description": "Quit", "meta": {"local": true}},
+                {"name": "/stats", "description": "Stats", "meta": {"hidden": true}},
+                {"name": "/deploy-service", "description": "Duplicate command name", "meta": {}},
+            ]
+        });
+        let cmds = parse_kiro_commands_with_home(&params, &repo, &host);
+        assert_eq!(cmds.len(), 3);
+        assert_eq!((cmds[0].name.as_str(), cmds[0].hint.as_str(), cmds[0].kind.as_deref()), ("agent", "[swap <name>]", None));
+        assert_eq!((cmds[1].name.as_str(), cmds[1].kind.as_deref(), cmds[1].scope.as_deref()), ("deploy-service", None, None));
+        assert_eq!((cmds[2].name.as_str(), cmds[2].kind.as_deref(), cmds[2].scope.as_deref()), ("personal-helper", Some("skill"), Some("user")));
+    }
+
+    #[test]
+    fn codebuddy_and_cursor_available_commands_classify_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = cursor_spec("");
+        spec.tool = ToolKind::Codebuddy;
+        spec.program = "codebuddy".into();
+        spec.cwd = tmp.path().to_path_buf();
+
+        let (hub_cb, em_cb, _rx_cb) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub_cb, "s", ToolKind::Codebuddy);
+        let mut st_cb = State::default();
+        let frame_cb = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": "clear", "description": "Clear chat"},
+                        {"name": "loop", "description": "Loop prompt", "_meta": {"type": "skill", "source": "bundled"}},
+                        {"name": "repo-cb", "description": "Repo cb", "_meta": {"type": "skill", "source": "project"}},
+                        {"name": "user-cb", "description": "User cb", "_meta": {"type": "skill", "source": "user"}}
+                    ]
+                }
+            }
+        });
+        handle(&mut st_cb, &spec, &frame_cb, &em_cb).unwrap();
+        let cb_cmds = hub_cb.session_commands("s").unwrap();
+        assert_eq!(cb_cmds.len(), 4);
+        assert_eq!((cb_cmds[0].name.as_str(), cb_cmds[0].kind.as_deref()), ("clear", None));
+        assert_eq!((cb_cmds[1].name.as_str(), cb_cmds[1].kind.as_deref(), cb_cmds[1].scope.as_deref()), ("loop", Some("skill"), Some("system")));
+        assert_eq!((cb_cmds[2].name.as_str(), cb_cmds[2].kind.as_deref(), cb_cmds[2].scope.as_deref()), ("repo-cb", Some("skill"), Some("repo")));
+        assert_eq!((cb_cmds[3].name.as_str(), cb_cmds[3].kind.as_deref(), cb_cmds[3].scope.as_deref()), ("user-cb", Some("skill"), Some("user")));
+
+        spec.tool = ToolKind::Cursor;
+        let (hub_cur, em_cur, _rx_cur) = crate::hub::test_emitter();
+        crate::hub::test_set_tool(&hub_cur, "s", ToolKind::Cursor);
+        let mut st_cur = State::default();
+        let long_zh = "用于在项目里自动生成规范化的多语言文档与边界条件测试说明，确保长描述超过两百字节截断阈值后依然保留技能分类。".repeat(2);
+        let long_builtin_desc = format!("{long_zh} (builtin skill)");
+        let long_project_desc = format!("{long_zh} (project skill)");
+        assert!(long_builtin_desc.len() > 200);
+        let frame_cur = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [
+                        {"name": "simplify", "description": "Simplify code (global)"},
+                        {"name": "create-skill", "description": long_builtin_desc},
+                        {"name": "proj-sk", "description": long_project_desc},
+                        {"name": "usr-sk", "description": "User skill (user skill)"}
+                    ]
+                }
+            }
+        });
+        handle(&mut st_cur, &spec, &frame_cur, &em_cur).unwrap();
+        let cur_cmds = hub_cur.session_commands("s").unwrap();
+        assert_eq!(cur_cmds.len(), 4);
+        assert_eq!((cur_cmds[0].name.as_str(), cur_cmds[0].kind.as_deref()), ("simplify", None));
+        assert_eq!((cur_cmds[1].name.as_str(), cur_cmds[1].kind.as_deref(), cur_cmds[1].scope.as_deref()), ("create-skill", Some("skill"), Some("system")));
+        assert!(cur_cmds[1].description.ends_with('…'));
+        assert_eq!((cur_cmds[2].name.as_str(), cur_cmds[2].kind.as_deref(), cur_cmds[2].scope.as_deref()), ("proj-sk", Some("skill"), Some("repo")));
+        assert!(cur_cmds[2].description.ends_with('…'));
+        assert_eq!((cur_cmds[3].name.as_str(), cur_cmds[3].kind.as_deref(), cur_cmds[3].scope.as_deref()), ("usr-sk", Some("skill"), Some("user")));
+    }
 }

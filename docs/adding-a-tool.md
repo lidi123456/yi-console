@@ -63,7 +63,7 @@ English: [Adding a new AI coding tool](adding-a-tool.en.md)
 | `TurnEnd` | **每一轮都必须发**，包括出错、被中断的回合。排队消息、换审批模式重启都靠它触发（`after_turn`） |
 | `Usage` / `context(%)` | token、费用 / 积分、上下文占比，能拿到就报（见第 6 节） |
 | `models(list)` / `model(id)` | 可选模型和当前模型 |
-| `commands(list)` | 斜杠命令列表（ACP 是 `available_commands_update`） |
+| `commands(list)` | 斜杠命令和 Skill 列表（ACP 是 `available_commands_update`；能区分 Skill 时标上 `kind: "skill"`、`scope`、`displayName`，见 2.7） |
 | `permission_mode(mode)` | 工具自己换了审批模式（比如规划完退出 plan）。认不出的模式也照原样报 |
 | `Compact` | 上下文压缩开始、完成、失败（见 2.7） |
 | `Error` / `System` | 错误和系统提示。错误信息要让人看得懂（见 2.8） |
@@ -97,9 +97,17 @@ English: [Adding a new AI coding tool](adding-a-tool.en.md)
 - 标准形式（ACP `plan`、Codex `turn/plan/updated`）在适配器里转成 `EventBody::Plan`。
 - 通过工具调用维护的（Kiro `todo_list`、Claude `TaskCreate` / `TaskUpdate`），在 `app/src/plan.ts` 的 `PlanTracker` 里解析，并把工具名加进 `PLAN_TOOLS`（这些调用本身就不在时间线显示了）。
 
-### 2.7 斜杠命令、/clear、/compact
+### 2.7 斜杠命令、Skills、/clear、/compact
 
-- 工具的斜杠命令通过 `commands()` 报给界面。
+- **统一 `/` 交互**：所有工具的内置/项目/用户 Skill 统一在输入框的 `/` 弹层里呈现（带「技能」独立分组，`kind: "skill"`），选中后插入 `/<skill-name> `，不让用户在界面上区分 `$` / `@` / `/` 前缀。
+- **上报与分类**：
+  - 优先从工具协议里取命令与 Skill 列表（ACP 走 `available_commands_update`；若带 `_meta.type == "skill"` 则直接解析 `kind` 与 `scope`，参考 CodeBuddy；若靠描述尾标或独立 RPC 上报，则分别参考 Cursor、Codex 的 `skills/list`、`skills/changed`）。
+  - 工具协议未合并 Skill（如 Kiro 用私有通知 `_kiro.dev/commands/available` 仅下发命令）或冷会话未启动时，需要在 `crates/yi-agentd/src/skills.rs` 里登记该工具的仓库级与用户级 `SKILL.md` 扫描目录：一方面为未启动的冷会话提供零延迟 Skill 列表兜底，另一方面辅助把协议列表里同名的项归类到「技能」分组（`classify_commands`）。
+- **命令缓存隔离**：`Hub::tool_commands`（`command_cache_key`）按 `(tool, cwd, account_id)` 维度缓存，避免不同仓库或不同账号间的 Skill 列表互相串话；有独立 `skills/list` 接口的工具可接入 `session_commands_async` 按需探测冷会话（参考 Codex）。
+- **隔离账号下保留宿主机 Skills**：若工具支持多账号并重写配置目录环境变量（如 `CODEX_HOME`、`CLAUDE_CONFIG_DIR`、`QODER_CONFIG_DIR`），必须保留宿主机个人 Skill：要么通过协议挂载额外目录（Codex `skills/extraRoots/set`），要么在准备隔离配置目录时安全链接宿主机 `skills` / `commands` 目录，并在删除账号前先解除链接（`accounts.rs` 的 `sync_host_skill_links` / `unlink_dir_link`）。
+- **发送语义区分控制命令与 Skill**：
+  - 控制类斜杠命令（`/clear`、`/compact`、`/review`、`/init` 等）跳过 Git 检查点与临时 worktree 自动重命名，也不走 Bot 路由（`bots.send`）。
+  - 用户调用 `/<skill>` 应视为正常任务回合：在 `deliver.rs`（`is_skill_invocation`）里识别后保留 Git 检查点与临时 worktree 自动重命名；原生依赖 `/` 位于首字符的工具（如 Claude、ACP 工具）会同时推迟 `pending_handoff` 与 Bot 同步块（`Composer.tsx`、`bots::send_owner_message`），以保持 `/` 处于消息第 0 个字符；自带其它触发符的工具（如 Codex）则允许 `/<skill>` 走 `bots.send` 携带同步块，并在适配器里跳过前缀标签（`handoff_body_start`）后透明改写为 `$<skill>` + `UserInput::Skill`。
 - `/clear` 由 hub 统一处理（清空事件、`external_id` 置空、下次新开），适配器不用管。
 - `/compact` 等同发一条 `/compact` 消息。工具不认 `/` 命令的，要在适配器里转成对应的接口（参考 `codex.rs` 的 `start_turn`）。有压缩事件的转成 `EventBody::Compact`。没有的话保留用户气泡，并在 `docs/internals/tools.md` 里注明。
 
@@ -175,6 +183,7 @@ English: [Adding a new AI coding tool](adding-a-tool.en.md)
 - [ ] 提问（如果工具有）：能回答、能跳过
 - [ ] 切换模型生效；模型列表能在新建会话时取到
 - [ ] 斜杠命令出现在菜单里；`/clear`、`/compact` 正常
+- [ ] Skills 统一在 `/` 菜单「技能」分组展示（含冷会话与隔离多账号），发送 `/<skill>` 能正确执行且保留 Git 检查点与 Bot 路由
 - [ ] 任务清单显示在时间线和输入框上方
 - [ ] 用量、上下文占比显示（拿不到的不显示，不显示错的）
 - [ ] 结束进程后再发消息，自动接着原会话；闲置释放后也能接上

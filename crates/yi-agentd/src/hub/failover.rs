@@ -900,6 +900,7 @@ impl Hub {
                 }
                 true
             });
+            rt.proc.lock().unwrap().clear_commands();
             return rt.info.lock().unwrap().clone();
         }
         let has_history = cur.external_id.is_some()

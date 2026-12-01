@@ -1199,6 +1199,7 @@ export default interface Resources {
     "sideChatRunningHint": "旁路对话 · 运行中",
     "sideChatSlashDesc": "在右侧开启隐藏旁路对话（不中断主线程，可紧跟问题回车）",
     "sideChatsGroup": "旁路对话",
+    "skillsGroup": "技能",
     "slashCommandsSnippets": "斜杠命令、提示词片段",
     "snippetCopied": "已复制引用内容",
     "snippets": "提示词片段",

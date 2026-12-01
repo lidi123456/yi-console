@@ -63,7 +63,7 @@ An adapter is a tokio task that owns the tool's child process: it receives `Adap
 | `TurnEnd` | **Must be emitted for every turn**, including failed and interrupted ones. Queued messages and permission-mode restarts are triggered by it (`after_turn`) |
 | `Usage` / `context(%)` | Tokens, cost / credits, context ratio; report whatever is available (see section 6) |
 | `models(list)` / `model(id)` | Available models and the current model |
-| `commands(list)` | Slash command list (`available_commands_update` in ACP) |
+| `commands(list)` | Slash command and skill list (`available_commands_update` in ACP; tag skills with `kind: "skill"`, `scope`, and `displayName` where available, see 2.7) |
 | `permission_mode(mode)` | The tool changed its own permission mode (e.g. leaving plan after planning). Report unknown modes as is |
 | `Compact` | Context compaction started, done, failed (see 2.7) |
 | `Error` / `System` | Errors and system notices. Error messages must be understandable (see 2.8) |
@@ -97,9 +97,17 @@ If the tool has todos / plans:
 - Standard forms (ACP `plan`, Codex `turn/plan/updated`) are converted into `EventBody::Plan` in the adapter.
 - Lists maintained through tool calls (Kiro `todo_list`, Claude `TaskCreate` / `TaskUpdate`) are parsed in `PlanTracker` in `app/src/plan.ts`, and the tool names are added to `PLAN_TOOLS` (so those calls themselves aren't shown in the timeline).
 
-### 2.7 Slash commands, /clear, /compact
+### 2.7 Slash commands, Skills, /clear, /compact
 
-- Report the tool's slash commands to the UI through `commands()`.
+- **Unified `/` UX**: All tools surface built-in, project, and user skills inside the composer's `/` menu under a dedicated "Skills" group (`kind: "skill"`), inserting `/<skill-name> ` so users never need tool-specific prefixes (`$`, `@`, etc.).
+- **Reporting & classification**:
+  - Prefer reading commands and skills directly from the tool's protocol (`available_commands_update` in ACP; parse `_meta.type == "skill"` and `_meta.source` as CodeBuddy does, description suffix tags as Cursor does, or dedicated RPCs like Codex `skills/list` / `skills/changed`).
+  - When a tool omits skills from its ACP notification (e.g. Kiro's `_kiro.dev/commands/available`) or when a session is still cold (process not started), register the tool's repo and user `SKILL.md` locations in `crates/yi-agentd/src/skills.rs`: this powers zero-latency cold-session skill listing and lets `classify_commands` separate skills from commands when the protocol provides no metadata.
+- **Per-repo and per-account command cache**: `Hub::tool_commands` (`command_cache_key`) caches command lists per `(tool, cwd, account_id)` so one repository or account never leaks skills into another; tools with a dedicated discovery RPC can also probe cold sessions on demand via `session_commands_async` (see Codex).
+- **Host skills under isolated accounts**: If a tool isolates multi-account runs with its own config directory env var (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `QODER_CONFIG_DIR`), keep host user skills accessible—either through a protocol extra-root API (`skills/extraRoots/set` in Codex) or by safely linking host `skills` / `commands` directories (Unix symlink / Windows junction) and unlinking them before deleting the account profile (`sync_host_skill_links` / `unlink_dir_link` in `accounts.rs`).
+- **Turn semantics (control slash commands vs. skills)**:
+  - Control commands (`/clear`, `/compact`, `/review`, `/init`, etc.) skip Git checkpoints, temporary worktree auto-rename, and Bot routing (`bots.send`).
+  - `/<skill>` prompts are work turns: once recognized by `deliver.rs` (`is_skill_invocation`), they keep Git checkpoints and worktree auto-rename. Tools that natively require `/` at character 0 (Claude, ACP tools) defer both `pending_handoff` and Bot sync blocks (`Composer.tsx`, `bots::send_owner_message`) until the next ordinary message so `/` stays at index 0; tools with another trigger syntax (Codex) route `/<skill>` through `bots.send`, skip wrapper blocks in `handoff_body_start`, and rewrite it to `$<skill>` + `UserInput::Skill`.
 - `/clear` is handled by the hub (events cleared, `external_id` reset, a new session next time); adapters don't need to do anything.
 - `/compact` is equivalent to sending a `/compact` message. If the tool doesn't understand `/` commands, translate it to the matching API in the adapter (see `start_turn` in `codex.rs`). If the tool reports compaction events, convert them to `EventBody::Compact`; if not, keep the user bubble and note it in `docs/internals/tools.md`.
 
@@ -175,6 +183,7 @@ Chat mode:
 - [ ] Questions (if the tool has them) can be answered and skipped
 - [ ] Switching models works; the model list is available when creating a session
 - [ ] Slash commands appear in the menu; `/clear` and `/compact` work
+- [ ] Skills appear under the `/` menu's "Skills" group (including cold sessions and isolated multi-account runs), and `/<skill>` invocations execute properly while keeping Git checkpoints and Bot routing
 - [ ] Task lists show in the timeline and above the input box
 - [ ] Usage and context ratio are shown (omitted when unavailable, never wrong)
 - [ ] After the process ends, sending a message continues the original session; this also works after idle release

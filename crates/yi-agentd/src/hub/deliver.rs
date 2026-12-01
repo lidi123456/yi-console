@@ -227,7 +227,14 @@ impl Hub {
         origin: Option<String>,
     ) -> std::result::Result<(), DeliverError> {
         let id = info.id.as_str();
-        let slash = text.trim_start().starts_with('/');
+        let (is_control_slash, defer_handoff) = if info.tool == ToolKind::Codex {
+            let s = crate::adapters::codex::is_slash_command(text);
+            (s, s)
+        } else {
+            let leading_slash = text.trim_start().starts_with('/');
+            let control = leading_slash && !self.is_skill_invocation(rt, info, text);
+            (control, leading_slash)
+        };
         let will_start_turn = info.mode == SessionMode::Structured
             && rt.info.lock().unwrap().turn.as_ref().map_or(true, |t| t.ended_at.is_some());
 
@@ -241,7 +248,7 @@ impl Hub {
         };
 
         // Capture the hidden pre-turn git snapshot BEFORE committing UserMessage/turn so failures leave turn & event log clean.
-        let track_ckpt = !slash
+        let track_ckpt = !is_control_slash
             && info.mode == SessionMode::Structured
             && info.tool.has_process()
             && info.tool != ToolKind::Shell
@@ -301,9 +308,9 @@ impl Hub {
             return Ok(());
         }
 
-        // A slash command must stay first for the tool to recognize it, so the hand-off waits for the next message.
+        // A slash command or native `/<skill>` must stay first for the tool to recognize it, so the hand-off waits for the next message.
         // Cursor's /compact is emulated in `acp.rs`, which folds the pending context into its summary
-        if !slash && info.side_chat && info.review.is_none() {
+        if !defer_handoff && info.side_chat && info.review.is_none() {
             if let Some(pid) = info.parent_id.as_deref() {
                 let need_digest = {
                     let mut turn_rt = rt.turn.lock().unwrap();
@@ -318,7 +325,7 @@ impl Hub {
                 }
             }
         }
-        let handoff = if slash && !(info.tool == ToolKind::Cursor && crate::adapters::acp::is_compact_command(text)) {
+        let handoff = if defer_handoff && !(info.tool == ToolKind::Cursor && crate::adapters::acp::is_compact_command(text)) {
             None
         } else {
             rt.turn.lock().unwrap().pending_handoff.take()
@@ -402,7 +409,7 @@ impl Hub {
                 return Err(DeliverError::AfterCommit(anyhow!("会话已结束")));
             }
         }
-        if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) && !slash {
+        if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) && !is_control_slash {
             let clean = strip_handoff_prefix(text);
             if !clean.is_empty() {
                 self.maybe_auto_rename_worktree(id, clean);

@@ -2,6 +2,8 @@ use super::State;
 use crate::hub::Emitter;
 use crate::util::now_ms;
 use serde_json::Value;
+use std::collections::HashSet;
+use std::path::Path;
 use yi_proto::*;
 
 /// Per-process Kiro state isolated from other ACP providers.
@@ -103,5 +105,53 @@ pub(super) fn kiro_mcp_identity(params: &Value) -> Option<String> {
     let server = id["serverName"].as_str().filter(|s| !s.is_empty())?;
     let tool = id["toolName"].as_str().filter(|s| !s.is_empty())?;
     Some(format!("mcp__{server}__{tool}"))
+}
+
+/// Parse Kiro's `_kiro.dev/commands/available` notification (filtering hidden/TUI-local commands)
+/// and merge discovered local `.kiro/skills/*/SKILL.md` entries.
+pub(super) fn parse_kiro_commands(params: &Value, cwd: &Path) -> Vec<SlashCommand> {
+    parse_kiro_commands_with_home(params, cwd, &crate::paths::home())
+}
+
+pub(super) fn parse_kiro_commands_with_home(
+    params: &Value,
+    cwd: &Path,
+    host_home: &Path,
+) -> Vec<SlashCommand> {
+    let mut list = Vec::new();
+    let mut seen = HashSet::new();
+    for c in params["commands"].as_array().into_iter().flatten() {
+        let meta = &c["meta"];
+        if meta["hidden"].as_bool() == Some(true) || meta["local"].as_bool() == Some(true) {
+            continue;
+        }
+        let Some(raw_name) = c["name"].as_str() else { continue };
+        let name = raw_name.trim_start_matches('/').trim().to_string();
+        if name.is_empty() || !seen.insert(name.to_ascii_lowercase()) {
+            continue;
+        }
+        list.push(SlashCommand {
+            name,
+            description: crate::util::truncate(c["description"].as_str().unwrap_or(""), 200),
+            hint: meta["hint"].as_str().unwrap_or("").to_string(),
+            kind: None,
+            display_name: None,
+            scope: None,
+        });
+    }
+    for skill in crate::skills::scan_tool_skills_with_home(ToolKind::Kiro, cwd, None, host_home) {
+        if !seen.insert(skill.name.to_ascii_lowercase()) {
+            continue;
+        }
+        list.push(SlashCommand {
+            name: skill.name,
+            description: skill.description,
+            hint: String::new(),
+            kind: Some("skill".into()),
+            display_name: None,
+            scope: Some(skill.scope.into()),
+        });
+    }
+    list
 }
 

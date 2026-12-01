@@ -142,14 +142,20 @@ export function startReeditToComposer(
   });
 }
 
-/** Matching for / commands: name prefix > word start in name > name contains > description contains > name subsequence; descriptions aren't fuzzy-matched, or everything would match */
-function cmdScore(label: string, desc: string, q: string) {
+/** Matching for / commands: name prefix > word start in name > name contains > displayName > description contains > name subsequence; descriptions aren't fuzzy-matched, or everything would match */
+function cmdScore(label: string, desc: string, q: string, extra?: string) {
   const name = label.toLowerCase();
   const query = q.toLowerCase();
   if (name.startsWith(query)) return 5000 - name.length;
   if (new RegExp(`[\\s:_-]${query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`).test(name)) return 4000 - name.length;
   const i = name.indexOf(query);
   if (i >= 0) return 3000 - i;
+  if (extra) {
+    const alt = extra.toLowerCase();
+    if (alt.startsWith(query)) return 2500 - alt.length;
+    const j = alt.indexOf(query);
+    if (j >= 0) return 2000 - j;
+  }
   if (desc.toLowerCase().includes(query)) return 1000;
   return query.length >= 2 && fuzzyScore(name, query) >= 0 ? 500 - name.length : -1;
 }
@@ -245,6 +251,7 @@ interface PopItem {
   key: string;
   label: string;
   desc?: string;
+  searchExtra?: string;
   group: string;
   icon: string;
   apply: () => void;
@@ -346,6 +353,7 @@ export function Composer({
     setCaret(0);
     popNavMode.current = 'key';
     setSel(0);
+    setCommands([]);
     setFiles(null);
   }, [key]);
 
@@ -419,15 +427,21 @@ export function Composer({
   const popOpen = !!trigger && trigger !== dismissed && connected;
   useBack(popOpen, () => setDismissed(trigger));
 
-  // The tool's slash commands and snippets: fetched once when / is typed
+  // The tool's slash commands and snippets: fetched when / is typed (and refreshed if session status settles while open)
   useEffect(() => {
     if (!slash) return;
+    let alive = true;
     rpc<SlashCommand[]>(hostId, 'session.commands', { sessionId: info.id })
-      .then(setCommands)
-      .catch(() => setCommands([]));
-    hostSnippets(hostId).then(setSnippets).catch(() => setSnippets([]));
+      .then((r) => alive && setCommands(r))
+      .catch(() => alive && setCommands([]));
+    hostSnippets(hostId)
+      .then((r) => alive && setSnippets(r))
+      .catch(() => alive && setSnippets([]));
+    return () => {
+      alive = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [!!slash, hostId, info.id]);
+  }, [!!slash, hostId, info.id, info.status, info.cwd, info.accountId]);
 
   // @ files: search the session directory after a debounce
   const atQuery = at?.[1];
@@ -604,18 +618,22 @@ export function Composer({
       icon: 'file',
       apply: () => replaceTrigger(s.text),
     }));
-    const tool: PopItem[] = commands.filter((c) => !builtin.some((b) => b.label === c.name)).map((c) => ({
+    const nonBuiltin = commands.filter((c) => !builtin.some((b) => b.label === c.name));
+    const toToolItem = (c: SlashCommand, group: string): PopItem => ({
       key: `t-${c.name}`,
       label: c.name + (c.hint ? ` ${c.hint}` : ''),
       desc: c.description,
-      group: t('toolCommands'),
+      searchExtra: c.displayName,
+      group,
       icon: 'terminal',
       apply: () => replaceTrigger(`/${c.name} `),
-    }));
-    const all = [...snip, ...builtin, ...tool];
+    });
+    const tool: PopItem[] = nonBuiltin.filter((c) => c.kind !== 'skill').map((c) => toToolItem(c, t('toolCommands')));
+    const skills: PopItem[] = nonBuiltin.filter((c) => c.kind === 'skill').map((c) => toToolItem(c, t('skillsGroup')));
+    const all = [...snip, ...builtin, ...tool, ...skills];
     if (!q) return all;
     return all
-      .map((it) => ({ it, s: cmdScore(it.label, it.desc ?? '', q) }))
+      .map((it) => ({ it, s: cmdScore(it.label, it.desc ?? '', q, it.searchExtra) }))
       .filter((x) => x.s >= 0)
       .sort((a, b) => b.s - a.s)
       .map((x) => x.it);
@@ -881,8 +899,15 @@ export function Composer({
       };
       // Direct owner messages in an active Bot chat go through `bots.send` so pending notes/memories/SOP updates
       // ride along; fall back to `session.send` when the Bot engine is offline or runs an older version.
+      // For Codex, only built-in control commands skip `bots.send` while `/<skill>` carries sync blocks cleanly;
+      // non-Codex tools keep leading `/` at character 0 by deferring sync blocks to the next regular message.
+      const firstTok = trimmed.split(/\s+/, 1)[0] ?? '';
+      const isSlash =
+        curInfo.tool === 'codex'
+          ? /^\/(?:compact|review|init)$/.test(firstTok)
+          : trimmed.startsWith('/');
       const botSrc =
-        curInfo.bot?.role === 'bot' && curInfo.bot.botId && curInfo.mode !== 'terminal' && !trimmed.startsWith('/')
+        curInfo.bot?.role === 'bot' && curInfo.bot.botId && curInfo.mode !== 'terminal' && !isSlash
           ? sourceOf(curInfo.bot.clientId)
           : null;
       let sentViaBot = false;

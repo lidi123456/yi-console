@@ -38,6 +38,7 @@ mod review_mcp;
 mod server;
 mod session_mcp;
 mod settings;
+mod skills;
 mod stats;
 mod store;
 mod tools;

@@ -82,15 +82,30 @@ impl Emitter {
         let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
             return;
         };
-        let tool = rt.info.lock().unwrap().tool;
-        if !list.is_empty() {
-            self.hub
-                .tool_commands
-                .lock()
-                .unwrap()
-                .insert(tool.as_str().to_string(), list.clone());
+        let (tool, cwd, info_account) = {
+            let i = rt.info.lock().unwrap();
+            (i.tool, i.cwd.clone(), i.account_id.clone())
+        };
+        let eff_info_acc = self.hub.model_account(tool, info_account.as_deref());
+        let cache_key = {
+            let mut proc = rt.proc.lock().unwrap();
+            let launched = proc.launched_account.clone();
+            let has_proc = proc.cmd.is_some();
+            let report_acc = if has_proc {
+                launched
+            } else {
+                launched.or_else(|| eff_info_acc.clone())
+            };
+            let key = super::command_cache_key(tool, &cwd, report_acc.as_deref());
+            if !has_proc || report_acc == eff_info_acc {
+                proc.commands = list.clone();
+                proc.commands_key = (!list.is_empty()).then(|| key.clone());
+            }
+            (!list.is_empty()).then_some(key)
+        };
+        if let Some(key) = cache_key {
+            self.hub.tool_commands.lock().unwrap().insert(key, list);
         }
-        rt.proc.lock().unwrap().commands = list;
     }
 
     /// The tool changed its permission mode itself (e.g. Claude leaving plan after planning).

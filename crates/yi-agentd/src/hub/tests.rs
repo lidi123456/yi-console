@@ -3532,7 +3532,11 @@ fn process_and_turn_rt_reset_clears_all_transient_fields_on_clear_and_mode_switc
             name: "test".into(),
             description: "desc".into(),
             hint: String::new(),
+            kind: None,
+            display_name: None,
+            scope: None,
         });
+        proc.commands_key = Some("codex|/tmp|".into());
         proc.restart_pending = true;
     }
     {
@@ -3579,6 +3583,7 @@ fn process_and_turn_rt_reset_clears_all_transient_fields_on_clear_and_mode_switc
     {
         let proc = rt.proc.lock().unwrap();
         assert!(proc.commands.is_empty());
+        assert!(proc.commands_key.is_none());
         assert!(!proc.restart_pending);
     }
     {
@@ -4383,4 +4388,529 @@ async fn silent_imported_acp_session_requires_replay_while_offline_imported_does
         ..acp_info
     };
     assert!(!hub.needs_history_replay(&offline_info));
+}
+
+#[test]
+fn codex_session_commands_cached_per_cwd_and_account() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home) = (tmp.path().join("yi-base"), tmp.path().join("home"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts.clone());
+    let mk_acc = |label: &str| {
+        accounts
+            .save(crate::accounts::SaveAccountRequest {
+                tool: ToolKind::Codex,
+                id: None,
+                label: Some(label.into()),
+                auth_kind: Some(AccountAuthKind::ApiKey),
+                allow_auto_failover: None,
+                priority: None,
+                api_config: Some(ApiKeyConfig {
+                    api_key: format!("sk-{label}"),
+                    ..Default::default()
+                }),
+                verified_identity: None,
+                activate: false,
+            })
+            .unwrap()
+            .id
+    };
+    let acc1 = mk_acc("acc-1");
+    let acc2 = mk_acc("acc-2");
+
+    let mut _rxs = Vec::new();
+    let mut mk = |sid: &str, cwd: &str, acc: &str, running: bool| {
+        let rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 100);
+        let rt = hub.get(sid).unwrap();
+        {
+            let mut i = rt.info.lock().unwrap();
+            i.tool = ToolKind::Codex;
+            i.cwd = cwd.into();
+            i.account_id = Some(acc.to_string());
+        }
+        {
+            let mut proc = rt.proc.lock().unwrap();
+            proc.launched_account = Some(acc.to_string());
+            if !running {
+                proc.cmd = None;
+            }
+        }
+        if running {
+            _rxs.push(rx);
+        }
+    };
+    mk("c1", "/repo-a", &acc1, true);
+    mk("c2", "/repo-b", &acc1, true);
+    mk("c3", "/repo-a", &acc2, true);
+    mk("c1-cold", "/repo-a", &acc1, false);
+
+    let em1 = Emitter { hub: hub.clone(), sid: "c1".into(), gen: 0 };
+    em1.commands(vec![SlashCommand {
+        name: "repo-a-skill".into(),
+        description: "A".into(),
+        hint: String::new(),
+        kind: Some("skill".into()),
+        display_name: None,
+        scope: Some("repo".into()),
+    }]);
+    let em2 = Emitter { hub: hub.clone(), sid: "c2".into(), gen: 0 };
+    em2.commands(vec![SlashCommand {
+        name: "repo-b-skill".into(),
+        description: "B".into(),
+        hint: String::new(),
+        kind: Some("skill".into()),
+        display_name: None,
+        scope: Some("repo".into()),
+    }]);
+
+    assert_eq!(hub.session_commands("c1").unwrap()[0].name, "repo-a-skill");
+    assert_eq!(hub.session_commands("c2").unwrap()[0].name, "repo-b-skill");
+    // Same cwd + account reuses the cached list when proc.commands is empty
+    assert_eq!(hub.session_commands("c1-cold").unwrap()[0].name, "repo-a-skill");
+    // Different account on same cwd must not leak repo-a/acc-1's cache; falls back to built-in commands
+    let c3_cmds = hub.session_commands("c3").unwrap();
+    assert!(!c3_cmds.iter().any(|c| c.name == "repo-a-skill"));
+    assert!(c3_cmds.iter().any(|c| c.name == "compact"));
+}
+
+#[test]
+fn codex_deliver_treats_skills_as_regular_turns_not_slash_commands() {
+    let (hub, _accounts, _tmp) = claude_key_hub();
+    let mut rx = live(&hub, "cx-1", SessionMode::Structured, SessionStatus::Idle, 100);
+    let rt = hub.get("cx-1").unwrap();
+    let info = {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Codex;
+        i.clone()
+    };
+    let expected_fp = hub.session_launch_fingerprint(&hub.settings.read().unwrap(), &info, false, None);
+    rt.proc.lock().unwrap().mcp_fingerprint = expected_fp;
+
+    // Built-in /compact keeps pending_handoff deferred
+    rt.turn.lock().unwrap().pending_handoff = Some("<yi-account-handoff>digest</yi-account-handoff>".into());
+    hub.send("cx-1", "/compact", vec![], false, None).unwrap();
+    let sent_compact = match rx.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert_eq!(sent_compact, "/compact");
+    assert!(rt.turn.lock().unwrap().pending_handoff.is_some());
+
+    // /<skill-name> consumes pending_handoff like a normal user turn
+    hub.emit("cx-1", 0, EventBody::TurnEnd { stop_reason: Some("completed".into()), model: None });
+    hub.send("cx-1", "/my-skill run check", vec![], false, None).unwrap();
+    let sent_skill = match rx.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(sent_skill.contains("<yi-account-handoff>digest</yi-account-handoff>"), "{sent_skill}");
+    assert!(sent_skill.ends_with("/my-skill run check"), "{sent_skill}");
+    assert!(rt.turn.lock().unwrap().pending_handoff.is_none());
+}
+
+#[test]
+fn non_codex_command_cache_isolates_cwd_and_account_with_cold_skill_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home) = (tmp.path().join("yi-base"), tmp.path().join("home"));
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(repo_a.join(".git")).unwrap();
+    std::fs::create_dir_all(repo_b.join(".git")).unwrap();
+
+    let k_user = home.join(".kiro/skills/user-kiro/SKILL.md");
+    let k_b = repo_b.join(".kiro/skills/repo-b-only/SKILL.md");
+    std::fs::create_dir_all(k_user.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(k_b.parent().unwrap()).unwrap();
+    std::fs::write(&k_user, "---\nname: user-kiro\ndescription: User Kiro\n---\n").unwrap();
+    std::fs::write(&k_b, "---\nname: repo-b-only\ndescription: Repo B Kiro\n---\n").unwrap();
+
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts.clone());
+    let mk_claude_acc = |label: &str| {
+        accounts
+            .save(crate::accounts::SaveAccountRequest {
+                tool: ToolKind::Claude,
+                label: Some(label.into()),
+                auth_kind: Some(AccountAuthKind::ApiKey),
+                api_config: Some(ApiKeyConfig { api_key: format!("sk-{label}"), ..Default::default() }),
+                ..Default::default()
+            })
+            .unwrap()
+            .id
+    };
+    let acc1 = mk_claude_acc("c1");
+    let acc2 = mk_claude_acc("c2");
+
+    let mut _rxs = Vec::new();
+    let mut mk = |sid: &str, tool: ToolKind, cwd: &Path, acc: Option<&str>, running: bool| {
+        let rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 100);
+        let rt = hub.get(sid).unwrap();
+        {
+            let mut i = rt.info.lock().unwrap();
+            i.tool = tool;
+            i.cwd = cwd.to_string_lossy().into_owned();
+            i.account_id = acc.map(str::to_string);
+        }
+        {
+            let mut proc = rt.proc.lock().unwrap();
+            proc.launched_account = acc.map(str::to_string);
+            if !running {
+                proc.cmd = None;
+            }
+        }
+        if running {
+            _rxs.push(rx);
+        }
+    };
+
+    mk("cl-a1", ToolKind::Claude, &repo_a, Some(&acc1), true);
+    mk("cl-a1-cold", ToolKind::Claude, &repo_a, Some(&acc1), false);
+    mk("cl-b1", ToolKind::Claude, &repo_b, Some(&acc1), false);
+    mk("cl-a2", ToolKind::Claude, &repo_a, Some(&acc2), false);
+    mk("kiro-cold-a", ToolKind::Kiro, &repo_a, None, false);
+    mk("kiro-cold-b", ToolKind::Kiro, &repo_b, None, false);
+
+    Emitter { hub: hub.clone(), sid: "cl-a1".into(), gen: 0 }.commands(vec![SlashCommand {
+        name: "only-in-a".into(),
+        description: "Repo A".into(),
+        hint: String::new(),
+        kind: Some("skill".into()),
+        display_name: None,
+        scope: Some("repo".into()),
+    }]);
+
+    assert_eq!(hub.session_commands("cl-a1-cold").unwrap()[0].name, "only-in-a");
+    assert!(hub.session_commands("cl-b1").unwrap().is_empty(), "Repo A cache must not leak to Repo B");
+    assert!(hub.session_commands("cl-a2").unwrap().is_empty(), "acc1 cache must not leak to acc2");
+
+    let kiro_a = hub.session_commands("kiro-cold-a").unwrap();
+    assert_eq!(kiro_a.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), vec!["user-kiro"]);
+    let kiro_b = hub.session_commands("kiro-cold-b").unwrap();
+    assert_eq!(
+        kiro_b.iter().map(|c| (c.name.as_str(), c.kind.as_deref(), c.scope.as_deref())).collect::<Vec<_>>(),
+        vec![("repo-b-only", Some("skill"), Some("repo")), ("user-kiro", Some("skill"), Some("user"))]
+    );
+}
+
+#[test]
+fn non_codex_deliver_keeps_checkpoints_for_skills_while_deferring_handoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home) = (tmp.path().join("yi-base"), tmp.path().join("home"));
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("f.txt"), "v0\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts);
+    let sid = "00000000-0000-4000-8000-000000000077";
+    let mut rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Idle, 100);
+    let rt = hub.get(sid).unwrap();
+    let info = {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Kiro;
+        i.cwd = repo.to_string_lossy().into_owned();
+        i.clone()
+    };
+    let expected_fp = hub.session_launch_fingerprint(&hub.settings.read().unwrap(), &info, false, None);
+    rt.proc.lock().unwrap().mcp_fingerprint = expected_fp;
+    Emitter { hub: hub.clone(), sid: sid.into(), gen: 0 }.commands(vec![
+        SlashCommand { name: "compact".into(), description: "Compact".into(), hint: String::new(), kind: None, display_name: None, scope: None },
+        SlashCommand { name: "deploy-app".into(), description: "Deploy".into(), hint: String::new(), kind: Some("skill".into()), display_name: None, scope: Some("repo".into()) },
+    ]);
+
+    // /compact: skips checkpoint and keeps pending_handoff deferred
+    rt.turn.lock().unwrap().pending_handoff = Some("<yi-account-handoff>digest</yi-account-handoff>".into());
+    hub.send(sid, "/compact", vec![], false, None).unwrap();
+    let sent_cmp = match rx.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert_eq!(sent_cmp, "/compact");
+    assert!(rt.turn.lock().unwrap().active_checkpoint.is_none());
+    assert!(rt.turn.lock().unwrap().pending_handoff.is_some());
+
+    // /<skill>: captures git checkpoint while still deferring pending_handoff so leading `/` stays intact
+    hub.emit(sid, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    hub.send(sid, "/deploy-app prod", vec![], false, None).unwrap();
+    let sent_sk = match rx.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert_eq!(sent_sk, "/deploy-app prod");
+    assert!(rt.turn.lock().unwrap().active_checkpoint.is_some(), "skill invocation must track checkpoint");
+    assert!(rt.turn.lock().unwrap().pending_handoff.is_some(), "non-Codex /skill must keep leading / before handoff");
+}
+
+#[test]
+fn session_commands_and_skill_check_invalidate_on_account_switch_and_worktree_cwd_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (base, home) = (tmp.path().join("yi-base"), tmp.path().join("home"));
+    let repo = tmp.path().join("repo-main");
+    let wt = tmp.path().join("repo-wt");
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&wt).unwrap();
+
+    // 1. ProcessRt::retire_cmd clears commands/commands_key even when proc.cmd is None
+    let mut rt_unit = ProcessRt::new();
+    rt_unit.commands.push(SlashCommand {
+        name: "stale".into(),
+        description: "desc".into(),
+        hint: String::new(),
+        kind: Some("skill".into()),
+        display_name: None,
+        scope: Some("user".into()),
+    });
+    rt_unit.commands_key = Some("claude|/repo|acc1".into());
+    assert!(rt_unit.retire_cmd().is_none());
+    assert_eq!(rt_unit.generation, 0);
+    assert!(rt_unit.commands.is_empty());
+    assert!(rt_unit.commands_key.is_none());
+
+    let accounts = Arc::new(crate::accounts::AccountManager::with_dirs(base, home));
+    let hub = Hub::with_accounts(Store::open_memory().unwrap(), DaemonSettings::default(), accounts.clone());
+    let mk_claude_acc = |label: &str| {
+        accounts
+            .save(crate::accounts::SaveAccountRequest {
+                tool: ToolKind::Claude,
+                label: Some(label.into()),
+                auth_kind: Some(AccountAuthKind::ApiKey),
+                api_config: Some(ApiKeyConfig { api_key: format!("sk-{label}"), ..Default::default() }),
+                ..Default::default()
+            })
+            .unwrap()
+            .id
+    };
+    let acc1 = mk_claude_acc("acc1");
+    let acc2 = mk_claude_acc("acc2");
+    accounts.activate(ToolKind::Claude, &acc1).unwrap();
+
+    let _rx = live(&hub, "s-cmd", SessionMode::Structured, SessionStatus::Idle, 100);
+    let rt = hub.get("s-cmd").unwrap();
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = repo.to_string_lossy().into_owned();
+        i.account_id = Some(acc1.clone());
+    }
+    rt.proc.lock().unwrap().launched_account = Some(acc1.clone());
+    Emitter { hub: hub.clone(), sid: "s-cmd".into(), gen: 0 }.commands(vec![SlashCommand {
+        name: "acc1-only-skill".into(),
+        description: "Acc1".into(),
+        hint: String::new(),
+        kind: Some("skill".into()),
+        display_name: None,
+        scope: Some("user".into()),
+    }]);
+
+    // Simulate process exit (emit.rs: cmd = None while proc.commands stays populated)
+    rt.proc.lock().unwrap().cmd = None;
+    let info_acc1 = rt.info.lock().unwrap().clone();
+    assert_eq!(hub.session_commands("s-cmd").unwrap()[0].name, "acc1-only-skill");
+    assert!(hub.is_skill_invocation(&rt, &info_acc1, "/acc1-only-skill run"));
+
+    // 2. Explicit account switch on stopped session invalidates stale proc.commands
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.account_id = Some(acc2.clone());
+    }
+    let info_acc2 = rt.info.lock().unwrap().clone();
+    assert!(hub.session_commands("s-cmd").unwrap().is_empty(), "acc1 proc.commands must not leak after switching to acc2");
+    assert!(!hub.is_skill_invocation(&rt, &info_acc2, "/acc1-only-skill run"));
+
+    // 3. Worktree cwd switch invalidates stale proc.commands for the original cwd even on the same account
+    {
+        let mut i = rt.info.lock().unwrap();
+        i.account_id = Some(acc1.clone());
+        i.cwd = wt.to_string_lossy().into_owned();
+    }
+    let info_wt = rt.info.lock().unwrap().clone();
+    assert!(hub.session_commands("s-cmd").unwrap().is_empty(), "main repo proc.commands must not leak after switching into worktree");
+    assert!(!hub.is_skill_invocation(&rt, &info_wt, "/acc1-only-skill run"));
+
+    // 4. Session following active account (account_id = None) invalidates when host active account changes
+    let _rx2 = live(&hub, "s-active", SessionMode::Structured, SessionStatus::Idle, 100);
+    let rt2 = hub.get("s-active").unwrap();
+    {
+        let mut i = rt2.info.lock().unwrap();
+        i.tool = ToolKind::Claude;
+        i.cwd = repo.to_string_lossy().into_owned();
+        i.account_id = None;
+    }
+    rt2.proc.lock().unwrap().launched_account = Some(acc1.clone());
+    Emitter { hub: hub.clone(), sid: "s-active".into(), gen: 0 }.commands(vec![SlashCommand {
+        name: "active-acc1-skill".into(),
+        description: "Active".into(),
+        hint: String::new(),
+        kind: Some("skill".into()),
+        display_name: None,
+        scope: Some("user".into()),
+    }]);
+    rt2.proc.lock().unwrap().cmd = None;
+    accounts.activate(ToolKind::Claude, &acc2).unwrap();
+    let info_active2 = rt2.info.lock().unwrap().clone();
+    assert!(hub.session_commands("s-active").unwrap().is_empty(), "old active account commands must not leak when default account switches");
+    assert!(!hub.is_skill_invocation(&rt2, &info_active2, "/active-acc1-skill run"));
+}
+
+#[tokio::test]
+async fn command_flights_dedupes_concurrent_probes_and_allows_retry_on_error() {
+    use std::sync::atomic::AtomicUsize;
+
+    let flights = Arc::new(super::CommandFlights::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let sample = SlashCommand {
+        name: "lint".into(),
+        description: "Lint".into(),
+        hint: String::new(),
+        kind: Some("skill".into()),
+        display_name: None,
+        scope: Some("repo".into()),
+    };
+
+    // 1. Concurrent callers share one in-flight execution
+    let c1 = Arc::clone(&calls);
+    let e1 = Arc::clone(&entered);
+    let r1 = Arc::clone(&release);
+    let f1 = Arc::clone(&flights);
+    let s1 = sample.clone();
+    let t1 = tokio::spawn(async move {
+        f1.run("codex|/repo|acc1".into(), move || async move {
+            c1.fetch_add(1, Ordering::SeqCst);
+            e1.notify_one();
+            r1.notified().await;
+            Ok(vec![s1])
+        })
+        .await
+    });
+
+    entered.notified().await;
+
+    let c2 = Arc::clone(&calls);
+    let f2 = Arc::clone(&flights);
+    let s2 = sample.clone();
+    let t2 = tokio::spawn(async move {
+        f2.run("codex|/repo|acc1".into(), move || async move {
+            c2.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![s2])
+        })
+        .await
+    });
+
+    tokio::task::yield_now().await;
+    release.notify_one();
+
+    let (res1, res2) = tokio::join!(t1, t2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(res1.unwrap().unwrap(), vec![sample.clone()]);
+    assert_eq!(res2.unwrap().unwrap(), vec![sample.clone()]);
+    assert!(flights.map.lock().unwrap().is_empty());
+
+    // 2. Errors propagate without sticking and allow immediate retry
+    let entered2 = Arc::new(tokio::sync::Notify::new());
+    let release2 = Arc::new(tokio::sync::Notify::new());
+    let c3 = Arc::clone(&calls);
+    let e3 = Arc::clone(&entered2);
+    let r3 = Arc::clone(&release2);
+    let f3 = Arc::clone(&flights);
+    let t3 = tokio::spawn(async move {
+        f3.run("codex|/repo|acc1".into(), move || async move {
+            c3.fetch_add(1, Ordering::SeqCst);
+            e3.notify_one();
+            r3.notified().await;
+            bail!("probe failed")
+        })
+        .await
+    });
+
+    entered2.notified().await;
+
+    let c4 = Arc::clone(&calls);
+    let f4 = Arc::clone(&flights);
+    let s4 = sample.clone();
+    let t4 = tokio::spawn(async move {
+        f4.run("codex|/repo|acc1".into(), move || async move {
+            c4.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![s4])
+        })
+        .await
+    });
+
+    tokio::task::yield_now().await;
+    release2.notify_one();
+
+    let (res3, res4) = tokio::join!(t3, t4);
+    assert!(res3.unwrap().unwrap_err().to_string().contains("probe failed"));
+    assert!(res4.unwrap().unwrap_err().to_string().contains("probe failed"));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(flights.map.lock().unwrap().is_empty());
+
+    let c5 = Arc::clone(&calls);
+    let s5 = sample.clone();
+    let recovered = flights
+        .run("codex|/repo|acc1".into(), move || async move {
+            c5.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![s5])
+        })
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    assert_eq!(recovered, vec![sample.clone()]);
+    assert!(flights.map.lock().unwrap().is_empty());
+
+    // 3. Aborting the leader future leaves followers unaffected
+    let entered3 = Arc::new(tokio::sync::Notify::new());
+    let release3 = Arc::new(tokio::sync::Notify::new());
+    let e5 = Arc::clone(&entered3);
+    let r5 = Arc::clone(&release3);
+    let f5 = Arc::clone(&flights);
+    let s6 = sample.clone();
+    let leader = tokio::spawn(async move {
+        f5.run("codex|/repo|acc1".into(), move || async move {
+            e5.notify_one();
+            r5.notified().await;
+            Ok(vec![s6])
+        })
+        .await
+    });
+    entered3.notified().await;
+
+    let f6 = Arc::clone(&flights);
+    let follower = f6.run("codex|/repo|acc1".into(), || async {
+        panic!("follower must share leader flight");
+    });
+    tokio::pin!(follower);
+    tokio::select! {
+        biased;
+        _ = &mut follower => panic!("follower resolved prematurely"),
+        _ = std::future::ready(()) => {}
+    }
+
+    leader.abort();
+    let _ = leader.await;
+    release3.notify_one();
+    assert_eq!(follower.await.unwrap(), vec![sample]);
+    assert!(flights.map.lock().unwrap().is_empty());
 }

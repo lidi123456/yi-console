@@ -47,6 +47,109 @@ fn kiro_cached_email(snap: &SnapshotBundle) -> Option<String> {
     KIRO_EMAILS.lock().unwrap().get(&kiro_token_key(snap)?).cloned()
 }
 
+fn is_dir_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_type().is_dir() && (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0))
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+fn link_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(src, dst)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let dst_s = dst.to_string_lossy().to_string();
+        let src_s = src.to_string_lossy().to_string();
+        let st = Command::new("cmd")
+            .args(["/C", "mklink", "/J", &dst_s, &src_s])
+            .creation_flags(0x0800_0000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(std::io::ErrorKind::Other, "mklink failed"))
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (src, dst);
+        Ok(())
+    }
+}
+
+fn unlink_dir_link(p: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return;
+    };
+    if !is_dir_link(&meta) {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(p);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Share host `skills/` and `commands/` with isolated `CLAUDE_CONFIG_DIR` / `QODER_CONFIG_DIR` profiles
+/// via directory symlinks/junctions so multi-account sessions keep custom host skills.
+fn sync_host_skill_links(host_config_dir: &Path, isolated_dir: &Path) {
+    if !host_config_dir.exists() {
+        return;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::canonicalize(host_config_dir), std::fs::canonicalize(isolated_dir)) {
+        if a == b {
+            return;
+        }
+    }
+    if std::fs::create_dir_all(isolated_dir).is_err() {
+        return;
+    }
+    for sub in ["skills", "commands"] {
+        let src = host_config_dir.join(sub);
+        let dst = isolated_dir.join(sub);
+        if src.is_dir() {
+            match std::fs::symlink_metadata(&dst) {
+                Err(_) => {
+                    let _ = link_dir(&src, &dst);
+                }
+                Ok(meta) if is_dir_link(&meta) => {
+                    let same_target = std::fs::canonicalize(&dst)
+                        .and_then(|d| std::fs::canonicalize(&src).map(|s| d == s))
+                        .unwrap_or(false);
+                    if !same_target || !dst.is_dir() {
+                        unlink_dir_link(&dst);
+                        if std::fs::symlink_metadata(&dst).is_err() {
+                            let _ = link_dir(&src, &dst);
+                        }
+                    }
+                }
+                Ok(_) => {}
+            }
+        } else if std::fs::symlink_metadata(&dst).is_ok_and(|m| is_dir_link(&m)) && !dst.exists() {
+            unlink_dir_link(&dst);
+        }
+    }
+}
+
 /// Ask `kiro-cli whoami --format json` who is signed in, with HOME and the data dirs pointed at `home`
 /// (None: the host's own). Blocking, at most 15s.
 fn run_kiro_whoami(home: Option<&Path>) -> Option<String> {
@@ -467,6 +570,10 @@ impl AccountManager {
 
     pub fn base_dir(&self) -> &Path {
         &self.base_dir
+    }
+
+    pub fn home_dir(&self) -> &Path {
+        &self.home_dir
     }
 
     pub fn account_dir(&self, tool: ToolKind, account_id: &str) -> PathBuf {
@@ -930,6 +1037,7 @@ impl AccountManager {
             }
             (ToolKind::Claude, AccountAuthKind::Oauth) => {
                 let dir = self.profile_home(ToolKind::Claude, &acc.id);
+                sync_host_skill_links(&self.native_claude_dir(), &dir);
                 env.insert("CLAUDE_CONFIG_DIR".into(), dir.display().to_string());
                 env_unset.extend(
                     [
@@ -945,6 +1053,7 @@ impl AccountManager {
             }
             (ToolKind::Claude, AccountAuthKind::ApiKey) => {
                 let dir = self.profile_home(ToolKind::Claude, &acc.id);
+                sync_host_skill_links(&self.native_claude_dir(), &dir);
                 let _ = std::fs::create_dir_all(&dir);
                 env.insert("CLAUDE_CONFIG_DIR".into(), dir.display().to_string());
                 if let Some(cfg) = &acc.api_config {
@@ -1037,6 +1146,7 @@ impl AccountManager {
             }
             (ToolKind::Qoder, AccountAuthKind::Oauth) => {
                 let dir = self.profile_home(ToolKind::Qoder, &acc.id);
+                sync_host_skill_links(&self.home_dir.join(".qoder"), &dir);
                 env.insert("QODER_CONFIG_DIR".into(), dir.display().to_string());
                 env_unset.push("QODER_PERSONAL_ACCESS_TOKEN".into());
                 data_dir = Some(dir);
@@ -1045,6 +1155,7 @@ impl AccountManager {
                 // qodercli only reads a Personal Access Token from this variable; it has no base URL / auth token
                 // settings. A `/login` session takes precedence over it, so the profile gets its own empty config dir.
                 let dir = self.profile_home(ToolKind::Qoder, &acc.id);
+                sync_host_skill_links(&self.home_dir.join(".qoder"), &dir);
                 let _ = std::fs::create_dir_all(&dir);
                 env.insert("QODER_CONFIG_DIR".into(), dir.display().to_string());
                 data_dir = Some(dir);
@@ -1607,8 +1718,15 @@ impl AccountManager {
             self.save_file(&g)?;
         }
         self.runtime.lock().unwrap().remove(&(tool, account_id.to_string()));
+        let prof_home = self.profile_home(tool, account_id);
+        for sub in ["skills", "commands"] {
+            unlink_dir_link(&prof_home.join(sub));
+        }
         let dir = self.account_dir(tool, account_id);
-        if dir.exists() {
+        let safe_to_rm = !["skills", "commands"].iter().any(|sub| {
+            std::fs::symlink_metadata(prof_home.join(sub)).is_ok_and(|m| is_dir_link(&m))
+        });
+        if dir.exists() && safe_to_rm {
             let _ = std::fs::remove_dir_all(&dir);
         }
         Ok(())
@@ -4988,6 +5106,60 @@ mod tests {
             "ext-codex-999"
         ));
         assert!(crate::history::codex_stem_matches_id(&src_rollout, ext_id));
+    }
+
+    #[test]
+    fn isolated_claude_and_qoder_accounts_link_host_skills_and_unlink_safely_on_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base");
+        let home = tmp.path().join("home");
+
+        let claude_host_skill = home.join(".claude/skills/my-skill/SKILL.md");
+        let claude_host_cmd = home.join(".claude/commands/my-cmd.md");
+        let qoder_host_skill = home.join(".qoder/skills/q-skill/SKILL.md");
+        std::fs::create_dir_all(claude_host_skill.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(claude_host_cmd.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(qoder_host_skill.parent().unwrap()).unwrap();
+        std::fs::write(&claude_host_skill, "---\nname: my-skill\n---\n").unwrap();
+        std::fs::write(&claude_host_cmd, "# cmd\n").unwrap();
+        std::fs::write(&qoder_host_skill, "---\nname: q-skill\n---\n").unwrap();
+
+        let mgr = AccountManager::with_dirs(base, home);
+        let c_acc = mgr
+            .save(SaveAccountRequest {
+                tool: ToolKind::Claude,
+                label: Some("Claude API".into()),
+                auth_kind: Some(AccountAuthKind::ApiKey),
+                api_config: Some(ApiKeyConfig { api_key: "sk-ant".into(), ..Default::default() }),
+                ..Default::default()
+            })
+            .unwrap();
+        let q_acc = mgr
+            .save(SaveAccountRequest {
+                tool: ToolKind::Qoder,
+                label: Some("Qoder PAT".into()),
+                auth_kind: Some(AccountAuthKind::ApiKey),
+                api_config: Some(ApiKeyConfig { api_key: "q-pat".into(), ..Default::default() }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let c_resolved = mgr.resolve(ToolKind::Claude, Some(&c_acc.id)).unwrap();
+        let c_dir = std::path::PathBuf::from(c_resolved.env.get("CLAUDE_CONFIG_DIR").unwrap());
+        assert!(c_dir.join("skills/my-skill/SKILL.md").is_file());
+        assert!(c_dir.join("commands/my-cmd.md").is_file());
+
+        let q_resolved = mgr.resolve(ToolKind::Qoder, Some(&q_acc.id)).unwrap();
+        let q_dir = std::path::PathBuf::from(q_resolved.env.get("QODER_CONFIG_DIR").unwrap());
+        assert!(q_dir.join("skills/q-skill/SKILL.md").is_file());
+
+        mgr.delete(ToolKind::Claude, &c_acc.id).unwrap();
+        mgr.delete(ToolKind::Qoder, &q_acc.id).unwrap();
+        assert!(!c_dir.exists());
+        assert!(!q_dir.exists());
+        assert!(claude_host_skill.is_file(), "deleting isolated Claude account must preserve host skills");
+        assert!(claude_host_cmd.is_file(), "deleting isolated Claude account must preserve host commands");
+        assert!(qoder_host_skill.is_file(), "deleting isolated Qoder account must preserve host skills");
     }
 }
 
