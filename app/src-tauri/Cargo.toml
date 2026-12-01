@@ -1,6 +1,6 @@
 [package]
 name = "yi-console"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "Yi Console desktop / Android client"
 license = "MIT"
