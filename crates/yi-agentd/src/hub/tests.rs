@@ -346,6 +346,17 @@ fn model_choices_never_wait_for_cursor_and_only_switch_answers_fill_the_cache() 
 #[test]
 fn switching_to_model_without_effort_clears_previous_effort() {
     let (hub, em, mut rx) = test_emitter();
+    // spec_for resolves the tool binary; point it at a stub so the test doesn't need agy installed
+    let tmp = tempfile::tempdir().unwrap();
+    let fake_agy = tmp.path().join("agy");
+    std::fs::write(&fake_agy, "").unwrap();
+    hub.settings.write().unwrap().tools.insert(
+        "antigravity".into(),
+        yi_proto::ToolOverride {
+            command: fake_agy.display().to_string(),
+            ..Default::default()
+        },
+    );
     hub.get("s").unwrap().info.lock().unwrap().tool = ToolKind::Antigravity;
     let model = |id: &str, efforts: &[&str]| ModelOption {
         id: id.into(),
@@ -4107,6 +4118,16 @@ async fn browser_session_container_lifecycle_and_copilot_sharing() {
     std::fs::write(&fake_chrome, b"").unwrap();
     let mut settings = DaemonSettings::default();
     settings.browser.executable_path = Some(fake_chrome.to_string_lossy().into_owned());
+    // The Copilot side chat runs claude; point it at a stub so the test doesn't need claude installed
+    let fake_claude = dir.path().join("claude");
+    std::fs::write(&fake_claude, b"").unwrap();
+    settings.tools.insert(
+        "claude".into(),
+        yi_proto::ToolOverride {
+            command: fake_claude.display().to_string(),
+            ..Default::default()
+        },
+    );
     let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
 
     // 1. Creating a Browser session always defaults to Native engine and creates a persistent container

@@ -222,26 +222,57 @@ struct IndexedFile {
     defs: Vec<IndexedDef>,
 }
 
+/// Immutable name lookup over one workspace's indexed files. Callers keep the `Arc` returned by
+/// `update_workspace_index`, so another workspace evicting this one from `INDEX_CACHE` between the
+/// update and the query cannot empty the results.
+#[derive(Default)]
+struct IndexLookup {
+    files: HashMap<String, Arc<IndexedFile>>,
+    by_name: HashMap<String, Vec<(String, usize)>>,
+}
+
+impl IndexLookup {
+    fn query(&self, symbol: &str) -> Vec<(String, LangFamily, IndexedDef)> {
+        let Some(hits) = self.by_name.get(symbol) else {
+            return Vec::new();
+        };
+        hits.iter()
+            .filter_map(|(rel, idx)| {
+                let f = self.files.get(rel)?;
+                let d = f.defs.get(*idx)?;
+                Some((rel.clone(), f.lang, d.clone()))
+            })
+            .collect()
+    }
+}
+
 #[derive(Default)]
 struct WorkspaceIndex {
     files: HashMap<String, Arc<IndexedFile>>,
-    by_name: HashMap<String, Vec<(String, usize)>>,
+    lookup: Arc<IndexLookup>,
     last_used: u64,
 }
 
 impl WorkspaceIndex {
     fn rebuild_lookup(&mut self) {
-        self.by_name.clear();
+        let mut by_name: HashMap<String, Vec<(String, usize)>> = HashMap::new();
         let mut paths: Vec<&String> = self.files.keys().collect();
         paths.sort();
         for p in paths {
             if let Some(f) = self.files.get(p) {
                 for (idx, d) in f.defs.iter().enumerate() {
-                    self.by_name.entry(d.name.clone()).or_default().push((p.clone(), idx));
+                    by_name.entry(d.name.clone()).or_default().push((p.clone(), idx));
                 }
             }
         }
+        self.lookup = Arc::new(IndexLookup { files: self.files.clone(), by_name });
     }
+}
+
+/// Result of refreshing a workspace index: the workspace file list plus the lookup built from it
+struct IndexedWorkspace {
+    files: Vec<String>,
+    lookup: Arc<IndexLookup>,
 }
 
 static INDEX_CACHE: Mutex<Option<(u64, HashMap<String, WorkspaceIndex>)>> = Mutex::new(None);
@@ -2086,11 +2117,11 @@ fn find_enclosing_container(lang: LangFamily, text: &str, target_line: usize) ->
     None
 }
 
-fn update_workspace_index(root_dir: &Path) -> Vec<String> {
+fn update_workspace_index(root_dir: &Path) -> IndexedWorkspace {
     update_workspace_index_inner(root_dir, || {})
 }
 
-fn update_workspace_index_inner(root_dir: &Path, on_after_snapshot: impl FnOnce()) -> Vec<String> {
+fn update_workspace_index_inner(root_dir: &Path, on_after_snapshot: impl FnOnce()) -> IndexedWorkspace {
     let root_canon = canon_clean(root_dir).unwrap_or_else(|| root_dir.to_path_buf());
     let root_key = workspace_cache_key(&root_canon);
     let ws_lock = workspace_update_lock(&root_key);
@@ -2109,7 +2140,10 @@ fn update_workspace_index_inner(root_dir: &Path, on_after_snapshot: impl FnOnce(
 
     // Open root handle with O_NOFOLLOW traversal before enumerating/reading so a swapped root cannot be followed
     let Some(root_handle) = DirHandle::open_root(&root_canon) else {
-        return crate::fsapi::file_list(&root_canon).as_ref().clone();
+        return IndexedWorkspace {
+            files: crate::fsapi::file_list(&root_canon).as_ref().clone(),
+            lookup: Arc::default(),
+        };
     };
     let file_list = crate::fsapi::file_list(&root_canon);
     let started = Instant::now();
@@ -2180,33 +2214,11 @@ fn update_workspace_index_inner(root_dir: &Path, on_after_snapshot: impl FnOnce(
         changed = true;
     }
 
-    if changed || was_evicted || (ws.by_name.is_empty() && !ws.files.is_empty()) {
+    if changed || was_evicted || (ws.lookup.by_name.is_empty() && !ws.files.is_empty()) {
         ws.rebuild_lookup();
     }
 
-    file_list.as_ref().clone()
-}
-
-fn query_index(root_dir: &Path, symbol: &str) -> Vec<(String, LangFamily, IndexedDef)> {
-    let root_canon = canon_clean(root_dir).unwrap_or_else(|| root_dir.to_path_buf());
-    let root_key = workspace_cache_key(&root_canon);
-    let guard = INDEX_CACHE.lock().unwrap();
-    let Some((_, cache)) = guard.as_ref() else {
-        return Vec::new();
-    };
-    let Some(ws) = cache.get(&root_key) else {
-        return Vec::new();
-    };
-    let Some(hits) = ws.by_name.get(symbol) else {
-        return Vec::new();
-    };
-    hits.iter()
-        .filter_map(|(rel, idx)| {
-            let f = ws.files.get(rel)?;
-            let d = f.defs.get(*idx)?;
-            Some((rel.clone(), f.lang, d.clone()))
-        })
-        .collect()
+    IndexedWorkspace { files: file_list.as_ref().clone(), lookup: ws.lookup.clone() }
 }
 
 // ---------- Path, tsconfig alias & import tracking ----------
@@ -3065,7 +3077,7 @@ fn top_package(rel: &str) -> &str {
 fn resolve_definition(provider: &str, req: &DefRequest) -> Result<NavDefinitionResult> {
     let raw_root = crate::paths::expand(&req.root);
     let root_dir = expand_root(&req.root)?;
-    let all_files = update_workspace_index(&root_dir);
+    let IndexedWorkspace { files: all_files, lookup: index } = update_workspace_index(&root_dir);
     let cur_rel = normalize_rel_path(&root_dir, Some(&raw_root), &req.path);
     let req_kind = req.kind.as_deref().unwrap_or("auto");
 
@@ -3342,7 +3354,7 @@ fn resolve_definition(provider: &str, req: &DefRequest) -> Result<NavDefinitionR
     // 3. Workspace index matches (skipping the active unsaved buffer's stale disk entry & shadowed imports)
     if !shadowed_by_local {
         let caller_is_test = is_test_path(&cur_rel);
-        for (rel, lang, def) in query_index(&root_dir, symbol) {
+        for (rel, lang, def) in index.query(symbol) {
             if has_draft_content && !cur_rel.is_empty() && norm_cmp(&rel) == norm_cmp(&cur_rel) {
                 continue;
             }
@@ -4077,9 +4089,9 @@ mod tests {
         #[cfg(unix)]
         assert!(dh.open_contained(&root_canon, "src/in_link.ts").is_some());
 
-        let files = update_workspace_index(&root_canon);
-        assert!(files.iter().any(|p| p == "src/ok.ts"));
-        let hits = query_index(&root_canon, "leakFileSym");
+        let ws = update_workspace_index(&root_canon);
+        assert!(ws.files.iter().any(|p| p == "src/ok.ts"));
+        let hits = ws.lookup.query("leakFileSym");
         assert!(hits.is_empty());
     }
 
@@ -4152,9 +4164,9 @@ mod tests {
         assert!(dh.open_contained(&repo_canon, "src/ok.ts").is_some());
         assert!(dh.open_contained(&repo_canon, "ext/secret.ts").is_none());
 
-        update_workspace_index(&repo_canon);
-        assert!(!query_index(&repo_canon, "insideCaseSym").is_empty());
-        assert!(query_index(&repo_canon, "secretCaseSym").is_empty());
+        let ws = update_workspace_index(&repo_canon);
+        assert!(!ws.lookup.query("insideCaseSym").is_empty());
+        assert!(ws.lookup.query("secretCaseSym").is_empty());
     }
 
     #[test]
@@ -4164,8 +4176,7 @@ mod tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a.ts"), "export const initialRaceSym = 1;\n").unwrap();
 
-        update_workspace_index(&root);
-        assert!(!query_index(&root, "initialRaceSym").is_empty());
+        assert!(!update_workspace_index(&root).lookup.query("initialRaceSym").is_empty());
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let root1 = root.clone();
@@ -4190,9 +4201,11 @@ mod tests {
         t1.join().unwrap();
         t2.join().unwrap();
 
-        assert!(query_index(&root, "initialRaceSym").is_empty());
-        assert!(!query_index(&root, "updatedAfterRaceSym").is_empty());
-        assert!(!query_index(&root, "addedRaceSym").is_empty());
+        // Files are unchanged since t2's refresh, so this reuses the cached entries and would expose a lost update
+        let ws = update_workspace_index(&root);
+        assert!(ws.lookup.query("initialRaceSym").is_empty());
+        assert!(!ws.lookup.query("updatedAfterRaceSym").is_empty());
+        assert!(!ws.lookup.query("addedRaceSym").is_empty());
     }
 
     #[test]
@@ -4203,13 +4216,13 @@ mod tests {
         std::fs::write(w1.join("src/keep.ts"), "export const keepAfterEvictSym = 1;\n").unwrap();
         std::fs::write(w1.join("src/change.ts"), "export const oldChangeSym = 1;\n").unwrap();
 
-        update_workspace_index(&w1);
-        assert!(!query_index(&w1, "keepAfterEvictSym").is_empty());
-        assert!(!query_index(&w1, "oldChangeSym").is_empty());
+        let before = update_workspace_index(&w1);
+        assert!(!before.lookup.query("keepAfterEvictSym").is_empty());
+        assert!(!before.lookup.query("oldChangeSym").is_empty());
 
         std::fs::write(w1.join("src/change.ts"), "export const newChangeSym = 200;\n").unwrap();
         let mut other_tmps = Vec::new();
-        update_workspace_index_inner(&w1, || {
+        let after = update_workspace_index_inner(&w1, || {
             for i in 0..MAX_CACHED_WORKSPACES {
                 let d = tempfile::tempdir().unwrap();
                 let r = canon_clean(d.path()).unwrap();
@@ -4220,9 +4233,11 @@ mod tests {
             }
         });
 
-        assert!(query_index(&w1, "oldChangeSym").is_empty());
-        assert!(!query_index(&w1, "newChangeSym").is_empty());
-        assert!(!query_index(&w1, "keepAfterEvictSym").is_empty());
+        assert!(after.lookup.query("oldChangeSym").is_empty());
+        assert!(!after.lookup.query("newChangeSym").is_empty());
+        assert!(!after.lookup.query("keepAfterEvictSym").is_empty());
+        // The lookup handed out before the refresh is an immutable snapshot
+        assert!(!before.lookup.query("oldChangeSym").is_empty());
         drop(other_tmps);
     }
 
@@ -4291,9 +4306,9 @@ mod tests {
         let (file, _) = handle.open_contained(&root, r"src/a\b.ts").unwrap();
         assert!(read_text_from_file(file).unwrap().contains("backslashFileSym"));
 
-        update_workspace_index(&root);
-        let bs_hits = query_index(&root, "backslashFileSym");
-        let decoy_hits = query_index(&root, "nestedDecoySym");
+        let ws = update_workspace_index(&root);
+        let bs_hits = ws.lookup.query("backslashFileSym");
+        let decoy_hits = ws.lookup.query("nestedDecoySym");
         assert_eq!(bs_hits.len(), 1);
         assert_eq!(bs_hits[0].0, r"src/a\b.ts");
         assert_eq!(decoy_hits.len(), 1);

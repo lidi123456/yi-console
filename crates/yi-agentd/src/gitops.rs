@@ -4861,8 +4861,12 @@ mod tests {
 
         assert_eq!(blob(&cwd, "src/a.txt", "HEAD").unwrap()["text"], "two\n");
         assert_eq!(blob(&cwd, "src/a.txt", &format!("{head}^")).unwrap()["text"], "one\n");
-        // Windows-style separators are accepted
-        assert_eq!(blob(&cwd, "src\\a.txt", &first).unwrap()["text"], "one\n");
+        // Windows-style separators are accepted on Windows; elsewhere `\` is part of the file name
+        if cfg!(windows) {
+            assert_eq!(blob(&cwd, "src\\a.txt", &first).unwrap()["text"], "one\n");
+        } else {
+            assert_eq!(blob(&cwd, "src\\a.txt", &first).unwrap()["exists"], false);
+        }
         // Added in the second commit: missing in its parent; a root commit has no parent at all
         assert_eq!(blob(&cwd, "bin.dat", &format!("{head}^")).unwrap()["exists"], false);
         assert_eq!(blob(&cwd, "src/a.txt", &format!("{first}^")).unwrap()["exists"], false);
