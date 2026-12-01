@@ -12,6 +12,7 @@ import { canUseBrowser } from '../browserUse';
 import { clampZoom, isDefaultZoom } from '../browserZoom';
 import { writeClipboard } from '../clipboard';
 import { getT } from '../i18n';
+import { isHttpPreviewBase } from '../previewSupport';
 import { errorToast, hostStatus, sessionInfo, toast, useStore } from '../store';
 import { hubCall, isTauri, rpc } from '../transport';
 import type { BrowserDownload } from '../types';
@@ -82,6 +83,12 @@ async function previewBaseUrl(): Promise<string> {
     cachedPreviewBase = `${location.origin}/fsv/`;
   }
   return cachedPreviewBase;
+}
+
+/** True when the preview base uses HTTP(S) (Windows/Android `http://ahfs.localhost/` or yi-web `/fsv/`),
+ *  false on custom-scheme Tauri platforms (`ahfs://localhost/` on macOS/Linux) where WKWebView may block cross-scheme subresources. */
+export async function supportsStreamingFilePreview(): Promise<boolean> {
+  return isHttpPreviewBase(await previewBaseUrl());
 }
 
 /** Preview URL for a file in a directory on the host */

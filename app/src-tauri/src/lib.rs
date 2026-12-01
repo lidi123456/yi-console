@@ -292,6 +292,7 @@ pub fn run() {
                 let resp = tauri::http::Response::builder()
                     .status(code)
                     .header("Content-Type", ctype)
+                    .header("Content-Length", body.len().to_string())
                     .header("Access-Control-Allow-Origin", "*")
                     .header("Cache-Control", "no-cache")
                     .body(body)

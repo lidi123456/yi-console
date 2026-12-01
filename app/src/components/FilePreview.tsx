@@ -1,5 +1,6 @@
 import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../i18n';
+import { resolveImageDimensions } from '../previewSupport';
 import { marked, type Token, type TokensList } from 'marked';
 import DOMPurify from 'dompurify';
 import { rpc } from '../transport';
@@ -591,8 +592,24 @@ export function MdPreview({
 const clampScale = (v: number) => Math.min(16, Math.max(0.05, v));
 
 /** Image preview: fit / 1:1, zoom (buttons, wheel, pinch), pan, rotate left/right, flip horizontally */
-export function ImageView({ src, name, size }: { src: string; name: string; size: string }) {
+export function ImageView({
+  src,
+  name,
+  size,
+  onFallback,
+}: {
+  src: string;
+  name: string;
+  size: string;
+  onFallback?: () => Promise<boolean>;
+}) {
   const box = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const currentSrcRef = useRef(src);
+  currentSrcRef.current = src;
+  const fallbackTriedRef = useRef<string | null>(null);
+  const loadedSrcRef = useRef<string | null>(null);
+  const failedSrcRef = useRef<string | null>(null);
   const [nat, setNat] = useState<{ w: number; h: number } | null>(null);
   const [err, setErr] = useState(false);
   const [boxSize, setBoxSize] = useState({ w: 0, h: 0 });
@@ -604,7 +621,27 @@ export function ImageView({ src, name, size }: { src: string; name: string; size
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef<{ x: number; y: number; px: number; py: number; dist: number; s: number } | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (loadedSrcRef.current === src) {
+      failedSrcRef.current = null;
+      setErr(false);
+      return;
+    }
+    if (failedSrcRef.current === src) {
+      loadedSrcRef.current = null;
+      setErr(true);
+      return;
+    }
+    loadedSrcRef.current = null;
+    failedSrcRef.current = null;
+    fallbackTriedRef.current = null;
+    const el = imgRef.current;
+    if (el && el.complete && (el.naturalWidth > 0 || el.naturalHeight > 0)) {
+      loadedSrcRef.current = src;
+      setErr(false);
+      setNat(resolveImageDimensions(el.naturalWidth, el.naturalHeight, src));
+      return;
+    }
     setNat(null);
     setErr(false);
   }, [src]);
@@ -618,7 +655,12 @@ export function ImageView({ src, name, size }: { src: string; name: string; size
   }, []);
 
   const side = rot % 180 !== 0;
-  const fitScale = nat && boxSize.w ? Math.min(1, (boxSize.w - 48) / (side ? nat.h : nat.w), (boxSize.h - 48) / (side ? nat.w : nat.h)) : 1;
+  const nw = nat ? Math.max(1, side ? nat.h : nat.w) : 1;
+  const nh = nat ? Math.max(1, side ? nat.w : nat.h) : 1;
+  const fitScale =
+    nat && boxSize.w && boxSize.h
+      ? clampScale(Math.min(1, Math.max(1, boxSize.w - 48) / nw, Math.max(1, boxSize.h - 48) / nh))
+      : 1;
   const s = scale ?? fitScale;
 
   /** Zoom to next, centered on (cx, cy) (relative to the container center) */
@@ -707,11 +749,42 @@ export function ImageView({ src, name, size }: { src: string; name: string; size
         </div>
       ) : (
         <img
+          ref={imgRef}
           src={src}
           alt={t('imagePreview', { name })}
           draggable={false}
-          onLoad={(e) => setNat({ w: e.currentTarget.naturalWidth, h: e.currentTarget.naturalHeight })}
-          onError={() => setErr(true)}
+          onLoad={(e) => {
+            if (currentSrcRef.current !== src) return;
+            loadedSrcRef.current = src;
+            failedSrcRef.current = null;
+            fallbackTriedRef.current = null;
+            setErr(false);
+            setNat(resolveImageDimensions(e.currentTarget.naturalWidth, e.currentTarget.naturalHeight, src));
+          }}
+          onError={() => {
+            if (currentSrcRef.current !== src) return;
+            loadedSrcRef.current = null;
+            if (onFallback && fallbackTriedRef.current !== src) {
+              fallbackTriedRef.current = src;
+              void onFallback().then(
+                (recovered) => {
+                  if (!recovered && currentSrcRef.current === src) {
+                    failedSrcRef.current = src;
+                    setErr(true);
+                  }
+                },
+                () => {
+                  if (currentSrcRef.current === src) {
+                    failedSrcRef.current = src;
+                    setErr(true);
+                  }
+                },
+              );
+              return;
+            }
+            failedSrcRef.current = src;
+            setErr(true);
+          }}
           style={{
             width: nat?.w,
             height: nat?.h,

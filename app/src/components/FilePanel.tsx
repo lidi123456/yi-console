@@ -48,7 +48,8 @@ import { GrepPanel } from './GrepPanel';
 import { QuickOpen, type QuickMode } from './QuickOpen';
 import { OPEN_CHANGES, OPEN_FILE, takeOpenChanges, takeOpenFiles, takeOpenTurn } from './SessionActions';
 import { DRAG_REF, isOtherSessionUpload } from '../dropFiles';
-import { BrowserPane, isWebTab, previewFileUrl, WEB_PREFIX, webTabFile, webTabTitle } from './Browser';
+import { BrowserPane, isWebTab, previewFileUrl, supportsStreamingFilePreview, WEB_PREFIX, webTabFile, webTabTitle } from './Browser';
+import { isStreamingImageSrc } from '../previewSupport';
 import { AI_PREFIX, aiTabSession, AiBrowserPane, isAiTab } from './AiBrowser';
 import { registerWebTabs } from './NativeWeb';
 import { canUseBrowser } from '../browserUse';
@@ -373,6 +374,7 @@ export function FilePanel({
   >(async () => 'failed');
   const fileRef = useRef(file);
   fileRef.current = file;
+  const imageFallbackTriedRef = useRef<Set<string>>(new Set());
   const isNavPathAvailableRef = useRef<(path: string) => boolean>(() => true);
   isNavPathAvailableRef.current = (p: string) => {
     if (isSideTab(p)) return !rawHostSessions || hostSessions.some((s) => s.id === sideTabSession(p));
@@ -815,7 +817,7 @@ export function FilePanel({
     try {
       let opened: OpenFile;
       if (mime) {
-        if (isLocal) {
+        if (isLocal && (await supportsStreamingFilePreview())) {
           const r = await previewFileUrl(hostId, path, 'image');
           opened = {
             kind: 'image',
@@ -830,7 +832,7 @@ export function FilePanel({
           opened = { kind: 'image', path: r.path, size: r.size, modified: r.modified, image: `data:${mime};base64,${r.base64}`, rev: nextFileRev() };
         }
       } else if (extOf(path) === 'pdf') {
-        if (isLocal) {
+        if (isLocal && (await supportsStreamingFilePreview())) {
           const r = await previewFileUrl(hostId, path, 'pdf');
           opened = {
             kind: 'pdf',
@@ -874,7 +876,11 @@ export function FilePanel({
 
   const revalidateFile = async (cached: OpenDiskFile, reqPath?: string): Promise<OpenDiskFile | 'unchanged'> => {
     const targetPath = reqPath ?? cached.path;
-    if (isLocal && (cached.kind === 'image' || (cached.kind === 'pdf' && cached.pdfSrc))) {
+    const canStreamCached =
+      isLocal &&
+      ((cached.kind === 'image' && isStreamingImageSrc(cached.image)) || (cached.kind === 'pdf' && !!cached.pdfSrc)) &&
+      (await supportsStreamingFilePreview());
+    if (canStreamCached) {
       const mode = cached.kind === 'image' ? 'image' : 'pdf';
       const prevUrl = cached.kind === 'image' ? cached.image : cached.pdfSrc;
       const r = await previewFileUrl(hostId, targetPath, mode);
@@ -996,6 +1002,49 @@ export function FilePanel({
     }
   };
   revalidateActiveRef.current = revalidateActiveCached;
+
+  const fallbackStreamingImage = async (target: OpenImageFile): Promise<boolean> => {
+    if (!isStreamingImageSrc(target.image)) return false;
+    const mime = IMAGE_MIME[extOf(target.path)];
+    if (!mime) return false;
+    const attemptKey = `${hostId}\n${target.path}#${target.rev}`;
+    if (imageFallbackTriedRef.current.has(attemptKey)) return false;
+    imageFallbackTriedRef.current.add(attemptKey);
+    const gen = treeGenRef.current;
+    try {
+      const r = await rpc<{ path: string; size: number; modified: number; base64: string }>(hostId, 'fs.read', {
+        path: target.path,
+        image: true,
+      });
+      if (
+        treeGenRef.current !== gen ||
+        fileRef.current?.kind !== 'image' ||
+        fileRef.current.path !== target.path ||
+        fileRef.current.rev !== target.rev
+      ) {
+        return false;
+      }
+      const fresh: OpenImageFile = {
+        kind: 'image',
+        path: r.path || target.path,
+        size: r.size,
+        modified: r.modified,
+        image: `data:${mime};base64,${r.base64}`,
+        rev: nextFileRev(),
+      };
+      // Evict the stale streaming entry first so >2MB images still clear it even when putCachedFile skips caching.
+      dropCachedFile(target.path);
+      putCachedFile(fresh);
+      fileRef.current = fresh;
+      setFile(fresh);
+      return true;
+    } catch {
+      if (treeGenRef.current === gen) {
+        dropCachedFile(target.path);
+      }
+      return false;
+    }
+  };
 
   const readFileValidated = async (path: string, quiet = false): Promise<OpenFile | null> => {
     const res = await readFileWithMeta(path, quiet, false);
@@ -4441,7 +4490,13 @@ export function FilePanel({
       </div>
     )
   ) : file.kind === 'image' ? (
-    <ImageView key={`${file.path}#${file.rev}`} src={file.image} name={baseName(file.path)} size={fmtSize(file.size)} />
+    <ImageView
+      key={`${file.path}#${file.rev}`}
+      src={file.image}
+      name={baseName(file.path)}
+      size={fmtSize(file.size)}
+      onFallback={isStreamingImageSrc(file.image) ? () => fallbackStreamingImage(file) : undefined}
+    />
   ) : file.kind === 'pdf' ? (
     <PdfView key={`${file.path}#${file.rev}`} src={file.pdfSrc} base64={file.pdf} onDownload={() => download(file.path)} />
   ) : file.kind === 'binary' ? (
