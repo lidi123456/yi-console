@@ -39,6 +39,11 @@ function Toasts() {
       {toasts.map((t) => (
         <div key={t.id} className={`toast toast-${t.kind}`}>
           {t.kind === 'loading' && <span className="spinner" />}
+          {t.kind === 'error' && (
+            <span className="toast-err-ico">
+              <Icon name="alert" size={14} />
+            </span>
+          )}
           <span>{t.text}</span>
           {t.action && (
             <button

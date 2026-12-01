@@ -12,23 +12,426 @@
 //! checks every non-local origin). What we must prevent is the child landing on a local origin, where IPC
 //! would be allowed: the app itself, its custom protocols (ahfs, ipc, asset) or anything that isn't http(s).
 
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tauri::webview::cookie::{time::OffsetDateTime, Cookie, Expiration, SameSite};
-use tauri::webview::{DownloadEvent, NewWindowResponse, PageLoadEvent};
+use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewBuilder, WebviewUrl};
+use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
 
 const PREFIX: &str = "webtab-";
 
 /// Maps active child webview labels to their container profile id so cleanup and deletion know which views belong to a container.
 static PROFILES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Labels created with an explicit isolated WebView2 data directory (never sharing the main window's profile).
+static ISOLATED_LABELS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+/// Tracks explicit navigation requests against WebView2 `NavigationId` per webtab label.
+static NAV_TRACKERS: LazyLock<Mutex<HashMap<String, NavTracker>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static NEXT_DL_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingExplicitNav {
+    nav_seq: u64,
+    target_url: String,
+    nav_id: Option<u64>,
+    committed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NavAction {
+    Ignore,
+    Emit {
+        kind: &'static str,
+        url: Option<String>,
+        title: Option<String>,
+        nav_seq: Option<u64>,
+        nav_done: bool,
+        ok: Option<bool>,
+    },
+}
+
+fn urls_match(expected: &str, actual: &str) -> bool {
+    if expected == actual {
+        return true;
+    }
+    match (Url::parse(expected), Url::parse(actual)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[derive(Debug, Default)]
+struct NavTracker {
+    pending: Option<PendingExplicitNav>,
+    active_nav_id: Option<u64>,
+    seen_nav_ids: HashSet<u64>,
+}
+
+impl NavTracker {
+    fn begin_explicit(&mut self, nav_seq: u64, target_url: String) {
+        if nav_seq > 0 {
+            self.pending = Some(PendingExplicitNav {
+                nav_seq,
+                target_url,
+                nav_id: None,
+                committed: false,
+            });
+        } else {
+            self.pending = None;
+        }
+    }
+
+    fn abort_explicit(&mut self, nav_seq: u64) {
+        if self.pending.as_ref().is_some_and(|p| p.nav_seq == nav_seq) {
+            self.pending = None;
+        }
+    }
+
+    fn clear_explicit(&mut self) {
+        self.pending = None;
+    }
+
+    fn record_nav_id(&mut self, nav_id: u64) -> bool {
+        if self.seen_nav_ids.len() > 256 {
+            let keep_active = self.active_nav_id;
+            let keep_pending = self.pending.as_ref().and_then(|p| p.nav_id);
+            self.seen_nav_ids.clear();
+            if let Some(id) = keep_active {
+                self.seen_nav_ids.insert(id);
+            }
+            if let Some(id) = keep_pending {
+                self.seen_nav_ids.insert(id);
+            }
+        }
+        !self.seen_nav_ids.insert(nav_id)
+    }
+
+    fn on_navigation_starting(&mut self, nav_id: u64, uri: &str, is_redirected: bool, is_allowed: bool) -> NavAction {
+        if uri == "about:blank" {
+            return NavAction::Ignore;
+        }
+        let was_seen = self.record_nav_id(nav_id);
+        if !is_allowed {
+            let matches_pending = self.pending.as_ref().is_some_and(|p| {
+                p.nav_id == Some(nav_id)
+                    || (p.nav_id.is_none() && !is_redirected && !was_seen && urls_match(&p.target_url, uri))
+            });
+            if matches_pending {
+                let seq = self.pending.take().map(|p| p.nav_seq);
+                return NavAction::Emit {
+                    kind: "blocked",
+                    url: (!uri.is_empty()).then(|| uri.to_string()),
+                    title: None,
+                    nav_seq: seq,
+                    nav_done: true,
+                    ok: Some(false),
+                };
+            }
+            if self.pending.is_some() {
+                return NavAction::Ignore;
+            }
+            return NavAction::Emit {
+                kind: "blocked",
+                url: (!uri.is_empty()).then(|| uri.to_string()),
+                title: None,
+                nav_seq: None,
+                nav_done: false,
+                ok: Some(false),
+            };
+        }
+
+        let mut supersede = None;
+        if let Some(p) = self.pending.as_mut() {
+            if p.nav_id == Some(nav_id) {
+                self.active_nav_id = Some(nav_id);
+                return NavAction::Emit {
+                    kind: "loading",
+                    url: Some(uri.to_string()),
+                    title: None,
+                    nav_seq: Some(p.nav_seq),
+                    nav_done: false,
+                    ok: None,
+                };
+            }
+            if let Some(bound_id) = p.nav_id {
+                if !is_redirected && !was_seen && nav_id > bound_id {
+                    if p.committed {
+                        // Allow client-side redirects initiated after the explicit navigation already committed
+                        p.nav_id = Some(nav_id);
+                        p.committed = false;
+                        self.active_nav_id = Some(nav_id);
+                        return NavAction::Emit {
+                            kind: "loading",
+                            url: Some(uri.to_string()),
+                            title: None,
+                            nav_seq: Some(p.nav_seq),
+                            nav_done: false,
+                            ok: None,
+                        };
+                    }
+                    supersede = Some(p.nav_seq);
+                } else {
+                    return NavAction::Ignore;
+                }
+            } else if !is_redirected && !was_seen && urls_match(&p.target_url, uri) {
+                p.nav_id = Some(nav_id);
+                self.active_nav_id = Some(nav_id);
+                return NavAction::Emit {
+                    kind: "loading",
+                    url: Some(uri.to_string()),
+                    title: None,
+                    nav_seq: Some(p.nav_seq),
+                    nav_done: false,
+                    ok: None,
+                };
+            } else {
+                return NavAction::Ignore;
+            }
+        }
+        if let Some(superseded_seq) = supersede {
+            self.pending = None;
+            self.active_nav_id = Some(nav_id);
+            return NavAction::Emit {
+                kind: "loading",
+                url: Some(uri.to_string()),
+                title: None,
+                nav_seq: Some(superseded_seq),
+                nav_done: true,
+                ok: None,
+            };
+        }
+
+        self.active_nav_id = Some(nav_id);
+        NavAction::Emit {
+            kind: "loading",
+            url: Some(uri.to_string()),
+            title: None,
+            nav_seq: None,
+            nav_done: false,
+            ok: None,
+        }
+    }
+
+    fn on_source_changed(&mut self, is_new_document: bool, current_url: Option<&str>) -> NavAction {
+        if is_new_document {
+            return NavAction::Ignore;
+        }
+        let Some(clean_url) = current_url
+            .filter(|u| !u.is_empty() && *u != "about:blank")
+            .map(str::to_string)
+        else {
+            return NavAction::Ignore;
+        };
+        let matches_pending = self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.nav_id.is_none() && urls_match(&p.target_url, &clean_url));
+        if !matches_pending {
+            return NavAction::Ignore;
+        }
+        let seq = self.pending.take().map(|p| p.nav_seq);
+        NavAction::Emit {
+            kind: "loaded",
+            url: Some(clean_url),
+            title: None,
+            nav_seq: seq,
+            nav_done: true,
+            ok: Some(true),
+        }
+    }
+
+    fn on_content_loading(&mut self, nav_id: u64) {
+        if let Some(p) = self.pending.as_mut() {
+            if p.nav_id == Some(nav_id) {
+                p.committed = true;
+            }
+        }
+    }
+
+    fn on_navigation_completed(&mut self, nav_id: u64, current_url: Option<&str>, is_success: bool) -> NavAction {
+        let clean_url = current_url
+            .filter(|u| !u.is_empty() && *u != "about:blank")
+            .map(str::to_string);
+        if let Some(p) = self.pending.as_ref() {
+            if p.nav_id != Some(nav_id) {
+                return NavAction::Ignore;
+            }
+            let seq = p.nav_seq;
+            let committed = p.committed;
+            self.pending = None;
+            let emit_url = if is_success || committed { clean_url } else { None };
+            return NavAction::Emit {
+                kind: "loaded",
+                url: emit_url,
+                title: None,
+                nav_seq: Some(seq),
+                nav_done: true,
+                ok: Some(is_success),
+            };
+        }
+        if self.active_nav_id.is_some() && self.active_nav_id != Some(nav_id) {
+            return NavAction::Ignore;
+        }
+        if clean_url.is_none() {
+            return NavAction::Ignore;
+        }
+        NavAction::Emit {
+            kind: "loaded",
+            url: clean_url,
+            title: None,
+            nav_seq: None,
+            nav_done: false,
+            ok: Some(is_success),
+        }
+    }
+
+    fn on_title_changed(&self, current_url: Option<&str>, title: String) -> NavAction {
+        let clean_url = current_url.filter(|u| !u.is_empty()).map(str::to_string);
+        if clean_url.as_deref() == Some("about:blank") {
+            return NavAction::Ignore;
+        }
+        if let Some(p) = self.pending.as_ref() {
+            if !p.committed {
+                return NavAction::Ignore;
+            }
+            return NavAction::Emit {
+                kind: "title",
+                url: clean_url,
+                title: Some(title),
+                nav_seq: Some(p.nav_seq),
+                nav_done: false,
+                ok: None,
+            };
+        }
+        NavAction::Emit {
+            kind: "title",
+            url: clean_url,
+            title: Some(title),
+            nav_seq: None,
+            nav_done: false,
+            ok: None,
+        }
+    }
+}
+
+fn nav_begin_explicit(label: &str, nav_seq: u64, target_url: &str) {
+    NAV_TRACKERS
+        .lock()
+        .unwrap()
+        .entry(label.to_string())
+        .or_default()
+        .begin_explicit(nav_seq, target_url.to_string());
+}
+
+fn nav_abort_explicit(label: &str, nav_seq: u64) {
+    if let Some(t) = NAV_TRACKERS.lock().unwrap().get_mut(label) {
+        t.abort_explicit(nav_seq);
+    }
+}
+
+fn nav_clear_explicit(label: &str) {
+    if let Some(t) = NAV_TRACKERS.lock().unwrap().get_mut(label) {
+        t.clear_explicit();
+    }
+}
+
+#[derive(Clone)]
+struct ActiveDownload {
+    label: String,
+    url: String,
+    path: String,
+    name: String,
+    op: ICoreWebView2DownloadOperation,
+}
+
+thread_local! {
+    /// Active WebView2 download operations (UI thread only).
+    static ACTIVE_DOWNLOADS: RefCell<HashMap<String, ActiveDownload>> = RefCell::new(HashMap::new());
+}
+
+unsafe fn reconcile_downloads_for_label(app: &AppHandle, label: &str, force_cancel: bool) {
+    use webview2_com::Microsoft::Web::WebView2::Win32::{
+        COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+        COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+    };
+
+    let targets: Vec<(String, ActiveDownload)> = ACTIVE_DOWNLOADS.with(|map| {
+        map.borrow()
+            .iter()
+            .filter(|(_, item)| item.label == label)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    });
+    for (dl_id, entry) in targets {
+        if force_cancel {
+            let _ = entry.op.Cancel();
+        }
+        let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+        let state_err = entry.op.State(&mut state).is_err();
+        if force_cancel || state_err || state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+            ACTIVE_DOWNLOADS.with(|map| {
+                map.borrow_mut().remove(&dl_id);
+            });
+            let ok = !force_cancel && !state_err && state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+            let mut reason = Default::default();
+            let canceled = force_cancel
+                || state_err
+                || (!ok
+                    && entry.op.InterruptReason(&mut reason).is_ok()
+                    && reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED);
+            let mut recv_i64 = 0i64;
+            let recv = entry.op.BytesReceived(&mut recv_i64).ok().filter(|_| recv_i64 >= 0).map(|_| recv_i64 as u64);
+            let size = if ok && !entry.path.is_empty() {
+                std::fs::metadata(&entry.path).ok().map(|m| m.len()).or(recv)
+            } else {
+                recv
+            };
+            let mut tot_i64 = 0i64;
+            let tot = entry
+                .op
+                .TotalBytesToReceive(&mut tot_i64)
+                .ok()
+                .filter(|_| tot_i64 > 0)
+                .map(|_| tot_i64 as u64)
+                .or(size);
+            emit_download(
+                app,
+                &entry.label,
+                "downloadDone",
+                Some(dl_id),
+                (!entry.url.is_empty()).then_some(entry.url),
+                (!entry.path.is_empty()).then_some(entry.path),
+                (!entry.name.is_empty()).then_some(entry.name),
+                size,
+                recv.or(size),
+                tot,
+                Some(ok),
+                canceled.then_some(true),
+            );
+        }
+    }
+}
 
 pub fn is_safe_profile_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 96
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn default_webtab_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("web-tabs-profile"))
+}
+
+fn can_clear_webtab_label(isolated: bool) -> Result<(), String> {
+    if !isolated {
+        return Err("拒绝清理与应用主窗口共享的默认配置".into());
+    }
+    Ok(())
 }
 
 fn profile_dir(app: &AppHandle, profile_id: &str) -> Result<PathBuf, String> {
@@ -203,6 +606,8 @@ pub struct Bounds {
     y: f64,
     w: f64,
     h: f64,
+    #[serde(default)]
+    r: f64,
 }
 
 #[derive(Clone, Serialize)]
@@ -215,13 +620,27 @@ struct Ev {
     #[serde(skip_serializing_if = "Option::is_none")]
     title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    download_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     size: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    received_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    total_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canceled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    zoom: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nav_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nav_done: Option<bool>,
 }
 
 fn emit(app: &AppHandle, label: &str, kind: &'static str, url: Option<String>, title: Option<String>) {
@@ -230,10 +649,68 @@ fn emit(app: &AppHandle, label: &str, kind: &'static str, url: Option<String>, t
         kind,
         url,
         title,
+        download_id: None,
         path: None,
         name: None,
         size: None,
+        received_bytes: None,
+        total_bytes: None,
         ok: None,
+        canceled: None,
+        zoom: None,
+        nav_seq: None,
+        nav_done: None,
+    });
+}
+
+fn emit_nav_action(app: &AppHandle, label: &str, action: NavAction) {
+    let NavAction::Emit {
+        kind,
+        url,
+        title,
+        nav_seq,
+        nav_done,
+        ok,
+    } = action
+    else {
+        return;
+    };
+    let _ = app.emit_to("main", "webtab", Ev {
+        label: label.to_string(),
+        kind,
+        url,
+        title,
+        download_id: None,
+        path: None,
+        name: None,
+        size: None,
+        received_bytes: None,
+        total_bytes: None,
+        ok,
+        canceled: None,
+        zoom: None,
+        nav_seq,
+        nav_done: nav_done.then_some(true),
+    });
+}
+
+fn emit_zoom(app: &AppHandle, label: &str, zoom: f64) {
+    let _ = app.emit_to("main", "webtab", Ev {
+        label: label.to_string(),
+        kind: "zoom",
+        url: None,
+        title: None,
+        download_id: None,
+        path: None,
+        name: None,
+        size: None,
+        received_bytes: None,
+        total_bytes: None,
+        ok: None,
+        canceled: None,
+        zoom: Some(zoom),
+        nav_seq: None,
+        nav_done: None,
     });
 }
 
@@ -242,21 +719,32 @@ fn emit_download(
     app: &AppHandle,
     label: &str,
     kind: &'static str,
+    download_id: Option<String>,
     url: Option<String>,
     path: Option<String>,
     name: Option<String>,
     size: Option<u64>,
+    received_bytes: Option<u64>,
+    total_bytes: Option<u64>,
     ok: Option<bool>,
+    canceled: Option<bool>,
 ) {
     let _ = app.emit_to("main", "webtab", Ev {
         label: label.to_string(),
         kind,
         url,
         title: None,
+        download_id,
         path,
         name,
         size,
+        received_bytes,
+        total_bytes,
         ok,
+        canceled,
+        zoom: None,
+        nav_seq: None,
+        nav_done: None,
     });
 }
 
@@ -313,81 +801,442 @@ pub async fn webtab_open(
     url: String,
     bounds: Bounds,
     profile_id: Option<String>,
+    nav_seq: Option<u64>,
 ) -> Result<(), String> {
     check_label(&label)?;
     let u = parse(&app, &url)?;
+    let seq_opt = nav_seq.filter(|&s| s > 0);
     let clean_pid = profile_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     if let Some(w) = app.get_webview(&label) {
-        w.navigate(u).map_err(|e| e.to_string())?;
+        if let Some(seq) = seq_opt {
+            nav_begin_explicit(&label, seq, u.as_str());
+        } else {
+            nav_clear_explicit(&label);
+        }
+        let nav_res = if u.fragment().is_some() && w.url().ok().as_ref() == Some(&u) {
+            w.reload()
+        } else {
+            w.navigate(u)
+        };
+        if let Err(e) = nav_res {
+            if let Some(seq) = seq_opt {
+                nav_abort_explicit(&label, seq);
+            }
+            return Err(e.to_string());
+        }
         return w.set_bounds(rect(&bounds)).map_err(|e| e.to_string());
     }
     let window = app.get_window("main").ok_or("找不到主窗口")?;
     let origin = app_origin(&app);
-    let (a1, a2, a3, a4) = (app.clone(), app.clone(), app.clone(), app.clone());
-    let (l1, l2, l3, l4) = (label.clone(), label.clone(), label.clone(), label.clone());
-    let mut builder = WebviewBuilder::new(&label, WebviewUrl::External(u))
-        .on_navigation(move |u| {
-            let ok = allowed(origin.as_deref(), u);
-            if !ok {
-                emit(&a1, &l1, "blocked", Some(u.to_string()), None);
-            }
-            ok
-        })
+    let (a2, l2) = (app.clone(), label.clone());
+    let data_dir = match clean_pid.as_deref() {
+        Some(pid) => profile_dir(&app, pid)?,
+        None => default_webtab_dir(&app)?,
+    };
+    std::fs::create_dir_all(&data_dir).map_err(|e| format!("创建网页数据目录失败: {e}"))?;
+    let blank = Url::parse("about:blank").map_err(|e| e.to_string())?;
+    let builder = WebviewBuilder::new(&label, WebviewUrl::External(blank))
+        .zoom_hotkeys_enabled(true)
+        .data_directory(data_dir)
         // Links with target=_blank and window.open become new tabs in the panel
         .on_new_window(move |u, _| {
             emit(&a2, &l2, "newWindow", Some(u.to_string()), None);
             NewWindowResponse::Deny
-        })
-        .on_page_load(move |_, p| {
-            let kind = match p.event() {
-                PageLoadEvent::Started => "loading",
-                PageLoadEvent::Finished => "loaded",
-            };
-            emit(&a3, &l3, kind, Some(p.url().to_string()), None);
-        })
-        // Also the only signal for SPA route changes (pushState fires no page load)
-        .on_document_title_changed(move |w, t| emit(&a4, &l4, "title", w.url().ok().map(|u| u.to_string()), Some(t)));
-    if let Some(ref pid) = clean_pid {
-        let dir = profile_dir(&app, pid)?;
-        std::fs::create_dir_all(&dir).map_err(|e| format!("创建浏览器容器目录失败: {e}"))?;
-        let a5 = app.clone();
-        let l5 = label.clone();
-        builder = builder.data_directory(dir).on_download(move |_, ev| match ev {
-            DownloadEvent::Requested { url, destination } => {
-                let p_str = destination.to_string_lossy().into_owned();
-                let name = destination
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "download".to_string());
-                emit_download(&a5, &l5, "downloadStart", Some(url.to_string()), Some(p_str), Some(name), None, None);
-                true
-            }
-            DownloadEvent::Finished { url, path, success } => {
-                let size = path.as_ref().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
-                let name = path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-                let p_str = path.map(|p| p.to_string_lossy().into_owned());
-                emit_download(&a5, &l5, "downloadDone", Some(url.to_string()), p_str, name, size, Some(success));
-                true
-            }
-            _ => true,
         });
-    }
     let webview = window
         .add_child(builder, LogicalPosition::new(bounds.x, bounds.y), LogicalSize::new(bounds.w.max(1.0), bounds.h.max(1.0)))
         .map_err(|e| format!("打开网页失败: {e}"))?;
+    ISOLATED_LABELS.lock().unwrap().insert(label.clone());
     if let Some(pid) = clean_pid {
-        PROFILES.lock().unwrap().insert(label, pid);
-        let _ = webview.with_webview(|pw| unsafe {
-            if let Ok(core) = pw.controller().CoreWebView2() {
+        PROFILES.lock().unwrap().insert(label.clone(), pid);
+    }
+    NAV_TRACKERS.lock().unwrap().entry(label.clone()).or_default();
+    let app_z = app.clone();
+    let label_z = label.clone();
+    let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let reg_slot = std::sync::Arc::new(Mutex::new(Some(reg_tx)));
+    let reg_done = reg_slot.clone();
+    let hook_res = webview.with_webview(move |pw| unsafe {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_4, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
+            COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
+        };
+        use webview2_com::{
+            take_pwstr, BytesReceivedChangedEventHandler, ContentLoadingEventHandler,
+            DocumentTitleChangedEventHandler, DownloadStartingEventHandler, NavigationCompletedEventHandler,
+            NavigationStartingEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+        };
+        use windows::core::{Interface, PWSTR};
+
+        let mut nav_reg_res: Result<(), String> = Ok(());
+        match pw.controller().CoreWebView2() {
+            Ok(core) => {
                 if let Ok(settings) = core.Settings() {
                     let _ = settings.SetAreDevToolsEnabled(true);
                 }
+
+                let app_start = app_z.clone();
+                let label_start = label_z.clone();
+                let origin_start = origin.clone();
+                let mut start_token = 0i64;
+                if let Err(e) = core.add_NavigationStarting(
+                    &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut nav_id = 0u64;
+                        let _ = args.NavigationId(&mut nav_id);
+                        let mut u_pwstr = PWSTR::null();
+                        let uri = if args.Uri(&mut u_pwstr).is_ok() {
+                            take_pwstr(u_pwstr)
+                        } else {
+                            String::new()
+                        };
+                        let mut redir = Default::default();
+                        let is_redirected = args.IsRedirected(&mut redir).is_ok() && redir.as_bool();
+                        let is_allowed = Url::parse(&uri).is_ok_and(|parsed| allowed(origin_start.as_deref(), &parsed));
+                        if !is_allowed {
+                            let _ = args.SetCancel(true);
+                        }
+                        let action = {
+                            let mut map = NAV_TRACKERS.lock().unwrap();
+                            map.entry(label_start.clone())
+                                .or_default()
+                                .on_navigation_starting(nav_id, &uri, is_redirected, is_allowed)
+                        };
+                        emit_nav_action(&app_start, &label_start, action);
+                        Ok(())
+                    })),
+                    &mut start_token,
+                ) {
+                    nav_reg_res = Err(format!("注册原生导航拦截失败: {e}"));
+                }
+
+                let label_commit = label_z.clone();
+                let mut commit_token = 0i64;
+                let _ = core.add_ContentLoading(
+                    &ContentLoadingEventHandler::create(Box::new(move |_, args| {
+                        if let Some(args) = args {
+                            let mut nav_id = 0u64;
+                            if args.NavigationId(&mut nav_id).is_ok() {
+                                let mut map = NAV_TRACKERS.lock().unwrap();
+                                map.entry(label_commit.clone())
+                                    .or_default()
+                                    .on_content_loading(nav_id);
+                            }
+                        }
+                        Ok(())
+                    })),
+                    &mut commit_token,
+                );
+
+                let app_comp = app_z.clone();
+                let label_comp = label_z.clone();
+                let mut comp_token = 0i64;
+                let _ = core.add_NavigationCompleted(
+                    &NavigationCompletedEventHandler::create(Box::new(move |core_opt, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut nav_id = 0u64;
+                        let _ = args.NavigationId(&mut nav_id);
+                        let mut success = Default::default();
+                        let is_success = args.IsSuccess(&mut success).is_ok() && success.as_bool();
+                        let current_url = core_opt.and_then(|c| {
+                            let mut s_pwstr = PWSTR::null();
+                            c.Source(&mut s_pwstr).ok().map(|_| take_pwstr(s_pwstr)).filter(|s| !s.is_empty())
+                        });
+                        let action = {
+                            let mut map = NAV_TRACKERS.lock().unwrap();
+                            map.entry(label_comp.clone())
+                                .or_default()
+                                .on_navigation_completed(nav_id, current_url.as_deref(), is_success)
+                        };
+                        emit_nav_action(&app_comp, &label_comp, action);
+                        Ok(())
+                    })),
+                    &mut comp_token,
+                );
+
+                // Also the only signal for SPA route changes (pushState fires no NavigationCompleted)
+                let app_title = app_z.clone();
+                let label_title = label_z.clone();
+                let mut title_token = 0i64;
+                let _ = core.add_DocumentTitleChanged(
+                    &DocumentTitleChangedEventHandler::create(Box::new(move |core_opt, _| {
+                        let Some(c) = core_opt else {
+                            return Ok(());
+                        };
+                        let current_url = {
+                            let mut s_pwstr = PWSTR::null();
+                            c.Source(&mut s_pwstr).ok().map(|_| take_pwstr(s_pwstr)).filter(|s| !s.is_empty())
+                        };
+                        let title = {
+                            let mut t_pwstr = PWSTR::null();
+                            if c.DocumentTitle(&mut t_pwstr).is_ok() {
+                                take_pwstr(t_pwstr)
+                            } else {
+                                String::new()
+                            }
+                        };
+                        let action = {
+                            let mut map = NAV_TRACKERS.lock().unwrap();
+                            map.entry(label_title.clone())
+                                .or_default()
+                                .on_title_changed(current_url.as_deref(), title)
+                        };
+                        emit_nav_action(&app_title, &label_title, action);
+                        Ok(())
+                    })),
+                    &mut title_token,
+                );
+
+                // Same-document navigations (e.g. #a -> #b) never fire NavigationStarting/Completed
+                let app_src = app_z.clone();
+                let label_src = label_z.clone();
+                let mut src_token = 0i64;
+                let _ = core.add_SourceChanged(
+                    &SourceChangedEventHandler::create(Box::new(move |core_opt, args| {
+                        let Some(args) = args else {
+                            return Ok(());
+                        };
+                        let mut new_doc = Default::default();
+                        let is_new_document = args.IsNewDocument(&mut new_doc).is_ok() && new_doc.as_bool();
+                        let current_url = core_opt.and_then(|c| {
+                            let mut s_pwstr = PWSTR::null();
+                            c.Source(&mut s_pwstr).ok().map(|_| take_pwstr(s_pwstr)).filter(|s| !s.is_empty())
+                        });
+                        let action = {
+                            let mut map = NAV_TRACKERS.lock().unwrap();
+                            map.entry(label_src.clone())
+                                .or_default()
+                                .on_source_changed(is_new_document, current_url.as_deref())
+                        };
+                        emit_nav_action(&app_src, &label_src, action);
+                        Ok(())
+                    })),
+                    &mut src_token,
+                );
+
+                if let Ok(core4) = core.cast::<ICoreWebView2_4>() {
+                let app_dl = app_z.clone();
+                let label_dl = label_z.clone();
+                let mut dl_token = 0i64;
+                let dl_handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    let _ = args.SetHandled(true);
+                    let op = args.DownloadOperation()?;
+                    let mut p_pwstr = PWSTR::null();
+                    let path_str = if args.ResultFilePath(&mut p_pwstr).is_ok() {
+                        take_pwstr(p_pwstr)
+                    } else if op.ResultFilePath(&mut p_pwstr).is_ok() {
+                        take_pwstr(p_pwstr)
+                    } else {
+                        String::new()
+                    };
+                    let mut u_pwstr = PWSTR::null();
+                    let url_str = if op.Uri(&mut u_pwstr).is_ok() {
+                        take_pwstr(u_pwstr)
+                    } else {
+                        String::new()
+                    };
+                    let mut total_i64 = 0i64;
+                    let total_bytes = if op.TotalBytesToReceive(&mut total_i64).is_ok() && total_i64 > 0 {
+                        Some(total_i64 as u64)
+                    } else {
+                        None
+                    };
+                    let dl_id = format!("ndl-{}", NEXT_DL_ID.fetch_add(1, Ordering::Relaxed));
+                    let name = Path::new(&path_str)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "download".to_string());
+                    ACTIVE_DOWNLOADS.with(|map| {
+                        map.borrow_mut().insert(
+                            dl_id.clone(),
+                            ActiveDownload {
+                                label: label_dl.clone(),
+                                url: url_str.clone(),
+                                path: path_str.clone(),
+                                name: name.clone(),
+                                op: op.clone(),
+                            },
+                        );
+                    });
+                    emit_download(
+                        &app_dl,
+                        &label_dl,
+                        "downloadStart",
+                        Some(dl_id.clone()),
+                        (!url_str.is_empty()).then_some(url_str),
+                        (!path_str.is_empty()).then_some(path_str),
+                        Some(name),
+                        None,
+                        Some(0),
+                        total_bytes,
+                        None,
+                        None,
+                    );
+
+                    let app_prog = app_dl.clone();
+                    let label_prog = label_dl.clone();
+                    let dl_id_prog = dl_id.clone();
+                    let last_tick = Cell::new(None::<Instant>);
+                    let mut prog_token = 0i64;
+                    let _ = op.add_BytesReceivedChanged(
+                        &BytesReceivedChangedEventHandler::create(Box::new(move |op_opt, _| {
+                            let Some(op) = op_opt else {
+                                return Ok(());
+                            };
+                            if let Some(prev) = last_tick.get() {
+                                if prev.elapsed().as_millis() < 120 {
+                                    return Ok(());
+                                }
+                            }
+                            last_tick.set(Some(Instant::now()));
+                            let mut recv_i64 = 0i64;
+                            let recv = op.BytesReceived(&mut recv_i64).ok().filter(|_| recv_i64 >= 0).map(|_| recv_i64 as u64);
+                            let mut tot_i64 = 0i64;
+                            let tot = op.TotalBytesToReceive(&mut tot_i64).ok().filter(|_| tot_i64 > 0).map(|_| tot_i64 as u64);
+                            emit_download(
+                                &app_prog,
+                                &label_prog,
+                                "downloadProgress",
+                                Some(dl_id_prog.clone()),
+                                None,
+                                None,
+                                None,
+                                None,
+                                recv,
+                                tot,
+                                None,
+                                None,
+                            );
+                            Ok(())
+                        })),
+                        &mut prog_token,
+                    );
+
+                    let app_done = app_dl.clone();
+                    let label_done = label_dl.clone();
+                    let dl_id_done = dl_id;
+                    let mut state_token = 0i64;
+                    let _ = op.add_StateChanged(
+                        &StateChangedEventHandler::create(Box::new(move |op_opt, _| {
+                            let Some(op) = op_opt else {
+                                return Ok(());
+                            };
+                            let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                            if op.State(&mut state).is_err() || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                                return Ok(());
+                            }
+                            ACTIVE_DOWNLOADS.with(|map| {
+                                map.borrow_mut().remove(&dl_id_done);
+                            });
+                            let ok = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+                            let mut reason = Default::default();
+                            let canceled = !ok
+                                && op.InterruptReason(&mut reason).is_ok()
+                                && reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+                            let mut p_pwstr = PWSTR::null();
+                            let path_str = if op.ResultFilePath(&mut p_pwstr).is_ok() {
+                                take_pwstr(p_pwstr)
+                            } else {
+                                String::new()
+                            };
+                            let mut u_pwstr = PWSTR::null();
+                            let url_str = if op.Uri(&mut u_pwstr).is_ok() {
+                                take_pwstr(u_pwstr)
+                            } else {
+                                String::new()
+                            };
+                            let name = Path::new(&path_str)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .filter(|s| !s.is_empty());
+                            let mut recv_i64 = 0i64;
+                            let recv = op.BytesReceived(&mut recv_i64).ok().filter(|_| recv_i64 >= 0).map(|_| recv_i64 as u64);
+                            let size = if ok && !path_str.is_empty() {
+                                std::fs::metadata(&path_str).ok().map(|m| m.len()).or(recv)
+                            } else {
+                                recv
+                            };
+                            let mut tot_i64 = 0i64;
+                            let tot = op.TotalBytesToReceive(&mut tot_i64).ok().filter(|_| tot_i64 > 0).map(|_| tot_i64 as u64).or(size);
+                            emit_download(
+                                &app_done,
+                                &label_done,
+                                "downloadDone",
+                                Some(dl_id_done.clone()),
+                                (!url_str.is_empty()).then_some(url_str),
+                                (!path_str.is_empty()).then_some(path_str),
+                                name,
+                                size,
+                                recv.or(size),
+                                tot,
+                                Some(ok),
+                                canceled.then_some(true),
+                            );
+                            Ok(())
+                        })),
+                        &mut state_token,
+                    );
+                    Ok(())
+                }));
+                let _ = core4.add_DownloadStarting(&dl_handler, &mut dl_token);
             }
-        });
+            }
+            Err(e) => {
+                nav_reg_res = Err(format!("获取原生网页控制器失败: {e}"));
+            }
+        }
+        let mut token = 0i64;
+        let handler = webview2_com::ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
+            if let Some(c) = controller {
+                let mut z = 1.0f64;
+                if c.ZoomFactor(&mut z).is_ok() {
+                    emit_zoom(&app_z, &label_z, z);
+                }
+            }
+            Ok(())
+        }));
+        let _ = pw.controller().add_ZoomFactorChanged(&handler, &mut token);
+        if let Some(tx) = reg_done.lock().unwrap().take() {
+            let _ = tx.send(nav_reg_res);
+        }
+    });
+    let cleanup_open_err = |msg: String| -> String {
+        PROFILES.lock().unwrap().remove(&label);
+        ISOLATED_LABELS.lock().unwrap().remove(&label);
+        NAV_TRACKERS.lock().unwrap().remove(&label);
+        let _ = webview.clone().close();
+        msg
+    };
+    if let Err(e) = hook_res {
+        return Err(cleanup_open_err(format!("初始化原生网页事件失败: {e}")));
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(3), reg_rx).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => return Err(cleanup_open_err(e)),
+        Ok(Err(_)) | Err(_) => return Err(cleanup_open_err("初始化原生网页事件超时".into())),
+    }
+    if let Some(seq) = seq_opt {
+        nav_begin_explicit(&label, seq, u.as_str());
+    } else {
+        nav_clear_explicit(&label);
+    }
+    if let Err(e) = webview.navigate(u) {
+        if let Some(seq) = seq_opt {
+            nav_abort_explicit(&label, seq);
+        }
+        return Err(cleanup_open_err(format!("打开网页失败: {e}")));
     }
     Ok(())
 }
@@ -425,7 +1274,7 @@ pub async fn webtab_bounds(app: AppHandle, label: String, bounds: Bounds, visibl
 /// The view's window region: everything but the holes (no region at all without holes)
 fn set_holes(w: &tauri::Webview, b: &Bounds, holes: Vec<Bounds>, scale: f64) {
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF};
+    use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF};
     let px = move |v: f64| (v * scale).round() as i32;
     let (bw, bh) = (px(b.w), px(b.h));
     let _ = w.with_webview(move |pw| unsafe {
@@ -439,7 +1288,19 @@ fn set_holes(w: &tauri::Webview, b: &Bounds, holes: Vec<Bounds>, scale: f64) {
         }
         let rgn = CreateRectRgn(0, 0, bw, bh);
         for h in &holes {
-            let cut = CreateRectRgn(px(h.x).max(0), px(h.y).max(0), px(h.x + h.w).min(bw), px(h.y + h.h).min(bh));
+            let x1 = px(h.x).max(0);
+            let y1 = px(h.y).max(0);
+            let x2 = px(h.x + h.w).min(bw);
+            let y2 = px(h.y + h.h).min(bh);
+            if x2 <= x1 || y2 <= y1 {
+                continue;
+            }
+            let cut = if h.r > 0.5 {
+                let d = px(h.r * 2.0).min(x2 - x1).min(y2 - y1).max(0);
+                CreateRoundRectRgn(x1, y1, x2, y2, d, d)
+            } else {
+                CreateRectRgn(x1, y1, x2, y2)
+            };
             CombineRgn(Some(rgn), Some(rgn), Some(cut), RGN_DIFF);
             let _ = DeleteObject(cut.into());
         }
@@ -496,26 +1357,192 @@ pub async fn webtab_capture(app: AppHandle, label: String) -> Result<String, Str
 
 /// back / forward / reload / go (with url) / focus
 #[tauri::command]
-pub async fn webtab_nav(app: AppHandle, label: String, action: String, url: Option<String>) -> Result<(), String> {
+pub async fn webtab_nav(
+    app: AppHandle,
+    label: String,
+    action: String,
+    url: Option<String>,
+    nav_seq: Option<u64>,
+) -> Result<(), String> {
     check_label(&label)?;
     let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let seq_opt = nav_seq.filter(|&s| s > 0);
     let r = match action.as_str() {
-        "back" => w.eval("history.back()"),
-        "forward" => w.eval("history.forward()"),
-        "reload" => w.reload(),
+        "back" => {
+            nav_clear_explicit(&label);
+            w.eval("history.back()")
+        }
+        "forward" => {
+            nav_clear_explicit(&label);
+            w.eval("history.forward()")
+        }
+        "reload" => {
+            nav_clear_explicit(&label);
+            w.reload()
+        }
         "focus" => w.set_focus(),
-        "go" => w.navigate(parse(&app, url.as_deref().unwrap_or(""))?),
+        "go" => {
+            let u = parse(&app, url.as_deref().unwrap_or(""))?;
+            if let Some(seq) = seq_opt {
+                nav_begin_explicit(&label, seq, u.as_str());
+            } else {
+                nav_clear_explicit(&label);
+            }
+            let nav_res = if u.fragment().is_some() && w.url().ok().as_ref() == Some(&u) {
+                w.reload()
+            } else {
+                w.navigate(u)
+            };
+            if let Err(e) = nav_res {
+                if let Some(seq) = seq_opt {
+                    nav_abort_explicit(&label, seq);
+                }
+                return Err(e.to_string());
+            }
+            Ok(())
+        }
         _ => return Err("未知操作".into()),
     };
     r.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
+pub async fn webtab_set_zoom(app: AppHandle, label: String, zoom: f64) -> Result<(), String> {
+    check_label(&label)?;
+    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let clamped = if zoom.is_finite() { zoom.clamp(0.25, 3.0) } else { 1.0 };
+    w.set_zoom(clamped).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn webtab_downloads_dir(app: AppHandle) -> Result<String, String> {
+    app.path()
+        .download_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())
+}
+
+fn strip_windows_verbatim(s: &str) -> String {
+    match s.strip_prefix(r"\\?\") {
+        Some(r) if r.as_bytes().get(1) == Some(&b':') => r.to_string(),
+        Some(r) if r.starts_with(r"UNC\") => format!(r"\\{}", &r[4..]),
+        _ => s.to_string(),
+    }
+}
+
+#[tauri::command]
+pub async fn webtab_open_path(path: String, reveal: bool) -> Result<(), String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("路径不能为空".into());
+    }
+    let p = PathBuf::from(raw);
+    if !p.exists() {
+        return Err(format!("文件不存在: {}", p.display()));
+    }
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW};
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+
+        let resolved = std::fs::canonicalize(&p).unwrap_or(p);
+        let clean = strip_windows_verbatim(&resolved.to_string_lossy());
+        let wide: Vec<u16> = std::ffi::OsStr::new(&clean).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
+                return Err(format!("COM 初始化失败: {hr:?}"));
+            }
+            let _com = ComGuard(hr == S_OK || hr == S_FALSE);
+            if reveal {
+                let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+                if pidl.is_null() {
+                    return Err(format!("无法定位路径: {clean}"));
+                }
+                let res = SHOpenFolderAndSelectItems(pidl, None, 0);
+                ILFree(Some(pidl));
+                res.map_err(|e| format!("打开所在文件夹失败: {e}"))?;
+                return Ok(());
+            }
+            let rc = ShellExecuteW(
+                None,
+                w!("open"),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+            if (rc.0 as isize) <= 32 {
+                return Err(format!("打开文件失败 (code {})", rc.0 as isize));
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn webtab_cancel_download(app: AppHandle, label: String, download_id: String) -> Result<(), String> {
+    if !label.trim().is_empty() {
+        check_label(&label)?;
+    }
+    if download_id.trim().is_empty() {
+        return Err("缺少下载 ID".into());
+    }
+    let w = app
+        .get_webview(&label)
+        .or_else(|| app.get_webview("main"))
+        .ok_or("找不到窗口")?;
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let tx_slot = std::sync::Arc::new(Mutex::new(Some(tx)));
+    let dl_id = download_id;
+    w.with_webview(move |_| {
+        let res = ACTIVE_DOWNLOADS.with(|map| {
+            let opt = map.borrow().get(&dl_id).map(|e| e.op.clone());
+            match opt {
+                Some(op) => unsafe { op.Cancel().map_err(|e| e.to_string()) },
+                None => Ok(()),
+            }
+        });
+        if let Some(tx) = tx_slot.lock().unwrap().take() {
+            let _ = tx.send(res);
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+        .await
+        .map_err(|_| "取消下载超时".to_string())?
+        .map_err(|_| "取消下载失败".to_string())?
+}
+
+#[tauri::command]
 pub async fn webtab_close(app: AppHandle, label: String) -> Result<(), String> {
     check_label(&label)?;
     PROFILES.lock().unwrap().remove(&label);
+    ISOLATED_LABELS.lock().unwrap().remove(&label);
+    NAV_TRACKERS.lock().unwrap().remove(&label);
     if let Some(w) = app.get_webview(&label) {
         w.close().map_err(|e| e.to_string())?;
+    }
+    if let Some(main) = app.get_webview("main") {
+        let app2 = app.clone();
+        let lbl2 = label;
+        let _ = main.with_webview(move |_| unsafe {
+            reconcile_downloads_for_label(&app2, &lbl2, false);
+        });
     }
     Ok(())
 }
@@ -524,6 +1551,13 @@ pub async fn webtab_close(app: AppHandle, label: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn webtab_reset(app: AppHandle) {
     PROFILES.lock().unwrap().clear();
+    ISOLATED_LABELS.lock().unwrap().clear();
+    NAV_TRACKERS.lock().unwrap().clear();
+    if let Some(m) = app.get_webview("main") {
+        let _ = m.with_webview(|_| {
+            ACTIVE_DOWNLOADS.with(|map| map.borrow_mut().clear());
+        });
+    }
     for (label, w) in app.webviews() {
         if label.starts_with(PREFIX) {
             let _ = w.close();
@@ -700,6 +1734,8 @@ async fn clear_data_on_webview(w: tauri::Webview, scope: &str) -> Result<(), Str
 #[tauri::command]
 pub async fn webtab_clear_data(app: AppHandle, label: String, scope: String) -> Result<(), String> {
     check_label(&label)?;
+    let isolated = ISOLATED_LABELS.lock().unwrap().contains(&label);
+    can_clear_webtab_label(isolated)?;
     let w = app.get_webview(&label).ok_or("网页已关闭")?;
     clear_data_on_webview(w, &scope).await
 }
@@ -769,8 +1805,31 @@ pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> Result
         }
         list
     };
-    for l in labels {
-        if let Some(w) = app.get_webview(&l) {
+    if !labels.is_empty() {
+        if let Some(main) = app.get_webview("main") {
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let tx_slot = std::sync::Arc::new(Mutex::new(Some(tx)));
+            let app2 = app.clone();
+            let labels2 = labels.clone();
+            if main
+                .with_webview(move |_| unsafe {
+                    for l in &labels2 {
+                        reconcile_downloads_for_label(&app2, l, true);
+                    }
+                    if let Some(tx) = tx_slot.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                })
+                .is_ok()
+            {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), rx).await;
+            }
+        }
+    }
+    for l in &labels {
+        ISOLATED_LABELS.lock().unwrap().remove(l);
+        NAV_TRACKERS.lock().unwrap().remove(l);
+        if let Some(w) = app.get_webview(l) {
             let _ = w.close();
         }
     }
@@ -869,5 +1928,271 @@ mod tests {
         assert!(!dst.join("EBWebView/Default/Cache").exists());
         assert!(!dst.join("lockfile").exists());
         let _ = std::fs::remove_dir_all(&root);
+
+        assert!(can_clear_webtab_label(true).is_ok());
+        assert!(can_clear_webtab_label(false).is_err());
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\foo&bar\a.exe"), r"C:\foo&bar\a.exe");
+        assert_eq!(strip_windows_verbatim(r"\\?\UNC\srv\share\f.pdf"), r"\\srv\share\f.pdf");
+    }
+
+    #[test]
+    fn nav_tracker_correlates_explicit_nav_and_suppresses_stale_events() {
+        let mut tracker = NavTracker::default();
+
+        // A starts loading normally without explicit seq
+        assert_eq!(
+            tracker.on_navigation_starting(10, "https://a.example/", false, true),
+            NavAction::Emit {
+                kind: "loading",
+                url: Some("https://a.example/".into()),
+                title: None,
+                nav_seq: None,
+                nav_done: false,
+                ok: None,
+            }
+        );
+
+        // User submits B while A is still in flight; old A events must be suppressed until B finishes
+        tracker.begin_explicit(2, "https://b.example/".into());
+        assert_eq!(
+            tracker.on_title_changed(Some("https://a.example/"), "Stale A".into()),
+            NavAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_navigation_completed(10, Some("https://a.example/"), true),
+            NavAction::Ignore
+        );
+
+        // Unrelated redirect of old nav cannot claim pending nav 2; matching start binds nav_id = 11
+        assert_eq!(
+            tracker.on_navigation_starting(10, "https://b.example/", true, true),
+            NavAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_navigation_starting(11, "https://b.example/", false, true),
+            NavAction::Emit {
+                kind: "loading",
+                url: Some("https://b.example/".into()),
+                title: None,
+                nav_seq: Some(2),
+                nav_done: false,
+                ok: None,
+            }
+        );
+        // Server redirect keeps nav_id = 11 and preserves nav_seq = 2
+        assert_eq!(
+            tracker.on_navigation_starting(11, "https://b.example/redirected", true, true),
+            NavAction::Emit {
+                kind: "loading",
+                url: Some("https://b.example/redirected".into()),
+                title: None,
+                nav_seq: Some(2),
+                nav_done: false,
+                ok: None,
+            }
+        );
+        // Late old-page title before commit is ignored; after ContentLoading(11), title updates with nav_seq = 2
+        assert_eq!(
+            tracker.on_title_changed(Some("https://a.example/"), "Stale A 2".into()),
+            NavAction::Ignore
+        );
+        tracker.on_content_loading(11);
+        assert_eq!(
+            tracker.on_title_changed(Some("https://b.example/redirected"), "Page B".into()),
+            NavAction::Emit {
+                kind: "title",
+                url: Some("https://b.example/redirected".into()),
+                title: Some("Page B".into()),
+                nav_seq: Some(2),
+                nav_done: false,
+                ok: None,
+            }
+        );
+        assert_eq!(
+            tracker.on_navigation_completed(10, Some("https://a.example/"), false),
+            NavAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_navigation_completed(11, Some("https://b.example/redirected"), true),
+            NavAction::Emit {
+                kind: "loaded",
+                url: Some("https://b.example/redirected".into()),
+                title: None,
+                nav_seq: Some(2),
+                nav_done: true,
+                ok: Some(true),
+            }
+        );
+
+        // Failing before commit must clear pending without emitting old page URL
+        tracker.begin_explicit(3, "https://fail.example/".into());
+        assert_eq!(
+            tracker.on_navigation_starting(12, "https://fail.example/", false, true),
+            NavAction::Emit {
+                kind: "loading",
+                url: Some("https://fail.example/".into()),
+                title: None,
+                nav_seq: Some(3),
+                nav_done: false,
+                ok: None,
+            }
+        );
+        assert_eq!(
+            tracker.on_navigation_completed(12, Some("https://b.example/redirected"), false),
+            NavAction::Emit {
+                kind: "loaded",
+                url: None,
+                title: None,
+                nav_seq: Some(3),
+                nav_done: true,
+                ok: Some(false),
+            }
+        );
+
+        // Blocking on redirect clears pending with nav_done = true
+        tracker.begin_explicit(4, "https://edge.example/".into());
+        let _ = tracker.on_navigation_starting(13, "https://edge.example/", false, true);
+        assert_eq!(
+            tracker.on_navigation_starting(13, "http://tauri.localhost/", true, false),
+            NavAction::Emit {
+                kind: "blocked",
+                url: Some("http://tauri.localhost/".into()),
+                title: None,
+                nav_seq: Some(4),
+                nav_done: true,
+                ok: Some(false),
+            }
+        );
+
+        // Post-commit client-side redirect rebinds nav_id while keeping nav_seq = 5, and superseding explicit nav drops old id
+        tracker.begin_explicit(5, "https://c1.example/".into());
+        let _ = tracker.on_navigation_starting(14, "https://c1.example/", false, true);
+        tracker.on_content_loading(14);
+        assert_eq!(
+            tracker.on_navigation_starting(15, "https://c2.example/", false, true),
+            NavAction::Emit {
+                kind: "loading",
+                url: Some("https://c2.example/".into()),
+                title: None,
+                nav_seq: Some(5),
+                nav_done: false,
+                ok: None,
+            }
+        );
+        assert_eq!(
+            tracker.on_navigation_completed(14, Some("https://c1.example/"), false),
+            NavAction::Ignore
+        );
+        tracker.begin_explicit(6, "https://d.example/".into());
+        assert_eq!(
+            tracker.on_navigation_completed(15, Some("https://c2.example/"), true),
+            NavAction::Ignore
+        );
+        let _ = tracker.on_navigation_starting(16, "https://d.example/", false, true);
+        assert_eq!(
+            tracker.on_navigation_completed(16, Some("https://d.example/"), true),
+            NavAction::Emit {
+                kind: "loaded",
+                url: Some("https://d.example/".into()),
+                title: None,
+                nav_seq: Some(6),
+                nav_done: true,
+                ok: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn nav_tracker_handles_same_document_hash_and_superseding_link_click() {
+        // ri5-0: #a -> #b same-document jump fires SourceChanged (IsNewDocument=false) instead of NavigationStarting
+        let mut tracker = NavTracker::default();
+        tracker.begin_explicit(2, "https://docs.example/guide#b".into());
+        assert_eq!(
+            tracker.on_source_changed(true, Some("https://docs.example/guide#b")),
+            NavAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_source_changed(false, Some("https://docs.example/guide#other")),
+            NavAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_source_changed(false, Some("https://docs.example/guide#b")),
+            NavAction::Emit {
+                kind: "loaded",
+                url: Some("https://docs.example/guide#b".into()),
+                title: None,
+                nav_seq: Some(2),
+                nav_done: true,
+                ok: Some(true),
+            }
+        );
+        assert_eq!(
+            tracker.on_title_changed(Some("https://docs.example/guide#b"), "Section B".into()),
+            NavAction::Emit {
+                kind: "title",
+                url: Some("https://docs.example/guide#b".into()),
+                title: Some("Section B".into()),
+                nav_seq: None,
+                nav_done: false,
+                ok: None,
+            }
+        );
+
+        // Same-document SourceChanged must not prematurely settle a pending cross-document navigation that bound a nav_id
+        tracker.begin_explicit(3, "https://slow-b.example/".into());
+        assert_eq!(
+            tracker.on_navigation_starting(20, "https://slow-b.example/", false, true),
+            NavAction::Emit {
+                kind: "loading",
+                url: Some("https://slow-b.example/".into()),
+                title: None,
+                nav_seq: Some(3),
+                nav_done: false,
+                ok: None,
+            }
+        );
+        assert_eq!(
+            tracker.on_source_changed(false, Some("https://slow-b.example/")),
+            NavAction::Ignore
+        );
+
+        // Older nav_id or redirect must NOT supersede uncommitted B
+        assert_eq!(
+            tracker.on_navigation_starting(19, "https://old.example/", false, true),
+            NavAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_navigation_starting(21, "https://redir.example/", true, true),
+            NavAction::Ignore
+        );
+
+        // ri5-1: Before B commits, user clicks link C (new top-level nav_id = 22) -> supersedes B and binds active_nav_id = 22
+        assert_eq!(
+            tracker.on_navigation_starting(22, "https://clicked-c.example/", false, true),
+            NavAction::Emit {
+                kind: "loading",
+                url: Some("https://clicked-c.example/".into()),
+                title: None,
+                nav_seq: Some(3),
+                nav_done: true,
+                ok: None,
+            }
+        );
+        // Canceled B's NavigationCompleted is ignored; C's NavigationCompleted succeeds cleanly without nav_seq
+        assert_eq!(
+            tracker.on_navigation_completed(20, Some("https://old-a.example/"), false),
+            NavAction::Ignore
+        );
+        assert_eq!(
+            tracker.on_navigation_completed(22, Some("https://clicked-c.example/"), true),
+            NavAction::Emit {
+                kind: "loaded",
+                url: Some("https://clicked-c.example/".into()),
+                title: None,
+                nav_seq: None,
+                nav_done: false,
+                ok: Some(true),
+            }
+        );
     }
 }

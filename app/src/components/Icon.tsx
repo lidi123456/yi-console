@@ -16,6 +16,7 @@ const paths: Record<string, string> = {
   text: 'M4 7V4h16v3M9 20h6M12 4v16',
   zoom: 'M11 18a7 7 0 1 0 0-14 7 7 0 0 0 0 14zM20 20l-4-4M8 11h6M11 8v6',
   plus: 'M12 5v14M5 12h14',
+  minus: 'M5 12h14',
   server: 'M4 5h16v6H4zM4 13h16v6H4zM8 8h.01M8 16h.01',
   laptop: 'M5 5h14v10H5zM3 19h18',
   cloud: 'M7 18h10a4 4 0 0 0 .6-7.95A6 6 0 0 0 6.2 9.5 4.25 4.25 0 0 0 7 18z',

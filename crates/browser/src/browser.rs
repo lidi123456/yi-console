@@ -78,6 +78,8 @@ pub struct Emulation {
     pub reset_metrics: bool,
     /// Device preset in force, for the live view's size menu
     pub device: Option<String>,
+    /// Live-view zoom factor (0.25..=3.0); None or ~1.0 means 100%
+    pub zoom: Option<f64>,
 }
 
 impl Emulation {
@@ -92,6 +94,7 @@ impl Emulation {
             || self.timezone.is_some()
             || self.geolocation.is_some()
             || !self.headers.is_empty()
+            || self.zoom.is_some_and(|z| (z - 1.0).abs() > 0.001)
     }
 }
 

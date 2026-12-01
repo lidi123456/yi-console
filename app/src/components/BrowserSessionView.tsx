@@ -1,25 +1,30 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
+import {
+  cancelNativeDownload,
+  clearFinishedNativeDownloads,
+  clearNativeUnread,
+  getNativeDownloads,
+  getNativeUnread,
+  mergeDownloads,
+  removeNativeDownload,
+  subscribeNativeDownloads,
+} from '../browserDownloadsStore';
+import { clampZoom, MAX_ZOOM, MIN_ZOOM, stepZoom } from '../browserZoom';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
 import { errorToast, onBrowserView, OPEN_BROWSER_COPILOT, skey, toast, useStore } from '../store';
 import { hubCall, isTauri, rpc } from '../transport';
-import type { BrowserBookmark, BrowserCookie, BrowserDownload, BrowserTabState, BrowserViewStatus, SessionInfo } from '../types';
+import type { BrowserCookie, BrowserDownload, BrowserTabState, BrowserViewStatus, SessionInfo } from '../types';
 import { lsGet, lsSet } from '../util';
 import { normalizeUrl } from './Browser';
 import { ratioSize } from './AiBrowser';
-import {
-  BROWSER_BOOKMARKS_UPDATED,
-  BookmarkStarPopover,
-  BrowserBookmarksBar,
-  findMatchingBookmark,
-  notifyBrowserBookmarksUpdated,
-  type BookmarkPopoverState,
-} from './BrowserBookmarksBar';
+import { BookmarkStarPopover, BrowserBookmarksBar } from './BrowserBookmarksBar';
+import { BrowserDownloadsControl, useBrowserBookmarks, useDownloadsAutoPop } from './BrowserChrome';
 import { BrowserCookieDrawer } from './BrowserCookieDrawer';
 import { BrowserCopilotDrawer } from './BrowserCopilotDrawer';
-import { BrowserDownloadsPopover } from './BrowserDownloadsPopover';
 import { notifyBrowserProfilesUpdated, openBrowserProfileModal } from './BrowserProfileModal';
+import { BrowserZoomControl } from './BrowserZoomControl';
 import { beginWidthDrag } from './FilePanel';
 import { Icon } from './Icon';
 import {
@@ -30,115 +35,41 @@ import {
   nativeCookiesList,
   nativeOpenDevTools,
   nativeProfileStorageId,
-  onNativeDownloadEvent,
+  nativeSetZoom,
   registerWebTabs,
   type WebEvent,
 } from './NativeWeb';
 import { askConfirm, askText, openMenu } from './Overlay';
 import { forwardPort, openUrlExternal } from './PortsView';
 
-const nativeDownloadsMap = new Map<string, BrowserDownload[]>();
-const nativeUnreadMap = new Map<string, number>();
-const nativeDownloadSubscribers = new Map<string, (list: BrowserDownload[], done?: { ok: boolean }) => void>();
+const nativeTabsCache = new Map<string, { profileId: string; tabs: BrowserTabState[]; activeId: string }>();
+let nextNativeNavSeq = 0;
+const nativeNavSeqByTab = new Map<string, number>();
 
-function mergeDownloads(live: BrowserDownload[] | undefined, disk: BrowserDownload[]): BrowserDownload[] {
-  const seenNames = new Set<string>();
-  const out: BrowserDownload[] = [];
-  for (const d of live ?? []) {
-    if (d.state === 'completed' && !d.path) continue;
-    out.push(d);
-    if (d.name) seenNames.add(d.name.toLowerCase());
-    if (d.path) {
-      const base = d.path.split(/[\\/]/).pop();
-      if (base) seenNames.add(base.toLowerCase());
-    }
+function bumpNativeNavSeq(tabKey: string): number {
+  const next = ++nextNativeNavSeq;
+  nativeNavSeqByTab.set(tabKey, next);
+  return next;
+}
+
+function resolveInitialNativeTabs(
+  key: string,
+  meta: SessionInfo['browser'],
+): { tabs: BrowserTabState[]; activeId: string } {
+  const profileId = meta?.profileId ?? '';
+  const cached = nativeTabsCache.get(key);
+  if (cached && cached.profileId === profileId && cached.tabs.length > 0) {
+    const activeId = cached.tabs.some((x) => x.id === cached.activeId) ? cached.activeId : cached.tabs[0].id;
+    return { tabs: cached.tabs, activeId };
   }
-  for (const d of disk) {
-    const key = d.name.toLowerCase();
-    if (seenNames.has(key)) continue;
-    seenNames.add(key);
-    out.push(d);
-  }
-  out.sort((a, b) => {
-    const aActive = a.state === 'inProgress' ? 0 : 1;
-    const bActive = b.state === 'inProgress' ? 0 : 1;
-    if (aActive !== bActive) return aActive - bActive;
-    return b.updatedAt - a.updatedAt;
-  });
-  return out;
+  const tabs = meta?.tabs?.length ? meta.tabs : [{ id: 'tab-1', url: '', title: '' }];
+  const activeId = meta?.activeTab && tabs.some((x) => x.id === meta.activeTab) ? meta.activeTab : tabs[0].id;
+  return { tabs, activeId };
 }
 
 const t = getT('browserSession');
 const tb = getT('browser');
 const tu = getT('browserUse');
-
-if (NATIVE_WEB) {
-  onNativeDownloadEvent((dk, e) => {
-    if (e.kind === 'downloadStart') {
-      const dlName = e.name || 'download';
-      const now = Date.now();
-      const prev = nativeDownloadsMap.get(dk) ?? [];
-      const id = `${e.url || dlName}:${e.path || ''}`;
-      const existing = prev.find((x) => x.state === 'inProgress' && x.id === id);
-      const item: BrowserDownload = {
-        id: existing ? id : `${id}:${now}`,
-        name: dlName,
-        url: e.url ?? '',
-        state: 'inProgress',
-        path: e.path ?? null,
-        receivedBytes: 0,
-        totalBytes: 0,
-        updatedAt: now,
-      };
-      const next = [item, ...prev.filter((x) => x.id !== item.id)].slice(0, 50);
-      nativeDownloadsMap.set(dk, next);
-      nativeDownloadSubscribers.get(dk)?.(next);
-    } else if (e.kind === 'downloadDone') {
-      const dlName = e.name || (e.path ? e.path.split(/[\\/]/).pop() || 'download' : 'download');
-      const ok = e.ok !== false;
-      const size = e.size ?? 0;
-      const now = Date.now();
-      const prev = nativeDownloadsMap.get(dk) ?? [];
-      const idx = prev.findIndex(
-        (x) =>
-          x.state === 'inProgress' &&
-          ((e.path && x.path === e.path) || (e.url && x.url === e.url) || x.name === dlName),
-      );
-      const next = [...prev];
-      if (idx >= 0) {
-        next[idx] = {
-          ...next[idx],
-          name: dlName,
-          path: e.path ?? next[idx].path,
-          state: ok ? 'completed' : 'failed',
-          receivedBytes: size,
-          totalBytes: size,
-          updatedAt: now,
-        };
-      } else {
-        next.unshift({
-          id: `native:${now}:${dlName}`,
-          name: dlName,
-          url: e.url ?? '',
-          state: ok ? 'completed' : 'failed',
-          path: e.path ?? null,
-          receivedBytes: size,
-          totalBytes: size,
-          updatedAt: now,
-        });
-      }
-      const trimmed = next.slice(0, 50);
-      nativeDownloadsMap.set(dk, trimmed);
-      toast(ok ? t('downloadCompletedToast', { name: dlName }) : t('downloadFailedToast', { name: dlName }));
-      const sub = nativeDownloadSubscribers.get(dk);
-      if (sub) {
-        sub(trimmed, { ok });
-      } else if (ok) {
-        nativeUnreadMap.set(dk, (nativeUnreadMap.get(dk) ?? 0) + 1);
-      }
-    }
-  });
-}
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1']);
 const RATIOS: [number, number][] = [
@@ -300,49 +231,79 @@ export function BrowserSessionView({
     });
   };
 
-  // Native multi-tab state (persisted in info.browser.tabs/activeTab)
-  const [nativeTabs, setNativeTabs] = useState<BrowserTabState[]>(() =>
-    meta?.tabs?.length ? meta.tabs : [{ id: 'tab-1', url: '', title: '' }],
+  const profileId = meta?.profileId ?? '';
+
+  // Native multi-tab state (persisted in info.browser.tabs/activeTab, cached across session switches)
+  const initialNativeRef = useRef<{ tabs: BrowserTabState[]; activeId: string } | null>(null);
+  if (!initialNativeRef.current) initialNativeRef.current = resolveInitialNativeTabs(key, meta);
+  const [nativeTabs, setNativeTabs] = useState<BrowserTabState[]>(initialNativeRef.current.tabs);
+  const [nativeActiveId, setNativeActiveId] = useState<string>(initialNativeRef.current.activeId);
+  const lastSavedTabsJsonRef = useRef(
+    JSON.stringify({ tabs: initialNativeRef.current.tabs, activeTab: initialNativeRef.current.activeId }),
   );
-  const [nativeActiveId, setNativeActiveId] = useState<string>(
-    () => meta?.activeTab || meta?.tabs?.[0]?.id || 'tab-1',
-  );
-  const lastSavedTabsJsonRef = useRef('');
   useEffect(() => {
     if (!meta) return;
-    const incoming = meta.tabs?.length ? meta.tabs : [{ id: 'tab-1', url: '', title: '' }];
-    const incomingActive = meta.activeTab || incoming[0].id;
-    const snap = JSON.stringify({ tabs: incoming, activeTab: incomingActive });
+    const resolved =
+      effectiveEngine === 'native'
+        ? resolveInitialNativeTabs(key, meta)
+        : {
+            tabs: meta.tabs?.length ? meta.tabs : [{ id: 'tab-1', url: '', title: '' }],
+            activeId:
+              meta.activeTab && meta.tabs?.some((x) => x.id === meta.activeTab)
+                ? meta.activeTab
+                : meta.tabs?.[0]?.id || 'tab-1',
+          };
+    const snap = JSON.stringify({ tabs: resolved.tabs, activeTab: resolved.activeId });
     if (snap === lastSavedTabsJsonRef.current) return;
-    setNativeTabs(incoming);
-    setNativeActiveId(incomingActive);
-  }, [sessionId, meta?.profileId, effectiveEngine]); // eslint-disable-line react-hooks/exhaustive-deps
+    lastSavedTabsJsonRef.current = snap;
+    setNativeTabs(resolved.tabs);
+    setNativeActiveId(resolved.activeId);
+  }, [key, meta?.profileId, effectiveEngine]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const persistTabsTimerRef = useRef<number | null>(null);
-  useEffect(
-    () => () => {
-      if (persistTabsTimerRef.current) clearTimeout(persistTabsTimerRef.current);
-    },
-    [],
-  );
+  const pendingPersistRef = useRef<{
+    hostId: string;
+    sessionId: string;
+    tabs: BrowserTabState[];
+    activeId: string;
+  } | null>(null);
+  const cancelPersistTabs = useCallback(() => {
+    if (persistTabsTimerRef.current) {
+      clearTimeout(persistTabsTimerRef.current);
+      persistTabsTimerRef.current = null;
+    }
+    pendingPersistRef.current = null;
+  }, []);
+  const flushPersistTabs = useCallback(() => {
+    if (persistTabsTimerRef.current) {
+      clearTimeout(persistTabsTimerRef.current);
+      persistTabsTimerRef.current = null;
+    }
+    const p = pendingPersistRef.current;
+    pendingPersistRef.current = null;
+    if (!p) return;
+    void rpc(p.hostId, 'browser.session.update', {
+      sessionId: p.sessionId,
+      tabs: p.tabs,
+      activeTab: p.activeId,
+    }).catch(() => {});
+  }, []);
+  useEffect(() => () => flushPersistTabs(), [flushPersistTabs]);
   const schedulePersistTabs = useCallback(
     (tabsToSave: BrowserTabState[], activeIdToSave: string) => {
+      if (profileId && effectiveEngine === 'native') {
+        nativeTabsCache.set(key, { profileId, tabs: tabsToSave, activeId: activeIdToSave });
+      }
       lastSavedTabsJsonRef.current = JSON.stringify({ tabs: tabsToSave, activeTab: activeIdToSave });
+      pendingPersistRef.current = { hostId, sessionId, tabs: tabsToSave, activeId: activeIdToSave };
       if (persistTabsTimerRef.current) clearTimeout(persistTabsTimerRef.current);
-      persistTabsTimerRef.current = window.setTimeout(() => {
-        rpc(hostId, 'browser.session.update', {
-          sessionId,
-          tabs: tabsToSave,
-          activeTab: activeIdToSave,
-        }).catch(() => {});
-      }, 250);
+      persistTabsTimerRef.current = window.setTimeout(flushPersistTabs, 250);
     },
-    [hostId, sessionId],
+    [key, profileId, effectiveEngine, hostId, sessionId, flushPersistTabs],
   );
 
   // Native WebView parking (mirrors FilePanel.tsx)
   const panelId = useRef(`bs-${Math.random()}`).current;
-  const profileId = meta?.profileId ?? '';
   const nativeStorageId = profileId ? nativeProfileStorageId(hostId, isLocalHost, profileId) : '';
   const nativePoolKey = useCallback(
     (tabId: string) => `bs:${hostId}:${sessionId}:${profileId}:${tabId}`,
@@ -363,23 +324,44 @@ export function BrowserSessionView({
   const [nativeNav, setNativeNav] = useState<{ n: number; action: 'back' | 'forward' }>({ n: 0, action: 'back' });
   const [activeNativeLabel, setActiveNativeLabel] = useState('');
   const [nativeLoading, setNativeLoading] = useState(false);
-  const [nativeResolved, setNativeResolved] = useState<{ src: string; via?: string; back?: string; forTab: string } | { error: string; forTab: string } | null>(null);
+  const [nativeZoom, setNativeZoom] = useState(1);
+  const [nativeResolved, setNativeResolved] = useState<
+    { src: string; via?: string; back?: string; forwardOrigin?: string; forTab: string; navSeq?: number } | { error: string; forTab: string } | null
+  >(null);
   const pendingNativeImportRef = useRef<BrowserCookie[] | null>(null);
   const selfNavRef = useRef<{ tabId: string; url: string } | null>(null);
+  const pendingNavByTabRef = useRef(new Map<string, { url: string; navSeq: number }>());
+  useEffect(() => {
+    pendingNavByTabRef.current.clear();
+  }, [key, effectiveEngine]);
+
+  const safeOrigin = (u: string) => {
+    try {
+      return new URL(u).origin;
+    } catch {
+      return '';
+    }
+  };
 
   // Resolve remote host loopback -> forwarded localhost URL when running in Native mode
   useEffect(() => {
-    if (effectiveEngine !== 'native') return;
+    if (effectiveEngine !== 'native') {
+      setNativeLoading(false);
+      return;
+    }
     const raw = activeNativeTab.url.trim();
-    if (selfNavRef.current && selfNavRef.current.tabId === activeNativeTab.id && selfNavRef.current.url === raw) {
-      selfNavRef.current = null;
+    const selfNav = selfNavRef.current;
+    selfNavRef.current = null;
+    if (selfNav && selfNav.tabId === activeNativeTab.id && selfNav.url === raw) {
       return;
     }
     if (!raw || raw === 'about:blank') {
+      pendingNavByTabRef.current.delete(activeNativeTab.id);
       setNativeResolved(null);
       setNativeLoading(false);
       return;
     }
+    const navSeq = nativeNavSeqByTab.get(`${key}:${activeNativeTab.id}`) ?? 0;
     let alive = true;
     (async () => {
       let u: URL;
@@ -398,19 +380,40 @@ export function BrowserSessionView({
         const back = u.origin;
         u.hostname = 'localhost';
         u.port = String(f.localPort);
-        return { src: u.toString(), via: `${remote} -> localhost:${f.localPort}`, back, forTab: activeNativeTab.id };
+        return {
+          src: u.toString(),
+          via: `${remote} -> localhost:${f.localPort}`,
+          back,
+          forwardOrigin: u.origin,
+          forTab: activeNativeTab.id,
+          navSeq,
+        };
       }
       if (u.origin === location.origin) {
         return { error: tb('thisAddressIsYiConsole'), forTab: activeNativeTab.id };
       }
-      return { src: u.toString(), forTab: activeNativeTab.id };
+      return { src: u.toString(), forTab: activeNativeTab.id, navSeq };
     })()
       .then((r) => {
         if (!alive) return;
         setNativeResolved(r);
-        setNativeLoading(!('error' in r));
+        if ('error' in r) {
+          const pending = pendingNavByTabRef.current.get(r.forTab);
+          if (pending && pending.navSeq === navSeq) {
+            pendingNavByTabRef.current.delete(r.forTab);
+          }
+          setNativeLoading(false);
+        }
       })
-      .catch((e) => alive && setNativeResolved({ error: String(e?.message ?? e), forTab: activeNativeTab.id }));
+      .catch((e) => {
+        if (!alive) return;
+        const pending = pendingNavByTabRef.current.get(activeNativeTab.id);
+        if (pending && pending.navSeq === navSeq) {
+          pendingNavByTabRef.current.delete(activeNativeTab.id);
+        }
+        setNativeLoading(false);
+        setNativeResolved({ error: String(e?.message ?? e), forTab: activeNativeTab.id });
+      });
     return () => {
       alive = false;
     };
@@ -418,10 +421,10 @@ export function BrowserSessionView({
 
   const mapBackUrl = useCallback(
     (u: string) => {
-      if (!nativeResolved || !('back' in nativeResolved) || !nativeResolved.back || !('src' in nativeResolved)) return u;
+      if (!nativeResolved || !('back' in nativeResolved) || !nativeResolved.back || !nativeResolved.forwardOrigin) return u;
       try {
         const parsed = new URL(u);
-        return parsed.origin === new URL(nativeResolved.src).origin
+        return parsed.origin === nativeResolved.forwardOrigin
           ? nativeResolved.back + parsed.pathname + parsed.search + parsed.hash
           : u;
       } catch {
@@ -450,24 +453,43 @@ export function BrowserSessionView({
     }
   }, []);
 
+  const handleNativeNavSettled = useCallback((tabId: string, settledSeq: number) => {
+    const pending = pendingNavByTabRef.current.get(tabId);
+    if (pending && settledSeq >= pending.navSeq) {
+      pendingNavByTabRef.current.delete(tabId);
+    }
+  }, []);
+
   const handleNativeWebEvent = useCallback(
     (e: WebEvent) => {
+      const pending = pendingNavByTabRef.current.get(activeNativeTab.id);
+      const staleForPending = !!pending && (typeof e.navSeq !== 'number' || e.navSeq < pending.navSeq);
       if (e.kind === 'loading') setNativeLoading(true);
-      else if (e.kind === 'loaded') setNativeLoading(false);
+      else if ((e.kind === 'loaded' || e.kind === 'error' || e.kind === 'blocked') && !staleForPending) {
+        setNativeLoading(false);
+      }
 
       if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.url && /^https?:/i.test(e.url)) {
+        if (staleForPending) return;
         const mapped = mapBackUrl(e.url);
-        selfNavRef.current = { tabId: activeNativeTab.id, url: mapped };
+        setNativeResolved((prev) =>
+          prev && 'src' in prev && prev.forTab === activeNativeTab.id && prev.src !== e.url
+            ? { ...prev, src: e.url! }
+            : prev,
+        );
+        if (mapped !== activeNativeTab.url) {
+          selfNavRef.current = { tabId: activeNativeTab.id, url: mapped };
+        }
         setNativeTabs((prev) => {
-          const next = prev.map((item) =>
-            item.id === activeNativeTab.id
-              ? {
-                  ...item,
-                  url: mapped,
-                  ...(e.title !== undefined ? { title: e.title } : {}),
-                }
-              : item,
-          );
+          let changed = false;
+          const next = prev.map((item) => {
+            if (item.id !== activeNativeTab.id) return item;
+            const nextTitle = e.title !== undefined ? e.title : item.title;
+            if (item.url === mapped && item.title === nextTitle) return item;
+            changed = true;
+            return { ...item, url: mapped, title: nextTitle };
+          });
+          if (!changed) return prev;
           schedulePersistTabs(next, activeNativeTab.id);
           return next;
         });
@@ -480,84 +502,103 @@ export function BrowserSessionView({
           schedulePersistTabs(next, newId);
           return next;
         });
+      } else if (e.kind === 'zoom' && typeof e.zoom === 'number') {
+        setNativeZoom(clampZoom(e.zoom));
       } else if (e.kind === 'blocked') {
         toast(tb('blockedNavigation', { url: e.url ?? '' }));
-      } else if (e.kind === 'error') {
+      } else if (e.kind === 'error' && !staleForPending) {
         setNativeResolved({ error: e.title ?? '', forTab: activeNativeTab.id });
       }
     },
-    [activeNativeTab.id, mapBackUrl, schedulePersistTabs],
+    [activeNativeTab.id, activeNativeTab.url, mapBackUrl, schedulePersistTabs],
   );
 
   // Downloads popover & state (Native WebView2 + CDP disk/live)
+  const [cdpStatus, setCdpStatus] = useState<BrowserViewStatus | null>(null);
   const [dlPopOpen, setDlPopOpen] = useState(false);
   const dlPopOpenRef = useRef(dlPopOpen);
   dlPopOpenRef.current = dlPopOpen;
-  const dlWrapRef = useRef<HTMLDivElement>(null);
-
-  // Global bookmarks bar & star popover
-  const [showBookmarksBar, setShowBookmarksBar] = useState(() => lsGet<boolean>('bs-show-bookmarks', true));
-  const [bookmarks, setBookmarks] = useState<BrowserBookmark[]>([]);
-  const [bmPopState, setBmPopState] = useState<BookmarkPopoverState | null>(null);
   const addrWrapRef = useRef<HTMLDivElement>(null);
 
-  const loadBookmarks = useCallback(async () => {
-    if (!connected) return;
-    try {
-      const list = await rpc<BrowserBookmark[]>(hostId, 'browser.bookmarks.list');
-      setBookmarks(Array.isArray(list) ? list : []);
-    } catch {
-      // Retry automatically on reconnect or next bookmark mutation
-    }
-  }, [hostId, connected]);
+  const cdpTabs: (BrowserTabState & { current?: boolean })[] =
+    effectiveEngine === 'cdp' && cdpStatus?.running && cdpStatus.tabs?.length
+      ? cdpStatus.tabs.map((x) => ({
+          id: x.id,
+          url: x.url === 'about:blank' ? '' : x.url,
+          title: x.title,
+          current: x.current,
+        }))
+      : nativeTabs.map((x) => ({ ...x, current: x.id === nativeActiveId }));
+  const curTab = cdpTabs.find((x) => x.current) ?? cdpTabs[0] ?? { id: 'tab-1', url: '', title: '' };
+  const activeUrl =
+    effectiveEngine === 'cdp' && cdpStatus?.running
+      ? cdpStatus.url && cdpStatus.url !== 'about:blank'
+        ? cdpStatus.url
+        : curTab.url
+      : activeNativeTab.url;
 
-  useEffect(() => {
-    void loadBookmarks();
-  }, [loadBookmarks]);
-
-  useEffect(() => {
-    const onBookmarksUpdated = (e: Event) => {
-      const d = (e as CustomEvent<{ hostId?: string }>).detail;
-      if (d?.hostId && d.hostId !== hostId) return;
-      void loadBookmarks();
-    };
-    window.addEventListener(BROWSER_BOOKMARKS_UPDATED, onBookmarksUpdated);
-    return () => window.removeEventListener(BROWSER_BOOKMARKS_UPDATED, onBookmarksUpdated);
-  }, [hostId, loadBookmarks]);
+  const {
+    showBookmarksBar,
+    setShowBookmarksBar,
+    bookmarks,
+    setBookmarks,
+    bmPopState,
+    setBmPopState,
+    matchedBookmark,
+    loadBookmarks,
+    handleStarClick,
+  } = useBrowserBookmarks(hostId, connected, activeUrl, curTab.title || '');
 
   const [diskDownloads, setDiskDownloads] = useState<BrowserDownload[]>([]);
   const [downloadsDir, setDownloadsDir] = useState('');
   const [downloadsLoading, setDownloadsLoading] = useState(false);
-  const [nativeDownloads, setNativeDownloads] = useState<BrowserDownload[]>(() => nativeDownloadsMap.get(key) ?? []);
-  const [unreadDownloads, setUnreadDownloads] = useState(() => nativeUnreadMap.get(key) ?? 0);
+  const [nativeDownloads, setNativeDownloads] = useState<BrowserDownload[]>(() => getNativeDownloads(key));
+  const [unreadDownloads, setUnreadDownloads] = useState(() => getNativeUnread(key));
   const seenCdpCompletedRef = useRef<Set<string> | null>(null);
 
+  const handleDlOpenChange = useCallback(
+    (next: boolean) => {
+      if (next) {
+        setBmPopState(null);
+        setUnreadDownloads(0);
+        clearNativeUnread(key);
+      }
+      setDlPopOpen(next);
+    },
+    [key, setBmPopState],
+  );
+  const { triggerAutoPop, cancelAutoPop } = useDownloadsAutoPop(handleDlOpenChange);
+
   useEffect(() => {
-    setNativeDownloads(nativeDownloadsMap.get(key) ?? []);
-    setUnreadDownloads(nativeUnreadMap.get(key) ?? 0);
+    setNativeLoading(false);
+    setNativeZoom(1);
+    setNativeDownloads(getNativeDownloads(key));
+    setUnreadDownloads(getNativeUnread(key));
     setDiskDownloads([]);
     setDownloadsDir('');
+    cancelAutoPop();
     setDlPopOpen(false);
     setBmPopState(null);
     seenCdpCompletedRef.current = null;
-  }, [key]);
+  }, [key, cancelAutoPop, setBmPopState]);
 
-  useEffect(() => {
-    nativeDownloadSubscribers.set(key, (list, done) => {
-      setNativeDownloads(list);
-      if (done?.ok) {
-        if (dlPopOpenRef.current) {
-          nativeUnreadMap.delete(key);
-        } else {
-          setUnreadDownloads((c) => c + 1);
-          nativeUnreadMap.delete(key);
+  useEffect(
+    () =>
+      subscribeNativeDownloads(key, (list, done) => {
+        setNativeDownloads(list);
+        if (done?.ok) {
+          if (done.autoOpen) {
+            triggerAutoPop();
+          } else if (dlPopOpenRef.current) {
+            clearNativeUnread(key);
+          } else {
+            setUnreadDownloads((c) => c + 1);
+            clearNativeUnread(key);
+          }
         }
-      }
-    });
-    return () => {
-      nativeDownloadSubscribers.delete(key);
-    };
-  }, [key]);
+      }),
+    [key, triggerAutoPop],
+  );
 
   const fetchDiskDownloads = useCallback(async () => {
     if (!connected || effectiveEngine !== 'cdp') return;
@@ -586,7 +627,6 @@ export function BrowserSessionView({
     }
   }, [effectiveEngine, connected, dlPopOpen, fetchDiskDownloads]);
 
-  const [cdpStatus, setCdpStatus] = useState<BrowserViewStatus | null>(null);
   const [hasFrame, setHasFrame] = useState(false);
   const [pageVisible, setPageVisible] = useState(() => document.visibilityState === 'visible');
   const [quality, setQuality] = useState<string | null>(null);
@@ -760,40 +800,22 @@ export function BrowserSessionView({
       if (d.state === 'completed' && !seenCdpCompletedRef.current.has(d.id)) {
         seenCdpCompletedRef.current.add(d.id);
         newlyDone += 1;
-        toast(t('downloadCompletedToast', { name: d.name }));
       }
     }
     if (newlyDone > 0) {
-      if (!dlPopOpenRef.current) setUnreadDownloads((c) => c + newlyDone);
+      triggerAutoPop();
       void fetchDiskDownloads();
     }
-  }, [effectiveEngine, cdpStatus, fetchDiskDownloads]);
+  }, [effectiveEngine, cdpStatus, fetchDiskDownloads, triggerAutoPop]);
 
   const effectiveDownloads = useMemo(
     () => (effectiveEngine === 'native' ? nativeDownloads : mergeDownloads(cdpStatus?.downloads, diskDownloads)),
     [effectiveEngine, nativeDownloads, cdpStatus?.downloads, diskDownloads],
   );
-  const activeDownloads = effectiveDownloads.filter((d) => d.state === 'inProgress');
-  const activeDownloadsCount = activeDownloads.length;
-  const dlRingPct = useMemo(() => {
-    if (activeDownloads.length === 0) return null;
-    let received = 0;
-    let total = 0;
-    for (const d of activeDownloads) {
-      received += d.receivedBytes || 0;
-      total += d.totalBytes || 0;
-    }
-    if (total <= 0) return -1;
-    return Math.max(4, Math.min(100, Math.round((received / total) * 100)));
-  }, [activeDownloads]);
 
   const deleteDownloadItem = async (item: BrowserDownload) => {
     if (effectiveEngine === 'native') {
-      setNativeDownloads((prev) => {
-        const next = prev.filter((x) => x.id !== item.id);
-        nativeDownloadsMap.set(key, next);
-        return next;
-      });
+      setNativeDownloads(removeNativeDownload(key, item.id));
       return;
     }
     const baseName =
@@ -810,16 +832,18 @@ export function BrowserSessionView({
 
   const clearDownloads = async () => {
     if (effectiveEngine === 'native') {
-      setNativeDownloads((prev) => {
-        const next = prev.filter((x) => x.state === 'inProgress');
-        nativeDownloadsMap.set(key, next);
-        return next;
-      });
+      setNativeDownloads(clearFinishedNativeDownloads(key));
       return;
     }
     await rpc(hostId, 'browser.session.downloads', { sessionId, action: 'clear' });
     setDiskDownloads([]);
     await fetchDiskDownloads();
+  };
+
+  const cancelDownloadItem = async (item: BrowserDownload) => {
+    if (effectiveEngine === 'native') {
+      setNativeDownloads(await cancelNativeDownload(key, item.id, activeNativeLabel));
+    }
   };
 
   // Copilot busy/glow state
@@ -917,6 +941,42 @@ export function BrowserSessionView({
     void flushInput();
   };
 
+  const cdpControl = useCallback(
+    async (action: string, params: Record<string, unknown> = {}) => {
+      setCdpBusy(true);
+      try {
+        const next = await rpc<BrowserViewStatus>(hostId, 'session.browserUse', { sessionId, action, ...params });
+        if (next && typeof next === 'object') setCdpStatus(next);
+      } catch (e) {
+        errorToast(e);
+      } finally {
+        setCdpBusy(false);
+      }
+    },
+    [hostId, sessionId],
+  );
+
+  const pageMinZoom = effectiveEngine === 'cdp' ? clampZoom(cdpStatus?.minZoom ?? MIN_ZOOM) : MIN_ZOOM;
+  const pageMaxZoom = Math.max(
+    pageMinZoom,
+    effectiveEngine === 'cdp' ? clampZoom(cdpStatus?.maxZoom ?? MAX_ZOOM) : MAX_ZOOM,
+  );
+  const pageZoom = effectiveEngine === 'native' ? nativeZoom : clampZoom(cdpStatus?.zoom ?? 1, pageMinZoom, pageMaxZoom);
+  const applyZoom = useCallback(
+    (next: number) => {
+      const clean = clampZoom(next, pageMinZoom, pageMaxZoom);
+      if (Math.abs(clean - pageZoom) < 0.005) return;
+      if (effectiveEngine === 'native') {
+        if (!activeNativeLabel) return;
+        setNativeZoom(clean);
+        void nativeSetZoom(activeNativeLabel, clean).catch(errorToast);
+        return;
+      }
+      void cdpControl('zoom', { zoom: clean });
+    },
+    [effectiveEngine, activeNativeLabel, cdpControl, pageMinZoom, pageMaxZoom, pageZoom],
+  );
+
   const pointerAt = (e: { clientX: number; clientY: number }) => {
     const c = canvasRef.current!;
     const r = c.getBoundingClientRect();
@@ -989,20 +1049,41 @@ export function BrowserSessionView({
         modifiers: MOD(e),
       });
     },
-    onWheel: (e: React.WheelEvent<HTMLCanvasElement>) => {
-      if (!canInput) return;
-      const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 600 : 1;
-      sendInput({
-        type: 'mouse',
-        event: 'wheel',
-        ...pointerAt(e),
-        deltaX: e.deltaX * k,
-        deltaY: e.deltaY * k,
-        modifiers: MOD(e),
-      });
-    },
     onContextMenu: (e: React.MouseEvent) => e.preventDefault(),
   };
+
+  const cdpWheelRef = useRef<(e: WheelEvent) => void>(() => {});
+  cdpWheelRef.current = (e: WheelEvent) => {
+    if (e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      e.stopPropagation();
+      if (canInput && Math.abs(e.deltaY) >= 1) {
+        const next = stepZoom(pageZoom, e.deltaY < 0 ? 1 : -1, pageMinZoom, pageMaxZoom);
+        if (Math.abs(next - pageZoom) >= 0.005) applyZoom(next);
+      }
+      return;
+    }
+    if (!canInput) return;
+    e.preventDefault();
+    const k = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 600 : 1;
+    sendInput({
+      type: 'mouse',
+      event: 'wheel',
+      ...pointerAt(e),
+      deltaX: e.deltaX * k,
+      deltaY: e.deltaY * k,
+      modifiers: MOD(e),
+    });
+  };
+
+  useEffect(() => {
+    if (engineErr || effectiveEngine === 'native') return;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => cdpWheelRef.current(e);
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, [effectiveEngine, engineErr]);
 
   const keyHandlers = {
     onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1044,24 +1125,6 @@ export function BrowserSessionView({
     },
   };
 
-  // Active tab & URL normalization across both engines
-  const cdpTabs: (BrowserTabState & { current?: boolean })[] =
-    effectiveEngine === 'cdp' && cdpStatus?.running && cdpStatus.tabs?.length
-      ? cdpStatus.tabs.map((x) => ({
-          id: x.id,
-          url: x.url === 'about:blank' ? '' : x.url,
-          title: x.title,
-          current: x.current,
-        }))
-      : nativeTabs.map((x) => ({ ...x, current: x.id === nativeActiveId }));
-  const curTab = cdpTabs.find((x) => x.current) ?? cdpTabs[0] ?? { id: 'tab-1', url: '', title: '' };
-  const activeUrl =
-    effectiveEngine === 'cdp' && cdpStatus?.running
-      ? cdpStatus.url && cdpStatus.url !== 'about:blank'
-        ? cdpStatus.url
-        : curTab.url
-      : activeNativeTab.url;
-
   const [address, setAddress] = useState(activeUrl);
   const [editingAddr, setEditingAddr] = useState(false);
   const addrInputRef = useRef<HTMLInputElement>(null);
@@ -1069,58 +1132,23 @@ export function BrowserSessionView({
     if (!editingAddr) setAddress(activeUrl || '');
   }, [activeUrl, editingAddr]);
 
-  const matchedBookmark = useMemo(() => findMatchingBookmark(bookmarks, activeUrl), [bookmarks, activeUrl]);
-  const handleStarClick = async () => {
-    setDlPopOpen(false);
-    const cleanUrl = (activeUrl ?? '').trim();
-    if (!(cleanUrl.startsWith('http://') || cleanUrl.startsWith('https://'))) {
-      toast(t('bookmarkEmptyUrl'));
-      return;
-    }
-    if (matchedBookmark) {
-      setBmPopState((cur) =>
-        cur?.bookmark.id === matchedBookmark.id ? null : { bookmark: matchedBookmark, isNew: false },
-      );
-      return;
-    }
-    try {
-      const fallbackTitle = curTab.title?.trim() || new URL(cleanUrl).hostname || cleanUrl;
-      const created = await rpc<BrowserBookmark>(hostId, 'browser.bookmarks.create', {
-        kind: 'bookmark',
-        title: fallbackTitle,
-        url: cleanUrl,
-      });
-      setBookmarks((prev) => [...prev, created]);
-      notifyBrowserBookmarksUpdated(hostId);
-      setBmPopState({ bookmark: created, isNew: true });
-    } catch (e) {
-      errorToast(e);
-    }
-  };
-
-  const cdpControl = async (action: string, params: Record<string, unknown> = {}) => {
-    setCdpBusy(true);
-    try {
-      const next = await rpc<BrowserViewStatus>(hostId, 'session.browserUse', { sessionId, action, ...params });
-      if (next && typeof next === 'object') setCdpStatus(next);
-    } catch (e) {
-      errorToast(e);
-    } finally {
-      setCdpBusy(false);
-    }
-  };
-
   const openUrlInSession = async (raw: string) => {
     const clean = normalizeUrl(raw);
     if (!clean) return;
     if (effectiveEngine === 'native') {
       selfNavRef.current = null;
+      if (clean !== activeNativeTab.url) {
+        const navSeq = bumpNativeNavSeq(`${key}:${activeNativeTab.id}`);
+        pendingNavByTabRef.current.set(activeNativeTab.id, { url: clean, navSeq });
+        setNativeLoading(true);
+      } else if (!pendingNavByTabRef.current.has(activeNativeTab.id)) {
+        setNativeReload((n) => n + 1);
+      }
       setNativeTabs((prev) => {
         const next = prev.map((x) => (x.id === activeNativeTab.id ? { ...x, url: clean } : x));
         schedulePersistTabs(next, activeNativeTab.id);
         return next;
       });
-      if (clean === activeNativeTab.url) setNativeReload((n) => n + 1);
       return;
     }
     setNativeTabs((prev) => {
@@ -1134,7 +1162,20 @@ export function BrowserSessionView({
   const addNewTab = async (initialUrl?: string) => {
     const clean = initialUrl ? normalizeUrl(initialUrl) : '';
     if (effectiveEngine === 'native' || !cdpStatus?.running) {
+      selfNavRef.current = null;
+      setNativeZoom(1);
       const newId = `tab-${Date.now().toString(36)}`;
+      if (clean) {
+        const navSeq = bumpNativeNavSeq(`${key}:${newId}`);
+        if (effectiveEngine === 'native') {
+          pendingNavByTabRef.current.set(newId, { url: clean, navSeq });
+          setNativeLoading(true);
+        } else {
+          setNativeLoading(false);
+        }
+      } else {
+        setNativeLoading(false);
+      }
       setNativeTabs((prev) => {
         const next = [...prev, { id: newId, url: clean, title: '' }];
         setNativeActiveId(newId);
@@ -1161,8 +1202,13 @@ export function BrowserSessionView({
 
   const selectTab = async (tabId: string) => {
     if (effectiveEngine === 'native' || !cdpStatus?.running) {
-      setNativeActiveId(tabId);
-      schedulePersistTabs(nativeTabs, tabId);
+      if (tabId !== nativeActiveId) {
+        selfNavRef.current = null;
+        setNativeLoading(pendingNavByTabRef.current.has(tabId));
+        setNativeZoom(1);
+        setNativeActiveId(tabId);
+        schedulePersistTabs(nativeTabs, tabId);
+      }
       return;
     }
     setCdpBusy(true);
@@ -1179,6 +1225,12 @@ export function BrowserSessionView({
     e.stopPropagation();
     if (cdpTabs.length <= 1) return;
     if (effectiveEngine === 'native' || !cdpStatus?.running) {
+      pendingNavByTabRef.current.delete(tabId);
+      if (nativeActiveId === tabId) {
+        selfNavRef.current = null;
+        setNativeLoading(false);
+        setNativeZoom(1);
+      }
       setNativeTabs((prev) => {
         if (prev.length <= 1) return prev;
         const idx = prev.findIndex((x) => x.id === tabId);
@@ -1206,6 +1258,8 @@ export function BrowserSessionView({
     setEngineErr('');
     try {
       if (to === 'cdp') {
+        cancelPersistTabs();
+        nativeTabsCache.delete(key);
         const startKey = `${key}:cdp:${retrySeq}`;
         setCdpTabsReady(false);
         const cookies = activeNativeLabel ? await nativeCookiesList(activeNativeLabel, true).catch(() => []) : [];
@@ -1244,6 +1298,7 @@ export function BrowserSessionView({
         }
         toast(t('switchedToCdpMigrated', { count: migrated }));
       } else {
+        cancelPersistTabs();
         void hubCall('browser.devtools.close', { id: hostId, sessionId }).catch(() => {});
         const res = await rpc<{ cookies: BrowserCookie[] }>(hostId, 'browser.session.cookies', {
           sessionId,
@@ -1251,18 +1306,22 @@ export function BrowserSessionView({
           all: true,
         }).catch(() => ({ cookies: [] }));
         const snapshotTabs = cdpTabs.map((x) => ({ id: x.id, url: x.url, title: x.title }));
-        const snapshotActive = curTab.id;
+        const nextNativeTabs = snapshotTabs.length ? snapshotTabs : [{ id: 'tab-1', url: '', title: '' }];
+        const snapshotActive = curTab.id || nextNativeTabs[0].id;
         pendingNativeImportRef.current = res.cookies ?? [];
-        setNativeTabs(snapshotTabs.length ? snapshotTabs : [{ id: 'tab-1', url: '', title: '' }]);
+        if (meta.profileId) {
+          nativeTabsCache.set(key, { profileId: meta.profileId, tabs: nextNativeTabs, activeId: snapshotActive });
+        }
+        setNativeTabs(nextNativeTabs);
         setNativeActiveId(snapshotActive);
-        lastSavedTabsJsonRef.current = JSON.stringify({ tabs: snapshotTabs, activeTab: snapshotActive });
+        lastSavedTabsJsonRef.current = JSON.stringify({ tabs: nextNativeTabs, activeTab: snapshotActive });
         await rpc(hostId, 'browser.session.update', {
           sessionId,
           engine: 'native',
-          tabs: snapshotTabs,
+          tabs: nextNativeTabs,
           activeTab: snapshotActive,
         });
-        if (!(res.cookies?.length) || !snapshotTabs.some((x) => /^https?:/i.test(x.url))) {
+        if (!(res.cookies?.length) || !nextNativeTabs.some((x) => /^https?:/i.test(x.url))) {
           toast(t('switchedToNative'));
         }
       }
@@ -1382,11 +1441,7 @@ export function BrowserSessionView({
       {
         label: showBookmarksBar ? t('hideBookmarksBar') : t('showBookmarksBar'),
         icon: 'star',
-        run: () => {
-          const next = !showBookmarksBar;
-          setShowBookmarksBar(next);
-          lsSet('bs-show-bookmarks', next);
-        },
+        run: () => setShowBookmarksBar(!showBookmarksBar),
       },
       { label: t('openDevtoolsMenu'), icon: 'code', run: () => void openDevTools() },
       '-',
@@ -1487,8 +1542,10 @@ export function BrowserSessionView({
             title={tb('back')}
             disabled={effectiveEngine === 'native' ? !activeNativeTab.url : !runningCdp || cdpBusy}
             onClick={() => {
-              if (effectiveEngine === 'native') setNativeNav((v) => ({ n: v.n + 1, action: 'back' }));
-              else void cdpControl('back');
+              if (effectiveEngine === 'native') {
+                pendingNavByTabRef.current.delete(activeNativeTab.id);
+                setNativeNav((v) => ({ n: v.n + 1, action: 'back' }));
+              } else void cdpControl('back');
             }}
           >
             <Icon name="back" size={14} />
@@ -1499,8 +1556,10 @@ export function BrowserSessionView({
             title={tb('forward')}
             disabled={effectiveEngine === 'native' ? !activeNativeTab.url : !runningCdp || cdpBusy}
             onClick={() => {
-              if (effectiveEngine === 'native') setNativeNav((v) => ({ n: v.n + 1, action: 'forward' }));
-              else void cdpControl('forward');
+              if (effectiveEngine === 'native') {
+                pendingNavByTabRef.current.delete(activeNativeTab.id);
+                setNativeNav((v) => ({ n: v.n + 1, action: 'forward' }));
+              } else void cdpControl('forward');
             }}
           >
             <Icon name="forward" size={14} />
@@ -1511,8 +1570,10 @@ export function BrowserSessionView({
             title={tb('reload')}
             disabled={effectiveEngine === 'native' ? !activeNativeTab.url : !runningCdp || cdpBusy}
             onClick={() => {
-              if (effectiveEngine === 'native') setNativeReload((n) => n + 1);
-              else void cdpControl('reload');
+              if (effectiveEngine === 'native') {
+                pendingNavByTabRef.current.delete(activeNativeTab.id);
+                setNativeReload((n) => n + 1);
+              } else void cdpControl('reload');
             }}
           >
             <Icon name="refresh" size={14} />
@@ -1527,7 +1588,7 @@ export function BrowserSessionView({
                 if (address.trim()) void openUrlInSession(address);
               }}
             >
-              {(nativeLoading || cdpStatus?.loading || cdpStatus?.busy) && <span className="spinner" />}
+              {(effectiveEngine === 'native' ? nativeLoading : Boolean(cdpStatus?.loading || cdpStatus?.busy)) && <span className="spinner" />}
               <input
                 ref={addrInputRef}
                 value={address}
@@ -1541,12 +1602,23 @@ export function BrowserSessionView({
                 aria-label={tb('address')}
                 spellCheck={false}
               />
+              <BrowserZoomControl
+                zoom={pageZoom}
+                minZoom={pageMinZoom}
+                maxZoom={pageMaxZoom}
+                disabled={effectiveEngine === 'native' ? !activeNativeLabel || isBlankUrl : !runningCdp || cdpBusy}
+                onChange={applyZoom}
+              />
               <button
                 type="button"
                 className={`bs-star-btn ${matchedBookmark ? 'starred' : ''}`}
                 title={matchedBookmark ? t('bookmarkEditTooltip') : t('bookmarkAddTooltip')}
                 aria-label={matchedBookmark ? t('bookmarkEditTooltip') : t('bookmarkAddTooltip')}
-                onClick={() => void handleStarClick()}
+                onClick={() => {
+                  cancelAutoPop();
+                  handleDlOpenChange(false);
+                  void handleStarClick();
+                }}
               >
                 <Icon name="star" size={14} />
               </button>
@@ -1563,11 +1635,16 @@ export function BrowserSessionView({
               onFolderCreated={(folder) => setBookmarks((prev) => [...prev, folder])}
             />
           </div>
-          {effectiveEngine === 'native' && nativeResolved && 'via' in nativeResolved && nativeResolved.via && (
-            <span className="wb-via truncate" title={tb('forwarded', { via: nativeResolved.via })}>
-              <Icon name="forward" size={11} /> {tb('forwarded2')}
-            </span>
-          )}
+          {effectiveEngine === 'native' &&
+            nativeResolved &&
+            'via' in nativeResolved &&
+            nativeResolved.via &&
+            nativeResolved.forwardOrigin &&
+            safeOrigin(nativeResolved.src) === nativeResolved.forwardOrigin && (
+              <span className="wb-via truncate" title={tb('forwarded', { via: nativeResolved.via })}>
+                <Icon name="forward" size={11} /> {tb('forwarded2')}
+              </span>
+            )}
           <button
             type="button"
             className="icon-btn hide-mobile"
@@ -1644,59 +1721,21 @@ export function BrowserSessionView({
             <span className="hide-mobile">{t('copilotShort')}</span>
             {copilotBusy && <span className="bs-live-dot" />}
           </button>
-          <div ref={dlWrapRef} className="bs-dl-wrap">
-            <button
-              type="button"
-              className={`icon-btn bs-dl-btn ${dlPopOpen ? 'active' : ''} ${activeDownloadsCount > 0 ? 'downloading' : ''}`}
-              aria-expanded={dlPopOpen}
-              title={t('downloadsDrawerButton')}
-              onClick={() => {
-                setBmPopState(null);
-                setDlPopOpen((v) => {
-                  const next = !v;
-                  if (next) {
-                    setUnreadDownloads(0);
-                    nativeUnreadMap.delete(key);
-                  }
-                  return next;
-                });
-              }}
-            >
-              <Icon name="download" size={14} />
-              {dlRingPct !== null && (
-                <svg
-                  className={`bs-dl-ring ${dlRingPct < 0 ? 'indet' : ''}`}
-                  viewBox="0 0 28 28"
-                  aria-hidden="true"
-                >
-                  <circle className="bs-dl-ring-bg" cx="14" cy="14" r="12" />
-                  <circle
-                    className="bs-dl-ring-fg"
-                    cx="14"
-                    cy="14"
-                    r="12"
-                    strokeDasharray="75.4"
-                    strokeDashoffset={dlRingPct < 0 ? 52 : 75.4 * (1 - dlRingPct / 100)}
-                  />
-                </svg>
-              )}
-              {activeDownloadsCount === 0 && unreadDownloads > 0 && <span className="bs-dl-dot" />}
-            </button>
-            <BrowserDownloadsPopover
-              open={dlPopOpen}
-              anchorRef={dlWrapRef}
-              hostId={hostId}
-              effectiveEngine={effectiveEngine}
-              isLocalHost={isLocalHost}
-              downloads={effectiveDownloads}
-              downloadsDir={downloadsDir}
-              loading={downloadsLoading}
-              onClose={() => setDlPopOpen(false)}
-              onRefresh={() => void fetchDiskDownloads()}
-              onDelete={deleteDownloadItem}
-              onClear={clearDownloads}
-            />
-          </div>
+          <BrowserDownloadsControl
+            hostId={hostId}
+            effectiveEngine={effectiveEngine}
+            isLocalHost={isLocalHost}
+            downloads={effectiveDownloads}
+            downloadsDir={effectiveEngine === 'cdp' ? downloadsDir : ''}
+            loading={downloadsLoading}
+            unreadCount={unreadDownloads}
+            open={dlPopOpen}
+            onOpenChange={handleDlOpenChange}
+            onInteract={cancelAutoPop}
+            onCancel={effectiveEngine === 'native' ? cancelDownloadItem : undefined}
+            onDelete={deleteDownloadItem}
+            onClear={clearDownloads}
+          />
         </div>
 
         {/* Chrome-style global bookmarks bar */}
@@ -1709,14 +1748,12 @@ export function BrowserSessionView({
           onOpenUrl={(u) => void openUrlInSession(u)}
           onOpenNewTab={(u) => void addNewTab(u)}
           onEditBookmark={(bm) => {
-            setDlPopOpen(false);
+            cancelAutoPop();
+            handleDlOpenChange(false);
             setBmPopState({ bookmark: bm, isNew: false });
           }}
           onBookmarksChanged={() => void loadBookmarks()}
-          onHideBar={() => {
-            setShowBookmarksBar(false);
-            lsSet('bs-show-bookmarks', false);
-          }}
+          onHideBar={() => setShowBookmarksBar(false)}
         />
 
         {/* CDP status & dialog strips */}
@@ -1789,6 +1826,7 @@ export function BrowserSessionView({
               <NativeWeb
                 key={nativePoolKey(activeNativeTab.id)}
                 src={nativeResolved.src}
+                navSeq={nativeResolved.navSeq}
                 poolKey={nativePoolKey(activeNativeTab.id)}
                 profileId={nativeStorageId}
                 downloadKey={key}
@@ -1796,6 +1834,7 @@ export function BrowserSessionView({
                 nav={nativeNav}
                 onEvent={handleNativeWebEvent}
                 onLabelReady={handleNativeLabelReady}
+                onNavSettled={(seq) => handleNativeNavSettled(activeNativeTab.id, seq)}
               />
             ) : (
               <div className="wb-native" />

@@ -271,44 +271,96 @@ pub fn upload(path: &str, data: &str, overwrite: bool) -> Result<Value> {
     Ok(json!({ "path": p.display().to_string(), "size": m.len(), "modified": mtime(&m) }))
 }
 
+#[cfg(windows)]
+fn open_native_windows(path: &Path, reveal: bool) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let clean = strip_verbatim(&resolved.to_string_lossy());
+    let wide: Vec<u16> = std::ffi::OsStr::new(&clean).encode_wide().chain(Some(0)).collect();
+
+    unsafe {
+        let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
+        if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
+            bail!("COM 初始化失败: 0x{:08x}", hr as u32);
+        }
+        let _com = ComGuard(hr == S_OK || hr == S_FALSE);
+
+        if reveal {
+            let pidl = ILCreateFromPathW(wide.as_ptr());
+            if pidl.is_null() {
+                bail!("无法定位路径: {clean}");
+            }
+            let hr_sel = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            if hr_sel < 0 {
+                bail!("在文件管理器中定位失败: 0x{:08x}", hr_sel as u32);
+            }
+            return Ok(());
+        }
+
+        let open_w: Vec<u16> = "open\0".encode_utf16().collect();
+        let rc = ShellExecuteW(
+            std::ptr::null_mut(),
+            open_w.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize;
+        if rc <= 32 {
+            bail!("打开失败 (Win32 ShellExecuteW code {rc})");
+        }
+    }
+    Ok(())
+}
+
 /// Open with the system default program, or reveal in the file manager (local clients only)
 pub fn open_native(path: &str, reveal: bool) -> Result<Value> {
     let p = crate::paths::expand(path);
     if !p.exists() {
         return Err(yi_proto::AppError::not_found(format!("文件不存在: {}", p.display())).into());
     }
-    let mut cmd;
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        if reveal {
-            cmd = std::process::Command::new("explorer");
-            cmd.arg(format!("/select,{}", p.display()));
-        } else {
-            // start treats its first quoted argument as the window title, so pass an empty title first
-            cmd = std::process::Command::new("cmd");
-            cmd.args(["/c", "start", ""]).arg(&p);
-            cmd.creation_flags(0x0800_0000);
-        }
+        open_native_windows(&p, reveal)?;
+        return Ok(Value::Null);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     {
-        cmd = std::process::Command::new("open");
-        if reveal {
-            cmd.arg("-R");
+        let mut cmd;
+        #[cfg(target_os = "macos")]
+        {
+            cmd = std::process::Command::new("open");
+            if reveal {
+                cmd.arg("-R");
+            }
+            cmd.arg(&p);
         }
-        cmd.arg(&p);
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            cmd = std::process::Command::new("xdg-open");
+            cmd.arg(if reveal { p.parent().unwrap_or(&p) } else { &p });
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn().map_err(|e| anyhow::anyhow!("打开失败: {e}"))?;
+        Ok(Value::Null)
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        cmd = std::process::Command::new("xdg-open");
-        cmd.arg(if reveal { p.parent().unwrap_or(&p) } else { &p });
-    }
-    cmd.stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    cmd.spawn().map_err(|e| anyhow::anyhow!("打开失败: {e}"))?;
-    Ok(Value::Null)
 }
 
 /// Options for [`grep`] / [`replace`]. include / exclude are comma-separated globs (VS Code's "files to include / exclude")
@@ -1862,6 +1914,7 @@ mod verbatim_tests {
     #[test]
     fn strip() {
         assert_eq!(super::strip_verbatim(r"\\?\D:\git\a"), r"D:\git\a");
+        assert_eq!(super::strip_verbatim(r"\\?\C:\foo&bar\a.txt"), r"C:\foo&bar\a.txt");
         assert_eq!(super::strip_verbatim(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
         assert_eq!(super::strip_verbatim("/home/a"), "/home/a");
     }

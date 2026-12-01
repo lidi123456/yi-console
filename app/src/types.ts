@@ -935,6 +935,9 @@ export interface BrowserViewStatus {
   pointer?: { x: number; y: number; clicks: number } | null;
   /** Device preset in force (the size menu or the AI's browser_set) */
   device?: string | null;
+  zoom?: number;
+  minZoom?: number;
+  maxZoom?: number;
   downloadsDir?: string | null;
   downloads?: BrowserDownload[];
 }

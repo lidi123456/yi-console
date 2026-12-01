@@ -1,0 +1,113 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  CHROME_ZOOM_LEVELS,
+  clampZoom,
+  formatZoomPct,
+  isDefaultZoom,
+  MAX_ZOOM,
+  MIN_ZOOM,
+  stepZoom,
+} from '../src/browserZoom.ts';
+import { findNativeDownloadIndex, isExecutableFileName } from '../src/browserDownloadUtils.ts';
+
+describe('browserZoom helpers', () => {
+  test('clampZoom bounds values cleanly and handles non-finite input', () => {
+    assert.equal(clampZoom(1), 1);
+    assert.equal(clampZoom(1.25), 1.25);
+    assert.equal(clampZoom(0.1), MIN_ZOOM);
+    assert.equal(clampZoom(5), MAX_ZOOM);
+    assert.equal(clampZoom(Number.NaN), 1);
+    assert.equal(clampZoom(Number.POSITIVE_INFINITY), 1);
+  });
+
+  test('stepZoom follows Chrome discrete zoom presets and respects effective viewport bounds', () => {
+    assert.equal(stepZoom(1, 1), 1.1);
+    assert.equal(stepZoom(1.1, 1), 1.25);
+    assert.equal(stepZoom(1, -1), 0.9);
+    assert.equal(stepZoom(0.9, -1), 0.8);
+    assert.equal(stepZoom(MAX_ZOOM, 1), MAX_ZOOM);
+    assert.equal(stepZoom(MIN_ZOOM, -1), MIN_ZOOM);
+
+    let z = MIN_ZOOM;
+    for (let i = 1; i < CHROME_ZOOM_LEVELS.length; i++) {
+      z = stepZoom(z, 1);
+      assert.equal(z, CHROME_ZOOM_LEVELS[i]);
+    }
+
+    assert.equal(clampZoom(0.33, 0.47, 3.0), 0.47);
+    assert.equal(stepZoom(0.5, -1, 0.47, 3.0), 0.47);
+    assert.equal(stepZoom(0.47, -1, 0.47, 3.0), 0.47);
+    assert.equal(stepZoom(0.47, 1, 0.47, 3.0), 0.5);
+    assert.equal(stepZoom(2.5, 1, 0.25, 2.75), 2.75);
+    assert.equal(stepZoom(2.75, 1, 0.25, 2.75), 2.75);
+  });
+
+  test('isDefaultZoom and formatZoomPct report exact states', () => {
+    assert.equal(isDefaultZoom(1), true);
+    assert.equal(isDefaultZoom(1.001), true);
+    assert.equal(isDefaultZoom(1.1), false);
+    assert.equal(formatZoomPct(1), '100%');
+    assert.equal(formatZoomPct(1.25), '125%');
+    assert.equal(formatZoomPct(0.67), '67%');
+  });
+
+  test('isExecutableFileName detects dangerous executables and scripts', () => {
+    for (const name of ['setup.exe', 'patch.MSI', 'C:\\temp\\run.bat', '/tmp/a.cmd', 'install.ps1', 'shortcut.lnk', 'drop.vbs']) {
+      assert.equal(isExecutableFileName(name), true, `expected executable: ${name}`);
+    }
+    for (const safe of ['video.mp4', 'report.pdf', 'notes.txt', 'photo.PNG', 'archive.zip', 'noext']) {
+      assert.equal(isExecutableFileName(safe), false, `expected safe: ${safe}`);
+    }
+  });
+
+  test('findNativeDownloadIndex isolates concurrent downloads of the same URL by downloadId', () => {
+    const list = [
+      {
+        id: 'ndl-2',
+        name: 'report.pdf',
+        url: 'https://example.com/report.pdf',
+        state: 'inProgress',
+        path: 'C:\\Downloads\\report (1).pdf',
+        receivedBytes: 100,
+        totalBytes: 1000,
+        updatedAt: 20,
+      },
+      {
+        id: 'ndl-1',
+        name: 'report.pdf',
+        url: 'https://example.com/report.pdf',
+        state: 'inProgress',
+        path: 'C:\\Downloads\\report.pdf',
+        receivedBytes: 200,
+        totalBytes: 1000,
+        updatedAt: 10,
+      },
+    ];
+    assert.equal(
+      findNativeDownloadIndex(list, {
+        downloadId: 'ndl-1',
+        url: 'https://example.com/report.pdf',
+        name: 'report.pdf',
+        inProgressOnly: false,
+      }),
+      1,
+    );
+    assert.equal(
+      findNativeDownloadIndex(list, {
+        downloadId: 'ndl-missing',
+        url: 'https://example.com/report.pdf',
+        name: 'report.pdf',
+        inProgressOnly: false,
+      }),
+      -1,
+    );
+    assert.equal(
+      findNativeDownloadIndex(list, {
+        path: 'C:\\Downloads\\report (1).pdf',
+        inProgressOnly: true,
+      }),
+      0,
+    );
+  });
+});

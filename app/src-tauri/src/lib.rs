@@ -81,6 +81,25 @@ mod webtab {
         Err(NO.into())
     }
     #[tauri::command]
+    pub async fn webtab_set_zoom(label: String, zoom: f64) -> Result<(), String> {
+        let _ = (label, zoom);
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_downloads_dir() -> Result<String, String> {
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_open_path(path: String, reveal: bool) -> Result<(), String> {
+        let _ = (path, reveal);
+        Err(NO.into())
+    }
+    #[tauri::command]
+    pub async fn webtab_cancel_download(label: String, download_id: String) -> Result<(), String> {
+        let _ = (label, download_id);
+        Err(NO.into())
+    }
+    #[tauri::command]
     pub async fn webtab_profile_size(profile_id: String) -> Result<u64, String> {
         let _ = profile_id;
         Err(NO.into())
@@ -298,6 +317,10 @@ pub fn run() {
             webtab::webtab_clear_data,
             webtab::webtab_clear_profile_data,
             webtab::webtab_open_devtools,
+            webtab::webtab_set_zoom,
+            webtab::webtab_downloads_dir,
+            webtab::webtab_open_path,
+            webtab::webtab_cancel_download,
             webtab::webtab_profile_size,
             webtab::webtab_profile_clone,
             webtab::webtab_profile_delete

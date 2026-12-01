@@ -1385,6 +1385,17 @@ impl Browsers {
         Ok(())
     }
 
+    /// Page zoom from the live view (`0.25..=3.0`).
+    pub async fn view_zoom(&self, sid: &str, zoom: f64, settings: &DaemonSettings) -> Result<()> {
+        let slot = self.slot(sid)?;
+        let (b, _) = ensure(&slot, settings).await?;
+        let note = b.set_view_zoom(zoom).await;
+        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        *slot.note.lock().unwrap() = Some(note?);
+        slot.tick();
+        Ok(())
+    }
+
     /// Restart the session's browser headed (a real window on this host) or headless, keeping the profile and
     /// reopening the tabs. Unsent form data, page script state and sessionStorage are lost; the AI is told its refs
     /// are gone
@@ -1564,6 +1575,9 @@ impl Browsers {
             "busy": v.as_ref().and_then(|v| v.busy.clone()),
             "pointer": v.as_ref().and_then(|v| v.pointer.as_ref()).map(|p| json!({"x": p.x, "y": p.y, "clicks": p.clicks})),
             "device": v.as_ref().and_then(|v| v.device.clone()),
+            "zoom": v.as_ref().map(|v| v.zoom).unwrap_or(1.0),
+            "minZoom": v.as_ref().map(|v| v.min_zoom).unwrap_or(0.25),
+            "maxZoom": v.as_ref().map(|v| v.max_zoom).unwrap_or(3.0),
             "downloadsDir": slot.downloads.display().to_string(),
             "downloads": v.as_ref().map(|v| v.downloads.iter().map(|d| json!({
                 "id": d.guid,

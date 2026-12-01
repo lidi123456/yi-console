@@ -323,6 +323,20 @@ impl Browser {
         Ok(format!("用户把 AI 浏览器的网页尺寸改成了{what}，排版和元素位置可能已经变化：先 browser_snapshot 再继续"))
     }
 
+    /// A person's zoom level from the live view (`0.25..=3.0`); adjusts CSS viewport and DPR together.
+    pub async fn set_view_zoom(&self, zoom: f64) -> Result<String> {
+        let _op = self.op.lock().await;
+        let clamped = if zoom.is_finite() { zoom.clamp(0.25, 3.0) } else { 1.0 };
+        let mut e = self.state().emulation.clone();
+        let effective = effective_zoom_for_viewport(e.viewport, Some(clamped));
+        e.zoom = if (effective - 1.0).abs() < 0.005 { None } else { Some(effective) };
+        e.reset_metrics = e.zoom.is_none() && e.viewport.is_none();
+        self.commit_emulation(e).await?;
+        self.inner.bump();
+        let pct = (effective * 100.0).round() as u32;
+        Ok(format!("用户把 AI 浏览器的网页缩放改成了 {pct}%"))
+    }
+
     /// browser_cookies: get / set / delete / clear (httpOnly ones too, which page scripts can't see)
     pub async fn cookies(&self, a: &Value) -> Result<(String, bool)> {
         self.no_dialog()?;
@@ -499,14 +513,55 @@ fn device_name(name: &str) -> &'static str {
     DEVICES.iter().find(|d| d.0.to_ascii_lowercase() == n).map(|d| d.0).unwrap_or("")
 }
 
+const MIN_ZOOM_DIM: f64 = 64.0;
+const MAX_ZOOM_DIM: f64 = 8192.0;
+
+pub(crate) fn effective_zoom_bounds(viewport: Option<(u32, u32)>) -> (f64, f64) {
+    let (bw, bh) = viewport.unwrap_or(crate::launch::DEFAULT_VIEWPORT);
+    let min_z = (((bw as f64 / MAX_ZOOM_DIM).max(bh as f64 / MAX_ZOOM_DIM) * 100.0).ceil() / 100.0).max(0.25);
+    let max_z = (((bw as f64 / MIN_ZOOM_DIM).min(bh as f64 / MIN_ZOOM_DIM) * 100.0).floor() / 100.0).min(3.0);
+    (min_z, max_z.max(min_z))
+}
+
+pub(crate) fn effective_zoom_for_viewport(viewport: Option<(u32, u32)>, zoom: Option<f64>) -> f64 {
+    let Some(raw) = zoom.filter(|v| v.is_finite()) else {
+        return 1.0;
+    };
+    let (min_z, max_z) = effective_zoom_bounds(viewport);
+    raw.clamp(min_z, max_z)
+}
+
+pub(crate) fn effective_zoom_metrics(
+    viewport: Option<(u32, u32)>,
+    scale: Option<f64>,
+    zoom: Option<f64>,
+) -> Option<(u32, u32, f64)> {
+    let z = effective_zoom_for_viewport(viewport, zoom);
+    let zoomed = (z - 1.0).abs() > 0.001;
+    if viewport.is_none() && !zoomed {
+        return None;
+    }
+    let (bw, bh) = viewport.unwrap_or(crate::launch::DEFAULT_VIEWPORT);
+    let w = ((bw as f64 / z).round() as u32).clamp(MIN_ZOOM_DIM as u32, MAX_ZOOM_DIM as u32);
+    let h = ((bh as f64 / z).round() as u32).clamp(MIN_ZOOM_DIM as u32, MAX_ZOOM_DIM as u32);
+    let dpr = if zoomed {
+        (scale.unwrap_or(1.0) * z).clamp(0.125, 4.0)
+    } else {
+        scale.unwrap_or(0.0)
+    };
+    Some((w, h, dpr))
+}
+
 pub(crate) async fn apply_emulation(cdp: &crate::cdp::Cdp, session: &str, e: &Emulation) -> Result<()> {
     let s = Some(session);
-    match e.viewport {
-        Some((w, h)) => {
-            cdp.call(s, "Emulation.setDeviceMetricsOverride", json!({"width": w, "height": h, "deviceScaleFactor": e.scale.unwrap_or(0.0), "mobile": e.mobile})).await?;
-        }
-        // Cleared at the end: touch and user agent changes after a clear bring the phone metrics back
-        None => {}
+    let metrics = effective_zoom_metrics(e.viewport, e.scale, e.zoom);
+    if let Some((w, h, dpr)) = metrics {
+        cdp.call(
+            s,
+            "Emulation.setDeviceMetricsOverride",
+            json!({"width": w, "height": h, "deviceScaleFactor": dpr, "mobile": e.mobile}),
+        )
+        .await?;
     }
     if e.touch || e.reset || e.reset_metrics {
         let _ = cdp.call(s, "Emulation.setTouchEmulationEnabled", json!({"enabled": e.touch, "maxTouchPoints": if e.touch { 5 } else { 1 }})).await;
@@ -560,7 +615,7 @@ pub(crate) async fn apply_emulation(cdp: &crate::cdp::Cdp, session: &str, e: &Em
         let h: serde_json::Map<String, Value> = e.headers.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
         cdp.call(s, "Network.setExtraHTTPHeaders", json!({"headers": h})).await?;
     }
-    if e.viewport.is_none() && (e.reset || e.reset_metrics) {
+    if metrics.is_none() && (e.reset || e.reset_metrics) {
         cdp.call(s, "Emulation.clearDeviceMetricsOverride", json!({})).await?;
     }
     Ok(())
@@ -849,5 +904,39 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(cdp_cookie_param(&str_pk, None).unwrap()["partitionKey"], json!("https://top.test"));
+    }
+
+    #[test]
+    fn zoom_metrics_calculation() {
+        assert_eq!(effective_zoom_metrics(None, None, None), None);
+        assert_eq!(effective_zoom_metrics(None, None, Some(1.0)), None);
+        assert_eq!(effective_zoom_metrics(None, None, Some(0.25)), Some((5120, 2880, 0.25)));
+        assert_eq!(effective_zoom_metrics(None, None, Some(0.33)), Some((3879, 2182, 0.33)));
+        assert_eq!(effective_zoom_metrics(None, None, Some(0.5)), Some((2560, 1440, 0.5)));
+        assert_eq!(effective_zoom_metrics(None, None, Some(3.0)), Some((427, 240, 3.0)));
+        assert_eq!(effective_zoom_metrics(None, None, Some(1.25)), Some((1024, 576, 1.25)));
+        assert_eq!(effective_zoom_metrics(None, None, Some(0.8)), Some((1600, 900, 0.8)));
+        assert_eq!(effective_zoom_metrics(Some((900, 1000)), Some(2.0), Some(1.25)), Some((720, 800, 2.5)));
+        assert_eq!(effective_zoom_metrics(Some((900, 1000)), None, Some(1.0)), Some((900, 1000, 0.0)));
+
+        let levels = [0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+        for (vp, sc) in [((1280, 720), 1.0), ((1920, 1080), 1.0), ((200, 200), 2.0)] {
+            for pair in levels.windows(2) {
+                let a = effective_zoom_metrics(Some(vp), Some(sc), Some(pair[0])).unwrap();
+                let b = effective_zoom_metrics(Some(vp), Some(sc), Some(pair[1])).unwrap();
+                assert_ne!(a, b, "zoom metrics must differ for {} vs {} at {:?}x{}", pair[0], pair[1], vp, sc);
+            }
+        }
+        assert_eq!(effective_zoom_metrics(Some((200, 200)), Some(2.0), Some(2.0)), Some((100, 100, 4.0)));
+        assert_eq!(effective_zoom_metrics(Some((200, 200)), Some(2.0), Some(2.5)), Some((80, 80, 4.0)));
+        assert_eq!(effective_zoom_metrics(Some((200, 200)), Some(2.0), Some(3.0)), Some((67, 67, 4.0)));
+
+        // Largest legal viewport (3840x2160) clamps below-47% zooms instead of reporting no-op 25%/33% labels
+        assert_eq!(effective_zoom_bounds(None), (0.25, 3.0));
+        assert_eq!(effective_zoom_bounds(Some((1920, 1080))), (0.25, 3.0));
+        assert_eq!(effective_zoom_bounds(Some((3840, 2160))), (0.47, 3.0));
+        assert_eq!(effective_zoom_for_viewport(Some((3840, 2160)), Some(0.25)), 0.47);
+        assert_eq!(effective_zoom_for_viewport(Some((3840, 2160)), Some(0.33)), 0.47);
+        assert_eq!(effective_zoom_metrics(Some((3840, 2160)), Some(1.0), Some(0.25)), Some((8170, 4596, 0.47)));
     }
 }

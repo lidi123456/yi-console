@@ -1,16 +1,33 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  cancelNativeDownload,
+  clearFinishedNativeDownloads,
+  clearNativeUnread,
+  getNativeDownloads,
+  getNativeUnread,
+  removeNativeDownload,
+  subscribeNativeDownloads,
+} from '../browserDownloadsStore';
+import { canUseBrowser } from '../browserUse';
+import { clampZoom, isDefaultZoom } from '../browserZoom';
+import { writeClipboard } from '../clipboard';
 import { getT } from '../i18n';
 import { errorToast, hostStatus, sessionInfo, toast, useStore } from '../store';
 import { hubCall, isTauri, rpc } from '../transport';
-import { writeClipboard } from '../clipboard';
-import { Icon } from './Icon';
-import { forwardPort, isMobileApp, openUrl, openUrlExternal } from './PortsView';
+import type { BrowserDownload } from '../types';
 import { AI_PREFIX, handToAiBrowser, isAiTab } from './AiBrowser';
-import { canUseBrowser } from '../browserUse';
-import { NATIVE_WEB, NativeWeb, type WebEvent } from './NativeWeb';
+import { BookmarkStarPopover, BrowserBookmarksBar } from './BrowserBookmarksBar';
+import { BrowserDownloadsControl, useBrowserBookmarks, useDownloadsAutoPop } from './BrowserChrome';
+import { BrowserCookieDrawer } from './BrowserCookieDrawer';
+import { BrowserZoomControl } from './BrowserZoomControl';
+import { Icon } from './Icon';
+import { NATIVE_WEB, NativeWeb, nativeOpenDevTools, nativeSetZoom, type WebEvent } from './NativeWeb';
+import { openMenu } from './Overlay';
+import { forwardPort, isMobileApp, openUrl, openUrlExternal } from './PortsView';
 
 const tx = getT('browser');
 const ai = getT('browserUse');
+const tbs = getT('browserSession');
 
 // Browser tab in the file panel: a native child webview on Windows desktop (NativeWeb.tsx), an iframe elsewhere.
 // With the native webview, sites that forbid embedding work and the address bar follows navigation; the
@@ -105,7 +122,18 @@ export async function previewFileUrl(
 
 /** `back`: the original origin when `src` is a port forwarded to this machine, to map navigation back to it */
 /** `view`: the webview identity it was resolved for (a native view only shows a resolution of its own tab) */
-type Resolved = { src: string; sandboxed: boolean; via?: string; back?: string; view?: string } | { error: string };
+type Resolved =
+  | { src: string; sandboxed: boolean; via?: string; back?: string; forwardOrigin?: string; view?: string; navSeq?: number }
+  | { error: string };
+
+let nextFileTabNavSeq = 0;
+const fileTabNavSeq = new Map<string, number>();
+
+function bumpFileTabNavSeq(hostId: string, tabKey: string): number {
+  const next = ++nextFileTabNavSeq;
+  fileTabNavSeq.set(`${hostId}|${tabKey}`, next);
+  return next;
+}
 
 export function BrowserPane({
   hostId,
@@ -130,19 +158,32 @@ export function BrowserPane({
 }) {
   const host = useStore((s) => s.hosts.find((h) => h.config.id === hostId));
   const isLocal = host?.config.kind === 'local';
+  const isConnected = host?.status.status === 'connected';
   const url = webTabUrl(tab);
   const file = webTabFile(tab);
+  const downloadKey = `wb:${hostId}`;
   const [input, setInput] = useState(file ?? url);
   const [res, setRes] = useState<Resolved | null>(null);
   const [n, setN] = useState(0);
   const [loading, setLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const addrWrapRef = useRef<HTMLDivElement>(null);
   // Native webview: the page it shows now, and the tab key we switched to because of that (not a new address)
-  const [shown, setShown] = useState('');
+  const [shownInfo, setShownInfo] = useState<{ view: string; url: string }>({ view: '', url: '' });
+  const [pageTitle, setPageTitle] = useState('');
+  const [activeNativeLabel, setActiveNativeLabel] = useState('');
+  const [zoomState, setZoomState] = useState<{ view: string; value: number }>({ view: '', value: 1 });
+  const [cookieOpen, setCookieOpen] = useState(false);
+  const [dlPopOpen, setDlPopOpen] = useState(false);
+  const dlPopOpenRef = useRef(dlPopOpen);
+  dlPopOpenRef.current = dlPopOpen;
+  const [nativeDownloads, setNativeDownloads] = useState<BrowserDownload[]>(() => getNativeDownloads(downloadKey));
+  const [unreadDownloads, setUnreadDownloads] = useState(() => getNativeUnread(downloadKey));
   const [nav, setNav] = useState<{ n: number; action: 'back' | 'forward' }>({ n: 0, action: 'back' });
   const selfNav = useRef<string | null>(null);
   // The tab key we switched to from our own address bar: same webview, it just navigates
   const typedNav = useRef<string | null>(null);
+  const pendingNavRef = useRef<{ view: string; tab: string; navSeq: number } | null>(null);
   // Identity of the native webview: changes only when the panel switches to another tab, not when this tab's
   // key follows the page or the address bar (worked out during render, so the key and the pool key change together)
   const ident = useRef({ tab, view: tab });
@@ -151,8 +192,16 @@ export function BrowserPane({
     ident.current = { tab, view: same ? ident.current.view : tab };
   }
   const view = ident.current.view;
+  const shown = shownInfo.view === view ? shownInfo.url : '';
+  const zoom = zoomState.view === view ? zoomState.value : 1;
 
   useEffect(() => setInput(file ?? url), [tab]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    setPageTitle('');
+  }, [view]);
+  useEffect(() => {
+    if (file) setCookieOpen(false);
+  }, [file]);
 
   useEffect(() => {
     if (selfNav.current === tab) {
@@ -164,9 +213,11 @@ export function BrowserPane({
     // A native webview stays and navigates to the new address once it's resolved
     setRes((r) => (NATIVE_WEB && r && 'src' in r && !r.sandboxed ? r : null));
     if (!url) {
+      if (pendingNavRef.current?.view === view) pendingNavRef.current = null;
       inputRef.current?.focus();
       return;
     }
+    const navSeq = fileTabNavSeq.get(`${hostId}|${tab}`) ?? 0;
     (async (): Promise<Resolved> => {
       if (file) return { src: await previewUrl(hostId, root, file), sandboxed: true };
       let u: URL;
@@ -184,14 +235,32 @@ export function BrowserPane({
         const back = u.origin;
         u.hostname = 'localhost';
         u.port = String(f.localPort);
-        return { src: u.toString(), sandboxed: false, via: `${remote} → localhost:${f.localPort}`, back };
+        return { src: u.toString(), sandboxed: false, via: `${remote} → localhost:${f.localPort}`, back, forwardOrigin: u.origin };
       }
       // Pages on the app's own origin could call the app's APIs directly; don't open them here
       if (u.origin === location.origin) return { error: tx('thisAddressIsYiConsole') };
       return { src: u.toString(), sandboxed: false };
     })()
-      .then((r) => alive && (setRes('src' in r ? { ...r, view } : r), setLoading(!('error' in r))))
-      .catch((e) => alive && setRes({ error: String(e?.message ?? e) }));
+      .then((r) => {
+        if (!alive) return;
+        setRes('src' in r ? { ...r, view, navSeq } : r);
+        if ('error' in r) {
+          if (pendingNavRef.current?.view === view && pendingNavRef.current.navSeq === navSeq) {
+            pendingNavRef.current = null;
+          }
+          setLoading(false);
+        } else if (!NATIVE_WEB || r.sandboxed) {
+          setLoading(true);
+        }
+      })
+      .catch((e) => {
+        if (!alive) return;
+        if (pendingNavRef.current?.view === view && pendingNavRef.current.navSeq === navSeq) {
+          pendingNavRef.current = null;
+        }
+        setLoading(false);
+        setRes({ error: String(e?.message ?? e) });
+      });
     return () => {
       alive = false;
     };
@@ -206,8 +275,18 @@ export function BrowserPane({
     if (file && v === file) return setN((x) => x + 1);
     const next = WEB_PREFIX + normalizeUrl(v);
     typedNav.current = next;
-    if (next === tab) setN((x) => x + 1);
-    else onNavigate(next);
+    if (next === tab) {
+      if (!(pendingNavRef.current && pendingNavRef.current.view === view && pendingNavRef.current.tab === next)) {
+        setN((x) => x + 1);
+      }
+    } else {
+      const navSeq = bumpFileTabNavSeq(hostId, next);
+      if (NATIVE_WEB) {
+        pendingNavRef.current = { view, tab: next, navSeq };
+        setLoading(true);
+      }
+      onNavigate(next);
+    }
   };
   const src = res && 'src' in res ? res.src : '';
   const native = NATIVE_WEB && !!res && 'src' in res && !res.sandboxed;
@@ -215,30 +294,172 @@ export function BrowserPane({
   const external = res && 'src' in res && !res.sandboxed ? (native && shown) || res.src : '';
   const remoteHint = !native && !file && url && !LOOPBACK.has(safeHost(url));
   /** A page address in the webview -> the address as the user knows it (undoing the port forward) */
-  const mapBack = (u: string) => {
-    if (!res || !('back' in res) || !res.back) return u;
-    try {
-      const a = new URL(u);
-      return a.origin === new URL(res.src).origin ? res.back + a.pathname + a.search + a.hash : u;
-    } catch {
-      return u;
+  const mapBack = useCallback(
+    (u: string) => {
+      if (!res || !('back' in res) || !res.back || !res.forwardOrigin) return u;
+      try {
+        const a = new URL(u);
+        return a.origin === res.forwardOrigin ? res.back + a.pathname + a.search + a.hash : u;
+      } catch {
+        return u;
+      }
+    },
+    [res],
+  );
+  const activeUrl = !file ? (native && shown ? mapBack(shown) : url) : '';
+
+  const {
+    showBookmarksBar,
+    setShowBookmarksBar,
+    bookmarks,
+    setBookmarks,
+    bmPopState,
+    setBmPopState,
+    matchedBookmark,
+    loadBookmarks,
+    handleStarClick,
+  } = useBrowserBookmarks(hostId, isConnected, activeUrl, pageTitle);
+
+  const handleDlOpenChange = useCallback(
+    (next: boolean) => {
+      if (next) {
+        setBmPopState(null);
+        setUnreadDownloads(0);
+        clearNativeUnread(downloadKey);
+      }
+      setDlPopOpen(next);
+    },
+    [downloadKey, setBmPopState],
+  );
+  const { triggerAutoPop, cancelAutoPop } = useDownloadsAutoPop(handleDlOpenChange);
+
+  useEffect(() => {
+    setNativeDownloads(getNativeDownloads(downloadKey));
+    setUnreadDownloads(getNativeUnread(downloadKey));
+    cancelAutoPop();
+    setDlPopOpen(false);
+  }, [downloadKey, cancelAutoPop]);
+
+  useEffect(
+    () =>
+      subscribeNativeDownloads(downloadKey, (list, done) => {
+        setNativeDownloads(list);
+        if (done?.ok) {
+          if (done.autoOpen) {
+            triggerAutoPop();
+          } else if (dlPopOpenRef.current) {
+            clearNativeUnread(downloadKey);
+          } else {
+            setUnreadDownloads((c) => c + 1);
+            clearNativeUnread(downloadKey);
+          }
+        }
+      }),
+    [downloadKey, triggerAutoPop],
+  );
+
+  const openUrlFromBar = (raw: string) => {
+    const clean = normalizeUrl(raw);
+    if (!clean) return;
+    const next = WEB_PREFIX + clean;
+    typedNav.current = next;
+    if (next === tab) {
+      if (!(pendingNavRef.current && pendingNavRef.current.view === view && pendingNavRef.current.tab === next)) {
+        setN((x) => x + 1);
+      }
+    } else {
+      const navSeq = bumpFileTabNavSeq(hostId, next);
+      if (NATIVE_WEB) {
+        pendingNavRef.current = { view, tab: next, navSeq };
+        setLoading(true);
+      }
+      onNavigate(next);
     }
   };
+
+  const applyZoom = (next: number) => {
+    const clean = clampZoom(next);
+    setZoomState({ view, value: clean });
+    if (native && activeNativeLabel) {
+      void nativeSetZoom(activeNativeLabel, clean).catch(errorToast);
+    }
+  };
+
+  const openDevTools = useCallback(async () => {
+    if (file) return;
+    if (!NATIVE_WEB) {
+      toast(tbs('devtoolsDesktopOnly'));
+      return;
+    }
+    if (!activeNativeLabel) {
+      toast(tbs('nativeNoTabForDevtools'));
+      return;
+    }
+    try {
+      await nativeOpenDevTools(activeNativeLabel);
+    } catch (e) {
+      errorToast(e);
+    }
+  }, [file, activeNativeLabel]);
+
+  useEffect(() => {
+    if (!native || file || !activeNativeLabel) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const isDevtoolsHotkey =
+        e.key === 'F12' || ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'i');
+      if (!isDevtoolsHotkey) return;
+      if (document.querySelector('.modal-bg, .palette')) return;
+      e.preventDefault();
+      void openDevTools();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [native, file, activeNativeLabel, openDevTools]);
+
+  const deleteDownloadItem = async (item: BrowserDownload) => {
+    setNativeDownloads(removeNativeDownload(downloadKey, item.id));
+  };
+
+  const clearDownloads = async () => {
+    setNativeDownloads(clearFinishedNativeDownloads(downloadKey));
+  };
+
+  const cancelDownloadItem = async (item: BrowserDownload) => {
+    setNativeDownloads(await cancelNativeDownload(downloadKey, item.id, activeNativeLabel));
+  };
+
+  const handleNavSettled = useCallback(
+    (settledSeq: number) => {
+      if (pendingNavRef.current && pendingNavRef.current.view === view && settledSeq >= pendingNavRef.current.navSeq) {
+        pendingNavRef.current = null;
+      }
+    },
+    [view],
+  );
+
   const onWeb = (e: WebEvent) => {
+    const pending = pendingNavRef.current && pendingNavRef.current.view === view ? pendingNavRef.current : null;
+    const staleForPending = !!pending && (typeof e.navSeq !== 'number' || e.navSeq < pending.navSeq);
     if (e.kind === 'loading') setLoading(true);
-    else if (e.kind === 'loaded') setLoading(false);
+    else if ((e.kind === 'loaded' || e.kind === 'error' || e.kind === 'blocked') && !staleForPending) setLoading(false);
+    if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.title !== undefined && !staleForPending) {
+      setPageTitle(e.title);
+    }
     if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.url && /^https?:/i.test(e.url)) {
-      setShown(e.url);
+      if (staleForPending) return;
+      setShownInfo({ view, url: e.url });
       const key = WEB_PREFIX + mapBack(e.url);
       if (key !== tab) {
         selfNav.current = key;
         onNavigate(key);
       }
+    } else if (e.kind === 'zoom' && typeof e.zoom === 'number') {
+      setZoomState({ view, value: clampZoom(e.zoom) });
     } else if (e.kind === 'newWindow' && e.url) {
       if (/^https?:/i.test(e.url)) onOpenTab?.(WEB_PREFIX + mapBack(e.url));
     } else if (e.kind === 'blocked') {
       toast(tx('blockedNavigation', { url: e.url ?? '' }));
-    } else if (e.kind === 'error') {
+    } else if (e.kind === 'error' && !staleForPending) {
       setRes({ error: e.title ?? '' });
     }
   };
@@ -251,36 +472,103 @@ export function BrowserPane({
       <div className="wb-bar">
         {native && (
           <>
-            <button className="icon-btn" title={tx('back')} onClick={() => setNav((v) => ({ n: v.n + 1, action: 'back' }))}>
+            <button
+              className="icon-btn"
+              title={tx('back')}
+              onClick={() => {
+                if (pendingNavRef.current?.view === view) pendingNavRef.current = null;
+                setNav((v) => ({ n: v.n + 1, action: 'back' }));
+              }}
+            >
               <Icon name="back" size={14} />
             </button>
-            <button className="icon-btn" title={tx('forward')} onClick={() => setNav((v) => ({ n: v.n + 1, action: 'forward' }))}>
+            <button
+              className="icon-btn"
+              title={tx('forward')}
+              onClick={() => {
+                if (pendingNavRef.current?.view === view) pendingNavRef.current = null;
+                setNav((v) => ({ n: v.n + 1, action: 'forward' }));
+              }}
+            >
               <Icon name="forward" size={14} />
             </button>
           </>
         )}
-        <button className="icon-btn" title={tx('reload')} disabled={!src} onClick={() => setN((x) => x + 1)}>
-          <Icon name="refresh" size={14} />
-        </button>
-        <form
-          className="wb-addr"
-          onSubmit={(e) => {
-            e.preventDefault();
-            go();
+        <button
+          className="icon-btn"
+          title={tx('reload')}
+          disabled={!src}
+          onClick={() => {
+            if (pendingNavRef.current?.view === view) pendingNavRef.current = null;
+            setN((x) => x + 1);
           }}
         >
-          {loading && <span className="spinner" />}
-          <input
-            ref={inputRef}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onFocus={(e) => e.target.select()}
-            placeholder={isLocal ? tx('addressOrPortEG') : tx('addressOrPortRemote', { name: host?.config.name ?? tx('theHostFallback') })}
-            aria-label={tx('address')}
-            spellCheck={false}
-          />
-        </form>
-        {res && 'via' in res && res.via && (
+          <Icon name="refresh" size={14} />
+        </button>
+        <div ref={addrWrapRef} className="bs-addr-wrap">
+          <form
+            className="wb-addr"
+            onSubmit={(e) => {
+              e.preventDefault();
+              go();
+            }}
+          >
+            {loading && <span className="spinner" />}
+            <input
+              ref={inputRef}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onFocus={(e) => e.target.select()}
+              placeholder={isLocal ? tx('addressOrPortEG') : tx('addressOrPortRemote', { name: host?.config.name ?? tx('theHostFallback') })}
+              aria-label={tx('address')}
+              spellCheck={false}
+            />
+            <BrowserZoomControl
+              zoom={zoom}
+              disabled={!src || (native && !activeNativeLabel)}
+              onChange={applyZoom}
+            />
+            {!file && (
+              <button
+                type="button"
+                className={`bs-star-btn ${matchedBookmark ? 'starred' : ''}`}
+                title={matchedBookmark ? tbs('bookmarkEditTooltip') : tbs('bookmarkAddTooltip')}
+                aria-label={matchedBookmark ? tbs('bookmarkEditTooltip') : tbs('bookmarkAddTooltip')}
+                onClick={() => {
+                  cancelAutoPop();
+                  handleDlOpenChange(false);
+                  void handleStarClick();
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  openMenu(e, [
+                    {
+                      label: showBookmarksBar ? tbs('hideBookmarksBar') : tbs('showBookmarksBar'),
+                      icon: 'star',
+                      run: () => setShowBookmarksBar(!showBookmarksBar),
+                    },
+                  ]);
+                }}
+              >
+                <Icon name="star" size={14} />
+              </button>
+            )}
+          </form>
+          {!file && (
+            <BookmarkStarPopover
+              open={bmPopState !== null}
+              state={bmPopState}
+              anchorRef={addrWrapRef}
+              hostId={hostId}
+              bookmarks={bookmarks}
+              onClose={() => setBmPopState(null)}
+              onSaved={(bm) => setBookmarks((prev) => prev.map((x) => (x.id === bm.id ? bm : x)))}
+              onDeleted={(id) => setBookmarks((prev) => prev.filter((x) => x.id !== id && x.parentId !== id))}
+              onFolderCreated={(folder) => setBookmarks((prev) => [...prev, folder])}
+            />
+          )}
+        </div>
+        {res && 'via' in res && res.via && res.forwardOrigin && safeOrigin(native && shown ? shown : src) === res.forwardOrigin && (
           <span className="wb-via truncate" title={tx('forwarded', { via: res.via })}>
             <Icon name="forward" size={11} /> {tx('forwarded2')}
           </span>
@@ -310,7 +598,63 @@ export function BrowserPane({
             <Icon name="bot" size={14} />
           </button>
         )}
+        {native && !file && (
+          <>
+            <button
+              type="button"
+              className="icon-btn hide-mobile bs-devtools-btn"
+              title={tbs('openDevtoolsTooltip')}
+              disabled={!activeNativeLabel}
+              onClick={() => void openDevTools()}
+            >
+              <Icon name="code" size={14} />
+            </button>
+            <button
+              type="button"
+              className={`bs-drawer-btn ${cookieOpen ? 'active' : ''}`}
+              aria-pressed={cookieOpen}
+              title={tbs('cookiesDrawerButton')}
+              onClick={() => setCookieOpen((v) => !v)}
+            >
+              <Icon name="cookie" size={14} />
+              <span className="hide-mobile">{tbs('cookiesShort')}</span>
+            </button>
+            <BrowserDownloadsControl
+              hostId={hostId}
+              effectiveEngine="native"
+              isLocalHost={isLocal}
+              downloads={nativeDownloads}
+              downloadsDir=""
+              loading={false}
+              unreadCount={unreadDownloads}
+              open={dlPopOpen}
+              onOpenChange={handleDlOpenChange}
+              onInteract={cancelAutoPop}
+              onCancel={cancelDownloadItem}
+              onDelete={deleteDownloadItem}
+              onClear={clearDownloads}
+            />
+          </>
+        )}
       </div>
+      {!file && (
+        <BrowserBookmarksBar
+          bookmarks={bookmarks}
+          visible={showBookmarksBar}
+          activeUrl={activeUrl}
+          activeTitle={pageTitle}
+          hostId={hostId}
+          onOpenUrl={openUrlFromBar}
+          onOpenNewTab={(u) => onOpenTab?.(WEB_PREFIX + u)}
+          onEditBookmark={(bm) => {
+            cancelAutoPop();
+            handleDlOpenChange(false);
+            setBmPopState({ bookmark: bm, isNew: false });
+          }}
+          onBookmarksChanged={() => void loadBookmarks()}
+          onHideBar={() => setShowBookmarksBar(false)}
+        />
+      )}
       {remoteHint && src && (
         <div className="wb-tip">
           {tx('blankPageSomeSitesRefuse')}
@@ -327,35 +671,83 @@ export function BrowserPane({
           </button>
         </div>
       )}
-      <div className="wb-body">
-        {!url ? (
-          <StartPage hostId={hostId} isLocal={isLocal} onOpen={(u) => onNavigate(WEB_PREFIX + u)} />
-        ) : res && 'error' in res ? (
-          <div className="wp-empty">
-            <div className="wp-empty-title">{tx('cannotOpenThisAddress')}</div>
-            <div className="muted small">{res.error}</div>
-          </div>
-        ) : src && native ? (
-          nativeReady ? <NativeWeb key={view} src={src} poolKey={`${hostId}|${tab}`} reload={n} nav={nav} onEvent={onWeb} /> : <div className="wb-native" />
-        ) : src ? (
-          <iframe
-            key={`${src}#${n}`}
-            className="wb-frame"
-            src={src}
-            title={webTabTitle(tab)}
-            // Remote pages have their own origin and may use cookies and localStorage; HTML files on the host get no same-origin rights
-            sandbox={
-              res && 'sandboxed' in res && res.sandboxed
-                ? 'allow-scripts allow-forms allow-modals allow-popups allow-downloads'
-                : 'allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads'
-            }
-            allow="clipboard-read; clipboard-write; fullscreen"
-            onLoad={() => setLoading(false)}
-          />
-        ) : null}
+      <div className="wb-split">
+        <div className="wb-body">
+          {!url ? (
+            <StartPage hostId={hostId} isLocal={isLocal} onOpen={(u) => onNavigate(WEB_PREFIX + u)} />
+          ) : res && 'error' in res ? (
+            <div className="wp-empty">
+              <div className="wp-empty-title">{tx('cannotOpenThisAddress')}</div>
+              <div className="muted small">{res.error}</div>
+            </div>
+          ) : src && native ? (
+            nativeReady ? (
+              <NativeWeb
+                key={view}
+                src={src}
+                navSeq={res && 'navSeq' in res ? res.navSeq : undefined}
+                poolKey={`${hostId}|${tab}`}
+                downloadKey={!file ? downloadKey : undefined}
+                reload={n}
+                nav={nav}
+                onEvent={onWeb}
+                onLabelReady={setActiveNativeLabel}
+                onNavSettled={handleNavSettled}
+              />
+            ) : (
+              <div className="wb-native" />
+            )
+          ) : src ? (
+            <div className="wb-frame-wrap">
+              <iframe
+                key={`${src}#${n}`}
+                className="wb-frame"
+                src={src}
+                title={webTabTitle(tab)}
+                style={
+                  !isDefaultZoom(zoom)
+                    ? {
+                        width: `${100 / zoom}%`,
+                        height: `${100 / zoom}%`,
+                        transform: `scale(${zoom})`,
+                        transformOrigin: '0 0',
+                      }
+                    : undefined
+                }
+                // Remote pages have their own origin and may use cookies and localStorage; HTML files on the host get no same-origin rights
+                sandbox={
+                  res && 'sandboxed' in res && res.sandboxed
+                    ? 'allow-scripts allow-forms allow-modals allow-popups allow-downloads'
+                    : 'allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads'
+                }
+                allow="clipboard-read; clipboard-write; fullscreen"
+                onLoad={() => setLoading(false)}
+              />
+            </div>
+          ) : null}
+        </div>
+        {native && !file && cookieOpen && (
+          <aside className="wb-cookie-drawer">
+            <BrowserCookieDrawer
+              hostId={hostId}
+              effectiveEngine="native"
+              isLocalHost={isLocal}
+              activeUrl={activeUrl}
+              activeNativeLabel={activeNativeLabel}
+            />
+          </aside>
+        )}
       </div>
     </div>
   );
+}
+
+function safeOrigin(u: string) {
+  try {
+    return new URL(u).origin;
+  } catch {
+    return '';
+  }
 }
 
 function safeHost(u: string) {

@@ -34,6 +34,7 @@
   "clearCacheConfirmMsg": "Clears cached assets in this container while keeping your login cookies.",
   "clearCookiesConfirmMsg": "Deletes all cookies across every site in this container.",
   "clearAllConfirmMsg": "Permanently deletes all cookies, logins, and cache files in this container.",
+  "clearAllWebTabConfirmMsg": "Permanently deletes all cookies, logins, and cache files for File Panel web tabs without affecting app settings.",
   "confirmClear": "Clear",
   "dataCleared": "Container data cleared",
   "engineNativeLabel": "Native WebView",
@@ -177,5 +178,15 @@
   "devtoolsDesktopOnly": "Developer Tools is available on desktop app only",
   "nativeNoTabForDevtools": "Open a web page in this tab first before opening Developer Tools",
   "devtoolsCdpNotRunning": "Start the browser view before opening Developer Tools",
-  "devtoolsOpenedToast": "Opened Developer Tools in external window"
+  "devtoolsOpenedToast": "Opened Developer Tools in external window",
+  "zoomTooltip": "Page zoom",
+  "zoomOut": "Zoom out",
+  "zoomIn": "Zoom in",
+  "zoomReset": "Reset",
+  "clearShort": "Clear",
+  "openDownloadsFolderFull": "Open downloads folder",
+  "cancelDownload": "Cancel download",
+  "downloadCanceledToast": "Download canceled: {{name}}",
+  "openExecutableConfirmTitle": "Open executable or script file?",
+  "openExecutableConfirmMsg": "\"{{name}}\" is an executable or script file. Open it only if you trust its source."
 }

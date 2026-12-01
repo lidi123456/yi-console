@@ -9,6 +9,7 @@ import { BROWSER_COLORS, BROWSER_PROFILES_UPDATED, fmtBytes, notifyBrowserProfil
 import { Icon } from './Icon';
 import {
   NATIVE_WEB,
+  nativeClearData,
   nativeClearProfileData,
   nativeCookiesDelete,
   nativeCookiesImport,
@@ -52,26 +53,29 @@ export function BrowserCookieDrawer({
   isLocalHost,
   activeUrl,
   activeNativeLabel,
-  switching,
+  switching = false,
   onSwitchEngine,
   onOpenProfiles,
   onDataCleared,
 }: {
   hostId: string;
-  sessionId: string;
-  meta: BrowserSessionMeta;
+  sessionId?: string;
+  meta?: BrowserSessionMeta;
   effectiveEngine: 'native' | 'cdp';
   cdpReady?: boolean;
   isLocalHost: boolean;
   activeUrl: string;
   activeNativeLabel: string;
-  switching: boolean;
-  onSwitchEngine: (to: 'native' | 'cdp') => Promise<void>;
-  onOpenProfiles: () => void;
+  switching?: boolean;
+  onSwitchEngine?: (to: 'native' | 'cdp') => Promise<void>;
+  onOpenProfiles?: () => void;
   onDataCleared?: () => void;
 }) {
   useLang();
-  const nativeStorageId = nativeProfileStorageId(hostId, isLocalHost, meta.profileId);
+  const profileId = meta?.profileId ?? '';
+  const profileName = meta?.profileName ?? '';
+  const profileColor = meta?.color ?? 'blue';
+  const nativeStorageId = profileId ? nativeProfileStorageId(hostId, isLocalHost, profileId) : '';
   const [cookies, setCookies] = useState<BrowserCookie[]>([]);
   const [loading, setLoading] = useState(false);
   const [scope, setScope] = useState<'all' | 'site'>('all');
@@ -82,8 +86,8 @@ export function BrowserCookieDrawer({
   const [cdpBytes, setCdpBytes] = useState(0);
   const [nativeBytes, setNativeBytes] = useState(0);
   const [editingMeta, setEditingMeta] = useState(false);
-  const [editName, setEditName] = useState(meta.profileName);
-  const [editColor, setEditColor] = useState<BrowserColor>((BROWSER_COLORS.includes(meta.color as BrowserColor) ? meta.color : 'blue') as BrowserColor);
+  const [editName, setEditName] = useState(profileName);
+  const [editColor, setEditColor] = useState<BrowserColor>((BROWSER_COLORS.includes(profileColor as BrowserColor) ? profileColor : 'blue') as BrowserColor);
 
   // Add Cookie form
   const [addOpen, setAddOpen] = useState(false);
@@ -98,24 +102,25 @@ export function BrowserCookieDrawer({
   const importInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    setEditName(meta.profileName);
-    setEditColor((BROWSER_COLORS.includes(meta.color as BrowserColor) ? meta.color : 'blue') as BrowserColor);
-  }, [meta.profileName, meta.color]);
+    setEditName(profileName);
+    setEditColor((BROWSER_COLORS.includes(profileColor as BrowserColor) ? profileColor : 'blue') as BrowserColor);
+  }, [profileName, profileColor]);
 
   const loadSizes = useCallback(async () => {
+    if (!profileId) return;
     try {
       const list = await rpc<BrowserProfileView[]>(hostId, 'browser.profiles.list');
-      const cur = list.find((p) => p.id === meta.profileId);
+      const cur = list.find((p) => p.id === profileId);
       setCdpBytes(cur?.cdpSizeBytes ?? 0);
     } catch {
       // Best effort
     }
-    if (NATIVE_WEB) {
+    if (NATIVE_WEB && nativeStorageId) {
       nativeProfileSize(nativeStorageId).then(setNativeBytes).catch(() => setNativeBytes(0));
     } else {
       setNativeBytes(0);
     }
-  }, [hostId, meta.profileId, nativeStorageId]);
+  }, [hostId, profileId, nativeStorageId]);
 
   useEffect(() => {
     void loadSizes();
@@ -146,7 +151,7 @@ export function BrowserCookieDrawer({
       return;
     }
 
-    if (effectiveEngine === 'cdp' && !cdpReady) return;
+    if (!sessionId || (effectiveEngine === 'cdp' && !cdpReady)) return;
     setLoading(true);
     try {
       const r = await rpc<{ cookies: BrowserCookie[] }>(hostId, 'browser.session.cookies', {
@@ -182,7 +187,7 @@ export function BrowserCookieDrawer({
 
   const saveMeta = async () => {
     const clean = editName.trim();
-    if (!clean || busy) return;
+    if (!meta || !clean || busy) return;
     setBusy(true);
     try {
       await rpc(hostId, 'browser.profiles.update', { id: meta.profileId, name: clean, color: editColor });
@@ -211,7 +216,7 @@ export function BrowserCookieDrawer({
       if (effectiveEngine === 'native') {
         if (!activeNativeLabel) throw new Error(t('nativeNoTabForCookies'));
         await nativeCookiesSet(activeNativeLabel, cookie, activeUrl || undefined);
-      } else {
+      } else if (sessionId) {
         await rpc(hostId, 'browser.session.cookies', {
           sessionId,
           action: 'set',
@@ -239,7 +244,7 @@ export function BrowserCookieDrawer({
       if (effectiveEngine === 'native') {
         if (!activeNativeLabel) return;
         await nativeCookiesDelete(activeNativeLabel, c.name, c.domain, c.path || '/');
-      } else {
+      } else if (sessionId) {
         await rpc(hostId, 'browser.session.cookies', {
           sessionId,
           action: 'delete',
@@ -260,7 +265,7 @@ export function BrowserCookieDrawer({
   };
 
   const exportCookies = () => {
-    downloadText(`${safeFileName(meta.profileName || 'browser')}-cookies.json`, JSON.stringify(cookies, null, 2));
+    downloadText(`${safeFileName(profileName || safeHost(activeUrl) || 'browser')}-cookies.json`, JSON.stringify(cookies, null, 2));
     toast(t('cookiesExported', { count: cookies.length }));
   };
 
@@ -283,11 +288,11 @@ export function BrowserCookieDrawer({
           sameSite: typeof x.sameSite === 'string' ? x.sameSite : null,
           ...(x.partitionKey !== undefined ? { partitionKey: x.partitionKey } : {}),
         }));
-      let res: { imported: number; skipped: number };
+      let res: { imported: number; skipped: number } = { imported: 0, skipped: 0 };
       if (effectiveEngine === 'native') {
         if (!activeNativeLabel) throw new Error(t('nativeNoTabForCookies'));
         res = await nativeCookiesImport(activeNativeLabel, list);
-      } else {
+      } else if (sessionId) {
         res = await rpc<{ imported: number; skipped: number }>(hostId, 'browser.session.cookies', {
           sessionId,
           action: 'import',
@@ -306,18 +311,29 @@ export function BrowserCookieDrawer({
 
   const clearData = async (target: 'cache' | 'cookies' | 'all') => {
     const title = target === 'cache' ? t('clearCacheConfirmTitle') : target === 'cookies' ? t('clearCookiesConfirmTitle') : t('clearAllConfirmTitle');
-    const message = target === 'cache' ? t('clearCacheConfirmMsg') : target === 'cookies' ? t('clearCookiesConfirmMsg') : t('clearAllConfirmMsg');
+    const message =
+      target === 'cache'
+        ? t('clearCacheConfirmMsg')
+        : target === 'cookies'
+          ? t('clearCookiesConfirmMsg')
+          : meta
+            ? t('clearAllConfirmMsg')
+            : t('clearAllWebTabConfirmMsg');
     const ok = await askConfirm({ title, message, okText: t('confirmClear'), danger: target !== 'cache' });
     if (!ok) return;
     setBusy(true);
     try {
-      await rpc(hostId, 'browser.session.clearData', {
-        sessionId,
-        cookies: target === 'cookies' || target === 'all',
-        cache: target === 'cache' || target === 'all',
-      });
-      if (NATIVE_WEB) {
-        await nativeClearProfileData(nativeStorageId, target);
+      if (meta && sessionId) {
+        await rpc(hostId, 'browser.session.clearData', {
+          sessionId,
+          cookies: target === 'cookies' || target === 'all',
+          cache: target === 'cache' || target === 'all',
+        });
+        if (NATIVE_WEB && nativeStorageId) {
+          await nativeClearProfileData(nativeStorageId, target);
+        }
+      } else if (NATIVE_WEB && effectiveEngine === 'native' && activeNativeLabel) {
+        await nativeClearData(activeNativeLabel, target);
       }
       await refresh();
       await loadSizes();
@@ -343,70 +359,74 @@ export function BrowserCookieDrawer({
 
   return (
     <div className="bs-cookie-drawer">
-      <div className="bs-cookie-card">
-        {editingMeta ? (
-          <div className="bp-edit">
-            <div className="bp-edit-top">
-              <input
-                value={editName}
-                autoFocus
-                onChange={(e) => setEditName(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) void saveMeta();
-                }}
-              />
-              <button type="button" className="btn primary small" disabled={busy || !editName.trim()} onClick={() => void saveMeta()}>
-                {t('save')}
-              </button>
-              <button type="button" className="btn small" onClick={() => setEditingMeta(false)}>
-                {t('cancel')}
-              </button>
-            </div>
-            <div className="ns-color-dots">
-              {BROWSER_COLORS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  className={`ns-color-dot bs-bg-${c} ${editColor === c ? 'active' : ''}`}
-                  onClick={() => setEditColor(c)}
+      {meta && (
+        <div className="bs-cookie-card">
+          {editingMeta ? (
+            <div className="bp-edit">
+              <div className="bp-edit-top">
+                <input
+                  value={editName}
+                  autoFocus
+                  onChange={(e) => setEditName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) void saveMeta();
+                  }}
                 />
-              ))}
-            </div>
-          </div>
-        ) : (
-          <>
-            <div className="bs-cookie-card-head">
-              <span className={`bs-dot bs-bg-${meta.color || 'blue'}`} />
-              <span className="bs-cookie-cname truncate">{meta.profileName}</span>
-              <span className="muted small">{fmtBytes(cdpBytes + nativeBytes)}</span>
-              <button type="button" className="icon-btn" title={t('rename')} onClick={() => setEditingMeta(true)}>
-                <Icon name="edit" size={13} />
-              </button>
-              <button type="button" className="icon-btn" title={t('manageContainersTitle')} onClick={onOpenProfiles}>
-                <Icon name="layers" size={13} />
-              </button>
-            </div>
-            <div className="bs-cookie-engine-row">
-              <span className="bs-engine-badge">
-                {effectiveEngine === 'native' ? t('engineNativeLabel') : t('engineCdpLabel')}
-              </span>
-              {NATIVE_WEB ? (
-                <button
-                  type="button"
-                  className="btn small"
-                  disabled={switching}
-                  onClick={() => void onSwitchEngine(effectiveEngine === 'native' ? 'cdp' : 'native')}
-                >
-                  <Icon name="swap" size={12} />
-                  <span>{switching ? t('switchingEngine') : effectiveEngine === 'native' ? t('switchToCdp') : t('switchToNative')}</span>
+                <button type="button" className="btn primary small" disabled={busy || !editName.trim()} onClick={() => void saveMeta()}>
+                  {t('save')}
                 </button>
-              ) : (
-                <span className="muted small">{t('remoteCdpOnlyHint')}</span>
-              )}
+                <button type="button" className="btn small" onClick={() => setEditingMeta(false)}>
+                  {t('cancel')}
+                </button>
+              </div>
+              <div className="ns-color-dots">
+                {BROWSER_COLORS.map((c) => (
+                  <button
+                    key={c}
+                    type="button"
+                    className={`ns-color-dot bs-bg-${c} ${editColor === c ? 'active' : ''}`}
+                    onClick={() => setEditColor(c)}
+                  />
+                ))}
+              </div>
             </div>
-          </>
-        )}
-      </div>
+          ) : (
+            <>
+              <div className="bs-cookie-card-head">
+                <span className={`bs-dot bs-bg-${meta.color || 'blue'}`} />
+                <span className="bs-cookie-cname truncate">{meta.profileName}</span>
+                <span className="muted small">{fmtBytes(cdpBytes + nativeBytes)}</span>
+                <button type="button" className="icon-btn" title={t('rename')} onClick={() => setEditingMeta(true)}>
+                  <Icon name="edit" size={13} />
+                </button>
+                {onOpenProfiles && (
+                  <button type="button" className="icon-btn" title={t('manageContainersTitle')} onClick={onOpenProfiles}>
+                    <Icon name="layers" size={13} />
+                  </button>
+                )}
+              </div>
+              <div className="bs-cookie-engine-row">
+                <span className="bs-engine-badge">
+                  {effectiveEngine === 'native' ? t('engineNativeLabel') : t('engineCdpLabel')}
+                </span>
+                {NATIVE_WEB && onSwitchEngine ? (
+                  <button
+                    type="button"
+                    className="btn small"
+                    disabled={switching}
+                    onClick={() => void onSwitchEngine(effectiveEngine === 'native' ? 'cdp' : 'native')}
+                  >
+                    <Icon name="swap" size={12} />
+                    <span>{switching ? t('switchingEngine') : effectiveEngine === 'native' ? t('switchToCdp') : t('switchToNative')}</span>
+                  </button>
+                ) : (
+                  <span className="muted small">{t('remoteCdpOnlyHint')}</span>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
 
       <div className="bs-cookie-toolbar">
         <div className="bs-search-wrap">
@@ -453,7 +473,7 @@ export function BrowserCookieDrawer({
           <div className="bs-cookie-empty">
             <Icon name="cookie" size={22} />
             <div className="muted small">{t('nativeOpenPageFirstHint')}</div>
-            {NATIVE_WEB && (
+            {NATIVE_WEB && meta && onSwitchEngine && (
               <button type="button" className="btn small" disabled={switching} onClick={() => void onSwitchEngine('cdp')}>
                 <Icon name="swap" size={12} />
                 <span>{t('switchToCdp')}</span>

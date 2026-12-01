@@ -34,6 +34,7 @@
   "clearCacheConfirmMsg": "会清空该容器的页面与资源缓存，保留当前登录 Cookie。",
   "clearCookiesConfirmMsg": "会清除该容器下所有站点的 Cookie，需要重新登录。",
   "clearAllConfirmMsg": "会永久清除该容器的 Cookie、登录态与全部缓存文件。",
+  "clearAllWebTabConfirmMsg": "会永久清除文件面板普通网页的 Cookie、登录态与全部缓存文件（不影响应用本身设置）。",
   "confirmClear": "确认清理",
   "dataCleared": "容器数据已清理",
   "engineNativeLabel": "原生 WebView",
@@ -177,5 +178,15 @@
   "devtoolsDesktopOnly": "网页端暂不支持打开开发者工具，请在桌面端使用",
   "nativeNoTabForDevtools": "请先在当前标签页打开一个网页后再开启开发者工具",
   "devtoolsCdpNotRunning": "请先启动浏览器页面后再打开开发者工具",
-  "devtoolsOpenedToast": "已在外部浏览器窗口打开开发者工具"
+  "devtoolsOpenedToast": "已在外部浏览器窗口打开开发者工具",
+  "zoomTooltip": "页面缩放",
+  "zoomOut": "缩小",
+  "zoomIn": "放大",
+  "zoomReset": "重置",
+  "clearShort": "清空",
+  "openDownloadsFolderFull": "打开下载文件夹",
+  "cancelDownload": "取消下载",
+  "downloadCanceledToast": "已取消下载：{{name}}",
+  "openExecutableConfirmTitle": "打开可执行或脚本文件？",
+  "openExecutableConfirmMsg": "「{{name}}」为可执行程序或脚本文件。确认仅在信任来源后打开它？"
 }

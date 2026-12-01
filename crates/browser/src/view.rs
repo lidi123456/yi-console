@@ -62,6 +62,12 @@ pub struct ViewState {
     pub pointer: Option<Pointer>,
     /// Device preset in force (browser_set device or the size menu)
     pub device: Option<String>,
+    /// Live-view zoom factor (1.0 = 100%)
+    pub zoom: f64,
+    /// Minimum effective live-view zoom allowed for the current viewport
+    pub min_zoom: f64,
+    /// Maximum effective live-view zoom allowed for the current viewport
+    pub max_zoom: f64,
     /// Tracked CDP downloads (newest first)
     pub downloads: Vec<DownloadItem>,
 }
@@ -182,6 +188,7 @@ impl Browser {
             .collect();
         downloads.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         downloads.truncate(50);
+        let (min_zoom, max_zoom) = crate::extra::effective_zoom_bounds(st.emulation.viewport);
         ViewState {
             url: cur.map(|t| t.url.clone()).unwrap_or_default(),
             title: cur.map(|t| t.title.clone()).unwrap_or_default(),
@@ -192,6 +199,9 @@ impl Browser {
             busy: st.busy.clone(),
             pointer: st.pointer.clone().filter(|p| st.current.as_deref() == Some(p.tab.as_str())),
             device: st.emulation.device.clone(),
+            zoom: crate::extra::effective_zoom_for_viewport(st.emulation.viewport, st.emulation.zoom),
+            min_zoom,
+            max_zoom,
             downloads,
         }
     }

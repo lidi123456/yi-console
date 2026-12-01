@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { canZoom, getFontPrefs, zoomFactor } from '../fontPrefs';
+import { createNativeWebStateTracker } from '../nativeWebState';
 import type { BrowserCookie } from '../types';
 
 // Web tab as a native child webview of the main window (app/src-tauri/src/webtab.rs). A placeholder div keeps
@@ -18,29 +19,57 @@ import type { BrowserCookie } from '../types';
 export const NATIVE_WEB = canZoom && /Windows/.test(navigator.userAgent);
 
 export type WebEvent = {
-  kind: 'loading' | 'loaded' | 'title' | 'newWindow' | 'blocked' | 'error' | 'downloadStart' | 'downloadDone';
+  kind:
+    | 'loading'
+    | 'loaded'
+    | 'title'
+    | 'newWindow'
+    | 'blocked'
+    | 'error'
+    | 'downloadStart'
+    | 'downloadProgress'
+    | 'downloadDone'
+    | 'zoom';
+  label?: string;
   url?: string;
   title?: string;
+  downloadId?: string;
   path?: string;
   name?: string;
   size?: number;
+  receivedBytes?: number;
+  totalBytes?: number;
   ok?: boolean;
+  canceled?: boolean;
+  zoom?: number;
+  navSeq?: number;
+  navDone?: boolean;
 };
 
 const handlers = new Map<string, (e: WebEvent) => void>();
+const webState = createNativeWebStateTracker();
 const labelDownloadKey = new Map<string, string>();
+/** Retains downloadKey per active downloadId even if the originating webview label is closed or evicted before downloadDone arrives. */
+const downloadIdRoute = new Map<string, string>();
 const downloadListeners = new Set<(downloadKey: string, e: WebEvent) => void>();
 let seq = 0;
+type ParkedWebTab = { label: string; ready: Promise<unknown> };
+
 const POOL = 6;
 /** Parked webviews by tab key, oldest first */
-const pool = new Map<string, string>();
+const pool = new Map<string, ParkedWebTab>();
 /** Web tabs open in each file panel (`registerWebTabs`): a webview whose tab is gone is closed, not parked */
 const openTabs = new Map<string, Set<string>>();
 const isOpen = (k: string) => [...openTabs.values()].some((s) => s.has(k));
 
 function closeWebTabLabel(label: string) {
   labelDownloadKey.delete(label);
+  webState.deleteLabel(label);
   void invoke('webtab_close', { label }).catch(() => {});
+}
+
+function closeParkedWebTab(parked: ParkedWebTab) {
+  void parked.ready.catch(() => {}).then(() => closeWebTabLabel(parked.label));
 }
 
 export function onNativeDownloadEvent(fn: (downloadKey: string, e: WebEvent) => void): () => void {
@@ -58,23 +87,30 @@ async function invoke<T = unknown>(cmd: string, args: Record<string, unknown> = 
 if (NATIVE_WEB) {
   // Webviews of a previous page load (reload, HMR) are orphans now
   labelDownloadKey.clear();
+  downloadIdRoute.clear();
+  webState.clearAll();
   void invoke('webtab_reset').catch(() => {});
   void import('@tauri-apps/api/event').then(({ listen }) =>
     listen<WebEvent & { label: string }>('webtab', (e) => {
       const p = e.payload;
-      if (p.kind === 'downloadStart' || p.kind === 'downloadDone') {
-        const dk = labelDownloadKey.get(p.label);
+      if (p.kind === 'downloadStart' || p.kind === 'downloadProgress' || p.kind === 'downloadDone') {
+        const dk = (p.downloadId ? downloadIdRoute.get(p.downloadId) : undefined) ?? labelDownloadKey.get(p.label);
+        if (p.downloadId && dk) {
+          if (p.kind === 'downloadDone') downloadIdRoute.delete(p.downloadId);
+          else downloadIdRoute.set(p.downloadId, dk);
+        }
         if (dk) {
           for (const fn of downloadListeners) fn(dk, p);
           return;
         }
       }
+      if (!webState.recordEvent(p.label, p)) return;
       handlers.get(p.label)?.(p);
     }),
   );
 }
 
-type Rect = { x: number; y: number; w: number; h: number };
+type Rect = { x: number; y: number; w: number; h: number; r?: number };
 type Cover = { full: boolean; holes: Rect[] };
 
 const clear = (c: string) => c === 'transparent' || /rgba\(.*,\s*0\)$/.test(c);
@@ -146,13 +182,13 @@ function coverOf(el: HTMLElement, r: DOMRect): Cover {
   let area = 0;
   for (const n of roots) {
     const b = n.getBoundingClientRect();
-    const pad = getComputedStyle(n).boxShadow !== 'none' ? 10 : 0;
-    const x1 = Math.max(r.left, b.left - pad);
-    const y1 = Math.max(r.top, b.top - pad);
-    const x2 = Math.min(r.right, b.right + pad);
-    const y2 = Math.min(r.bottom, b.bottom + pad);
+    const rad = Math.max(0, parseFloat(getComputedStyle(n).borderTopLeftRadius) || 0);
+    const x1 = Math.max(r.left, b.left);
+    const y1 = Math.max(r.top, b.top);
+    const x2 = Math.min(r.right, b.right);
+    const y2 = Math.min(r.bottom, b.bottom);
     if (x2 <= x1 || y2 <= y1) continue;
-    holes.push({ x: x1 - r.left, y: y1 - r.top, w: x2 - x1, h: y2 - y1 });
+    holes.push({ x: x1 - r.left, y: y1 - r.top, w: x2 - x1, h: y2 - y1, ...(rad > 0 ? { r: rad } : {}) });
     area += (x2 - x1) * (y2 - y1);
   }
   return { full: area > 0.6 * r.width * r.height, holes };
@@ -160,6 +196,7 @@ function coverOf(el: HTMLElement, r: DOMRect): Cover {
 
 export function NativeWeb({
   src,
+  navSeq,
   poolKey,
   profileId,
   downloadKey,
@@ -167,8 +204,11 @@ export function NativeWeb({
   nav,
   onEvent,
   onLabelReady,
+  onNavSettled,
 }: {
   src: string;
+  /** Monotonic sequence incremented only by explicit user navigation (address bar / bookmark / new tab). */
+  navSeq?: number;
   /** Tab key: a parked webview with this key is taken over instead of opening a new one */
   poolKey: string;
   /** Persistent container id (`AppData/web-profiles/<profileId>`) for WebView2 data_directory isolation */
@@ -179,6 +219,7 @@ export function NativeWeb({
   nav: { n: number; action: 'back' | 'forward' };
   onEvent: (e: WebEvent) => void;
   onLabelReady?: (label: string) => void;
+  onNavSettled?: (navSeq: number, ok: boolean) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const labelRef = useRef('');
@@ -186,32 +227,56 @@ export function NativeWeb({
   ev.current = onEvent;
   const onReadyRef = useRef(onLabelReady);
   onReadyRef.current = onLabelReady;
+  const onNavSettledRef = useRef(onNavSettled);
+  onNavSettledRef.current = onNavSettled;
   const keyRef = useRef(poolKey);
   keyRef.current = poolKey;
+  const mountedRef = useRef(false);
   const ready = useRef<Promise<unknown> | null>(null);
   const shownSrc = useRef(src);
+  const lastPropSrc = useRef(src);
+  const lastNavSeq = useRef(navSeq ?? 0);
+  const lastReload = useRef(reload);
+  const lastNav = useRef(nav.n);
   // Screen shot shown while the view is covered by a modal
   const [still, setStill] = useState('');
 
   useEffect(() => {
-    let label = pool.get(poolKey);
-    const reused = !!label;
-    if (label) {
+    mountedRef.current = true;
+    const parked = pool.get(poolKey);
+    const reused = !!parked;
+    let label: string;
+    let prevReady: Promise<unknown> | null = null;
+    if (parked) {
       pool.delete(poolKey);
-      ready.current = Promise.resolve();
+      label = parked.label;
+      prevReady = parked.ready;
+      shownSrc.current = webState.lastUrl(label) ?? src;
     } else {
       // A fresh label per webview (StrictMode mounts twice; the first one is parked by then and reused)
       label = `webtab-${++seq}-${Date.now().toString(36)}`;
+      shownSrc.current = src;
     }
     labelRef.current = label;
+    lastPropSrc.current = src;
+    lastNavSeq.current = navSeq ?? 0;
     if (downloadKey) labelDownloadKey.set(label, downloadKey);
     handlers.set(label, (e) => {
       if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.url && /^https?:/i.test(e.url)) {
         shownSrc.current = e.url;
       }
+      if (
+        typeof e.navSeq === 'number' &&
+        e.navSeq > 0 &&
+        (e.navDone || e.kind === 'loaded' || e.kind === 'blocked' || e.kind === 'error')
+      ) {
+        onNavSettledRef.current?.(e.navSeq, e.kind !== 'error');
+      }
       ev.current(e);
     });
     let dead = false;
+    let openFailed = false;
+    let wasInFlightOnReuse = false;
     let raf = 0;
     let frame = 0;
     let last = '';
@@ -248,20 +313,142 @@ export function NativeWeb({
     };
     const first = rect();
     if (!reused) {
+      webState.beginNav(label, src, navSeq);
+      webState.markLoading(label, true);
+      ev.current({ kind: 'loading' });
+      const openLabel = label;
       ready.current = invoke('webtab_open', {
-        label,
+        label: openLabel,
         url: src,
         bounds: first?.b ?? { x: 0, y: 0, w: 1, h: 1 },
         ...(profileId ? { profileId } : {}),
-      }).catch((e) => {
-        ev.current({ kind: 'error', title: String(e?.message ?? e) });
+        ...(typeof navSeq === 'number' && navSeq > 0 ? { navSeq } : {}),
+      }).then(
+        () => {
+          webState.finishNav(openLabel, src, navSeq, true);
+        },
+        (e) => {
+          openFailed = true;
+          webState.finishNav(openLabel, src, navSeq, false);
+          webState.markLoading(openLabel, false);
+          const cur = pool.get(keyRef.current);
+          if (cur && cur.label === openLabel) {
+            pool.delete(keyRef.current);
+            closeWebTabLabel(openLabel);
+          }
+          if (!dead) {
+            if (typeof navSeq === 'number' && navSeq > 0) {
+              onNavSettledRef.current?.(navSeq, false);
+            }
+            ev.current({ kind: 'error', title: String(e?.message ?? e) });
+          }
+          throw e;
+        },
+      );
+      ready.current.catch(() => {});
+    } else if (webState.shouldNavigateOnReuse(label, src, navSeq)) {
+      shownSrc.current = src;
+      webState.beginNav(label, src, navSeq);
+      webState.markLoading(label, true);
+      ev.current({ kind: 'loading' });
+      const lastZoom = webState.lastZoom(label);
+      if (lastZoom !== undefined) {
+        ev.current({ kind: 'zoom', zoom: lastZoom });
+      }
+      const navLabel = label;
+      ready.current = prevReady!.then(
+        () =>
+          invoke('webtab_nav', {
+            label: navLabel,
+            action: 'go',
+            url: src,
+            ...(typeof navSeq === 'number' && navSeq > 0 ? { navSeq } : {}),
+          }).then(
+            () => {
+              webState.finishNav(navLabel, src, navSeq, true);
+            },
+            () => {
+              webState.finishNav(navLabel, src, navSeq, false);
+              webState.markLoading(navLabel, false);
+              if (!dead) {
+                if (typeof navSeq === 'number' && navSeq > 0) {
+                  onNavSettledRef.current?.(navSeq, false);
+                }
+                ev.current({ kind: 'loaded' });
+              }
+            },
+          ),
+        (e) => {
+          openFailed = true;
+          webState.finishNav(navLabel, src, navSeq, false);
+          webState.markLoading(navLabel, false);
+          if (!dead) {
+            if (typeof navSeq === 'number' && navSeq > 0) {
+              onNavSettledRef.current?.(navSeq, false);
+            }
+            ev.current({ kind: 'error', title: String(e?.message ?? e) });
+          }
+          throw e;
+        },
+      );
+      ready.current.catch(() => {});
+    } else {
+      wasInFlightOnReuse = webState.isLoading(label);
+      const pendingSeq = webState.pendingNavSeq(label);
+      const settledSeq = webState.lastSettledNavSeq(label);
+      const committed = webState.isPendingNavCommitted(label);
+      const lastUrl = pendingSeq > 0 && !committed ? undefined : webState.lastUrl(label);
+      const lastTitle = pendingSeq > 0 && !committed ? undefined : webState.lastTitle(label);
+      const lastZoom = webState.lastZoom(label);
+      if (pendingSeq === 0 && typeof navSeq === 'number' && navSeq > 0 && settledSeq >= navSeq) {
+        onNavSettledRef.current?.(navSeq, true);
+      }
+      ev.current({
+        kind: pendingSeq > 0 || wasInFlightOnReuse ? 'loading' : 'loaded',
+        ...(lastUrl ? { url: lastUrl } : {}),
+        ...(lastTitle !== undefined ? { title: lastTitle } : {}),
+        ...(pendingSeq > 0 ? { navSeq: pendingSeq } : settledSeq > 0 ? { navSeq: settledSeq, navDone: true } : {}),
+      });
+      if (lastZoom !== undefined) {
+        ev.current({ kind: 'zoom', zoom: lastZoom });
+      }
+      const reuseLabel = label;
+      ready.current = prevReady!.catch((e) => {
+        openFailed = true;
+        webState.markLoading(reuseLabel, false);
+        if (!dead) {
+          if (typeof navSeq === 'number' && navSeq > 0) {
+            onNavSettledRef.current?.(navSeq, false);
+          }
+          ev.current({ kind: 'error', title: String(e?.message ?? e) });
+        }
         throw e;
       });
       ready.current.catch(() => {});
     }
+    const readyLabel = label;
     void ready.current
       ?.then(() => {
-        if (!dead) onReadyRef.current?.(label!);
+        if (dead) return;
+        onReadyRef.current?.(readyLabel);
+        if (typeof navSeq === 'number' && navSeq > 0) {
+          if (webState.lastSettledNavSeq(readyLabel) >= navSeq) {
+            onNavSettledRef.current?.(navSeq, true);
+          } else if (webState.lastConsumedNavSeq(readyLabel) < navSeq && webState.pendingNavSeq(readyLabel) === 0) {
+            onNavSettledRef.current?.(navSeq, false);
+          }
+        }
+        if (wasInFlightOnReuse && !webState.isLoading(readyLabel) && webState.pendingNavSeq(readyLabel) === 0) {
+          const settledSeq = webState.lastSettledNavSeq(readyLabel);
+          const lastUrl = webState.lastUrl(readyLabel);
+          const lastTitle = webState.lastTitle(readyLabel);
+          ev.current({
+            kind: 'loaded',
+            ...(lastUrl ? { url: lastUrl } : {}),
+            ...(lastTitle !== undefined ? { title: lastTitle } : {}),
+            ...(settledSeq > 0 ? { navSeq: settledSeq, navDone: true } : {}),
+          });
+        }
       })
       .catch(() => {});
     const tick = () => {
@@ -274,13 +461,22 @@ export function NativeWeb({
       const on = r.width > 2 && r.height > 2 && !document.hidden;
       const cover = on ? coverOf(ref.current!, r) : { full: false, holes: [] };
       const next = !on ? 'hidden' : cover.full ? 'still' : 'live';
-      const holes = next === 'live' ? cover.holes.map((h) => ({ x: h.x * z, y: h.y * z, w: h.w * z, h: h.h * z })) : [];
+      const holes =
+        next === 'live'
+          ? cover.holes.map((h) => ({
+              x: h.x * z,
+              y: h.y * z,
+              w: h.w * z,
+              h: h.h * z,
+              ...(h.r ? { r: h.r * z } : {}),
+            }))
+          : [];
       // Keep a recent picture of the page, so a modal can show it without waiting for a capture
       if (next === 'live' && !holes.length && Date.now() - shotAt > 2500) {
         shotAt = Date.now();
         void ready.current?.then(capture);
       }
-      const key = `${next}|${b.x},${b.y},${b.w},${b.h}|${holes.map((h) => `${h.x},${h.y},${h.w},${h.h}`).join(';')}`;
+      const key = `${next}|${b.x},${b.y},${b.w},${b.h}|${holes.map((h) => `${h.x},${h.y},${h.w},${h.h},${h.r ?? 0}`).join(';')}`;
       if (key === last) return;
       last = key;
       // What the native view does now: 1 live, h live with holes, 0 hidden or replaced by the screen shot (for tests)
@@ -309,40 +505,106 @@ export function NativeWeb({
     raf = requestAnimationFrame(tick);
     return () => {
       dead = true;
+      mountedRef.current = false;
       cancelAnimationFrame(raf);
       handlers.delete(label!);
       onReadyRef.current?.('');
       // Park it hidden, right away so a FilePanel effect closing the tab in the same commit finds it;
       // the oldest parked ones beyond POOL are closed
       const k = keyRef.current;
-      if (!isOpen(k)) {
-        void ready.current?.finally(() => closeWebTabLabel(label!));
+      const parkedReady = ready.current ?? Promise.resolve();
+      if (openFailed || !isOpen(k)) {
+        closeParkedWebTab({ label: label!, ready: parkedReady });
         return;
       }
       const old = pool.get(k);
-      if (old && old !== label) closeWebTabLabel(old);
+      if (old && old.label !== label) closeParkedWebTab(old);
       pool.delete(k);
-      pool.set(k, label!);
+      pool.set(k, { label: label!, ready: parkedReady });
       while (pool.size > POOL) {
-        const [ok, ol] = pool.entries().next().value as [string, string];
+        const [ok, op] = pool.entries().next().value as [string, ParkedWebTab];
         pool.delete(ok);
-        closeWebTabLabel(ol);
+        closeParkedWebTab(op);
       }
-      void ready.current?.then(() => invoke('webtab_bounds', { label, bounds: first?.b ?? { x: 0, y: 0, w: 1, h: 1 }, visible: false, holes: [] })).catch(() => {});
+      void parkedReady
+        .then(() => {
+          if (handlers.has(label!)) return;
+          return invoke('webtab_bounds', { label, bounds: first?.b ?? { x: 0, y: 0, w: 1, h: 1 }, visible: false, holes: [] });
+        })
+        .catch(() => {});
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // A new address from the address bar
+  // A new address or explicit user navigation from the address bar
   useEffect(() => {
-    if (src === shownSrc.current) return;
+    const label = labelRef.current;
+    if (!label) return;
+    const explicitPending = typeof navSeq === 'number' && navSeq > webState.effectiveNavSeq(label);
+    if (!explicitPending && src === lastPropSrc.current && (navSeq ?? 0) === lastNavSeq.current) return;
+    lastPropSrc.current = src;
+    lastNavSeq.current = navSeq ?? lastNavSeq.current;
+    if (!explicitPending && src === shownSrc.current) {
+      webState.setRequestedSrc(label, src);
+      return;
+    }
+    webState.beginNav(label, src, navSeq);
     shownSrc.current = src;
-    void ready.current?.then(() => invoke('webtab_nav', { label: labelRef.current, action: 'go', url: src })).catch(() => {});
-  }, [src]); // eslint-disable-line react-hooks/exhaustive-deps
+    webState.markLoading(label, true);
+    ev.current({ kind: 'loading' });
+    const prev = ready.current ?? Promise.resolve();
+    const next = prev.then(
+      () =>
+        invoke('webtab_nav', {
+          label,
+          action: 'go',
+          url: src,
+          ...(typeof navSeq === 'number' && navSeq > 0 ? { navSeq } : {}),
+        }).then(
+          () => {
+            webState.finishNav(label, src, navSeq, true);
+          },
+          () => {
+            webState.finishNav(label, src, navSeq, false);
+            webState.markLoading(label, false);
+            if (mountedRef.current && labelRef.current === label) {
+              if (typeof navSeq === 'number' && navSeq > 0) {
+                onNavSettledRef.current?.(navSeq, false);
+              }
+              ev.current({ kind: 'loaded' });
+            }
+          },
+        ),
+      (e) => {
+        webState.finishNav(label, src, navSeq, false);
+        if (mountedRef.current && labelRef.current === label && typeof navSeq === 'number' && navSeq > 0) {
+          onNavSettledRef.current?.(navSeq, false);
+        }
+        throw e;
+      },
+    );
+    next.catch(() => {});
+    ready.current = next;
+  }, [src, navSeq]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (reload) void ready.current?.then(() => invoke('webtab_nav', { label: labelRef.current, action: 'reload' })).catch(() => {});
+    if (reload === lastReload.current) return;
+    lastReload.current = reload;
+    const label = labelRef.current;
+    webState.clearPendingNav(label);
+    webState.markLoading(label, true);
+    ev.current({ kind: 'loading' });
+    void ready.current
+      ?.then(() => invoke('webtab_nav', { label, action: 'reload' }))
+      .catch(() => {
+        webState.markLoading(label, false);
+        ev.current({ kind: 'loaded' });
+      });
   }, [reload]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
-    if (nav.n) void ready.current?.then(() => invoke('webtab_nav', { label: labelRef.current, action: nav.action })).catch(() => {});
+    if (nav.n === lastNav.current) return;
+    lastNav.current = nav.n;
+    const label = labelRef.current;
+    if (label) webState.clearPendingNav(label);
+    void ready.current?.then(() => invoke('webtab_nav', { label, action: nav.action })).catch(() => {});
   }, [nav]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return <div ref={ref} className="wb-native">{still && <img className="wb-still" src={still} alt="" draggable={false} />}</div>;
@@ -355,19 +617,19 @@ export function registerWebTabs(panel: string, keys: string[] | null) {
   else openTabs.delete(panel);
   if (!keys) return;
   for (const k of before ?? []) {
-    const l = pool.get(k);
-    if (l && !isOpen(k)) {
+    const parked = pool.get(k);
+    if (parked && !isOpen(k)) {
       pool.delete(k);
-      closeWebTabLabel(l);
+      closeParkedWebTab(parked);
     }
   }
 }
 
 export function closeWebTabsMatching(predicate: (poolKey: string) => boolean) {
-  for (const [k, label] of [...pool.entries()]) {
+  for (const [k, parked] of [...pool.entries()]) {
     if (!predicate(k)) continue;
     pool.delete(k);
-    closeWebTabLabel(label);
+    closeParkedWebTab(parked);
   }
   for (const [, set] of openTabs) {
     for (const k of [...set]) {
@@ -430,4 +692,21 @@ export function nativeProfileDelete(profileId: string): Promise<void> {
 
 export function nativeOpenDevTools(label: string): Promise<void> {
   return invoke<void>('webtab_open_devtools', { label });
+}
+
+export function nativeSetZoom(label: string, zoom: number): Promise<void> {
+  webState.setZoom(label, zoom);
+  return invoke<void>('webtab_set_zoom', { label, zoom });
+}
+
+export function nativeDownloadsDir(): Promise<string> {
+  return invoke<string>('webtab_downloads_dir');
+}
+
+export function nativeOpenPath(path: string, reveal: boolean): Promise<void> {
+  return invoke<void>('webtab_open_path', { path, reveal });
+}
+
+export function nativeCancelDownload(label: string, downloadId: string): Promise<void> {
+  return invoke<void>('webtab_cancel_download', { label, downloadId });
 }

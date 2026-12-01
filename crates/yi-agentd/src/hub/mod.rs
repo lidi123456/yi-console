@@ -857,7 +857,7 @@ impl Hub {
             if meta.engine != BrowserEngine::Cdp && !matches!(action, "stop" | "disable") {
                 bail!("当前浏览器会话处于原生 WebView 模式，请先切换到主机 Chrome (CDP) 模式");
             }
-            if matches!(action, "start" | "size" | "open" | "back" | "forward" | "reload" | "tab" | "new" | "close" | "select" | "headed" | "headless") {
+            if matches!(action, "start" | "size" | "zoom" | "open" | "back" | "forward" | "reload" | "tab" | "new" | "close" | "select" | "headed" | "headless") {
                 self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
             }
         }
@@ -869,6 +869,10 @@ impl Hub {
             }
             "size" => {
                 self.browsers.view_size(sid, p, &settings).await?;
+                return Ok(self.browser_status(Some(sid)));
+            }
+            "zoom" => {
+                self.browsers.view_zoom(sid, p["zoom"].as_f64().unwrap_or(1.0), &settings).await?;
                 return Ok(self.browser_status(Some(sid)));
             }
             "open" | "back" | "forward" | "reload" | "tab" | "new" | "close" | "select" | "syncTabs" => {
