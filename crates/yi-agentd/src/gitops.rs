@@ -1022,6 +1022,19 @@ fn read_index_entries(root: &Path, index_path: &Path, lit_refs: &[&str]) -> Resu
     Ok(map)
 }
 
+/// Copy a git index file while preserving its mtime so Git's racy-git check
+/// (`entry.mtime >= index.mtime`) remains active on the temporary index.
+fn copy_index_preserving_mtime(src: &Path, dst: &Path) -> Result<()> {
+    let mtime = std::fs::metadata(src).and_then(|m| m.modified()).ok();
+    std::fs::copy(src, dst)?;
+    if let Some(t) = mtime {
+        if let Ok(f) = std::fs::File::options().write(true).open(dst) {
+            let _ = f.set_modified(t);
+        }
+    }
+    Ok(())
+}
+
 fn sync_real_index_after_commit(
     root: &Path,
     real_index: &Path,
@@ -1053,7 +1066,7 @@ fn sync_real_index_after_commit(
     let tmp_sync = next_tmp_index_path(tmp_dir, "sync");
     let _sync_guard = SyncGuard(tmp_sync.clone());
     if real_index.is_file() {
-        std::fs::copy(real_index, &tmp_sync)?;
+        copy_index_preserving_mtime(real_index, &tmp_sync)?;
     } else {
         let _ = std::fs::remove_file(&tmp_sync);
     }
@@ -1153,7 +1166,7 @@ fn commit_with_options(
     }
     let _tmp_guard = TmpIndexGuard(tmp_index.clone());
     if real_index.is_file() {
-        std::fs::copy(&real_index, &tmp_index)?;
+        copy_index_preserving_mtime(&real_index, &tmp_index)?;
     } else {
         let _ = std::fs::remove_file(&tmp_index);
     }
@@ -6085,6 +6098,50 @@ mod tests {
         discard(&cwd, &["Foo.ts".into()]).unwrap();
         assert_eq!(std::fs::read_to_string(repo.join("Foo.ts")).unwrap(), "upper v2\n");
         assert_eq!(std::fs::read_to_string(repo.join("foo.ts")).unwrap(), "lower v2\n");
+    }
+
+    #[test]
+    fn commit_detects_same_size_racy_git_edits_across_temp_index() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "core.trustctime", "false"]);
+
+        let past_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .saturating_sub(5);
+        let past = std::time::UNIX_EPOCH + std::time::Duration::from_secs(past_secs);
+        let set_mtime = |p: &Path, t: std::time::SystemTime| {
+            std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+        };
+
+        let a = repo.join("a.txt");
+        let b = repo.join("b.txt");
+        std::fs::write(&a, "alpha v1\n").unwrap();
+        std::fs::write(&b, "bravo v1\n").unwrap();
+        set_mtime(&a, past);
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        // Pin `.git/index` mtime to `past` alongside `a.txt` (`ce.mtime == index.mtime`),
+        // then write same-length v2 contents backdated to `past`.
+        set_mtime(&repo.join(".git/index"), past);
+        std::fs::write(&a, "alpha v2\n").unwrap();
+        set_mtime(&a, past);
+        std::fs::write(&b, "bravo v2\n").unwrap();
+
+        let cwd = repo.to_string_lossy().to_string();
+        commit(&cwd, &["a.txt".into()], "commit racy a").unwrap();
+        assert_eq!(blob(&cwd, "a.txt", "HEAD").unwrap()["text"], "alpha v2\n");
+        assert_eq!(blob(&cwd, "b.txt", "HEAD").unwrap()["text"], "bravo v1\n");
+        assert_eq!(git_ok(&repo, &["status", "--porcelain"]).unwrap().trim(), "M b.txt");
     }
 
     #[test]
