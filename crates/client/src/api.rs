@@ -210,15 +210,12 @@ impl HostConn {
     }
 
     fn ssh_session(&self) -> Option<Arc<SshSession>> {
-        self.ssh.lock().unwrap().as_ref().map(|b| b.session.clone())
-    }
-
-    fn ssh_for_config(&self, config_ver: u64) -> Option<Arc<SshSession>> {
+        let ver = self.config_ver.load(Ordering::SeqCst);
         self.ssh
             .lock()
             .unwrap()
             .as_ref()
-            .filter(|b| b.config_ver == config_ver)
+            .filter(|b| b.config_ver == ver)
             .map(|b| b.session.clone())
     }
 }
@@ -1252,7 +1249,7 @@ impl ClientHub {
         }
         let cmd = b.cmd.clone()?;
         let s = c.ssh_session().filter(|s| !s.is_closed())?;
-        let stream = tokio::time::timeout(Duration::from_secs(15), s.exec_stream(&cmd)).await.ok()?.ok()?;
+        let stream = s.exec_stream_timeout(&cmd, Duration::from_secs(15)).await.ok()?;
         let (r, w) = tokio::io::split(stream);
         // Notifications are already delivered on the main channel, and nothing subscribes here
         let rpc = RpcConn::start(r, w, Arc::new(|_| {}));
@@ -2622,10 +2619,12 @@ impl ClientHub {
         };
 
         enum UpgradeStep {
-            Ok(Option<(Arc<SshSession>, deploy::StagedUpload)>),
+            Ok(Option<(Arc<SshSession>, deploy::Platform, deploy::StagedUpload)>),
             Cancelled,
             Err(anyhow::Error),
         }
+
+        let (upgrade_ssh_guard, upgrade_ssh_slot) = CloseSshOnDrop::new();
 
         let stage_work = async {
             if h.kind == HostKind::Local {
@@ -2636,61 +2635,35 @@ impl ClientHub {
             }
             if h.kind == HostKind::Ssh {
                 self.set_upgrade_progress(id, gen, "uploading", "正在检测远程平台…", Some(0.0));
-                let existing = c.ssh_for_config(cur_ver).filter(|s| !s.is_closed());
-                let (s, p, reused) = if let Some(s) = existing {
-                    match deploy::detect(&s).await {
-                        Ok(p) => (s, p, true),
-                        Err(e) if !e.to_string().contains("超时") => {
-                            let fresh = self.ssh_session(&h).await?;
-                            let p = deploy::detect(&fresh).await?;
-                            (fresh, p, false)
-                        }
-                        Err(e) => return Err(e),
-                    }
-                } else {
-                    let fresh = self.ssh_session(&h).await?;
-                    let p = deploy::detect(&fresh).await?;
-                    (fresh, p, false)
-                };
+                // Always open a dedicated SSH session for upgrades so SFTP traffic never contends with live RPC/bulk channels or hangs on a wedged main connection.
+                let s = self.ssh_session(&h).await?;
+                *upgrade_ssh_slot.lock().unwrap() = Some(s.clone());
+                let p = deploy::detect(&s).await?;
                 let bin = deploy::local_binary(self.yi_agentd_dir.as_deref(), &p.os, &p.arch)
                     .ok_or_else(|| anyhow!("客户端没有附带 yi-agentd-{}-{}", p.os, p.arch))?;
-                let sent_any = Arc::new(AtomicBool::new(false));
-                let make_cb = |sent_any: Arc<AtomicBool>| {
-                    let me = self.clone();
-                    let hid = id.to_string();
-                    let last = std::sync::atomic::AtomicU64::new(0);
-                    move |sent: u64, total: u64| {
-                        if sent > 0 {
-                            sent_any.store(true, Ordering::Relaxed);
-                        }
-                        // Report every 5% to avoid flooding
-                        let pct = sent * 100 / total.max(1);
-                        if pct >= last.load(Ordering::Relaxed) + 5 || sent == total {
-                            last.store(pct, Ordering::Relaxed);
-                            me.set_upgrade_progress(
-                                &hid,
-                                gen,
-                                "uploading",
-                                &format!(
-                                    "正在上传新版 yi-agentd（{:.1} / {:.1} MB）",
-                                    sent as f64 / 1048576.0,
-                                    total as f64 / 1048576.0
-                                ),
-                                Some(sent as f64 / total.max(1) as f64),
-                            );
-                        }
+                let me = self.clone();
+                let hid = id.to_string();
+                let last = std::sync::atomic::AtomicU64::new(0);
+                let staged = deploy::stage_upload(&s, &p, &bin, move |sent: u64, total: u64| {
+                    // Report every 5% to avoid flooding
+                    let pct = sent * 100 / total.max(1);
+                    if pct >= last.load(Ordering::Relaxed) + 5 || sent == total {
+                        last.store(pct, Ordering::Relaxed);
+                        me.set_upgrade_progress(
+                            &hid,
+                            gen,
+                            "uploading",
+                            &format!(
+                                "正在上传新版 yi-agentd（{:.1} / {:.1} MB）",
+                                sent as f64 / 1048576.0,
+                                total as f64 / 1048576.0
+                            ),
+                            Some(sent as f64 / total.max(1) as f64),
+                        );
                     }
-                };
-                let (commit_sess, staged) = match deploy::stage_upload(&s, &p, &bin, make_cb(sent_any.clone())).await {
-                    Ok(staged) => (s, staged),
-                    Err(e) if reused && !sent_any.load(Ordering::Relaxed) && !e.to_string().contains("超时") => {
-                        let fresh = self.ssh_session(&h).await?;
-                        let staged = deploy::stage_upload(&fresh, &p, &bin, make_cb(sent_any)).await?;
-                        (fresh, staged)
-                    }
-                    Err(e) => return Err(e),
-                };
-                return anyhow::Ok(Some((commit_sess, staged)));
+                })
+                .await?;
+                return anyhow::Ok(Some((s, p, staged)));
             }
             anyhow::Ok(None)
         };
@@ -2726,14 +2699,18 @@ impl ClientHub {
             return Ok(());
         }
 
-        // Non-cancellable commit phase: swap `.new` into target cleanly before triggering restart
-        if let Some((commit_sess, staged)) = staged {
+        // Non-cancellable commit phase: swap `.new` into target cleanly before triggering restart.
+        // Keep the dedicated SSH session and Platform alive until after restart so we can fall back to `yi-agentd stop` if the main RPC is missing or stalled.
+        let ssh_restart = if let Some((commit_sess, platform, staged)) = staged {
             if let Err(e) = deploy::commit_upload(&commit_sess, staged).await {
                 let clean = Self::format_upgrade_error(&format!("{e:#}"));
                 self.finish_upgrade_gen(id, gen, "error", &format!("升级失败：{clean}"));
                 return Err(e);
             }
-        }
+            Some((commit_sess, platform))
+        } else {
+            None
+        };
 
         let restart_seq = {
             let mut tracker = self.upgrading.lock().unwrap();
@@ -2758,25 +2735,54 @@ impl ClientHub {
         };
         self.upgrade_event(id, "restarting", "正在重启守护进程…", None, restart_seq);
 
-        if let Some(bound) = c.bound_rpc() {
-            if bound.config_ver == cur_ver {
-                let shutdown_res =
-                    tokio::time::timeout(Duration::from_secs(3), bound.rpc.call("daemon.shutdown", json!({}))).await;
-                if !matches!(shutdown_res, Ok(Ok(_))) {
-                    bound.rpc.close();
-                    c.stop.store(false, Ordering::SeqCst);
-                    c.kick.notify_waiters();
-                }
-            } else {
-                bound.rpc.close();
-                c.stop.store(false, Ordering::SeqCst);
-                if c.running.load(Ordering::SeqCst) {
-                    c.kick.notify_waiters();
+        self.request_daemon_restart(id, &c, cur_ver, ssh_restart.as_ref())
+            .await;
+        drop(ssh_restart);
+        drop(upgrade_ssh_guard);
+
+        // Reconnect timeout fallback: report an error if not reconnected within a minute, so the UI isn't blocked forever
+        let me = self.clone();
+        let hid = id.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            me.finish_upgrade_gen(&hid, gen, "error", "守护进程 1 分钟内没有重新连上，请检查主机状态");
+        });
+        Ok(())
+    }
+
+    async fn request_daemon_restart(
+        self: &Arc<Self>,
+        id: &str,
+        c: &Arc<HostConn>,
+        cur_ver: u64,
+        ssh_restart: Option<&(Arc<SshSession>, deploy::Platform)>,
+    ) {
+        let mut stopped_via_rpc = false;
+        let stale_or_failed_bound = match c.bound_rpc() {
+            Some(bound) if bound.config_ver == cur_ver => {
+                let shutdown_res = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    bound.rpc.call("daemon.shutdown", json!({})),
+                )
+                .await;
+                if matches!(shutdown_res, Ok(Ok(_))) {
+                    stopped_via_rpc = true;
+                    None
                 } else {
-                    self.clone().ensure_loop(id, None);
+                    Some(bound)
                 }
             }
-        } else {
+            other => other,
+        };
+        if !stopped_via_rpc {
+            if let Some((sess, platform)) = ssh_restart {
+                let _ = sess
+                    .exec_timeout(&platform.command("stop"), Duration::from_secs(10))
+                    .await;
+            }
+            if let Some(bound) = stale_or_failed_bound {
+                bound.rpc.close();
+            }
             c.stop.store(false, Ordering::SeqCst);
             if c.running.load(Ordering::SeqCst) {
                 c.kick.notify_waiters();
@@ -2788,15 +2794,6 @@ impl ClientHub {
             c.stop.store(false, Ordering::SeqCst);
             self.clone().ensure_loop(id, None);
         }
-
-        // Reconnect timeout fallback: report an error if not reconnected within a minute, so the UI isn't blocked forever
-        let me = self.clone();
-        let hid = id.to_string();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            me.finish_upgrade_gen(&hid, gen, "error", "守护进程 1 分钟内没有重新连上，请检查主机状态");
-        });
-        Ok(())
     }
 
     /// After reconnecting, catch up events from the largest contiguous seq received for each session
@@ -3315,6 +3312,30 @@ impl ClientHub {
                 c.bulk.lock().await.cmd = Some(p.command("bridge"));
                 let (r, w) = tokio::io::split(stream);
                 Ok((Box::new(r), Box::new(w)))
+            }
+        }
+    }
+}
+
+/// Closes a dedicated SSH session when dropped (even if the owning future is cancelled externally).
+struct CloseSshOnDrop {
+    slot: Arc<Mutex<Option<Arc<SshSession>>>>,
+}
+
+impl CloseSshOnDrop {
+    fn new() -> (Self, Arc<Mutex<Option<Arc<SshSession>>>>) {
+        let slot = Arc::new(Mutex::new(None));
+        (Self { slot: slot.clone() }, slot)
+    }
+}
+
+impl Drop for CloseSshOnDrop {
+    fn drop(&mut self) {
+        if let Some(s) = self.slot.lock().unwrap().take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    s.close().await;
+                });
             }
         }
     }
@@ -4741,5 +4762,303 @@ mod tests {
         assert_eq!(conn.bulk.lock().await.conn_id, 3);
         t2.abort();
         t3.abort();
+    }
+
+    #[tokio::test]
+    async fn hosts_upgrade_uses_dedicated_ssh_session_instead_of_reusing_stalled_main_conn() {
+        const TEST_SERVER_KEY: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+QyNTUxOQAAACCdEA+E41wgiEtJMuoe+LBSbD2SRSTWUsj8AHgYAiZVCwAAAJCq6uhQquro\n\
+UAAAAAtzc2gtZWQyNTUxOQAAACCdEA+E41wgiEtJMuoe+LBSbD2SRSTWUsj8AHgYAiZVCw\n\
+AAAEBFtlVUVD14fFm+2t0rko+Q3HN0Ew6aLuXwKoIyg0ACcJ0QD4TjXCCIS0ky6h74sFJs\n\
+PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+
+        struct UpgradeMockHandler {
+            conn_idx: usize,
+        }
+
+        impl russh::server::Handler for UpgradeMockHandler {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _user: &str,
+                _password: &str,
+            ) -> Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: russh::Channel<russh::server::Msg>,
+                reply: russh::server::ChannelOpenHandle,
+                _session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _data: &[u8],
+                session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                if self.conn_idx == 1 {
+                    // Simulate a stalled main SSH session: accept exec and never send data/EOF/close.
+                    session.channel_success(channel)?;
+                } else {
+                    session.channel_success(channel)?;
+                    session.data(channel, b"Linux testarch\nYI_AGENTD_OK\n".as_slice())?;
+                    session.exit_status_request(channel, 0)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+                Ok(())
+            }
+        }
+
+        let host_key = russh::keys::decode_secret_key(TEST_SERVER_KEY, None).unwrap();
+        let fp = host_key
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        let mut cfg = russh::server::Config::default();
+        cfg.keys.push(host_key);
+        cfg.auth_rejection_time = std::time::Duration::ZERO;
+        cfg.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
+        let cfg = std::sync::Arc::new(cfg);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted_srv = accepted.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let conn_idx = accepted_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let cfg = cfg.clone();
+                tokio::spawn(async move {
+                    if let Ok(running) =
+                        russh::server::run_stream(cfg, stream, UpgradeMockHandler { conn_idx }).await
+                    {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+
+        let (_dir, hub, _events) = test_hub();
+        add_ssh_host(&hub, "ssh-1", port).await;
+        hub.known
+            .approved
+            .lock()
+            .unwrap()
+            .insert(format!("127.0.0.1:{port}"), fp);
+
+        let target = crate::hosts::SshTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            auth: "password".into(),
+            key_path: String::new(),
+            key_text: String::new(),
+            passphrase: String::new(),
+            password: "p".into(),
+            jump_host_id: String::new(),
+        };
+        let conn1 = std::sync::Arc::new(
+            crate::ssh::connect(&target, None, hub.known.clone())
+                .await
+                .unwrap(),
+        );
+        let host_conn = hub.conn("ssh-1");
+        let ver = host_conn
+            .config_ver
+            .load(std::sync::atomic::Ordering::SeqCst);
+        *host_conn.ssh.lock().unwrap() = Some(super::BoundSsh {
+            config_ver: ver,
+            session: conn1.clone(),
+        });
+
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            hub.call("hosts.upgrade", serde_json::json!({ "id": "ssh-1" })),
+        )
+        .await
+        .expect("hosts.upgrade hung on stalled main SSH connection")
+        .unwrap_err();
+
+        assert!(err.to_string().contains("yi-agentd-linux-testarch"), "{err:#}");
+        assert!(accepted.load(std::sync::atomic::Ordering::SeqCst) >= 2);
+        assert!(!conn1.is_closed());
+
+        conn1.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn request_daemon_restart_falls_back_to_ssh_stop_when_main_rpc_is_missing_or_stalled() {
+        const TEST_SERVER_KEY: &str = "\
+-----BEGIN OPENSSH PRIVATE KEY-----\n\
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+QyNTUxOQAAACCdEA+E41wgiEtJMuoe+LBSbD2SRSTWUsj8AHgYAiZVCwAAAJCq6uhQquro\n\
+UAAAAAtzc2gtZWQyNTUxOQAAACCdEA+E41wgiEtJMuoe+LBSbD2SRSTWUsj8AHgYAiZVCw\n\
+AAAEBFtlVUVD14fFm+2t0rko+Q3HN0Ew6aLuXwKoIyg0ACcJ0QD4TjXCCIS0ky6h74sFJs\n\
+PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
+-----END OPENSSH PRIVATE KEY-----\n";
+
+        struct CmdRecordHandler {
+            cmds: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        impl russh::server::Handler for CmdRecordHandler {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _user: &str,
+                _password: &str,
+            ) -> Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _channel: russh::Channel<russh::server::Msg>,
+                reply: russh::server::ChannelOpenHandle,
+                _session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: russh::ChannelId,
+                data: &[u8],
+                session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                self.cmds
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(data).to_string());
+                session.channel_success(channel)?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                Ok(())
+            }
+        }
+
+        let host_key = russh::keys::decode_secret_key(TEST_SERVER_KEY, None).unwrap();
+        let fp = host_key
+            .public_key()
+            .fingerprint(russh::keys::HashAlg::Sha256)
+            .to_string();
+        let mut cfg = russh::server::Config::default();
+        cfg.keys.push(host_key);
+        cfg.auth_rejection_time = std::time::Duration::ZERO;
+        cfg.auth_rejection_time_initial = Some(std::time::Duration::ZERO);
+        let cfg = std::sync::Arc::new(cfg);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cmds = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cmds_srv = cmds.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cmds = cmds_srv.clone();
+                let cfg = cfg.clone();
+                tokio::spawn(async move {
+                    if let Ok(running) =
+                        russh::server::run_stream(cfg, stream, CmdRecordHandler { cmds }).await
+                    {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+
+        let (_dir, hub, _events) = test_hub();
+        add_ssh_host(&hub, "ssh-1", port).await;
+        hub.known
+            .approved
+            .lock()
+            .unwrap()
+            .insert(format!("127.0.0.1:{port}"), fp);
+
+        let target = crate::hosts::SshTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            auth: "password".into(),
+            key_path: String::new(),
+            key_text: String::new(),
+            passphrase: String::new(),
+            password: "p".into(),
+            jump_host_id: String::new(),
+        };
+        let ssh_sess = std::sync::Arc::new(
+            crate::ssh::connect(&target, None, hub.known.clone())
+                .await
+                .unwrap(),
+        );
+        let platform = crate::deploy::Platform {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            yi_agentd_present: true,
+        };
+        let ssh_restart = (ssh_sess.clone(), platform.clone());
+
+        let conn = hub.conn("ssh-1");
+        conn.running
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Case A: bound_rpc is None -> falls back to `yi-agentd stop` over dedicated SSH
+        hub.request_daemon_restart("ssh-1", &conn, 0, Some(&ssh_restart))
+            .await;
+        assert_eq!(cmds.lock().unwrap().as_slice(), &[platform.command("stop")]);
+        cmds.lock().unwrap().clear();
+
+        // Case B: bound_rpc stalls on daemon.shutdown -> 3s timeout, closes stalled rpc, falls back to SSH `stop`
+        let (client_s, _stalled_server_s) = tokio::io::duplex(8192);
+        let (cr, cw) = tokio::io::split(client_s);
+        let stalled_rpc = crate::rpc::RpcConn::start(cr, cw, std::sync::Arc::new(|_| {}));
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc {
+            conn_id: 1,
+            config_ver: 0,
+            rpc: stalled_rpc.clone(),
+        });
+        hub.request_daemon_restart("ssh-1", &conn, 0, Some(&ssh_restart))
+            .await;
+        assert!(stalled_rpc.is_closed());
+        assert_eq!(cmds.lock().unwrap().as_slice(), &[platform.command("stop")]);
+        cmds.lock().unwrap().clear();
+        *conn.rpc.lock().unwrap() = None;
+
+        // Case C: bound_rpc responds to daemon.shutdown -> no SSH `stop` fallback needed
+        let (t_ok, seen_ok, ok_rpc) = attach_delayed_methods_rpc(
+            &hub,
+            "ssh-1",
+            2,
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            false,
+        );
+        hub.request_daemon_restart("ssh-1", &conn, 0, Some(&ssh_restart))
+            .await;
+        assert!(seen_ok
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, _)| m == "daemon.shutdown"));
+        assert!(cmds.lock().unwrap().is_empty());
+
+        ok_rpc.close();
+        t_ok.abort();
+        ssh_sess.close().await;
+        server_task.abort();
     }
 }

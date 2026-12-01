@@ -87,6 +87,74 @@ pub struct SshSession {
     _jump: Option<Box<SshSession>>,
 }
 
+struct CloseChannelOnDrop {
+    tx: Option<russh::ChannelWriteHalf<client::Msg>>,
+}
+
+impl CloseChannelOnDrop {
+    fn disarm(&mut self) {
+        self.tx = None;
+    }
+
+    async fn close_now(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), tx.close()).await;
+        }
+    }
+}
+
+impl Drop for CloseChannelOnDrop {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), tx.close()).await;
+                });
+            }
+        }
+    }
+}
+
+struct CloseOwnedChannelOnDrop {
+    ch: Option<russh::Channel<client::Msg>>,
+}
+
+impl CloseOwnedChannelOnDrop {
+    fn new(ch: russh::Channel<client::Msg>) -> Self {
+        Self { ch: Some(ch) }
+    }
+
+    fn get_mut(&mut self) -> &mut russh::Channel<client::Msg> {
+        self.ch.as_mut().expect("channel present")
+    }
+
+    fn disarm(&mut self) {
+        self.ch = None;
+    }
+
+    fn into_inner(mut self) -> russh::Channel<client::Msg> {
+        self.ch.take().expect("channel present")
+    }
+
+    async fn close_now(&mut self) {
+        if let Some(ch) = self.ch.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), ch.close()).await;
+        }
+    }
+}
+
+impl Drop for CloseOwnedChannelOnDrop {
+    fn drop(&mut self) {
+        if let Some(ch) = self.ch.take() {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), ch.close()).await;
+                });
+            }
+        }
+    }
+}
+
 fn config() -> Arc<client::Config> {
     // Relax SSH keepalives on mobile so cellular radios are not woken every 15 seconds.
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -391,6 +459,7 @@ fn expand(p: &str) -> PathBuf {
     PathBuf::from(p)
 }
 
+#[derive(Debug)]
 pub struct ExecOutput {
     pub code: Option<u32>,
     pub stdout: String,
@@ -403,26 +472,52 @@ impl SshSession {
     }
 
     pub async fn exec_timeout(&self, cmd: &str, timeout: Duration) -> Result<ExecOutput> {
-        tokio::time::timeout(timeout, async {
-            let mut ch = self.handle.channel_open_session().await?;
-            ch.exec(true, cmd).await?;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let ch = tokio::time::timeout_at(deadline, self.handle.channel_open_session())
+            .await
+            .map_err(|_| anyhow!("远程命令超时: {cmd}"))??;
+        let (mut rx, tx) = ch.split();
+        let mut guard = CloseChannelOnDrop { tx: Some(tx) };
+        let res = tokio::time::timeout_at(deadline, async {
+            guard
+                .tx
+                .as_ref()
+                .expect("channel write half present")
+                .exec(true, cmd)
+                .await?;
             let (mut out, mut err, mut code) = (vec![], vec![], None);
-            while let Some(msg) = ch.wait().await {
+            while let Some(msg) = rx.wait().await {
                 match msg {
                     ChannelMsg::Data { data } => out.extend_from_slice(&data),
                     ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
                     ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                    ChannelMsg::Failure => bail!("远程命令被拒绝: {cmd}"),
+                    ChannelMsg::Close => {
+                        guard.disarm();
+                        break;
+                    }
                     _ => {}
                 }
             }
+            guard.disarm();
             Ok::<_, anyhow::Error>(ExecOutput {
                 code,
                 stdout: String::from_utf8_lossy(&out).to_string(),
                 stderr: String::from_utf8_lossy(&err).to_string(),
             })
         })
-        .await
-        .map_err(|_| anyhow!("远程命令超时: {cmd}"))?
+        .await;
+        match res {
+            Ok(Ok(out)) => Ok(out),
+            Ok(Err(e)) => {
+                guard.close_now().await;
+                Err(e)
+            }
+            Err(_) => {
+                guard.close_now().await;
+                Err(anyhow!("远程命令超时: {cmd}"))
+            }
+        }
     }
 
     /// exec a long-running command and return its stdin/stdout byte stream
@@ -430,14 +525,31 @@ impl SshSession {
         &self,
         cmd: &str,
     ) -> Result<russh::ChannelStream<client::Msg>> {
-        let ch = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            let ch = self.handle.channel_open_session().await?;
-            ch.exec(true, cmd).await?;
-            Ok::<_, russh::Error>(ch)
-        })
-        .await
-        .map_err(|_| anyhow!("启动远程命令超时"))??;
-        Ok(ch.into_stream())
+        self.exec_stream_timeout(cmd, CONNECT_TIMEOUT).await
+    }
+
+    /// exec a long-running command with an explicit setup timeout and return its stdin/stdout byte stream
+    pub async fn exec_stream_timeout(
+        &self,
+        cmd: &str,
+        timeout: Duration,
+    ) -> Result<russh::ChannelStream<client::Msg>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let ch = tokio::time::timeout_at(deadline, self.handle.channel_open_session())
+            .await
+            .map_err(|_| anyhow!("启动远程命令超时"))??;
+        let mut guard = CloseOwnedChannelOnDrop::new(ch);
+        match tokio::time::timeout_at(deadline, guard.get_mut().exec(true, cmd)).await {
+            Ok(Ok(())) => Ok(guard.into_inner().into_stream()),
+            Ok(Err(e)) => {
+                guard.close_now().await;
+                Err(e.into())
+            }
+            Err(_) => {
+                guard.close_now().await;
+                Err(anyhow!("启动远程命令超时"))
+            }
+        }
     }
 
     /// Connect over SSH to 127.0.0.1:port on the remote machine (port forwarding; fails when sshd has AllowTcpForwarding off)
@@ -451,17 +563,73 @@ impl SshSession {
     }
 
     pub async fn sftp(&self) -> Result<russh_sftp::client::SftpSession> {
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let ch = self.handle.channel_open_session().await?;
-            ch.request_subsystem(true, "sftp").await?;
-            Ok::<_, anyhow::Error>(russh_sftp::client::SftpSession::new(ch.into_stream()).await?)
+        self.sftp_timeout(Duration::from_secs(30)).await
+    }
+
+    pub(crate) async fn sftp_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<russh_sftp::client::SftpSession> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let ch = tokio::time::timeout_at(deadline, self.handle.channel_open_session())
+            .await
+            .map_err(|_| anyhow!("打开 SFTP 会话超时"))??;
+        let mut guard = CloseOwnedChannelOnDrop::new(ch);
+        let subsystem_res = tokio::time::timeout_at(deadline, async {
+            guard.get_mut().request_subsystem(true, "sftp").await?;
+            while let Some(msg) = guard.get_mut().wait().await {
+                match msg {
+                    ChannelMsg::Success => return Ok::<_, anyhow::Error>(()),
+                    ChannelMsg::Failure => bail!("远程主机拒绝启动 SFTP 子系统"),
+                    ChannelMsg::Close => {
+                        guard.disarm();
+                        bail!("SFTP 通道已关闭");
+                    }
+                    ChannelMsg::Eof => bail!("SFTP 通道已关闭"),
+                    _ => {}
+                }
+            }
+            bail!("SFTP 通道已关闭")
         })
+        .await;
+        match subsystem_res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                guard.close_now().await;
+                return Err(e);
+            }
+            Err(_) => {
+                guard.close_now().await;
+                bail!("打开 SFTP 会话超时");
+            }
+        }
+        let cfg = russh_sftp::client::Config {
+            request_timeout_secs: timeout.as_secs().max(1),
+            ..Default::default()
+        };
+        tokio::time::timeout_at(
+            deadline,
+            russh_sftp::client::SftpSession::new_with_config(guard.into_inner().into_stream(), cfg),
+        )
         .await
         .map_err(|_| anyhow!("打开 SFTP 会话超时"))?
+        .map_err(Into::into)
     }
 
     pub fn is_closed(&self) -> bool {
         self.handle.is_closed()
+    }
+
+    pub async fn close(&self) {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en"),
+        )
+        .await;
+        if let Some(ref jump) = self._jump {
+            Box::pin(jump.close()).await;
+        }
     }
 }
 
@@ -486,6 +654,242 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         assert_eq!(k.algorithm().to_string(), "ssh-ed25519");
         let fixed = strip_openssh_comment(GBK_COMMENT_KEY).unwrap();
         assert_eq!(keys::decode_secret_key(&fixed, None).unwrap().algorithm().to_string(), "ssh-ed25519");
+    }
+
+    struct MockServerHandler {
+        behavior: ExecBehavior,
+        closed_count: Arc<std::sync::atomic::AtomicUsize>,
+        closed_notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ExecBehavior {
+        Reject,
+        Hang,
+    }
+
+    impl russh::server::Handler for MockServerHandler {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            match self.behavior {
+                ExecBehavior::Reject => session.channel_failure(channel)?,
+                ExecBehavior::Hang => session.channel_success(channel)?,
+            }
+            Ok(())
+        }
+
+        async fn subsystem_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _name: &str,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            match self.behavior {
+                ExecBehavior::Reject => session.channel_failure(channel)?,
+                ExecBehavior::Hang => session.channel_success(channel)?,
+            }
+            Ok(())
+        }
+
+        async fn channel_close(
+            &mut self,
+            _channel: russh::ChannelId,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.closed_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.closed_notify.notify_waiters();
+            Ok(())
+        }
+    }
+
+    async fn spawn_mock_ssh(
+        behavior: ExecBehavior,
+    ) -> (
+        tempfile::TempDir,
+        SshSession,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let host_key = decode_key(GBK_COMMENT_KEY, None).unwrap();
+        let fp = host_key
+            .public_key()
+            .fingerprint(HashAlg::Sha256)
+            .to_string();
+        let mut cfg = russh::server::Config::default();
+        cfg.keys.push(host_key);
+        cfg.auth_rejection_time = Duration::ZERO;
+        cfg.auth_rejection_time_initial = Some(Duration::ZERO);
+        let cfg = Arc::new(cfg);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed_notify = Arc::new(tokio::sync::Notify::new());
+        let cc = closed_count.clone();
+        let cn = closed_notify.clone();
+        let server_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cfg = cfg.clone();
+                let handler = MockServerHandler {
+                    behavior,
+                    closed_count: cc.clone(),
+                    closed_notify: cn.clone(),
+                };
+                tokio::spawn(async move {
+                    if let Ok(running) = russh::server::run_stream(cfg, stream, handler).await {
+                        let _ = running.await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let known = Arc::new(KnownHosts {
+            app_file: dir.path().join("kh"),
+            approved: Mutex::new(Default::default()),
+        });
+        known
+            .approved
+            .lock()
+            .unwrap()
+            .insert(format!("127.0.0.1:{port}"), fp);
+        let target = SshTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            auth: "password".into(),
+            key_path: String::new(),
+            key_text: String::new(),
+            passphrase: String::new(),
+            password: "p".into(),
+            jump_host_id: String::new(),
+        };
+        let sess = connect(&target, None, known).await.unwrap();
+        (dir, sess, closed_count, closed_notify, server_task)
+    }
+
+    async fn wait_for_channel_close(
+        closed_count: &std::sync::atomic::AtomicUsize,
+        closed_notify: &tokio::sync::Notify,
+    ) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let notified = closed_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if closed_count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .expect("server did not receive channel_close in time");
+    }
+
+    #[tokio::test]
+    async fn exec_timeout_fails_fast_on_channel_failure() {
+        let (_dir, sess, closed_count, closed_notify, server_task) =
+            spawn_mock_ssh(ExecBehavior::Reject).await;
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            sess.exec_timeout("bad", Duration::from_secs(10)),
+        )
+        .await
+        .expect("exec_timeout did not fail fast")
+        .unwrap_err();
+        assert!(err.to_string().contains("远程命令被拒绝"), "{err:#}");
+        wait_for_channel_close(&closed_count, &closed_notify).await;
+        sess.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn exec_timeout_closes_channel_on_timeout() {
+        let (_dir, sess, closed_count, closed_notify, server_task) =
+            spawn_mock_ssh(ExecBehavior::Hang).await;
+        let err = sess
+            .exec_timeout("hang", Duration::from_millis(150))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("远程命令超时"), "{err:#}");
+        wait_for_channel_close(&closed_count, &closed_notify).await;
+        sess.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sftp_fails_fast_on_subsystem_failure() {
+        let (_dir, sess, closed_count, closed_notify, server_task) =
+            spawn_mock_ssh(ExecBehavior::Reject).await;
+        let err = match tokio::time::timeout(Duration::from_secs(2), sess.sftp()).await {
+            Ok(Ok(_)) => panic!("expected sftp subsystem rejection error"),
+            Ok(Err(e)) => e,
+            Err(_) => panic!("sftp did not fail fast on subsystem rejection"),
+        };
+        assert!(
+            err.to_string().contains("远程主机拒绝启动 SFTP 子系统"),
+            "{err:#}"
+        );
+        wait_for_channel_close(&closed_count, &closed_notify).await;
+        sess.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sftp_closes_channel_on_handshake_timeout() {
+        let (_dir, sess, closed_count, closed_notify, server_task) =
+            spawn_mock_ssh(ExecBehavior::Hang).await;
+        let err = match sess.sftp_timeout(Duration::from_millis(200)).await {
+            Ok(_) => panic!("expected sftp handshake timeout"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("打开 SFTP 会话超时"), "{err:#}");
+        wait_for_channel_close(&closed_count, &closed_notify).await;
+        sess.close().await;
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn close_disconnects_session() {
+        let (_dir, sess, _closed_count, _closed_notify, server_task) =
+            spawn_mock_ssh(ExecBehavior::Hang).await;
+        assert!(!sess.is_closed());
+        sess.close().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !sess.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("SshSession::close did not disconnect session");
+        server_task.abort();
     }
 
     /// Run manually: AH_SSH_TEST=host:port:user:key-path:remote-port-to-forward cargo test -p yi-client direct_tcpip -- --ignored

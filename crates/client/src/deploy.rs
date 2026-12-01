@@ -8,6 +8,8 @@ use tokio::io::AsyncWriteExt;
 
 const DETECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
+// OpenSSH sftp-server advertises max_write_len = 261,120 (256 KiB - 1024); 128 KiB avoids splitting every chunk and keeps 8 concurrent writes within 1 MiB.
+const SFTP_WRITE_CHUNK_SIZE: usize = 128 * 1024;
 const UNIX_ATOMIC_REPLACE_CMD: &str = r#"mv -f "$HOME/.yi-console/bin/yi-agentd.new" "$HOME/.yi-console/bin/yi-agentd""#;
 const WIN_ROLLBACK_CMD: &str = r#"if exist "%USERPROFILE%\.yi-console\bin\yi-agentd.exe" (echo YI_TARGET_OK) else (if exist "%USERPROFILE%\.yi-console\bin\yi-agentd.exe.old" move /Y "%USERPROFILE%\.yi-console\bin\yi-agentd.exe.old" "%USERPROFILE%\.yi-console\bin\yi-agentd.exe" >nul && echo YI_RESTORED)"#;
 
@@ -165,7 +167,7 @@ pub async fn stage_upload(
         let mut f = sftp_timeout("上传", sftp.create(&tmp)).await?;
         let total = data.len() as u64;
         let mut sent = 0u64;
-        for chunk in data.chunks(256 * 1024) {
+        for chunk in data.chunks(SFTP_WRITE_CHUNK_SIZE) {
             sftp_timeout("上传数据", f.write_all(chunk)).await?;
             sent += chunk.len() as u64;
             progress(sent, total);
@@ -260,7 +262,15 @@ pub async fn install_service(s: &SshSession, p: &Platform) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_win_rollback, WinRollback, UNIX_ATOMIC_REPLACE_CMD, WIN_ROLLBACK_CMD};
+    use super::{
+        classify_win_rollback, WinRollback, SFTP_WRITE_CHUNK_SIZE, UNIX_ATOMIC_REPLACE_CMD,
+        WIN_ROLLBACK_CMD,
+    };
+
+    #[test]
+    fn sftp_write_chunk_fits_openssh_max_write_len() {
+        assert!(SFTP_WRITE_CHUNK_SIZE > 0 && SFTP_WRITE_CHUNK_SIZE <= 261_120);
+    }
 
     #[test]
     fn atomic_replace_and_rollback_commands() {
