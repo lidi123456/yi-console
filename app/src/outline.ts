@@ -30,7 +30,10 @@ const RULES: Record<string, Rule[]> = {
   tsx: JS,
   mjs: JS,
   cjs: JS,
+  mts: JS,
+  cts: JS,
   vue: JS,
+  svelte: JS,
   rs: [
     [/^\s*(?:pub(?:\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?fn\s+([A-Za-z_]\w*)/, 'function'],
     [/^\s*(?:pub(?:\([^)]*\))?\s+)?struct\s+([A-Za-z_]\w*)/, 'struct'],
@@ -52,16 +55,57 @@ const RULES: Record<string, Rule[]> = {
     [/^type\s+([A-Za-z_]\w*)/, 'type'],
   ],
   java: [
-    [/^\s*(?:public|private|protected|static|final|abstract|\s)*(?:class|interface|enum|record)\s+([A-Za-z_]\w*)/, 'class'],
-    [/^\s+(?:public|private|protected|static|final|synchronized|abstract|\s)+[\w<>[\],\s]+\s+([A-Za-z_]\w*)\s*\([^;]*$/, 'method'],
+    [/^\s*(?:public|private|protected|internal|static|final|abstract|sealed|partial|readonly|ref|\s)*(?:class|interface|enum|record|struct)\s+([A-Za-z_]\w*)/, 'class'],
+    [/^\s+(?:public|private|protected|internal|static|final|synchronized|abstract|override|virtual|async|\s)+[\w<>?[\],\s]+\s+([A-Za-z_]\w*)\s*\([^;]*$/, 'method'],
   ],
   kt: [
     [/^\s*(?:\w+\s+)*(?:class|interface|object)\s+([A-Za-z_]\w*)/, 'class'],
     [/^\s*(?:\w+\s+)*fun\s+(?:<[^>]*>\s*)?(?:[\w.]+\.)?([A-Za-z_]\w*)/, 'function'],
   ],
+  scala: [
+    [/^\s*(?:\w+\s+)*(?:class|trait|object)\s+([A-Za-z_]\w*)/, 'class'],
+    [/^\s*(?:\w+\s+)*def\s+([A-Za-z_]\w*)/, 'function'],
+  ],
   c: [
-    [/^(?:static\s+|inline\s+|extern\s+)*[A-Za-z_][\w\s*]*?\b([A-Za-z_]\w*)\s*\([^;]*$/, 'function'],
-    [/^\s*(?:typedef\s+)?struct\s+([A-Za-z_]\w*)/, 'struct'],
+    [/^\s*(?:typedef\s+)?(?:struct|class|enum(?:\s+class)?)\s+([A-Za-z_]\w*)(?:\s+final)?\s*(?:[:{]|$)/, 'struct'],
+    [/^(?:static\s+|inline\s+|extern\s+|virtual\s+|constexpr\s+)*[A-Za-z_][\w:<>\s*&]*?\b([A-Za-z_]\w*::[A-Za-z_~]\w*)\s*\([^;]*$/, 'method'],
+    [/^(?:static\s+|inline\s+|extern\s+|virtual\s+|constexpr\s+)*[A-Za-z_][\w:<>\s*&]*?\b([A-Za-z_]\w*)\s*\([^;]*$/, 'function'],
+  ],
+  lua: [
+    [/^\s*function\s+(?:[A-Za-z_]\w*\s*\.\s*)*([A-Za-z_]\w*\s*[:.]\s*[A-Za-z_]\w*)\s*\(/, 'method'],
+    [/^\s*(?:local\s+)?function\s+([A-Za-z_]\w*)\s*\(/, 'function'],
+    [/^\s*(?:[A-Za-z_]\w*\s*\.\s*)*([A-Za-z_]\w*\s*\.\s*[A-Za-z_]\w*)\s*=\s*function\s*\(/, 'function'],
+    [/^\s*(?:local\s+)?([A-Za-z_]\w*)\s*=\s*function\s*\(/, 'function'],
+  ],
+  swift: [
+    [/^\s*(?:(?:public|internal|private|fileprivate|open|final|indirect|nonisolated|@\w+(?:\([^)]*\))?)\s+)*(?:class|struct|enum|protocol|actor)\s+([A-Za-z_]\w*)/, 'class'],
+    [/^\s*(?:(?:public|internal|private|fileprivate)\s+)?extension\s+([A-Za-z_]\w*)/, 'impl'],
+    [/^\s*(?:(?:public|internal|private|fileprivate)\s+)*typealias\s+([A-Za-z_]\w*)/, 'type'],
+    [/^\s*(?:(?:public|internal|private|fileprivate|open|static|class|final|override|mutating|nonmutating|async|nonisolated|@\w+(?:\([^)]*\))?)\s+)*func\s+([A-Za-z_]\w*)/, 'function'],
+  ],
+  dart: [
+    [/^\s*(?:(?:abstract|base|interface|final|sealed|mixin)\s+)*(?:class|mixin|enum)\s+([A-Za-z_]\w*)/, 'class'],
+    [/^\s*extension\s+([A-Za-z_]\w*)\s+on\b/, 'class'],
+    [/^\s*typedef\s+([A-Za-z_]\w*)/, 'type'],
+    [/^\s*(?:(?:static|external|factory|const|final)\s+)*(?:[A-Za-z_][\w<>?,\s]*\s+)?(?:get\s+|set\s+)?([A-Za-z_]\w*)\s*(?:<[^>]*>)?\s*\([^;]*\)\s*(?:async\*?|sync\*)?\s*(?:\{|=>)/, 'function'],
+  ],
+  zig: [
+    [/^\s*(?:pub\s+)?const\s+([A-Za-z_]\w*)\s*=\s*(?:packed\s+|extern\s+)?(?:struct|enum|union|opaque)\b/, 'struct'],
+    [/^\s*(?:pub\s+)?(?:(?:export|inline|noinline)\s+|extern\s+(?:"[^"]*"\s+)?)?fn\s+([A-Za-z_]\w*)\s*\(/, 'function'],
+  ],
+  proto: [
+    [/^\s*message\s+([A-Za-z_]\w*)/, 'struct'],
+    [/^\s*enum\s+([A-Za-z_]\w*)/, 'enum'],
+    [/^\s*service\s+([A-Za-z_]\w*)/, 'interface'],
+    [/^\s*rpc\s+([A-Za-z_]\w*)\s*\(/, 'method'],
+  ],
+  sql: [
+    [/^\s*create\s+(?:or\s+replace\s+)?(?:(?:temp|temporary|global|local|unlogged|unique|materialized)\s+)*(?:table|view|type)\s+(?:if\s+not\s+exists\s+)?(?:[`"\[]?[A-Za-z_]\w*[`"\]]?\s*\.\s*)?[`"\[]?([A-Za-z_]\w*)[`"\]]?/i, 'struct'],
+    [/^\s*create\s+(?:or\s+replace\s+)?(?:function|procedure|trigger)\s+(?:if\s+not\s+exists\s+)?(?:[`"\[]?[A-Za-z_]\w*[`"\]]?\s*\.\s*)?[`"\[]?([A-Za-z_]\w*)[`"\]]?/i, 'function'],
+  ],
+  ps1: [
+    [/^\s*(?:class|enum)\s+([A-Za-z_]\w*)/i, 'class'],
+    [/^\s*(?:function|filter|workflow)\s+(?:(?:global|script|local|private):)?([A-Za-z_][\w-]*)/i, 'function'],
   ],
   rb: [
     [/^\s*def\s+(?:self\.)?([A-Za-z_]\w*[?!]?)/, 'function'],
@@ -78,14 +122,16 @@ const RULES: Record<string, Rule[]> = {
   yaml: [[/^([A-Za-z_][\w.-]*):/, 'key']],
   json: [[/^ {2}"([^"]+)"\s*:/, 'key']],
 };
-RULES.cpp = RULES.cc = RULES.h = RULES.hpp = RULES.c;
+RULES.cpp = RULES.cc = RULES.cxx = RULES.h = RULES.hpp = RULES.hh = RULES.hxx = RULES.ixx = RULES.c;
 RULES.cs = RULES.java;
+RULES.pyi = RULES.py;
+RULES.kts = RULES.kt;
+RULES.psm1 = RULES.ps1;
 RULES.bash = RULES.zsh = RULES.sh;
 RULES.scss = RULES.less = RULES.css;
 RULES.yml = RULES.yaml;
-RULES.svelte = JS;
 
-const KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'else', 'do', 'try', 'with', 'function', 'new', 'sizeof']);
+const KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'else', 'elseif', 'do', 'then', 'end', 'try', 'with', 'function', 'new', 'sizeof', 'guard']);
 
 export function outline(filename: string, text: string): Symbol[] {
   const ext = filename.includes('.') ? filename.slice(filename.lastIndexOf('.') + 1).toLowerCase() : '';
@@ -102,23 +148,37 @@ export function outline(filename: string, text: string): Symbol[] {
   }
   const rules = RULES[ext];
   if (!rules) return out;
-  let block = false;
+  let blockEnd: string | null = null;
   for (let i = 0; i < lines.length && out.length < 2000; i++) {
     const l = lines[i];
     // Skip content inside block comments
-    if (block) {
-      if (l.includes('*/')) block = false;
+    if (blockEnd) {
+      if (l.includes(blockEnd)) blockEnd = null;
       continue;
     }
-    if (/^\s*\/\*/.test(l) && !l.includes('*/')) {
-      block = true;
+    if (ext === 'lua') {
+      const luaBlock = /^\s*--\[(=*)\[/.exec(l);
+      if (luaBlock) {
+        const closeDelim = `]${luaBlock[1]}]`;
+        if (!l.slice(luaBlock[0].length).includes(closeDelim)) {
+          blockEnd = closeDelim;
+        }
+        continue;
+      }
+    } else if (ext === 'ps1' || ext === 'psm1') {
+      if (/^\s*<#/.test(l) && !l.includes('#>')) {
+        blockEnd = '#>';
+        continue;
+      }
+    } else if (/^\s*\/\*/.test(l) && !l.includes('*/')) {
+      blockEnd = '*/';
       continue;
     }
     if (/^\s*(\/\/|#(?!\[)|--|\*)/.test(l) && ext !== 'css' && ext !== 'toml' && ext !== 'ini') continue;
     for (const [re, kind] of rules) {
       const m = re.exec(l);
       if (!m) continue;
-      const name = m[1].trim();
+      const name = ext === 'lua' ? m[1].replace(/\s+/g, '') : m[1].trim();
       if (!name || KEYWORDS.has(name)) break;
       const indent = /^\s*/.exec(l)![0].replace(/\t/g, '    ').length;
       out.push({ name, kind, line: i + 1, depth: Math.min(4, Math.floor(indent / (ext === 'yaml' ? 2 : 4))) });

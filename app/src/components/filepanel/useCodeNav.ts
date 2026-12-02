@@ -370,7 +370,10 @@ export function useCodeNav({
               }));
             res = { provider: 'fallback', kind: 'path', query: trigger.token.text, atDefinition: false, locations: locs };
           } else {
-            const syms = outline(baseName(navPath), trigger.content).filter((s) => s.name === trigger.token.text);
+            const sym = trigger.token.text;
+            const syms = outline(baseName(navPath), trigger.content).filter(
+              (s) => s.name === sym || s.name.endsWith(`.${sym}`) || s.name.endsWith(`:${sym}`),
+            );
             const atDef = syms.some((s) => s.line === trigger.token.line);
             const locs: NavLocation[] = syms
               .filter((s) => !(atDef && s.line === trigger.token.line))

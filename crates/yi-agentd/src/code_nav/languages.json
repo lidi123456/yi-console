@@ -1,0 +1,556 @@
+{
+  "languages": [
+    {
+      "id": "jsts",
+      "extensions": ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts", "vue", "svelte"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashStar",
+      "export": { "prefix": ["export "] },
+      "rules": [
+        {
+          "pattern": "^\\s*(?:export\\s+)?(?:default\\s+)?(?:async\\s+)?function\\s*\\*?\\s*([A-Za-z_$][\\w$]*)",
+          "kind": "function"
+        },
+        {
+          "pattern": "^\\s*(?:export\\s+)?(?:default\\s+)?(?:abstract\\s+)?class\\s+([A-Za-z_$][\\w$]*)",
+          "kind": "class",
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*(?:export\\s+)?interface\\s+([A-Za-z_$][\\w$]*)",
+          "kind": "interface",
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*(?:export\\s+)?type\\s+([A-Za-z_$][\\w$]*)\\s*(?:<[^=]*>)?\\s*=",
+          "kind": "type"
+        },
+        {
+          "pattern": "^\\s*(?:export\\s+)?(?:const\\s+)?enum\\s+([A-Za-z_$][\\w$]*)",
+          "kind": "enum"
+        },
+        {
+          "pattern": "^\\s*(?:export\\s+)?(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*(?::[^=]+)?=\\s*(?:async\\s+)?(?:\\([^)]*\\)|[A-Za-z_$][\\w$]*)\\s*(?::[^=]+)?=>",
+          "kind": "function",
+          "depth": "topLevelOrExported"
+        },
+        {
+          "pattern": "^\\s*(?:export\\s+)?(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\b",
+          "kind": "const",
+          "depth": "topLevelOrExported"
+        },
+        {
+          "pattern": "^\\s+(?:(?:public|private|protected|static|async|override|readonly|get|set)\\s+)*([A-Za-z_$][\\w$]*)\\s*(?:<[^>]*>)?\\s*\\([^)]*\\)\\s*(?::[^{;]+)?\\{",
+          "kind": "method",
+          "depth": "inContainer"
+        }
+      ]
+    },
+    {
+      "id": "rust",
+      "extensions": ["rs"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashStar",
+      "export": { "prefix": ["pub ", "pub("] },
+      "importLine": { "prefixes": ["use ", "pub use "] },
+      "moduleExtensions": [".rs", "/mod.rs"],
+      "rules": [
+        {
+          "pattern": "^\\s*impl(?:<[^>]*>)?\\s+(?:[A-Za-z_]\\w*(?:::[A-Za-z_]\\w*)*(?:<[^>]*>)?\\s+for\\s+)?([A-Za-z_]\\w*)",
+          "kind": "impl",
+          "containerOnly": true
+        },
+        {
+          "pattern": "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:const\\s+)?(?:async\\s+)?(?:unsafe\\s+)?(?:extern\\s+\"[^\"]*\"\\s+)?fn\\s+([A-Za-z_]\\w*)",
+          "kind": "methodIfContainer"
+        },
+        {
+          "pattern": "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?struct\\s+([A-Za-z_]\\w*)",
+          "kind": "struct"
+        },
+        {
+          "pattern": "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?enum\\s+([A-Za-z_]\\w*)",
+          "kind": "enum"
+        },
+        {
+          "pattern": "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?trait\\s+([A-Za-z_]\\w*)",
+          "kind": "interface",
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?type\\s+([A-Za-z_]\\w*)",
+          "kind": "type"
+        },
+        {
+          "pattern": "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?(?:const|static)\\s+([A-Za-z_]\\w*)\\s*:",
+          "kind": "const",
+          "depth": "topLevelContainerOrExp"
+        },
+        {
+          "pattern": "^\\s*(?:pub(?:\\([^)]*\\))?\\s+)?mod\\s+([A-Za-z_]\\w*)\\s*\\{",
+          "kind": "module",
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*macro_rules!\\s*([A-Za-z_]\\w*)",
+          "kind": "function",
+          "export": "always"
+        }
+      ]
+    },
+    {
+      "id": "python",
+      "extensions": ["py", "pyi"],
+      "isCode": true,
+      "scope": "indent",
+      "comments": "hashTriple",
+      "export": "notLeadingUnderscore",
+      "importLine": { "prefixes": ["import ", "from "] },
+      "moduleExtensions": [".py", "/__init__.py"],
+      "rules": [
+        {
+          "pattern": "^\\s*class\\s+([A-Za-z_]\\w*)",
+          "kind": "class",
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*(?:async\\s+)?def\\s+([A-Za-z_]\\w*)\\s*\\(",
+          "kind": "methodIfContainer"
+        },
+        {
+          "pattern": "^([A-Za-z_]\\w*)\\s*(?::[^=]+)?=",
+          "kind": "const",
+          "depth": "topLevel"
+        }
+      ]
+    },
+    {
+      "id": "go",
+      "extensions": ["go"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashStar",
+      "export": "goUpper",
+      "importLine": { "prefixes": ["import "] },
+      "rules": [
+        {
+          "pattern": "^func\\s+\\(\\s*[A-Za-z_]\\w*\\s+\\*?([A-Za-z_]\\w*)\\s*\\)\\s+([A-Za-z_]\\w*)\\s*(?:\\[|\\()",
+          "nameGroup": 2,
+          "containerGroup": 1,
+          "kind": "method"
+        },
+        {
+          "pattern": "^func\\s+([A-Za-z_]\\w*)\\s*(?:\\[|\\()",
+          "kind": "function"
+        },
+        {
+          "pattern": "^type\\s+([A-Za-z_]\\w*)\\s+(struct|interface|\\S+)",
+          "kindFromCapture": {
+            "group": 2,
+            "map": { "struct": "struct", "interface": "interface" },
+            "default": "type"
+          }
+        },
+        {
+          "pattern": "^(?:const|var)\\s+([A-Za-z_]\\w*)\\b",
+          "kind": "const",
+          "depth": "topLevel"
+        }
+      ]
+    },
+    {
+      "id": "jvm",
+      "extensions": ["java", "kt", "kts", "scala", "cs"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashStar",
+      "export": { "notPrefix": ["private "] },
+      "rules": [
+        {
+          "pattern": "^\\s*(?:(?:public|private|protected|internal|abstract|final|sealed|open|static|data|enum|case|partial|readonly|ref)\\s+)*(?:class|interface|enum|record|object|struct|trait)\\s+([A-Za-z_]\\w*)",
+          "kindFromKeyword": {
+            "map": {
+              "interface ": "interface",
+              "trait ": "interface",
+              "enum ": "enum",
+              "struct ": "struct"
+            },
+            "default": "class"
+          },
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*(?:\\w+\\s+)*fun\\s+(?:<[^>]*>\\s*)?(?:[\\w.]+\\.)?([A-Za-z_]\\w*)\\s*\\(",
+          "kind": "methodIfContainer"
+        },
+        {
+          "pattern": "^\\s*(?:(?:override|private|protected|final|implicit|inline|lazy)\\s+)*def\\s+([A-Za-z_]\\w*)\\s*(?:\\[[^\\]]*\\]|\\()",
+          "kind": "methodIfContainer"
+        },
+        {
+          "pattern": "^\\s+(?:(?:public|private|protected|internal|static|final|synchronized|abstract|override|virtual|async|sealed|extern)\\s+)+[\\w<>?\\[\\],\\s]+\\s+([A-Za-z_]\\w*)\\s*\\([^;]*$",
+          "kind": "method"
+        }
+      ]
+    },
+    {
+      "id": "cstyle",
+      "extensions": ["c", "h", "cc", "cpp", "hpp", "cxx", "hh", "hxx", "ixx", "m", "mm"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashStar",
+      "export": "always",
+      "importLine": { "prefixes": ["#include"] },
+      "rules": [
+        {
+          "pattern": "^\\s*#\\s*define\\s+([A-Za-z_]\\w*)",
+          "kind": "const"
+        },
+        {
+          "pattern": "^\\s*(?:typedef\\s+)?(struct|class|enum)(?:\\s+(?:class|struct))?\\s+([A-Za-z_]\\w*)(?:\\s+final)?\\s*(?:[:{]|$)",
+          "nameGroup": 2,
+          "kindFromCapture": {
+            "group": 1,
+            "map": { "enum": "enum", "class": "class" },
+            "default": "struct"
+          },
+          "opensContainer": true
+        },
+        {
+          "pattern": "^(?:(?:static|inline|extern|virtual|constexpr)\\s+)*[A-Za-z_][\\w:<>\\s*&]*?\\b([A-Za-z_]\\w*)::([A-Za-z_~]\\w*)\\s*\\([^;]*$",
+          "nameGroup": 2,
+          "containerGroup": 1,
+          "kind": "method",
+          "depth": "topLevel",
+          "export": { "notPrefix": ["static "] }
+        },
+        {
+          "pattern": "^\\s*(?:(?:static|inline|extern|virtual|constexpr)\\s+)*[A-Za-z_][\\w:<>\\s*&]*?\\b([A-Za-z_]\\w*)\\s*\\([^;]*$",
+          "kind": "methodIfContainer",
+          "depth": "topLevelOrDirectMember",
+          "export": { "notPrefix": ["static "] }
+        }
+      ]
+    },
+    {
+      "id": "lua",
+      "extensions": ["lua"],
+      "isCode": true,
+      "scope": "luaEnd",
+      "comments": "lua",
+      "export": { "notPrefix": ["local "] },
+      "importLine": {
+        "pattern": "^\\s*(?:(?:local\\s+)?[A-Za-z_]\\w*\\s*=\\s*)?require\\s*(?:\\(\\s*['\"]|['\"])"
+      },
+      "dotToSlash": true,
+      "moduleExtensions": [".lua", "/init.lua"],
+      "rules": []
+    },
+    {
+      "id": "swift",
+      "extensions": ["swift"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashStar",
+      "export": { "notPrefix": ["private ", "fileprivate "] },
+      "importLine": { "prefixes": ["import "] },
+      "rules": [
+        {
+          "pattern": "^\\s*(?:(?:public|internal|private|fileprivate)\\s+)?extension\\s+([A-Za-z_]\\w*)",
+          "kind": "impl",
+          "containerOnly": true
+        },
+        {
+          "pattern": "^\\s*(?:(?:public|internal|private|fileprivate|open|final|indirect|nonisolated|@\\w+(?:\\([^)]*\\))?)\\s+)*(?:class|struct|enum|protocol|actor)\\s+([A-Za-z_]\\w*)",
+          "kindFromKeyword": {
+            "map": {
+              "struct ": "struct",
+              "enum ": "enum",
+              "protocol ": "interface"
+            },
+            "default": "class"
+          },
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*(?:(?:public|internal|private|fileprivate)\\s+)*typealias\\s+([A-Za-z_]\\w*)",
+          "kind": "type"
+        },
+        {
+          "pattern": "^\\s*(?:(?:public|internal|private|fileprivate|open|static|class|final|override|mutating|nonmutating|async|nonisolated|@\\w+(?:\\([^)]*\\))?)\\s+)*func\\s+([A-Za-z_]\\w*)",
+          "kind": "methodIfContainer"
+        },
+        {
+          "pattern": "^\\s*(?:(?:public|internal|private|fileprivate|open|static|class|lazy|weak|unowned)\\s+)*(?:let|var)\\s+([A-Za-z_]\\w*)\\b",
+          "kind": "const",
+          "depth": "topLevelOrDirectMember"
+        }
+      ]
+    },
+    {
+      "id": "dart",
+      "extensions": ["dart"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashStar",
+      "export": "notLeadingUnderscore",
+      "importLine": { "prefixes": ["import ", "export ", "part "] },
+      "moduleExtensions": [".dart"],
+      "importPatterns": [
+        {
+          "pattern": "^\\s*(?:import|export|part)\\s+['\"]([^'\"]+)['\"](?:\\s+(?:deferred\\s+)?as\\s+([A-Za-z_]\\w*))?",
+          "pathGroup": 1,
+          "aliasGroup": 2,
+          "ignorePrefixes": ["dart:"]
+        }
+      ],
+      "rules": [
+        {
+          "pattern": "^\\s*(?:(?:abstract|base|interface|final|sealed|mixin)\\s+)*(?:class|mixin|enum)\\s+([A-Za-z_]\\w*)",
+          "kindFromKeyword": {
+            "map": { "enum ": "enum", "mixin ": "interface" },
+            "default": "class"
+          },
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*extension\\s+([A-Za-z_]\\w*)\\s+on\\b",
+          "kind": "class",
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*extension\\s+on\\s+([A-Za-z_]\\w*)",
+          "kind": "impl",
+          "containerOnly": true
+        },
+        {
+          "pattern": "^\\s*typedef\\s+([A-Za-z_]\\w*)",
+          "kind": "type"
+        },
+        {
+          "pattern": "^\\s*(?:(?:static|external|factory|const|final)\\s+)*(?:[A-Za-z_][\\w<>?,\\s]*\\s+)?(?:get\\s+|set\\s+)?([A-Za-z_]\\w*)\\s*(?:<[^>]*>)?\\s*\\([^;]*\\)\\s*(?:async\\*?|sync\\*)?\\s*(?:\\{|=>)",
+          "kind": "methodIfContainer",
+          "depth": "topLevelOrDirectMember"
+        },
+        {
+          "pattern": "^(?:(?:final|const|late|var)\\s+)+(?:[A-Za-z_][\\w<>?,.\\s]*?\\s+)?([A-Za-z_]\\w*)\\s*(?:=|;)",
+          "kind": "const",
+          "depth": "topLevel"
+        }
+      ]
+    },
+    {
+      "id": "zig",
+      "extensions": ["zig"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashStar",
+      "export": { "prefix": ["pub "] },
+      "importLine": { "contains": ["@import("] },
+      "moduleExtensions": [".zig"],
+      "importPatterns": [
+        {
+          "pattern": "^\\s*(?:pub\\s+)?const\\s+([A-Za-z_]\\w*)\\s*=\\s*@import\\s*\\(\\s*\"([^\"]+)\"\\s*\\)(?:\\s*\\.\\s*([A-Za-z_]\\w*))?",
+          "pathGroup": 2,
+          "aliasGroup": 1,
+          "fieldGroup": 3
+        }
+      ],
+      "rules": [
+        {
+          "pattern": "^\\s*(?:pub\\s+)?const\\s+([A-Za-z_]\\w*)\\s*=\\s*(?:packed\\s+|extern\\s+)?(struct|enum|union|opaque)\\b",
+          "kindFromCapture": {
+            "group": 2,
+            "map": { "enum": "enum", "union": "enum" },
+            "default": "struct"
+          },
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*(?:pub\\s+)?(?:(?:export|inline|noinline)\\s+|extern\\s+(?:\"[^\"]*\"\\s+)?)?fn\\s+([A-Za-z_]\\w*)\\s*\\(",
+          "kind": "methodIfContainer"
+        },
+        {
+          "pattern": "^\\s*(?:pub\\s+)?(?:const|var)\\s+([A-Za-z_]\\w*)\\b",
+          "kind": "const",
+          "depth": "topLevelOrExported"
+        }
+      ]
+    },
+    {
+      "id": "proto",
+      "extensions": ["proto"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashStar",
+      "export": "always",
+      "importLine": { "prefixes": ["import "] },
+      "moduleExtensions": [".proto"],
+      "importPatterns": [
+        {
+          "pattern": "^\\s*import\\s+(?:(?:public|weak)\\s+)?\"([^\"]+)\"\\s*;",
+          "pathGroup": 1
+        }
+      ],
+      "rules": [
+        {
+          "pattern": "^\\s*message\\s+([A-Za-z_]\\w*)",
+          "kind": "struct",
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*enum\\s+([A-Za-z_]\\w*)",
+          "kind": "enum",
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*service\\s+([A-Za-z_]\\w*)",
+          "kind": "interface",
+          "opensContainer": true
+        },
+        {
+          "pattern": "^\\s*rpc\\s+([A-Za-z_]\\w*)\\s*\\(",
+          "kind": "method",
+          "depth": "inContainer"
+        }
+      ]
+    },
+    {
+      "id": "sql",
+      "extensions": ["sql"],
+      "isCode": true,
+      "scope": "flat",
+      "comments": "sql",
+      "export": "always",
+      "rules": [
+        {
+          "pattern": "(?i)^\\s*create\\s+(?:or\\s+replace\\s+)?(?:(?:temp|temporary|global|local|unlogged|unique|materialized)\\s+)*(table|view|function|procedure|trigger|type|index)\\s+(?:if\\s+not\\s+exists\\s+)?(?:[`\"\\[]?[A-Za-z_]\\w*[`\"\\]]?\\s*\\.\\s*)?[`\"\\[]?([A-Za-z_]\\w*)[`\"\\]]?",
+          "nameGroup": 2,
+          "kindFromCapture": {
+            "group": 1,
+            "caseInsensitive": true,
+            "map": {
+              "table": "struct",
+              "view": "struct",
+              "type": "type",
+              "function": "function",
+              "procedure": "function",
+              "trigger": "function",
+              "index": "const"
+            },
+            "default": "struct"
+          }
+        }
+      ]
+    },
+    {
+      "id": "powershell",
+      "extensions": ["ps1", "psm1"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "powershell",
+      "export": "always",
+      "rules": [
+        {
+          "pattern": "(?i)^\\s*(class|enum)\\s+([A-Za-z_]\\w*)",
+          "nameGroup": 2,
+          "kindFromCapture": {
+            "group": 1,
+            "caseInsensitive": true,
+            "map": { "enum": "enum" },
+            "default": "class"
+          },
+          "opensContainer": true
+        },
+        {
+          "pattern": "(?i)^\\s*(?:function|filter|workflow)\\s+(?:(?:global|script|local|private):)?([A-Za-z_][\\w-]*)",
+          "kind": "function"
+        }
+      ]
+    },
+    {
+      "id": "ruby",
+      "extensions": ["rb"],
+      "isCode": true,
+      "scope": "flat",
+      "comments": "hash",
+      "export": "always",
+      "rules": [
+        {
+          "pattern": "^\\s*(?:class|module)\\s+([A-Z]\\w*(?:::\\w+)*)",
+          "kind": "class"
+        },
+        {
+          "pattern": "^\\s*def\\s+(?:self\\.)?([A-Za-z_]\\w*[?!]?)",
+          "kind": "function"
+        }
+      ]
+    },
+    {
+      "id": "php",
+      "extensions": ["php"],
+      "isCode": true,
+      "scope": "brace",
+      "comments": "slashAndHash",
+      "export": { "notPrefix": ["private "] },
+      "rules": [
+        {
+          "pattern": "^\\s*(?:(?:final|abstract)\\s+)*(?:class|interface|trait)\\s+([A-Za-z_]\\w*)",
+          "kindFromKeyword": {
+            "map": { "interface ": "interface" },
+            "default": "class"
+          },
+          "opensContainer": true,
+          "export": "always"
+        },
+        {
+          "pattern": "^\\s*(?:(?:public|private|protected|static|final|abstract)\\s+)*function\\s+([A-Za-z_]\\w*)",
+          "kind": "methodIfContainer"
+        }
+      ]
+    },
+    {
+      "id": "shell",
+      "extensions": ["sh", "bash", "zsh"],
+      "isCode": true,
+      "scope": "flat",
+      "comments": "hash",
+      "export": "always",
+      "rules": [
+        {
+          "pattern": "^\\s*(?:function\\s+)?([A-Za-z_][\\w-]*)\\s*\\(\\)\\s*\\{?",
+          "kind": "function"
+        }
+      ]
+    },
+    {
+      "id": "css",
+      "extensions": ["css", "scss", "sass", "less"],
+      "isCode": false,
+      "scope": "flat",
+      "comments": "css",
+      "export": "always",
+      "rules": [
+        {
+          "pattern": "^\\s*(--[A-Za-z_][\\w-]*)\\s*:",
+          "kind": "const"
+        },
+        {
+          "pattern": "^([.#][A-Za-z_][\\w-]*)\\s*[,{]",
+          "kind": "selector"
+        }
+      ]
+    },
+    {
+      "id": "markup",
+      "extensions": ["md", "markdown", "mdx", "html", "htm", "xml", "toml", "yaml", "yml", "ini", "json"],
+      "isCode": false,
+      "scope": "markdown",
+      "comments": "none",
+      "export": "always",
+      "rules": []
+    }
+  ]
+}
