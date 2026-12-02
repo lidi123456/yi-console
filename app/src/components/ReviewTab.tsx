@@ -17,10 +17,12 @@ import {
   getActiveReviewId,
   getAllDispositions,
   getFindingDisposition,
+  mergeReviewSnapshot,
   parseReviewIssues,
   resolveReviewMeta,
   setActiveReviewId,
   setFindingDisposition,
+  syncReviewFromBackend,
   useReviewStoreVersion,
   type ReviewIssue,
   type ReviewSeverity,
@@ -352,14 +354,14 @@ export function buildReviewPrompt(opts: {
       .map((p) => `\`${p}\``)
       .join(', ');
     const extra = opts.prefedOmittedFiles.length > 25 ? ` (+${opts.prefedOmittedFiles.length - 25} more)` : '';
-    toolGuidance = `A partial unified diff for this review is embedded below inside \`<yi-review-diff>\`. Diff content was omitted for ${opts.prefedOmittedFiles.length} selected file(s) (e.g. >200KB, empty, or mode-only): ${omittedList}${extra}. You MUST inspect those omitted files as well, using your own native read/search tools or read-only git commands, or the \`yi_review\` MCP tool \`review_diff\` (pass \`path\` or \`paths\`). All of these are pre-authorized and read-only.`;
+    toolGuidance = `A partial unified diff for this review is embedded below inside \`<yi-review-diff>\`. Diff content was omitted for ${opts.prefedOmittedFiles.length} selected file(s) (e.g. >200KB, empty, or mode-only): ${omittedList}${extra}. You MUST inspect those omitted files as well, using your own native read/search tools or read-only git commands, or \`yi_console\`'s \`yi_call({"action":"review.diff","args":{"paths":[...]}})\`. All of these are pre-authorized and read-only.`;
   } else if (opts.prefedDiff) {
     toolGuidance =
       'The complete unified diff for this review is embedded below inside `<yi-review-diff>`. Start reviewing from it directly without re-running `git diff`. If you need surrounding file context, definitions, or callers, use your own native read/grep/glob tools or read-only shell commands (`rg`, `git show`, ...) directly; they are pre-authorized without prompts.';
   } else if (opts.legacyDaemon) {
     toolGuidance = `Inspect the changes using read-only commands such as \`${diffCmd}\` and read surrounding code as needed.`;
   } else {
-    toolGuidance = `Call the \`yi_review\` MCP tool \`review_scope\` first for the exact user-filtered file list (supports \`path\`/\`glob\` filters and \`offset\` paging). Then inspect the changes with \`review_diff\` (batch files with \`paths\` or \`fileOffset\`/\`fileLimit\`) or read-only git commands such as \`${diffCmd}\`, and use your own native read/grep/glob tools for surrounding code. All of these are pre-authorized and read-only.`;
+    toolGuidance = `Call \`yi_console\`'s \`yi_call({"action":"review.scope","args":{}})\` first for the exact user-filtered file list (supports \`path\`/\`glob\` filters and \`offset\` paging). Then inspect the changes with \`yi_call({"action":"review.diff","args":{...}})\` (batch files with \`paths\` or \`fileOffset\`/\`fileLimit\`) or read-only git commands such as \`${diffCmd}\`, and use your own native read/grep/glob tools for surrounding code. All of these are pre-authorized and read-only.`;
   }
 
   const langRule = opts.zh ? 'Write all titles, summaries, and suggestions in concise Chinese.' : 'Write all titles, summaries, and suggestions in concise English.';
@@ -375,7 +377,7 @@ export function buildReviewPrompt(opts: {
     focusLine,
     diffBlock,
     '',
-    'Provide a brief summary first, then ALWAYS end your response with a fenced JSON block tagged `yi-review-json` containing an array of findings (or `[]` if no issues found):',
+    'Provide a brief summary first, then ALWAYS submit findings via `yi_call({"action":"review.submit_findings","args":{"prose":"...","findings":[...]}})` if available AND end your response with a fenced JSON block tagged `yi-review-json` containing an array of findings (or `[]` if no issues found):',
     '```yi-review-json',
     '[',
     '  {',
@@ -1654,7 +1656,7 @@ export function ReviewSidePane({
   onDeleted?: () => void;
 }) {
   useLang();
-  useReviewStoreVersion();
+  const reviewVer = useReviewStoreVersion();
   const key = skey(hostId, reviewSessionId);
   const data = useSessionData(key);
   const info = useStore((s) => s.sessions[hostId]?.find((x) => x.id === reviewSessionId));
@@ -1721,15 +1723,23 @@ export function ReviewSidePane({
     }
   });
 
+  useEffect(() => {
+    if (connected && hasInfo) syncReviewFromBackend(hostId, reviewSessionId).catch(() => {});
+  }, [hostId, reviewSessionId, connected, hasInfo, busy]);
+
   const liveStream = useMemo(() => [...data.live.values()].join('\n').trim(), [data.live, data.version]);
 
   const snapshot = useMemo(
     () =>
-      extractReviewSnapshot(data.events, liveStream, busy, {
-        knownFiles: meta?.includedFiles,
-        cwd: effCwd,
-      }),
-    [data.events, data.events.length, liveStream, busy, meta?.includedFiles, effCwd],
+      mergeReviewSnapshot(
+        extractReviewSnapshot(data.events, liveStream, busy, {
+          knownFiles: meta?.includedFiles,
+          cwd: effCwd,
+        }),
+        hostId,
+        reviewSessionId,
+      ),
+    [data.events, data.events.length, liveStream, busy, meta?.includedFiles, effCwd, hostId, reviewSessionId, reviewVer],
   );
 
   const threads = useMemo(() => extractFindingThreads(data.events), [data.events, data.events.length]);

@@ -10,7 +10,7 @@ mod worktree;
 mod tests;
 
 pub use emit::Emitter;
-pub use worktree::RenameSessionMetaOpts;
+pub use worktree::{EnterWorktreeOutcome, RenameSessionMetaOpts};
 pub(crate) use deliver::strip_handoff_prefix;
 #[cfg(test)]
 pub(crate) use terminal::{codex_owners, kiro_owned, RunRef};
@@ -219,6 +219,14 @@ impl ProcessRt {
     }
 }
 
+/// Deferred in-place worktree migration requested during an active turn (runs on TurnEnd once settled).
+#[derive(Debug, Clone)]
+struct PendingEnterWorktree {
+    name: Option<String>,
+    branch: Option<String>,
+    base: Option<String>,
+}
+
 /// Turn- and handoff-lifetime runtime state for a session.
 /// Must remain a leaf lock below `info` and never be held together with `proc` or across `info`/`store`/`emit`.
 struct TurnRt {
@@ -247,6 +255,8 @@ struct TurnRt {
     pending_handoff: Option<String>,
     /// Queued automatic account failover `(target_account_id, resets_at, limit)` to run right after TurnEnd
     pending_failover: Option<(String, Option<i64>, Option<String>)>,
+    /// Deferred in-place worktree migration scheduled to run right after TurnEnd once background tasks settle
+    pending_enter_worktree: Option<PendingEnterWorktree>,
     /// Accounts already attempted during the current rate-limit streak (cleared on clean turn completion)
     failover_tried: Vec<String>,
     /// Last task snapshot read from the Qoder account and tool session's own directory
@@ -273,6 +283,7 @@ impl TurnRt {
             limit_probing: false,
             pending_handoff: None,
             pending_failover: None,
+            pending_enter_worktree: None,
             failover_tried: vec![],
             qoder_plan: None,
             next_checkpoint_turn: max_checkpoint_turn,
@@ -295,6 +306,7 @@ impl TurnRt {
             limit_probing,
             pending_handoff,
             pending_failover,
+            pending_enter_worktree,
             failover_tried,
             qoder_plan,
             next_checkpoint_turn,
@@ -311,6 +323,7 @@ impl TurnRt {
         *interrupted = false;
         *qoder_plan = None;
         *pending_failover = None;
+        *pending_enter_worktree = None;
         failover_tried.clear();
         let stale_ref = active_checkpoint.take().map(|c| c.base_ref);
         match kind {
@@ -529,6 +542,8 @@ pub struct Hub {
     pub session_mcp: crate::session_mcp::SessionMcp,
     /// Strictly read-only AI code review MCP gateway (`yi_review`) for review side chats
     pub review_mcp: crate::review_mcp::ReviewMcp,
+    /// Unified host control-plane MCP gateway (`yi_console`)
+    pub console_mcp: crate::console_mcp::ConsoleMcp,
     /// Clients that said who they are (`client.hello`), and the client MCP bridge
     pub clients: crate::clientmcp::Clients,
     /// Each tool's most recently reported model list (persisted, used for new sessions)
@@ -663,6 +678,7 @@ impl Hub {
             memories: crate::memory::Memories::default(),
             session_mcp: crate::session_mcp::SessionMcp::default(),
             review_mcp: crate::review_mcp::ReviewMcp::default(),
+            console_mcp: crate::console_mcp::ConsoleMcp::default(),
             clients: Default::default(),
             tool_models: Mutex::new(
                 std::fs::read(models_path())
@@ -706,6 +722,7 @@ impl Hub {
             memories: crate::memory::Memories::default(),
             session_mcp: crate::session_mcp::SessionMcp::default(),
             review_mcp: crate::review_mcp::ReviewMcp::default(),
+            console_mcp: crate::console_mcp::ConsoleMcp::default(),
             clients: Default::default(),
             tool_models: Mutex::new(HashMap::new()),
             tool_commands: Mutex::new(HashMap::new()),
@@ -805,6 +822,13 @@ impl Hub {
             *rt.queue.lock().unwrap() = queue;
             let id = rt.info.lock().unwrap().id.clone();
             map.insert(id, Arc::new(rt));
+        }
+        if let Ok(pending) = self.store.load_console_pending_confirms() {
+            let valid: Vec<PendingConsoleConfirm> = pending
+                .into_iter()
+                .filter(|p| map.contains_key(&p.session_id))
+                .collect();
+            self.console_mcp.load_pending_confirms(valid);
         }
         drop(map);
         for id in interrupted {
@@ -1637,28 +1661,22 @@ impl Hub {
         let mut memory_prompt = None;
         if structured_ai && settings.memory.enabled {
             let readonly_session = info.bot.is_some();
-            if self
-                .memories
-                .ensure_session(&info.id, Path::new(&info.cwd), readonly_session)
-                .is_ok()
-            {
-                if let Some(config) = self.memories.mcp_config(&info.id) {
-                    servers.push(crate::mcp::memory(config)?);
-                }
-            }
             memory_prompt = self
                 .memories
                 .build_l0_prompt(Path::new(&info.cwd), &settings, readonly_session);
         }
-        if structured_ai && info.bot.is_none() {
-            if self.session_mcp.ensure_session(&info.id).is_ok() {
-                if let Some(config) = self.session_mcp.mcp_config(&info.id) {
-                    servers.push(crate::mcp::session(config)?);
-                }
-            }
-            if info.review.is_some() && self.review_mcp.ensure_session(&info.id).is_ok() {
-                if let Some(config) = self.review_mcp.mcp_config(&info.id) {
-                    servers.push(crate::mcp::review(config)?);
+        // Unified host control-plane MCP (`yi_console`):
+        // - Non-Bot structured sessions always mount `yi_console` (memory + session + review + worktree).
+        // - Bot structured sessions mount `yi_console` only when host memory is enabled (strictly read-only memory.*).
+        if structured_ai && (info.bot.is_none() || settings.memory.enabled) {
+            let readonly_memory = info.bot.is_some();
+            if self
+                .console_mcp
+                .ensure_session(&info.id, Path::new(&info.cwd), readonly_memory)
+                .is_ok()
+            {
+                if let Some(config) = self.console_mcp.mcp_config(&info.id) {
+                    servers.push(crate::mcp::console(config)?);
                 }
             }
         }
@@ -1858,6 +1876,7 @@ impl Hub {
         self.memories.release_proxy(&sid);
         self.session_mcp.release_proxy(&sid);
         self.review_mcp.release_proxy(&sid);
+        self.console_mcp.release_proxy(&sid);
         self.clients.release_proxies(&sid);
         if spec.mode == SessionMode::Terminal && matches!(spec.tool, ToolKind::Codex | ToolKind::Kiro) {
             let mut proc = rt.proc.lock().unwrap();
@@ -1983,6 +2002,7 @@ impl Hub {
                 };
                 let stale_ref = rt.reset_runtime_state(ResetKind::Clear);
                 let _ = self.store.save_queue(id, "[]");
+                self.console_mcp.clear_pending_confirms(id);
                 self.store.delete_events(id)?;
                 self.store.save_session(&info)?;
                 self.broadcast_updated(&info);
@@ -2221,8 +2241,8 @@ impl Hub {
         self.launch(&rt, spec)
     }
 
-    /// The last background task (or adapter wakeup watch) ended: a restart held back for it (permission mode or
-    /// account switch) runs now if the session is idle; a running turn does it at its end (`after_turn`)
+    /// The last background task (or adapter wakeup watch) ended: a deferred worktree migration or restart held back for it
+    /// (permission mode or account switch) runs now if the session is idle; a running turn does it at its end (`after_turn`)
     fn restart_when_settled(self: &Arc<Self>, sid: &str, gen: u64) {
         let Some(rt) = self.alive(sid, gen) else {
             return;
@@ -2233,7 +2253,14 @@ impl Hub {
                 && i.background_tasks.is_empty()
                 && !rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
         };
-        if !settled || !std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
+        if !settled {
+            return;
+        }
+        if let Some(req) = rt.turn.lock().unwrap().pending_enter_worktree.take() {
+            self.run_deferred_enter_worktree(sid, &rt, req, false);
+            return;
+        }
+        if !std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
             return;
         }
         let (hub, sid) = (self.clone(), sid.to_string());
@@ -2367,6 +2394,31 @@ impl Hub {
             })
             .collect();
         Ok(json!(out))
+    }
+
+    /// Search messages across an explicit set of readable `session_ids` (including side chats and review chats).
+    pub fn search_in_sessions(&self, session_ids: &[String], q: &str, limit: usize) -> Result<Vec<Value>> {
+        let hits = self.store.search_in_sessions(session_ids, q, limit)?;
+        let sessions = self.sessions.lock().unwrap();
+        let out: Vec<Value> = hits
+            .into_iter()
+            .filter_map(|(sid, seq, ts, body)| {
+                let rt = sessions.get(&sid)?;
+                let info = rt.info.lock().unwrap();
+                let (kind, text) = match &body {
+                    EventBody::UserMessage { text, .. } => ("user", text.as_str()),
+                    EventBody::AssistantText { text, .. } => ("assistant", text.as_str()),
+                    _ => return None,
+                };
+                Some(json!({
+                    "sessionId": sid, "seq": seq, "ts": ts, "kind": kind,
+                    "title": info.title, "tool": info.tool, "cwd": info.cwd,
+                    "parentId": info.parent_id, "sideChat": info.side_chat,
+                    "snippet": around(text, q, 60),
+                }))
+            })
+            .collect();
+        Ok(out)
     }
 
     pub fn pin(&self, id: &str, pinned: bool) -> Result<()> {
@@ -2764,6 +2816,7 @@ impl Hub {
         self.memories.remove_session(id);
         self.session_mcp.remove_session(id);
         self.review_mcp.remove_session(id);
+        self.console_mcp.remove_session(id);
         let (bot_link, session_cwd, session_wt, browser_meta) = {
             let i = rt.info.lock().unwrap();
             (i.bot.clone(), i.cwd.clone(), i.worktree.clone(), i.browser.clone())
@@ -3178,6 +3231,7 @@ impl Hub {
             self.memories.remove_session(&info.id);
             self.session_mcp.remove_session(&info.id);
             self.review_mcp.remove_session(&info.id);
+            self.console_mcp.remove_session(&info.id);
             self.sessions.lock().unwrap().remove(&info.id);
             {
                 let _persist = rt.persist_lock.lock().unwrap();
@@ -3284,6 +3338,9 @@ impl Hub {
         }
         if p.get("memory").is_none() {
             new.memory = old.memory.clone();
+        }
+        if p.get("consoleMcp").is_none() {
+            new.console_mcp = old.console_mcp.clone();
         }
         if p.get("uiLang").is_none() {
             new.ui_lang = old.ui_lang.clone();

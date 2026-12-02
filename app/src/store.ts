@@ -697,6 +697,22 @@ export function onMemoryChanged(fn: (hostId: string) => void): () => void {
   return () => memoryListeners.delete(fn);
 }
 
+/** Backend review findings or dispositions changed (`review.updated`) */
+const reviewListeners = new Set<(hostId: string, reviewSessionId: string, parentSessionId?: string | null) => void>();
+export function onReviewUpdated(fn: (hostId: string, reviewSessionId: string, parentSessionId?: string | null) => void): () => void {
+  reviewListeners.add(fn);
+  return () => reviewListeners.delete(fn);
+}
+
+/** Pending L2 Confirm `yi_console` action changed (`console.confirmUpdated`) */
+const consoleConfirmListeners = new Set<(hostId: string, p: { confirmId?: string; sessionId?: string; status?: string }) => void>();
+export function onConsoleConfirmUpdated(
+  fn: (hostId: string, p: { confirmId?: string; sessionId?: string; status?: string }) => void,
+): () => void {
+  consoleConfirmListeners.add(fn);
+  return () => consoleConfirmListeners.delete(fn);
+}
+
 export function sessionInfo(hostId: string, sid: string): SessionInfo | undefined {
   return state.sessions[hostId]?.find((s) => s.id === sid);
 }
@@ -1586,6 +1602,14 @@ function onNotification(hostId: string, method: string, p: any) {
       break;
     case 'memory.changed':
       for (const fn of memoryListeners) fn(hostId);
+      break;
+    case 'review.updated':
+      if (p?.sessionId) {
+        for (const fn of reviewListeners) fn(hostId, p.sessionId, p.parentSessionId ?? null);
+      }
+      break;
+    case 'console.confirmUpdated':
+      for (const fn of consoleConfirmListeners) fn(hostId, p ?? {});
       break;
     case 'tools.accountLogin':
       if (p) for (const fn of loginListeners) fn(hostId, p as AccountLoginUpdate);

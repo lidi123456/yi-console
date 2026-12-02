@@ -254,6 +254,13 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
         if has(crate::mcp::REVIEW_SERVER) {
             rules.extend(crate::review_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::REVIEW_SERVER)));
         }
+        if has(crate::mcp::CONSOLE_SERVER) {
+            if spec.read_only_review {
+                rules.push(format!("@{}/yi_guide", crate::mcp::CONSOLE_SERVER));
+            } else {
+                rules.extend(crate::console_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::CONSOLE_SERVER)));
+            }
+        }
         if !rules.is_empty() {
             let rules = rules.join(",");
             if let Some(index) = a.iter().rposition(|arg| arg == "--trust-tools" || arg.starts_with("--trust-tools=")) {
@@ -279,7 +286,10 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
             system_notice: super::acp_system_notice(&spec),
             memory_notice: super::acp_memory_notice(&spec),
             memory_enabled: spec.memory_prompt.is_some()
-            || spec.mcp_servers.iter().any(|server| server["name"] == crate::mcp::MEMORY_SERVER),
+            || spec.mcp_servers.iter().any(|server| {
+                server["name"] == crate::mcp::MEMORY_SERVER
+                    || server["name"] == crate::mcp::CONSOLE_SERVER
+            }),
             read_only_review: spec.read_only_review,
             tool: Some(spec.tool),
             cwd: spec.cwd.clone(),
@@ -901,11 +911,9 @@ fn gateway_tool(name: &str, kind: Option<&str>, title: &str, input: &Value) -> O
         let suffix = format!(" ({server})");
         title.strip_suffix(&suffix).filter(|t| is_known(t)).map(|t| format!("{double_prefix}{t}"))
     };
-    check_server(crate::mcp::BROWSER_SERVER, &|t| crate::browser::tool_names().any(|x| x == t))
-        .or_else(|| check_server(crate::mcp::DESKTOP_SERVER, &|t| t == crate::computer_use::GUIDE_TOOL))
-        .or_else(|| check_server(crate::mcp::MEMORY_SERVER, &|t| crate::memory::tool_names().any(|x| x == t)))
-        .or_else(|| check_server(crate::mcp::SESSION_SERVER, &|t| crate::session_mcp::is_known_tool(t)))
-        .or_else(|| check_server(crate::mcp::REVIEW_SERVER, &|t| crate::review_mcp::tool_names().any(|x| x == t)))
+    crate::mcp::BUILTIN_SERVERS
+        .iter()
+        .find_map(|s| check_server(s.name, &s.is_known_tool))
 }
 
 fn new_or_load(st: &mut State, spec: &StartSpec) -> Value {

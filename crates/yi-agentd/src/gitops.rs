@@ -1966,17 +1966,25 @@ pub fn worktree_remove_in_repo(cwd: &str, path: &str, force: bool, delete_branch
 
 /// Safely remove clean, merged linked worktrees in the repository (skipping current, dirty, or unmerged ones)
 pub fn worktree_prune(cwd: &str, paths: Option<&[String]>, delete_branches: bool) -> Result<Value> {
+    worktree_prune_excluding(cwd, paths, delete_branches, &std::collections::HashSet::new())
+}
+
+/// Safely remove clean, merged linked worktrees while also skipping any paths present in `exclude_keys`
+/// (each entry normalized with [`norm_path_key`] or [`canonical_path_key`], e.g. worktrees still bound to open sessions).
+pub fn worktree_prune_excluding(
+    cwd: &str,
+    paths: Option<&[String]>,
+    delete_branches: bool,
+    exclude_keys: &std::collections::HashSet<String>,
+) -> Result<Value> {
     let listed = worktrees_with(cwd, true)?;
     let filter_keys: Option<std::collections::HashSet<String>> = paths.map(|ps| {
-        ps.iter()
-            .map(|p| {
-                Path::new(p)
-                    .canonicalize()
-                    .ok()
-                    .map(|c| norm_path_key(&c.to_string_lossy()))
-                    .unwrap_or_else(|| norm_path_key(p))
-            })
-            .collect()
+        let mut keys = std::collections::HashSet::new();
+        for p in ps {
+            keys.insert(norm_path_key(p));
+            keys.insert(canonical_path_key(p));
+        }
+        keys
     });
 
     let mut removed: Vec<String> = Vec::new();
@@ -1988,13 +1996,10 @@ pub fn worktree_prune(cwd: &str, paths: Option<&[String]>, delete_branches: bool
                 continue;
             }
             let Some(wt_path) = w["path"].as_str() else { continue };
+            let raw_k = norm_path_key(wt_path);
+            let canon_k = canonical_path_key(wt_path);
             if let Some(ref keys) = filter_keys {
-                let canon_k = Path::new(wt_path)
-                    .canonicalize()
-                    .ok()
-                    .map(|c| norm_path_key(&c.to_string_lossy()));
-                let raw_k = norm_path_key(wt_path);
-                if !keys.contains(&raw_k) && !canon_k.as_ref().is_some_and(|ck| keys.contains(ck)) {
+                if !keys.contains(&raw_k) && !keys.contains(&canon_k) {
                     continue;
                 }
             }
@@ -2005,6 +2010,10 @@ pub fn worktree_prune(cwd: &str, paths: Option<&[String]>, delete_branches: bool
 
             if is_current {
                 skipped.push(json!({ "path": wt_path, "reason": "当前正在浏览此 Worktree" }));
+                continue;
+            }
+            if exclude_keys.contains(&raw_k) || exclude_keys.contains(&canon_k) {
+                skipped.push(json!({ "path": wt_path, "reason": "该 Worktree 仍有打开的会话绑定" }));
                 continue;
             }
             if !prunable && dirty_count > 0 {
@@ -2360,7 +2369,7 @@ pub fn worktree_is_clean_and_merged(wt_cwd: &str, wt: &yi_proto::SessionWorktree
 }
 
 /// Normalize a path for equality checks across platforms (strip \\?\ verbatim prefix, unify separators, fold case on Windows)
-fn norm_path_key(p: &str) -> String {
+pub(crate) fn norm_path_key(p: &str) -> String {
     let s = p.strip_prefix(r"\\?\").unwrap_or(p).replace('\\', "/");
     let s = s.trim_end_matches('/');
     if cfg!(windows) {
@@ -2368,6 +2377,16 @@ fn norm_path_key(p: &str) -> String {
     } else {
         s.to_string()
     }
+}
+
+/// Canonicalize `p` when present on disk, then normalize with [`norm_path_key`] so symlink/case/separator variants match
+pub(crate) fn canonical_path_key(p: &str) -> String {
+    let expanded = crate::paths::expand(p);
+    expanded
+        .canonicalize()
+        .ok()
+        .map(|c| norm_path_key(&c.to_string_lossy()))
+        .unwrap_or_else(|| norm_path_key(&expanded.to_string_lossy()))
 }
 
 /// Convert a git worktree path to a native display path (Windows uses backslashes; strip any \\?\ prefix)

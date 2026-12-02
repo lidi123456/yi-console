@@ -14,7 +14,77 @@ pub struct RenameSessionMetaOpts<'a> {
     pub from_ai: bool,
 }
 
+/// Result of [`Hub::schedule_or_enter_worktree`]: either migrated immediately (when idle) or scheduled for TurnEnd.
+#[derive(Debug, Clone)]
+pub enum EnterWorktreeOutcome {
+    Immediate(SessionInfo),
+    Scheduled,
+}
+
 impl Hub {
+    /// Enter a managed worktree immediately when idle, or defer migration until TurnEnd once background tasks settle.
+    /// Used by `yi_console` MCP `worktree.enter` because AI tool calls execute inside an active `Running` turn.
+    pub fn schedule_or_enter_worktree(
+        self: &Arc<Self>,
+        id: &str,
+        name: Option<&str>,
+        branch: Option<&str>,
+        base: Option<&str>,
+    ) -> Result<EnterWorktreeOutcome> {
+        let rt = self.get(id)?;
+        let cwd = rt.info.lock().unwrap().cwd.clone();
+        if crate::gitops::repo_root(&crate::paths::expand(&cwd)).is_none() {
+            bail!("当前目录不是 Git 仓库");
+        }
+        let should_defer = {
+            let _delivery = rt.delivery_lock.lock().unwrap();
+            if rt.deleted.load(Ordering::Acquire) {
+                bail!("会话已删除");
+            }
+            if rt.clearing.load(Ordering::Acquire) {
+                bail!("会话正在清空，请稍候");
+            }
+            if rt.transitioning.load(Ordering::Acquire) {
+                bail!("会话正在切换模式，请稍候");
+            }
+            if rt.worktree_busy.load(Ordering::Acquire) {
+                bail!("Worktree 切换进行中，请稍候");
+            }
+            let cur = rt.info.lock().unwrap().clone();
+            if cur.parent_id.is_some()
+                || cur.side_chat
+                || cur.review.is_some()
+                || cur.mode != SessionMode::Structured
+                || !cur.tool.has_process()
+                || cur.tool == ToolKind::Shell
+            {
+                bail!("只有顶层 AI 对话会话支持切入独立 Worktree");
+            }
+            if cur.worktree.is_some() {
+                bail!("当前会话已在独立 Worktree 中");
+            }
+            let busy = matches!(cur.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                || !cur.background_tasks.is_empty()
+                || rt.watch_active.load(Ordering::Relaxed);
+            if busy {
+                rt.turn.lock().unwrap().pending_enter_worktree = Some(PendingEnterWorktree {
+                    name: name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                    branch: branch.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                    base: base.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if should_defer {
+            Ok(EnterWorktreeOutcome::Scheduled)
+        } else {
+            self.enter_worktree(id, name, branch, base)
+                .map(EnterWorktreeOutcome::Immediate)
+        }
+    }
+
     /// Migrate a main-directory session in-place into a new managed Git worktree, carrying over recent conversation context
     pub fn enter_worktree(
         self: &Arc<Self>,
@@ -152,13 +222,22 @@ impl Hub {
             }
             self.bump_worktree_sync_gen();
             let has_history = cur.external_id.is_some() || self.store.count_user_messages(id).unwrap_or(0) > 0;
-            if has_history {
+            // Compute handoff digest BEFORE acquiring leaf lock `rt.turn` so `store.conn` is never acquired under `rt.turn`.
+            let handoff = if has_history {
                 let note = format!(
                     "This session moved in place from the main repository ({}) into an isolated Git worktree at {wt_path} on branch {} (based on {base_label}). Perform all further edits and commands inside this worktree directory.",
                     wt_meta.repo_root, wt_meta.branch
                 );
-                let handoff = self.workspace_handoff_digest(id, &note);
-                rt.turn.lock().unwrap().pending_handoff = handoff;
+                self.workspace_handoff_digest(id, &note)
+            } else {
+                None
+            };
+            {
+                let mut turn = rt.turn.lock().unwrap();
+                turn.pending_enter_worktree = None;
+                if handoff.is_some() {
+                    turn.pending_handoff = handoff;
+                }
             }
             {
                 let mut proc = rt.proc.lock().unwrap();

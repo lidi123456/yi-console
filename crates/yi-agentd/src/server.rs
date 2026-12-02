@@ -383,6 +383,14 @@ where
                     (Ok(sid), Ok(ticket)) => hub.review_mcp.proxy_call(&hub, sid, ticket, p["packet"].clone(), peer_pid).await,
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
+            } else if req.method == methods::CONSOLE_MCP && !local {
+                Err(anyhow!("yi_console 代理只接受本机连接"))
+            } else if req.method == methods::CONSOLE_MCP {
+                let p = &req.params;
+                match (s(p, "sessionId"), s(p, "ticket")) {
+                    (Ok(sid), Ok(ticket)) => hub.console_mcp.proxy_call(&hub, sid, ticket, p["packet"].clone(), peer_pid).await,
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
             } else if local
                 && matches!(
                     req.method.as_str(),
@@ -393,10 +401,13 @@ where
                         | methods::MEMORY_RESOLVE_PENDING
                         | methods::MEMORY_IMPORT
                         | methods::MEMORY_REBIND_PROJECT
+                        | methods::CONSOLE_RESOLVE_CONFIRM
+                        | methods::REVIEW_START
+                        | methods::REVIEW_FINDING_RESOLVE
                 )
                 && from_tool(peer_pid)
             {
-                // AI tools and their subprocesses must go through the `yi_memory` MCP gateway, never direct admin RPCs
+                // AI tools and their subprocesses must go through `yi_console` MCP gateway, never direct admin/approval RPCs
                 Err(anyhow!("AI 工具启动的进程不能直接调用 {}", req.method))
             } else if local && grants_session_read(&req.method, &req.params) && from_tool(peer_pid) {
                 // Same rule as the memory admin RPCs: read grants come from user actions in the client, never from a tool
@@ -831,6 +842,85 @@ pub async fn dispatch(
             })
             .await?;
             serde_json::to_value(preview)?
+        }
+        CONSOLE_RESOLVE_CONFIRM => {
+            let confirm_id = s(&p, "confirmId")?.trim().to_string();
+            let approve = p["approve"].as_bool().unwrap_or(false);
+            hub.console_mcp.resolve_confirm(hub, &confirm_id, approve).await?
+        }
+        CONSOLE_PENDING_CONFIRMS => {
+            let sid = p["sessionId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty());
+            serde_json::to_value(hub.console_mcp.list_pending_confirms(sid))?
+        }
+        REVIEW_FINDINGS_GET => {
+            let h = hub.clone();
+            let sid = s(&p, "sessionId")?.trim().to_string();
+            tokio::task::spawn_blocking(move || {
+                crate::review_service::get_review_snapshot(&h, &sid)
+                    .map(|snap| crate::review_service::snapshot_to_json(&snap))
+            })
+            .await??
+        }
+        REVIEW_FINDING_RESOLVE => {
+            let h = hub.clone();
+            let sid = s(&p, "sessionId")?.trim().to_string();
+            let finding_id = s(&p, "findingId")?.trim().to_string();
+            let status = s(&p, "status")?.trim().to_string();
+            let note = p["note"].as_str().unwrap_or("").to_string();
+            let ref_id = p["refId"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                crate::review_service::resolve_finding(
+                    &h,
+                    &sid,
+                    &finding_id,
+                    &status,
+                    &note,
+                    ref_id.as_deref(),
+                    "user",
+                )
+            })
+            .await??
+        }
+        REVIEW_START => {
+            let h = hub.clone();
+            let parent_session_id = s(&p, "parentSessionId")?.trim().to_string();
+            let tool = match p["tool"].as_str().map(str::trim).filter(|x| !x.is_empty()) {
+                Some(t) => Some(ToolKind::parse(t).ok_or_else(|| anyhow!("未知工具：{t}"))?),
+                None => None,
+            };
+            let str_vec = |k: &str| -> Vec<String> {
+                p[k].as_array()
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default()
+            };
+            let input = crate::review_service::StartReviewInput {
+                parent_session_id,
+                scope: p["scope"].as_str().map(str::to_string),
+                uncommitted_filter: p["uncommittedFilter"].as_str().map(str::to_string),
+                base: p["base"].as_str().map(str::to_string),
+                target: p["target"].as_str().map(str::to_string),
+                include_uncommitted: p["includeUncommitted"].as_bool(),
+                commits: str_vec("commits"),
+                range: p["range"].as_str().map(str::to_string),
+                excluded_files: str_vec("excludedFiles"),
+                tool,
+                model: p["model"].as_str().map(str::to_string),
+                effort: p["effort"].as_str().map(str::to_string),
+                account_id: p["accountId"].as_str().map(str::to_string),
+                focus: p["focus"].as_str().map(str::to_string),
+            };
+            let (session, meta) = tokio::task::spawn_blocking(move || {
+                crate::review_service::start_review(&h, input)
+            })
+            .await??;
+            json!({ "session": session, "reviewMeta": meta })
         }
         MEMORY_SCAN_IMPORT => {
             let h = hub.clone();

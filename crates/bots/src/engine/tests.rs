@@ -1176,11 +1176,22 @@ async fn versioned_sops_guides_zero_restart_bot_sync_and_live_task_self_heal() {
     assert!(preview["taskGuides"].as_array().unwrap().iter().any(|g| g["topic"] == "connector"));
     assert!(preview["stats"]["savedPercent"].as_u64().unwrap() > 0);
 
-    // Bot calls bot_guide & sop_get
+    // Bot calls bot_guide (manual + progressive action directory) & bot_call(sop_get)
     let bot_row = engine.store.bot(&bid).unwrap();
     let bg = engine.bot_tool(&bot_row, "bot_guide", json!({"topic": "config"})).await.unwrap();
     assert!(bg["content"].as_str().unwrap().contains("Four-Layer Knowledge Split"));
-    let bs = engine.bot_tool(&bot_row, "sop_get", json!({"id": "s1", "reference": "pr-checklist"})).await.unwrap();
+    let bg_dir = engine.bot_tool(&bot_row, "bot_guide", json!({})).await.unwrap();
+    assert!(bg_dir["content"].as_str().unwrap().contains("spawn_task"));
+    let bg_act = engine.bot_tool(&bot_row, "bot_guide", json!({"action": "spawn_task"})).await.unwrap();
+    assert!(bg_act["inputSchema"]["properties"].get("title").is_some());
+    let bs = engine
+        .bot_tool(
+            &bot_row,
+            "bot_call",
+            json!({"action": "sop_get", "args": {"id": "s1", "reference": "pr-checklist"}}),
+        )
+        .await
+        .unwrap();
     assert_eq!(bs["version"], 2);
     assert!(bs["reference"]["content"].as_str().unwrap().contains("attach logs"));
 
@@ -1199,12 +1210,14 @@ async fn versioned_sops_guides_zero_restart_bot_sync_and_live_task_self_heal() {
     assert!(sends[0].contains("<sop-updated id=\"s1\"") && sends[0].contains("from=\"v1\" to=\"v2\""));
     assert!(!sends[1].contains("<sop-updated"));
 
-    // Task calls sop_get (omitting id defaults to bound SOP) and syncs its sopVersion to 2
-    let ts = engine.task_tool("t-live", "sop_get", json!({})).await.unwrap();
+    // Task calls task_call(sop_get) (omitting id defaults to bound SOP) and syncs its sopVersion to 2
+    let ts = engine.task_tool("t-live", "task_call", json!({"action": "sop_get", "args": {}})).await.unwrap();
     assert_eq!(ts["version"], 2);
     assert!(ts["delivery"].as_str().unwrap().contains("rollback flag"));
     assert_eq!(engine.store.task("t-live").unwrap().spec["sopVersion"], 2);
 
+    let tg_dir = engine.task_tool("t-live", "task_guide", json!({})).await.unwrap();
+    assert!(tg_dir["content"].as_str().unwrap().contains("report"));
     let tg = engine.task_tool("t-live", "task_guide", json!({"topic": "work"})).await.unwrap();
     assert!(tg["content"].as_str().unwrap().contains("Windows UTF-8"));
 
@@ -1376,10 +1389,16 @@ async fn send_to_task_migrates_client_mcp_and_preserves_notified_version_on_send
         let send_idx = log.iter().position(|(m, _)| m == "session.send").expect("session.send should run");
         assert!(set_idx < send_idx);
         let tools = log[set_idx].1["clientMcp"][0]["tools"].as_array().unwrap();
-        assert!(tools.iter().any(|tool| tool["name"] == "sop_get"));
+        assert_eq!(tools.len(), 2);
+        assert!(tools.iter().any(|tool| tool["name"] == "task_guide"));
+        assert!(tools.iter().any(|tool| tool["name"] == "task_call"));
         let snap: serde_json::Value =
-            serde_json::from_str(log[set_idx].1["clientMcp"][0]["offline"]["sop_get"].as_str().unwrap()).unwrap();
+            serde_json::from_str(log[set_idx].1["clientMcp"][0]["offline"]["task_call:sop_get"].as_str().unwrap())
+                .unwrap();
         assert_eq!(snap["version"], 2);
+        let legacy_snap: serde_json::Value =
+            serde_json::from_str(log[set_idx].1["clientMcp"][0]["offline"]["sop_get"].as_str().unwrap()).unwrap();
+        assert_eq!(legacy_snap["version"], 2);
     }
     assert_eq!(engine.store.task("t-old").unwrap().spec["sopNotifiedVersion"], 1);
 

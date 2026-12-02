@@ -35,7 +35,7 @@ function reconcileObjectLevel<T extends Record<string, unknown>>(
   return out as T;
 }
 
-const NESTED_SECTIONS = new Set(['browser', 'statusLine', 'memory']);
+const NESTED_SECTIONS = new Set(['browser', 'statusLine', 'memory', 'consoleMcp']);
 
 export function reconcileDraft(
   cur: DaemonSettings | null,

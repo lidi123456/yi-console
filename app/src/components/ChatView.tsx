@@ -9,7 +9,7 @@ import { parseFindingFollowUp } from '../reviewState';
 import { type ImgCtx } from '../chatImages';
 import { getT, isEn, trErr, useLang } from '../i18n';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type FileDiff, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
+import { TOOL_LABEL, type ConsoleActionEvent, type FileDiff, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
 import { isMobile } from '../util';
 import { writeClipboard } from '../clipboard';
 import {
@@ -81,6 +81,7 @@ type Item =
   | { k: 'handoff'; key: string; ev: HubEvent & { kind: 'handoff' } }
   | { k: 'account_switched'; key: string; ev: HubEvent & { kind: 'account_switched' } }
   | { k: 'memory'; key: string; ev: HubEvent & { kind: 'memory' } }
+  | { k: 'console_action'; key: string; ev: ConsoleActionEvent }
   | {
       k: 'turn';
       key: string;
@@ -147,6 +148,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
   // Gateway actions that started or settled before their tool row arrived (preserving first-seen order within a turn)
   const earlyGateways: PendingGateway[] = [];
   const perms = new Map<string, Item & { k: 'perm' }>();
+  const consoleActions = new Map<string, Item & { k: 'console_action' }>();
   let planIdx = -1;
   const adjustPlanIdx = (removedIdx: number) => {
     if (planIdx > removedIdx) planIdx--;
@@ -314,6 +316,17 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
       case 'memory':
         items.push({ k: 'memory', key, ev: e });
         break;
+      case 'console_action': {
+        const existing = consoleActions.get(e.confirmId);
+        if (existing) {
+          existing.ev = e;
+        } else {
+          const item: Item & { k: 'console_action' } = { k: 'console_action', key, ev: e };
+          consoleActions.set(e.confirmId, item);
+          items.push(item);
+        }
+        break;
+      }
       case 'interrupted':
         compact.close();
         items.push({ k: 'note', key, text: t('turnCutOffByRestart'), tone: 'muted' });
@@ -1315,8 +1328,10 @@ function toolView(it: Item & { k: 'tool' }, cwd?: string) {
     const desktopErr = err || it.desktop.status === 'failed';
     return { shown, kind, arg: it.desktop.message, parsed, err: desktopErr, label: gatewayText(it.desktop).action };
   }
+  const consoleInfo = consoleToolInfo(it);
+  if (consoleInfo) return { shown, kind: consoleInfo.kind, arg: consoleInfo.arg, parsed, err, label: consoleInfo.label };
   const guide = guideToolInfo(it);
-  if (guide) return { shown, kind: 'read' as const, arg: guide.arg, parsed, err, label: guide.label };
+  if (guide) return { shown, kind: guide.kind, arg: guide.arg, parsed, err, label: guide.label };
   // A yi_browser call before its gateway event arrives (Codex shows the row first): label it the same way
   const browserTool = browserToolName(it);
   if (browserTool) return { shown, kind, arg, parsed, err, label: getT('browserUse')('action', { tool: browserTool }) };
@@ -1500,15 +1515,118 @@ function memoryToolArg(it: Item & { k: 'tool' }): string {
   return '';
 }
 
-/** Label and key argument for built-in guide & SOP tools (`browser_guide`, `desktop_guide`, `bot_guide`, `task_guide`, `sop_get`) */
-function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string } | null {
+/** Unified `yi_console` gateway tool rendering (`yi_guide` / `yi_call`) across Claude / Codex / ACP / Kiro / CodeBuddy */
+function consoleToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string; kind: ToolKind } | null {
+  const wrapped = (it.input as { toolName?: unknown } | null)?.toolName;
+  let tool: 'yi_guide' | 'yi_call' | null = null;
+  for (const s of [it.name, typeof wrapped === 'string' ? wrapped : '', it.title]) {
+    const m =
+      /^(?:mcp__yi_console__|yi_console[./]|mcp_yi_console_|@yi_console\/)?(yi_guide|yi_call)$/.exec(s ?? '') ??
+      /^(yi_guide|yi_call) \(yi_console\)$/.exec(s ?? '');
+    if (m) {
+      tool = m[1] as 'yi_guide' | 'yi_call';
+      break;
+    }
+  }
+  if (!tool) return null;
+  const inp = (it.input as Record<string, unknown> | null) ?? {};
+  const inner = (inp.params as Record<string, unknown> | undefined) ?? inp;
+  const str = (o: Record<string, unknown>, k: string) => (typeof o[k] === 'string' ? (o[k] as string).trim() : '');
+  if (tool === 'yi_guide') {
+    const domain = str(inner, 'domain');
+    const action = str(inner, 'action');
+    const target = action.includes('.') ? action : [domain, action].filter(Boolean).join('.');
+    return { label: t('consoleToolGuide'), arg: target, kind: 'read' };
+  }
+  const rawAction = str(inner, 'action');
+  const rawDomain = str(inner, 'domain');
+  let domain = rawDomain;
+  let action = rawAction;
+  const dot = rawAction.indexOf('.');
+  if (dot > 0) {
+    domain = rawAction.slice(0, dot);
+    action = rawAction.slice(dot + 1);
+  }
+  const args =
+    inner.args && typeof inner.args === 'object' && !Array.isArray(inner.args)
+      ? (inner.args as Record<string, unknown>)
+      : inner;
+  const m = getT('memory');
+  if (domain === 'memory') {
+    const labelMap: Record<string, string> = {
+      list: m('toolList'),
+      read: m('toolRead'),
+      search: m('toolSearch'),
+      save: m('toolSave'),
+      delete: m('toolDelete'),
+      move: t('consoleToolMemoryMove'),
+      undo: t('consoleToolMemoryUndo'),
+      scan_import: t('consoleToolMemoryScan'),
+    };
+    const arg =
+      str(args, 'id') ||
+      (Array.isArray(args.items)
+        ? (args.items as unknown[])
+            .map((x) => (x && typeof (x as { id?: unknown }).id === 'string' ? (x as { id: string }).id : ''))
+            .filter(Boolean)
+            .join(', ')
+        : '') ||
+      str(args, 'query') ||
+      str(args, 'undoId') ||
+      str(args, 'scope');
+    const kind: ToolKind = action === 'save' || action === 'delete' || action === 'move' || action === 'undo' ? 'edit' : 'read';
+    return { label: labelMap[action] ?? t('consoleToolCall'), arg, kind };
+  }
+  if (domain === 'session') {
+    let label: string = t('consoleToolSession');
+    if (action === 'read') label = t('sessionToolRead');
+    else if (action === 'list_related') label = t('sessionToolList');
+    else if (action === 'rename') label = t('sessionToolRename');
+    const argParts: string[] = [];
+    if (action === 'rename') {
+      if (str(args, 'title')) argParts.push(str(args, 'title'));
+      if (str(args, 'branch') || str(args, 'branchSlug')) argParts.push(str(args, 'branch') || str(args, 'branchSlug'));
+    } else {
+      if (action && action !== 'read' && action !== 'list_related') argParts.push(action);
+      if (str(args, 'sessionId')) argParts.push(str(args, 'sessionId'));
+      else if (str(args, 'query')) argParts.push(str(args, 'query'));
+      else if (str(args, 'title')) argParts.push(str(args, 'title'));
+      else if (str(args, 'tool')) argParts.push(str(args, 'tool'));
+    }
+    const kind: ToolKind = ['info', 'list_related', 'read', 'checkpoints', 'checkpoint_diff', 'list', 'search', 'history_list'].includes(action)
+      ? 'read'
+      : 'other';
+    return { label, arg: argParts.join(' · '), kind };
+  }
+  if (domain === 'review') {
+    if (action === 'scope') return { label: t('reviewToolScope'), arg: [str(args, 'path'), str(args, 'glob')].filter(Boolean).join(' · '), kind: 'read' };
+    if (action === 'diff') {
+      const single = str(args, 'path');
+      const list = Array.isArray(args.paths) ? (args.paths as unknown[]).filter((x): x is string => typeof x === 'string' && !!x) : [];
+      const files = single ? [single, ...list.filter((p) => p !== single)] : list;
+      const target = files.length === 0 ? t('reviewToolAllChanges') : files.length === 1 ? files[0] : `${files[0]} (+${files.length - 1})`;
+      return { label: t('reviewToolDiff'), arg: target, kind: 'read' };
+    }
+    const parts = [action, str(args, 'reviewSessionId'), str(args, 'findingId'), str(args, 'scope'), str(args, 'status')].filter(Boolean);
+    return { label: t('consoleToolReview'), arg: parts.join(' · '), kind: action === 'list' || action === 'findings' ? 'read' : 'other' };
+  }
+  if (domain === 'worktree') {
+    const parts = [action, str(args, 'branch'), str(args, 'path')].filter(Boolean);
+    return { label: t('consoleToolWorktree'), arg: parts.join(' · '), kind: action === 'list' ? 'read' : 'other' };
+  }
+  const fq = [domain, action].filter(Boolean).join('.');
+  return { label: t('consoleToolCall'), arg: fq, kind: 'other' };
+}
+
+/** Label and key argument for built-in guide, SOP, and 2-tool Bot/Task dispatcher calls */
+function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string; kind: ToolKind } | null {
   const wrapped = (it.input as { toolName?: unknown } | null)?.toolName;
   let tool: string | null = null;
   for (const s of [it.name, typeof wrapped === 'string' ? wrapped : '', it.title]) {
     const m =
-      /^(?:mcp__(?:yi_browser|yi_computer_use|yi_bot|yi_task)__|(?:yi_browser|yi_computer_use|yi_bot|yi_task)[./]|mcp_(?:yi_browser|yi_computer_use|yi_bot|yi_task)_|@(?:yi_browser|yi_computer_use|yi_bot|yi_task)\/)?(browser_guide|desktop_guide|bot_guide|task_guide|sop_get)$/.exec(
+      /^(?:mcp__(?:yi_browser|yi_computer_use|yi_bot|yi_task)__|(?:yi_browser|yi_computer_use|yi_bot|yi_task)[./]|mcp_(?:yi_browser|yi_computer_use|yi_bot|yi_task)_|@(?:yi_browser|yi_computer_use|yi_bot|yi_task)\/)?(browser_guide|desktop_guide|bot_guide|bot_call|task_guide|task_call|sop_get)$/.exec(
         s ?? '',
-      ) ?? /^(browser_guide|desktop_guide|bot_guide|task_guide|sop_get) \((?:yi_browser|yi_computer_use|yi_bot|yi_task)\)$/.exec(s ?? '');
+      ) ?? /^(browser_guide|desktop_guide|bot_guide|bot_call|task_guide|task_call|sop_get) \((?:yi_browser|yi_computer_use|yi_bot|yi_task)\)$/.exec(s ?? '');
     if (m) {
       tool = m[1];
       break;
@@ -1517,20 +1635,33 @@ function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string }
   if (!tool) return null;
   const inp = (it.input as Record<string, unknown> | null) ?? {};
   const inner = (inp.params as Record<string, unknown> | undefined) ?? inp;
-  const topic = typeof inner.topic === 'string' ? inner.topic.trim() : '';
+  const str = (o: Record<string, unknown>, k: string) => (typeof o[k] === 'string' ? (o[k] as string).trim() : '');
+  const topic = str(inner, 'topic');
   switch (tool) {
     case 'browser_guide':
-      return { label: t('guideToolBrowser'), arg: topic || 'overview' };
+      return { label: t('guideToolBrowser'), arg: topic || 'overview', kind: 'read' };
     case 'desktop_guide':
-      return { label: t('guideToolDesktop'), arg: topic || 'overview' };
+      return { label: t('guideToolDesktop'), arg: topic || 'overview', kind: 'read' };
     case 'bot_guide':
-      return { label: t('guideToolBot'), arg: topic };
+      return { label: t('guideToolBot'), arg: str(inner, 'action') || str(inner, 'group') || topic, kind: 'read' };
     case 'task_guide':
-      return { label: t('guideToolTask'), arg: topic };
+      return { label: t('guideToolTask'), arg: str(inner, 'action') || topic, kind: 'read' };
+    case 'bot_call': {
+      const action = str(inner, 'action');
+      const args = inner.args && typeof inner.args === 'object' ? (inner.args as Record<string, unknown>) : inner;
+      const target = str(args, 'task_id') || str(args, 'id') || str(args, 'name') || str(args, 'kind') || str(args, 'channel');
+      return { label: t('botToolCall'), arg: [action, target].filter(Boolean).join(' · '), kind: 'other' };
+    }
+    case 'task_call': {
+      const action = str(inner, 'action');
+      const args = inner.args && typeof inner.args === 'object' ? (inner.args as Record<string, unknown>) : inner;
+      const target = str(args, 'status') || str(args, 'id') || str(args, 'kind');
+      return { label: t('taskToolCall'), arg: [action, target].filter(Boolean).join(' · '), kind: 'other' };
+    }
     case 'sop_get': {
-      const id = typeof inner.id === 'string' ? inner.id.trim() : '';
-      const reference = typeof inner.reference === 'string' ? inner.reference.trim() : '';
-      return { label: t('guideToolSop'), arg: [id, reference].filter(Boolean).join(' · ') };
+      const id = str(inner, 'id');
+      const reference = str(inner, 'reference');
+      return { label: t('guideToolSop'), arg: [id, reference].filter(Boolean).join(' · '), kind: 'read' };
     }
     default:
       return null;
@@ -2560,6 +2691,8 @@ export const ChatView = memo(function ChatView({
               return <AccountSwitchedNote key={it.key} ev={it.ev} />;
             case 'memory':
               return <MemoryEventCard key={it.key} ev={it.ev} hostId={hostId} cwd={info?.cwd} />;
+            case 'console_action':
+              return <ConsoleActionCard key={it.key} ev={it.ev} hostId={hostId} />;
           }
         })}
         {liveThought && !liveText && !tailGroup && <ActGroup key="live-think" items={[]} running end={null} liveThought={liveThought} />}
@@ -2777,6 +2910,89 @@ function MemoryEventCard({ ev, hostId, cwd }: { ev: MemoryEvent; hostId?: string
           />,
           document.body,
         )}
+    </div>
+  );
+}
+
+function ConsoleActionCard({ ev, hostId }: { ev: ConsoleActionEvent; hostId?: string }) {
+  useLang();
+  const [busy, setBusy] = useState(false);
+  const [localStatus, setLocalStatus] = useState<string | null>(null);
+  const [localResult, setLocalResult] = useState<string | null>(null);
+  const [showArgs, setShowArgs] = useState(false);
+
+  const status = ev.status !== 'pending' ? ev.status : (localStatus ?? ev.status);
+  const resultSummary = ev.resultSummary ?? localResult;
+  const isPending = status === 'pending';
+  const fq = `${ev.domain}.${ev.action}`;
+  const hasArgs = ev.args != null && typeof ev.args === 'object' && Object.keys(ev.args as Record<string, unknown>).length > 0;
+
+  const badge =
+    status === 'pending'
+      ? { cls: 'acc-badge acc-badge-warn', text: t('consoleActionPending') }
+      : status === 'approved'
+        ? { cls: 'acc-badge acc-badge-ok', text: t('consoleActionApproved') }
+        : status === 'executed'
+          ? { cls: 'acc-badge acc-badge-ok', text: t('consoleActionExecuted') }
+          : status === 'failed'
+            ? { cls: 'acc-badge acc-badge-err', text: t('consoleActionFailed') }
+            : { cls: 'acc-badge acc-badge-muted', text: t('consoleActionRejected') };
+
+  const resolve = async (approve: boolean) => {
+    if (!hostId) return;
+    setBusy(true);
+    try {
+      const res = await rpc<{ status?: string; resultSummary?: string }>(hostId, 'console.resolveConfirm', {
+        confirmId: ev.confirmId,
+        approve,
+      });
+      setLocalStatus(res?.status ?? (approve ? 'approved' : 'rejected'));
+      if (res?.resultSummary) setLocalResult(res.resultSummary);
+      toast(approve ? t('consoleActionApprovedToast') : t('consoleActionRejectedToast'));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/确认请求不存在或已处理/.test(msg)) {
+        setLocalStatus('rejected');
+        setLocalResult(msg);
+      }
+      errorToast(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className={`mem-timeline-card ${isPending ? 'pending' : ''}`}>
+      <div className="mem-timeline-head">
+        <Icon name="shield" size={14} />
+        <strong className="small">{t('consoleActionTitle')}</strong>
+        <code className="muted small">{fq}</code>
+        <span className={badge.cls}>{badge.text}</span>
+      </div>
+      {ev.summary && <div className="small">{ev.summary}</div>}
+      {resultSummary && <div className="muted small">{trErr(resultSummary)}</div>}
+      {hasArgs && showArgs && (
+        <pre className="mono small" style={{ margin: '2px 0', overflowX: 'auto', maxHeight: 200 }}>
+          {JSON.stringify(ev.args, null, 2)}
+        </pre>
+      )}
+      <div className="mem-timeline-actions">
+        {isPending && hostId && (
+          <>
+            <button type="button" className="btn small primary" disabled={busy} onClick={() => resolve(true)}>
+              {t('consoleActionApprove')}
+            </button>
+            <button type="button" className="btn small" disabled={busy} onClick={() => resolve(false)}>
+              {t('consoleActionReject')}
+            </button>
+          </>
+        )}
+        {hasArgs && (
+          <button type="button" className="btn small ghost" onClick={() => setShowArgs((v) => !v)}>
+            {showArgs ? t('hideDetails') : t('showDetails')}
+          </button>
+        )}
+      </div>
     </div>
   );
 }

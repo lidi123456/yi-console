@@ -13,7 +13,73 @@ pub const BROWSER_SERVER: &str = crate::browser::SERVER;
 pub const MEMORY_SERVER: &str = crate::memory::SERVER;
 pub const SESSION_SERVER: &str = crate::session_mcp::SERVER;
 pub const REVIEW_SERVER: &str = crate::review_mcp::SERVER;
+pub const CONSOLE_SERVER: &str = crate::console_mcp::SERVER;
 const MASK: &str = "********";
+
+/// Metadata for a built-in MCP gateway server reserved by `yi-agentd`.
+/// Shared by config validation (`mcp::validate`, `clientmcp::validate`) and ACP permission matching.
+pub struct BuiltinServer {
+    pub name: &'static str,
+    pub reserved_err: &'static str,
+    pub is_known_tool: fn(&str) -> bool,
+}
+
+fn is_browser_tool(t: &str) -> bool {
+    crate::browser::tool_names().any(|x| x == t)
+}
+fn is_desktop_guide_tool(t: &str) -> bool {
+    t == crate::computer_use::GUIDE_TOOL
+}
+fn is_memory_tool(t: &str) -> bool {
+    crate::memory::tool_names().any(|x| x == t)
+}
+fn is_review_tool(t: &str) -> bool {
+    crate::review_mcp::tool_names().any(|x| x == t)
+}
+
+pub const BUILTIN_SERVERS: &[BuiltinServer] = &[
+    BuiltinServer {
+        name: CONSOLE_SERVER,
+        reserved_err: "MCP 名称 yi_console 为内置系统控制面保留",
+        is_known_tool: crate::console_mcp::is_known_tool,
+    },
+    BuiltinServer {
+        name: BROWSER_SERVER,
+        reserved_err: "MCP 名称 yi_browser 为内置浏览器保留",
+        is_known_tool: is_browser_tool,
+    },
+    BuiltinServer {
+        name: DESKTOP_SERVER,
+        reserved_err: "MCP 名称 yi_computer_use 为内置操作电脑保留",
+        is_known_tool: is_desktop_guide_tool,
+    },
+    BuiltinServer {
+        name: MEMORY_SERVER,
+        reserved_err: "MCP 名称 yi_memory 为内置长期记忆保留",
+        is_known_tool: is_memory_tool,
+    },
+    BuiltinServer {
+        name: SESSION_SERVER,
+        reserved_err: "MCP 名称 yi_session 为内置会话读取保留",
+        is_known_tool: crate::session_mcp::is_known_tool,
+    },
+    BuiltinServer {
+        name: REVIEW_SERVER,
+        reserved_err: "MCP 名称 yi_review 为内置代码审阅保留",
+        is_known_tool: is_review_tool,
+    },
+];
+
+pub fn reserved_server_error(name: &str) -> Option<&'static str> {
+    BUILTIN_SERVERS
+        .iter()
+        .find(|s| s.name == name)
+        .map(|s| s.reserved_err)
+}
+
+pub fn is_builtin_server(name: &str) -> bool {
+    BUILTIN_SERVERS.iter().any(|s| s.name == name)
+}
 
 pub fn supported(tool: ToolKind) -> bool {
     matches!(
@@ -40,20 +106,8 @@ pub fn validate(settings: &DaemonSettings) -> Result<()> {
         {
             bail!("MCP 名称只能包含字母、数字、下划线和短横线，长度为 1–64");
         }
-        if server.name == DESKTOP_SERVER {
-            bail!("MCP 名称 yi_computer_use 为内置操作电脑保留");
-        }
-        if server.name == BROWSER_SERVER {
-            bail!("MCP 名称 yi_browser 为内置浏览器保留");
-        }
-        if server.name == MEMORY_SERVER {
-            bail!("MCP 名称 yi_memory 为内置长期记忆保留");
-        }
-        if server.name == SESSION_SERVER {
-            bail!("MCP 名称 yi_session 为内置会话读取保留");
-        }
-        if server.name == REVIEW_SERVER {
-            bail!("MCP 名称 yi_review 为内置代码审阅保留");
+        if let Some(err) = reserved_server_error(&server.name) {
+            bail!("{err}");
         }
         if !names.insert(&server.name) {
             bail!("MCP 名称重复：{}", server.name);
@@ -147,16 +201,23 @@ pub fn browser(config: Value) -> Result<McpServerConfig> {
     Ok(serde_json::from_value(json!({"name":BROWSER_SERVER,"command":config["command"],"args":config["args"]}))?)
 }
 
+#[allow(dead_code)]
 pub fn memory(config: Value) -> Result<McpServerConfig> {
     Ok(serde_json::from_value(json!({"name":MEMORY_SERVER,"command":config["command"],"args":config["args"]}))?)
 }
 
+#[allow(dead_code)]
 pub fn session(config: Value) -> Result<McpServerConfig> {
     Ok(serde_json::from_value(json!({"name":SESSION_SERVER,"command":config["command"],"args":config["args"]}))?)
 }
 
+#[allow(dead_code)]
 pub fn review(config: Value) -> Result<McpServerConfig> {
     Ok(serde_json::from_value(json!({"name":REVIEW_SERVER,"command":config["command"],"args":config["args"]}))?)
+}
+
+pub fn console(config: Value) -> Result<McpServerConfig> {
+    Ok(serde_json::from_value(json!({"name":CONSOLE_SERVER,"command":config["command"],"args":config["args"]}))?)
 }
 
 pub fn write_ticket_file(path: &Path, ticket: &str) -> Result<()> {

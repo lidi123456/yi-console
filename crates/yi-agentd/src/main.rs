@@ -24,6 +24,7 @@ mod log;
 mod clientmcp;
 mod browser;
 mod computer_use;
+mod console_mcp;
 mod guides;
 mod mcp;
 mod mcp_domain;
@@ -36,6 +37,7 @@ mod proxy;
 mod statusline;
 mod relay;
 mod review_mcp;
+mod review_service;
 mod server;
 mod session_mcp;
 mod settings;
@@ -67,6 +69,7 @@ fn main() {
         "memory-mcp" => memory::proxy_main(&args[1..]),
         "session-mcp" => session_mcp::proxy_main(&args[1..]),
         "review-mcp" => review_mcp::proxy_main(&args[1..]),
+        "console-mcp" => console_mcp::proxy_main(&args[1..]),
         "client-mcp" => clientmcp::proxy_main(&args[1..]),
         "serve" => serve(args.iter().any(|a| a == "-f" || a == "--foreground")),
         "bridge" => bridge(args.iter().any(|a| a == "--local")),

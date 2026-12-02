@@ -77,6 +77,13 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
     if crate::review_mcp::has_in_args(&spec.extra_args) {
         allow_tools(&mut a, "mcp__yi_review__*");
     }
+    if crate::console_mcp::has_in_args(&spec.extra_args) {
+        if spec.read_only_review {
+            allow_tools(&mut a, "mcp__yi_console__yi_guide");
+        } else {
+            allow_tools(&mut a, "mcp__yi_console__*");
+        }
+    }
     if spec.read_only_review {
         for rule in [
             "Read",

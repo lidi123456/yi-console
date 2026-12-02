@@ -1,5 +1,7 @@
 import { useSyncExternalStore } from 'react';
-import type { HubEvent, ReviewSessionMeta, SessionInfo, ToolKind } from './types';
+import { onReviewUpdated } from './store';
+import { rpc } from './transport';
+import type { HubEvent, ReviewFindingsResponse, ReviewSessionMeta, SessionInfo, ToolKind } from './types';
 
 export type ReviewSeverity = 'high' | 'medium' | 'low';
 export type FindingDisposition = 'open' | 'adopted' | 'dismissed';
@@ -88,15 +90,176 @@ function notifyListeners() {
   }
 }
 
+interface BackendReviewOverlay {
+  issues: ReviewIssue[];
+  prose: string;
+  round: number;
+  hasStructured: boolean;
+  source?: 'submitted' | 'parsed' | 'none';
+  snapshotTs?: number;
+  snapshotSeq?: number;
+}
+
+const backendOverlays = new Map<string, BackendReviewOverlay>();
+const syncingReviews = new Map<string, Promise<void>>();
+const pendingResyncs = new Set<string>();
+let reviewBusHooked = false;
+
+function normalizeSeverity(raw: string | undefined): ReviewSeverity {
+  const s = (raw ?? 'medium').toLowerCase();
+  if (s === 'high' || s === 'critical' || s === 'error') return 'high';
+  if (s === 'low' || s === 'nit' || s === 'info') return 'low';
+  return 'medium';
+}
+
 function ensureStorageListener() {
-  if (storageHooked || typeof window === 'undefined') return;
-  storageHooked = true;
-  window.addEventListener('storage', (e) => {
-    const k = e.key;
-    if (!k || k.startsWith(ACTIVE_REVIEW_KEY_PREFIX) || k.startsWith(DISPOSITION_KEY_PREFIX) || k.startsWith(DISMISS_REASONS_KEY_PREFIX)) {
-      notifyListeners();
+  if (typeof window === 'undefined') return;
+  if (!storageHooked) {
+    storageHooked = true;
+    window.addEventListener('storage', (e) => {
+      const k = e.key;
+      if (!k || k.startsWith(ACTIVE_REVIEW_KEY_PREFIX) || k.startsWith(DISPOSITION_KEY_PREFIX) || k.startsWith(DISMISS_REASONS_KEY_PREFIX)) {
+        notifyListeners();
+      }
+    });
+  }
+  if (!reviewBusHooked) {
+    reviewBusHooked = true;
+    onReviewUpdated((hostId, reviewSid) => {
+      syncReviewFromBackend(hostId, reviewSid).catch(() => {});
+    });
+  }
+}
+
+/** Pull persisted findings (`review.submit_findings` + parsed blocks) and dispositions from yi-agentd SQLite. */
+export async function syncReviewFromBackend(hostId: string, reviewSid: string): Promise<void> {
+  if (!hostId || !reviewSid) return;
+  const cacheKey = `${hostId}:${reviewSid}`;
+  const inflight = syncingReviews.get(cacheKey);
+  if (inflight) {
+    // Coalesce concurrent `review.updated` events into a trailing refresh so in-flight responses
+    // never leave stale dispositions or findings after a newer mutation lands.
+    pendingResyncs.add(cacheKey);
+    return inflight;
+  }
+  const task = (async () => {
+    try {
+      const res = await rpc<ReviewFindingsResponse>(hostId, 'review.findings.get', { sessionId: reviewSid });
+      if (!res || typeof res !== 'object') return;
+      const issues: ReviewIssue[] = Array.isArray(res.findings)
+        ? res.findings.map((f) => ({
+            id: f.id,
+            severity: normalizeSeverity(f.severity),
+            title: f.title,
+            file: f.file ?? undefined,
+            rawFile: f.rawFile ?? undefined,
+            line: typeof f.line === 'number' && f.line > 0 ? Math.floor(f.line) : undefined,
+            summary: f.summary ?? '',
+            suggestion: f.suggestion ?? undefined,
+          }))
+        : [];
+      const nextOverlay: BackendReviewOverlay = {
+        issues,
+        prose: res.prose ?? '',
+        round: res.round ?? 0,
+        hasStructured: !!res.hasStructured,
+        source: res.source,
+        snapshotTs: res.snapshotTs,
+        snapshotSeq: res.snapshotSeq,
+      };
+      const prevOverlay = backendOverlays.get(cacheKey);
+      const overlayChanged =
+        !prevOverlay ||
+        prevOverlay.round !== nextOverlay.round ||
+        prevOverlay.hasStructured !== nextOverlay.hasStructured ||
+        prevOverlay.source !== nextOverlay.source ||
+        prevOverlay.snapshotTs !== nextOverlay.snapshotTs ||
+        prevOverlay.snapshotSeq !== nextOverlay.snapshotSeq ||
+        prevOverlay.prose !== nextOverlay.prose ||
+        JSON.stringify(prevOverlay.issues) !== JSON.stringify(nextOverlay.issues);
+      if (overlayChanged) {
+        backendOverlays.set(cacheKey, nextOverlay);
+      }
+
+      let dispChanged = false;
+      if (res.dispositions && typeof res.dispositions === 'object') {
+        // Treat backend `res.dispositions` as the authoritative set so items reset to `open`
+        // (and deleted from SQLite) are cleared from localStorage instead of lingering stale.
+        const prevMap = readDispMap(hostId, reviewSid);
+        const nextMap: StoredDispositions = {};
+        for (const [fid, entry] of Object.entries(res.dispositions)) {
+          if (!entry || typeof entry.status !== 'string') continue;
+          const st = entry.status === 'adopted' || entry.status === 'dismissed' ? entry.status : 'open';
+          if (st !== 'open') {
+            const refId = entry.refId ?? undefined;
+            nextMap[fid] = refId ? { status: st, refId } : { status: st };
+          }
+        }
+        const prevKeys = Object.keys(prevMap);
+        const nextKeys = Object.keys(nextMap);
+        if (prevKeys.length !== nextKeys.length) {
+          dispChanged = true;
+        } else {
+          for (const k of nextKeys) {
+            const a = prevMap[k];
+            const b = nextMap[k];
+            if (!a || a.status !== b.status || a.refId !== b.refId) {
+              dispChanged = true;
+              break;
+            }
+          }
+        }
+        if (dispChanged) {
+          safeWriteStorage(
+            `${DISPOSITION_KEY_PREFIX}${hostId}:${reviewSid}`,
+            nextKeys.length ? JSON.stringify(nextMap) : null,
+          );
+        }
+      }
+      if (overlayChanged || dispChanged) {
+        notifyListeners();
+      }
+    } catch {
+      // Older daemons without `review.findings.get` or temporarily disconnected hosts fall back to local extraction
+    } finally {
+      syncingReviews.delete(cacheKey);
+      if (pendingResyncs.delete(cacheKey)) {
+        void syncReviewFromBackend(hostId, reviewSid);
+      }
     }
-  });
+  })();
+  syncingReviews.set(cacheKey, task);
+  return task;
+}
+
+/** Merge backend SQLite-submitted findings (`review.submit_findings`) with locally extracted timeline findings. */
+export function mergeReviewSnapshot(
+  local: ReviewSnapshot,
+  hostId: string,
+  reviewSid: string | null | undefined,
+): ReviewSnapshot {
+  if (!hostId || !reviewSid) return local;
+  const cached = backendOverlays.get(`${hostId}:${reviewSid}`);
+  if (!cached || !cached.hasStructured) return local;
+  const backendIsAuthoritative =
+    !local.hasStructuredBlock ||
+    cached.round > local.round ||
+    (cached.round === local.round && cached.source === 'submitted') ||
+    (cached.round === local.round &&
+      typeof cached.snapshotSeq === 'number' &&
+      cached.snapshotSeq >= local.messageSeq &&
+      cached.issues.length > local.issues.length);
+  if (backendIsAuthoritative) {
+    return {
+      issues: cached.issues,
+      prose: cached.prose || local.prose,
+      latestText: local.latestText || cached.prose,
+      hasStructuredBlock: true,
+      round: Math.max(cached.round, local.round),
+      messageSeq: Math.max(local.messageSeq, cached.snapshotSeq ?? 0),
+    };
+  }
+  return local;
 }
 
 export function subscribeReviewStore(fn: () => void): () => void {
@@ -203,6 +366,13 @@ export function setFindingDisposition(
     map[findingId] = refId ? { status, refId } : { status };
   }
   writeDispMap(hostId, reviewSid, map);
+  // Best-effort sync to daemon SQLite so AI review tools and other connected devices share the same state
+  rpc(hostId, 'review.finding.resolve', {
+    sessionId: reviewSid,
+    findingId,
+    status,
+    refId: refId ?? undefined,
+  }).catch(() => {});
 }
 
 /** Restore `adopted` -> `open` when a review pill is removed from Composer's ContextRefBar before sending. */
@@ -215,6 +385,11 @@ export function unadoptFindingByRef(hostId: string, ref: { sideSessionId?: strin
     if (map[fid]?.status === 'adopted') {
       delete map[fid];
       writeDispMap(hostId, reviewSid, map);
+      rpc(hostId, 'review.finding.resolve', {
+        sessionId: reviewSid,
+        findingId: fid,
+        status: 'open',
+      }).catch(() => {});
     }
     return;
   }
@@ -228,14 +403,23 @@ export function unadoptFindingByRef(hostId: string, ref: { sideSessionId?: strin
       if (!k || !k.startsWith(prefix)) continue;
       const sid = k.slice(prefix.length);
       const map = readDispMap(hostId, sid);
-      let changed = false;
+      const reverted: string[] = [];
       for (const [f, entry] of Object.entries(map)) {
         if (entry?.status === 'adopted' && entry.refId === ref.id) {
           delete map[f];
-          changed = true;
+          reverted.push(f);
         }
       }
-      if (changed) writeDispMap(hostId, sid, map);
+      if (reverted.length) {
+        writeDispMap(hostId, sid, map);
+        for (const f of reverted) {
+          rpc(hostId, 'review.finding.resolve', {
+            sessionId: sid,
+            findingId: f,
+            status: 'open',
+          }).catch(() => {});
+        }
+      }
     }
   } catch {
     /* ignore */

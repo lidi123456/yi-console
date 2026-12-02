@@ -38,6 +38,11 @@ impl Emitter {
         self.hub.review_mcp.authorizes(&self.sid, name)
     }
 
+    /// A yi_console tool may run without CLI prompts; the gateway enforces 4-tier permissions & confirm cards
+    pub fn console_tool_allowed(&self, name: &str) -> bool {
+        self.hub.console_mcp.authorizes(&self.sid, name)
+    }
+
     /// Build a fresh L0 memory snapshot for this session (used after ACP compaction or load fallback)
     pub fn memory_prompt_snapshot(&self) -> Option<String> {
         let info = self.hub.info(&self.sid).ok()?;
@@ -56,6 +61,7 @@ impl Emitter {
             || self.hub.memories.authorizes(&self.sid, name)
             || self.hub.session_mcp.authorizes(&self.sid, name)
             || self.hub.review_mcp.authorizes(&self.sid, name)
+            || self.hub.console_mcp.authorizes(&self.sid, name)
     }
 
     pub fn event(&self, body: EventBody) {

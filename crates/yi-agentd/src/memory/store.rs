@@ -858,6 +858,20 @@ impl MemoryStore {
     }
 
     pub fn undo(&self, undo_id: &str) -> Result<UndoOutcome> {
+        self.undo_inner(undo_id, None)
+    }
+
+    /// Undo a memory change only when it affects global scope or the caller's `allowed_project_key`.
+    /// Prevents an AI session in one repository from reverting memories belonging to another project.
+    pub fn undo_scoped(&self, undo_id: &str, allowed_project_key: Option<&str>) -> Result<UndoOutcome> {
+        self.undo_inner(undo_id, Some(allowed_project_key))
+    }
+
+    fn undo_inner(
+        &self,
+        undo_id: &str,
+        scope_guard: Option<Option<&str>>,
+    ) -> Result<UndoOutcome> {
         let _g = self.io_lock.lock().unwrap();
         if !valid_simple_token(undo_id) {
             bail!("撤销标识无效");
@@ -867,6 +881,19 @@ impl MemoryStore {
             bail!("没有找到对应的历史记录，可能已经撤销或过期");
         }
         let rec: HistoryRecord = serde_json::from_slice(&std::fs::read(&hpath)?)?;
+        if let Some(allowed_project_key) = scope_guard {
+            if rec.scope == MemoryScope::Project
+                && (allowed_project_key.is_none() || rec.project_key.as_deref() != allowed_project_key)
+            {
+                bail!("不允许撤销其他项目的记忆变更");
+            }
+            if rec.from_scope == Some(MemoryScope::Project)
+                && (allowed_project_key.is_none()
+                    || rec.from_project_key.as_deref() != allowed_project_key)
+            {
+                bail!("不允许撤销其他项目的记忆变更");
+            }
+        }
         let target_path = self.entry_path(rec.scope, rec.project_key.as_deref(), &rec.id)?;
         match rec.kind.as_str() {
             "create" => {
@@ -1247,18 +1274,18 @@ impl MemoryStore {
         );
         if !global_metas.is_empty() || !project_metas.is_empty() {
             out.push_str(
-                "When a topic below is relevant—especially before running build, test, deploy, or server operations—call `memory_read` (from `yi_memory`) first.\n",
+                "When a topic below is relevant—especially before running build, test, deploy, or server operations—call `yi_call({\"action\":\"memory.read\",\"args\":{\"scope\":\"...\",\"id\":\"...\"}})` (from `yi_console`) first.\n",
             );
         }
         if can_write {
             let write_note = if settings.normalized_policy() == "confirm" {
-                "When the user explicitly asks you to remember a durable personal/environment preference or workflow rule, call `memory_save` (saved as a proposal for the user to confirm). "
+                "When the user explicitly asks you to remember a durable personal/environment preference or workflow rule, call `yi_call({\"action\":\"memory.save\",\"args\":{...}})` (saved as a proposal for the user to confirm). "
             } else {
-                "When the user explicitly asks you to remember a durable personal/environment preference or workflow rule, call `memory_save` (check existing topics first and update by id instead of creating duplicates; use scope=\"project\" for repo-specific paths/scripts and scope=\"global\" for host-wide environment/preferences). "
+                "When the user explicitly asks you to remember a durable personal/environment preference or workflow rule, call `yi_call({\"action\":\"memory.save\",\"args\":{...}})` (check existing topics first with `memory.list` and update by id instead of creating duplicates; use scope=\"project\" for repo-specific paths/scripts and scope=\"global\" for host-wide environment/preferences). "
             };
             out.push_str(write_note);
             out.push_str(
-                "Prefer `yi_memory` over tool-specific memory files so memories stay consistent across tools. Never store passwords, API keys, tokens, or private keys.\n",
+                "Prefer `yi_console` (`memory.*`) over tool-specific memory files so memories stay consistent across tools. Never store passwords, API keys, tokens, or private keys.\n",
             );
         }
 
@@ -1355,7 +1382,7 @@ impl MemoryStore {
         push_index(&project_od, MAX_INDEX_PROJECT, &mut project_lines);
 
         if !global_lines.is_empty() || !project_lines.is_empty() {
-            out.push_str("\n## On-demand memories (call `memory_read` with scope + id, or `memory_search`)\n");
+            out.push_str("\n## On-demand memories (call `yi_call` with `memory.read` or `memory.search`)\n");
             if !global_lines.is_empty() {
                 out.push_str("### Global\n");
                 for l in global_lines {
@@ -1376,7 +1403,7 @@ impl MemoryStore {
             }
             if omitted_count > 0 {
                 out.push_str(&format!(
-                    "...and {omitted_count} more memories; use `memory_search` or `memory_list`.\n"
+                    "...and {omitted_count} more memories; use `yi_call` with `memory.search` or `memory.list`.\n"
                 ));
             }
         }
@@ -2330,11 +2357,11 @@ mod tests {
         };
         assert!(store.build_l0_preview(Some(&repo), None, &ro, false).prompt.is_empty());
 
-        // Empty + direct => tiny hint so AI knows memory_save exists
+        // Empty + direct => tiny hint so AI knows memory.save exists
         let def = MemorySettings::default();
         let empty_p = store.build_l0_preview(Some(&repo), None, &def, false);
         assert!(empty_p.prompt.contains("<yi-memory"));
-        assert!(empty_p.prompt.contains("memory_save"));
+        assert!(empty_p.prompt.contains("memory.save"));
 
         // With always + on-demand across global + project
         store
@@ -2683,5 +2710,73 @@ mod tests {
             store.get(MemoryScope::Global, None, None, "c1-moved").unwrap().content,
             "conflict-at-origin"
         );
+    }
+
+    #[test]
+    fn undo_scoped_blocks_cross_project_and_allows_same_project_or_global() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(Some(tmp.path().join("memories")));
+        let proj_a = tmp.path().join("proj-a");
+        let proj_b = tmp.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let key_a = store.resolve_project(&proj_a).unwrap().key;
+        let key_b = store.resolve_project(&proj_b).unwrap().key;
+        assert_ne!(key_a, key_b);
+
+        let saved_b = store
+            .save(SaveInput {
+                scope: MemoryScope::Project,
+                project_key: None,
+                cwd: Some(proj_b.clone()),
+                id: "build-b".into(),
+                prev_id: None,
+                title: Some("Build B".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "secret B".into(),
+            })
+            .unwrap();
+
+        // Different project (and missing project) cannot undo proj-b's change
+        assert!(store.undo_scoped(&saved_b.undo_id, Some(&key_a)).is_err());
+        assert!(store.undo_scoped(&saved_b.undo_id, None).is_err());
+        assert!(store.get(MemoryScope::Project, Some(&key_b), None, "build-b").is_ok());
+
+        // Same project CAN undo proj-b's change
+        let out = store.undo_scoped(&saved_b.undo_id, Some(&key_b)).unwrap();
+        assert_eq!(out.action, "create");
+        assert!(store.get(MemoryScope::Project, Some(&key_b), None, "build-b").is_err());
+
+        // Cross-scope move from proj-b -> global is also guarded against proj-a
+        store
+            .save(SaveInput {
+                scope: MemoryScope::Project,
+                project_key: None,
+                cwd: Some(proj_b.clone()),
+                id: "move-me".into(),
+                prev_id: None,
+                title: Some("Move".into()),
+                description: None,
+                mode: None,
+                tags: None,
+                content: "from-b".into(),
+            })
+            .unwrap();
+        let mv = store
+            .move_entry(
+                MemoryScope::Project,
+                Some(&key_b),
+                "move-me",
+                MemoryScope::Global,
+                None,
+                Some(&proj_b),
+                None,
+            )
+            .unwrap();
+        assert!(store.undo_scoped(&mv.undo_id, Some(&key_a)).is_err());
+        store.undo_scoped(&mv.undo_id, Some(&key_b)).unwrap();
+        assert!(store.get(MemoryScope::Project, Some(&key_b), None, "move-me").is_ok());
     }
 }

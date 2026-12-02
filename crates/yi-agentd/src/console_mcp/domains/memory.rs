@@ -1,0 +1,372 @@
+//! `memory` domain for `yi_console` (host/project personal long-term memory).
+
+use super::{blocking_val, CallCtx};
+use crate::hub::Hub;
+use crate::mcp::{tool_error, tool_ok};
+use crate::mcp_domain::{fq_schema_error, ActionAccess, ActionDef, ActionRoles, DomainEntry};
+use serde_json::{json, Value};
+use std::path::Path;
+use yi_proto::{DaemonSettings, EventBody, MemoryScope};
+
+pub const NAME: &str = "memory";
+pub const SUMMARY: &str = "Personal host/project long-term memories outside git (progressive disclosure, undo, scan import).";
+
+pub const ENTRY: DomainEntry = DomainEntry {
+    name: NAME,
+    summary: SUMMARY,
+    actions: ACTIONS,
+};
+
+pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Value {
+    let hub = ctx.hub;
+    let caller_sid = ctx.caller.id.as_str();
+    let cwd = ctx.cwd;
+    let readonly_memory = ctx.readonly_memory;
+    let settings = ctx.settings;
+    match act.name {
+        "list" => {
+            let (h, p, a) = (hub.clone(), cwd.to_path_buf(), args);
+            blocking_val(move || h.memories.call_list(&p, &a)).await
+        }
+        "read" => {
+            let (h, p, a) = (hub.clone(), cwd.to_path_buf(), args);
+            blocking_val(move || h.memories.call_read(&p, &a)).await
+        }
+        "search" => {
+            let (h, p, a) = (hub.clone(), cwd.to_path_buf(), args);
+            blocking_val(move || h.memories.call_search(&p, &a)).await
+        }
+        "scan_import" => {
+            let (h, p) = (hub.clone(), cwd.to_path_buf());
+            blocking_val(move || call_memory_scan_import(&h, &p)).await
+        }
+        "save" => {
+            let (h, sid, p, s, a) = (
+                hub.clone(),
+                caller_sid.to_string(),
+                cwd.to_path_buf(),
+                settings.clone(),
+                args,
+            );
+            blocking_val(move || h.memories.call_save(&h, &sid, &p, readonly_memory, &s, &a)).await
+        }
+        "delete" => {
+            let (h, sid, p, s, a) = (
+                hub.clone(),
+                caller_sid.to_string(),
+                cwd.to_path_buf(),
+                settings.clone(),
+                args,
+            );
+            blocking_val(move || h.memories.call_delete(&h, &sid, &p, readonly_memory, &s, &a)).await
+        }
+        "move" => {
+            let (h, sid, p, s, a) = (
+                hub.clone(),
+                caller_sid.to_string(),
+                cwd.to_path_buf(),
+                settings.clone(),
+                args,
+            );
+            blocking_val(move || call_memory_move(&h, &sid, &p, readonly_memory, &s, act, &a)).await
+        }
+        "undo" => {
+            let (h, sid, p, s, a) = (
+                hub.clone(),
+                caller_sid.to_string(),
+                cwd.to_path_buf(),
+                settings.clone(),
+                args,
+            );
+            blocking_val(move || call_memory_undo(&h, &sid, &p, readonly_memory, &s, act, &a)).await
+        }
+        _ => tool_error(&format!("未知操作：{NAME}.{}", act.name)),
+    }
+}
+
+fn call_memory_scan_import(hub: &Hub, cwd: &Path) -> Value {
+    let (candidates, project) = hub.memories.store.scan_import(Some(cwd));
+    if candidates.is_empty() {
+        return tool_ok(
+            "No external rule/memory files found to import for this host/project.",
+            json!({"project": project, "candidates": []}),
+        );
+    }
+    let mut text = format!("Found {} importable rule/memory file(s):\n", candidates.len());
+    for c in &candidates {
+        text.push_str(&format!(
+            "- [{}] suggested `{}:{}` ({}) — {}\n  path: {}\n",
+            c.source,
+            c.suggested_scope.as_str(),
+            c.suggested_id,
+            c.title,
+            c.description,
+            c.path
+        ));
+    }
+    tool_ok(&text, json!({"project": project, "candidates": candidates}))
+}
+
+fn call_memory_move(
+    hub: &Hub,
+    sid: &str,
+    cwd: &Path,
+    readonly_memory: bool,
+    settings: &DaemonSettings,
+    act: &ActionDef,
+    args: &Value,
+) -> Value {
+    let policy = match hub.memories.guard_write(hub, sid, readonly_memory, settings) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if policy == "confirm" {
+        return tool_error("当前主机记忆写入策略为 confirm，暂不支持 AI 直接跨作用域移动记忆");
+    }
+    let Some(id) = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return fq_schema_error("memory", act, "Missing required `id`.");
+    };
+    let Ok(from_scope) = serde_json::from_value::<MemoryScope>(args["fromScope"].clone()) else {
+        return fq_schema_error("memory", act, "`fromScope` must be \"global\" or \"project\".");
+    };
+    let Ok(to_scope) = serde_json::from_value::<MemoryScope>(args["toScope"].clone()) else {
+        return fq_schema_error("memory", act, "`toScope` must be \"global\" or \"project\".");
+    };
+    let new_id = args["newId"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let resolved_proj = hub.memories.store.resolve_project(cwd);
+    let from_key = if from_scope == MemoryScope::Project {
+        match resolved_proj.as_ref() {
+            Some(p) => Some(p.key.as_str()),
+            None => return tool_error("当前目录未识别到项目，无法从 project 作用域移动记忆"),
+        }
+    } else {
+        None
+    };
+    let to_key = if to_scope == MemoryScope::Project {
+        match resolved_proj.as_ref() {
+            Some(p) => Some(p.key.as_str()),
+            None => return tool_error("当前目录未识别到项目，无法移动到 project 作用域"),
+        }
+    } else {
+        None
+    };
+    match hub
+        .memories
+        .store
+        .move_entry(from_scope, from_key, id, to_scope, to_key, Some(cwd), new_id)
+    {
+        Ok(out) => {
+            hub.desktop_event(
+                sid,
+                EventBody::Memory {
+                    action: "saved".into(),
+                    scope: out.entry.meta.scope,
+                    project_key: out.entry.meta.project_key.clone(),
+                    project_name: out.project_name.clone(),
+                    id: out.entry.meta.id.clone(),
+                    title: out.entry.meta.title.clone(),
+                    description: out.entry.meta.description.clone(),
+                    mode: out.entry.meta.mode,
+                    undo_id: Some(out.undo_id.clone()),
+                    pending_id: None,
+                },
+            );
+            hub.memory_changed();
+            tool_ok(
+                &format!(
+                    "Moved memory `{}:{}` -> `{}:{}` (undoId: {}).",
+                    from_scope.as_str(),
+                    id,
+                    out.entry.meta.scope.as_str(),
+                    out.entry.meta.id,
+                    out.undo_id
+                ),
+                json!({"entry": out.entry.meta, "undoId": out.undo_id}),
+            )
+        }
+        Err(e) => tool_error(&e.to_string()),
+    }
+}
+
+fn call_memory_undo(
+    hub: &Hub,
+    sid: &str,
+    cwd: &Path,
+    readonly_memory: bool,
+    settings: &DaemonSettings,
+    act: &ActionDef,
+    args: &Value,
+) -> Value {
+    let policy = match hub.memories.guard_write(hub, sid, readonly_memory, settings) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if policy == "confirm" {
+        return tool_error("当前主机记忆写入策略为 confirm，暂不支持 AI 直接撤销记忆");
+    }
+    let Some(undo_id) = args["undoId"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return fq_schema_error("memory", act, "Missing required `undoId`.");
+    };
+    let allowed_project_key = hub.memories.store.resolve_project(cwd).map(|p| p.key);
+    match hub
+        .memories
+        .store
+        .undo_scoped(undo_id, allowed_project_key.as_deref())
+    {
+        Ok(out) => {
+            hub.memory_changed();
+            tool_ok(
+                &format!(
+                    "Undid memory {} for `{}:{}`.",
+                    out.action,
+                    out.scope.as_str(),
+                    out.id
+                ),
+                json!({"ok": true, "action": out.action, "scope": out.scope, "id": out.id}),
+            )
+        }
+        Err(e) => tool_error(&e.to_string()),
+    }
+}
+
+
+pub static ACTIONS: &[ActionDef] = &[
+    ActionDef {
+        name: "list",
+        access: ActionAccess::ReadOnly,
+        roles: ActionRoles::ALL,
+        summary: "List available personal environment memories (titles, descriptions, modes) for this host and current project.",
+        notes: "Optional `scope`: \"all\" (default), \"global\", or \"project\".",
+        input_schema: || json!({
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["all", "global", "project"], "description": "Filter by scope (default: all)"}
+            }
+        }),
+        example: || json!({"scope": "all"}),
+    },
+    ActionDef {
+        name: "read",
+        access: ActionAccess::ReadOnly,
+        roles: ActionRoles::ALL,
+        summary: "Read full Markdown content of one or more personal memories by id.",
+        notes: "Pass `id` (and optional `scope`) or `items: [{scope?, id}]` for batch reads. Project scope overrides global when scope is omitted.",
+        input_schema: || json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Memory id to read"},
+                "scope": {"type": "string", "enum": ["global", "project"]},
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "scope": {"type": "string", "enum": ["global", "project"]},
+                            "id": {"type": "string"}
+                        },
+                        "required": ["id"]
+                    }
+                }
+            }
+        }),
+        example: || json!({"id": "local-build", "scope": "project"}),
+    },
+    ActionDef {
+        name: "search",
+        access: ActionAccess::ReadOnly,
+        roles: ActionRoles::ALL,
+        summary: "Search global and current-project personal memories by keyword.",
+        notes: "Supports Chinese and English keywords; matches id, title, tags, description, and body.",
+        input_schema: || json!({
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query"},
+                "scope": {"type": "string", "enum": ["global", "project"]},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 30}
+            },
+            "required": ["query"]
+        }),
+        example: || json!({"query": "build", "limit": 10}),
+    },
+    ActionDef {
+        name: "scan_import",
+        access: ActionAccess::ReadOnly,
+        roles: ActionRoles::ALL,
+        summary: "Scan external tool rule/memory files (CLAUDE.md, .cursor/rules, GEMINI.md, etc.) available for import.",
+        notes: "Strictly read-only scan; takes no required arguments.",
+        input_schema: || json!({"type": "object", "properties": {}}),
+        example: || json!({}),
+    },
+    ActionDef {
+        name: "save",
+        access: ActionAccess::ScopedWrite,
+        roles: ActionRoles::MAIN_AND_SIDE,
+        summary: "Create or update a personal environment memory outside the git repo.",
+        notes: "Check existing topics first and reuse `id` when updating. Never store passwords, API keys, tokens, or private keys. Respects host writePolicy (`direct` or `confirm`).",
+        input_schema: || json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Short kebab-case ASCII id (1-64 chars)"},
+                "scope": {"type": "string", "enum": ["global", "project"]},
+                "title": {"type": "string"},
+                "description": {"type": "string", "description": "One-line trigger description explaining WHEN to read this memory"},
+                "mode": {"type": "string", "enum": ["on-demand", "always"]},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "content": {"type": "string", "description": "Markdown body"}
+            },
+            "required": ["id", "content"]
+        }),
+        example: || json!({"id": "local-build", "scope": "project", "title": "Local Build", "description": "How to build and test", "content": "Run `cargo test`."}),
+    },
+    ActionDef {
+        name: "delete",
+        access: ActionAccess::ScopedWrite,
+        roles: ActionRoles::MAIN_AND_SIDE,
+        summary: "Delete an obsolete or incorrect personal memory (soft-deleted with undo history).",
+        notes: "Requires explicit `scope` (\"global\" or \"project\") and `id`.",
+        input_schema: || json!({
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "enum": ["global", "project"]},
+                "id": {"type": "string"}
+            },
+            "required": ["scope", "id"]
+        }),
+        example: || json!({"scope": "project", "id": "old-note"}),
+    },
+    ActionDef {
+        name: "move",
+        access: ActionAccess::ScopedWrite,
+        roles: ActionRoles::MAIN_AND_SIDE,
+        summary: "Move a memory between global and project scope (or rename its id) with undo backup.",
+        notes: "Requires `fromScope`, `toScope`, and `id`; optional `newId`.",
+        input_schema: || json!({
+            "type": "object",
+            "properties": {
+                "fromScope": {"type": "string", "enum": ["global", "project"]},
+                "toScope": {"type": "string", "enum": ["global", "project"]},
+                "id": {"type": "string"},
+                "newId": {"type": "string"}
+            },
+            "required": ["fromScope", "toScope", "id"]
+        }),
+        example: || json!({"fromScope": "project", "toScope": "global", "id": "style-pref"}),
+    },
+    ActionDef {
+        name: "undo",
+        access: ActionAccess::ScopedWrite,
+        roles: ActionRoles::MAIN_AND_SIDE,
+        summary: "Undo a recent memory save, delete, or move using its `undoId`.",
+        notes: "Verifies no conflicting external modification happened before restoring.",
+        input_schema: || json!({
+            "type": "object",
+            "properties": {
+                "undoId": {"type": "string", "description": "Undo revision id returned by save/delete/move"}
+            },
+            "required": ["undoId"]
+        }),
+        example: || json!({"undoId": "undo-123"}),
+    },
+];
+
+

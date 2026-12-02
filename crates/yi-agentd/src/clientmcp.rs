@@ -77,10 +77,7 @@ pub fn validate(list: &[ClientMcp], settings: &yi_proto::DaemonSettings) -> Resu
         if !valid_name(&m.name) {
             bail!("MCP 名称只能包含字母、数字、下划线和短横线，长度为 1–64");
         }
-        if m.name == crate::mcp::DESKTOP_SERVER
-            || m.name == crate::mcp::BROWSER_SERVER
-            || m.name == crate::mcp::MEMORY_SERVER
-            || m.name == crate::mcp::SESSION_SERVER
+        if crate::mcp::is_builtin_server(&m.name)
             || settings.mcp_servers.iter().any(|s| s.name == m.name)
         {
             bail!("MCP 名称和这台主机上已有的 MCP 重名：{}", m.name);
@@ -308,22 +305,38 @@ impl Clients {
             "tools/list" => json!({"tools": entry.tools}),
             "tools/call" => {
                 let tool = packet["params"]["name"].as_str().unwrap_or("").to_string();
-                if !entry.tools.iter().any(|t| t["name"] == tool.as_str()) {
+                let has_progressive_call = entry
+                    .tools
+                    .iter()
+                    .any(|t| matches!(t["name"].as_str(), Some("bot_call" | "task_call")));
+                if !entry.tools.iter().any(|t| t["name"] == tool.as_str()) && !has_progressive_call {
                     bail!("未知工具：{tool}");
                 }
+                let arguments = packet["params"]["arguments"].clone();
                 let params = json!({
                     "sessionId": sid,
                     "server": server,
                     "tool": tool,
-                    "arguments": packet["params"]["arguments"].clone(),
+                    "arguments": arguments,
                 });
                 match self.call(&entry.client_id, methods::EV_CLIENT_MCP_CALL, params).await {
                     Ok(v) => call_result(v),
                     Err(Some(e)) => tool_error(&e),
-                    Err(None) => match entry.offline.get(&tool) {
-                        Some(text) => json!({"content": [{"type": "text", "text": text}]}),
-                        None => tool_error("提供这个工具的客户端（桌面 App）不在线，请稍后再试"),
-                    },
+                    Err(None) => {
+                        let action_key = arguments["action"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|a| format!("{tool}:{a}"));
+                        let offline_text = action_key
+                            .as_deref()
+                            .and_then(|k| entry.offline.get(k))
+                            .or_else(|| entry.offline.get(&tool));
+                        match offline_text {
+                            Some(text) => json!({"content": [{"type": "text", "text": text}]}),
+                            None => tool_error("提供这个工具的客户端（桌面 App）不在线，请稍后再试"),
+                        }
+                    }
                 }
             }
             "resources/list" => json!({"resources": []}),

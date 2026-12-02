@@ -501,6 +501,57 @@ pub struct ReviewMeta {
     pub total_files_count: Option<u32>,
 }
 
+/// One structured code review finding (submitted via `yi_console` `review.submit_findings` or parsed from `yi-review-json`)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewFinding {
+    pub id: String,
+    /// high | medium | low
+    pub severity: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+/// Persisted disposition for a review finding (`open` | `adopted` | `dismissed`)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewFindingDisposition {
+    /// open | adopted | dismissed
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_id: Option<String>,
+    /// user | ai
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub updated_by: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Pending high-impact (L2 Confirm) `yi_console` MCP action awaiting user approval
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingConsoleConfirm {
+    pub confirm_id: String,
+    pub session_id: String,
+    pub domain: String,
+    pub action: String,
+    pub summary: String,
+    #[serde(default)]
+    pub args: Value,
+    pub created_at: i64,
+}
+
 /// Managed Git worktree bound to an ordinary session (`~/.yi-console/worktrees/<repo>-<hash>/<name>`)
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -933,6 +984,19 @@ pub enum EventBody {
         /// Pending proposal id (present when host write policy is `confirm`)
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pending_id: Option<String>,
+    },
+    /// High-impact (L2 Confirm) `yi_console` MCP action proposal or execution record
+    ConsoleAction {
+        confirm_id: String,
+        /// "pending" | "approved" | "rejected" | "executed" | "failed"
+        status: String,
+        domain: String,
+        action: String,
+        summary: String,
+        #[serde(default)]
+        args: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_summary: Option<String>,
     },
     ToolCall {
         id: String,
@@ -1445,9 +1509,33 @@ pub struct DaemonSettings {
     /// The AI browser (`yi_browser`)
     #[serde(default, skip_serializing_if = "BrowserSettings::is_default")]
     pub browser: BrowserSettings,
-    /// Host personal long-term memory (`yi_memory`)
+    /// Host personal long-term memory (`yi_memory` / `yi_console` `memory.*`)
     #[serde(default, skip_serializing_if = "MemorySettings::is_default")]
     pub memory: MemorySettings,
+    /// Unified host control-plane MCP (`yi_console`) governance settings
+    #[serde(default, skip_serializing_if = "ConsoleMcpSettings::is_default")]
+    pub console_mcp: ConsoleMcpSettings,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConsoleMcpSettings {
+    /// Auto-approve high-impact (L2 Confirm) `yi_console` actions without showing a confirmation card
+    #[serde(default)]
+    pub auto_approve_high_impact: bool,
+    /// Optional per-domain allowlist (e.g. ["session", "worktree"]) that runs L2 Confirm actions automatically
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub autonomous_domains: Vec<String>,
+}
+
+impl ConsoleMcpSettings {
+    pub fn is_default(&self) -> bool {
+        !self.auto_approve_high_impact && self.autonomous_domains.is_empty()
+    }
+
+    pub fn is_domain_autonomous(&self, domain: &str) -> bool {
+        self.auto_approve_high_impact || self.autonomous_domains.iter().any(|d| d == domain)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -2049,6 +2137,18 @@ pub mod methods {
     pub const SESSION_MCP: &str = "session.mcp";
     /// Private, locally authenticated `yi_review` MCP proxy traffic; remote peers cannot invoke it.
     pub const REVIEW_MCP: &str = "review.mcp";
+    /// Private, locally authenticated unified `yi_console` MCP proxy traffic; remote peers cannot invoke it.
+    pub const CONSOLE_MCP: &str = "console.mcp";
+    /// Resolve a pending L2 Confirm `yi_console` action: `{confirmId, approve}` -> `{ok, status, summary?, result?}`
+    pub const CONSOLE_RESOLVE_CONFIRM: &str = "console.resolveConfirm";
+    /// List pending L2 Confirm `yi_console` actions: `{sessionId?}` -> `[PendingConsoleConfirm]`
+    pub const CONSOLE_PENDING_CONFIRMS: &str = "console.pendingConfirms";
+    /// Fetch backend-persisted review findings, dispositions, and threads: `{sessionId}` -> `{...}`
+    pub const REVIEW_FINDINGS_GET: &str = "review.findings.get";
+    /// Update a review finding's disposition (`open` | `adopted` | `dismissed`): `{sessionId, findingId, status, note?, refId?}` -> `{ok}`
+    pub const REVIEW_FINDING_RESOLVE: &str = "review.finding.resolve";
+    /// Start a cross-tool read-only AI code review side chat from daemon side: `{parentSessionId, scope?, ...}` -> `{session, reviewMeta}`
+    pub const REVIEW_START: &str = "review.start";
 
     // Notifications
     pub const EV_SESSION_EVENT: &str = "session.event";
@@ -2077,6 +2177,10 @@ pub mod methods {
     pub const EV_BROWSER_STATUS: &str = "browser.status";
     /// {}: host personal memories or pending proposals changed
     pub const EV_MEMORY_CHANGED: &str = "memory.changed";
+    /// {sessionId, parentSessionId?}: review findings or dispositions changed
+    pub const EV_REVIEW_UPDATED: &str = "review.updated";
+    /// {sessionId, confirmId, status}: a pending `yi_console` confirmation changed state
+    pub const EV_CONSOLE_CONFIRM_UPDATED: &str = "console.confirmUpdated";
 }
 
 #[cfg(test)]

@@ -1794,7 +1794,7 @@ async fn side_chat_digest_captures_live_deltas_and_budget_prioritizes_first_and_
     assert!(digest.contains("LATEST_ASSISTANT_TOKEN"), "must retain latest assistant reply");
     assert!(digest.contains("STREAMING_NOW: running billing test suite..."), "must include live streaming output");
     assert!(digest.contains("Latest omitted seqs:"), "must report omitted seqs for on-demand recovery");
-    assert!(digest.contains("session_call"), "must guide model to yi_session session_call");
+    assert!(digest.contains("yi_call") && digest.contains("session.read"), "must guide model to yi_console session.read");
 
     // Finalizing stream-1 clears it from live_text_snapshot
     hub.emit("parent", 0, EventBody::AssistantText {
@@ -5218,4 +5218,904 @@ async fn command_flights_dedupes_concurrent_probes_and_allows_retry_on_error() {
     release3.notify_one();
     assert_eq!(follower.await.unwrap(), vec![sample]);
     assert!(flights.map.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn yi_console_unified_gateway_domains_review_and_confirm_flow() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut settings = DaemonSettings::default();
+    settings.memory.enabled = true;
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+    let _rx_main = live(&hub, "main-1", SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get("main-1").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = dir.path().to_string_lossy().to_string();
+        hub.store.save_session(&i).unwrap();
+    }
+    let _rx_other = live(&hub, "other-1", SessionMode::Structured, SessionStatus::Running, 1);
+    let _rx_bot = live(&hub, "bot-1", SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get("bot-1").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.bot = Some(BotLink {
+            bot_id: "b1".into(),
+            bot_name: "Ops".into(),
+            role: "bot".into(),
+            task_id: None,
+            client_id: "c1".into(),
+        });
+        hub.store.save_session(&i).unwrap();
+    }
+    let _rx_rev = live(&hub, "rev-1", SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get("rev-1").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.parent_id = Some("main-1".into());
+        i.side_chat = true;
+        i.cwd = dir.path().to_string_lossy().to_string();
+        i.review = Some(ReviewMeta {
+            scope: "uncommitted".into(),
+            uncommitted_filter: None,
+            base: None,
+            target: None,
+            include_uncommitted: None,
+            merge_base: None,
+            base_rev: None,
+            end_rev: None,
+            commits: vec![],
+            contiguous: None,
+            range_expr: None,
+            scope_label: Some("Uncommitted".into()),
+            included_files: vec!["src/a.rs".into()],
+            excluded_files: vec![],
+            total_files_count: Some(1),
+        });
+        hub.store.save_session(&i).unwrap();
+    }
+
+    let cmcp = crate::console_mcp::ConsoleMcp::new(dir.path().join("tickets"));
+    cmcp.ensure_session("main-1", dir.path(), false).unwrap();
+    cmcp.ensure_session("bot-1", dir.path(), true).unwrap();
+    cmcp.ensure_session("rev-1", dir.path(), false).unwrap();
+    let read_ticket = |sid: &str| -> String {
+        let v: Value = serde_json::from_slice(&std::fs::read(dir.path().join("tickets").join(format!("{sid}.json"))).unwrap()).unwrap();
+        v["ticket"].as_str().unwrap().to_string()
+    };
+    let t_main = read_ticket("main-1");
+    let t_bot = read_ticket("bot-1");
+    let t_rev = read_ticket("rev-1");
+
+    // 1. tools/list exposes strictly 2 tools: yi_guide + yi_call
+    let list = cmcp.mcp(&hub, "main-1", &t_main, json!({"method": "tools/list"})).await.unwrap();
+    let names: Vec<&str> = list["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["yi_guide", "yi_call"]);
+
+    // 2. Bot session sees ONLY read-only memory domain
+    let bot_guide = cmcp.mcp(&hub, "bot-1", &t_bot, json!({"method": "tools/call", "params": {"name": "yi_guide", "arguments": {}}})).await.unwrap();
+    let bot_doms: Vec<&str> = bot_guide["structuredContent"]["domains"].as_array().unwrap().iter().map(|d| d["domain"].as_str().unwrap()).collect();
+    assert_eq!(bot_doms, vec!["memory"]);
+    let bot_mem_actions: Vec<&str> = bot_guide["structuredContent"]["domains"][0]["actions"].as_array().unwrap().iter().map(|a| a["name"].as_str().unwrap()).collect();
+    assert!(!bot_mem_actions.contains(&"save"));
+    let bot_denied = cmcp.mcp(&hub, "bot-1", &t_bot, json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.info"}}})).await.unwrap();
+    assert_eq!(bot_denied["isError"], true);
+
+    // 3. Review side chat submits structured findings; main session reads & resolves them
+    let sub = cmcp.mcp(&hub, "rev-1", &t_rev, json!({
+        "method": "tools/call",
+        "params": {
+            "name": "yi_call",
+            "arguments": {
+                "action": "review.submit_findings",
+                "args": {
+                    "prose": "One bug found.",
+                    "findings": [{"severity": "high", "title": "Leak", "file": "src/a.rs", "line": 12, "summary": "Unclosed handle"}]
+                }
+            }
+        }
+    })).await.unwrap();
+    assert_eq!(sub["isError"], false);
+    assert_eq!(sub["structuredContent"]["count"], 1);
+
+    let findings = cmcp.mcp(&hub, "main-1", &t_main, json!({
+        "method": "tools/call",
+        "params": {"name": "yi_call", "arguments": {"action": "review.findings", "args": {"reviewSessionId": "rev-1"}}}
+    })).await.unwrap();
+    assert_eq!(findings["isError"], false);
+    assert_eq!(findings["structuredContent"]["counts"]["high"], 1);
+    assert_eq!(findings["structuredContent"]["findings"][0]["id"], "ri-0");
+
+    let resolved = cmcp.mcp(&hub, "main-1", &t_main, json!({
+        "method": "tools/call",
+        "params": {"name": "yi_call", "arguments": {"action": "review.resolve", "args": {"reviewSessionId": "rev-1", "findingId": "ri-0", "status": "adopted", "note": "Fixed"}}}
+    })).await.unwrap();
+    assert_eq!(resolved["isError"], false);
+    let after = cmcp.mcp(&hub, "main-1", &t_main, json!({
+        "method": "tools/call",
+        "params": {"name": "yi_call", "arguments": {"action": "review.findings", "args": {"reviewSessionId": "rev-1"}}}
+    })).await.unwrap();
+    assert_eq!(after["structuredContent"]["counts"]["adopted"], 1);
+    assert_eq!(after["structuredContent"]["findings"][0]["status"], "adopted");
+
+    // 4. L2 Confirm action queues confirmation card when not autonomous, then executes on approve
+    let confirm_res = cmcp.mcp(&hub, "main-1", &t_main, json!({
+        "method": "tools/call",
+        "params": {"name": "yi_call", "arguments": {"action": "session.interrupt", "args": {"sessionId": "other-1"}}}
+    })).await.unwrap();
+    assert_eq!(confirm_res["isError"], false);
+    assert_eq!(confirm_res["structuredContent"]["status"], "pending_confirmation");
+    let cid = confirm_res["structuredContent"]["confirmId"].as_str().unwrap().to_string();
+    assert_eq!(cmcp.list_pending_confirms(Some("main-1")).len(), 1);
+
+    let rej = cmcp.resolve_confirm(&hub, &cid, false).await.unwrap();
+    assert_eq!(rej["status"], "rejected");
+    assert!(cmcp.list_pending_confirms(Some("main-1")).is_empty());
+
+    // Re-queue and approve
+    let confirm_res2 = cmcp.mcp(&hub, "main-1", &t_main, json!({
+        "method": "tools/call",
+        "params": {"name": "yi_call", "arguments": {"action": "session.interrupt", "args": {"sessionId": "other-1"}}}
+    })).await.unwrap();
+    let cid2 = confirm_res2["structuredContent"]["confirmId"].as_str().unwrap().to_string();
+    let ok = cmcp.resolve_confirm(&hub, &cid2, true).await.unwrap();
+    assert_eq!(ok["status"], "approved");
+    assert!(ok["resultSummary"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+fn init_test_git_repo(dir: &Path) {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+}
+
+#[tokio::test]
+async fn console_mcp_worktree_enter_defers_while_running_and_prefixes_slug() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let wt_root = dir.path().join("wts");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_git_repo(&repo);
+
+    let mut settings = DaemonSettings::default();
+    settings.worktree_root = Some(wt_root.to_string_lossy().to_string());
+    settings.worktree_branch_prefix = Some("yi".into());
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+    // Use realistic generation >= 1 so retiring the process increments gen and exercises post-migration queue drain
+    let mut rx = live(&hub, "s-wt", SessionMode::Structured, SessionStatus::Running, 1);
+    {
+        let rt = hub.get("s-wt").unwrap();
+        rt.proc.lock().unwrap().generation = 1;
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = repo.to_string_lossy().to_string();
+        hub.store.save_session(&i).unwrap();
+    }
+    let cmcp = crate::console_mcp::ConsoleMcp::new(dir.path().join("tickets"));
+    cmcp.ensure_session("s-wt", &repo, false).unwrap();
+    let ticket: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("tickets").join("s-wt.json")).unwrap(),
+    )
+    .unwrap();
+    let tok = ticket["ticket"].as_str().unwrap().to_string();
+
+    // Calling worktree.enter during an active Running turn must schedule instead of failing,
+    // and branchSlug must receive the configured worktreeBranchPrefix.
+    let res = cmcp
+        .mcp(
+            &hub,
+            "s-wt",
+            &tok,
+            json!({
+                "method": "tools/call",
+                "params": {
+                    "name": "yi_call",
+                    "arguments": {
+                        "action": "worktree.enter",
+                        "args": {"branchSlug": "isolate-refactor"}
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res["isError"], false, "{res}");
+    assert_eq!(res["structuredContent"]["scheduled"], true);
+    assert_eq!(res["structuredContent"]["deferredUntilTurnEnd"], true);
+    assert_eq!(res["structuredContent"]["branch"], "yi/isolate-refactor");
+    assert!(hub.info("s-wt").unwrap().worktree.is_none());
+
+    // Queue a message while pending_enter_worktree is active: must queue instead of steering into old process
+    hub.send("s-wt", "follow-up in new worktree", vec![], true, None).unwrap();
+    assert!(rx.try_recv().is_err(), "queued message must not steer into old process before worktree migration");
+    assert_eq!(hub.info("s-wt").unwrap().queued.len(), 1);
+
+    // While a background task is still running, TurnEnd must hold BOTH migration and queued message dispatch
+    let em = Emitter { hub: hub.clone(), sid: "s-wt".into(), gen: 1 };
+    em.background_tasks(vec![BackgroundTask {
+        id: "bg-1".into(),
+        kind: "local_bash".into(),
+        description: "wait".into(),
+        started_at: 1,
+        output_file: None,
+        unstoppable: true,
+    }]);
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    assert!(hub.info("s-wt").unwrap().worktree.is_none(), "tasks_left must hold migration");
+    assert_eq!(hub.info("s-wt").unwrap().queued.len(), 1, "tasks_left with pending worktree must NOT dispatch queue to old main repo");
+    assert!(rx.try_recv().is_err(), "old adapter must not receive queued prompt before migration");
+
+    // Simulate the real adapter loop exiting upon AdapterCmd::Kill so retire_idle_process finishes promptly,
+    // and fail spec_for deterministically so we can observe post-migration queue dispatch running after gen bump.
+    let adapter_task = tokio::spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            if matches!(cmd, AdapterCmd::Kill) {
+                break;
+            }
+        }
+    });
+    hub.fail_next_spec_for.store(true, Ordering::Release);
+    em.background_tasks(vec![]);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let info = hub.info("s-wt").unwrap();
+        if info.worktree.is_some() && info.queue_paused.as_deref() == Some("error") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for deferred worktree migration + post-migration queue drain: {info:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    adapter_task.await.unwrap();
+
+    let after = hub.info("s-wt").unwrap();
+    let wt = after.worktree.expect("session should have migrated into worktree once settled");
+    assert_eq!(wt.branch, "yi/isolate-refactor");
+    assert_ne!(after.cwd, repo.to_string_lossy().to_string());
+    assert!(
+        hub.get("s-wt").unwrap().proc.lock().unwrap().generation > 1,
+        "process generation should have incremented on retire"
+    );
+}
+
+#[tokio::test]
+async fn console_mcp_review_mixed_multi_round_and_crashed_queued_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _r_main = live(&hub, "main-mix", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _r_rev = live(&hub, "rev-mix", SessionMode::Structured, SessionStatus::Running, 1);
+    {
+        let rt = hub.get("rev-mix").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.parent_id = Some("main-mix".into());
+        i.side_chat = true;
+        i.cwd = dir.path().to_string_lossy().to_string();
+        i.review = Some(ReviewMeta {
+            scope: "uncommitted".into(),
+            uncommitted_filter: None,
+            base: None,
+            target: None,
+            include_uncommitted: None,
+            merge_base: None,
+            base_rev: None,
+            end_rev: None,
+            commits: vec![],
+            contiguous: None,
+            range_expr: None,
+            scope_label: Some("Uncommitted".into()),
+            included_files: vec!["src/a.rs".into()],
+            excluded_files: vec![],
+            total_files_count: Some(1),
+        });
+        hub.store.save_session(&i).unwrap();
+    }
+    let em = Emitter { hub: hub.clone(), sid: "rev-mix".into(), gen: 0 };
+
+    // Round 1: ONLY submit_findings -> round 1, id ri-0
+    em.event(EventBody::UserMessage { text: "round 1".into(), images: vec![], origin: None });
+    let s1 = crate::review_service::submit_findings(
+        &hub,
+        "rev-mix",
+        "r1",
+        &[json!({"severity": "high", "title": "R1 bug", "file": "src/a.rs", "line": 1, "summary": "r1"})],
+    )
+    .unwrap();
+    assert_eq!(s1["round"], 1);
+    assert_eq!(s1["findings"][0]["id"], "ri-0");
+
+    // Round 2: ONLY yi-review-json -> round 2, id ri1-0 (sleep > 15.6ms Windows system clock tick)
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    em.event(EventBody::UserMessage { text: "round 2".into(), images: vec![], origin: None });
+    em.event(EventBody::AssistantText {
+        id: "m2".into(),
+        text: "r2\n```yi-review-json\n[{\"severity\":\"medium\",\"title\":\"R2 bug\",\"file\":\"src/a.rs\",\"line\":2,\"summary\":\"r2\"}]\n```".into(),
+    });
+    let snap2 = crate::review_service::get_review_snapshot(&hub, "rev-mix").unwrap();
+    assert_eq!(snap2.round, 2);
+    assert_eq!(snap2.findings[0].id, "ri1-0");
+
+    // Round 3: ONLY yi-review-json again -> must advance to round 3 / ri2-0 (NOT collide with round 2 / ri1-0)
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    em.event(EventBody::UserMessage { text: "round 3".into(), images: vec![], origin: None });
+    em.event(EventBody::AssistantText {
+        id: "m3".into(),
+        text: "r3\n```yi-review-json\n[{\"severity\":\"low\",\"title\":\"R3 bug\",\"file\":\"src/a.rs\",\"line\":3,\"summary\":\"r3\"}]\n```".into(),
+    });
+    let snap3 = crate::review_service::get_review_snapshot(&hub, "rev-mix").unwrap();
+    assert_eq!(snap3.round, 3);
+    assert_eq!(snap3.findings[0].id, "ri2-0");
+
+    // Round 4: submit_findings after two parsed-only rounds -> must advance to round 4 / ri3-0
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    em.event(EventBody::UserMessage { text: "round 4".into(), images: vec![], origin: None });
+    let s4 = crate::review_service::submit_findings(
+        &hub,
+        "rev-mix",
+        "r4",
+        &[json!({"severity": "high", "title": "R4 bug", "file": "src/a.rs", "line": 4, "summary": "r4"})],
+    )
+    .unwrap();
+    assert_eq!(s4["round"], 4);
+    assert_eq!(s4["findings"][0]["id"], "ri3-0");
+
+    // ri1-5: Crashed session with queued message still in rt.queue must settle immediately instead of timing out
+    let before_seq = hub.info("rev-mix").unwrap().last_seq;
+    // Queue onto a running ACP-like (Cursor) or non-steering session, or push directly to queue while Running then exit
+    {
+        let rt = hub.get("rev-mix").unwrap();
+        rt.queue.lock().unwrap().push_back(Queued {
+            id: "q1".into(),
+            text: "queued follow-up".into(),
+            images: vec![],
+            now: false,
+            origin: None,
+            reads: vec![],
+        });
+        hub.sync_queue(&rt);
+    }
+    em.status(SessionStatus::Exited, None);
+    assert_eq!(hub.info("rev-mix").unwrap().queued.len(), 1);
+    let t0 = std::time::Instant::now();
+    assert!(
+        crate::review_service::wait_until_settled(&hub, "rev-mix", before_seq, 10).await,
+        "crashed/exited session with un-drained queue must settle immediately"
+    );
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn console_mcp_session_create_auto_perm_rank_and_tool_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _r_auto = live(&hub, "m-auto", SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get("m-auto").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = dir.path().to_string_lossy().to_string();
+        i.permission_mode = Some("auto".into());
+        hub.store.save_session(&i).unwrap();
+    }
+    let _r_def = live(&hub, "m-def", SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get("m-def").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = dir.path().to_string_lossy().to_string();
+        i.permission_mode = Some("default".into());
+        hub.store.save_session(&i).unwrap();
+    }
+    let cmcp = crate::console_mcp::ConsoleMcp::new(dir.path().join("tickets"));
+    cmcp.ensure_session("m-auto", dir.path(), false).unwrap();
+    cmcp.ensure_session("m-def", dir.path(), false).unwrap();
+    let tok_of = |sid: &str| -> String {
+        let v: Value = serde_json::from_slice(
+            &std::fs::read(dir.path().join("tickets").join(format!("{sid}.json"))).unwrap(),
+        )
+        .unwrap();
+        v["ticket"].as_str().unwrap().to_string()
+    };
+    let t_auto = tok_of("m-auto");
+    let t_def = tok_of("m-def");
+
+    // Caller in `auto` CAN create Claude with `auto` and Cursor with `acceptEdits`
+    let ok_claude_auto = cmcp
+        .mcp(
+            &hub,
+            "m-auto",
+            &t_auto,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.create", "args": {"tool": "claude", "cwd": dir.path().to_string_lossy(), "permissionMode": "auto"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_claude_auto["isError"], false, "{ok_claude_auto}");
+
+    let ok_cursor_accept = cmcp
+        .mcp(
+            &hub,
+            "m-auto",
+            &t_auto,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.create", "args": {"tool": "cursor", "cwd": dir.path().to_string_lossy(), "permissionMode": "acceptEdits"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_cursor_accept["isError"], false, "{ok_cursor_accept}");
+
+    // Explicitly requesting `auto` for Cursor (which does not support `auto`) must be rejected
+    let bad_cursor_auto = cmcp
+        .mcp(
+            &hub,
+            "m-auto",
+            &t_auto,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.create", "args": {"tool": "cursor", "cwd": dir.path().to_string_lossy(), "permissionMode": "auto"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_cursor_auto["isError"], true, "{bad_cursor_auto}");
+    assert!(bad_cursor_auto["content"][0]["text"].as_str().unwrap().contains("不支持"));
+
+    // Caller in `default` CANNOT escalate to `auto`
+    let esc_auto = cmcp
+        .mcp(
+            &hub,
+            "m-def",
+            &t_def,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.create", "args": {"tool": "claude", "cwd": dir.path().to_string_lossy(), "permissionMode": "auto"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(esc_auto["isError"], true, "{esc_auto}");
+
+    // Omitting `permissionMode` when `auto` caller creates a Cursor session must fall back to `default` (not pass unsupported `auto`)
+    let auto_caller = hub.info("m-auto").unwrap();
+    let resolved_cursor = crate::console_mcp::domains::session::resolve_create_permission_mode(
+        &hub,
+        &auto_caller,
+        ToolKind::Cursor,
+        &json!({"tool": "cursor", "cwd": dir.path().to_string_lossy()}),
+    )
+    .unwrap();
+    assert_eq!(resolved_cursor, "default");
+    let resolved_codex = crate::console_mcp::domains::session::resolve_create_permission_mode(
+        &hub,
+        &auto_caller,
+        ToolKind::Codex,
+        &json!({"tool": "codex", "cwd": dir.path().to_string_lossy()}),
+    )
+    .unwrap();
+    assert_eq!(resolved_codex, "auto");
+    let ok_cursor_inherit = cmcp
+        .mcp(
+            &hub,
+            "m-auto",
+            &t_auto,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.create", "args": {"tool": "cursor", "cwd": dir.path().to_string_lossy()}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_cursor_inherit["isError"], false, "{ok_cursor_inherit}");
+}
+
+#[tokio::test]
+async fn console_mcp_worktree_remove_canonical_guard_and_prune_skips_open_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let wt_root = dir.path().join("wts");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_git_repo(&repo);
+
+    let (wt_free, _) = crate::gitops::worktree_add_session(
+        &wt_root,
+        &repo.to_string_lossy(),
+        "free-wt",
+        Some("yi/free-wt"),
+        None,
+        None,
+        "yi",
+        false,
+    )
+    .unwrap();
+    let (wt_bound, _) = crate::gitops::worktree_add_session(
+        &wt_root,
+        &repo.to_string_lossy(),
+        "bound-wt",
+        Some("yi/bound-wt"),
+        None,
+        None,
+        "yi",
+        false,
+    )
+    .unwrap();
+
+    let mut settings = DaemonSettings::default();
+    settings.worktree_root = Some(wt_root.to_string_lossy().to_string());
+    settings.console_mcp.autonomous_domains = vec!["worktree".into()];
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+    let _r1 = live(&hub, "s-main", SessionMode::Structured, SessionStatus::Idle, 0);
+    {
+        let rt = hub.get("s-main").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = repo.to_string_lossy().to_string();
+        hub.store.save_session(&i).unwrap();
+    }
+    let _r2 = live(&hub, "s-bound", SessionMode::Structured, SessionStatus::Idle, 0);
+    {
+        let rt = hub.get("s-bound").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = wt_bound.clone();
+        hub.store.save_session(&i).unwrap();
+    }
+
+    let cmcp = crate::console_mcp::ConsoleMcp::new(dir.path().join("tickets"));
+    cmcp.ensure_session("s-main", &repo, false).unwrap();
+    let ticket: Value = serde_json::from_slice(
+        &std::fs::read(dir.path().join("tickets").join("s-main.json")).unwrap(),
+    )
+    .unwrap();
+    let tok = ticket["ticket"].as_str().unwrap().to_string();
+
+    // Non-canonical trailing-slash variant must still be blocked by active session binding guard
+    let variant_bound = format!("{}/", wt_bound.replace('\\', "/"));
+    let rm_res = cmcp
+        .mcp(
+            &hub,
+            "s-main",
+            &tok,
+            json!({
+                "method": "tools/call",
+                "params": {
+                    "name": "yi_call",
+                    "arguments": {"action": "worktree.remove", "args": {"path": variant_bound}}
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rm_res["isError"], true, "bound worktree variant must not be removable: {rm_res}");
+
+    // Prune must remove the unbound clean merged worktree and skip the one bound to `s-bound`
+    let prune_res = cmcp
+        .mcp(
+            &hub,
+            "s-main",
+            &tok,
+            json!({
+                "method": "tools/call",
+                "params": {
+                    "name": "yi_call",
+                    "arguments": {"action": "worktree.prune", "args": {}}
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prune_res["isError"], false, "{prune_res}");
+    assert!(!Path::new(&wt_free).exists(), "unbound merged worktree should be pruned");
+    assert!(Path::new(&wt_bound).exists(), "open-session-bound worktree must NEVER be pruned");
+}
+
+#[tokio::test]
+async fn console_mcp_wait_until_settled_and_tail_reply_and_review_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _r_main = live(&hub, "main-r", SessionMode::Structured, SessionStatus::Idle, 0);
+    let _r_rev = live(&hub, "rev-r", SessionMode::Structured, SessionStatus::Starting, 0);
+    {
+        let rt = hub.get("rev-r").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.parent_id = Some("main-r".into());
+        i.side_chat = true;
+        i.cwd = dir.path().to_string_lossy().to_string();
+        i.review = Some(ReviewMeta {
+            scope: "uncommitted".into(),
+            uncommitted_filter: None,
+            base: None,
+            target: None,
+            include_uncommitted: None,
+            merge_base: None,
+            base_rev: None,
+            end_rev: None,
+            commits: vec![],
+            contiguous: None,
+            range_expr: None,
+            scope_label: Some("Uncommitted".into()),
+            included_files: vec!["src/x.rs".into()],
+            excluded_files: vec![],
+            total_files_count: Some(1),
+        });
+        hub.store.save_session(&i).unwrap();
+    }
+    let em = Emitter { hub: hub.clone(), sid: "rev-r".into(), gen: 0 };
+
+    // 1. Premature startup Idle after UserMessage without TurnEnd must NOT settle wait_until_settled
+    em.event(EventBody::UserMessage { text: "review round 1".into(), images: vec![], origin: None });
+    em.status(SessionStatus::Idle, None);
+    let hub_w = hub.clone();
+    let handle = tokio::spawn(async move {
+        crate::review_service::wait_until_settled(&hub_w, "rev-r", 0, 5).await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(!handle.is_finished(), "startup Idle before TurnEnd must not settle wait_until_settled");
+
+    // Emit >200 tool events + final AssistantText + TurnEnd (tests both ri-2 and ri-11)
+    for idx in 0..210 {
+        em.event(EventBody::ToolCall {
+            id: format!("tc-{idx}"),
+            name: "read".into(),
+            title: "read".into(),
+            input: json!({}),
+            diffs: vec![],
+        });
+    }
+    let round1_json = "Summary r1\n\n```yi-review-json\n[\n  {\"severity\":\"high\",\"title\":\"Old bug 1\",\"file\":\"src/x.rs\",\"line\":10,\"summary\":\"s1\"},\n  {\"severity\":\"low\",\"title\":\"Old bug 2\",\"file\":\"src/x.rs\",\"line\":20,\"summary\":\"s2\"}\n]\n```";
+    em.event(EventBody::AssistantText { id: "a1".into(), text: round1_json.into() });
+    em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+
+    assert!(handle.await.unwrap(), "wait_until_settled should succeed after TurnEnd");
+    let latest = crate::console_mcp::domains::latest_assistant_reply_after(&hub, "rev-r", 0).unwrap();
+    assert!(latest.contains("Old bug 2"), "tail lookup must survive >200 tool events");
+
+    // 2. Round 2: new review UserMessage, then submit_findings (0 issues, clean re-review!) followed by same-turn yi-review-json
+    let snap1 = crate::review_service::get_review_snapshot(&hub, "rev-r").unwrap();
+    assert_eq!(snap1.round, 1);
+    assert_eq!(snap1.findings.len(), 2);
+
+    // Ensure timestamp advances strictly past Round 1
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    em.event(EventBody::UserMessage { text: "please re-review".into(), images: vec![], origin: None });
+    let sub2 = crate::review_service::submit_findings(&hub, "rev-r", "All clean now.", &[]).unwrap();
+    assert_eq!(sub2["round"], 2, "submit_findings must share unified round counter with parsed yi-review-json");
+    // Same-turn trailing yi-review-json arriving AFTER submit_findings must NOT override submit_findings
+    let stale_prose = "Prose\n```yi-review-json\n[{\"severity\":\"low\",\"title\":\"Noise\",\"file\":\"src/x.rs\",\"line\":1,\"summary\":\"n\"}]\n```";
+    em.event(EventBody::AssistantText { id: "a2".into(), text: stale_prose.into() });
+    let snap2 = crate::review_service::get_review_snapshot(&hub, "rev-r").unwrap();
+    assert_eq!(snap2.round, 2);
+    assert_eq!(snap2.source, "submitted");
+    assert!(snap2.findings.is_empty(), "same-turn submit_findings must remain authoritative over trailing yi-review-json");
+
+    // Round 3: submit_findings with 1 finding gets ri2-0 (never colliding with ri-0)
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    em.event(EventBody::UserMessage { text: "third pass".into(), images: vec![], origin: None });
+    let sub3 = crate::review_service::submit_findings(
+        &hub,
+        "rev-r",
+        "One new item",
+        &[json!({"severity": "medium", "title": "New", "file": "src/x.rs", "line": 30, "summary": "new"})],
+    )
+    .unwrap();
+    assert_eq!(sub3["round"], 3);
+    assert_eq!(sub3["findings"][0]["id"], "ri2-0");
+
+    // 3. Deleted session returns false immediately from wait_until_settled
+    let t0 = std::time::Instant::now();
+    assert!(!crate::review_service::wait_until_settled(&hub, "nonexistent-session", 0, 10).await);
+    assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn console_mcp_session_search_guards_and_confirm_persistence() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_git_repo(&repo);
+    let repo_str = repo.to_string_lossy().to_string();
+    let base_ref = "refs/yi/checkpoints/m1/t1-base".to_string();
+    let end_ref = "refs/yi/checkpoints/m1/t1-end".to_string();
+    assert!(crate::gitops::capture_checkpoint(&repo_str, &base_ref).unwrap().is_some());
+    std::fs::write(repo.join("README.md"), "hello\ncheckpoint diff line\n").unwrap();
+    assert!(crate::gitops::capture_checkpoint(&repo_str, &end_ref).unwrap().is_some());
+
+    let db_path = dir.path().join("state.db");
+    let mut settings = DaemonSettings::default();
+    settings.memory.enabled = true;
+    settings.memory.write_policy = "confirm".into();
+    let hub = Hub::new(crate::store::Store::open(&db_path).unwrap(), settings);
+
+    let _r_main = live(&hub, "m1", SessionMode::Structured, SessionStatus::Idle, 0);
+    {
+        let rt = hub.get("m1").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = repo_str.clone();
+        i.permission_mode = Some("default".into());
+        i.checkpoints = vec![TurnCheckpoint {
+            turn: 1,
+            user_seq: 1,
+            turn_end_seq: Some(2),
+            base_ref,
+            end_ref: Some(end_ref),
+            files_changed: 1,
+            added: 1,
+            deleted: 0,
+            paths: vec![],
+        }];
+        hub.store.save_session(&i).unwrap();
+    }
+    let _r_side = live(&hub, "side-1", SessionMode::Structured, SessionStatus::Idle, 0);
+    {
+        let rt = hub.get("side-1").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.parent_id = Some("m1".into());
+        i.side_chat = true;
+        i.cwd = repo.to_string_lossy().to_string();
+        hub.store.save_session(&i).unwrap();
+    }
+    let _r_bot = live(&hub, "bot-x", SessionMode::Structured, SessionStatus::Running, 0);
+    {
+        let rt = hub.get("bot-x").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.bot = Some(BotLink {
+            bot_id: "bx".into(),
+            bot_name: "BotX".into(),
+            role: "bot".into(),
+            task_id: None,
+            client_id: "c".into(),
+        });
+        hub.store.save_session(&i).unwrap();
+    }
+    let _r_top = live(&hub, "top-2", SessionMode::Structured, SessionStatus::Running, 0);
+
+    // Emit keyword in side chat AND in 30 unrelated sessions (ri-9 crowding + side-chat inclusion)
+    let em_side = Emitter { hub: hub.clone(), sid: "side-1".into(), gen: 0 };
+    em_side.event(EventBody::AssistantText { id: "s1".into(), text: "found alpha_needle_99 in side chat".into() });
+    for idx in 0..30 {
+        let uid = format!("unrel-{idx}");
+        let _ru = live(&hub, &uid, SessionMode::Structured, SessionStatus::Idle, 0);
+        let em_u = Emitter { hub: hub.clone(), sid: uid, gen: 0 };
+        em_u.event(EventBody::AssistantText { id: format!("u-{idx}"), text: "alpha_needle_99 noise".into() });
+    }
+
+    let cmcp = crate::console_mcp::ConsoleMcp::new(dir.path().join("tickets"));
+    cmcp.ensure_session("m1", &repo, false).unwrap();
+    let tok = {
+        let p = dir.path().join("tickets").join("m1.json");
+        let v: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
+        v["ticket"].as_str().unwrap().to_string()
+    };
+
+    // ri-7: session.checkpoint_diff omits raw `diff` from structuredContent.files while keeping text diff
+    let cp_res = cmcp
+        .mcp(
+            &hub,
+            "m1",
+            &tok,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.checkpoint_diff", "args": {"turn": 1}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cp_res["isError"], false, "{cp_res}");
+    assert!(cp_res["content"][0]["text"].as_str().unwrap().contains("checkpoint diff line"));
+    assert!(
+        cp_res["structuredContent"]["files"][0].get("diff").is_none(),
+        "structuredContent.files must omit raw diff: {}",
+        cp_res["structuredContent"]
+    );
+
+    // ri-9: session.search finds side-1 despite 30 newer unrelated sessions
+    let sres = cmcp
+        .mcp(
+            &hub,
+            "m1",
+            &tok,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.search", "args": {"query": "alpha_needle_99", "limit": 5}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sres["isError"], false, "{sres}");
+    let hits = sres["structuredContent"]["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["sessionId"], "side-1");
+
+    // ri-3: memory.undo blocked when host write_policy == "confirm"
+    let undo_res = cmcp
+        .mcp(
+            &hub,
+            "m1",
+            &tok,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "memory.undo", "args": {"undoId": "u-123"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(undo_res["isError"], true);
+    assert!(undo_res["content"][0]["text"].as_str().unwrap().contains("confirm"));
+
+    // ri-10: session.create blocks privilege escalation (default -> bypass)
+    let esc_res = cmcp
+        .mcp(
+            &hub,
+            "m1",
+            &tok,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.create", "args": {"tool": "claude", "cwd": "/tmp", "permissionMode": "bypass"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(esc_res["isError"], true);
+
+    // ri-10: autonomous session domain blocks silent bypass creation even for a bypass caller
+    {
+        let rt = hub.get("m1").unwrap();
+        rt.info.lock().unwrap().permission_mode = Some("bypass".into());
+        hub.settings.write().unwrap().console_mcp.autonomous_domains = vec!["session".into()];
+    }
+    let auto_bypass = cmcp
+        .mcp(
+            &hub,
+            "m1",
+            &tok,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.create", "args": {"tool": "claude", "cwd": "/tmp", "permissionMode": "bypass"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(auto_bypass["isError"], true);
+    hub.settings.write().unwrap().console_mcp.autonomous_domains.clear();
+
+    // ri-10: summarize_confirm("create") displays permissionMode, worktree, and prompt preview
+    let sum = crate::console_mcp::domains::summarize_confirm(
+        "session",
+        "create",
+        &json!({"tool": "claude", "cwd": "/repo", "permissionMode": "default", "worktree": true, "prompt": "Inspect auth.rs"}),
+    )
+    .unwrap();
+    assert!(sum.contains("perm=default"), "{sum}");
+    assert!(sum.contains("worktree"), "{sum}");
+    assert!(sum.contains("Inspect auth.rs"), "{sum}");
+
+    // ri-10: session.interrupt blocks Bot sessions; session.send blocks side chats
+    let int_bot = cmcp
+        .mcp(
+            &hub,
+            "m1",
+            &tok,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.interrupt", "args": {"sessionId": "bot-x"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(int_bot["isError"], true);
+    let send_side = cmcp
+        .mcp(
+            &hub,
+            "m1",
+            &tok,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.send", "args": {"sessionId": "side-1", "text": "hi"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(send_side["isError"], true);
+
+    // ri-8: L2 pending confirm survives simulated daemon restart via SQLite and returns resultSummary
+    let cfm = cmcp
+        .mcp(
+            &hub,
+            "m1",
+            &tok,
+            json!({"method": "tools/call", "params": {"name": "yi_call", "arguments": {"action": "session.interrupt", "args": {"sessionId": "top-2"}}}}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cfm["isError"], false);
+    let cid = cfm["structuredContent"]["confirmId"].as_str().unwrap().to_string();
+    drop(hub);
+
+    let hub2 = Hub::new(crate::store::Store::open(&db_path).unwrap(), DaemonSettings::default());
+    let restored = hub2.console_mcp.list_pending_confirms(Some("m1"));
+    assert_eq!(restored.len(), 1, "pending confirm must survive daemon restart");
+    assert_eq!(restored[0].confirm_id, cid);
+    let rej = hub2.console_mcp.resolve_confirm(&hub2, &cid, false).await.unwrap();
+    assert_eq!(rej["status"], "rejected");
+    assert_eq!(rej["resultSummary"], "用户已拒绝");
+    assert!(hub2.store.load_console_pending_confirms().unwrap().is_empty());
 }

@@ -211,6 +211,32 @@ fn read_only_review_guard_in_acp_adapter() {
         "options": opts}});
     assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &agy_mem_save_req, &em).unwrap()[0]["result"]["outcome"]["optionId"], "no");
 
+    // Unified yi_console gateway in read-only review mode: allow yi_guide & read-only yi_call actions, deny mutations
+    let yc_guide = json!({"jsonrpc": "2.0", "id": "ycg-1", "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "ycg1", "name": "mcp__yi_console__yi_guide", "title": "yi_guide", "rawInput": {}},
+        "options": opts}});
+    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_guide, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
+
+    let yc_diff = json!({"jsonrpc": "2.0", "id": "ycd-1", "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "ycd1", "name": "tool", "title": "mcp_yi_console_yi_call", "rawInput": {"action": "review.diff", "args": {}}},
+        "options": opts}});
+    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_diff, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
+
+    let yc_submit = json!({"jsonrpc": "2.0", "id": "ycs-1", "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "ycs1", "name": "mcp__yi_console__yi_call", "title": "yi_call", "rawInput": {"action": "review.submit_findings", "args": {"findings": []}}},
+        "options": opts}});
+    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_submit, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
+
+    let yc_write_deny = json!({"jsonrpc": "2.0", "id": "ycw-1", "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "ycw1", "name": "mcp__yi_console__yi_call", "title": "yi_call", "rawInput": {"action": "session.rename", "args": {"title": "hijack"}}},
+        "options": opts}});
+    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_write_deny, &em).unwrap()[0]["result"]["outcome"]["optionId"], "no");
+
+    let yc_wt_deny = json!({"jsonrpc": "2.0", "id": "ycwt-1", "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "ycwt1", "name": "tool", "title": "mcp_yi_console_yi_call", "rawInput": {"action": "worktree.enter", "args": {}}},
+        "options": opts}});
+    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_wt_deny, &em).unwrap()[0]["result"]["outcome"]["optionId"], "no");
+
     // In read-only review mode, even a gateway_tool-recognized non-review tool (e.g. yi_browser) must not auto-allow via gateway_tool fallback
     let browser_dir = tempfile::tempdir().unwrap();
     let chrome_exe = browser_dir.path().join("chrome");

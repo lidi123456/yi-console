@@ -23,7 +23,7 @@
   "cancel": "Cancel",
   "apply": "Apply to host settings",
   "stringMap": "Environment variables and headers must be JSON objects containing only string values.",
-  "invalidName": "Use 1–64 letters, digits, underscores or hyphens. yi_computer_use is reserved for the built-in server.",
+  "invalidName": "Use 1–64 letters, digits, underscores or hyphens. yi_console, yi_computer_use, yi_browser, yi_memory, yi_session and yi_review are reserved for built-in servers.",
   "commandRequired": "Enter a stdio command.",
   "urlRequired": "Enter an http:// or https:// URL.",
   "chooseTool": "Select at least one tool, or select use with all tools.",

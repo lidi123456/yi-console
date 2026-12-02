@@ -23,9 +23,82 @@ fn ids() -> Value {
     json!({"type": "array", "items": {"type": "string"}})
 }
 
+/// Progressive 2-tool MCP surface for Bot sessions (`bot_guide` + `bot_call`).
+/// Full per-action schemas live in `bot_action_schemas()` and are discovered on demand via `bot_guide`.
 pub fn bot_tools() -> Vec<Value> {
     vec![
         tool(
+            "bot_guide",
+            "Inspect available `yi_bot` actions, fetch full JSON schemas for `bot_call`, or read version-matched Bot operational manuals (`topic`: config, connector_build, onboarding, review, connector:<id>, all). Omit all params for a compact grouped action directory.",
+            json!({
+                "action": {"type": "string", "description": "Optional action name (e.g. \"spawn_task\", \"update_config\") to inspect its full args schema, or \"all\" within a `group`"},
+                "group": {"type": "string", "enum": ["tasks", "events", "memory", "config", "connectors", "all"], "description": "Optional action group filter"},
+                "topic": {"type": "string", "description": "Optional operational manual topic: config, connector_build, onboarding, review, connector:<id>, or all"}
+            }),
+            &[],
+        ),
+        tool(
+            "bot_call",
+            "Execute a `yi_bot` action (e.g. `spawn_task`, `send_task`, `reply`, `close_task`, `sop_get`, `update_config`). Call `bot_guide` if unsure of parameters.",
+            json!({
+                "action": {"type": "string", "description": "Action name to execute"},
+                "args": {"type": "object", "description": "Arguments object matching the action's inputSchema (omit or {} when no parameters are needed)"}
+            }),
+            &["action"],
+        ),
+    ]
+}
+
+pub const BOT_GROUPS: &[&str] = &["tasks", "events", "memory", "connectors", "config"];
+
+/// Declarative entry for one concrete `yi_bot` action (single source of truth for schema, group, guide & unwrap).
+pub struct BotActionDef {
+    pub name: &'static str,
+    pub group: &'static str,
+    pub schema: Value,
+}
+
+/// Declarative entry for one concrete `yi_task` action (single source of truth for schema, offline replay, guide & unwrap).
+pub struct TaskActionDef {
+    pub name: &'static str,
+    pub offline_replay: bool,
+    pub schema: Value,
+}
+
+fn bot_action(
+    group: &'static str,
+    name: &'static str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+) -> BotActionDef {
+    BotActionDef {
+        name,
+        group,
+        schema: tool(name, description, properties, required),
+    }
+}
+
+fn task_action(
+    name: &'static str,
+    offline_replay: bool,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+) -> TaskActionDef {
+    TaskActionDef {
+        name,
+        offline_replay,
+        schema: tool(name, description, properties, required),
+    }
+}
+
+/// Single declarative registry of all `yi_bot` actions (schema + group co-located).
+pub fn bot_action_defs() -> Vec<BotActionDef> {
+    vec![
+        // tasks
+        bot_action(
+            "tasks",
             "spawn_task",
             "Start a task session for events. The original events are attached automatically; do not restate them.",
             json!({
@@ -47,14 +120,16 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &["title"],
         ),
-        tool(
+        bot_action(
+            "tasks",
             "attach",
             "Hand an event to a task that is already working on its conversation.",
             json!({"event_id": {"type": "string"}, "task_id": {"type": "string"}}),
             &["event_id", "task_id"],
         ),
-        tool("ignore", "Drop events that need no action.", json!({"event_ids": ids(), "reason": {"type": "string"}}), &["event_ids", "reason"]),
-        tool(
+        bot_action("events", "ignore", "Drop events that need no action.", json!({"event_ids": ids(), "reason": {"type": "string"}}), &["event_ids", "reason"]),
+        bot_action(
+            "tasks",
             "send_task",
             "Pass extra information to a running task, send review feedback to a `reviewing` or `ready` task, or pass mode=\"worktree\" to upgrade a read-only `repo` task in place to its own git worktree and branch after the owner confirms the plan. Grants no new permissions.",
             json!({
@@ -64,7 +139,8 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &["task_id", "text"],
         ),
-        tool(
+        bot_action(
+            "tasks",
             "accept_ready",
             "Approve a task in `reviewing` state after verifying its report against its SOP delivery criteria: promotes it to `ready` for the owner to inspect and optionally notifies them.",
             json!({
@@ -74,15 +150,17 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &["task_id"],
         ),
-        tool("task_status", "State, last report and session of one task.", json!({"task_id": {"type": "string"}}), &["task_id"]),
-        tool(
+        bot_action("tasks", "task_status", "State, last report and session of one task.", json!({"task_id": {"type": "string"}}), &["task_id"]),
+        bot_action(
+            "tasks",
             "list_tasks",
             "This Bot's tasks, newest first.",
             json!({"active_only": {"type": "boolean", "description": "Only open tasks: queued / working / needsYou / reviewing / ready (default true)"}}),
             &[],
         ),
-        tool("stop_task", "Stop a task.", json!({"task_id": {"type": "string"}, "reason": {"type": "string"}}), &["task_id"]),
-        tool(
+        bot_action("tasks", "stop_task", "Stop a task.", json!({"task_id": {"type": "string"}, "reason": {"type": "string"}}), &["task_id"]),
+        bot_action(
+            "tasks",
             "close_task",
             "Close a task whose turn has ended (working, blocked, reviewing or ready; not running) when its outcome is settled: after relaying a ready/reviewing result that needs no review by the owner, or after a waiting report that already holds the result.",
             json!({
@@ -92,27 +170,33 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &["task_id", "result", "summary"],
         ),
-        tool(
+        // events
+        bot_action(
+            "events",
             "reply",
             "Answer in an event's conversation, through the connector it came from.",
             json!({"event_id": {"type": "string"}, "text": {"type": "string"}}),
             &["event_id", "text"],
         ),
-        tool(
+        bot_action(
+            "events",
             "notify_human",
             "Ask the owner for something only they can do. Shows up as pending in the app and goes to the notify channels.",
             json!({"text": {"type": "string"}, "task_id": {"type": "string"}, "urgency": {"type": "string", "enum": ["low", "normal", "high"]}}),
             &["text"],
         ),
-        tool("read_event", "Full text of an event.", json!({"event_id": {"type": "string"}}), &["event_id"]),
-        tool(
+        bot_action("events", "read_event", "Full text of an event.", json!({"event_id": {"type": "string"}}), &["event_id"]),
+        bot_action(
+            "events",
             "read_thread",
             "Earlier messages of an event's conversation, from the plugin, page by page.",
             json!({"event_id": {"type": "string"}, "cursor": {"type": "string"}}),
             &["event_id"],
         ),
-        tool("connector_tools", "Tools offered by the connector instances this Bot uses.", json!({}), &[]),
-        tool(
+        // connectors
+        bot_action("connectors", "connector_tools", "Tools offered by the connector instances this Bot uses.", json!({}), &[]),
+        bot_action(
+            "connectors",
             "connector_call",
             "Run a connector tool listed by connector_tools.",
             json!({
@@ -123,7 +207,8 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &["instance", "name"],
         ),
-        tool(
+        bot_action(
+            "events",
             "routine_done",
             "Close a routine run: result nothing (nothing worth reporting), done (with a one or two sentence summary) or failed (with why).",
             json!({
@@ -133,9 +218,11 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &["run_id", "result"],
         ),
-        tool("notes_read", "Your durable notes.", json!({}), &[]),
-        tool("notes_write", "Replace your durable notes (keep them short).", json!({"text": {"type": "string"}}), &["text"]),
-        tool(
+        // memory & SOPs
+        bot_action("memory", "notes_read", "Your durable notes.", json!({}), &[]),
+        bot_action("memory", "notes_write", "Replace your durable notes (keep them short).", json!({"text": {"type": "string"}}), &["text"]),
+        bot_action(
+            "memory",
             "memory_list",
             "List your durable memories (global preferences/facts and repository-specific pitfalls). Call before memory_save to avoid duplicates.",
             json!({
@@ -143,7 +230,8 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &[],
         ),
-        tool(
+        bot_action(
+            "memory",
             "memory_save",
             "Save or update one concise durable memory (max 300 chars). Global memories require an owner or approval-review turn; task reports may only save repository-scoped pitfalls for that task's workspace; external event turns cannot write memories.",
             json!({
@@ -153,14 +241,17 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &["content"],
         ),
-        tool(
+        bot_action(
+            "memory",
             "memory_delete",
             "Delete an outdated or wrong memory by id.",
             json!({"id": {"type": "string"}}),
             &["id"],
         ),
-        tool("get_config", "Your current configuration: name, workspaces, tools, triggers, notify, accept, allow list, budget, routines, sops, prompt.", json!({}), &[]),
-        tool(
+        // config & setup
+        bot_action("config", "get_config", "Your current configuration: name, workspaces, tools, triggers, notify, accept, allow list, budget, routines, sops, prompt.", json!({}), &[]),
+        bot_action(
+            "config",
             "update_config",
             "Change your configuration when the owner asks for it in this session. `changes` is a JSON merge patch over \
              get_config: objects merge, anything else (arrays included) replaces, so pass arrays in full. Instruction \
@@ -173,17 +264,19 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &["changes", "reason"],
         ),
-        tool("list_hosts", "Hosts of the owner's desktop app: id, name, connected, home directory.", json!({}), &[]),
-        tool("list_tools", "AI tools installed on a host (only those that can run a Bot or a task).", json!({"host": {"type": "string"}}), &["host"]),
-        tool(
+        bot_action("config", "list_hosts", "Hosts of the owner's desktop app: id, name, connected, home directory.", json!({}), &[]),
+        bot_action("config", "list_tools", "AI tools installed on a host (only those that can run a Bot or a task).", json!({"host": {"type": "string"}}), &["host"]),
+        bot_action(
+            "config",
             "list_models",
             "Models a tool offers on a host.",
             json!({"host": {"type": "string"}, "tool": {"type": "string"}}),
             &["host", "tool"],
         ),
-        tool("list_connectors", "Installed plugins: capabilities, permissions and the JSON schema of their configuration.", json!({}), &[]),
-        tool("list_instances", "Configured connector instances. Secret values show as ********.", json!({}), &[]),
-        tool(
+        bot_action("config", "list_connectors", "Installed plugins: capabilities, permissions and the JSON schema of their configuration.", json!({}), &[]),
+        bot_action("config", "list_instances", "Configured connector instances. Secret values show as ********.", json!({}), &[]),
+        bot_action(
+            "config",
             "request_secret",
             "Ask the owner to enter or replace secrets (tokens, keys) of a connector instance you use, e.g. when its token \
              was refused. They get a card in this session; the value goes straight into the configuration and you never see it.",
@@ -194,7 +287,8 @@ pub fn bot_tools() -> Vec<Value> {
             }),
             &["instance_id", "reason"],
         ),
-        tool(
+        bot_action(
+            "config",
             "propose_connector",
             "Submit a connector a task built, after you checked it, for the owner to review and install: a .yiconnector file or a \
              folder with connector.json and the component, on the task's host (relative paths start at the task's directory). \
@@ -202,15 +296,8 @@ pub fn bot_tools() -> Vec<Value> {
             json!({"task_id": {"type": "string"}, "path": {"type": "string"}}),
             &["task_id", "path"],
         ),
-        tool(
-            "bot_guide",
-            "Read version-matched Bot operational manuals on demand: config (editing settings, 4-layer split, SOPs, secrets), connector_build (commissioning kind=\"connector\"), onboarding (setting up a new Bot), review (SOP pre-review, waiting reports, repo->worktree upgrades), connector:<id> (connector prompt notes), or all.",
-            json!({
-                "topic": {"type": "string", "description": "One of: config, connector_build, onboarding, review, connector:<id>, all"}
-            }),
-            &["topic"],
-        ),
-        tool(
+        bot_action(
+            "memory",
             "sop_get",
             "Read the latest versioned Standard Operating Procedures (SOPs) or a specific on-demand reference page. Omit `id` to list all SOPs with versions and reference slugs; pass `id` (and optional `reference`) for full procedure and delivery criteria.",
             json!({
@@ -222,13 +309,45 @@ pub fn bot_tools() -> Vec<Value> {
     ]
 }
 
+/// Complete catalog of concrete `yi_bot` action schemas (derived from `bot_action_defs()`).
+pub fn bot_action_schemas() -> Vec<Value> {
+    bot_action_defs().into_iter().map(|d| d.schema).collect()
+}
+
 /// Bot tools that only look things up for a configuration change
 pub const SETUP_TOOLS: [&str; 5] = ["list_hosts", "list_tools", "list_models", "list_connectors", "list_instances"];
 
+/// Progressive 2-tool MCP surface for Task sessions (`task_guide` + `task_call`).
+/// Full per-action schemas live in `task_action_defs()` and are discovered on demand via `task_guide`.
 pub fn task_tools() -> Vec<Value> {
     vec![
         tool(
+            "task_guide",
+            "Inspect available `yi_task` actions and args schemas (`action`), or read version-matched task manuals (`topic`: work, connector, desktop, all). Omit params to list all task actions and manual topics.",
+            json!({
+                "action": {"type": "string", "description": "Optional action name (`report`, `ack`, `handback`, `read_event`, `read_thread`, `connector_kit`, `sop_get`, or `all`) to inspect full inputSchema"},
+                "topic": {"type": "string", "enum": ["work", "connector", "desktop", "all"], "description": "Optional manual topic to read"}
+            }),
+            &[],
+        ),
+        tool(
+            "task_call",
+            "Execute a `yi_task` action (`report`, `ack`, `handback`, `read_event`, `read_thread`, `connector_kit`, `sop_get`). Call `task_guide` if unsure of parameters.",
+            json!({
+                "action": {"type": "string", "description": "Action name to execute"},
+                "args": {"type": "object", "description": "Arguments object matching the action's inputSchema (omit or {} when no parameters are needed)"}
+            }),
+            &["action"],
+        ),
+    ]
+}
+
+/// Single declarative registry of all `yi_task` actions (schema + offline replay flag co-located).
+pub fn task_action_defs() -> Vec<TaskActionDef> {
+    vec![
+        task_action(
             "report",
+            true,
             "Tell the Bot where the task is.",
             json!({
                 "state": {"type": "string", "enum": ["progress", "ready", "blocked", "failed", "dropped"]},
@@ -241,34 +360,39 @@ pub fn task_tools() -> Vec<Value> {
             }),
             &["state", "summary"],
         ),
-        tool(
+        task_action(
             "ack",
+            true,
             "Confirm once before starting: the object and the expected result, in one sentence.",
             json!({"text": {"type": "string"}, "event_id": {"type": "string"}}),
             &["text"],
         ),
-        tool(
+        task_action(
             "handback",
+            true,
             "A follow-up asks for something outside this task: give it back to the Bot.",
             json!({"event_id": {"type": "string"}, "reason": {"type": "string"}}),
             &["reason"],
         ),
-        tool("read_event", "Full text of an event.", json!({"event_id": {"type": "string"}}), &["event_id"]),
-        tool(
+        task_action("read_event", false, "Full text of an event.", json!({"event_id": {"type": "string"}}), &["event_id"]),
+        task_action(
             "read_thread",
+            false,
             "Earlier messages of an event's conversation, page by page.",
             json!({"event_id": {"type": "string"}, "cursor": {"type": "string"}}),
             &["event_id"],
         ),
-        tool(
+        task_action(
             "connector_kit",
+            false,
             "Build a Yi Console connector (a task spawned with kind connector): write the connector SDK, the WIT interface, an \
              example connector and the author guide into a folder, as a cargo workspace to build the connector in.",
             json!({"dir": {"type": "string", "description": format!("Target folder, absolute or relative to this task's directory (default: {DEFAULT_CONNECTOR_KIT_DIR})")}}),
             &[],
         ),
-        tool(
+        task_action(
             "sop_get",
+            false,
             "Read the latest version of this task's bound SOP and its on-demand reference pages. Call this when starting a long SOP, when entering a reference stage, or after receiving `<sop-updated>`.",
             json!({
                 "id": {"type": "string", "description": "Optional confirmation of this task's bound SOP id; defaults to the bound SOP"},
@@ -276,15 +400,209 @@ pub fn task_tools() -> Vec<Value> {
             }),
             &[],
         ),
-        tool(
-            "task_guide",
-            "Read version-matched task manuals on demand: work (Windows UTF-8, toolchain approval, mode rules), connector (WASM wasm32-wasip2 connector guide), desktop (yi_computer_use guardrails), or all.",
-            json!({
-                "topic": {"type": "string", "enum": ["work", "connector", "desktop", "all"], "description": "Guide topic to read"}
-            }),
-            &["topic"],
-        ),
     ]
+}
+
+/// Complete catalog of concrete `yi_task` action schemas (derived from `task_action_defs()`).
+pub fn task_action_schemas() -> Vec<Value> {
+    task_action_defs().into_iter().map(|d| d.schema).collect()
+}
+
+pub fn bot_action_group(name: &str) -> &'static str {
+    bot_action_defs()
+        .into_iter()
+        .find(|d| d.name == name)
+        .map(|d| d.group)
+        .unwrap_or("config")
+}
+
+pub fn render_bot_action_guide(
+    action: Option<&str>,
+    group: Option<&str>,
+    manual_topics: &[String],
+) -> anyhow::Result<Value> {
+    let defs = bot_action_defs();
+    let act = action.map(str::trim).filter(|s| !s.is_empty());
+    let grp = group.map(str::trim).filter(|s| !s.is_empty());
+
+    if let Some(a) = act {
+        if a != "all" {
+            let Some(found) = defs.iter().find(|d| d.name == a) else {
+                let avail: Vec<&str> = defs.iter().map(|d| d.name).collect();
+                anyhow::bail!("Unknown yi_bot action `{a}`. Available actions: {}", avail.join(", "));
+            };
+            let schema_str = serde_json::to_string_pretty(&found.schema["inputSchema"]).unwrap_or_default();
+            let desc = found.schema["description"].as_str().unwrap_or("");
+            let text = format!(
+                "yi_bot action `{a}` (group={})\n{desc}\n\nargs schema:\n{schema_str}\n\nCall `bot_call` with `{{\"action\":\"{a}\",\"args\":{{...}}}}`.",
+                found.group
+            );
+            return Ok(json!({
+                "action": a,
+                "group": found.group,
+                "description": desc,
+                "inputSchema": found.schema["inputSchema"],
+                "content": text,
+            }));
+        }
+    }
+
+    if let Some(g) = grp.filter(|g| *g != "all") {
+        if !BOT_GROUPS.contains(&g) {
+            anyhow::bail!("Unknown group `{g}`; valid groups: {}, all", BOT_GROUPS.join(", "));
+        }
+        let matching: Vec<&Value> = defs
+            .iter()
+            .filter(|d| d.group == g)
+            .map(|d| &d.schema)
+            .collect();
+        let include_schema = act == Some("all");
+        let mut text = format!("yi_bot group `{g}` — available actions:\n");
+        for t in &matching {
+            let n = t["name"].as_str().unwrap_or("");
+            let d = t["description"].as_str().unwrap_or("");
+            if include_schema {
+                text.push_str(&format!(
+                    "\n## `{n}`\n{d}\nSchema: {}\n",
+                    serde_json::to_string(&t["inputSchema"]).unwrap_or_default()
+                ));
+            } else {
+                text.push_str(&format!("- `{n}`: {d}\n"));
+            }
+        }
+        text.push_str("\nCall `bot_guide({\"action\":\"<name>\"})` for full args schema, or `bot_call({\"action\":\"<name>\",\"args\":{...}})` to execute.");
+        return Ok(json!({
+            "group": g,
+            "actions": matching,
+            "content": text,
+        }));
+    }
+
+    let mut text = String::from("`yi_bot` — grouped actions (call via `bot_call({\"action\":\"<name>\",\"args\":{...}})`):\n");
+    for &g in BOT_GROUPS {
+        let names: Vec<&str> = defs
+            .iter()
+            .filter(|d| d.group == g)
+            .map(|d| d.name)
+            .collect();
+        text.push_str(&format!("- `{g}`: {}\n", names.join(", ")));
+    }
+    if !manual_topics.is_empty() {
+        text.push_str(&format!(
+            "\nOperational manuals (`bot_guide({{\"topic\":\"<topic>\"}})`): {}\n",
+            manual_topics.join(", ")
+        ));
+    }
+    text.push_str("\nCall `bot_guide({\"group\":\"<group>\"})` or `bot_guide({\"action\":\"<name>\"})` for schemas.");
+    Ok(json!({
+        "groups": BOT_GROUPS,
+        "manualTopics": manual_topics,
+        "content": text,
+    }))
+}
+
+pub fn render_task_action_guide(action: Option<&str>) -> anyhow::Result<Value> {
+    let schemas = task_action_schemas();
+    let act = action.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(a) = act {
+        if a == "all" {
+            let mut text = String::from("`yi_task` — all action schemas:\n");
+            for t in &schemas {
+                let n = t["name"].as_str().unwrap_or("");
+                let d = t["description"].as_str().unwrap_or("");
+                text.push_str(&format!(
+                    "\n## `{n}`\n{d}\nSchema: {}\n",
+                    serde_json::to_string(&t["inputSchema"]).unwrap_or_default()
+                ));
+            }
+            return Ok(json!({"actions": schemas, "content": text}));
+        }
+        let Some(found) = schemas.iter().find(|t| t["name"].as_str() == Some(a)) else {
+            let avail: Vec<&str> = schemas.iter().filter_map(|t| t["name"].as_str()).collect();
+            anyhow::bail!("Unknown yi_task action `{a}`. Available actions: {}", avail.join(", "));
+        };
+        let schema_str = serde_json::to_string_pretty(&found["inputSchema"]).unwrap_or_default();
+        let desc = found["description"].as_str().unwrap_or("");
+        let text = format!(
+            "yi_task action `{a}`\n{desc}\n\nargs schema:\n{schema_str}\n\nCall `task_call` with `{{\"action\":\"{a}\",\"args\":{{...}}}}`."
+        );
+        return Ok(json!({
+            "action": a,
+            "description": desc,
+            "inputSchema": found["inputSchema"],
+            "content": text,
+        }));
+    }
+    let mut text = String::from("`yi_task` — available actions (call via `task_call({\"action\":\"<name>\",\"args\":{...}})`):\n");
+    for t in &schemas {
+        let n = t["name"].as_str().unwrap_or("");
+        let d = t["description"].as_str().unwrap_or("");
+        text.push_str(&format!("- `{n}`: {d}\n"));
+    }
+    text.push_str("\nManual topics (`task_guide({\"topic\":\"<topic>\"})`): work, connector, desktop, all.\nCall `task_guide({\"action\":\"<name>\"})` for full args schema.");
+    Ok(json!({
+        "actions": schemas.iter().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>(),
+        "manualTopics": ["work", "connector", "desktop", "all"],
+        "content": text,
+    }))
+}
+
+fn extract_call_envelope(call_tool: &str, guide_tool: &str, raw_args: &Value, allowed_names: &[&str]) -> anyhow::Result<(String, Value)> {
+    let Some(action_name) = raw_args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        anyhow::bail!(
+            "Missing required `action` for `{call_tool}`. Available actions: {}. Call `{guide_tool}` for schemas.",
+            allowed_names.join(", ")
+        );
+    };
+    if !allowed_names.contains(&action_name) {
+        anyhow::bail!(
+            "Unknown action `{action_name}` for `{call_tool}`. Available actions: {}. Call `{guide_tool}` for schemas.",
+            allowed_names.join(", ")
+        );
+    }
+    let mut inner = match raw_args.get("args") {
+        None | Some(Value::Null) => {
+            let mut m = serde_json::Map::new();
+            if let Some(obj) = raw_args.as_object() {
+                for (k, v) in obj {
+                    if !matches!(k.as_str(), "action" | "args" | "__tool_use_purpose" | "toolSummary") {
+                        m.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            m
+        }
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => anyhow::bail!("`args` for `{call_tool}` (`{action_name}`) must be a JSON object."),
+    };
+    inner.remove("__tool_use_purpose");
+    inner.remove("toolSummary");
+    Ok((action_name.to_string(), Value::Object(inner)))
+}
+
+/// Unwrap `bot_call` into `(action, inner_args)` while passing legacy direct tool names through transparently.
+pub fn unwrap_bot_call(tool: &str, raw_args: Value) -> anyhow::Result<(String, Value)> {
+    if tool != "bot_call" {
+        return Ok((tool.to_string(), raw_args));
+    }
+    let defs = bot_action_defs();
+    let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
+    extract_call_envelope("bot_call", "bot_guide", &raw_args, &names)
+}
+
+/// Unwrap `task_call` into `(action, inner_args)` while passing legacy direct tool names through transparently.
+pub fn unwrap_task_call(tool: &str, raw_args: Value) -> anyhow::Result<(String, Value)> {
+    if tool != "task_call" {
+        return Ok((tool.to_string(), raw_args));
+    }
+    let defs = task_action_defs();
+    let names: Vec<&str> = defs.iter().map(|d| d.name).collect();
+    extract_call_envelope("task_call", "task_guide", &raw_args, &names)
 }
 
 fn sop_ref_schema() -> Value {
@@ -545,21 +863,36 @@ pub fn connector_kit() -> Vec<(&'static str, String)> {
 
 /// Offline fallback responses for task tools while the desktop app is disconnected.
 /// Write/reporting tools carry `OFFLINE_MARK` so `catch_up` replays them; read-only SOP/guide snapshots do NOT.
+/// Keys cover both 2-tool `task_call:<action>` and legacy direct `<action>` names.
 pub fn task_offline(sop: Option<&crate::config::Sop>) -> BTreeMap<String, String> {
-    let mut map: BTreeMap<String, String> = ["report", "ack", "handback"]
-        .into_iter()
-        .map(|t| (t.to_string(), format!("Recorded; the Bot will handle it when the desktop app is back. {OFFLINE_MARK}")))
-        .collect();
-    if let Ok(guide) = crate::guides::render_task_guide("all") {
-        if let Some(content) = guide["content"].as_str() {
-            map.insert(
-                "task_guide".into(),
-                format!("[Offline cached task manual — desktop app offline]\n\n{content}"),
-            );
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for def in task_action_defs().into_iter().filter(|d| d.offline_replay) {
+        let msg = format!("Recorded; the Bot will handle it when the desktop app is back. {OFFLINE_MARK}");
+        map.insert(def.name.to_string(), msg.clone());
+        map.insert(format!("task_call:{}", def.name), msg);
+    }
+    let mut offline_guide = String::new();
+    if let Ok(action_dir) = render_task_action_guide(None) {
+        if let Some(c) = action_dir["content"].as_str() {
+            offline_guide.push_str(c);
+            offline_guide.push_str("\n\n");
         }
     }
+    if let Ok(guide) = crate::guides::render_task_guide("all") {
+        if let Some(content) = guide["content"].as_str() {
+            offline_guide.push_str(content);
+        }
+    }
+    if !offline_guide.is_empty() {
+        map.insert(
+            "task_guide".into(),
+            format!("[Offline cached task manual — desktop app offline]\n\n{offline_guide}"),
+        );
+    }
     if let Some(s) = sop.filter(|s| s.enabled) {
-        map.insert("sop_get".into(), offline_sop_snapshot(s));
+        let snap = offline_sop_snapshot(s);
+        map.insert("sop_get".into(), snap.clone());
+        map.insert("task_call:sop_get".into(), snap);
     }
     map
 }
@@ -626,7 +959,10 @@ pub fn client_mcp(server: &str, client_id: &str) -> Value {
 /// The name an AI tool records for an MCP tool call, back to (server, tool): Claude `mcp__yi_task__report`,
 /// Codex and ACP tools `yi_task.report`, `yi_task/report` or `yi_task__report`
 pub fn parse_call_name(name: &str) -> Option<(&str, &str)> {
-    let n = name.strip_prefix("mcp__").unwrap_or(name);
+    let n = name
+        .strip_prefix("mcp__")
+        .or_else(|| name.strip_prefix("mcp_"))
+        .unwrap_or(name);
     for server in [BOT_SERVER, TASK_SERVER] {
         if let Some(rest) = n.strip_prefix(server) {
             let tool = rest.trim_start_matches(['.', '/', '_', ':']);
@@ -645,6 +981,7 @@ mod tests {
     #[test]
     fn tool_names_from_every_ai_tool() {
         assert_eq!(parse_call_name("mcp__yi_task__report"), Some(("yi_task", "report")));
+        assert_eq!(parse_call_name("mcp_yi_task_task_call"), Some(("yi_task", "task_call")));
         assert_eq!(parse_call_name("yi_task.report"), Some(("yi_task", "report")));
         assert_eq!(parse_call_name("yi_bot/spawn_task"), Some(("yi_bot", "spawn_task")));
         assert_eq!(parse_call_name("Bash"), None);
@@ -712,17 +1049,33 @@ mod tests {
     #[test]
     fn bots_change_their_config_but_only_propose_connectors() {
         let names = |v: Vec<Value>| v.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
-        let bot = names(bot_tools());
-        assert!(["get_config", "update_config", "propose_connector", "accept_ready", "memory_list", "memory_save", "memory_delete", "bot_guide", "sop_get"]
+        // Top-level MCP surface is strictly 2 progressive tools per server
+        assert_eq!(names(bot_tools()), vec!["bot_guide", "bot_call"]);
+        assert_eq!(names(task_tools()), vec!["task_guide", "task_call"]);
+
+        let bot = names(bot_action_schemas());
+        assert!(["get_config", "update_config", "propose_connector", "accept_ready", "memory_list", "memory_save", "memory_delete", "sop_get"]
             .iter()
             .all(|n| bot.iter().any(|b| b == n)));
         assert!(SETUP_TOOLS.iter().all(|n| bot.iter().any(|b| b == n)));
         assert!(!bot.iter().any(|n| n.contains("install") || n == "connector_kit" || (n.contains("delete") && n != "memory_delete")));
         // memory_save must never accept `source` from the model (engine derives it)
-        let mem_save = bot_tools().into_iter().find(|t| t["name"] == "memory_save").unwrap();
+        let mem_save = bot_action_schemas().into_iter().find(|t| t["name"] == "memory_save").unwrap();
         assert!(mem_save["inputSchema"]["properties"].get("source").is_none());
-        // Building a connector and reading task guides/SOPs are task tools
-        assert!(["connector_kit", "sop_get", "task_guide"].iter().all(|n| names(task_tools()).iter().any(|b| b == n)));
+        // Building a connector and reading SOPs are task actions
+        assert!(["connector_kit", "sop_get", "report"].iter().all(|n| names(task_action_schemas()).iter().any(|b| b == n)));
+
+        // Action-aware offline keys exist alongside legacy keys
+        let offline = client_mcp(TASK_SERVER, "c");
+        assert!(offline["offline"]["task_call:report"].as_str().unwrap().contains(OFFLINE_MARK));
+        assert!(offline["offline"]["task_call:ack"].as_str().unwrap().contains(OFFLINE_MARK));
+        // Unwrapping bot_call / task_call supports nested args and flat fallback
+        let (act, args) = unwrap_bot_call("bot_call", json!({"action": "list_tasks", "active_only": false})).unwrap();
+        assert_eq!(act, "list_tasks");
+        assert_eq!(args, json!({"active_only": false}));
+        let (tact, targs) = unwrap_task_call("task_call", json!({"action": "report", "args": {"state": "ready", "summary": "ok"}})).unwrap();
+        assert_eq!(tact, "report");
+        assert_eq!(targs["state"], "ready");
     }
 
     #[test]
@@ -750,6 +1103,31 @@ mod tests {
         let mut unknown = vec![];
         unknown_keys(&draft(), &guess, "", &mut unknown);
         assert_eq!(unknown, ["bot.workdir", "host", "role", "workspaces[0].dir"]);
+    }
+
+    #[test]
+    fn bot_and_task_registries_have_unique_names_and_valid_groups() {
+        let mut seen_bot = std::collections::HashSet::new();
+        for def in bot_action_defs() {
+            assert!(seen_bot.insert(def.name), "duplicate yi_bot action {}", def.name);
+            assert!(BOT_GROUPS.contains(&def.group), "invalid group {} for {}", def.group, def.name);
+            assert_eq!(def.schema["name"], def.name);
+            assert_eq!(bot_action_group(def.name), def.group);
+        }
+        let mut seen_task = std::collections::HashSet::new();
+        let offline = task_offline(None);
+        for def in task_action_defs() {
+            assert!(seen_task.insert(def.name), "duplicate yi_task action {}", def.name);
+            assert_eq!(def.schema["name"], def.name);
+            if def.offline_replay {
+                assert!(offline.contains_key(def.name), "missing legacy offline key for {}", def.name);
+                assert!(
+                    offline.contains_key(&format!("task_call:{}", def.name)),
+                    "missing task_call offline key for {}",
+                    def.name
+                );
+            }
+        }
     }
 
     #[test]

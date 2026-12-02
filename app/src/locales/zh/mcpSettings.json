@@ -23,7 +23,7 @@
   "cancel": "取消",
   "apply": "应用到主机设置",
   "stringMap": "环境变量和请求头必须是 JSON 对象，且所有值均为字符串。",
-  "invalidName": "名称只能包含 1–64 个字母、数字、下划线或短横线；yi_computer_use 为内置服务保留。",
+  "invalidName": "名称只能包含 1–64 个字母、数字、下划线或短横线；yi_console / yi_computer_use / yi_browser / yi_memory / yi_session / yi_review 为内置服务保留。",
   "commandRequired": "请填写 stdio 启动命令。",
   "urlRequired": "请填写 http:// 或 https:// 地址。",
   "chooseTool": "请至少选择一种工具，或勾选供所有工具使用。",

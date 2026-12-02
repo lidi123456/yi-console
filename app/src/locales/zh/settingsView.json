@@ -56,11 +56,18 @@
   "namingModeOff": "关闭自动命名（仅用默认代号）",
   "worktreeNamingModeHint": "未指定分支名时先使用可读代号启动，再按选定方式优化为语义化英文分支；不会覆盖手动改名或已推送分支。",
   "allowAiSessionRename": "允许 AI 通过 MCP 修改会话名与分支名",
-  "allowAiSessionRenameHint": "通过 yi_session 工具允许当前会话 AI 自动优化或按你的口头要求重命名标题与托管 Worktree 分支。",
+  "allowAiSessionRenameHint": "通过 yi_console 工具（session.rename）允许当前会话 AI 自动优化或按你的口头要求重命名标题与托管 Worktree 分支。",
   "worktreeNamingMcpDisabledHint": "当前已关闭 AI 通过 MCP 改名，「由当前 AI 自动命名（MCP）」将暂停生效，新建 Worktree 会直接保留默认代号分支（如需无 MCP 自动命名，可改选「后台独立模型静默生成」）。",
   "toolAccounts": "工具多账号与 API Key",
   "toolAccountsDesc": "按工具管理 OAuth 账号、API Key / Base URL 配置以及额度用尽时的自动故障转移策略。此配置保存在这台主机上。",
   "configuredAccounts": "已配置 {{n}} 个账号",
   "noConfiguredAccounts": "未保存独立账号（使用工具默认凭据）",
-  "manageAccounts": "管理账号"
+  "manageAccounts": "管理账号",
+  "consoleMcpTitle": "AI 系统接管（yi_console）",
+  "consoleMcpDesc": "通过统一的 yi_console MCP 网关（yi_guide + yi_call）为 AI 提供长期记忆、跨会话协同、AI 代码审阅与托管 Worktree 能力。默认情况下，跨会话发消息、新建会话或增删 Worktree 等高影响操作会在聊天区弹出确认卡片等待你批准。",
+  "consoleMcpAutoApprove": "全自动批准所有高影响系统操作（跳过聊天区确认卡片）",
+  "consoleMcpAutoApproveHint": "开启后，AI 调用高影响系统操作会立即执行并在时间线记录审计卡片；删除会话、修改全局设置与凭证等红线能力始终禁止由 AI 直接执行。",
+  "consoleMcpAutonomousDomains": "或按领域开启自动执行（未开启全局自动批准时生效）",
+  "consoleMcpDomainSession": "会话编排（创建会话、发消息、中断、交接、导入历史）",
+  "consoleMcpDomainWorktree": "Worktree 管理（新建、移除、清理托管 Worktree）"
 }

@@ -82,12 +82,14 @@ impl Hub {
                 }
             }
         }
-        // If the process must restart at turn end (permission mode change), messages the tool hasn't read would be lost with it, so queue in that case too
+        // If the process must restart or migrate into a worktree at turn end, messages the tool hasn't read would be lost, so queue in that case too
         let queue_empty = rt.queue.lock().unwrap().is_empty();
         let restart_pending = rt.proc.lock().unwrap().restart_pending;
+        let pending_worktree = rt.turn.lock().unwrap().pending_enter_worktree.is_some();
         let steer = matches!(info.tool, ToolKind::Claude | ToolKind::Codex)
             && queue_empty
-            && !restart_pending;
+            && !restart_pending
+            && !pending_worktree;
         if queue && busy && !steer && info.mode == SessionMode::Structured && self.running_tx(&rt).is_some() {
             rt.queue.lock().unwrap().push_back(Queued {
                 id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
@@ -351,12 +353,12 @@ impl Hub {
                         let expected = serde_json::to_string(&wt.branch).unwrap_or_else(|_| "\"\"".into());
                         let hint = if has_title {
                             format!(
-                                "<yi-session-naming>\nThis session already has a title and is on a placeholder Git worktree branch (`{}`). Early in this turn, call `session_call` (in `yi_session`) once with `{{\"action\":\"rename\",\"args\":{{\"branchSlug\":\"<2-5 lowercase English kebab-case words, no prefix>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}` to name its branch without changing the existing title. Do not call it again unless the user explicitly asks to rename.\n</yi-session-naming>",
+                                "<yi-session-naming>\nThis session already has a title and is on a placeholder Git worktree branch (`{}`). Early in this turn, call `yi_call` (in `yi_console`) once with `{{\"action\":\"session.rename\",\"args\":{{\"branchSlug\":\"<2-5 lowercase English kebab-case words, no prefix>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}` to name its branch without changing the existing title. Do not call it again unless the user explicitly asks to rename.\n</yi-session-naming>",
                                 wt.branch
                             )
                         } else {
                             format!(
-                                "<yi-session-naming>\nThis session is on a placeholder Git worktree branch (`{}`). Early in this turn, call `session_call` (in `yi_session`) once with `{{\"action\":\"rename\",\"args\":{{\"title\":\"<concise title in user's language>\",\"branchSlug\":\"<2-5 lowercase English kebab-case words, no prefix>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}` to name both the session and its branch. Do not call it again unless the user explicitly asks to rename.\n</yi-session-naming>",
+                                "<yi-session-naming>\nThis session is on a placeholder Git worktree branch (`{}`). Early in this turn, call `yi_call` (in `yi_console`) once with `{{\"action\":\"session.rename\",\"args\":{{\"title\":\"<concise title in user's language>\",\"branchSlug\":\"<2-5 lowercase English kebab-case words, no prefix>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}` to name both the session and its branch. Do not call it again unless the user explicitly asks to rename.\n</yi-session-naming>",
                                 wt.branch
                             )
                         };
@@ -774,44 +776,130 @@ impl Hub {
                 }
             }
         } else {
-            rt.turn.lock().unwrap().pending_failover = None;
+            let mut turn_rt = rt.turn.lock().unwrap();
+            turn_rt.pending_failover = None;
+            turn_rt.pending_enter_worktree = None;
         }
-        // A restart would also end the background tasks (Claude's shells, subagents) or an active wakeup watch; it waits until they finish
+        // A deferred worktree migration or restart would also end background tasks (Claude's shells, subagents) or an active wakeup watch; wait until they finish
         let tasks_left = !rt.info.lock().unwrap().background_tasks.is_empty()
             || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed);
-        if !tasks_left && std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
-            if let Err(e) = self.relaunch(&rt) {
-                self.emit(sid, 0, EventBody::Error { message: format!("重启会话失败: {e}") });
+        if !tasks_left {
+            if let Some(req) = rt.turn.lock().unwrap().pending_enter_worktree.take() {
+                // Run git worktree creation & process retirement off the adapter task so it neither blocks
+                // tokio workers nor self-deadlocks waiting on this adapter's own rx to drop, then drain
+                // rt.queue without checking the pre-retirement process generation.
+                self.run_deferred_enter_worktree(sid, &rt, req, limited);
+                return;
             }
+            if std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
+                if let Err(e) = self.relaunch(&rt) {
+                    self.emit(sid, 0, EventBody::Error { message: format!("重启会话失败: {e}") });
+                }
+            }
+        } else if rt.turn.lock().unwrap().pending_enter_worktree.is_some() {
+            // Keep queued messages held until background tasks settle and `restart_when_settled` migrates
+            // the session into the new worktree, rather than dispatching them into the old main repo.
+            return;
         }
         let err = {
             let _delivery = rt.delivery_lock.lock().unwrap();
             if self.alive(sid, gen).is_none() || rt.busy_transition_error().is_some() {
                 return;
             }
-            let paused = rt.info.lock().unwrap().queue_paused.is_some();
-            let (next, hold) = {
-                let mut q = rt.queue.lock().unwrap();
-                match q.front() {
-                    // Queued messages would only hit the limit again; they go after the automatic continue (or the user's next message)
-                    _ if limited => (None, false),
-                    // "Send now" goes even while the queue is held
-                    Some(f) if f.now => (q.pop_front(), false),
-                    Some(_) if paused => (None, false),
-                    // The user interrupted: hold the rest until they resume it
-                    Some(_) if was_interrupted => (None, true),
-                    Some(_) => (q.pop_front(), false),
-                    None => (None, false),
-                }
-            };
-            if hold {
-                self.set_queue_paused(&rt, Some("interrupt"));
-            }
-            self.sync_queue(&rt);
-            next.and_then(|item| self.send_queued_locked(&rt, item, Some("error")).err())
+            self.dispatch_next_queued_locked(&rt, limited, was_interrupted)
         };
         if let Some(e) = err {
             self.emit(sid, 0, EventBody::Error { message: format!("发送排队消息失败: {e}") });
+        }
+    }
+
+    /// Pop and deliver the next eligible queued message while holding `rt.delivery_lock`.
+    pub(super) fn dispatch_next_queued_locked(
+        self: &Arc<Self>,
+        rt: &Arc<SessionRt>,
+        limited: bool,
+        was_interrupted: bool,
+    ) -> Option<anyhow::Error> {
+        let paused = rt.info.lock().unwrap().queue_paused.is_some();
+        let (next, hold) = {
+            let mut q = rt.queue.lock().unwrap();
+            match q.front() {
+                // Queued messages would only hit the limit again; they go after the automatic continue (or the user's next message)
+                _ if limited => (None, false),
+                // "Send now" goes even while the queue is held
+                Some(f) if f.now => (q.pop_front(), false),
+                Some(_) if paused => (None, false),
+                // The user interrupted: hold the rest until they resume it
+                Some(_) if was_interrupted => (None, true),
+                Some(_) => (q.pop_front(), false),
+                None => (None, false),
+            }
+        };
+        if hold {
+            self.set_queue_paused(rt, Some("interrupt"));
+        }
+        self.sync_queue(rt);
+        next.and_then(|item| self.send_queued_locked(rt, item, Some("error")).err())
+    }
+
+    /// Execute a deferred `enter_worktree` migration on a blocking thread and then drain `rt.queue`
+    /// into the newly migrated worktree without depending on the retired process generation.
+    pub(super) fn run_deferred_enter_worktree(
+        self: &Arc<Self>,
+        sid: &str,
+        rt: &Arc<SessionRt>,
+        req: PendingEnterWorktree,
+        limited: bool,
+    ) {
+        let hub = self.clone();
+        let sid = sid.to_string();
+        let rt = rt.clone();
+        let work = move || {
+            if let Err(e) = hub.enter_worktree(
+                &sid,
+                req.name.as_deref(),
+                req.branch.as_deref(),
+                req.base.as_deref(),
+            ) {
+                hub.emit(
+                    &sid,
+                    0,
+                    EventBody::Error {
+                        message: format!("回合结束后切入 Worktree 失败: {e}"),
+                    },
+                );
+                if std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
+                    if let Err(re) = hub.relaunch(&rt) {
+                        hub.emit(&sid, 0, EventBody::Error { message: format!("重启会话失败: {re}") });
+                    }
+                }
+            }
+            let err = {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                if rt.deleted.load(Ordering::Acquire) || rt.busy_transition_error().is_some() {
+                    return;
+                }
+                let busy = {
+                    let i = rt.info.lock().unwrap();
+                    matches!(
+                        i.status,
+                        SessionStatus::Starting | SessionStatus::Running | SessionStatus::WaitingPermission
+                    ) || !i.background_tasks.is_empty()
+                        || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+                };
+                if busy || rt.turn.lock().unwrap().pending_enter_worktree.is_some() {
+                    return;
+                }
+                hub.dispatch_next_queued_locked(&rt, limited, false)
+            };
+            if let Some(e) = err {
+                hub.emit(&sid, 0, EventBody::Error { message: format!("发送排队消息失败: {e}") });
+            }
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(work);
+        } else {
+            work();
         }
     }
 
@@ -942,7 +1030,7 @@ impl Hub {
             }
         }
         out.push_str(&format!(
-            "\nUse session_call({{\"action\":\"read\",\"args\":{{\"sessionId\":\"{parent_id}\"}}}}) from yi_session if you need the main conversation's latest live state.\n</yi-side-context>"
+            "\nUse yi_call({{\"action\":\"session.read\",\"args\":{{\"sessionId\":\"{parent_id}\"}}}}) from yi_console if you need the main conversation's latest live state.\n</yi-side-context>"
         ));
         out
     }
@@ -1088,7 +1176,7 @@ impl Hub {
         }
 
         let footer = format!(
-            "\nUse session_call({{\"action\":\"read\",\"args\":{{\"sessionId\":\"{parent_id}\"}}}}) from yi_session to see the main conversation's live progress or recover omitted/truncated items by seq.\n</yi-side-context>"
+            "\nUse yi_call({{\"action\":\"session.read\",\"args\":{{\"sessionId\":\"{parent_id}\"}}}}) from yi_console to see the main conversation's live progress or recover omitted/truncated items by seq.\n</yi-side-context>"
         );
         let fixed_chars = out.chars().count()
             + footer.chars().count()
@@ -1210,7 +1298,7 @@ fn truncate_for_side(text: &str, max_chars: usize, parent_id: &str, seq: i64) ->
         return text.to_string();
     }
     let kept: String = text.chars().take(max_chars).collect();
-    format!("{kept}\n... [truncated; call session_call({{\"action\":\"read\",\"args\":{{\"sessionId\":\"{parent_id}\",\"seq\":{seq},\"textOffset\":{max_chars}}}}}) for remainder]")
+    format!("{kept}\n... [truncated; call yi_call({{\"action\":\"session.read\",\"args\":{{\"sessionId\":\"{parent_id}\",\"seq\":{seq},\"textOffset\":{max_chars}}}}}) for remainder]")
 }
 
 pub(crate) fn strip_handoff_prefix(text: &str) -> &str {

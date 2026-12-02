@@ -1,7 +1,7 @@
 //! SQLite persistence: session metadata, event log, usage records, queued messages.
 
 use anyhow::Result;
-use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, HistoryEntry, ModelConfigOption, SessionInfo, Usage, UserMessageSummary};
+use yi_proto::{BrowserBookmark, BrowserProfile, Event, EventBody, HistoryEntry, ModelConfigOption, PendingConsoleConfirm, ReviewFindingDisposition, SessionInfo, Usage, UserMessageSummary};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::Path;
@@ -132,7 +132,35 @@ impl Store {
                  fetched_at INTEGER NOT NULL,
                  entries TEXT NOT NULL,
                  PRIMARY KEY (tool, account_key)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS review_dispositions (
+                 session_id TEXT NOT NULL,
+                 finding_id TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 note TEXT NOT NULL DEFAULT '',
+                 ref_id TEXT NOT NULL DEFAULT '',
+                 updated_by TEXT NOT NULL DEFAULT 'user',
+                 updated_at INTEGER NOT NULL,
+                 PRIMARY KEY (session_id, finding_id)
+             );
+             CREATE TABLE IF NOT EXISTS review_submitted_findings (
+                 session_id TEXT NOT NULL,
+                 round INTEGER NOT NULL,
+                 prose TEXT NOT NULL DEFAULT '',
+                 findings_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL,
+                 PRIMARY KEY (session_id, round)
+             );
+             CREATE TABLE IF NOT EXISTS console_pending_confirms (
+                 confirm_id TEXT PRIMARY KEY,
+                 session_id TEXT NOT NULL,
+                 domain TEXT NOT NULL,
+                 action TEXT NOT NULL,
+                 summary TEXT NOT NULL,
+                 args_json TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_console_pending_confirms_session ON console_pending_confirms(session_id);",
         )?;
         let usage_cols: std::collections::HashSet<String> = {
             let mut st = conn.prepare("PRAGMA table_info(usage_log)")?;
@@ -253,6 +281,76 @@ impl Store {
         Ok(out)
     }
 
+    /// Find user messages and assistant replies containing `q` (case-insensitive) restricted to `session_ids`,
+    /// newest first. Unlike [`Store::search`], this includes child/side/review sessions and filters by allowed
+    /// sessions in SQL before `LIMIT` so unrelated host/Bot sessions cannot crowd out results.
+    pub fn search_in_sessions(
+        &self,
+        session_ids: &[String],
+        q: &str,
+        limit: usize,
+    ) -> Result<Vec<(String, i64, i64, EventBody)>> {
+        if limit == 0 || session_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let c = self.conn.lock().unwrap();
+        let pat = format!(
+            "%{}%",
+            q.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        );
+        let sql_limit = limit.saturating_mul(2).max(limit.saturating_add(16)) as i64;
+        let ql = q.to_lowercase();
+        let mut out = vec![];
+        // Chunk IN-list below SQLite's variable limit (999) if a host ever has hundreds of granted sessions.
+        const CHUNK: usize = 400;
+        for chunk in session_ids.chunks(CHUNK) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 3))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT e.session_id, e.seq, e.ts, e.body
+                 FROM events e
+                 WHERE e.session_id IN ({placeholders})
+                   AND json_extract(e.body, '$.kind') IN ('user_message', 'assistant_text')
+                   AND json_extract(e.body, '$.text') LIKE ?1 ESCAPE '\\'
+                 ORDER BY e.ts DESC LIMIT ?2"
+            );
+            let mut st = c.prepare(&sql)?;
+            let mut param_vals: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            param_vals.push(rusqlite::types::Value::Text(pat.clone()));
+            param_vals.push(rusqlite::types::Value::Integer(sql_limit));
+            for sid in chunk {
+                param_vals.push(rusqlite::types::Value::Text(sid.clone()));
+            }
+            let rows = st.query_map(rusqlite::params_from_iter(param_vals.iter()), |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for r in rows {
+                let (sid, seq, ts, body) = r?;
+                let Ok(b) = serde_json::from_str::<EventBody>(&body) else {
+                    continue;
+                };
+                let text = match &b {
+                    EventBody::UserMessage { text, .. } | EventBody::AssistantText { text, .. } => text,
+                    _ => continue,
+                };
+                if !text.to_lowercase().contains(&ql) {
+                    continue;
+                }
+                out.push((sid, seq, ts, b));
+            }
+        }
+        out.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+        out.truncate(limit);
+        Ok(out)
+    }
+
     pub fn save_session(&self, info: &SessionInfo) -> Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute(
@@ -293,6 +391,9 @@ impl Store {
             "DELETE FROM session_read_grants WHERE caller = ?1 OR target = ?1",
             params![id],
         )?;
+        c.execute("DELETE FROM review_dispositions WHERE session_id = ?1", params![id])?;
+        c.execute("DELETE FROM review_submitted_findings WHERE session_id = ?1", params![id])?;
+        c.execute("DELETE FROM console_pending_confirms WHERE session_id = ?1", params![id])?;
         Ok(())
     }
 
@@ -492,7 +593,192 @@ impl Store {
     pub fn delete_events(&self, id: &str) -> Result<()> {
         let c = self.conn.lock().unwrap();
         c.execute("DELETE FROM events WHERE session_id = ?1", params![id])?;
+        c.execute("DELETE FROM review_dispositions WHERE session_id = ?1", params![id])?;
+        c.execute("DELETE FROM review_submitted_findings WHERE session_id = ?1", params![id])?;
+        c.execute("DELETE FROM console_pending_confirms WHERE session_id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// Persist a pending `yi_console` L2 confirmation request so it survives daemon restarts.
+    pub fn save_console_pending_confirm(&self, item: &PendingConsoleConfirm) -> Result<()> {
+        let args_json = serde_json::to_string(&item.args)?;
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO console_pending_confirms(confirm_id, session_id, domain, action, summary, args_json, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(confirm_id) DO UPDATE SET
+               summary = excluded.summary,
+               args_json = excluded.args_json",
+            params![
+                item.confirm_id,
+                item.session_id,
+                item.domain,
+                item.action,
+                item.summary,
+                args_json,
+                item.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a resolved `yi_console` L2 confirmation request.
+    pub fn delete_console_pending_confirm(&self, confirm_id: &str) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM console_pending_confirms WHERE confirm_id = ?1",
+            params![confirm_id],
+        )?;
+        Ok(())
+    }
+
+    /// Load all persisted pending `yi_console` L2 confirmation requests in creation order.
+    pub fn load_console_pending_confirms(&self) -> Result<Vec<PendingConsoleConfirm>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT confirm_id, session_id, domain, action, summary, args_json, created_at
+             FROM console_pending_confirms
+             ORDER BY created_at ASC",
+        )?;
+        let rows = st.query_map([], |r| {
+            let args_raw: String = r.get(5)?;
+            let args: serde_json::Value =
+                serde_json::from_str(&args_raw).unwrap_or_else(|_| serde_json::json!({}));
+            Ok(PendingConsoleConfirm {
+                confirm_id: r.get(0)?,
+                session_id: r.get(1)?,
+                domain: r.get(2)?,
+                action: r.get(3)?,
+                summary: r.get(4)?,
+                args,
+                created_at: r.get(6)?,
+            })
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// Persist a structured set of code-review findings submitted via `review.submit_findings`
+    pub fn save_review_submitted_findings(
+        &self,
+        session_id: &str,
+        round: u32,
+        prose: &str,
+        findings_json: &str,
+        created_at: i64,
+    ) -> Result<()> {
+        self.conn.lock().unwrap().execute(
+            "INSERT INTO review_submitted_findings(session_id, round, prose, findings_json, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(session_id, round) DO UPDATE SET
+               prose = excluded.prose,
+               findings_json = excluded.findings_json,
+               created_at = excluded.created_at",
+            params![session_id, round as i64, prose, findings_json, created_at],
+        )?;
+        Ok(())
+    }
+
+    /// Latest structured findings submitted via `review.submit_findings`: `(round, prose, findings_json, created_at)`
+    pub fn latest_review_submitted_findings(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(u32, String, String, i64)>> {
+        let row = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT round, prose, findings_json, created_at
+                 FROM review_submitted_findings
+                 WHERE session_id = ?1
+                 ORDER BY round DESC
+                 LIMIT 1",
+                params![session_id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)? as u32,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Save or clear a review finding's disposition (`open` removes the override row)
+    pub fn set_review_disposition(
+        &self,
+        session_id: &str,
+        finding_id: &str,
+        status: &str,
+        note: &str,
+        ref_id: Option<&str>,
+        updated_by: &str,
+        updated_at: i64,
+    ) -> Result<()> {
+        let c = self.conn.lock().unwrap();
+        if status == "open" && note.trim().is_empty() {
+            c.execute(
+                "DELETE FROM review_dispositions WHERE session_id = ?1 AND finding_id = ?2",
+                params![session_id, finding_id],
+            )?;
+        } else {
+            c.execute(
+                "INSERT INTO review_dispositions(session_id, finding_id, status, note, ref_id, updated_by, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(session_id, finding_id) DO UPDATE SET
+                   status = excluded.status,
+                   note = excluded.note,
+                   ref_id = excluded.ref_id,
+                   updated_by = excluded.updated_by,
+                   updated_at = excluded.updated_at",
+                params![
+                    session_id,
+                    finding_id,
+                    status,
+                    note,
+                    ref_id.unwrap_or(""),
+                    updated_by,
+                    updated_at
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// All persisted review finding dispositions for a review side chat
+    pub fn review_dispositions(&self, session_id: &str) -> Result<HashMap<String, ReviewFindingDisposition>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT finding_id, status, note, ref_id, updated_by, updated_at
+             FROM review_dispositions
+             WHERE session_id = ?1",
+        )?;
+        let rows = st.query_map(params![session_id], |r| {
+            let fid = r.get::<_, String>(0)?;
+            let status = r.get::<_, String>(1)?;
+            let note = r.get::<_, String>(2)?;
+            let ref_id = r.get::<_, String>(3)?;
+            let updated_by = r.get::<_, String>(4)?;
+            let updated_at = r.get::<_, i64>(5)?;
+            Ok((
+                fid,
+                ReviewFindingDisposition {
+                    status,
+                    note,
+                    ref_id: (!ref_id.is_empty()).then_some(ref_id),
+                    updated_by,
+                    updated_at,
+                },
+            ))
+        })?;
+        let mut out = HashMap::new();
+        for r in rows {
+            if let Ok((k, v)) = r {
+                out.insert(k, v);
+            }
+        }
+        Ok(out)
     }
 
     pub fn append_event(&self, session_id: &str, ev: &Event) -> Result<()> {
@@ -562,6 +848,54 @@ impl Store {
             .collect();
         out.sort_by_key(|e| e.seq);
         Ok((out, more))
+    }
+
+    /// Return `(max_user_seq, max_turn_end_seq, max_error_seq)` strictly after `after_seq` for `session_id`.
+    /// Used by `wait_until_settled` so startup `Idle` or earlier queued turns are never mistaken for completion.
+    pub fn turn_settle_seqs(
+        &self,
+        session_id: &str,
+        after_seq: i64,
+    ) -> Result<(Option<i64>, Option<i64>, Option<i64>)> {
+        let c = self.conn.lock().unwrap();
+        let row = c.query_row(
+            "SELECT
+               MAX(CASE WHEN json_extract(body, '$.kind') = 'user_message' THEN seq END),
+               MAX(CASE WHEN json_extract(body, '$.kind') = 'turn_end' THEN seq END),
+               MAX(CASE WHEN json_extract(body, '$.kind') = 'error' THEN seq END)
+             FROM events
+             WHERE session_id = ?1 AND seq > ?2",
+            params![session_id, after_seq],
+            |r| {
+                Ok((
+                    r.get::<_, Option<i64>>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                ))
+            },
+        )?;
+        Ok(row)
+    }
+
+    /// Return the newest non-empty `assistant_text` strictly after `after_seq` without forward-window truncation.
+    pub fn latest_assistant_text_after(&self, session_id: &str, after_seq: i64) -> Result<Option<String>> {
+        let c = self.conn.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT body FROM events
+             WHERE session_id = ?1 AND seq > ?2 AND json_extract(body, '$.kind') = 'assistant_text'
+             ORDER BY seq DESC
+             LIMIT 16",
+        )?;
+        let rows = st.query_map(params![session_id, after_seq], |r| r.get::<_, String>(0))?;
+        for r in rows {
+            if let Ok(EventBody::AssistantText { text, .. }) = serde_json::from_str::<EventBody>(&r?) {
+                let t = text.trim();
+                if !t.is_empty() {
+                    return Ok(Some(t.to_string()));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Number of user messages recorded in the session

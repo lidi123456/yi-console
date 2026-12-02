@@ -92,7 +92,8 @@ export function McpEditorModal({ initial, close, save }: { initial: McpServerCon
   };
   const apply = () => {
     try {
-      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(draft.name) || draft.name === 'yi_computer_use') throw new Error(t('invalidName'));
+      const reserved = new Set(['yi_computer_use', 'yi_browser', 'yi_memory', 'yi_session', 'yi_review', 'yi_console']);
+      if (!/^[a-zA-Z0-9_-]{1,64}$/.test(draft.name) || reserved.has(draft.name)) throw new Error(t('invalidName'));
       if (draft.transport === 'stdio' && !draft.command.trim()) throw new Error(t('commandRequired'));
       if (draft.transport === 'http' && !/^https?:\/\//.test(draft.url)) throw new Error(t('urlRequired'));
       if (!all && !draft.tools.length) throw new Error(t('chooseTool'));

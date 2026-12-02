@@ -68,6 +68,7 @@ impl ReviewMcp {
         self.tickets_dir.join(format!("{sid}.json"))
     }
 
+    #[allow(dead_code)]
     pub fn ensure_session(&self, sid: &str) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
             bail!("会话 ID 无效");
@@ -102,6 +103,7 @@ impl ReviewMcp {
         }
     }
 
+    #[allow(dead_code)]
     pub fn mcp_config(&self, sid: &str) -> Option<Value> {
         self.grants.lock().unwrap().get(sid)?;
         Some(json!({
@@ -676,6 +678,7 @@ fn slice_chars(s: &str, offset: usize, max_chars: usize) -> (String, usize, bool
     (out, count, truncated)
 }
 
+#[allow(dead_code)]
 fn proxy_args(home: Option<std::ffi::OsString>, sid: &str, ticket_path: &Path) -> Vec<String> {
     crate::mcp::proxy_args(home, "review-mcp", sid, &[], ticket_path)
 }

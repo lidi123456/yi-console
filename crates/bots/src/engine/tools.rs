@@ -55,6 +55,8 @@ impl Engine {
     }
 
     pub(super) async fn bot_tool(&self, bot: &BotRow, tool: &str, a: Value) -> Result<Value> {
+        let (tool_owned, a) = crate::tools::unwrap_bot_call(tool, a)?;
+        let tool = tool_owned.as_str();
         let c = &bot.config;
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         match tool {
@@ -611,7 +613,16 @@ impl Engine {
             "bot_guide" => {
                 let manifests = self.manifests();
                 let instances = self.store.instances().unwrap_or_default();
-                crate::guides::render_bot_guide(&s("topic"), c, &manifests, &instances)
+                let topic = s("topic");
+                if !topic.trim().is_empty() {
+                    crate::guides::render_bot_guide(&topic, c, &manifests, &instances)
+                } else {
+                    let topics: Vec<String> = crate::guides::bot_guide_topics(c, &manifests, &instances)
+                        .into_iter()
+                        .map(|e| e.topic)
+                        .collect();
+                    crate::tools::render_bot_action_guide(a["action"].as_str(), a["group"].as_str(), &topics)
+                }
             }
             "sop_get" => crate::guides::render_sop_get(&c.sops, a["id"].as_str(), a["reference"].as_str()),
             _ => bail!("Unknown tool: {tool}"),
@@ -654,6 +665,8 @@ impl Engine {
     }
 
     pub async fn task_tool(&self, task_id: &str, tool: &str, a: Value) -> Result<Value> {
+        let (tool_owned, a) = crate::tools::unwrap_task_call(tool, a)?;
+        let tool = tool_owned.as_str();
         let t = self.store.task(task_id)?;
         let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
         match tool {
@@ -883,7 +896,14 @@ impl Engine {
                 }
                 Ok(res)
             }
-            "task_guide" => crate::guides::render_task_guide(&s("topic")),
+            "task_guide" => {
+                let topic = s("topic");
+                if !topic.trim().is_empty() {
+                    crate::guides::render_task_guide(&topic)
+                } else {
+                    crate::tools::render_task_action_guide(a["action"].as_str())
+                }
+            }
             _ => bail!("Unknown tool: {tool}"),
         }
     }

@@ -236,6 +236,10 @@ pub fn classify_review_action(
             let sess_tool = rest.trim().split_whitespace().next().unwrap_or("");
             return classify_session_mcp_tool(sess_tool, input);
         }
+        if let Some(rest) = low_title.strip_suffix(" (yi_console)") {
+            let console_tool = rest.trim().split_whitespace().next().unwrap_or("");
+            return classify_console_mcp_tool(console_tool, input);
+        }
     }
 
     // 2. Explicit mutating tools or ACP edit/delete/move kinds
@@ -282,7 +286,46 @@ fn classify_gateway_mcp_name(name: &str, input: &Value) -> Option<ReviewGuardDec
     {
         return Some(classify_memory_mcp_tool(mem_tool));
     }
+    if let Some(console_tool) = name
+        .strip_prefix("mcp__yi_console__")
+        .or_else(|| name.strip_prefix("mcp_yi_console_"))
+    {
+        return Some(classify_console_mcp_tool(console_tool, input));
+    }
     None
+}
+
+fn classify_console_mcp_tool(tool: &str, input: &Value) -> ReviewGuardDecision {
+    match tool {
+        "yi_guide" | "session_guide" | "session_read" | "session_list_related" | "review_scope"
+        | "review_diff" | "memory_list" | "memory_read" | "memory_search" => ReviewGuardDecision::Allow,
+        "yi_call" => {
+            let raw_action = input["action"]
+                .as_str()
+                .or_else(|| input["params"]["action"].as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let dom_opt = input["domain"]
+                .as_str()
+                .or_else(|| input["params"]["domain"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fq = if raw_action.contains('.') {
+                raw_action.to_string()
+            } else if let Some(d) = dom_opt {
+                format!("{d}.{raw_action}")
+            } else {
+                raw_action.to_string()
+            };
+            if crate::console_mcp::is_review_readonly_action(&fq) {
+                ReviewGuardDecision::Allow
+            } else {
+                ReviewGuardDecision::Deny(READONLY_DENY_MSG)
+            }
+        }
+        "session_call" => classify_session_mcp_tool("session_call", input),
+        _ => ReviewGuardDecision::Deny(READONLY_DENY_MSG),
+    }
 }
 
 fn classify_memory_mcp_tool(tool: &str) -> ReviewGuardDecision {

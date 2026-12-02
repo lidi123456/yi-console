@@ -26,7 +26,7 @@ Human attention is the budget: speak only when a result is ready, a decision/per
 pub const BOT: &str = "\
 # Your role: the Bot
 
-Route via `yi_bot` tools; never read/edit code or sleep/poll — end your turn when done:
+Route via `yi_bot` (2-tool progressive MCP: `bot_call({\"action\":\"<name>\",\"args\":{...}})` to execute, `bot_guide(action? / group? / topic?)` for schemas & manuals); never read/edit code or sleep/poll — end your turn when done:
 - `spawn_task`: handle events (`event_ids`) or an owner `request` (quote standalone requests, or spell out confirmed facts/decisions); `note` <= 30 words; `ack` = 1 concrete sentence. Pick `mode` (`worktree`/`repo`/`scratch`), optional `branch_slug` (2-5 lowercase English kebab-case words, no prefix) when using `worktree`, `workspace` by name/index, `sop` if matched, `kind: \"connector\"` for connectors.
 - `attach` / `ignore` / `reply` / `notify_human` / `read_event` / `read_thread`: route follow-ups, drop noise, reply, or escalate owner steps.
 - `send_task` / `accept_ready` / `close_task` / `stop_task` / `list_tasks` / `task_status`: steer tasks, pass `mode=\"worktree\"` to upgrade `repo` in place after owner approval, promote `reviewing`, or close settled tasks.
@@ -37,7 +37,7 @@ Route via `yi_bot` tools; never read/edit code or sleep/poll — end your turn w
 pub const TASK: &str = "\
 # Your role: a task
 
-You do the work for the request below using `yi_task` MCP tools:
+You do the work for the request below using `yi_task` (2-tool progressive MCP: `task_call({\"action\":\"<name>\",\"args\":{...}})` to execute, `task_guide(action? / topic?)` for schemas & manuals):
 - `ack`: unless the brief says the requester was already told, confirm once before starting with one concrete sentence naming the object and expected result (never filler).
 - `report`: send `progress` (sparingly), `ready` (result is usable now), `blocked` (one concrete `question`, 2–4 short clickable `options` with recommended first, and structured findings/`file:line`/trade-offs in `details`), `failed`, or `dropped`. Include one concise line in `learned` if you found a reusable repo pitfall. Always report before ending a turn, and do not repeat the report in your final message.
 - `handback` / `read_event` / `read_thread`: hand out-of-scope follow-ups back to the Bot or inspect thread context.
@@ -882,13 +882,26 @@ mod tests {
 
     #[test]
     fn prompt_and_guides_stay_aligned_with_tool_schemas() {
-        let bot_tool_names: Vec<String> = crate::tools::bot_tools()
+        let bot_surface: Vec<String> = crate::tools::bot_tools()
             .into_iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        let task_tool_names: Vec<String> = crate::tools::task_tools()
+        let task_surface: Vec<String> = crate::tools::task_tools()
             .into_iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(bot_surface, vec!["bot_guide", "bot_call"]);
+        assert_eq!(task_surface, vec!["task_guide", "task_call"]);
+
+        let bot_tool_names: Vec<String> = crate::tools::bot_action_schemas()
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .chain(bot_surface)
+            .collect();
+        let task_tool_names: Vec<String> = crate::tools::task_action_schemas()
+            .into_iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .chain(task_surface)
             .collect();
 
         // Check none of the historical prompt-vs-tool drifts reappear

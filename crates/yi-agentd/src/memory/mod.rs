@@ -73,6 +73,7 @@ impl Memories {
     }
 
     /// Ensure a session has a ticket file and grant so its AI process can talk to `memory.mcp`.
+    #[allow(dead_code)]
     pub fn ensure_session(&self, sid: &str, cwd: &Path, readonly_session: bool) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
             bail!("会话 ID 无效");
@@ -120,6 +121,7 @@ impl Memories {
         }
     }
 
+    #[allow(dead_code)]
     pub fn mcp_config(&self, sid: &str) -> Option<Value> {
         self.grants.lock().unwrap().get(sid)?;
         Some(json!({
@@ -254,7 +256,7 @@ impl Memories {
         }
     }
 
-    fn call_list(&self, cwd: &Path, args: &Value) -> Value {
+    pub(crate) fn call_list(&self, cwd: &Path, args: &Value) -> Value {
         let scope_arg = args["scope"].as_str().unwrap_or("all");
         let snap = self.store.list(Some(cwd), None);
         let mut out = String::new();
@@ -308,7 +310,7 @@ impl Memories {
         )
     }
 
-    fn call_read(&self, cwd: &Path, args: &Value) -> Value {
+    pub(crate) fn call_read(&self, cwd: &Path, args: &Value) -> Value {
         let mut requests: Vec<(Option<MemoryScope>, String)> = vec![];
         if let Some(arr) = args["items"].as_array() {
             for it in arr.iter().take(10) {
@@ -385,7 +387,7 @@ impl Memories {
         tool_ok(&text, json!({"entries": found, "missing": missing}))
     }
 
-    fn call_search(&self, cwd: &Path, args: &Value) -> Value {
+    pub(crate) fn call_search(&self, cwd: &Path, args: &Value) -> Value {
         let Some(query) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             return tool_error("请提供搜索关键词 query");
         };
@@ -409,7 +411,7 @@ impl Memories {
         tool_ok(text.trim_end(), json!({"hits": hits}))
     }
 
-    fn guard_write(
+    pub(crate) fn guard_write(
         &self,
         hub: &crate::hub::Hub,
         sid: &str,
@@ -438,7 +440,7 @@ impl Memories {
         Ok(policy)
     }
 
-    fn call_save(
+    pub(crate) fn call_save(
         &self,
         hub: &crate::hub::Hub,
         sid: &str,
@@ -625,7 +627,7 @@ impl Memories {
         )
     }
 
-    fn call_delete(
+    pub(crate) fn call_delete(
         &self,
         hub: &crate::hub::Hub,
         sid: &str,
@@ -752,6 +754,7 @@ fn parse_scope_opt(s: Option<&str>) -> Option<MemoryScope> {
     }
 }
 
+#[allow(dead_code)]
 fn proxy_args(home: Option<std::ffi::OsString>, sid: &str, ticket_path: &Path) -> Vec<String> {
     crate::mcp::proxy_args(home, "memory-mcp", sid, &[], ticket_path)
 }

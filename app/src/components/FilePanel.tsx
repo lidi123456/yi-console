@@ -27,10 +27,12 @@ import {
   getActiveReviewId,
   getAllDispositions,
   getFindingDisposition,
+  mergeReviewSnapshot,
   normalizeReviewPath,
   resolveReviewMeta,
   setActiveReviewId,
   subscribeFocusFinding,
+  syncReviewFromBackend,
   useReviewStoreVersion,
   type FileIssueBadge,
   type ReviewIssue,
@@ -3132,15 +3134,24 @@ export function FilePanel({
     () => (activeReviewId ? [...activeReviewData.live.values()].join('\n').trim() : ''),
     [activeReviewData.live, activeReviewData.version, activeReviewId],
   );
+  useEffect(() => {
+    if (activeReviewId && activeReviewInfo) {
+      syncReviewFromBackend(hostId, activeReviewId).catch(() => {});
+    }
+  }, [hostId, activeReviewId, activeReviewInfo?.id, activeReviewBusy]);
   const activeReviewSnapshot = useMemo(
     () =>
       activeReviewId
-        ? extractReviewSnapshot(activeReviewData.events, activeReviewLive, activeReviewBusy, {
-            knownFiles: knownReviewFiles,
-            cwd: activeReviewInfo?.cwd ?? cwd,
-          })
+        ? mergeReviewSnapshot(
+            extractReviewSnapshot(activeReviewData.events, activeReviewLive, activeReviewBusy, {
+              knownFiles: knownReviewFiles,
+              cwd: activeReviewInfo?.cwd ?? cwd,
+            }),
+            hostId,
+            activeReviewId,
+          )
         : { issues: [], prose: '', latestText: '', hasStructuredBlock: false, round: 0, messageSeq: 0 },
-    [activeReviewId, activeReviewData.events, activeReviewData.events.length, activeReviewLive, activeReviewBusy, knownReviewFiles, activeReviewInfo?.cwd, cwd],
+    [activeReviewId, activeReviewData.events, activeReviewData.events.length, activeReviewLive, activeReviewBusy, knownReviewFiles, activeReviewInfo?.cwd, cwd, hostId, reviewVer],
   );
   const activeReviewThreads = useMemo(
     () => (activeReviewId ? extractFindingThreads(activeReviewData.events) : new Map()),

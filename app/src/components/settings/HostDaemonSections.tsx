@@ -4,6 +4,7 @@ import { navigate, openSettings, type HostEntry } from '../../store';
 import {
   TOOL_LABEL,
   type BrowserSettings,
+  type ConsoleMcpSettings,
   type McpServerConfig,
   type MemorySettings,
   type Snippet,
@@ -302,6 +303,9 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
   const hostId = host.config.id;
   const isLocal = host.config.kind === 'local';
   const mem: MemorySettings = draft.memory ?? { enabled: true, writePolicy: 'direct' };
+  const consoleMcp: ConsoleMcpSettings = draft.consoleMcp ?? {};
+  const consoleAutoAll = !!consoleMcp.autoApproveHighImpact;
+  const consoleDomains = new Set(consoleMcp.autonomousDomains ?? []);
   const browser: BrowserSettings = draft.browser ?? {};
   const denied = new Set(browser.deniedActions ?? []);
   const servers: McpServerConfig[] = draft.mcpServers ?? [];
@@ -319,6 +323,24 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
 
   const setMem = (patch: Partial<MemorySettings>) =>
     void saveImmediate((cur) => ({ ...cur, memory: { enabled: true, writePolicy: 'direct', ...(cur.memory ?? {}), ...patch } }));
+
+  const setConsoleMcp = (patch: Partial<ConsoleMcpSettings>) =>
+    void saveImmediate((cur) => ({ ...cur, consoleMcp: { ...(cur.consoleMcp ?? {}), ...patch } }));
+
+  const toggleConsoleDomain = (domain: string, checked: boolean) => {
+    void saveImmediate((cur) => {
+      const next = new Set(cur.consoleMcp?.autonomousDomains ?? []);
+      if (checked) next.add(domain);
+      else next.delete(domain);
+      return {
+        ...cur,
+        consoleMcp: {
+          ...(cur.consoleMcp ?? {}),
+          autonomousDomains: next.size ? [...next] : undefined,
+        },
+      };
+    });
+  };
 
   const setBrowserImmediate = (patch: Partial<BrowserSettings>) =>
     void saveImmediate((cur) => ({ ...cur, browser: { ...(cur.browser ?? {}), ...patch } }));
@@ -371,6 +393,37 @@ export function HostAiSection({ host }: { host?: HostEntry }) {
                 ['readonly', ts('memoryPolicyReadonlyShort')],
               ]}
               onChange={(writePolicy) => setMem({ writePolicy })}
+            />
+          </SettingRow>
+        </SettingSection>
+
+        <SettingSection title={t('consoleMcpTitle')} icon="shield">
+          <SettingRow title={t('consoleMcpAutoApprove')} desc={t('consoleMcpDesc')}>
+            <Switch
+              checked={consoleAutoAll}
+              onChange={(v) => setConsoleMcp({ autoApproveHighImpact: v || undefined })}
+            />
+          </SettingRow>
+          <SettingRow
+            title={t('consoleMcpDomainSession')}
+            desc={t('consoleMcpAutonomousDomains')}
+            disabled={consoleAutoAll}
+          >
+            <Switch
+              checked={consoleAutoAll || consoleDomains.has('session')}
+              disabled={consoleAutoAll}
+              onChange={(v) => toggleConsoleDomain('session', v)}
+            />
+          </SettingRow>
+          <SettingRow
+            title={t('consoleMcpDomainWorktree')}
+            desc={t('consoleMcpAutoApproveHint')}
+            disabled={consoleAutoAll}
+          >
+            <Switch
+              checked={consoleAutoAll || consoleDomains.has('worktree')}
+              disabled={consoleAutoAll}
+              onChange={(v) => toggleConsoleDomain('worktree', v)}
             />
           </SettingRow>
         </SettingSection>

@@ -56,11 +56,18 @@
   "namingModeOff": "Off (keep default codename)",
   "worktreeNamingModeHint": "Starts on a readable codename branch immediately, then upgrades to a semantic English branch unless manually renamed or pushed.",
   "allowAiSessionRename": "Allow AI to rename session title and branch via MCP",
-  "allowAiSessionRenameHint": "Exposes the rename action in yi_session so the AI can set a concise title and managed worktree branch or follow rename instructions.",
+  "allowAiSessionRenameHint": "Exposes session.rename in yi_console so the AI can set a concise title and managed worktree branch or follow rename instructions.",
   "worktreeNamingMcpDisabledHint": "AI renaming via MCP is disabled, so MCP auto-naming is paused and new worktrees will keep their default codename branch (select Background CLI model generation for non-MCP auto-naming).",
   "toolAccounts": "Tool Accounts & API Keys",
   "toolAccountsDesc": "Manage OAuth logins, API Key / Base URL profiles, and rate-limit auto-failover per tool on this host.",
   "configuredAccounts": "{{n}} account(s) configured",
   "noConfiguredAccounts": "No saved profiles (uses tool native credentials)",
-  "manageAccounts": "Manage Accounts"
+  "manageAccounts": "Manage Accounts",
+  "consoleMcpTitle": "AI System Control (yi_console)",
+  "consoleMcpDesc": "Provides personal memory, cross-session collaboration, AI code review, and managed worktrees through the unified yi_console MCP gateway (yi_guide + yi_call). By default, high-impact actions (creating or messaging sessions, adding/removing worktrees) show a confirmation card in chat before executing.",
+  "consoleMcpAutoApprove": "Auto-approve all high-impact system actions (skip confirmation cards)",
+  "consoleMcpAutoApproveHint": "When enabled, high-impact system actions run immediately and leave an audit card in the timeline. Red-line actions (deleting sessions, changing host settings, credentials) remain strictly forbidden.",
+  "consoleMcpAutonomousDomains": "Or allow autonomous execution per domain (when global auto-approve is off)",
+  "consoleMcpDomainSession": "Session orchestration (create, send, interrupt, handoff, history import)",
+  "consoleMcpDomainWorktree": "Worktree management (add, remove, prune managed worktrees)"
 }

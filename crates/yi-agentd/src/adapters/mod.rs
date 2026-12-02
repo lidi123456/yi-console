@@ -37,7 +37,7 @@ pub fn review_system_hint(spec: &StartSpec) -> &'static str {
     Do NOT attempt to write, edit, delete, or commit files, or modify git state (writes are blocked). \
     Your native read/grep/glob tools and read-only shell commands (`rg`, `git diff`, `git show`, `git status`) \
     are pre-authorized without prompts—prefer them for reading files and searching code, \
-    and use `yi_review` (`review_scope`, `review_diff`) when you need the user-filtered review scope or aggregated diffs."
+    and use `yi_console` (`yi_call` with `review.scope`, `review.diff`, `review.submit_findings`) when you need the user-filtered review scope, aggregated diffs, or structured finding submission."
 }
 
 /// Everything we add to the system prompt of Claude (`--append-system-prompt`) and Codex (`developerInstructions`)

@@ -528,7 +528,7 @@ export interface PlanEntry {
 export type ComputerUseEvent = { kind: 'computer_use'; actionId: string; tool: string; status: string; message: string; durationMs: number; images: ImageRef[] };
 /** An AI browser (`yi_browser`) action; `url` is the page it ended on */
 export type BrowserUseEvent = { kind: 'browser_use'; actionId: string; tool: string; status: string; message: string; durationMs: number; url?: string; images: ImageRef[] };
-/** Personal long-term memory change made or proposed by the AI via `yi_memory` */
+/** Personal long-term memory change made or proposed by the AI via `yi_console` / `yi_memory` */
 export type MemoryEvent = {
   kind: 'memory';
   action: 'saved' | 'deleted' | 'pending_save' | 'pending_delete' | string;
@@ -543,10 +543,23 @@ export type MemoryEvent = {
   pendingId?: string | null;
 };
 
+/** High-impact (L2 Confirm) `yi_console` MCP action proposal or execution record */
+export type ConsoleActionEvent = {
+  kind: 'console_action';
+  confirmId: string;
+  status: 'pending' | 'approved' | 'rejected' | 'executed' | 'failed' | string;
+  domain: string;
+  action: string;
+  summary: string;
+  args?: unknown;
+  resultSummary?: string | null;
+};
+
 export type EventBody =
   | ComputerUseEvent
   | BrowserUseEvent
   | MemoryEvent
+  | ConsoleActionEvent
   /** `origin`: who sent it when not the person (`bot-engine`: the desktop app's Bot engine) */
   | { kind: 'user_message'; text: string; images?: ImageRef[]; origin?: string }
   | { kind: 'assistant_text'; id: string; text: string }
@@ -826,8 +839,78 @@ export interface DaemonSettings {
   allowAiSessionRename?: boolean;
   /** The AI browser (`yi_browser`) */
   browser?: BrowserSettings;
-  /** Host personal long-term memory (`yi_memory`) */
+  /** Host personal long-term memory (`yi_console` `memory.*` / `yi_memory`) */
   memory?: MemorySettings;
+  /** Unified host control-plane MCP (`yi_console`) governance settings */
+  consoleMcp?: ConsoleMcpSettings;
+}
+
+export interface ConsoleMcpSettings {
+  /** Auto-approve high-impact (L2 Confirm) `yi_console` actions without showing a confirmation card */
+  autoApproveHighImpact?: boolean;
+  /** Optional per-domain allowlist (e.g. ["session", "worktree"]) that runs L2 Confirm actions automatically */
+  autonomousDomains?: string[];
+}
+
+export interface ReviewFinding {
+  id: string;
+  severity: 'high' | 'medium' | 'low' | string;
+  title: string;
+  file?: string | null;
+  rawFile?: string | null;
+  line?: number | null;
+  summary: string;
+  suggestion?: string | null;
+  status?: 'open' | 'adopted' | 'dismissed' | string;
+  note?: string;
+  updatedBy?: string;
+  updatedAt?: number;
+  threadCount?: number;
+}
+
+export interface ReviewFindingDisposition {
+  status: 'open' | 'adopted' | 'dismissed' | string;
+  note?: string;
+  refId?: string | null;
+  updatedBy?: string;
+  updatedAt?: number;
+}
+
+export interface ReviewFindingsResponse {
+  sessionId: string;
+  parentSessionId?: string | null;
+  status: SessionStatus;
+  tool: ToolKind;
+  model?: string | null;
+  round: number;
+  hasStructured: boolean;
+  source?: 'submitted' | 'parsed' | 'none';
+  snapshotTs?: number;
+  snapshotSeq?: number;
+  prose: string;
+  review?: ReviewSessionMeta | null;
+  counts: {
+    total: number;
+    high: number;
+    medium: number;
+    low: number;
+    open: number;
+    adopted: number;
+    dismissed: number;
+  };
+  findings: ReviewFinding[];
+  dispositions: Record<string, ReviewFindingDisposition>;
+  threads: Record<string, unknown[]>;
+}
+
+export interface PendingConsoleConfirm {
+  confirmId: string;
+  sessionId: string;
+  domain: string;
+  action: string;
+  summary: string;
+  args?: unknown;
+  createdAt: number;
 }
 
 export type WorktreeCodenameStyle = 'nature' | 'city' | 'short-id';

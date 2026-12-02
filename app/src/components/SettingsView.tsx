@@ -5,7 +5,7 @@ import { getT, isEn } from '../i18n';
 import { Icon } from './Icon';
 import { errorToast, invalidateSnippets, navigate, redetectTools, toast, useStore } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type BrowserSettings, type DaemonSettings, type MemorySettings, type Snippet, type StatusLineSettings, type ToolKind, type WorktreeCodenameStyle, type WorktreeNamingMode } from '../types';
+import { TOOL_LABEL, type BrowserSettings, type ConsoleMcpSettings, type DaemonSettings, type MemorySettings, type Snippet, type StatusLineSettings, type ToolKind, type WorktreeCodenameStyle, type WorktreeNamingMode } from '../types';
 import { DEFAULT_STATUS_LINE, getStatusFields, invalidateStatusLine, TEMPLATE_VARS } from './StatusLine';
 
 const t = getT('settingsView');
@@ -252,6 +252,7 @@ export function SettingsView({ hostId }: { hostId: string }) {
       </div>
       <BrowserCard v={s.browser ?? {}} local={hostId === 'local'} onChange={(browser) => setS({ ...s, browser })} />
       <MemoryCard hostId={hostId} v={s.memory ?? { enabled: true, writePolicy: 'direct' }} onChange={(memory) => setS({ ...s, memory })} />
+      <ConsoleMcpCard v={s.consoleMcp ?? {}} onChange={(consoleMcp) => setS({ ...s, consoleMcp })} />
       <McpSettingsCard servers={s.mcpServers ?? []} onChange={(mcpServers) => setS({ ...s, mcpServers })} />
       <SnippetsCard list={s.snippets} onChange={(snippets) => setS({ ...s, snippets })} />
       <StatusLineCard v={s.statusLine} onChange={(statusLine) => setS({ ...s, statusLine })} />
@@ -294,6 +295,57 @@ const DOMAINS_SAMPLE = ['example.com', '*.example.com', 'localhost'].join('\n');
 
 /** Categories the host can always refuse (`deniedActions`), the risky ones first */
 const DENIABLE = ['eval', 'upload', 'download', 'network', 'storage', 'fill', 'click', 'interact'] as const;
+
+/** Host governance settings for the unified `yi_console` MCP gateway */
+function ConsoleMcpCard({ v, onChange }: { v: ConsoleMcpSettings; onChange: (v: ConsoleMcpSettings) => void }) {
+  const autoAll = !!v.autoApproveHighImpact;
+  const domains = new Set(v.autonomousDomains ?? []);
+  const toggleDomain = (domain: string, checked: boolean) => {
+    const next = new Set(domains);
+    if (checked) next.add(domain);
+    else next.delete(domain);
+    onChange({
+      ...v,
+      autonomousDomains: next.size ? [...next] : undefined,
+    });
+  };
+  return (
+    <div className="card">
+      <div className="card-title">{t('consoleMcpTitle')}</div>
+      <p className="muted small">{t('consoleMcpDesc')}</p>
+      <div className="form">
+        <label className="check">
+          <input
+            type="checkbox"
+            checked={autoAll}
+            onChange={(e) => onChange({ ...v, autoApproveHighImpact: e.target.checked || undefined })}
+          />
+          {t('consoleMcpAutoApprove')}
+        </label>
+        <p className="muted small">{t('consoleMcpAutoApproveHint')}</p>
+        <div className="small">{t('consoleMcpAutonomousDomains')}</div>
+        <label className="check">
+          <input
+            type="checkbox"
+            disabled={autoAll}
+            checked={autoAll || domains.has('session')}
+            onChange={(e) => toggleDomain('session', e.target.checked)}
+          />
+          {t('consoleMcpDomainSession')}
+        </label>
+        <label className="check">
+          <input
+            type="checkbox"
+            disabled={autoAll}
+            checked={autoAll || domains.has('worktree')}
+            onChange={(e) => toggleDomain('worktree', e.target.checked)}
+          />
+          {t('consoleMcpDomainWorktree')}
+        </label>
+      </div>
+    </div>
+  );
+}
 
 /** Host settings of personal long-term memory (`yi_memory`) */
 function MemoryCard({ hostId, v, onChange }: { hostId: string; v: MemorySettings; onChange: (v: MemorySettings) => void }) {
