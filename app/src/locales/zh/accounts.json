@@ -213,5 +213,7 @@
   "convertToApiKey": "转为 API Key 账号",
   "convertToOauth": "改用 ChatGPT 授权",
   "convertToApiKeyConfirm": "把「{{label}}」转为 provider {{provider}} 的 API Key 账号：保存环境变量 {{env}} 现在的值作为它的 Key，继续走这个 provider。原来的 ChatGPT 授权会备份，之后可以改回。",
-  "convertToOauthConfirm": "让「{{label}}」不再使用 provider {{provider}}：从它的 config.toml 删除 model_provider，之后启动的会话改用 ChatGPT 授权和该套餐的额度。"
+  "convertToOauthConfirm": "让「{{label}}」不再使用 provider {{provider}}：从它的 config.toml 删除 model_provider，之后启动的会话改用 ChatGPT 授权和该套餐的额度。",
+  "switchHost": "切换主机",
+  "hostAccountCount_other": "{{count}} 个账号"
 }

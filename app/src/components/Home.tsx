@@ -7,10 +7,11 @@ import { sideChatTitle } from '../sideChat';
 import { errorToast, navigate, openNewSession, useStore } from '../store';
 import { rpc } from '../transport';
 import type { HostEntry } from '../store';
-import { isHostSession, sessionProjectDir, type SessionInfo } from '../types';
+import { isHostSession, sessionProjectDir, supportsAccountsTool, TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
 import { basename, fmtTokens, lsGet, lsSet, shortPath, timeAgo } from '../util';
+import { openAccountManager } from './AccountManagerModal';
 import { Icon, ToolBadge } from './Icon';
-import { FeedPanel, ProjectPanel, QuickStart, QuotaDialog, WeekPanel } from './OverviewPanels';
+import { FeedPanel, ProjectPanel, QuotaDialog, WeekPanel } from './OverviewPanels';
 import { openMenu } from './Overlay';
 import { sessionMenu, showChanges, sideSessionMenu } from './SessionActions';
 import { BotBoard } from './BotBoard';
@@ -557,10 +558,46 @@ export function Home() {
 
   // Elapsed minutes on running cards and "x ago" texts: every 30 s while something runs, else every 5 minutes
   const now = useNow(cols.run.length ? 30_000 : 300_000);
-  const connected = hosts.filter((h) => h.status.status === 'connected');
+  const connected = useMemo(() => hosts.filter((h) => h.status.status === 'connected'), [hosts]);
   const multi = hosts.length > 1;
   const limited = all.some((x) => x.s.autoResume || x.s.autoResumePaused || (x.s.limitHits ?? 0) > 0);
   const shownTab = tab ?? COLS.find((c) => cols[c].length > 0) ?? 'attn';
+  const accountStats = useMemo(() => {
+    void lang;
+    let total = 0;
+    const lines: string[] = [];
+    for (const h of connected) {
+      const parts: string[] = [];
+      for (const ti of h.status.hello?.tools ?? []) {
+        if (!supportsAccountsTool(ti.kind)) continue;
+        const cnt = ti.accountCount ?? 0;
+        total += cnt;
+        if (ti.activeAccountLabel) parts.push(`${TOOL_LABEL[ti.kind]}: ${ti.activeAccountLabel}`);
+        else if (cnt > 0) parts.push(`${TOOL_LABEL[ti.kind]} (${cnt})`);
+      }
+      if (parts.length) lines.push(connected.length > 1 ? `${h.config.name} · ${parts.join(' · ')}` : parts.join(' · '));
+    }
+    return { total, tip: lines.length ? lines.join('\n') : t('accountsTip') };
+  }, [connected, lang]);
+
+  const openAccounts = () => {
+    const rememberedHost = lsGet('last-host', '');
+    const targetHost =
+      connected.find((h) => h.config.id === rememberedHost) ??
+      connected.find((h) => (h.status.hello?.tools ?? []).some((ti) => supportsAccountsTool(ti.kind) && (ti.accountCount ?? 0) > 0)) ??
+      connected[0];
+    if (!targetHost) return;
+    const hostTools = targetHost.status.hello?.tools ?? [];
+    const lastTool = lsGet<ToolKind>('last-tool', 'claude');
+    const pickTool =
+      (supportsAccountsTool(lastTool) && hostTools.some((ti) => ti.kind === lastTool && (ti.available || (ti.accountCount ?? 0) > 0))
+        ? lastTool
+        : undefined) ??
+      hostTools.find((ti) => supportsAccountsTool(ti.kind) && (ti.accountCount ?? 0) > 0)?.kind ??
+      hostTools.find((ti) => supportsAccountsTool(ti.kind) && ti.available)?.kind;
+    openAccountManager({ hostId: targetHost.config.id, tool: pickTool });
+  };
+
   const filterName = useMemo(() => {
     if (!filter) return '';
     const x = hostItems.find((i) => projKey(i.hostId, sessionProjectDir(i.s)) === filter);
@@ -593,6 +630,13 @@ export function Home() {
           </div>
         )}
         {connected.length > 0 && (
+          <button className="btn" onClick={openAccounts} title={accountStats.tip}>
+            <Icon name="key" size={13} />
+            <span>{t('accounts')}</span>
+            {accountStats.total > 0 && <span className="ov-acc-cnt">{accountStats.total}</span>}
+          </button>
+        )}
+        {connected.length > 0 && (
           <button className="btn" onClick={() => setQuota(true)} title={limited ? t('aToolHitItsLimit') : undefined}>
             {limited && <span className="ov-warn-dot" />}
             {t('quota')}
@@ -615,7 +659,6 @@ export function Home() {
           </button>
         </div>
       )}
-      {hosts.length > 0 && <QuickStart hosts={hosts} sessions={sessions} />}
 
       {botView && <BotBoard />}
       {!botView && (

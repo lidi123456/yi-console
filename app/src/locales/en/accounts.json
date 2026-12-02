@@ -213,5 +213,8 @@
   "convertToApiKey": "Convert to API key account",
   "convertToOauth": "Use the ChatGPT login",
   "convertToApiKeyConfirm": "Convert \"{{label}}\" to an API key account for provider {{provider}}: the current value of {{env}} is saved as its key and it keeps using that provider. The ChatGPT login is backed up so you can switch back.",
-  "convertToOauthConfirm": "Stop \"{{label}}\" using provider {{provider}}: model_provider is removed from its config.toml, and sessions started afterwards use the ChatGPT login and that plan's quota."
+  "convertToOauthConfirm": "Stop \"{{label}}\" using provider {{provider}}: model_provider is removed from its config.toml, and sessions started afterwards use the ChatGPT login and that plan's quota.",
+  "switchHost": "Switch host",
+  "hostAccountCount_one": "{{count}} account",
+  "hostAccountCount_other": "{{count}} accounts"
 }

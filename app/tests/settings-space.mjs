@@ -242,6 +242,35 @@ try {
     await shot(portsPage, 'E2E-12-ports-page-light');
     await portsPage.close();
 
+    // 10. Overview Page: QuickStart removed + Accounts quick button with count pill + multi-host modal switcher
+    const ovPage = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1.5, locale: 'zh-CN' });
+    ovPage.on('pageerror', (e) => errors.push(`ov pageerror: ${e}`));
+    ovPage.on('console', (m) => {
+      if (m.type() === 'error') errors.push(`ov console.error: ${m.text()}`);
+    });
+    await ovPage.goto(`${BASE}?page=home`, { waitUntil: 'networkidle' });
+    await ovPage.waitForSelector('.ov-head');
+    assert.equal(await ovPage.locator('.ov-qs').count(), 0, 'QuickStart input box should be removed from Overview');
+    const accBtn = ovPage.locator('.ov-head button', { hasText: '账号' });
+    assert.equal(await accBtn.count(), 1, 'Overview header should show Accounts quick button');
+    assert.equal(await accBtn.locator('.ov-acc-cnt').textContent(), '8', 'Accounts button should show aggregated count pill (6 + 2)');
+    await shot(ovPage, 'E2E-13-overview-accounts-entry');
+
+    // Click Accounts button -> opens AccountManagerModal with multi-host switcher
+    await accBtn.click();
+    await ovPage.waitForSelector('.modal.acc2 .acc2-host-btn');
+    await ovPage.waitForSelector('.modal.acc2 .acc2-card');
+    assert.ok((await ovPage.locator('.modal.acc2 .acc2-host-btn').textContent()).includes('本机'), 'modal should open on default connected host');
+    await ovPage.locator('.modal.acc2 .acc2-host-btn').click();
+    await ovPage.waitForSelector('.ctx-menu');
+    await ovPage.locator('.ctx-menu button', { hasText: 'dev-server' }).click();
+    await ovPage.waitForTimeout(200);
+    assert.ok((await ovPage.locator('.modal.acc2 .acc2-host-btn').textContent()).includes('dev-server'), 'host switcher should switch modal to dev-server');
+    assert.ok((await ovPage.locator('.modal.acc2 .acc2-list').textContent()).includes('dev-work@company.com'), 'switched host accounts should load');
+    await shot(ovPage, 'E2E-14-account-modal-host-switcher');
+    assert.equal(await ovPage.locator('.toast-error').count(), 0, 'overview + accounts flow should have zero error toasts');
+    await ovPage.close();
+
     assert.equal(errors.length, 0, `Browser errors:\n${errors.join('\n')}`);
     console.error('ALL E2E ASSERTIONS PASSED');
   } finally {

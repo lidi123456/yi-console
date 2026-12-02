@@ -211,6 +211,47 @@ class FixtureSocket {
             { port: 5432, addr: '0.0.0.0', pid: 1092, process: 'postgres' },
           ],
         };
+      } else if (method === 'tools.accounts.list') {
+        const isDev = hostId === 'dev';
+        result = {
+          tools: [
+            {
+              tool: 'claude',
+              oauthIsolation: 'isolated',
+              supportsInteractiveLogin: true,
+              supportsDeviceAuth: false,
+              autoFailover: true,
+              accounts: isDev
+                ? [
+                    { id: 'dev-c1', label: 'dev-work@company.com', authKind: 'oauth', active: true, state: 'ready', allowAutoFailover: true, inUseSessions: 1, identity: { email: 'dev-work@company.com', plan: 'Max' } },
+                    { id: 'dev-c2', label: 'dev-backup@studio.dev', authKind: 'oauth', active: false, state: 'ready', allowAutoFailover: true, inUseSessions: 0, identity: { email: 'dev-backup@studio.dev', plan: 'Pro' } },
+                  ]
+                : [
+                    { id: 'loc-c1', label: 'work@company.com', authKind: 'oauth', active: true, state: 'ready', allowAutoFailover: true, inUseSessions: 2, identity: { email: 'work@company.com', plan: 'Pro' } },
+                    { id: 'loc-c2', label: 'backup@studio.dev', authKind: 'oauth', active: false, state: 'ready', allowAutoFailover: true, inUseSessions: 0, identity: { email: 'backup@studio.dev', plan: 'Max' } },
+                    { id: 'loc-c3', label: 'Anthropic API Key', authKind: 'apiKey', active: false, state: 'ready', allowAutoFailover: true, inUseSessions: 0, identity: {} },
+                  ],
+              nativeStatus: { loggedIn: true, authMethod: 'OAuth', matchedAccountId: isDev ? 'dev-c1' : 'loc-c1' },
+            },
+            {
+              tool: 'codex',
+              oauthIsolation: 'isolated',
+              supportsInteractiveLogin: true,
+              supportsDeviceAuth: true,
+              autoFailover: true,
+              accounts: isDev
+                ? []
+                : [
+                    { id: 'loc-x1', label: 'API Key · azure', authKind: 'apiKey', active: true, state: 'ready', allowAutoFailover: true, inUseSessions: 0, identity: {} },
+                    { id: 'loc-x2', label: 'chatgpt-backup', authKind: 'oauth', active: false, state: 'ready', allowAutoFailover: true, inUseSessions: 0, identity: { email: 'dev@example.com' } },
+                  ],
+              nativeStatus: { loggedIn: false },
+            },
+          ],
+          logins: [],
+        };
+      } else if (method === 'tools.quotas') {
+        result = { tools: [] };
       } else if (method === 'session.list' || method === 'clients.list') {
         result = [];
       } else if (method === 'settings.uiLang') {
@@ -247,7 +288,8 @@ setState({
   transport: 'open',
 });
 const initialPage = query.get('page');
-if (initialPage === 'memory') navigate({ kind: 'memory', hostId: initialHost, cwd: '/home/demo/yi-console' });
+if (initialPage === 'home') navigate({ kind: 'home' });
+else if (initialPage === 'memory') navigate({ kind: 'memory', hostId: initialHost, cwd: '/home/demo/yi-console' });
 else if (initialPage === 'ports') navigate({ kind: 'ports', hostId: initialHost });
 else openSettings({ section: initialSection, hostId: initialHost });
 

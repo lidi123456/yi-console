@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type DragEvent, type MouseEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent } from 'react';
 import { getT, trErr, useLang } from '../i18n';
 import { errorToast, onAccountLogin, onAccountsUpdated, toast, useStore } from '../store';
 import { rpc } from '../transport';
@@ -108,6 +108,7 @@ export function AccountManagerHost() {
   if (!req) return null;
   return (
     <AccountManagerModal
+      key={`${req.hostId}::${req.sessionId ?? ''}::${req.tool ?? ''}`}
       hostId={req.hostId}
       initialTool={req.tool}
       sessionId={req.sessionId}
@@ -126,7 +127,7 @@ type LayerState =
   | { k: 'export'; text: string };
 
 export function AccountManagerModal({
-  hostId,
+  hostId: initialHostId,
   initialTool,
   sessionId,
   currentSessionAccountId,
@@ -139,7 +140,12 @@ export function AccountManagerModal({
   onClose: () => void;
 }) {
   const lang = useLang();
-  const isLocal = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind === 'local');
+  const hosts = useStore((st) => st.hosts);
+  const connectedHosts = useMemo(() => hosts.filter((h) => h.status.status === 'connected'), [hosts]);
+  const [hostId, setHostId] = useState(initialHostId);
+  const activeHost = hosts.find((h) => h.config.id === hostId);
+  const isLocal = activeHost?.config.kind === 'local';
+  const canSwitchHost = !sessionId && connectedHosts.some((h) => h.config.id !== hostId);
   const [tool, setTool] = useState<ToolKind>(() => (initialTool && supportsAccountsTool(initialTool) ? initialTool : 'claude'));
   const [summaries, setSummaries] = useState<Record<string, ToolAccountsSummary>>({});
   const [quotasByAcc, setQuotasByAcc] = useState<Record<string, AccountQuotaEntry>>({});
@@ -152,12 +158,19 @@ export function AccountManagerModal({
   const [sessionAccId, setSessionAccId] = useState(currentSessionAccountId ?? null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [order, setOrder] = useState<string[] | null>(null);
+  const hostIdRef = useRef(hostId);
+  hostIdRef.current = hostId;
+  const mountedRef = useRef(true);
+  const hostEpochRef = useRef(0);
+  const probeReqRef = useRef(0);
 
   useBack(true, onClose);
 
   useEffect(() => {
+    mountedRef.current = true;
     accountManagerDepth++;
     return () => {
+      mountedRef.current = false;
       accountManagerDepth = Math.max(0, accountManagerDepth - 1);
     };
   }, []);
@@ -174,17 +187,34 @@ export function AccountManagerModal({
   }, [onClose, layer]);
 
   const loadToolQuotas = useCallback(
-    async (targetTool: ToolKind, refresh: boolean, refreshInactive: boolean) => {
-      if (refresh || refreshInactive) setProbing(true);
+    async (targetTool: ToolKind, refresh: boolean, refreshInactive: boolean): Promise<boolean> => {
+      if (hostIdRef.current !== hostId || !mountedRef.current) return false;
+      const epoch = hostEpochRef.current;
+      const isProbe = refresh || refreshInactive;
+      const probeId = isProbe ? ++probeReqRef.current : 0;
+      if (isProbe) setProbing(true);
       try {
         const res = await rpc<ToolsQuotasResponse>(hostId, 'tools.quotas', { tool: targetTool, refresh, refreshInactive });
+        if (hostEpochRef.current !== epoch || hostIdRef.current !== hostId || !mountedRef.current) return false;
         const next: Record<string, AccountQuotaEntry> = {};
         for (const grp of res.tools ?? []) for (const entry of grp.accounts ?? []) next[entry.accountId] = entry;
         setQuotasByAcc((prev) => ({ ...prev, ...next }));
+        return true;
       } catch (e) {
-        if (refresh || refreshInactive) errorToast(e);
+        if (isProbe && hostEpochRef.current === epoch && hostIdRef.current === hostId && mountedRef.current) {
+          errorToast(e);
+        }
+        return false;
       } finally {
-        if (refresh || refreshInactive) setProbing(false);
+        if (
+          isProbe &&
+          hostEpochRef.current === epoch &&
+          hostIdRef.current === hostId &&
+          mountedRef.current &&
+          probeReqRef.current === probeId
+        ) {
+          setProbing(false);
+        }
       }
     },
     [hostId],
@@ -192,12 +222,15 @@ export function AccountManagerModal({
 
   const loadAccounts = useCallback(
     async (targetTool?: ToolKind) => {
+      if (hostIdRef.current !== hostId || !mountedRef.current) return;
+      const epoch = hostEpochRef.current;
       setLoading(true);
       try {
         const r = await rpc<{ tools: ToolAccountsSummary[]; logins?: AccountLoginUpdate[] }>(hostId, 'tools.accounts.list', {
           tool: targetTool,
           checkNative: true,
         });
+        if (hostEpochRef.current !== epoch || hostIdRef.current !== hostId || !mountedRef.current) return;
         setSummaries((prev) => {
           const next = { ...prev };
           for (const s of r.tools ?? []) next[s.tool] = s;
@@ -211,9 +244,9 @@ export function AccountManagerModal({
           setLayer((l) => l ?? { k: 'login', mode: active.mode, loginKind: loginKindOf(active.tool, active.mode) });
         }
       } catch (e) {
-        errorToast(e);
+        if (hostEpochRef.current === epoch && hostIdRef.current === hostId && mountedRef.current) errorToast(e);
       } finally {
-        setLoading(false);
+        if (hostEpochRef.current === epoch && hostIdRef.current === hostId && mountedRef.current) setLoading(false);
       }
     },
     [hostId, tool],
@@ -222,7 +255,10 @@ export function AccountManagerModal({
 
   useEffect(() => {
     void loadAccounts();
-    // Only on open: later reloads are per tool
+    return () => {
+      hostEpochRef.current += 1;
+    };
+    // Only on open or host switch: later reloads are per tool
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hostId]);
 
@@ -466,15 +502,19 @@ export function AccountManagerModal({
   };
 
   const refreshClick = (e: MouseEvent) => {
-    const refresh = () => void loadToolQuotas(tool, true, false).then(() => loadAccounts(tool));
+    const runRefresh = (refreshInactive: boolean) => {
+      void loadToolQuotas(tool, true, refreshInactive).then((ok) => {
+        if (ok) void loadAccounts(tool);
+      });
+    };
     if (isolation === 'hostActive' && accounts.length > 1) {
       openMenu(e, [
-        { label: tx('refreshQuotas'), icon: 'refresh', run: refresh },
-        { label: tx('probeAllQuotas'), icon: 'refresh', run: () => void loadToolQuotas(tool, true, true).then(() => loadAccounts(tool)) },
+        { label: tx('refreshQuotas'), icon: 'refresh', run: () => runRefresh(false) },
+        { label: tx('probeAllQuotas'), icon: 'refresh', run: () => runRefresh(true) },
       ]);
       return;
     }
-    refresh();
+    runRefresh(false);
   };
 
   const ns = summary?.nativeStatus;
@@ -494,6 +534,23 @@ export function AccountManagerModal({
   const captureOpt = options.find((o) => o.kind === 'capture');
   const captureSource = captureOpt?.kind === 'capture' ? captureOpt.source : undefined;
 
+  const switchHost = (nextHostId: string) => {
+    if (nextHostId === hostId || busy || loginJob?.running) return;
+    hostIdRef.current = nextHostId;
+    hostEpochRef.current += 1;
+    probeReqRef.current += 1;
+    setHostId(nextHostId);
+    setSummaries({});
+    setQuotasByAcc({});
+    setProbing(false);
+    setLoading(true);
+    setLayer(null);
+    setLoginJob(null);
+    setDetails(false);
+    setOrder(null);
+    setDragId(null);
+  };
+
   const switchTool = (k: ToolKind) => {
     if (k === tool) return;
     setTool(k);
@@ -509,6 +566,36 @@ export function AccountManagerModal({
       <div className="modal acc2" role="dialog" onMouseDown={(e) => e.stopPropagation()}>
         <nav className="acc2-rail" aria-label={tx('toolSelector')}>
           <div className="acc2-rail-title">{tx('title')}</div>
+          {canSwitchHost && (
+            <button
+              type="button"
+              className="acc2-host-btn"
+              disabled={busy || !!loginJob?.running}
+              title={tx('switchHost')}
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                openMenu(
+                  { clientX: r.left, clientY: r.bottom + 4 },
+                  connectedHosts.map((h) => {
+                    const cnt = (h.status.hello?.tools ?? []).reduce(
+                      (sum, ti) => sum + (supportsAccountsTool(ti.kind) ? (ti.accountCount ?? 0) : 0),
+                      0,
+                    );
+                    return {
+                      label: h.config.name,
+                      hint: cnt > 0 ? tx('hostAccountCount', { count: cnt }) : undefined,
+                      active: h.config.id === hostId,
+                      run: () => switchHost(h.config.id),
+                    };
+                  }),
+                );
+              }}
+            >
+              <span className={`sdot ${activeHost?.status.status === 'connected' ? 'sdot-ok' : 'sdot-idle'}`} />
+              <span className="acc2-host-name truncate">{activeHost?.config.name ?? hostId}</span>
+              <Icon name="down" size={11} />
+            </button>
+          )}
           {ACCOUNT_TOOLS.map((k) => {
             const s = summaries[k];
             const n = s?.accounts.length ?? 0;

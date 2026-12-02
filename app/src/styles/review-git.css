@@ -2833,19 +2833,16 @@
   max-width: 220px;
 }
 
-.ns-wt-chip.active,
-.ov-pick.ov-wt-pick.active {
+.ns-wt-chip.active {
   background: color-mix(in srgb, var(--ok) 12%, var(--panel));
   border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
   color: var(--ok);
   font-weight: 500;
 }
-.ns-wt-chip[aria-expanded='true'],
-.ov-pick.ov-wt-pick[aria-expanded='true'] {
+.ns-wt-chip[aria-expanded='true'] {
   box-shadow: 0 0 0 2px var(--focus);
 }
-.ns-wt-chip.active[aria-expanded='true'],
-.ov-pick.ov-wt-pick.active[aria-expanded='true'] {
+.ns-wt-chip.active[aria-expanded='true'] {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 22%, transparent);
 }
 

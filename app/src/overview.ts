@@ -1,8 +1,8 @@
 // State behind the overview page (components/Home.tsx) that lives only on this device: which finished turns were
-// seen, drafts of sessions to start later, and the recent activity feed. Kept out of store.ts, which only feeds it
+// seen and the recent activity feed. Kept out of store.ts, which only feeds it
 // (`markSeen` on navigation, `recordChange` on session.updated).
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { isHostSession, isSideChatSession, type SessionInfo, type ToolKind } from './types';
+import { isHostSession, isSideChatSession, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
 
 const key = (hostId: string, sid: string) => `${hostId}::${sid}`;
@@ -167,47 +167,8 @@ if (typeof window !== 'undefined') {
     } else if (e.key === SIDE_INIT_KEY) {
       sideHostInit = lsGet(SIDE_INIT_KEY, {});
       seenSig.bump();
-    } else if (e.key === DRAFTS_KEY) {
-      drafts = lsGet(DRAFTS_KEY, []);
-      draftSig.bump();
     }
   });
-}
-
-// ---------- Drafts ----------
-
-export interface Draft {
-  id: string;
-  text: string;
-  hostId: string;
-  cwd: string;
-  tool: ToolKind;
-  perm: string;
-  at: number;
-}
-
-const DRAFTS_KEY = 'ov-drafts';
-const DRAFTS_MAX = 50;
-const draftSig = signal();
-let drafts: Draft[] = lsGet(DRAFTS_KEY, []);
-
-const saveDrafts = (list: Draft[]) => {
-  drafts = list.slice(0, DRAFTS_MAX);
-  lsSet(DRAFTS_KEY, drafts);
-  draftSig.bump();
-};
-
-export function addDraft(d: Omit<Draft, 'id' | 'at'> & { id?: string; at?: number }) {
-  saveDrafts([{ ...d, id: d.id ?? `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, at: d.at ?? Date.now() }, ...drafts]);
-}
-
-export function removeDraft(id: string) {
-  saveDrafts(drafts.filter((d) => d.id !== id));
-}
-
-export function useDrafts(): Draft[] {
-  draftSig.use();
-  return drafts;
 }
 
 // ---------- Activity feed ----------
