@@ -145,10 +145,11 @@ export interface OpenFileFlags {
 
 /** Construct a typed text or binary `OpenFile` from a daemon `fs.read` response. */
 export function openFileFromFsRead(r: FsReadResult, rev: number): OpenTextFile | OpenBinaryFile {
+  const path = /^\\\\\?\\[a-z]:/i.test(r.path) ? r.path.slice(4) : r.path;
   if (r.binary) {
     return {
       kind: 'binary',
-      path: r.path,
+      path,
       size: r.size,
       modified: r.modified,
       rev,
@@ -156,7 +157,7 @@ export function openFileFromFsRead(r: FsReadResult, rev: number): OpenTextFile |
   }
   return {
     kind: 'text',
-    path: r.path,
+    path,
     content: r.content,
     draft: r.content,
     truncated: r.truncated,

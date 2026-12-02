@@ -91,6 +91,7 @@ import {
   type OpenPdfFile,
   type OpenUntitledFile,
 } from '../fileTabPredicates';
+import { decidePostCloseAction, renameOpenTabInPlace, replaceTabPath, resolveFallbackTab, upsertOpenTab } from '../fileTabState';
 import { INSERT_COMPOSER, setCopiedRef, toB64 } from '../composerBridge';
 import { FileIcon, gitMark, LineStat } from './fileIcons';
 import {
@@ -250,8 +251,13 @@ export function FilePanel({
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   // Opened files (tabs); the current file is file
   const [tabs, setTabs] = useState<string[]>([]);
-  const openTabsRef = useRef(tabs);
-  openTabsRef.current = tabs;
+  const openTabsRef = useRef<string[]>([]);
+  const commitTabs = (next: string[] | ((prev: string[]) => string[])) => {
+    const resolved = typeof next === 'function' ? next(openTabsRef.current) : next;
+    openTabsRef.current = resolved;
+    setTabs(resolved);
+    return resolved;
+  };
   // Native webviews (NativeWeb.tsx) stay parked while their tab is open, so switching tabs doesn't reload them
   const panelId = useRef(`${Math.random()}`).current;
   useLayoutEffect(() => registerWebTabs(panelId, tabs.filter(isWebTab).map((t) => `${hostId}|${t}`)), [tabs, hostId]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -359,6 +365,7 @@ export function FilePanel({
   // "Open in Search" from Peek References: populate query in GrepPanel
   const [grepQuery, setGrepQuery] = useState<{ query: string; caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; n: number } | null>(null);
   const openSeqRef = useRef(0);
+  const pendingOpenPathRef = useRef<string | null>(null);
   const showDiffRef = useRef(showDiff);
   showDiffRef.current = showDiff;
   const compareRef = useRef(compare);
@@ -376,6 +383,22 @@ export function FilePanel({
   >(async () => 'failed');
   const fileRef = useRef(file);
   fileRef.current = file;
+  const commitFile = (next: OpenFile | null) => {
+    fileRef.current = next;
+    setFile(next);
+  };
+  const clearActiveFile = () => {
+    commitFile(null);
+    setShowDiff(false);
+    setCompare(null);
+    secondRef.current = null;
+    setSecond(null);
+    setSaveState(null);
+    setSaveError('');
+  };
+  const loadFallbackTabRef = useRef<
+    (preferredIndex: number, preferredPath?: string | null, quiet?: boolean, initialTried?: ReadonlySet<string>) => Promise<void>
+  >(async () => {});
   const imageFallbackTriedRef = useRef<Set<string>>(new Set());
   const isNavPathAvailableRef = useRef<(path: string) => boolean>(() => true);
   isNavPathAvailableRef.current = (p: string) => {
@@ -487,6 +510,8 @@ export function FilePanel({
 
   const updateFileDraft = useCallback(
     (targetPath: string, targetRev: number, draft: string) => {
+      // Ignore late debounced/unmount flushes for tabs that have already been closed during fallback.
+      if (!openTabsRef.current.includes(targetPath)) return;
       const cur = fileRef.current;
       if (cur && cur.path === targetPath && cur.rev === targetRev && hasTextBuffer(cur)) {
         if (cur.kind === 'untitled') untitled.set(targetPath, draft);
@@ -823,7 +848,7 @@ export function FilePanel({
           const r = await previewFileUrl(hostId, path, 'image');
           opened = {
             kind: 'image',
-            path: r.path || path,
+            path: unverbatim(r.path || path),
             size: r.size ?? 0,
             modified: r.modified ?? 0,
             image: r.url,
@@ -831,14 +856,14 @@ export function FilePanel({
           };
         } else {
           const r = await rpc<{ path: string; size: number; modified: number; base64: string }>(hostId, 'fs.read', { path, image: true });
-          opened = { kind: 'image', path: r.path, size: r.size, modified: r.modified, image: `data:${mime};base64,${r.base64}`, rev: nextFileRev() };
+          opened = { kind: 'image', path: unverbatim(r.path || path), size: r.size, modified: r.modified, image: `data:${mime};base64,${r.base64}`, rev: nextFileRev() };
         }
       } else if (extOf(path) === 'pdf') {
         if (isLocal && (await supportsStreamingFilePreview())) {
           const r = await previewFileUrl(hostId, path, 'pdf');
           opened = {
             kind: 'pdf',
-            path: r.path || path,
+            path: unverbatim(r.path || path),
             size: r.size ?? 0,
             modified: r.modified ?? 0,
             pdfSrc: r.url,
@@ -846,7 +871,7 @@ export function FilePanel({
           };
         } else {
           const r = await rpc<{ path: string; size: number; modified: number; base64: string }>(hostId, 'fs.read', { path, raw: true });
-          opened = { kind: 'pdf', path: r.path, size: r.size, modified: r.modified, pdf: r.base64, rev: nextFileRev() };
+          opened = { kind: 'pdf', path: unverbatim(r.path || path), size: r.size, modified: r.modified, pdf: r.base64, rev: nextFileRev() };
         }
       } else {
         const r = await rpc<FsReadResult>(hostId, 'fs.read', { path });
@@ -891,7 +916,7 @@ export function FilePanel({
         mode === 'image'
           ? {
               kind: 'image',
-              path: r.path || targetPath,
+              path: unverbatim(r.path || targetPath),
               size: r.size ?? 0,
               modified: r.modified ?? 0,
               image: r.url,
@@ -899,7 +924,7 @@ export function FilePanel({
             }
           : {
               kind: 'pdf',
-              path: r.path || targetPath,
+              path: unverbatim(r.path || targetPath),
               size: r.size ?? 0,
               modified: r.modified ?? 0,
               pdfSrc: r.url,
@@ -921,7 +946,7 @@ export function FilePanel({
       if (r.modified === cached.modified && r.size === cached.size && dataUrl === cached.image) return 'unchanged';
       const fresh: OpenImageFile = {
         kind: 'image',
-        path: r.path || targetPath,
+        path: unverbatim(r.path || targetPath),
         size: r.size,
         modified: r.modified,
         image: dataUrl,
@@ -942,7 +967,7 @@ export function FilePanel({
       if (r.modified === cached.modified && r.size === cached.size && b64 === cached.pdf) return 'unchanged';
       const fresh: OpenPdfFile = {
         kind: 'pdf',
-        path: r.path || targetPath,
+        path: unverbatim(r.path || targetPath),
         size: r.size,
         modified: r.modified,
         pdf: b64,
@@ -976,7 +1001,14 @@ export function FilePanel({
       const res = await revalidateFile(cached, reqPath);
       if (res === 'unchanged') return;
       const live = fileRef.current;
-      if (!live || live.path !== cached.path || live.rev !== cached.rev || isDirtyOpenFile(live) || hasUnsyncedEdits()) {
+      if (
+        !live ||
+        live.path !== cached.path ||
+        live.rev !== cached.rev ||
+        !openTabsRef.current.includes(cached.path) ||
+        isDirtyOpenFile(live) ||
+        hasUnsyncedEdits()
+      ) {
         return;
       }
       fileRef.current = res;
@@ -990,7 +1022,14 @@ export function FilePanel({
       dropCachedFile(reqPath ?? cached.path);
       loadGit(true);
       const live = fileRef.current;
-      if (!live || live.path !== cached.path || live.rev !== cached.rev || isDirtyOpenFile(live) || hasUnsyncedEdits()) {
+      if (
+        !live ||
+        live.path !== cached.path ||
+        live.rev !== cached.rev ||
+        !openTabsRef.current.includes(cached.path) ||
+        isDirtyOpenFile(live) ||
+        hasUnsyncedEdits()
+      ) {
         return;
       }
       if (!quiet) errorToast(e);
@@ -1022,13 +1061,14 @@ export function FilePanel({
         treeGenRef.current !== gen ||
         fileRef.current?.kind !== 'image' ||
         fileRef.current.path !== target.path ||
-        fileRef.current.rev !== target.rev
+        fileRef.current.rev !== target.rev ||
+        !openTabsRef.current.includes(target.path)
       ) {
         return false;
       }
       const fresh: OpenImageFile = {
         kind: 'image',
-        path: r.path || target.path,
+        path: target.path,
         size: r.size,
         modified: r.modified,
         image: `data:${mime};base64,${r.base64}`,
@@ -1211,69 +1251,93 @@ export function FilePanel({
     const seq = ++openSeqRef.current;
     setOpeningPath(null);
     const path = unverbatim(path0);
+    pendingOpenPathRef.current = path;
     const jump = () => at && setGoto({ ...at, n: Date.now() });
     const cur = fileRef.current;
+    const curOpen = !!cur && openTabsRef.current.includes(cur.path);
     const prevPoint =
-      cur && (cur.kind === 'side' || cur.kind === 'review')
-        ? { path: cur.path, line: 1, col: 0, diff: false }
-        : cur && cur.kind !== 'web' && cur.kind !== 'untitled'
-          ? {
-              path: cur.path,
-              line: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.line : 1,
-              col: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.col : 0,
-              diff: showDiffRef.current || cur.kind === 'commit' || !!compareRef.current,
-              side: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.side : undefined,
-              comparePath: compareRef.current && !compareRef.current.replace ? compareRef.current.path : undefined,
+      !curOpen
+        ? null
+        : cur.kind === 'side' || cur.kind === 'review'
+          ? { path: cur.path, line: 1, col: 0, diff: false }
+          : cur.kind !== 'web' && cur.kind !== 'untitled'
+            ? {
+                path: cur.path,
+                line: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.line : 1,
+                col: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.col : 0,
+                diff: showDiffRef.current || cur.kind === 'commit' || !!compareRef.current,
+                side: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.side : undefined,
+                comparePath: compareRef.current && !compareRef.current.replace ? compareRef.current.path : undefined,
+              }
+            : null;
+    if (curOpen && cur.path === path) {
+      try {
+        const canDiff = cur.kind === 'commit' || cur.kind === 'deleted' || !!opts?.comparePath || hasChange(path);
+        if (opts?.comparePath) {
+          flushActiveEditor();
+          if (norm(compareRef.current?.path ?? '') !== norm(opts.comparePath)) {
+            setOpeningPath(opts.comparePath);
+            const cf = await readFileValidated(opts.comparePath, !!opts?.quiet);
+            if (openSeqRef.current === seq) setOpeningPath(null);
+            if (openSeqRef.current !== seq) return 'cancelled';
+            if (!cf) {
+              if (fileRef.current && !openTabsRef.current.includes(fileRef.current.path)) {
+                void loadFallbackTabRef.current(openTabsRef.current.length - 1, null, !!opts?.quiet);
+              }
+              return 'failed';
             }
-          : null;
-    if (cur?.path === path) {
-      const canDiff = cur.kind === 'commit' || cur.kind === 'deleted' || !!opts?.comparePath || hasChange(path);
-      if (opts?.comparePath) {
-        flushActiveEditor();
-        if (norm(compareRef.current?.path ?? '') !== norm(opts.comparePath)) {
-          setOpeningPath(opts.comparePath);
-          const cf = await readFileValidated(opts.comparePath, !!opts?.quiet);
-          if (openSeqRef.current === seq) setOpeningPath(null);
-          if (openSeqRef.current !== seq) return 'cancelled';
-          if (!cf) return 'failed';
-          setCompare({ path: cf.path, text: cf.kind === 'text' ? cf.content : '' });
-        }
-        setShowDiff(false);
-      } else if (diff && canDiff) {
-        flushActiveEditor();
-        setCompare(null);
-        setShowDiff(true);
-      }
-      if (at) {
-        if (!opts?.skipHistory && !navSteppingRef.current && !restoring.current && prevPoint && prevPoint.line !== at.line) {
-          recordNavJump(prevPoint, { path, line: at.line, col: at.col ?? 0, diff: !opts?.comparePath && diff && canDiff, side: at.side, comparePath: opts?.comparePath });
-        }
-        curPosRef.current = { path, line: at.line, col: at.col ?? 0, side: at.side };
-        if (!opts?.comparePath) {
-          if (!diff || !canDiff) {
-            flushActiveEditor();
-            setShowDiff(false);
+            setCompare({ path: cf.path, text: cf.kind === 'text' ? cf.content : '' });
           }
+          setShowDiff(false);
+        } else if (diff && canDiff) {
+          flushActiveEditor();
           setCompare(null);
+          setShowDiff(true);
         }
-        if (preview && !diff && !opts?.comparePath) previewFor(path, at);
-        jump();
+        if (at) {
+          if (!opts?.skipHistory && !navSteppingRef.current && !restoring.current && prevPoint && prevPoint.line !== at.line) {
+            recordNavJump(prevPoint, { path, line: at.line, col: at.col ?? 0, diff: !opts?.comparePath && diff && canDiff, side: at.side, comparePath: opts?.comparePath });
+          }
+          curPosRef.current = { path, line: at.line, col: at.col ?? 0, side: at.side };
+          if (!opts?.comparePath) {
+            if (!diff || !canDiff) {
+              flushActiveEditor();
+              setShowDiff(false);
+            }
+            setCompare(null);
+          }
+          if (preview && !diff && !opts?.comparePath) previewFor(path, at);
+          jump();
+        }
+        if (window.matchMedia('(max-width: 760px)').matches) setTreeOpen(false);
+        return 'opened';
+      } finally {
+        if (openSeqRef.current === seq) {
+          pendingOpenPathRef.current = null;
+          setOpeningPath(null);
+        }
       }
-      if (window.matchMedia('(max-width: 760px)').matches) setTreeOpen(false);
-      return 'opened';
     }
-    // An untitled tab keeps its text in memory when you switch away; flush debounced edits first
-    if (cur?.kind === 'untitled') flushActiveEditor();
-    else if (!(await confirmDiscard())) return 'cancelled';
-    if (openSeqRef.current !== seq) return 'cancelled';
-    const g = diffGitOf(path);
-    const isDel = g && gitMark(g.status)[0] === 'D';
-    const isSpecial = isSideTab(path) || isReviewTab(path) || isWebTab(path) || isUntitled(path);
-    const cachedHit = !isDel && !isSpecial && !parseCommitTab(path) ? hasCachedFile(path) : false;
-    if (!cachedHit && !isDel && !isSpecial) setOpeningPath(path);
-    let f: OpenFile | null = null;
-    let openedFromCache = false;
     try {
+      // Only flush/prompt for the active file if its tab is still open (not already closed mid-fallback).
+      if (curOpen) {
+        // An untitled tab keeps its text in memory when you switch away; flush debounced edits first
+        if (cur.kind === 'untitled') flushActiveEditor();
+        else if (!(await confirmDiscard())) {
+          if (openSeqRef.current === seq && fileRef.current && !openTabsRef.current.includes(fileRef.current.path)) {
+            void loadFallbackTabRef.current(openTabsRef.current.length - 1, null, !!opts?.quiet);
+          }
+          return 'cancelled';
+        }
+      }
+      if (openSeqRef.current !== seq) return 'cancelled';
+      const g = diffGitOf(path);
+      const isDel = g && gitMark(g.status)[0] === 'D';
+      const isSpecial = isSideTab(path) || isReviewTab(path) || isWebTab(path) || isUntitled(path);
+      const cachedHit = !isDel && !isSpecial && !parseCommitTab(path) ? hasCachedFile(path) : false;
+      if (!cachedHit && !isDel && !isSpecial) setOpeningPath(path);
+      let f: OpenFile | null = null;
+      let openedFromCache = false;
       if (isDel) {
         f = { kind: 'deleted', path, rev: nextFileRev() };
       } else {
@@ -1286,15 +1350,26 @@ export function FilePanel({
         }
       }
       if (openSeqRef.current !== seq) return 'cancelled';
-      if (!f) return 'failed';
+      if (!f) {
+        if (fileRef.current && !openTabsRef.current.includes(fileRef.current.path)) {
+          void loadFallbackTabRef.current(openTabsRef.current.length - 1, null, !!opts?.quiet, new Set([path]));
+        }
+        return 'failed';
+      }
       let nextCompare: { path: string; text: string; replace?: boolean } | null = null;
       if (opts?.comparePath) {
         const cf = await readFileValidated(opts.comparePath, !!opts?.quiet);
         if (openSeqRef.current !== seq) return 'cancelled';
-        if (!cf) return 'failed';
+        if (!cf) {
+          if (fileRef.current && !openTabsRef.current.includes(fileRef.current.path)) {
+            void loadFallbackTabRef.current(openTabsRef.current.length - 1, null, !!opts?.quiet, new Set([path]));
+          }
+          return 'failed';
+        }
         nextCompare = { path: cf.path, text: cf.kind === 'text' ? cf.content : '' };
       }
-      const willDiff = !nextCompare && (f.kind === 'deleted' || (diff && hasChange(path)) || f.kind === 'commit');
+      const tabPath = f.path;
+      const willDiff = !nextCompare && (f.kind === 'deleted' || (diff && hasChange(tabPath)) || f.kind === 'commit');
       if (
         !opts?.skipHistory &&
         !navSteppingRef.current &&
@@ -1305,29 +1380,31 @@ export function FilePanel({
         recordNavJump(
           prevPoint,
           f.kind === 'side' || f.kind === 'review'
-            ? { path, line: 1, col: 0, diff: false }
-            : { path, line: at?.line ?? 1, col: at?.col ?? 0, diff: willDiff || !!nextCompare, side: at?.side, comparePath: nextCompare?.path },
+            ? { path: tabPath, line: 1, col: 0, diff: false }
+            : { path: tabPath, line: at?.line ?? 1, col: at?.col ?? 0, diff: willDiff || !!nextCompare, side: at?.side, comparePath: nextCompare?.path },
         );
       }
       curPosRef.current =
         f.kind === 'side' || f.kind === 'review'
-          ? { path, line: 1, col: 0, side: undefined }
-          : { path, line: at?.line ?? 1, col: at?.col ?? 0, side: at?.side };
-      fileRef.current = f;
-      setFile(f);
-      setTabs((t) => (t.includes(path) ? t : [...t, path].slice(-30)));
+          ? { path: tabPath, line: 1, col: 0, side: undefined }
+          : { path: tabPath, line: at?.line ?? 1, col: at?.col ?? 0, side: at?.side };
+      commitFile(f);
+      commitTabs((t) => upsertOpenTab(t, tabPath, path));
       // The live picture / side chat needs the room: hide the tree for this session
-      if (isAiTab(path) || isSideTab(path)) setTree(false);
+      if (isAiTab(tabPath) || isSideTab(tabPath)) setTree(false);
       setSaveState(null);
-      previewFor(path, at);
+      previewFor(tabPath, at);
       setCompare(nextCompare);
       setGoto(at ? { ...at, n: Date.now() } : null);
       setShowDiff(willDiff);
-      if (openedFromCache && isCacheableDiskFile(f)) void revalidateActiveCached(f, !!opts?.quiet, path);
+      if (openedFromCache && isCacheableDiskFile(f)) void revalidateActiveCached(f, !!opts?.quiet, tabPath);
       if (window.matchMedia('(max-width: 760px)').matches) setTreeOpen(false);
       return 'opened';
     } finally {
-      if (openSeqRef.current === seq) setOpeningPath(null);
+      if (openSeqRef.current === seq) {
+        pendingOpenPathRef.current = null;
+        setOpeningPath(null);
+      }
     }
   };
   const openFile = async (path0: string, diff = false, at?: Omit<GotoTarget, 'n'>, quiet = false): Promise<boolean> => {
@@ -1494,11 +1571,14 @@ export function FilePanel({
   const openWeb = (url = '') => openFile(WEB_PREFIX + url);
   /** The browser tab changed its URL: replace the tab key in place */
   const navigateWeb = (from: string, to: string) => {
-    setTabs((t) => {
-      const rest = t.filter((x) => x !== to);
-      return rest.includes(from) ? rest.map((x) => (x === from ? to : x)) : [...rest, to];
-    });
-    setFile((cur) => (cur && cur.kind === 'web' && cur.path === from ? { ...cur, path: to, rev: Date.now() } : cur));
+    if (from === to || !openTabsRef.current.includes(from)) return;
+    commitTabs((t) => renameOpenTabInPlace(t, from, to) ?? t);
+    const cur = fileRef.current;
+    if (cur && cur.kind === 'web' && cur.path === from) {
+      const next: OpenFile = { ...cur, path: to, rev: nextFileRev() };
+      fileRef.current = next;
+      setFile((c) => (c && c.kind === 'web' && c.path === from ? next : c));
+    }
   };
 
   const cleanupReviewTab = (t: string) => {
@@ -1565,62 +1645,144 @@ export function FilePanel({
     openMenu({ clientX: r.right - 220, clientY: r.bottom + 4 }, items);
   };
 
+  /** Activate the nearest surviving tab after closing/removing one; re-checks staleness and live tabs across async reads. */
+  const loadFallbackTab = async (
+    preferredIndex: number,
+    preferredPath?: string | null,
+    quiet = false,
+    initialTried?: ReadonlySet<string>,
+  ) => {
+    const seq = ++openSeqRef.current;
+    setOpeningPath(null);
+    pendingOpenPathRef.current = null;
+    try {
+      const outcome = await resolveFallbackTab<{ file: OpenFile; fromCache: boolean; isDeleted?: boolean }>({
+        getTabs: () => openTabsRef.current,
+        isStale: () => openSeqRef.current !== seq,
+        preferredIndex,
+        preferredPath,
+        initialTried,
+        onAttempt: (p) => {
+          pendingOpenPathRef.current = p;
+        },
+        load: async (target) => {
+          const isSpecial =
+            isSideTab(target) || isReviewTab(target) || isWebTab(target) || isUntitled(target) || !!parseCommitTab(target);
+          const g = !isSpecial ? diffGitOf(target) : undefined;
+          const isDel = !!g && gitMark(g.status)[0] === 'D';
+          if (isDel) {
+            return { file: { kind: 'deleted', path: target, rev: nextFileRev() }, fromCache: false, isDeleted: true };
+          }
+          const res = await readFileWithMeta(target, quiet);
+          if (!res) return null;
+          return { file: res.file, fromCache: res.fromCache };
+        },
+      });
+      if (outcome.status === 'stale') return;
+      if (outcome.status === 'empty') {
+        clearActiveFile();
+        return;
+      }
+      const { requestedPath, value } = outcome;
+      const f = value.file;
+      if (f.path !== requestedPath) {
+        commitTabs((prev) => replaceTabPath(prev, requestedPath, f.path));
+      }
+      curPosRef.current = { path: f.path, line: 1, col: 0, side: undefined };
+      commitFile(f);
+      setShowDiff(!!value.isDeleted || f.kind === 'commit');
+      setCompare(null);
+      setSaveState(null);
+      setSaveError('');
+      previewFor(f.path);
+      if (value.fromCache && isCacheableDiskFile(f)) void revalidateActiveCached(f, quiet, f.path);
+    } finally {
+      if (openSeqRef.current === seq) {
+        pendingOpenPathRef.current = null;
+        setOpeningPath(null);
+      }
+    }
+  };
+  loadFallbackTabRef.current = loadFallbackTab;
+
+  const reconcileAfterTabClose = async (
+    remainingTabs: readonly string[],
+    closedPaths: ReadonlySet<string>,
+    preferredIndex: number,
+    preferredPath?: string | null,
+    quiet = false,
+  ) => {
+    const action = decidePostCloseAction({
+      remainingTabs,
+      activePath: fileRef.current?.path ?? null,
+      pendingPath: pendingOpenPathRef.current,
+      closedPaths,
+      preferredIndex,
+      preferredPath,
+    });
+    if (action.kind === 'keep') return;
+    if (action.kind === 'cancel-pending') {
+      ++openSeqRef.current;
+      pendingOpenPathRef.current = null;
+      setOpeningPath(null);
+      return;
+    }
+    if (action.kind === 'clear') {
+      ++openSeqRef.current;
+      pendingOpenPathRef.current = null;
+      setOpeningPath(null);
+      clearActiveFile();
+      return;
+    }
+    await loadFallbackTab(preferredIndex, preferredPath ?? action.target, quiet);
+  };
+
+  // Invariant guard: never leave orphaned editor content visible once all tabs have been closed.
+  useEffect(() => {
+    if (tabs.length === 0 && file !== null) {
+      clearActiveFile();
+    }
+  }, [tabs.length, file]); // eslint-disable-line react-hooks/exhaustive-deps
+
   /** Close a tab: if it's the current file, switch to its neighbor; once all are closed, go back to tree only */
   const closeTab = async (path: string) => {
-    const i = tabs.indexOf(path);
-    const rest = tabs.filter((t) => t !== path);
-    if (file?.path !== path) {
+    if (fileRef.current?.path === path) {
+      if (!(await confirmDiscard())) return;
+    } else {
       if (!(await confirmLoseUntitled([path]))) return;
+    }
+    const latestTabs = openTabsRef.current;
+    const idx = latestTabs.indexOf(path);
+    const rest = idx >= 0 ? commitTabs(latestTabs.filter((t) => t !== path)) : latestTabs;
+    if (idx >= 0) {
       untitled.delete(path);
       cleanupReviewTab(path);
       cleanupSideTab(path);
-      return setTabs(rest);
     }
-    if (!(await confirmDiscard())) return;
-    untitled.delete(path);
-    cleanupReviewTab(path);
-    cleanupSideTab(path);
-    setTabs(rest);
-    const next = rest[Math.min(i, rest.length - 1)];
-    if (next) {
-      const res = await readFileWithMeta(next);
-      const f = res?.file ?? null;
-      fileRef.current = f;
-      setFile(f);
-      setShowDiff(false);
-      previewFor(next);
-      if (res?.fromCache) void revalidateActiveCached(res.file, false, next);
-    } else {
-      fileRef.current = null;
-      setFile(null);
-    }
-    setCompare(null);
-    setSaveState(null);
+    await reconcileAfterTabClose(rest, new Set([path]), idx >= 0 ? idx : rest.length - 1);
   };
 
   /** Keep only the tabs in keep; if the current file gets closed, switch to the right-clicked tab t (like VS Code) */
   const keepTabs = async (t: string, keep: string[]) => {
-    const closing = tabs.filter((x) => !keep.includes(x));
-    if (!(await confirmLoseUntitled(closing.filter((x) => x !== file?.path)))) return;
-    const dropClosed = () =>
-      closing.forEach((x) => {
-        untitled.delete(x);
-        cleanupReviewTab(x);
-        cleanupSideTab(x);
-      });
-    if (!file || keep.includes(file.path)) return dropClosed(), setTabs(keep);
-    if (!(await confirmDiscard())) return;
-    dropClosed();
-    setTabs(keep);
-    const res = await readFileWithMeta(t);
-    const f = res?.file ?? null;
-    fileRef.current = f;
-    setFile(f);
-    setShowDiff(false);
-    previewFor(t);
-    if (res?.fromCache) void revalidateActiveCached(res.file, false, t);
-    setCompare(null);
-    setSaveState(null);
+    const keepSet = new Set(keep);
+    const closing = openTabsRef.current.filter((x) => !keepSet.has(x));
+    if (!closing.length) return;
+    if (!(await confirmLoseUntitled(closing.filter((x) => x !== fileRef.current?.path)))) return;
+    const closingSet = new Set(closing);
+    const curBefore = fileRef.current;
+    if (curBefore && closingSet.has(curBefore.path)) {
+      if (!(await confirmDiscard())) return;
+    }
+    const latestTabs = openTabsRef.current;
+    const actuallyClosed = latestTabs.filter((x) => closingSet.has(x));
+    const rest = commitTabs(latestTabs.filter((x) => !closingSet.has(x)));
+    actuallyClosed.forEach((x) => {
+      untitled.delete(x);
+      cleanupReviewTab(x);
+      cleanupSideTab(x);
+    });
+    const prefIdx = rest.indexOf(t);
+    await reconcileAfterTabClose(rest, closingSet, prefIdx >= 0 ? prefIdx : rest.length - 1, t);
   };
   const closeItems = (t: string) => {
     const i = tabs.indexOf(t);
@@ -1692,35 +1854,52 @@ export function FilePanel({
               ? !webTabFile(t) || inRoot(webTabFile(t)!)
               : inRoot(t) || (isAbsPath(t) && !isCommitTab(t) && !isReviewTab(t) && !isOtherSessionUpload(t, sessionId)),
     );
-    const cur = saved.current && keep.includes(saved.current) ? saved.current : keep[keep.length - 1];
+    const savedCur = saved.current
+      ? isSideTab(saved.current) || isWebTab(saved.current) || isUntitled(saved.current)
+        ? saved.current
+        : unverbatim(saved.current)
+      : null;
+    const cur = savedCur && keep.includes(savedCur) ? savedCur : keep[keep.length - 1];
     if (!cur) return;
+    const restoreSeq = openSeqRef.current;
     restoring.current = true;
     readFileWithMeta(cur, true).then((res) => {
       restoring.current = false;
       const f = res?.file ?? null;
       // If the user (or a file link) already opened a file while restoring, keep it but still bring back the saved tabs
       if (fileRef.current) {
-        if (f) setTabs((t) => [...keep.filter((x) => !t.includes(x)), ...t].slice(-30));
+        if (f) {
+          const resolvedKeep = replaceTabPath(keep, cur, f.path);
+          commitTabs((t) => [...new Set([...resolvedKeep.filter((x) => !t.includes(x)), ...t])].slice(-30));
+        }
         return;
       }
-      if (!f) return setTabs(keep.filter((t) => t !== cur));
-      fileRef.current = f;
-      setTabs(keep);
-      setFile(f);
-      previewFor(cur);
-      if (res?.fromCache) void revalidateActiveCached(res.file, true, cur);
+      // If the user already closed/interacted with tabs while restoring, do not resurrect saved tabs
+      if (openSeqRef.current !== restoreSeq) return;
+      if (!f) {
+        const remaining = keep.filter((t) => t !== cur);
+        if (!remaining.length) return;
+        commitTabs(remaining);
+        void loadFallbackTab(remaining.length - 1, null, true);
+        return;
+      }
+      const resolvedKeep = replaceTabPath(keep, cur, f.path);
+      commitTabs(resolvedKeep);
+      commitFile(f);
+      previewFor(f.path);
+      if (res?.fromCache && isCacheableDiskFile(f)) void revalidateActiveCached(res.file, true, f.path);
       // On phones a restored file normally takes the screen; not when the panel was opened for "Changes".
       // On desktop, auto-hide the tree when restoring an AI browser / side chat tab unless explicitly toggled for this session.
       if (!forChanges.current) {
         if (window.matchMedia('(max-width: 760px)').matches) setTreeOpen(false);
-        else if ((isAiTab(cur) || isSideTab(cur)) && lsGet<boolean | null>(treeOpenKey, null) === null) setTreeOpen(false);
+        else if ((isAiTab(f.path) || isSideTab(f.path)) && lsGet<boolean | null>(treeOpenKey, null) === null) setTreeOpen(false);
       }
     });
   }, [root]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!restored.current || restoring.current || !root) return;
     const persistTabs = tabs.filter((t) => !isReviewTab(t));
-    const persistCur = file?.path && !isReviewTab(file.path) ? file.path : null;
+    const persistCur = file?.path && !isReviewTab(file.path) && persistTabs.includes(file.path) ? file.path : null;
     lsSet(tabsKey, { tabs: persistTabs, current: persistCur });
   }, [tabs.join('|'), file?.path, root]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -1730,55 +1909,73 @@ export function FilePanel({
     if (navHistRef.current.entries.some((e) => !isNavPathAvailableRef.current(e.path))) {
       pruneNavHistory((p) => isNavPathAvailableRef.current(p));
     }
-    const dead = tabs.filter((t) => isSideTab(t) && !hostSessions.some((s) => s.id === sideTabSession(t)));
+    const curTabs = openTabsRef.current;
+    const isDeadSide = (t: string) => isSideTab(t) && !hostSessions.some((s) => s.id === sideTabSession(t));
+    const dead = curTabs.filter(isDeadSide);
+    const pending = pendingOpenPathRef.current;
+    const pendingIsDead = !!pending && isDeadSide(pending);
+    if (!dead.length && !pendingIsDead) return;
+    if (pendingIsDead) {
+      ++openSeqRef.current;
+      pendingOpenPathRef.current = null;
+      setOpeningPath(null);
+    }
     if (!dead.length) return;
-    const alive = tabs.filter((t) => !dead.includes(t));
-    setTabs(alive);
-    if (file && dead.includes(file.path)) {
+    const deadSet = new Set(dead);
+    const alive = commitTabs(curTabs.filter((t) => !deadSet.has(t)));
+    const curFile = fileRef.current;
+    if (curFile && deadSet.has(curFile.path)) {
       // Fallback must not cancel or clobber a user open in flight, and must survive the user
       // closing the fallback target meanwhile. A failed user open leaves the view on the dead
       // tab, so only an actual view change (fileRef) ends the fallback — not the open seq.
-      const deadPath = file.path;
+      const deadPath = curFile.path;
       const stale = () => fileRef.current?.path !== deadPath;
-      // Seed from the pruned list: openTabsRef still holds the dead tabs until the next render
-      let list = alive;
       void (async () => {
-        for (;;) {
-          if (stale()) return;
-          const target = list[list.length - 1];
-          if (!target) {
-            if (!stale()) {
-              fileRef.current = null;
-              setFile(null);
-            }
-            return;
-          }
-          const res = await readFileWithMeta(target, true);
-          if (stale()) return;
-          list = list.filter((t) => openTabsRef.current.includes(t));
-          if (!list.includes(target)) continue;
-          const f = res?.file ?? null;
-          fileRef.current = f;
-          setFile(f);
-          if (res?.fromCache && f && isCacheableDiskFile(f)) void revalidateActiveCached(f, true, target);
+        const outcome = await resolveFallbackTab<{ file: OpenFile; fromCache: boolean }>({
+          getTabs: () => openTabsRef.current,
+          isStale: stale,
+          preferredIndex: alive.length - 1,
+          load: async (target) => {
+            const res = await readFileWithMeta(target, true);
+            return res ? { file: res.file, fromCache: res.fromCache } : null;
+          },
+        });
+        if (outcome.status === 'stale') return;
+        if (outcome.status === 'empty') {
+          clearActiveFile();
           return;
         }
+        const f = outcome.value.file;
+        if (f.path !== outcome.requestedPath) {
+          commitTabs((prev) => replaceTabPath(prev, outcome.requestedPath, f.path));
+        }
+        commitFile(f);
+        setShowDiff(f.kind === 'commit');
+        setCompare(null);
+        setSaveState(null);
+        setSaveError('');
+        previewFor(f.path);
+        if (outcome.value.fromCache && isCacheableDiskFile(f)) void revalidateActiveCached(f, true, f.path);
       })();
     }
   }, [rawHostSessions, hostSessions]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const reload = async () => {
-    if (!file) return;
-    dropCachedFile(file.path);
-    deleteDirtyDraft(hostId, norm(file.path));
-    const f = await readFile(file.path, false, true);
-    if (f) {
-      fileRef.current = f;
-      setFile(f);
-      setSaveState(null);
-      setSaveError('');
-      toast(tx('reloadedFromDisk', { v: baseName(f.path) }));
-    }
+    const target = fileRef.current;
+    if (!target) return;
+    const targetPath = target.path;
+    const targetRev = target.rev;
+    dropCachedFile(targetPath);
+    deleteDirtyDraft(hostId, norm(targetPath));
+    const f = await readFile(targetPath, false, true);
+    if (!f) return;
+    const live = fileRef.current;
+    if (!live || live.path !== targetPath || live.rev !== targetRev || !openTabsRef.current.includes(targetPath)) return;
+    const normalized = f.path === targetPath ? f : { ...f, path: targetPath };
+    commitFile(normalized);
+    setSaveState(null);
+    setSaveError('');
+    toast(tx('reloadedFromDisk', { v: baseName(normalized.path) }));
   };
 
   /** Saving an untitled tab: ask for a path (relative to the workspace or absolute), write it, then the tab becomes that file */
@@ -1790,14 +1987,20 @@ export function FilePanel({
     )?.trim();
     if (!name) return;
     const path = isAbsPath(name) ? name : join(root, name.split(/[\\/]/).join(sepOf(root)));
-    const write = (overwrite: boolean) => rpc(hostId, 'fs.write', { path, content: f.draft, createOnly: !overwrite });
+    const write = (overwrite: boolean) =>
+      rpc<{ path?: string; size?: number; modified?: number }>(hostId, 'fs.write', {
+        path,
+        content: f.draft,
+        createOnly: !overwrite,
+      });
     setSaveState('saving');
     try {
       const dir = parentOf(path);
       // Saving into a folder that doesn't exist yet: create it (fs.mkdir refuses an existing one, which is fine)
       if (norm(dir) !== norm(root)) await rpc(hostId, 'fs.mkdir', { path: dir }).catch(() => {});
+      let wr: { path?: string; size?: number; modified?: number } | undefined;
       try {
-        await write(false);
+        wr = await write(false);
       } catch (e) {
         if (!isAlreadyExists(e)) throw e;
         const ok = await askConfirm({
@@ -1806,50 +2009,78 @@ export function FilePanel({
           okText: tx('overwrite2'),
           danger: true,
         });
-        if (!ok) return setSaveState(null);
-        await write(true);
+        if (!ok) {
+          if (openTabsRef.current.includes(f.path) && fileRef.current?.path === f.path && fileRef.current.rev === f.rev) {
+            setSaveState(null);
+          }
+          return;
+        }
+        wr = await write(true);
       }
-      const nf = await readFile(path, false, true);
-      const sameOpen = fileRef.current?.path === f.path && fileRef.current.rev === f.rev;
+      const writtenPath = unverbatim(wr?.path || path);
+      const nf = await readFile(writtenPath, false, true);
+      const stillOpen = openTabsRef.current.includes(f.path);
+      const sameOpen = stillOpen && fileRef.current?.path === f.path && fileRef.current.rev === f.rev;
       const flushedDraft = sameOpen ? flushActiveEditor() : undefined;
       const latestDraft = sameOpen
         ? (flushedDraft ?? (fileRef.current && hasTextBuffer(fileRef.current) ? fileRef.current.draft : f.draft))
         : undefined;
-      const finalPath = nf ? unverbatim(nf.path) : path;
+      const finalPath = nf ? unverbatim(nf.path) : writtenPath;
       untitled.delete(f.path);
-      setTabs((t) => [...new Set(t.map((x) => (x === f.path ? finalPath : x)))]);
+      if (stillOpen) {
+        commitTabs((t) => replaceTabPath(t, f.path, finalPath));
+      }
       // Stay in the editor even for Markdown / HTML (no switch to the preview)
-      if (nf) {
-        const savedFile: OpenFile = nf.path === finalPath ? nf : ({ ...nf, path: finalPath } as OpenFile);
-        const curNow = fileRef.current;
-        const preservedDraft =
-          curNow?.path === f.path && curNow.rev === f.rev && hasTextBuffer(curNow)
-            ? (latestDraft !== undefined && latestDraft !== f.draft ? latestDraft : curNow.draft)
-            : undefined;
+      const savedFile: OpenFile = nf
+        ? nf.path === finalPath
+          ? nf
+          : ({ ...nf, path: finalPath } as OpenFile)
+        : {
+            kind: 'text',
+            path: finalPath,
+            content: f.draft,
+            draft: f.draft,
+            truncated: false,
+            size: typeof wr?.size === 'number' ? wr.size : new TextEncoder().encode(f.draft).length,
+            modified: typeof wr?.modified === 'number' ? wr.modified : 0,
+            rev: nextFileRev(),
+          };
+      const curNow = fileRef.current;
+      const isActiveAndOpen =
+        stillOpen && openTabsRef.current.includes(finalPath) && curNow?.path === f.path && curNow.rev === f.rev;
+      if (isActiveAndOpen) {
+        const preservedDraft = hasTextBuffer(curNow)
+          ? (latestDraft !== undefined && latestDraft !== f.draft ? latestDraft : curNow.draft)
+          : undefined;
         const nextF =
           preservedDraft !== undefined && preservedDraft !== f.draft && hasTextBuffer(savedFile)
             ? { ...savedFile, draft: preservedDraft }
             : savedFile;
-        if (curNow?.path === f.path && curNow.rev === f.rev) fileRef.current = nextF;
+        fileRef.current = nextF;
         setFile((cur) => {
           if (!cur || cur.path !== f.path || cur.rev !== f.rev) return cur;
           const curDraft = hasTextBuffer(cur) ? cur.draft : f.draft;
           const d = curDraft !== f.draft ? curDraft : preservedDraft;
           return d !== undefined && d !== f.draft && hasTextBuffer(savedFile) ? { ...savedFile, draft: d } : savedFile;
         });
+        setSaveState(null);
       }
-      setSaveState(null);
       refreshTree();
-      toast(tx('saved', { v: baseName(path) }));
+      toast(tx('saved', { v: baseName(finalPath) }));
     } catch (e) {
-      setSaveState(null);
+      if (openTabsRef.current.includes(f.path) && fileRef.current?.path === f.path && fileRef.current.rev === f.rev) {
+        setSaveState(null);
+      }
       errorToast(e);
     }
   };
 
   const save = async (overwrite = false) => {
+    const f0 = fileRef.current;
+    if (!f0 || !openTabsRef.current.includes(f0.path)) return;
     const latestDraft = flushActiveEditor();
     const f = fileRef.current;
+    if (!f || !openTabsRef.current.includes(f.path)) return;
     const draftText = latestDraft ?? (hasTextBuffer(f) ? f.draft : '');
     if (!connected) {
       if (f && (f.kind === 'untitled' || (f.kind === 'text' && draftText !== f.content))) toast(tx('hostOfflineSaveDisabled'), 'error');
@@ -1871,21 +2102,27 @@ export function FilePanel({
       deleteDirtyDraft(hostId, norm(targetPath));
       putCachedFile({ ...f, content: draftText, draft: draftText, modified: r.modified, size: r.size });
       const live = fileRef.current;
-      if (live && live.kind === 'text' && live.path === targetPath && live.rev === targetRev) {
+      const stillActive =
+        !!live &&
+        live.kind === 'text' &&
+        live.path === targetPath &&
+        live.rev === targetRev &&
+        openTabsRef.current.includes(targetPath);
+      if (stillActive) {
         fileRef.current = { ...live, content: draftText, modified: r.modified, size: r.size };
+        setFile((cur) =>
+          cur && cur.kind === 'text' && cur.path === targetPath && cur.rev === targetRev
+            ? { ...cur, content: draftText, modified: r.modified, size: r.size }
+            : cur,
+        );
         setSaveState(null);
       }
-      setFile((cur) =>
-        cur && cur.kind === 'text' && cur.path === targetPath && cur.rev === targetRev
-          ? { ...cur, content: draftText, modified: r.modified, size: r.size }
-          : cur,
-      );
       loadGit(true);
       toast(tx('saved', { v: baseName(targetPath) }));
     } catch (e) {
       const msg = rpcErrorMessage(e);
       const conflict = isConflict(e);
-      if (fileRef.current?.path === targetPath && fileRef.current?.rev === targetRev) {
+      if (openTabsRef.current.includes(targetPath) && fileRef.current?.path === targetPath && fileRef.current?.rev === targetRev) {
         setSaveError(msg);
         setSaveState(conflict ? 'conflict' : 'error');
       }
@@ -1901,7 +2138,7 @@ export function FilePanel({
     if (!(was === 'running' || was === 'waiting-permission') || status === 'running') return;
     refreshTree();
     const f = fileRef.current;
-    if (f && !isDirtyOpenFile(f) && !hasUnsyncedEdits() && isReloadableTextDiskTab(f)) {
+    if (f && openTabsRef.current.includes(f.path) && !isDirtyOpenFile(f) && !hasUnsyncedEdits() && isReloadableTextDiskTab(f)) {
       dropCachedFile(f.path);
       rpc<FsReadResult>(hostId, 'fs.read', { path: f.path })
         .then((r) => {
@@ -1913,7 +2150,14 @@ export function FilePanel({
           const nextF = openFileFromFsRead(r, nextFileRev());
           putCachedFile(nextF);
           const live = fileRef.current;
-          if (!live || live.path !== f.path || live.rev !== f.rev || isDirtyOpenFile(live) || hasUnsyncedEdits()) {
+          if (
+            !live ||
+            live.path !== f.path ||
+            live.rev !== f.rev ||
+            !openTabsRef.current.includes(f.path) ||
+            isDirtyOpenFile(live) ||
+            hasUnsyncedEdits()
+          ) {
             return;
           }
           fileRef.current = nextF;
@@ -1929,7 +2173,11 @@ export function FilePanel({
   // An untitled tab's text stays in memory when the panel closes; flush debounced edits first
   const closePanel = async () => {
     const cur = fileRef.current;
-    if (cur?.kind === 'untitled') {
+    if (!cur || !openTabsRef.current.includes(cur.path)) {
+      onClose();
+      return;
+    }
+    if (cur.kind === 'untitled') {
       flushActiveEditor();
       onClose();
       return;
@@ -2000,8 +2248,12 @@ export function FilePanel({
         const f = isWebTab(t) ? webTabFile(t) : null;
         return f ? (move(f) === f ? t : t.slice(0, t.length - f.length) + move(f)) : isWebTab(t) ? t : move(t);
       };
+      commitTabs((t) => t.map(moveTab));
+      const curMoved = fileRef.current;
+      if (curMoved && moveTab(curMoved.path) !== curMoved.path) {
+        fileRef.current = { ...curMoved, path: moveTab(curMoved.path) };
+      }
       setFile((cur) => (cur && moveTab(cur.path) !== cur.path ? { ...cur, path: moveTab(cur.path) } : cur));
-      setTabs((t) => t.map(moveTab));
       const moved = [...expandedRef.current].filter((d) => move(d) !== d).map(move);
       setExpanded((x) => new Set([...x].map(move)));
       await load(parentOf(path));
@@ -2028,29 +2280,23 @@ export function FilePanel({
       const dp = tabDiskPath(t);
       return dp !== null && matchPath(dp);
     };
+    const closedList = curTabs.filter(isMatchedTab);
+    const closedSet = new Set(closedList);
     const cur = fileRef.current;
     const curPath = cur?.path;
     const closingCur = !!curPath && isMatchedTab(curPath);
     const rest = curTabs.filter((t) => !isMatchedTab(t));
     if (rest.length !== curTabs.length) {
-      openTabsRef.current = rest;
-      setTabs(rest);
+      commitTabs(rest);
     }
-    if (secondRef.current && matchPath(secondRef.current.path)) setSecond(null);
+    if (secondRef.current && matchPath(secondRef.current.path)) {
+      secondRef.current = null;
+      setSecond(null);
+    }
     if (compareRef.current && matchPath(compareRef.current.path)) setCompare(null);
-    if (closingCur) {
-      const i = curTabs.indexOf(curPath);
-      const next = i >= 0 ? rest[Math.min(i, rest.length - 1)] : rest[rest.length - 1];
-      if (next) {
-        const nf = await readFile(next, true);
-        setFile(nf);
-        setShowDiff(false);
-        previewFor(next);
-      } else {
-        setFile(null);
-      }
-      setCompare(null);
-      setSaveState(null);
+    if (closingCur || closedSet.size > 0) {
+      const i = curPath ? curTabs.indexOf(curPath) : rest.length - 1;
+      await reconcileAfterTabClose(rest, closedSet, i >= 0 ? i : rest.length - 1, null, true);
     }
   };
 
@@ -2161,12 +2407,17 @@ export function FilePanel({
       }
       const cur = fileRef.current;
       if (cur && isWorkspaceFileTab(cur) && cur.kind !== 'untitled') {
-        const curNorm = norm(cur.path);
+        const curPath = cur.path;
+        const curRev = cur.rev;
+        const curNorm = norm(curPath);
         if (files.some((f) => norm(f.path) === curNorm && !removedNorms.has(curNorm))) {
-          const next = await readFile(cur.path, true, true);
-          if (next) {
-            fileRef.current = next;
-            setFile(next);
+          const next = await readFile(curPath, true, true);
+          const live = fileRef.current;
+          if (!live || live.path !== curPath || live.rev !== curRev || !openTabsRef.current.includes(curPath)) {
+            // Active tab was closed or switched while discarding; do not resurrect it.
+          } else if (next) {
+            const normalized = next.path === curPath ? next : { ...next, path: curPath };
+            commitFile(normalized);
             setShowDiff(false);
             setSaveState(null);
           } else {
