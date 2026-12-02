@@ -564,8 +564,8 @@ export function AccountManagerModal({
             <button className="icon-btn" title={tx('refreshQuotas')} disabled={probing} onClick={refreshClick}>
               <Icon name="refresh" size={15} />
             </button>
-            <button className="btn primary" onClick={() => setLayer({ k: 'add' })}>
-              <Icon name="plus" size={13} /> <span className="acc2-hide-sm">{tx('addAccount')}</span>
+            <button className="btn small primary" onClick={() => setLayer({ k: 'add' })}>
+              <Icon name="plus" size={12} /> <span className="acc2-hide-sm">{tx('addAccount')}</span>
               <span className="acc2-show-sm">{tx('addShort')}</span>
             </button>
             <button className="icon-btn" title={tx('close')} onClick={onClose}>

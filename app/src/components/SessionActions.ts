@@ -552,8 +552,6 @@ export function sessionMenu(
     onMemory?: () => void;
     /** Desktop exposes "New Side Chat" in the top bar, so this entry only appears in the menu on mobile */
     onNewSideChat?: () => void;
-    style?: 'modern' | 'claude';
-    onToggleStyle?: () => void;
     onPromptOutline?: () => void;
     outlineActive?: boolean;
     promptCount?: number;
@@ -594,15 +592,6 @@ export function sessionMenu(
           info.mode === 'terminal'
             ? { label: tx('switchToChatMode'), icon: 'chat', run: () => switchMode(hostId, info) }
             : { label: tx('switchToTerminalMode2'), icon: 'terminal', run: () => switchMode(hostId, info) },
-        ]
-      : []),
-    ...(opts.onToggleStyle && info.mode === 'structured' && info.tool !== 'shell'
-      ? [
-          {
-            label: opts.style === 'modern' ? tx('replyStyleSwitchToTimeline') : tx('replyStyleSwitchToMinimal'),
-            icon: opts.style === 'modern' ? 'outline' : 'rows',
-            run: opts.onToggleStyle,
-          },
         ]
       : []),
     ...(info.tool !== 'shell' && info.mode !== 'terminal' ? [{ label: tx('clearConversation'), icon: 'trash', run: () => clearSession(hostId, info) }] : []),

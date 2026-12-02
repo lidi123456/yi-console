@@ -469,7 +469,11 @@ function HostLine({ hosts, counts }: { hosts: HostEntry[]; counts: Record<string
       {hosts.map((h) => {
         const st = h.status.status;
         return (
-          <button key={h.config.id} className="ov-hchip" onClick={() => navigate({ kind: 'hosts' })}>
+          <button
+            key={h.config.id}
+            className="ov-hchip"
+            onClick={() => navigate({ kind: 'settings', section: st === 'connected' ? 'sessions' : 'connect', hostId: h.config.id })}
+          >
             <span className={`sdot sdot-${st === 'connected' ? 'ok' : st === 'error' ? 'err' : st === 'connecting' ? 'busy' : 'idle'}`} />
             <b>{h.config.name}</b>
             {st === 'connected'
@@ -482,7 +486,7 @@ function HostLine({ hosts, counts }: { hosts: HostEntry[]; counts: Record<string
           </button>
         );
       })}
-      <button className="ov-hchip ov-hchip-add" onClick={() => navigate({ kind: 'hosts' })}>
+      <button className="ov-hchip ov-hchip-add" onClick={() => navigate({ kind: 'settings', section: 'connect', addKind: 'ssh' })}>
         <Icon name="plus" size={12} /> {t('host')}
       </button>
     </div>

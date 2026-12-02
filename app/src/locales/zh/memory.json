@@ -103,5 +103,11 @@
   "copyPrompt": "复制预览",
   "copied": "已复制",
   "bytes": "{{n}} B",
-  "kb": "{{n}} KB"
+  "kb": "{{n}} KB",
+  "moreActions": "更多操作",
+  "enabledBadge": "{{host}} · yi_memory 已启用",
+  "disabledBadge": "{{host}} · yi_memory 已关闭",
+  "clearSearch": "清空筛选",
+  "policySettings": "策略设置",
+  "charsCount": "{{chars}} 字"
 }

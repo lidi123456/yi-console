@@ -41,8 +41,6 @@
   "deleteSession2": "删除会话",
   "switchToChatMode": "切换到对话模式",
   "switchToTerminalMode2": "切换到终端模式",
-  "replyStyleSwitchToTimeline": "回复风格：切换到时间线",
-  "replyStyleSwitchToMinimal": "回复风格：切换到简约",
   "clearConversation": "清空对话",
   "continueInAnotherTool": "换个工具继续…",
   "hideTerminalPanel": "收起终端面板",

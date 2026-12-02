@@ -18,6 +18,7 @@ import type {
 import { shortPath } from '../util';
 import { Icon } from './Icon';
 import { askConfirm, openMenu } from './Overlay';
+import { Segmented, Switch } from './settings/primitives';
 
 const t = getT('memory');
 
@@ -78,13 +79,16 @@ export function MemoryEditorModal({
 }) {
   useLang();
   useBack(true, onClose);
-  const [scope, setScope] = useState<MemoryScope>(initial.scope);
   const projectChoices = useMemo(() => {
     const map = new Map<string, MemoryProjectInfo>();
     if (resolvedProject) map.set(resolvedProject.key, resolvedProject);
     for (const p of projects) map.set(p.key, p);
     return [...map.values()];
   }, [projects, resolvedProject]);
+  const canProject = projectChoices.length > 0 || !!cwd;
+  const [scope, setScope] = useState<MemoryScope>(
+    initial.scope === 'project' && !canProject && kind !== 'edit' ? 'global' : initial.scope,
+  );
   const [projectKey, setProjectKey] = useState<string>(
     initial.projectKey ?? resolvedProject?.key ?? projectChoices[0]?.key ?? '',
   );
@@ -112,7 +116,6 @@ export function MemoryEditorModal({
     }
   };
 
-  const canProject = projectChoices.length > 0 || !!cwd;
   const heading =
     kind === 'edit'
       ? t('editorEdit')
@@ -172,55 +175,65 @@ export function MemoryEditorModal({
 
   return (
     <div className="modal-bg" onClick={onClose}>
-      <div className="modal mem-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-head">
-          <h3>{heading}</h3>
-          <button className="icon-btn" onClick={onClose} aria-label={t('close')}>
-            <Icon name="x" size={16} />
+      <div className="modal ui-modal mem-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="ui-modal-hd">
+          <div className="row" style={{ gap: 8 }}>
+            <h3>{heading}</h3>
+            <span className={`pill ${scope === 'project' ? 'pill-info' : ''}`}>
+              {scope === 'project' ? t('projectScope') : t('globalScope')}
+            </span>
+          </div>
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
+            <Icon name="x" size={15} />
           </button>
         </div>
-        <div className="mem-modal-body form">
+        <div className="ui-modal-body form">
           <div className="mem-form-grid">
-            <label>
-              {t('fieldScope')}
-              <select
+            <div className="field">
+              <span>{t('fieldScope')}</span>
+              <Segmented<MemoryScope>
+                fullWidth
+                disabled={kind === 'edit'}
                 value={scope}
-                onChange={(e) => setScope(e.target.value as MemoryScope)}
+                options={[
+                  ['global', t('globalScope')],
+                  ['project', t('projectScope'), !canProject],
+                ]}
+                onChange={setScope}
+              />
+            </div>
+            <div className="field">
+              <span>{t('fieldMode')}</span>
+              <Segmented<MemoryMode>
+                fullWidth
+                value={mode}
+                options={[
+                  ['on-demand', t('modeOnDemand')],
+                  ['always', t('modeAlways')],
+                ]}
+                onChange={setMode}
+              />
+            </div>
+          </div>
+          {scope === 'project' && projectChoices.length > 0 && (
+            <label>
+              {t('fieldProject')}
+              <select
+                value={projectKey}
+                onChange={(e) => setProjectKey(e.target.value)}
                 disabled={kind === 'edit'}
               >
-                <option value="global">{t('globalScope')}</option>
-                <option value="project" disabled={!canProject}>
-                  {t('projectScope')}
-                </option>
+                {projectChoices.map((p) => (
+                  <option key={p.key} value={p.key}>
+                    {p.displayName}
+                  </option>
+                ))}
               </select>
             </label>
-            {scope === 'project' && projectChoices.length > 0 && (
-              <label>
-                {t('fieldProject')}
-                <select
-                  value={projectKey}
-                  onChange={(e) => setProjectKey(e.target.value)}
-                  disabled={kind === 'edit'}
-                >
-                  {projectChoices.map((p) => (
-                    <option key={p.key} value={p.key}>
-                      {p.displayName}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            <label>
-              {t('fieldMode')}
-              <select value={mode} onChange={(e) => setMode(e.target.value as MemoryMode)}>
-                <option value="on-demand">{t('modeOnDemand')}</option>
-                <option value="always">{t('modeAlways')}</option>
-              </select>
-            </label>
-          </div>
-          <p className="muted small">
+          )}
+          <div className={`mem-mode-hint ${mode === 'always' ? 'warn' : ''}`}>
             {mode === 'always' ? t('modeAlwaysHint') : t('modeOnDemandHint')}
-          </p>
+          </div>
           <div className="mem-form-grid">
             <label>
               {t('fieldTitle')}
@@ -234,6 +247,7 @@ export function MemoryEditorModal({
             <label>
               {t('fieldId')}
               <input
+                className="mono"
                 value={id}
                 onChange={(e) => {
                   setIdTouched(true);
@@ -260,10 +274,13 @@ export function MemoryEditorModal({
             />
           </label>
           <label>
-            {t('fieldContent')}
+            <span className="field-lbl">
+              <span>{t('fieldContent')}</span>
+              <span className="field-lbl-hint mono">{t('charsCount', { chars: content.length })}</span>
+            </span>
             <textarea
               className="mem-editor-ta"
-              rows={11}
+              rows={10}
               value={content}
               onChange={(e) => setContent(e.target.value)}
               placeholder={t('fieldContentPlaceholder')}
@@ -273,11 +290,12 @@ export function MemoryEditorModal({
             <p className="mem-warn small">{t('alwaysLengthWarn', { chars: content.length })}</p>
           )}
         </div>
-        <div className="mem-modal-foot">
-          <button className="btn" onClick={onClose}>
+        <div className="ui-modal-ft">
+          <button type="button" className="btn" onClick={onClose}>
             {t('cancel')}
           </button>
           <button
+            type="button"
             className="btn primary"
             disabled={saving || !content.trim() || (!id.trim() && !title.trim())}
             onClick={submit}
@@ -321,14 +339,14 @@ export function MemoryPreviewModal({
 
   return (
     <div className="modal-bg" onClick={onClose}>
-      <div className="modal mem-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-head">
+      <div className="modal ui-modal mem-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="ui-modal-hd">
           <h3>{t('previewTitle')}</h3>
-          <button className="icon-btn" onClick={onClose} aria-label={t('close')}>
-            <Icon name="x" size={16} />
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
+            <Icon name="x" size={15} />
           </button>
         </div>
-        <div className="mem-modal-body">
+        <div className="ui-modal-body">
           {!data ? (
             <div className="muted small">{t('loading')}</div>
           ) : !data.prompt ? (
@@ -347,18 +365,19 @@ export function MemoryPreviewModal({
             </>
           )}
         </div>
-        <div className="mem-modal-foot">
+        <div className="ui-modal-ft">
           {data?.prompt && (
             <button
+              type="button"
               className="btn"
               onClick={async () => {
                 if (await writeClipboard(data.prompt)) toast(t('copied'));
               }}
             >
-              <Icon name="copy" size={14} /> {t('copyPrompt')}
+              <Icon name="copy" size={13} /> {t('copyPrompt')}
             </button>
           )}
-          <button className="btn primary" onClick={onClose}>
+          <button type="button" className="btn primary" onClick={onClose}>
             {t('close')}
           </button>
         </div>
@@ -453,15 +472,15 @@ export function MemoryImportModal({
 
   return (
     <div className="modal-bg" onClick={onClose}>
-      <div className="modal mem-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-head">
+      <div className="modal ui-modal mem-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="ui-modal-hd">
           <h3>{t('importTitle')}</h3>
-          <button className="icon-btn" onClick={onClose} aria-label={t('close')}>
-            <Icon name="x" size={16} />
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
+            <Icon name="x" size={15} />
           </button>
         </div>
-        <div className="mem-modal-body">
-          <p className="muted small" style={{ marginBottom: 10 }}>
+        <div className="ui-modal-body">
+          <p className="muted small" style={{ margin: '0 0 12px' }}>
             {t('importDesc')}
           </p>
           {loading ? (
@@ -470,14 +489,10 @@ export function MemoryImportModal({
             <div className="muted small">{t('importEmpty')}</div>
           ) : (
             <>
-              <label className="check small" style={{ marginBottom: 10 }}>
-                <input
-                  type="checkbox"
-                  checked={overwrite}
-                  onChange={(e) => setOverwrite(e.target.checked)}
-                />
-                {t('importOverwrite')}
-              </label>
+              <div className="mem-import-opt">
+                <span className="small">{t('importOverwrite')}</span>
+                <Switch checked={overwrite} onChange={setOverwrite} />
+              </div>
               <div className="mem-import-list">
                 {rows.map((r, idx) => (
                   <div key={r.candidate.path} className="mem-import-item">
@@ -495,13 +510,11 @@ export function MemoryImportModal({
                         <strong>{r.candidate.title}</strong>
                       </label>
                       {r.candidate.alreadyExists && (
-                        <span className="acc-badge acc-badge-warn">{t('importExists')}</span>
+                        <span className="pill pill-warn">{t('importExists')}</span>
                       )}
-                      <span className="acc-badge acc-badge-muted">
-                        {t('sourceLabel', { source: r.candidate.source })}
-                      </span>
+                      <span className="pill">{t('sourceLabel', { source: r.candidate.source })}</span>
                     </div>
-                    <div className="muted small truncate" title={r.candidate.path}>
+                    <div className="muted small mono truncate" title={r.candidate.path}>
                       {r.candidate.path}
                     </div>
                     <div className="mem-import-controls">
@@ -530,7 +543,7 @@ export function MemoryImportModal({
                         <option value="always">{t('modeAlways')}</option>
                       </select>
                       <input
-                        className="mem-import-id"
+                        className="mem-import-id mono"
                         value={r.id}
                         onChange={(e) =>
                           setRows((prev) => prev.map((x, i) => (i === idx ? { ...x, id: e.target.value } : x)))
@@ -544,11 +557,12 @@ export function MemoryImportModal({
             </>
           )}
         </div>
-        <div className="mem-modal-foot">
-          <button className="btn" onClick={onClose}>
+        <div className="ui-modal-ft">
+          <button type="button" className="btn" onClick={onClose}>
             {t('cancel')}
           </button>
           <button
+            type="button"
             className="btn primary"
             disabled={importing || selectedCount === 0}
             onClick={doImport}
@@ -585,8 +599,11 @@ function PendingList({
   };
 
   return (
-    <div className="card mem-pending-card">
-      <div className="card-title">{t('pendingHeading', { count: pending.length })}</div>
+    <div className="mem-pending">
+      <div className="mem-pending-title">
+        <Icon name="sparkles" size={14} />
+        <span>{t('pendingHeading', { count: pending.length })}</span>
+      </div>
       <div className="mem-pending-list">
         {pending.map((p) => {
           const scopeLabel =
@@ -598,28 +615,29 @@ function PendingList({
           return (
             <div key={p.pendingId} className="mem-pending-item">
               <div className="mem-pending-head">
-                <strong>
+                <strong className="small">
                   {p.action === 'delete'
                     ? t('pendingDeleteTitle', { scope: scopeLabel, title: p.title || p.id })
                     : t('pendingSaveTitle', { scope: scopeLabel, title: p.title || p.id })}
                 </strong>
-                <code className="muted small">{p.id}</code>
+                <span className="code-chip">{p.id}</span>
+                <span className="grow" />
+                <div className="mem-item-actions">
+                  <button type="button" className="btn xs subtle" onClick={() => resolve(p, false)}>
+                    {t('reject')}
+                  </button>
+                  {p.action !== 'delete' && (
+                    <button type="button" className="btn xs" onClick={() => onEdit(p)}>
+                      {t('editAndApprove')}
+                    </button>
+                  )}
+                  <button type="button" className="btn xs primary" onClick={() => resolve(p, true)}>
+                    <Icon name="check" size={11} /> {t('approve')}
+                  </button>
+                </div>
               </div>
               {p.description && <div className="muted small">{p.description}</div>}
               {p.content && <pre className="mem-pending-snippet">{p.content.slice(0, 320)}</pre>}
-              <div className="mem-item-actions">
-                <button className="btn small primary" onClick={() => resolve(p, true)}>
-                  {t('approve')}
-                </button>
-                {p.action !== 'delete' && (
-                  <button className="btn small" onClick={() => onEdit(p)}>
-                    {t('editAndApprove')}
-                  </button>
-                )}
-                <button className="btn small" onClick={() => resolve(p, false)}>
-                  {t('reject')}
-                </button>
-              </div>
             </div>
           );
         })}
@@ -693,10 +711,19 @@ export function MemoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
         projectKey: m.projectKey ?? undefined,
         id: m.id,
       });
+      const canUseProject = (data?.projects.length ?? 0) > 0 || !!data?.resolvedProject || !!cwd;
+      const nextScope: MemoryScope =
+        kind === 'split'
+          ? m.scope === 'project'
+            ? 'global'
+            : canUseProject
+              ? 'project'
+              : 'global'
+          : entry.scope;
       setEditor({
         kind,
         initial: {
-          scope: kind === 'split' ? (m.scope === 'project' ? 'global' : 'project') : entry.scope,
+          scope: nextScope,
           projectKey: entry.projectKey ?? activeProject?.key ?? data?.resolvedProject?.key,
           cwd: activeProject?.rootPath ?? cwd,
           id: kind === 'split' ? `${entry.id}-part` : entry.id,
@@ -820,19 +847,35 @@ export function MemoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
   })();
 
   return (
-    <div className="page mem-page">
-      <div className="page-head">
-        <h2>
-          {host?.config.name} · {t('title')}
-        </h2>
-        <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-          <button className="btn small" onClick={() => setPreviewOpen(true)}>
-            <Icon name="eye" size={14} /> {t('previewL0')}
+    <div className="mem-shell">
+      <header className="ui-page-hd">
+        <div className="min0">
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <h1>{t('title')}</h1>
+            <span className={`pill ${data.settings.enabled ? 'pill-ok' : 'pill-warn'}`}>
+              {data.settings.enabled
+                ? t('enabledBadge', { host: host?.config.name ?? hostId })
+                : t('disabledBadge', { host: host?.config.name ?? hostId })}
+            </span>
+          </div>
+          <div className="ui-page-sub">{t('settingsDesc')}</div>
+        </div>
+        <div className="ui-page-actions">
+          <button
+            type="button"
+            className="btn small subtle"
+            onClick={() => navigate({ kind: 'settings', section: 'ai', hostId })}
+          >
+            <Icon name="settings" size={13} /> {t('policySettings')}
           </button>
-          <button className="btn small" onClick={() => setImportOpen(true)}>
-            <Icon name="download" size={14} /> {t('importFromTools')}
+          <button type="button" className="btn small" onClick={() => setPreviewOpen(true)}>
+            <Icon name="eye" size={13} /> {t('previewL0')}
+          </button>
+          <button type="button" className="btn small" onClick={() => setImportOpen(true)}>
+            <Icon name="download" size={13} /> {t('importFromTools')}
           </button>
           <button
+            type="button"
             className="btn small primary"
             onClick={() =>
               setEditor({
@@ -846,51 +889,21 @@ export function MemoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
               })
             }
           >
-            <Icon name="plus" size={14} /> {t('newMemory')}
+            <Icon name="plus" size={13} /> {t('newMemory')}
           </button>
         </div>
-      </div>
+      </header>
 
-      {!data.settings.enabled && (
-        <div className="card mem-disabled-banner">
-          <span className="small">{t('disabledBanner')}</span>
-          <button className="btn small" onClick={() => navigate({ kind: 'settings', hostId })}>
-            <Icon name="settings" size={14} /> {t('openSettings')}
-          </button>
-        </div>
-      )}
-
-      <PendingList
-        hostId={hostId}
-        pending={data.pending}
-        onEdit={(p) =>
-          setEditor({
-            kind: 'review',
-            initial: {
-              scope: p.scope,
-              projectKey: p.projectKey,
-              id: p.id,
-              title: p.title,
-              description: p.description,
-              mode: p.mode,
-              tags: p.tags,
-              content: p.content,
-              pendingId: p.pendingId,
-            },
-          })
-        }
-        onDone={load}
-      />
-
-      <div className="mem-layout">
-        <div className="card mem-scopes">
+      <div className="mem-split">
+        <nav className="mem-rail" aria-label={t('title')}>
           <button
+            type="button"
             className={`mem-scope-row ${selected === 'global' ? 'active' : ''}`}
             onClick={() => setSelected('global')}
           >
-            <Icon name="globe" size={15} />
+            <Icon name="globe" size={14} />
             <span className="grow truncate">{t('globalScope')}</span>
-            <span className="muted small">{data.global.length}</span>
+            <span className="mem-rail-cnt">{data.global.length}</span>
           </button>
           <div className="mem-scope-sep">{t('projectsHeading')}</div>
           {projectList.length === 0 ? (
@@ -900,22 +913,24 @@ export function MemoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
           ) : (
             projectList.map((p) => (
               <button
+                type="button"
                 key={p.key}
                 className={`mem-scope-row ${selected === p.key ? 'active' : ''}`}
                 title={p.rootPath}
                 onClick={() => setSelected(p.key)}
               >
-                <Icon name="folder" size={15} />
+                <Icon name="folder" size={14} />
                 <div className="grow min0">
                   <div className="truncate">{p.displayName}</div>
-                  {p.rootPath && <div className="muted small truncate">{shortPath(p.rootPath, home)}</div>}
+                  {p.rootPath && <div className="mem-scope-path truncate">{shortPath(p.rootPath, home)}</div>}
                 </div>
-                <span className="muted small">{p.count}</span>
+                <span className="mem-rail-cnt">{p.count}</span>
               </button>
             ))
           )}
           {cwd && data.projects.length > 0 && (!data.resolvedProject || data.resolvedProject.count === 0) && (
             <button
+              type="button"
               className="btn small"
               style={{ marginTop: 8, width: '100%' }}
               onClick={(e) => {
@@ -945,73 +960,128 @@ export function MemoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
               <Icon name="link" size={13} /> {t('rebindProject')}
             </button>
           )}
-        </div>
+        </nav>
 
-        <div className="mem-main">
-          <div className="mem-toolbar">
-            <div className="mem-toolbar-head">
-              <strong>{selected === 'global' ? t('globalScope') : activeProject?.displayName}</strong>
-              <span className="muted small truncate">
-                {selected === 'global'
-                  ? t('globalDesc')
-                  : activeProject?.rootPath
-                    ? shortPath(activeProject.rootPath, home)
-                    : ''}
-              </span>
+        <div className="mem-body">
+          <div className="mem-body-in">
+            {!data.settings.enabled && (
+              <div className="mem-disabled-banner">
+                <span className="small grow">{t('disabledBanner')}</span>
+                <button
+                  type="button"
+                  className="btn xs"
+                  onClick={() => navigate({ kind: 'settings', section: 'ai', hostId })}
+                >
+                  <Icon name="settings" size={12} /> {t('openSettings')}
+                </button>
+              </div>
+            )}
+
+            <div className="mem-toolbar">
+              <div className="mem-toolbar-head grow min0">
+                <strong>{selected === 'global' ? t('globalScope') : activeProject?.displayName}</strong>
+                <span className="muted small mono truncate">
+                  {selected === 'global'
+                    ? t('globalDesc')
+                    : activeProject?.rootPath
+                      ? shortPath(activeProject.rootPath, home)
+                      : ''}
+                </span>
+              </div>
+              <div className="ui-search mem-search">
+                <Icon name="search" size={13} />
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  placeholder={t('searchPlaceholder')}
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="ui-search-clear"
+                    aria-label={t('clearSearch')}
+                    onClick={() => setQuery('')}
+                  >
+                    <Icon name="x" size={12} />
+                  </button>
+                )}
+              </div>
             </div>
-            <input
-              className="mem-search"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={t('searchPlaceholder')}
+
+            <PendingList
+              hostId={hostId}
+              pending={data.pending}
+              onEdit={(p) =>
+                setEditor({
+                  kind: 'review',
+                  initial: {
+                    scope: p.scope,
+                    projectKey: p.projectKey,
+                    id: p.id,
+                    title: p.title,
+                    description: p.description,
+                    mode: p.mode,
+                    tags: p.tags,
+                    content: p.content,
+                    pendingId: p.pendingId,
+                  },
+                })
+              }
+              onDone={load}
             />
-          </div>
 
-          {activeList.length === 0 ? (
-            <div className="card muted small">
-              {selected === 'global' ? t('emptyGlobal') : t('emptyProject')}
-            </div>
-          ) : (
-            <div className="mem-cards">
-              {activeList.map((m) => (
-                <div key={`${m.scope}:${m.projectKey ?? ''}:${m.id}`} className="card mem-card">
-                  <div className="mem-card-head">
-                    <div className="row grow min0" style={{ gap: 8, flexWrap: 'wrap' }}>
-                      <strong className="truncate">{m.title}</strong>
-                      <code className="muted small">{m.id}</code>
-                      <button
-                        type="button"
-                        className={`acc-badge ${m.mode === 'always' ? 'acc-badge-accent' : 'acc-badge-muted'}`}
-                        title={m.mode === 'always' ? t('modeAlwaysHint') : t('modeOnDemandHint')}
-                        onClick={() => toggleMode(m)}
-                      >
-                        {m.mode === 'always' ? t('modeAlways') : t('modeOnDemand')}
-                      </button>
-                      <span className="muted small">{fmtBytes(m.size)}</span>
+            {activeList.length === 0 ? (
+              <div className="mem-empty muted small">
+                {selected === 'global' ? t('emptyGlobal') : t('emptyProject')}
+              </div>
+            ) : (
+              <div className="mem-cards">
+                {activeList.map((m) => (
+                  <div key={`${m.scope}:${m.projectKey ?? ''}:${m.id}`} className="mem-item">
+                    <div className="mem-card-head">
+                      <div className="row grow min0" style={{ gap: 7, flexWrap: 'wrap' }}>
+                        <strong className="mem-item-title truncate">{m.title}</strong>
+                        <span className="code-chip">{m.id}</span>
+                        <button
+                          type="button"
+                          className={`pill ${m.mode === 'always' ? 'pill-warn' : 'pill-info'}`}
+                          title={m.mode === 'always' ? t('modeAlwaysHint') : t('modeOnDemandHint')}
+                          onClick={() => toggleMode(m)}
+                        >
+                          {m.mode === 'always' ? t('modeAlways') : t('modeOnDemand')}
+                        </button>
+                        <span className="muted small">{fmtBytes(m.size)}</span>
+                      </div>
+                      <div className="row" style={{ gap: 2 }}>
+                        <button type="button" className="icon-btn" title={t('edit')} onClick={() => openEdit(m, 'edit')}>
+                          <Icon name="edit" size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={t('moreActions')}
+                          aria-label={t('moreActions')}
+                          onClick={(e) => openItemMenu(e, m)}
+                        >
+                          <Icon name="more" size={14} />
+                        </button>
+                      </div>
                     </div>
-                    <div className="row" style={{ gap: 4 }}>
-                      <button className="icon-btn" title={t('edit')} onClick={() => openEdit(m, 'edit')}>
-                        <Icon name="edit" size={14} />
-                      </button>
-                      <button className="icon-btn" title={t('edit')} onClick={(e) => openItemMenu(e, m)}>
-                        <Icon name="more" size={15} />
-                      </button>
-                    </div>
+                    {m.description && <div className="small mem-card-desc">{m.description}</div>}
+                    {!!m.tags?.length && (
+                      <div className="mem-tags">
+                        {m.tags.map((tag) => (
+                          <span key={tag} className="ui-tag">
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                  {m.description && <div className="small mem-card-desc">{m.description}</div>}
-                  {!!m.tags?.length && (
-                    <div className="mem-tags">
-                      {m.tags.map((tag) => (
-                        <span key={tag} className="mem-tag">
-                          {tag}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1117,15 +1187,15 @@ export function SessionMemoryDrawer({
 
   return (
     <div className="modal-bg" onClick={onClose}>
-      <div className="modal mem-modal" onClick={(e) => e.stopPropagation()}>
-        <div className="modal-head">
+      <div className="modal ui-modal mem-modal" onClick={(e) => e.stopPropagation()}>
+        <div className="ui-modal-hd">
           <h3>{t('sessionDrawerTitle')}</h3>
-          <button className="icon-btn" onClick={onClose} aria-label={t('close')}>
-            <Icon name="x" size={16} />
+          <button type="button" className="icon-btn" onClick={onClose} aria-label={t('close')}>
+            <Icon name="x" size={15} />
           </button>
         </div>
-        <div className="mem-modal-body">
-          <p className="muted small" style={{ marginBottom: 10 }}>
+        <div className="ui-modal-body">
+          <p className="muted small" style={{ margin: '0 0 12px' }}>
             {t('sessionDrawerDesc')}
           </p>
           {!data ? (
@@ -1133,7 +1203,7 @@ export function SessionMemoryDrawer({
           ) : (
             <>
               {!data.settings.enabled && (
-                <div className="card mem-disabled-banner" style={{ marginBottom: 10 }}>
+                <div className="mem-disabled-banner" style={{ marginBottom: 12 }}>
                   <span className="small">{t('disabledBanner')}</span>
                 </div>
               )}
@@ -1161,17 +1231,18 @@ export function SessionMemoryDrawer({
               <div className="mem-drawer-sec">
                 <div className="mem-drawer-title">
                   <strong>{t('globalScope')}</strong>
-                  <span className="muted small">{data.global.length}</span>
+                  <span className="mem-rail-cnt">{data.global.length}</span>
                 </div>
                 {data.global.length === 0 ? (
                   <div className="muted small">{t('emptyGlobal')}</div>
                 ) : (
                   data.global.map((m) => (
-                    <button key={m.id} className="mem-drawer-row" onClick={() => openEdit(m)}>
-                      <span className="grow truncate">
-                        <strong>{m.title}</strong> <code className="muted small">{m.id}</code>
+                    <button type="button" key={m.id} className="mem-drawer-row" onClick={() => openEdit(m)}>
+                      <span className="row grow min0" style={{ gap: 6 }}>
+                        <strong className="truncate">{m.title}</strong>
+                        <span className="code-chip">{m.id}</span>
                       </span>
-                      <span className={`acc-badge ${m.mode === 'always' ? 'acc-badge-accent' : 'acc-badge-muted'}`}>
+                      <span className={`pill ${m.mode === 'always' ? 'pill-warn' : 'pill-info'}`}>
                         {m.mode === 'always' ? t('modeAlways') : t('modeOnDemand')}
                       </span>
                     </button>
@@ -1182,17 +1253,18 @@ export function SessionMemoryDrawer({
                 <div className="mem-drawer-sec">
                   <div className="mem-drawer-title">
                     <strong>{t('currentDirProject', { name: data.resolvedProject.displayName })}</strong>
-                    <span className="muted small">{data.project.length}</span>
+                    <span className="mem-rail-cnt">{data.project.length}</span>
                   </div>
                   {data.project.length === 0 ? (
                     <div className="muted small">{t('emptyProject')}</div>
                   ) : (
                     data.project.map((m) => (
-                      <button key={m.id} className="mem-drawer-row" onClick={() => openEdit(m)}>
-                        <span className="grow truncate">
-                          <strong>{m.title}</strong> <code className="muted small">{m.id}</code>
+                      <button type="button" key={m.id} className="mem-drawer-row" onClick={() => openEdit(m)}>
+                        <span className="row grow min0" style={{ gap: 6 }}>
+                          <strong className="truncate">{m.title}</strong>
+                          <span className="code-chip">{m.id}</span>
                         </span>
-                        <span className={`acc-badge ${m.mode === 'always' ? 'acc-badge-accent' : 'acc-badge-muted'}`}>
+                        <span className={`pill ${m.mode === 'always' ? 'pill-warn' : 'pill-info'}`}>
                           {m.mode === 'always' ? t('modeAlways') : t('modeOnDemand')}
                         </span>
                       </button>
@@ -1203,9 +1275,11 @@ export function SessionMemoryDrawer({
             </>
           )}
         </div>
-        <div className="mem-modal-foot">
+        <div className="ui-modal-ft">
           <button
-            className="btn small"
+            type="button"
+            className="btn small subtle"
+            style={{ marginRight: 'auto' }}
             onClick={() => {
               onClose();
               navigate({ kind: 'memory', hostId, cwd });
@@ -1213,13 +1287,14 @@ export function SessionMemoryDrawer({
           >
             {t('manageAll')}
           </button>
-          <button className="btn small" onClick={() => setPreviewOpen(true)}>
-            <Icon name="eye" size={14} /> {t('previewL0')}
+          <button type="button" className="btn small" onClick={() => setPreviewOpen(true)}>
+            <Icon name="eye" size={13} /> {t('previewL0')}
           </button>
-          <button className="btn small" onClick={() => setImportOpen(true)}>
-            <Icon name="download" size={14} /> {t('importFromTools')}
+          <button type="button" className="btn small" onClick={() => setImportOpen(true)}>
+            <Icon name="download" size={13} /> {t('importFromTools')}
           </button>
           <button
+            type="button"
             className="btn small primary"
             onClick={() =>
               setEditor({
@@ -1233,7 +1308,7 @@ export function SessionMemoryDrawer({
               })
             }
           >
-            <Icon name="plus" size={14} /> {t('newMemory')}
+            <Icon name="plus" size={13} /> {t('newMemory')}
           </button>
         </div>
       </div>

@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
 import '../src/back';
-import { ChatView, setChatStyle } from '../src/components/ChatView';
+import { ChatView } from '../src/components/ChatView';
 import { Composer, startReeditToComposer } from '../src/components/Composer';
 import { Icon, ToolBadge } from '../src/components/Icon';
 import { Overlays } from '../src/components/Overlay';
@@ -163,7 +163,6 @@ Object.assign(window, {
   fixtureCalls: calls,
   setLangPref,
   setTheme,
-  setChatStyle,
 });
 
 function Toasts() {
@@ -249,5 +248,4 @@ function Fixture() {
 }
 
 setLangPref('zh');
-setChatStyle('modern');
 createRoot(document.getElementById('root')!).render(<Fixture />);

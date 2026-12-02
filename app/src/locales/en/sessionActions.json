@@ -41,8 +41,6 @@
   "deleteSession2": "Delete Session",
   "switchToChatMode": "Switch to Chat Mode",
   "switchToTerminalMode2": "Switch to Terminal Mode",
-  "replyStyleSwitchToTimeline": "Reply Style: Switch to Timeline",
-  "replyStyleSwitchToMinimal": "Reply Style: Switch to Minimal",
   "clearConversation": "Clear Conversation",
   "continueInAnotherTool": "Continue in Another Tool…",
   "hideTerminalPanel": "Hide Terminal Panel",

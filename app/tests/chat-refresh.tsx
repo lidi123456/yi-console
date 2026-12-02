@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
 import '../src/back';
-import { ChatView, PermissionCard, setChatStyle } from '../src/components/ChatView';
+import { ChatView, PermissionCard } from '../src/components/ChatView';
 import { Composer } from '../src/components/Composer';
 import { Icon, ToolBadge } from '../src/components/Icon';
 import { Overlays, useContextMenu } from '../src/components/Overlay';
@@ -585,7 +585,6 @@ function Fixture() {
   Object.assign(window, {
     setEvents,
     setInfo,
-    setChatStyle,
     setTheme,
     setLangPref,
     loadScenario,
@@ -687,5 +686,4 @@ function Fixture() {
 }
 
 setLangPref('zh');
-setChatStyle('modern');
 createRoot(document.getElementById('root')!).render(<Fixture />);

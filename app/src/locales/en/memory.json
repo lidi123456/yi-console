@@ -103,5 +103,11 @@
   "copyPrompt": "Copy preview",
   "copied": "Copied",
   "bytes": "{{n}} B",
-  "kb": "{{n}} KB"
+  "kb": "{{n}} KB",
+  "moreActions": "More actions",
+  "enabledBadge": "{{host}} · yi_memory enabled",
+  "disabledBadge": "{{host}} · yi_memory disabled",
+  "clearSearch": "Clear filter",
+  "policySettings": "Policy",
+  "charsCount": "{{chars}} chars"
 }

@@ -13,7 +13,6 @@ import { isTauri } from '../transport';
 import { getAndroidBridge, hasAndroidBg } from '../androidBridge';
 import type { BackgroundPrefs, NotifyPrefs } from '../types';
 import { setTermPrefs, useTermPrefs, type TermScheme } from './TerminalView';
-import { setChatStyle, useChatStyle, type ChatStyle } from './ChatView';
 import { historyTail, setHistoryTail, TAIL_OPTIONS } from '../store';
 import { HandoffCard } from './HandoffCard';
 import { UpdateSection } from './AppUpdate';
@@ -252,34 +251,12 @@ function FontInput({ value, example, onSave }: { value: string; example: string;
 }
 
 function ChatStyleCard() {
-  const v = useChatStyle();
   const [tail, setTail] = useState(historyTail);
   return (
     <div className="card">
       <div className="card-title">
         <Icon name="chat" size={16} /> {tx('chatAppearance')}
       </div>
-      <PrefRow
-        title={tx('assistantReplyStyle')}
-        desc={
-          v === 'modern'
-            ? tx('minimalGroupsConsecutiveThinkingAnd')
-            : tx('claudeCodeDotTimelineOn')
-        }
-      >
-        <div className="seg">
-          {(
-            [
-              ['modern', tx('minimal')],
-              ['claude', 'Claude Code'],
-            ] as [ChatStyle, string][]
-          ).map(([k, l]) => (
-            <button key={k} className={v === k ? 'active' : ''} onClick={() => setChatStyle(k)}>
-              {l}
-            </button>
-          ))}
-        </div>
-      </PrefRow>
       <PrefRow
         title={tx('messagesLoadedWhenOpeningA')}
         desc={tx('loadThisManyRecentRecords')}

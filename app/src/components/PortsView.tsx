@@ -140,115 +140,171 @@ export function PortsView({ hostId }: { hostId: string }) {
   const loopback = (a: string) => a.startsWith('127.') || a === '::1';
 
   return (
-    <div className="page ports">
-      <div className="page-head">
-        <h2>{t('portForwarding')} · {host?.config.name ?? hostId}</h2>
-        <button className="btn small" onClick={() => (loadForwards(), connected && loadListening())}>
-          <Icon name="refresh" size={14} /> {t('refresh')}
-        </button>
-      </div>
-      <p className="muted small">
-        {isLocal
-          ? t('thisIsTheLocalMachine')
-          : t('remoteIntro', { name: host?.config.name ?? t('theHostFallback') })}
-        {!isTauri && t('inTheBrowserBuildThe')}
-      </p>
-
-      {!isLocal && (
-        <div className="card ports-add">
-          <div className="row">
-            <label className="ports-field">
-              <span>{t('hostPort')}</span>
-              <input value={port} onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))} placeholder={t('eG3000')} inputMode="numeric" onKeyDown={(e) => e.key === 'Enter' && submit()} />
-            </label>
-            <label className="ports-field">
-              <span>{t('localPortOptional')}</span>
-              <input value={localPort} onChange={(e) => setLocalPort(e.target.value.replace(/\D/g, ''))} placeholder={t('sameNumberByDefaultPicks')} inputMode="numeric" onKeyDown={(e) => e.key === 'Enter' && submit()} />
-            </label>
-            <button className="btn primary" disabled={busy || !port || !connected} onClick={submit}>
-              {t('forward')}
-            </button>
+    <div className="ports-shell">
+      <header className="ui-page-hd">
+        <div className="min0">
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+            <h1>{t('portForwarding')}</h1>
+            <span className={`pill ${connected ? 'pill-ok' : 'pill-warn'}`}>
+              {host?.config.name ?? hostId}
+            </span>
           </div>
-          {!connected && <div className="muted small">{t('hostIsOfflineConnectIt')}</div>}
+          <div className="ui-page-sub">
+            {isLocal
+              ? t('thisIsTheLocalMachine')
+              : t('remoteIntro', { name: host?.config.name ?? t('theHostFallback') })}
+            {!isTauri && t('inTheBrowserBuildThe')}
+          </div>
         </div>
-      )}
+        <div className="ui-page-actions">
+          <button
+            type="button"
+            className="btn small"
+            onClick={() => (loadForwards(), connected && loadListening())}
+          >
+            <Icon name="refresh" size={13} /> {t('refresh')}
+          </button>
+        </div>
+      </header>
 
-      {!isLocal && (
-        <>
-          <div className="section-title">{t('forwarded')}</div>
-          {forwards.length === 0 ? (
-            <div className="muted small ports-none">{t('nothingForwardedYetEnterA')}</div>
-          ) : (
-            <div className="ports-list">
-              {forwards.map((f) => (
-                <div key={f.port} className="ports-row">
-                  <span className="ports-port mono">{f.port}</span>
-                  <Icon name="forward" size={12} />
-                  <button className="link-btn mono" title={t('openInBrowser')} onClick={() => openUrl(forwardUrl(f))}>
-                    localhost:{f.localPort}
-                  </button>
-                  <span className="grow ports-note truncate">
-                    {f.error ? <span className="ports-err" title={f.error}>{f.error}</span> : f.conns > 0 ? <span className="muted">{t('connections', { conns: f.conns })}</span> : null}
-                  </span>
-                  <button className="icon-btn" title={t('openInBrowser')} onClick={() => openUrl(forwardUrl(f))}>
-                    <Icon name="external" size={14} />
-                  </button>
-                  <button className="icon-btn" title={t('copyAddress')} onClick={() => writeClipboard(forwardUrl(f)).then(() => toast(t('copied')))}>
-                    <Icon name="copy" size={14} />
-                  </button>
-                  <button className="icon-btn" title={t('stopForwarding')} onClick={() => stop(f)}>
-                    <Icon name="x" size={14} />
-                  </button>
-                </div>
-              ))}
+      <div className="ports-body">
+        <div className="ports-body-in">
+          {!isLocal && (
+            <div className="card ports-add">
+              <div className="ports-add-grid">
+                <label className="ports-field">
+                  <span className="field-lbl">{t('hostPort')}</span>
+                  <input
+                    className="mono"
+                    value={port}
+                    onChange={(e) => setPort(e.target.value.replace(/\D/g, ''))}
+                    placeholder={t('eG3000')}
+                    inputMode="numeric"
+                    onKeyDown={(e) => e.key === 'Enter' && submit()}
+                  />
+                </label>
+                <label className="ports-field">
+                  <span className="field-lbl">{t('localPortOptional')}</span>
+                  <input
+                    className="mono"
+                    value={localPort}
+                    onChange={(e) => setLocalPort(e.target.value.replace(/\D/g, ''))}
+                    placeholder={t('sameNumberByDefaultPicks')}
+                    inputMode="numeric"
+                    onKeyDown={(e) => e.key === 'Enter' && submit()}
+                  />
+                </label>
+                <button type="button" className="btn primary" disabled={busy || !port || !connected} onClick={submit}>
+                  <Icon name="plus" size={13} /> {t('forward')}
+                </button>
+              </div>
+              {!connected && <div className="muted small">{t('hostIsOfflineConnectIt')}</div>}
             </div>
           )}
-        </>
-      )}
 
-      <div className="section-title">{t('portsListeningOnTheHost')}</div>
-      {!connected ? (
-        <div className="muted small ports-none">{t('hostIsOffline')}</div>
-      ) : listErr ? (
-        <div className="muted small ports-none">{listErr}</div>
-      ) : listening === null ? (
-        <div className="muted small ports-none">{t('loading')}</div>
-      ) : listening.length === 0 ? (
-        <div className="muted small ports-none">{t('noListeningPortsFound')}</div>
-      ) : (
-        <div className="ports-list">
-          {listening.map((l) => {
-            const f = byPort.get(l.port);
-            return (
-              <div key={l.port} className="ports-row">
-                <span className="ports-port mono">{l.port}</span>
-                <span className="ports-proc truncate" title={l.pid ? t('pid', { pid: l.pid }) : undefined}>
-                  {l.process || <span className="muted">{t('unknownProcess')}</span>}
-                </span>
-                <span className="grow muted small mono truncate">{loopback(l.addr) ? t('localOnly') : l.addr === '::' || l.addr === '0.0.0.0' ? t('allAddresses') : l.addr}</span>
-                {isLocal ? (
-                  <button className="btn small" onClick={() => openUrl(`http://localhost:${l.port}/`)}>
-                    {t('open')}
-                  </button>
-                ) : f ? (
-                  <button className="btn small" onClick={() => openUrl(forwardUrl(f))} title={t('forwardedToLocalhost', { localPort: f.localPort })}>
-                    {t('open')}
-                  </button>
-                ) : (
-                  <>
-                    <button className="btn small" disabled={busy} onClick={() => add(l.port)}>
-                      {t('forward')}
-                    </button>
-                    <button className="btn small" disabled={busy} onClick={() => add(l.port, undefined, true)} title={t('forwardAndOpenInThe')}>
-                      {t('forwardAndOpen')}
-                    </button>
-                  </>
-                )}
-              </div>
-            );
-          })}
+          {!isLocal && (
+            <>
+              <div className="section-title">{t('forwarded')}</div>
+              {forwards.length === 0 ? (
+                <div className="muted small ports-none">{t('nothingForwardedYetEnterA')}</div>
+              ) : (
+                <div className="ports-list">
+                  {forwards.map((f) => (
+                    <div key={f.port} className="ports-row">
+                      <span className="ports-port mono">{f.port}</span>
+                      <Icon name="forward" size={12} />
+                      <button type="button" className="link-btn mono" title={t('openInBrowser')} onClick={() => openUrl(forwardUrl(f))}>
+                        localhost:{f.localPort}
+                      </button>
+                      <span className="grow ports-note truncate">
+                        {f.error ? (
+                          <span className="ports-err" title={f.error}>
+                            {f.error}
+                          </span>
+                        ) : f.conns > 0 ? (
+                          <span className="pill pill-ok">{t('connections', { conns: f.conns })}</span>
+                        ) : null}
+                      </span>
+                      <button type="button" className="btn xs" title={t('openInBrowser')} onClick={() => openUrl(forwardUrl(f))}>
+                        <Icon name="external" size={12} /> {t('open')}
+                      </button>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        title={t('copyAddress')}
+                        onClick={() => writeClipboard(forwardUrl(f)).then(() => toast(t('copied')))}
+                      >
+                        <Icon name="copy" size={13} />
+                      </button>
+                      <button type="button" className="btn xs danger-soft" title={t('stopForwarding')} onClick={() => stop(f)}>
+                        <Icon name="x" size={11} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+
+          <div className="section-title">{t('portsListeningOnTheHost')}</div>
+          {!connected ? (
+            <div className="muted small ports-none">{t('hostIsOffline')}</div>
+          ) : listErr ? (
+            <div className="muted small ports-none">{listErr}</div>
+          ) : listening === null ? (
+            <div className="muted small ports-none">{t('loading')}</div>
+          ) : listening.length === 0 ? (
+            <div className="muted small ports-none">{t('noListeningPortsFound')}</div>
+          ) : (
+            <div className="ports-list">
+              {listening.map((l) => {
+                const f = byPort.get(l.port);
+                return (
+                  <div key={l.port} className="ports-row">
+                    <span className="ports-port mono">{l.port}</span>
+                    <span className="ports-proc truncate" title={l.pid ? t('pid', { pid: l.pid }) : undefined}>
+                      {l.process || <span className="muted">{t('unknownProcess')}</span>}
+                    </span>
+                    <span className="code-chip truncate">
+                      {loopback(l.addr) ? t('localOnly') : l.addr === '::' || l.addr === '0.0.0.0' ? t('allAddresses') : l.addr}
+                    </span>
+                    <span className="grow" />
+                    {isLocal ? (
+                      <button type="button" className="btn xs" onClick={() => openUrl(`http://localhost:${l.port}/`)}>
+                        <Icon name="external" size={11} /> {t('open')}
+                      </button>
+                    ) : f ? (
+                      <button
+                        type="button"
+                        className="btn xs"
+                        onClick={() => openUrl(forwardUrl(f))}
+                        title={t('forwardedToLocalhost', { localPort: f.localPort })}
+                      >
+                        <Icon name="external" size={11} /> {t('open')}
+                      </button>
+                    ) : (
+                      <>
+                        <button type="button" className="btn xs subtle" disabled={busy} onClick={() => add(l.port)}>
+                          {t('forward')}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn xs info-soft"
+                          disabled={busy}
+                          onClick={() => add(l.port, undefined, true)}
+                          title={t('forwardAndOpenInThe')}
+                        >
+                          {t('forwardAndOpen')}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
-      )}
+      </div>
     </div>
   );
 }

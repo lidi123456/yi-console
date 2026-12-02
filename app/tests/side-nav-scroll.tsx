@@ -3,7 +3,7 @@ import { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
 import '../src/back';
-import { ChatView, setChatStyle } from '../src/components/ChatView';
+import { ChatView } from '../src/components/ChatView';
 import { FilePanel } from '../src/components/FilePanel';
 import { Overlays } from '../src/components/Overlay';
 import { setLangPref, useLang } from '../src/i18n';
@@ -527,5 +527,4 @@ function Fixture() {
 
 setLangPref('zh');
 setTheme('light');
-setChatStyle('modern');
 createRoot(document.getElementById('root')!).render(<Fixture />);

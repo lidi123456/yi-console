@@ -194,18 +194,6 @@ try {
     await clickCopy(desk.locator('.perm-card .copy-pre-wrap button.copy-float-btn'));
     assert.equal(await readClip(desk), 'git status --porcelain -b');
 
-    // Claude timeline style ToolLine copy
-    await desk.evaluate(() => window.setChatStyle('claude'));
-    await desk.locator('.tl-tool .tl-head').click();
-    const tlWraps = desk.locator('.tl-detail .copy-pre-wrap');
-    await tlWraps.first().hover();
-    await clickCopy(tlWraps.first().locator('button.copy-float-btn'));
-    assert.equal(await readClip(desk), 'cargo test --workspace -- --nocapture');
-    await tlWraps.nth(1).hover();
-    await clickCopy(tlWraps.nth(1).locator('button.copy-float-btn'));
-    assert.equal((await readClip(desk)).split('\n').length, 450);
-    await desk.evaluate(() => window.setChatStyle('modern'));
-
     // Streaming copied-state persistence across DOM redraws
     await desk.evaluate(() => window.setLiveText('流式代码块：\n```js\nconsole.log(42);\n```\n段落一'));
     const liveBtn = desk.locator('.streaming .md-code-wrap button.copy-float-btn');

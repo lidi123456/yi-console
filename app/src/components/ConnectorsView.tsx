@@ -9,6 +9,7 @@ import { SourceHosts, useSourceHosts } from './BotsSection';
 import { useBotCall, useBotList, useBotSource, type OutboxRow, type ConnectorInstance, type ConnectorManifest, type SchemaProp } from '../bots';
 import { askConfirm, openMenu, type MenuItem } from './Overlay';
 import { Icon } from './Icon';
+import { Switch } from './settings/primitives';
 
 const t = getT('bots');
 
@@ -48,25 +49,33 @@ export function Field({ k, p, value, onChange }: { k: string; p: LocalProp; valu
   let input: React.ReactNode;
   if (p.type === 'boolean') {
     return (
-      <label className="check">
-        <input type="checkbox" checked={!!value} onChange={(e) => onChange(e.target.checked)} />
-        {title}
-      </label>
+      <div className="row" style={{ justifyContent: 'space-between', padding: '2px 0' }}>
+        <div className="min0">
+          <div className="field-lbl">{title}</div>
+          {hint && <div className="muted small">{hint}</div>}
+        </div>
+        <Switch checked={!!value} onChange={(v) => onChange(v)} />
+      </div>
     );
   } else if (p.type === 'array' && p.items?.enum) {
     const cur = Array.isArray(value) ? (value as string[]) : ((p.default as string[]) ?? []);
     input = (
-      <div className="row wrap">
-        {p.items.enum.map((opt, i) => (
-          <label className="check" key={opt}>
-            <input
-              type="checkbox"
-              checked={cur.includes(opt)}
-              onChange={(e) => onChange(e.target.checked ? [...cur, opt] : cur.filter((x) => x !== opt))}
-            />
-            {optionLabel(p, opt, i)}
-          </label>
-        ))}
+      <div className="row wrap" style={{ gap: 6 }}>
+        {p.items.enum.map((opt, i) => {
+          const on = cur.includes(opt);
+          return (
+            <button
+              key={opt}
+              type="button"
+              aria-pressed={on}
+              className={`ui-chip ${on ? 'active' : ''}`}
+              onClick={() => onChange(on ? cur.filter((x) => x !== opt) : [...cur, opt])}
+            >
+              {on && <Icon name="check" size={11} />}
+              <span>{optionLabel(p, opt, i)}</span>
+            </button>
+          );
+        })}
       </div>
     );
   } else if (p.type === 'array') {

@@ -50,6 +50,7 @@ import zhQuickOpen from './zh/quickOpen.json';
 import zhSearchView from './zh/searchView.json';
 import zhSessionActions from './zh/sessionActions.json';
 import zhSessionView from './zh/sessionView.json';
+import zhSettingsSpace from './zh/settingsSpace.json';
 import zhSettingsView from './zh/settingsView.json';
 import zhSidebar from './zh/sidebar.json';
 import zhStatsView from './zh/statsView.json';
@@ -110,6 +111,7 @@ import enQuickOpen from './en/quickOpen.json';
 import enSearchView from './en/searchView.json';
 import enSessionActions from './en/sessionActions.json';
 import enSessionView from './en/sessionView.json';
+import enSettingsSpace from './en/settingsSpace.json';
 import enSettingsView from './en/settingsView.json';
 import enSidebar from './en/sidebar.json';
 import enStatsView from './en/statsView.json';
@@ -173,6 +175,7 @@ export const resources = {
     searchView: zhSearchView,
     sessionActions: zhSessionActions,
     sessionView: zhSessionView,
+    settingsSpace: zhSettingsSpace,
     settingsView: zhSettingsView,
     sidebar: zhSidebar,
     statsView: zhStatsView,
@@ -235,6 +238,7 @@ export const resources = {
     searchView: enSearchView,
     sessionActions: enSessionActions,
     sessionView: enSessionView,
+    settingsSpace: enSettingsSpace,
     settingsView: enSettingsView,
     sidebar: enSidebar,
     statsView: enStatsView,

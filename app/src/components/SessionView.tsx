@@ -19,7 +19,7 @@ import { AI_PREFIX } from './AiBrowser';
 import { beginWidthDrag, FilePanel } from './FilePanel';
 import { SideChatsMenu, sideTabPath, startSideChat } from './SideChatTab';
 import { TermPanel } from './TermPanel';
-import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard, setChatStyle, useChatStyle } from './ChatView';
+import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
 import { PlanDock } from './PlanDock';
 import { LimitDock } from './LimitDock';
 import { WorktreeDock } from './WorktreeDock';
@@ -130,7 +130,6 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
     setPanelW((w) => Math.max(w, Math.min(960, Math.round(window.innerWidth * 0.55))));
     openFileInPanel(hostId, sessionId, AI_PREFIX + sessionId);
   }, [lastAiAction, data.loaded]); // eslint-disable-line react-hooks/exhaustive-deps
-  const style = useChatStyle();
   // Files session: no process and no chat, the page is the file panel (plus the bottom terminal)
   const filesOnly = info?.tool === 'files';
   // Browser session: persistent cookie-isolated web session with Cookie & AI Copilot drawer
@@ -882,8 +881,6 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                     promptCount: prompts.length,
                     term,
                     onToggleTerm: toggleTerm,
-                    style,
-                    onToggleStyle: () => setChatStyle(style === 'modern' ? 'claude' : 'modern'),
                   }),
                 );
               }}

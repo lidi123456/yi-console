@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '../src/back';
-import { ChatView, setChatStyle } from '../src/components/ChatView';
+import { ChatView } from '../src/components/ChatView';
 import { Overlays, useContextMenu } from '../src/components/Overlay';
 import { setLangPref } from '../src/i18n';
 import { setTheme } from '../src/theme';
@@ -111,7 +111,6 @@ function Fixture() {
   Object.assign(window, {
     setEvents,
     setLiveText,
-    setChatStyle,
     setTheme,
      setLangPref,
   });

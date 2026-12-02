@@ -2,16 +2,15 @@ import { useEffect } from 'react';
 import { FilesView } from './components/FilesView';
 import { HistoryView } from './components/HistoryView';
 import { Home } from './components/Home';
-import { HostsView } from './components/HostsView';
 import { Icon } from './components/Icon';
 import { NewSessionPage } from './components/NewSession';
 import { SessionView } from './components/SessionView';
-import { SettingsView } from './components/SettingsView';
 import { MemoryView } from './components/MemoryView';
 import { Sidebar } from './components/Sidebar';
+import { SettingsSidebar } from './components/settings/SettingsSidebar';
+import { SettingsSpace } from './components/settings/SettingsSpace';
 import { StatsView } from './components/StatsView';
 import { PortsView } from './components/PortsView';
-import { PrefsView } from './components/PrefsView';
 import { BotView } from './components/BotView';
 import { ConnectorsView } from './components/ConnectorsView';
 import { BotEventsView } from './components/BotActivity';
@@ -19,7 +18,7 @@ import { BotSource } from './bots';
 import { Palette, useShortcuts } from './components/Palette';
 import { ContinueCliModalHost } from './components/ContinueCliModal';
 import { SearchView } from './components/SearchView';
-import { setState, skey, useStore } from './store';
+import { isSettingsView, setState, skey, useStore } from './store';
 import { countPendingApprovalSessions } from './overview';
 import { Overlays, useContextMenu } from './components/Overlay';
 import { customFrame, TitleBar } from './components/TitleBar';
@@ -68,7 +67,9 @@ function Main() {
     case 'session':
       return <SessionView key={skey(view.hostId, view.sessionId)} hostId={view.hostId} sessionId={view.sessionId} seq={view.seq} />;
     case 'hosts':
-      return <HostsView editId={view.editId} />;
+    case 'settings':
+    case 'prefs':
+      return <SettingsSpace />;
     case 'history':
       return <HistoryView key={view.hostId} hostId={view.hostId} cwd={view.cwd} />;
     case 'files':
@@ -79,10 +80,6 @@ function Main() {
       return <MemoryView key={view.hostId + (view.cwd ?? '')} hostId={view.hostId} cwd={view.cwd} />;
     case 'stats':
       return <StatsView key={view.hostId} hostId={view.hostId} />;
-    case 'settings':
-      return <SettingsView key={view.hostId} hostId={view.hostId} />;
-    case 'prefs':
-      return <PrefsView />;
     case 'bot':
       return (
         <BotSource.Provider value={view.src ?? ''}>
@@ -124,11 +121,12 @@ export function App() {
   useEffect(() => {
     document.title = attn > 0 ? `(${attn}) Yi Console` : 'Yi Console';
   }, [attn]);
+  const inSettings = isSettingsView(view);
   return (
-    <div className={`app ${sideHidden ? 'side-hidden' : ''} ${customFrame ? 'framed' : ''}`}>
+    <div className={`app ${sideHidden && !inSettings ? 'side-hidden' : ''} ${customFrame ? 'framed' : ''}`}>
       <TitleBar />
       <div className="app-body">
-      <Sidebar />
+      {inSettings ? <SettingsSidebar /> : <Sidebar />}
       <main className="main">
         <div className="mobile-bar">
           <button className="icon-btn" onClick={() => setState({ sidebarOpen: true })} aria-label={t('menu')}>

@@ -1032,13 +1032,15 @@
 
 
 /* Host-owned MCP definitions. */
-.mcp-server-row { gap: 8px; padding: 8px 0; border-top: 1px solid var(--border); flex-wrap: wrap; }
-.mcp-editor { width: min(620px, calc(100vw - 32px)); padding: 20px; max-height: 90vh; overflow: auto; }
-.mcp-editor > .row:first-child { margin-bottom: 12px; }
-.mcp-editor textarea { width: 100%; box-sizing: border-box; resize: vertical; font-family: var(--mono); }
-.mcp-tool-scopes { display: flex; gap: 12px; flex-wrap: wrap; }
+.mcp-server-row { gap: 8px; padding: 8px 0; border-top: 1px solid var(--hairline); flex-wrap: wrap; }
+.mcp-editor { width: min(640px, calc(100vw - 32px)); max-height: 88vh; }
+.mcp-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.mcp-editor textarea { width: 100%; box-sizing: border-box; resize: vertical; font-family: var(--mono); font-size: 12px; background: var(--surface); }
+.mcp-scope-box { display: flex; flex-direction: column; gap: 9px; padding: 10px 12px; border-radius: 10px; background: var(--surface); border: 1px solid var(--hairline); }
+.mcp-tool-scopes { display: flex; gap: 6px; flex-wrap: wrap; }
 
 @media (max-width: 760px) {
+  .mcp-grid-2 { grid-template-columns: 1fr; }
   /* Full-screen like every other .modal on phones: the desktop width and padding above would leave a strip of the page showing */
   /* The daemon upgrade dialog only shows progress: a centred card, not a blank full-screen page */
   .modal-bg.upgrade-bg {
@@ -1056,11 +1058,14 @@
     min-height: 36px;
     padding: 0 16px;
   }
-  .computer-use-setup,
-  .mcp-editor {
+  .computer-use-setup {
     width: auto;
     max-height: none;
     padding: calc(16px + env(safe-area-inset-top)) 18px calc(18px + env(safe-area-inset-bottom));
+  }
+  .mcp-editor {
+    width: auto;
+    max-height: none;
   }
 }
 

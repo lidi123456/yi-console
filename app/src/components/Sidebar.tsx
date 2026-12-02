@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { getT, isEn } from '../i18n';
 import { hubCall, rpc } from '../transport';
-import { errorToast, navigate, openCliImportModal, openNewSession, setState, toast, useStore, type HostEntry } from '../store';
+import { errorToast, isSettingsView, navigate, openCliImportModal, openNewSession, openSettings, setState, toast, useStore, type HostEntry } from '../store';
 import { isHostSession, isSideChatSession, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
@@ -348,7 +348,7 @@ function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
   if (!connected) {
     return [
       { label: tx('connect'), icon: 'power', run: connect },
-      { label: tx('editHost'), icon: 'edit', run: () => navigate({ kind: 'hosts', editId: id }) },
+      { label: tx('editHost'), icon: 'edit', run: () => openSettings({ section: 'connect', hostId: id }) },
     ];
   }
   return [
@@ -361,8 +361,7 @@ function hostMenu(h: HostEntry, connect: () => void): (MenuItem | '-')[] {
     { label: tx('portForwarding'), icon: 'external', run: () => navigate({ kind: 'ports', hostId: id }) },
     { label: tx('memory'), icon: 'book', run: () => navigate({ kind: 'memory', hostId: id }) },
     '-',
-    { label: tx('hostSettings'), icon: 'settings', run: () => navigate({ kind: 'settings', hostId: id }) },
-    { label: tx('editConnection'), icon: 'edit', run: () => navigate({ kind: 'hosts', editId: id }) },
+    { label: tx('hostSettings'), icon: 'settings', run: () => openSettings({ section: 'sessions', hostId: id }) },
     ...(h.config.kind !== 'local'
       ? [{ label: tx('disconnect'), icon: 'power', run: () => hubCall('hosts.disconnect', { id }).catch(errorToast) }]
       : []),
@@ -826,7 +825,10 @@ export function Sidebar() {
             <HostBlock key={h.config.id} h={h} filter={filter} />
           ))}
           {!filter && (
-            <button className={`add-host ${view.kind === 'hosts' ? 'active' : ''}`} onClick={() => navigate({ kind: 'hosts' })}>
+            <button
+              className={`add-host ${isSettingsView(view) ? 'active' : ''}`}
+              onClick={() => openSettings({ section: 'connect', addKind: 'ssh' })}
+            >
               <Icon name="plus" size={13} /> {tx('addManageHosts')}
             </button>
           )}
@@ -838,16 +840,9 @@ export function Sidebar() {
             {transport === 'closed' && <span className="pill pill-err">{tx('offline')}</span>}
           </div>
           <button
-            className={`icon-btn ${view.kind === 'hosts' ? 'active' : ''}`}
-            title={tx('hosts')}
-            onClick={() => navigate({ kind: 'hosts' })}
-          >
-            <Icon name="server" size={16} />
-          </button>
-          <button
-            className={`icon-btn ${view.kind === 'prefs' ? 'active' : ''}`}
+            className={`icon-btn ${isSettingsView(view) ? 'active' : ''}`}
             title={tx('preferencesAppearanceLanguageNotificationsProxy')}
-            onClick={() => navigate({ kind: 'prefs' })}
+            onClick={() => openSettings({ section: 'appearance' })}
           >
             <Icon name="settings" size={16} />
           </button>

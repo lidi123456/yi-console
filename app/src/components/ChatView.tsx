@@ -10,7 +10,7 @@ import { type ImgCtx } from '../chatImages';
 import { getT, isEn, trErr, useLang } from '../i18n';
 import { rpc } from '../transport';
 import { TOOL_LABEL, type FileDiff, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
-import { clock, fmtTokens, isMobile, lsGet, lsSet } from '../util';
+import { isMobile } from '../util';
 import { writeClipboard } from '../clipboard';
 import {
   captureChatScrollSnapshot,
@@ -377,36 +377,6 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
 
 const NORMAL_END = ['end_turn', 'completed', 'stop_sequence'];
 
-/** Reply display style: compact (steps folded into a group, default) or Claude Code (dot timeline on the left). Stored on this device only */
-export type ChatStyle = 'modern' | 'claude';
-const STYLE_EVENT = 'yi-console:chat-style';
-
-export function chatStyle(): ChatStyle {
-  return lsGet<ChatStyle>('chat-style', 'modern') === 'claude' ? 'claude' : 'modern';
-}
-
-export function setChatStyle(v: ChatStyle) {
-  lsSet('chat-style', v);
-  window.dispatchEvent(new Event(STYLE_EVENT));
-}
-
-export function useChatStyle() {
-  const [v, setV] = useState(chatStyle);
-  useEffect(() => {
-    const f = () => setV(chatStyle());
-    window.addEventListener(STYLE_EVENT, f);
-    return () => window.removeEventListener(STYLE_EVENT, f);
-  }, []);
-  return v;
-}
-
-function fmtMs(ms: number) {
-  if (ms < 60_000) return isEn() ? `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)}s` : `${(ms / 1000).toFixed(ms < 10_000 ? 1 : 0)} 秒`;
-  const m = Math.floor(ms / 60_000);
-  const s = String(Math.round((ms % 60_000) / 1000)).padStart(2, '0');
-  return isEn() ? `${m}m ${s}s` : `${m} 分 ${s} 秒`;
-}
-
 /** Copy button with brief checkmark feedback (1.5s), shared by tool detail blocks and approval command blocks */
 function InlineCopyBtn({
   text,
@@ -535,85 +505,6 @@ function SelectTextModal({ text, onClose }: { text: string; onClose: () => void 
       <div ref={bodyRef} className="select-text-body">
         {text}
       </div>
-    </div>
-  );
-}
-
-/** The line under each reply: duration, tokens, cost, tool call count, model, plus copying the whole turn */
-function TurnFooter({
-  it,
-  checkpoint,
-  onOpenTurnDiff,
-  onBringBack,
-  onSelectText,
-}: {
-  it: Item & { k: 'turn' };
-  checkpoint?: TurnCheckpoint;
-  onOpenTurnDiff?: (turn: number) => void;
-  onBringBack?: (text: string) => void;
-  onSelectText?: (text: string) => void;
-}) {
-  const u = it.usage;
-  const parts: string[] = [];
-  if (it.ms != null && it.ms >= 0) parts.push(fmtMs(it.ms));
-  if (u) {
-    if (u.inputTokens || u.cacheReadTokens || u.cacheWriteTokens)
-      parts.push(`${t('in')} ${fmtTokens(u.inputTokens + u.cacheReadTokens + u.cacheWriteTokens)}`);
-    if (u.outputTokens) parts.push(`${t('out')} ${fmtTokens(u.outputTokens)}`);
-    if (u.costUsd) parts.push(`$${u.costUsd.toFixed(u.costUsd < 1 ? 3 : 2)}`);
-    if (u.credits) parts.push(`${u.credits.toFixed(2)} credits`);
-  }
-  if (it.tools) parts.push(t('toolCallS', { tools: it.tools }));
-  if (it.model) parts.push(it.model);
-  const tip = u
-    ? t('inputCacheReadCacheWrite', { inputTokens: u.inputTokens, cacheReadTokens: u.cacheReadTokens, cacheWriteTokens: u.cacheWriteTokens, outputTokens: u.outputTokens })
-    : '';
-  return (
-    <div className="turn-foot" title={tip}>
-      {it.reason && <span className="attn-text">{it.reason}</span>}
-      <span>{parts.join(' · ')}</span>
-      {checkpoint && checkpoint.filesChanged > 0 && checkpoint.endRef && onOpenTurnDiff && (
-        <button type="button" className="turn-ckpt-btn" title={t('viewTurnDiff')} onClick={() => onOpenTurnDiff(checkpoint.turn)}>
-          <span>{t('turnFilesChanged', { count: checkpoint.filesChanged })}</span>
-          <span className="ls-a">+{checkpoint.added}</span>
-          <span className="ls-d">−{checkpoint.deleted}</span>
-        </button>
-      )}
-      <span className="turn-time">{clock(it.ts)}</span>
-      {it.text && onBringBack && (
-        <button
-          type="button"
-          className="turn-bring-btn"
-          title={t('bringBackThisReply')}
-          onClick={() => onBringBack(it.text)}
-        >
-          <Icon name="back" size={12} />
-          <span>{t('bringBackThisReply')}</span>
-        </button>
-      )}
-      {it.text && (
-        <>
-          <button
-            className="turn-copy"
-            title={t('copyThisReply')}
-            aria-label={t('copyThisReply')}
-            onClick={async () => toast((await writeClipboard(it.text)) ? t('copied') : t('copyFailed'))}
-          >
-            <Icon name="copy" size={13} />
-          </button>
-          {onSelectText && (
-            <button
-              type="button"
-              className="turn-copy mobile-select-btn"
-              title={t('selectText')}
-              aria-label={t('selectText')}
-              onClick={() => onSelectText(it.text)}
-            >
-              <Icon name="text" size={13} />
-            </button>
-          )}
-        </>
-      )}
     </div>
   );
 }
@@ -928,176 +819,9 @@ function parseOutput(raw: string): ParsedOut {
   return { text: raw };
 }
 
-const firstLine = (s: string) => s.split('\n').find((l) => l.trim()) ?? '';
-const nonEmptyLines = (s: string) => {
-  const ls = s.replace(/\s+$/, '').split('\n');
-  return ls.length === 1 && !ls[0] ? [] : ls;
-};
-
-/** Small diff for editing tools: only the first hunk, at most 10 lines, with line numbers */
-function MiniDiff({ diff }: { diff: FileDiff }) {
-  const lines = useMemo(() => diffLines(diff).filter((l) => l.t !== 'hunk'), [diff]);
-  const first = lines.findIndex((l) => l.t !== 'ctx');
-  const shown = lines.slice(Math.max(0, first - 1), Math.max(0, first - 1) + 10);
-  return (
-    <div className="tl-diff mono">
-      {shown.map((l, i) => (
-        <div key={i} className={`dl dl-${l.t}`}>
-          <span className="dl-num">{l.n ?? ''}</span>
-          <span className="dl-sign">{l.t === 'add' ? '+' : l.t === 'del' ? '-' : ' '}</span>
-          <span className="dl-text">{l.text || ' '}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/** One tool call: ● ToolName(key argument), with a ⎿ result summary below; click to see the full input and output */
-const ToolLine = memo(function ToolLine({ it, active, cwd }: { it: Item & { k: 'tool' }; active: boolean; cwd?: string }) {
-  useLang();
-  const [open, setOpen] = useState(false);
-  const [full, setFull] = useState(false);
-  const generic = isGenericTool(it);
-  let shown = shownToolName(it);
-  // Changing existing content is called Update, same as Claude Code
-  if (shown === 'Write' && it.diffs.some((d) => d.oldText)) shown = 'Update';
-  const kind = toolKind(shown, it);
-  const arg = generic || shown === t('todo') ? '' : toolArg(it, shown, cwd);
-  const raw = it.result?.output ?? '';
-  const parsed = useMemo(() => parseOutput(raw), [raw]);
-  const out = parsed.text;
-  const err = !!it.result?.isError || (parsed.exitCode ?? 0) !== 0;
-  const lines = useMemo(() => nonEmptyLines(out), [out]);
-  const state = !it.result ? (active ? 'run' : 'idle') : err ? 'err' : 'ok';
-
-  let summary: React.ReactNode;
-  if (!it.result) summary = <span className="muted">{active ? t('running') : t('noResult')}</span>;
-  else if (err)
-    summary = (
-      <span className="tl-err">
-        {parsed.exitCode ? t('exit', { exitCode: parsed.exitCode }) : ''}
-        {parsed.exitCode && firstLine(out) ? (isEn() ? ': ' : '：') : ''}
-        {firstLine(out) || (parsed.exitCode ? '' : t('failed'))}
-      </span>
-    );
-  else if (kind === 'edit' && it.diffs.length) {
-    const all = it.diffs.flatMap((d) => diffLines(d));
-    const add = all.filter((l) => l.t === 'add').length;
-    const del = all.filter((l) => l.t === 'del').length;
-    summary = (
-      <>
-        <span className="muted">
-          {[add && t('lines', { add }), del && t('lines2', { del })].filter(Boolean).join(isEn() ? ', ' : '，') || t('noChanges')}
-          {it.diffs.length > 1 && t('files', { length: it.diffs.length })}
-        </span>
-        {!open && <MiniDiff diff={it.diffs[0]} />}
-      </>
-    );
-  } else if (parsed.tasks)
-    summary = parsed.tasks.length ? (
-      <>
-        {parsed.tasks.map((t, i) => (
-          <div key={i} className={`plan-item ${t.done ? 'completed' : ''}`}>
-            <span className="plan-box">{t.done ? '☑' : '☐'}</span>
-            <span>{t.text}</span>
-          </div>
-        ))}
-      </>
-    ) : (
-      <span className="muted">{t('cleared')}</span>
-    );
-  else if (kind === 'read') summary = <span className="muted">{t('readLines', { length: lines.length })}</span>;
-  else if (kind === 'search') {
-    const n = parsed.count ?? lines.length;
-    summary = <span className="muted">{n ? t('matches', { n }) : t('noMatches')}</span>;
-  }
-  else if (!lines.length) summary = <span className="muted">{t('noOutput')}</span>;
-  else if (open) summary = <span className="muted">{t('lines3', { length: lines.length })}</span>;
-  else
-    summary = (
-      <>
-        <div className="tl-out mono">{lines.slice(0, 3).join('\n')}</div>
-        {lines.length > 3 && <span className="muted">{t('lines4', { v: lines.length - 3 })}</span>}
-      </>
-    );
-
-  const hasInput = kind !== 'edit' && it.input !== undefined && it.input !== null && JSON.stringify(it.input) !== '{}';
-  const inputObj = it.input && typeof it.input === 'object' ? (it.input as { command?: string; CommandLine?: string }) : undefined;
-  const cmd = kind === 'bash' ? inputObj?.command ?? inputObj?.CommandLine : undefined;
-  const taskDetail = shown === 'Task' ? formatTaskPrompt(it.input).detail : shown === 'AskUserQuestion' ? formatQuestionPrompt(it.input).detail : '';
-  return (
-    <div className={`tl tl-tool ${state}`}>
-      <span className="tl-dot" />
-      <div className="tl-main">
-        <button className="tl-head" onClick={() => setOpen(!open)} title={it.title || it.name}>
-          {isSubagentTool(it) && <span className="mt-tag">{t('subagentTag')}</span>}
-          <span className="tl-name">{shown}</span>
-          {arg && <span className="tl-arg">({arg})</span>}
-        </button>
-        <div className="tl-res">
-          <span className="tl-elbow" />
-          <div className="tl-res-body">{summary}</div>
-        </div>
-        {open && (
-          <div className="tl-detail">
-            {it.desktop && <DesktopShots ev={it.desktop} />}
-            {kind === 'edit' && it.diffs.map((d, i) => <DiffView key={i} diff={d} />)}
-            {cmd ? (
-              <CopyPre text={cmd} label={t('copyCommand')} className="mono">{cmd}</CopyPre>
-            ) : taskDetail ? (
-              <CopyPre text={taskDetail} label={t('copyInput')} className="mono">{taskDetail}</CopyPre>
-            ) : (
-              hasInput && (() => {
-                const rawIn = typeof it.input === 'string' ? it.input : JSON.stringify(it.input, null, 2);
-                return <CopyPre text={rawIn} label={t('copyInput')} className="mono">{rawIn}</CopyPre>;
-              })()
-            )}
-            {it.result && kind !== 'edit' && (
-              <>
-                <CopyPre text={out} label={t('copyOutput')} className="mono">
-                  {(full ? out : out.split('\n').slice(0, 200).join('\n')) || t('noOutput')}
-                </CopyPre>
-                {!full && out.split('\n').length > 200 && (
-                  <button className="link-btn small" onClick={() => setFull(true)}>
-                    {t('showAllLines', { length: out.split('\n').length })}
-                  </button>
-                )}
-              </>
-            )}
-          </div>
-        )}
-      </div>
-    </div>
-  );
-});
-
 /** Zero-width characters: models occasionally emit a long run of them; invisible, so they don't count as "a reply has arrived" */
 const INVISIBLE = /[\u200b-\u200d\u2060\ufeff]/g;
 
-/** While a turn is running with no new content, show how long we've been waiting */
-function Waiting({ since, starting }: { since: number; starting?: boolean }) {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(t);
-  }, []);
-  const sec = Math.floor((now - since) / 1000);
-  return (
-    <div className="typing">
-      <span />
-      <span />
-      <span />
-      {(sec >= 5 || (starting && sec >= 1)) && (
-        <em className="typing-wait">
-          {starting ? t('startingTool') : t('waitingForReply')} · {sec >= 60 ? (isEn() ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 60)} 分 ${sec % 60} 秒`) : isEn() ? `${sec}s` : `${sec} 秒`}
-          {sec >= 60 && t('theModelIsSlowPress')}
-        </em>
-      )}
-    </div>
-  );
-}
-
-/** Thinking: folded into one "✻ Thinking" line, click to see it all; shows the last few lines while streaming */
 const ktok = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n));
 
 /** Usage limit line in the timeline; the countdown and buttons live in `LimitDock` above the input box */
@@ -1264,57 +988,7 @@ function CompactNote({ ev, live }: { ev: HubEvent & { kind: 'compact' }; live: b
   return <div className="note note-muted compact-note">{parts.join(' · ')}</div>;
 }
 
-function Thinking({ text, live }: { text: string; live?: boolean }) {
-  const [open, setOpen] = useState(false);
-  const tail = live ? text.split('\n').slice(-6).join('\n') : text;
-  return (
-    <div className={`tl tl-think ${live ? 'live' : ''}`}>
-      <span className="tl-star">✻</span>
-      <div className="tl-main">
-        <button className="tl-head" onClick={() => setOpen(!open)}>
-          <span>{live ? t('thinking') : t('thought')}</span>
-          {!open && !live && <span className="tl-arg truncate">{text.replace(/\s+/g, ' ').slice(0, 120)}</span>}
-        </button>
-        {(open || live) && <div className="thinking-body">{open ? text : tail}</div>}
-      </div>
-    </div>
-  );
-}
-
 type RunItem = Item & ({ k: 'tool' } | { k: 'thinking' });
-type Block = Item | { k: 'fold'; key: string; items: RunItem[] };
-
-/** More than 8 tool calls in a row: keep the first 2 and the last 4, collapse the middle into one line */
-function foldRuns(items: Item[]): Block[] {
-  const out: Block[] = [];
-  let run: RunItem[] = [];
-  const flush = () => {
-    const tools = run.filter((x) => x.k === 'tool').length;
-    if (tools > 8 && run.length > 6) out.push(...run.slice(0, 2), { k: 'fold', key: `f${run[0].key}`, items: run.slice(2, -4) }, ...run.slice(-4));
-    else out.push(...run);
-    run = [];
-  };
-  for (const it of items) {
-    if (it.k === 'tool' || it.k === 'thinking') run.push(it);
-    else {
-      flush();
-      out.push(it);
-    }
-  }
-  flush();
-  return out;
-}
-
-function Fold({ items, render }: { items: RunItem[]; render: (it: RunItem) => React.ReactNode }) {
-  const [open, setOpen] = useState(false);
-  if (open) return <>{items.map(render)}</>;
-  const n = items.filter((x) => x.k === 'tool').length;
-  return (
-    <button className="tl-fold" onClick={() => setOpen(true)}>
-      {t('moreToolCallsExpand', { n })}
-    </button>
-  );
-}
 
 /** Fetch images on demand and cache them; each image is requested only once */
 const imageCache = new Map<string, Promise<string>>();
@@ -2052,7 +1726,7 @@ function ActGroup({
   );
 }
 
-type MBlock = Item | { k: 'group'; key: string; items: RunItem[]; end: number | null };
+type MBlock = Exclude<Item, RunItem> | { k: 'group'; key: string; items: RunItem[]; end: number | null };
 
 /** Compact style: merge adjacent thinking and tool calls into groups; a group ends at the time of the next item that has a timestamp */
 function groupRuns(items: Item[]): MBlock[] {
@@ -2315,12 +1989,11 @@ export const ChatView = memo(function ChatView({
   const liveText = [...live.values()].join('').replace(INVISIBLE, '');
   const liveThought = [...(liveThinking?.values() ?? [])].join('');
   const shown = useMemo(() => items.slice(Math.max(0, items.length - limit)), [items, limit]);
-  const modern = useChatStyle() === 'modern';
-  const blocks: (Block | MBlock)[] = useMemo(() => {
+  const blocks: MBlock[] = useMemo(() => {
     // Task-type tool calls are shown by the task list instead; failed ones are shown as usual
     const list = shown.filter((x) => !(x.k === 'tool' && isPlanTool(x.name, x.input) && !x.result?.isError));
-    return modern ? groupRuns(list) : foldRuns(list);
-  }, [items, limit, modern]);
+    return groupRuns(list);
+  }, [shown]);
   // Only tools in the last turn (which has no turn end yet) can still be running
   const lastLimitKey = useMemo(() => {
     for (let i = items.length - 1; i >= 0; i--) {
@@ -2666,9 +2339,9 @@ export const ChatView = memo(function ChatView({
     }
   });
 
-  // Compact style: the last group counts as running (expanded, timed) while it's in this turn and the reply body hasn't started
+  // The last group counts as running (expanded, timed) while it's in this turn and the reply body hasn't started
   const lastBlock = blocks[blocks.length - 1];
-  const tailGroup = modern && lastBlock?.k === 'group' && !!busy && !liveText.trim() && liveKeys.has(lastBlock.items[0].key) ? lastBlock : null;
+  const tailGroup = lastBlock?.k === 'group' && !!busy && !liveText.trim() && liveKeys.has(lastBlock.items[0].key) ? lastBlock : null;
   const lastTurnKey = useMemo(() => {
     for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].k === 'turn') return blocks[i].key;
     return '';
@@ -2681,18 +2354,12 @@ export const ChatView = memo(function ChatView({
     () => (hostId ? { hostId, hostName: host?.name ?? hostId, local: host?.kind === 'local', cwd: info?.cwd, sessionId: info?.id } : null),
     [hostId, host?.name, host?.kind, info?.cwd, info?.id],
   );
-  const runItem = (x: RunItem) =>
-    x.k === 'tool' ? (
-      <ToolLine key={x.key} it={x} active={!!busy && liveKeys.has(x.key)} cwd={info?.cwd} />
-    ) : (
-      <Thinking key={x.key} text={x.text} />
-    );
 
   return (
     <ImgContext.Provider value={imgCtx}>
     <DesktopCtx.Provider value={desktopCtx}>
     <div
-      className={`chat ${modern ? 'modern' : ''}`}
+      className="chat modern"
       ref={ref}
       onScroll={onScroll}
       onClick={(e) => {
@@ -2719,8 +2386,6 @@ export const ChatView = memo(function ChatView({
         )}
         {blocks.map((it) => {
           switch (it.k) {
-            case 'fold':
-              return <Fold key={it.key} items={it.items} render={runItem} />;
             case 'group':
               return (
                 <ActGroup
@@ -2732,9 +2397,6 @@ export const ChatView = memo(function ChatView({
                   cwd={info?.cwd}
                 />
               );
-            case 'tool':
-            case 'thinking':
-              return runItem(it);
             case 'user': {
               if (it.origin === ENGINE_ORIGIN)
                 return (
@@ -2749,12 +2411,12 @@ export const ChatView = memo(function ChatView({
               const shownText = followUp.text;
               const canReedit = !!onReedit && !!(shownText.trim() || parsed.refs.length > 0 || it.images.length > 0);
               const isUserCopied = copiedUserKey === it.key;
-              const userActionButtons = (extraCls = '') => (
+              const userActionButtons = () => (
                 <>
                   {canReedit && (
                     <button
                       type="button"
-                      className={`m-act-btn ${extraCls}`.trim()}
+                      className="m-act-btn"
                       title={t('reeditMessage')}
                       aria-label={t('reeditMessage')}
                       onClick={() => onReedit!({ seq: it.seq, ts: it.ts, rawText: userRawText, images: it.images })}
@@ -2766,7 +2428,7 @@ export const ChatView = memo(function ChatView({
                     <>
                       <button
                         type="button"
-                        className={`m-act-btn ${isUserCopied ? 'copied' : ''} ${extraCls}`.trim()}
+                        className={`m-act-btn ${isUserCopied ? 'copied' : ''}`.trim()}
                         title={isUserCopied ? t('copied') : t('copyMessage')}
                         aria-label={isUserCopied ? t('copied') : t('copyMessage')}
                         onClick={() => void copyUserMsg(it.key, shownText)}
@@ -2775,7 +2437,7 @@ export const ChatView = memo(function ChatView({
                       </button>
                       <button
                         type="button"
-                        className={`m-act-btn mobile-select-btn ${extraCls}`.trim()}
+                        className="m-act-btn mobile-select-btn"
                         title={t('selectText')}
                         aria-label={t('selectText')}
                         onClick={() => setSelectingText(shownText)}
@@ -2816,17 +2478,10 @@ export const ChatView = memo(function ChatView({
                     </div>
                   )}
                   {shownText.trim() && <div className="bubble">{shownText}</div>}
-                  {modern ? (
-                    <div className="msg-user-actions">
-                      <span className="msg-time">{fullTime(it.ts)}</span>
-                      {userActionButtons()}
-                    </div>
-                  ) : (
-                    <div className="msg-user-actions classic">
-                      <span className="msg-time">{clock(it.ts)}</span>
-                      {userActionButtons('classic-act')}
-                    </div>
-                  )}
+                  <div className="msg-user-actions">
+                    <span className="msg-time">{fullTime(it.ts)}</span>
+                    {userActionButtons()}
+                  </div>
                 </div>
               );
               if (!ownerSplit) return userBubble;
@@ -2865,20 +2520,11 @@ export const ChatView = memo(function ChatView({
               return <Plan key={it.key} plan={it.plan} busy={!!busy} />;
             case 'turn': {
               const ckpt = ckptByEndSeq.get(it.seq);
-              return modern ? (
+              return (
                 <ModernTurnFooter
                   key={it.key}
                   it={it}
                   latest={it.key === lastTurnKey}
-                  checkpoint={ckpt}
-                  onOpenTurnDiff={onOpenTurnDiff}
-                  onBringBack={onBringBack}
-                  onSelectText={setSelectingText}
-                />
-              ) : (
-                <TurnFooter
-                  key={it.key}
-                  it={it}
                   checkpoint={ckpt}
                   onOpenTurnDiff={onOpenTurnDiff}
                   onBringBack={onBringBack}
@@ -2916,13 +2562,9 @@ export const ChatView = memo(function ChatView({
               return <MemoryEventCard key={it.key} ev={it.ev} hostId={hostId} cwd={info?.cwd} />;
           }
         })}
-        {liveThought && !liveText && !modern && <Thinking text={liveThought} live />}
-        {liveThought && !liveText && modern && !tailGroup && <ActGroup key="live-think" items={[]} running end={null} liveThought={liveThought} />}
+        {liveThought && !liveText && !tailGroup && <ActGroup key="live-think" items={[]} running end={null} liveThought={liveThought} />}
         {liveText.trim() && <LiveMarkdown text={liveText} />}
-        {busy && !compactingTail && !liveText.trim() && !liveThought && !modern && (
-          <Waiting key={lastChange.current} since={lastChange.current} starting={info?.status === 'starting'} />
-        )}
-        {busy && !compactingTail && !liveText.trim() && !liveThought && modern && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
+        {busy && !compactingTail && !liveText.trim() && !liveThought && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
           <ModernWaiting key={lastChange.current} since={lastChange.current} starting={info?.status === 'starting'} />
         )}
         {items.length === 0 && !busy && !loading && <div className="empty">{t('sendAMessageToStart')}</div>}

@@ -135,14 +135,30 @@ function Dialog({ d }: { d: TextReq | ConfirmReq }) {
           }
         }}
       >
-        <div className="dlg-title">{d.title}</div>
-        {d.kind === 'confirm' && d.message && <div className="dlg-msg">{d.message}</div>}
-        {d.kind === 'text' && (
-          <label className="dlg-field">
-            {d.label && <span className="muted small">{d.label}</span>}
-            <input ref={input} value={v} placeholder={d.placeholder} onChange={(e) => setV(e.target.value)} />
-          </label>
-        )}
+        <div className="dlg-body">
+          {d.kind === 'confirm' && d.danger ? (
+            <div className="dlg-danger-head">
+              <span className="dlg-danger-ico" aria-hidden="true">
+                <Icon name="alert" size={16} />
+              </span>
+              <div className="grow min0">
+                <div className="dlg-title">{d.title}</div>
+                {d.message && <div className="dlg-msg">{d.message}</div>}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="dlg-title">{d.title}</div>
+              {d.kind === 'confirm' && d.message && <div className="dlg-msg">{d.message}</div>}
+            </>
+          )}
+          {d.kind === 'text' && (
+            <label className="dlg-field">
+              {d.label && <span className="field-lbl">{d.label}</span>}
+              <input ref={input} value={v} placeholder={d.placeholder} onChange={(e) => setV(e.target.value)} />
+            </label>
+          )}
+        </div>
         <div className="dlg-actions">
           <button className="btn" onClick={() => done(false)}>
             {t('cancel')}

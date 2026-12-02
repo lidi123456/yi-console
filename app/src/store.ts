@@ -33,6 +33,16 @@ import { getAndroidBridge, hasAndroidBg } from './androidBridge';
 const t = getT('store');
 const isMobile = isTauri && typeof navigator !== 'undefined' && /Android|iPhone|iPad/i.test(navigator.userAgent);
 
+export type SettingsSection =
+  | 'appearance'
+  | 'notify'
+  | 'about'
+  | 'connect'
+  | 'tools'
+  | 'sessions'
+  | 'ai'
+  | 'snippets';
+
 export type View =
   | { kind: 'home' }
   | { kind: 'hosts'; editId?: string }
@@ -45,7 +55,7 @@ export type View =
   | { kind: 'stats'; hostId: string }
   | { kind: 'ports'; hostId: string }
   | { kind: 'memory'; hostId: string; cwd?: string }
-  | { kind: 'settings'; hostId: string }
+  | { kind: 'settings'; hostId?: string; section?: SettingsSection; addKind?: 'ssh' | 'relay' }
   | { kind: 'prefs' }
   /** A Bot's details. src: the Bots source (bots.ts), '' or absent for this app */
   | { kind: 'bot'; botId: string; src?: string }
@@ -1085,9 +1095,74 @@ export async function systemNotify(title: string, body: string, target?: NotifyT
 const past: View[] = [];
 const future: View[] = [];
 let recentSessions: SessionRef[] = [];
+let lastNonSettingsView: View = { kind: 'new' };
+let lastSettingsHostId = '';
 const pendingDeletes = new Set<string>();
 const sameView = (a: View, b: View) => JSON.stringify(a) === JSON.stringify(b);
 const syncNav = () => setState({ canBack: past.length > 0, canForward: future.length > 0 });
+
+export function isSettingsView(view: View): boolean {
+  return view.kind === 'settings' || view.kind === 'hosts' || view.kind === 'prefs';
+}
+
+/** Pick the best default host id for host-scoped settings: explicit -> remembered -> active view's host -> local -> first host */
+export function defaultSettingsHostId(preferred?: string, hostsList: HostEntry[] = state.hosts): string {
+  const valid = (id?: string) => !!id && hostsList.some((h) => h.config.id === id);
+  if (valid(preferred)) return preferred!;
+  if (valid(lastSettingsHostId)) return lastSettingsHostId;
+  const cur = state.view;
+  if ('hostId' in cur && valid(cur.hostId)) return cur.hostId!;
+  const local = hostsList.find((h) => h.config.kind === 'local');
+  if (local) return local.config.id;
+  return hostsList[0]?.config.id ?? '';
+}
+
+export function resolveSettingsView(
+  view: View,
+  hostsList: HostEntry[] = state.hosts,
+): { section: SettingsSection; hostId: string; addKind?: 'ssh' | 'relay' } {
+  if (view.kind === 'prefs') {
+    return { section: 'appearance', hostId: defaultSettingsHostId(undefined, hostsList) };
+  }
+  if (view.kind === 'hosts') {
+    return { section: 'connect', hostId: defaultSettingsHostId(view.editId, hostsList) };
+  }
+  if (view.kind === 'settings') {
+    const hostId = defaultSettingsHostId(view.hostId, hostsList);
+    if (view.section) return { section: view.section, hostId, addKind: view.addKind };
+    const h = hostsList.find((x) => x.config.id === hostId);
+    const connected = h?.status.status === 'connected';
+    return { section: connected ? 'sessions' : 'connect', hostId, addKind: view.addKind };
+  }
+  return { section: 'appearance', hostId: defaultSettingsHostId(undefined, hostsList) };
+}
+
+function normalizeView(view: View): View {
+  if (!isSettingsView(view)) return view;
+  const r = resolveSettingsView(view);
+  if (r.hostId) lastSettingsHostId = r.hostId;
+  return {
+    kind: 'settings',
+    section: r.section,
+    ...(r.hostId ? { hostId: r.hostId } : {}),
+    ...(r.addKind ? { addKind: r.addKind } : {}),
+  };
+}
+
+/** Open the unified Settings Space at a specific section and optional host */
+export function openSettings(opts: { section?: SettingsSection; hostId?: string; addKind?: 'ssh' | 'relay' } = {}) {
+  navigate({ kind: 'settings', ...opts });
+}
+
+/** Leave Settings Space and return directly to the last non-settings view (typically the active session) */
+export function leaveSettings() {
+  const target = lastNonSettingsView;
+  if (target.kind === 'session' && !isValidSessionFallback({ hostId: target.hostId, sessionId: target.sessionId })) {
+    navigate({ kind: 'new' });
+    return;
+  }
+  navigate(target);
+}
 
 function isValidSessionFallback(ref: SessionRef): boolean {
   if (pendingDeletes.has(skey(ref.hostId, ref.sessionId))) return false;
@@ -1158,7 +1233,7 @@ export function toggleSidebar() {
 }
 
 export function navigate(view: View) {
-  let next = view;
+  let next = normalizeView(view);
   if (next.kind === 'session') {
     const resolved = resolveChildSession(next.hostId, next.sessionId);
     if (resolved.openPanel) {
@@ -1183,7 +1258,7 @@ export function openNewSession(p: NewSessionParams = {}) {
 
 /** Show a view in place of the current one, without a back entry (the new session page hands over to its session) */
 export function replaceView(view: View) {
-  let next = view;
+  let next = normalizeView(view);
   if (next.kind === 'session') {
     const resolved = resolveChildSession(next.hostId, next.sessionId);
     if (resolved.openPanel) {
@@ -1216,6 +1291,11 @@ function show(view: View) {
   );
   if (view.kind === 'session') {
     recentSessions = recordSessionVisit(recentSessions, { hostId: view.hostId, sessionId: view.sessionId });
+  }
+  if (!isSettingsView(view)) {
+    lastNonSettingsView = view;
+  } else if (view.kind === 'settings' && view.hostId) {
+    lastSettingsHostId = view.hostId;
   }
   setState({ view, sidebarOpen: false, palette: false });
   syncUiState();

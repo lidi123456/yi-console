@@ -133,25 +133,12 @@ try {
     await page.locator('.toast:has-text("Refilled into input; previous draft stashed")').waitFor();
     assert.equal(await page.locator('.toast button:has-text("Restore draft")').count(), 1);
 
-    // Classic style screenshot (hovering user message #1 so action icons are visible)
+    // Switch back to zh light and send edited message -> sends context + image + edited text and closes re-edit toast
     await page.evaluate(() => {
       window.setLangPref('zh');
       window.setTheme('light');
-      window.setChatStyle('claude');
     });
-    await page.waitForTimeout(120);
-    assert.equal(await page.locator('.msg-user-actions.classic').count(), 2);
-    await ta.fill('经典模式草稿');
-    await msg1.hover();
-    await msg1.locator('button[aria-label="重新编辑（填入输入框）"]').click();
-    await page.locator('.composer .attach img').waitFor();
-    await page.locator('.toast button:has-text("恢复原草稿")').waitFor();
-    await msg1.hover();
     await page.waitForTimeout(80);
-    await saveShot(page, '04-reedit-classic.png');
-
-    // Switch back to modern and send edited message -> sends context + image + edited text and closes re-edit toast
-    await page.evaluate(() => window.setChatStyle('modern'));
     await ta.fill('帮我把用户消息气泡下面加一个重新编辑按钮（已修改重发）。');
     await page.locator('.send-btn').click();
     await page.waitForTimeout(100);

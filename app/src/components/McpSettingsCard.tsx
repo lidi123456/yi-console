@@ -4,10 +4,11 @@ import { getT } from '../i18n';
 import { TOOL_LABEL, type McpServerConfig, type ToolKind } from '../types';
 import { Icon } from './Icon';
 import { askConfirm } from './Overlay';
+import { Segmented, Switch } from './settings/primitives';
 
 const t = getT('mcpSettings');
 const tools: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'];
-const blank = (): McpServerConfig => ({
+export const blankMcpServer = (): McpServerConfig => ({
   name: '',
   enabled: true,
   transport: 'stdio',
@@ -61,8 +62,8 @@ export function McpSettingsCard({ servers, onChange }: { servers: McpServerConfi
         </div>
       ))}
       {editing !== null && (
-        <Editor
-          initial={editing < 0 ? blank() : servers[editing]}
+        <McpEditorModal
+          initial={editing < 0 ? blankMcpServer() : servers[editing]}
           close={() => setEditing(null)}
           save={(server) => {
             if (servers.some((s, i) => i !== editing && s.name === server.name)) throw new Error(t('duplicate'));
@@ -75,7 +76,7 @@ export function McpSettingsCard({ servers, onChange }: { servers: McpServerConfi
   );
 }
 
-function Editor({ initial, close, save }: { initial: McpServerConfig; close: () => void; save: (server: McpServerConfig) => void }) {
+export function McpEditorModal({ initial, close, save }: { initial: McpServerConfig; close: () => void; save: (server: McpServerConfig) => void }) {
   const [draft, setDraft] = useState(initial);
   const [args, setArgs] = useState(JSON.stringify(initial.args, null, 2));
   const [env, setEnv] = useState(JSON.stringify(initial.env, null, 2));
@@ -112,7 +113,7 @@ function Editor({ initial, close, save }: { initial: McpServerConfig; close: () 
     <div className="modal-bg" onMouseDown={close}>
       <section
         tabIndex={-1}
-        className="modal mcp-editor"
+        className="modal ui-modal mcp-editor"
         role="dialog"
         aria-modal="true"
         aria-label={t('editor')}
@@ -135,83 +136,104 @@ function Editor({ initial, close, save }: { initial: McpServerConfig; close: () 
           }
         }}
       >
-        <div className="row">
-          <strong style={{ flex: 1 }}>{t('editor')}</strong>
-          <button className="icon-btn" aria-label={t('close')} onClick={close}>
-            <Icon name="x" />
+        <div className="ui-modal-hd">
+          <h3>{t('editor')}</h3>
+          <button type="button" className="icon-btn" aria-label={t('close')} onClick={close}>
+            <Icon name="x" size={15} />
           </button>
         </div>
-        <div className="form">
-          <label>
-            {t('name')}
-            <input autoFocus value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
-          </label>
-          <label>
-            {t('transport')}
-            <select value={draft.transport} onChange={(e) => setDraft({ ...draft, transport: e.target.value as 'stdio' | 'http' })}>
-              <option value="stdio">{t('stdio')}</option>
-              <option value="http">{t('http')}</option>
-            </select>
-          </label>
+        <div className="ui-modal-body form">
+          <div className="mcp-grid-2">
+            <label>
+              {t('name')}
+              <input className="mono" autoFocus value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+            </label>
+            <div className="field">
+              <span>{t('transport')}</span>
+              <Segmented<'stdio' | 'http'>
+                fullWidth
+                value={draft.transport}
+                options={[
+                  ['stdio', t('stdio')],
+                  ['http', t('http')],
+                ]}
+                onChange={(transport) => setDraft({ ...draft, transport })}
+              />
+            </div>
+          </div>
           {draft.transport === 'stdio' ? (
             <>
               <label>
                 {t('command')}
-                <input value={draft.command} onChange={(e) => setDraft({ ...draft, command: e.target.value })} />
+                <input className="mono" value={draft.command} onChange={(e) => setDraft({ ...draft, command: e.target.value })} />
               </label>
-              <label>
-                {t('args')}
-                <textarea rows={3} value={args} onChange={(e) => setArgs(e.target.value)} />
-              </label>
-              <label>
-                {t('env')}
-                <textarea rows={3} value={env} onChange={(e) => setEnv(e.target.value)} />
-              </label>
+              <div className="mcp-grid-2">
+                <label>
+                  {t('args')}
+                  <textarea className="mono" rows={3} value={args} onChange={(e) => setArgs(e.target.value)} />
+                </label>
+                <label>
+                  {t('env')}
+                  <textarea className="mono" rows={3} value={env} onChange={(e) => setEnv(e.target.value)} />
+                </label>
+              </div>
             </>
           ) : (
             <>
               <label>
                 {t('url')}
-                <input value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} />
+                <input className="mono" value={draft.url} onChange={(e) => setDraft({ ...draft, url: e.target.value })} />
               </label>
               <label>
                 {t('headers')}
-                <textarea rows={3} value={headers} onChange={(e) => setHeaders(e.target.value)} />
+                <textarea className="mono" rows={3} value={headers} onChange={(e) => setHeaders(e.target.value)} />
               </label>
             </>
           )}
-          <p className="small muted">{t('secrets')}</p>
-          <label className="check">
-            <input type="checkbox" checked={all} onChange={(e) => setAll(e.target.checked)} />
-            {t('allTools')}
-          </label>
-          {!all && (
-            <div className="mcp-tool-scopes">
-              {tools.map((tool) => (
-                <label className="check" key={tool}>
-                  <input
-                    type="checkbox"
-                    checked={draft.tools.includes(tool)}
-                    onChange={(e) =>
-                      setDraft({ ...draft, tools: e.target.checked ? [...draft.tools, tool] : draft.tools.filter((v) => v !== tool) })
-                    }
-                  />
-                  {TOOL_LABEL[tool]}
-                </label>
-              ))}
+          <p className="small muted" style={{ margin: 0 }}>
+            {t('secrets')}
+          </p>
+          <div className="mcp-scope-box">
+            <div className="row" style={{ justifyContent: 'space-between' }}>
+              <span className="field-lbl">{t('allTools')}</span>
+              <Switch checked={all} onChange={setAll} />
             </div>
+            {!all && (
+              <div className="mcp-tool-scopes">
+                {tools.map((tool) => {
+                  const on = draft.tools.includes(tool);
+                  return (
+                    <button
+                      key={tool}
+                      type="button"
+                      aria-pressed={on}
+                      className={`ui-chip ${on ? 'active' : ''}`}
+                      onClick={() =>
+                        setDraft({
+                          ...draft,
+                          tools: on ? draft.tools.filter((v) => v !== tool) : [...draft.tools, tool],
+                        })
+                      }
+                    >
+                      {on && <Icon name="check" size={11} />}
+                      <span>{TOOL_LABEL[tool]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          {error && (
+            <p className="error-text small" role="alert" style={{ margin: 0 }}>
+              {error}
+            </p>
           )}
         </div>
-        {error && (
-          <p className="error-text" role="alert">
-            {error}
-          </p>
-        )}
-        <div className="dlg-actions">
-          <button className="btn" onClick={close}>
+        <div className="ui-modal-ft">
+          <button type="button" className="btn" onClick={close}>
             {t('cancel')}
           </button>
-          <button className="btn primary" onClick={apply}>
+          <button type="button" className="btn primary" onClick={apply}>
             {t('apply')}
           </button>
         </div>
