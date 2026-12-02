@@ -264,7 +264,7 @@ try {
     await page.locator('.session-row', { hasText: 'Phase2 Main Thread' }).waitFor({ state: 'visible' });
 
     // Scenario A (#26): Global search excludes child sessions and JSON field names
-    const sideSearch = page.locator('.side-search input');
+    const sideSearch = page.locator('.side-pane-main .side-search input');
     await sideSearch.fill('user_message');
     await page.locator('button.search-msgs').click();
     const searchInput = page.locator('.search-box input');

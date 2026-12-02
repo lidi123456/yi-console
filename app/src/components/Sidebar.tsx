@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useBack } from '../back';
 import { getT, trErr } from '../i18n';
 import { hubCall, rpc } from '../transport';
-import { errorToast, isSettingsView, navigate, openCliImportModal, openNewSession, openSettings, setState, toast, useStore, type HostEntry } from '../store';
+import { errorToast, isSettingsView, leaveSettings, navigate, openCliImportModal, openNewSession, openSettings, setState, toast, useStore, type HostEntry } from '../store';
 import { isHostSession, isSideChatSession, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
@@ -12,6 +13,7 @@ import { sideChatTitle } from '../sideChat';
 import { Icon, ToolBadge } from './Icon';
 import { MOD } from './Palette';
 import { BotsSections } from './BotsSection';
+import { SettingsSidebarPane } from './settings/SettingsSidebar';
 import { countAttentionSessions, sideActiveStatus, type SideActiveKind } from '../overview';
 
 const tx = getT('sidebar');
@@ -724,7 +726,9 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
 export function Sidebar() {
   const hosts = useStore((s) => s.hosts);
   const view = useStore((s) => s.view);
+  const inSettings = isSettingsView(view);
   const open = useStore((s) => s.sidebarOpen);
+  useBack(open, () => setState({ sidebarOpen: false }));
   // Same rule as the overview's "Needs you" column: top-level host sessions plus valid side chats
   const attn = useStore((s) =>
     countAttentionSessions(
@@ -760,74 +764,84 @@ export function Sidebar() {
   return (
     <>
       <div className={`scrim ${open ? 'show' : ''}`} onClick={() => setState({ sidebarOpen: false })} />
-      <aside className={`sidebar ${open ? 'open' : ''}`} style={{ '--side-w': `${sideW}px` } as React.CSSProperties}>
+      <aside
+        className={`sidebar ${inSettings ? 'ss-sidebar' : ''} ${open ? 'open' : ''}`}
+        style={{ '--side-w': `${sideW}px` } as React.CSSProperties}
+      >
         <div
           className="side-resizer hide-mobile"
           title={tx('dragToResizeDoubleClick')}
           onPointerDown={dragSide}
           onDoubleClick={() => (setSideW(SIDE_MIN), lsSet('side-w', SIDE_MIN))}
         />
-        <div className="side-top">
-          <button
-            className={`nav-item ${view.kind === 'new' ? 'active' : ''}`}
-            onClick={() => openNewSession({})}
-          >
-            <Icon name="edit" size={15} /> {tx('newSession3')}
-          </button>
-          <button
-            className={`nav-item ${view.kind === 'home' ? 'active' : ''}`}
-            title={attn > 0 ? tx('sessionsNeedYou', { n: attn }) : ''}
-            onClick={() => navigate({ kind: 'home' })}
-          >
-            <Icon name="home" size={15} /> <span className="nav-label">{tx('overview')}</span>
-            {attn > 0 && <span className="pill pill-attn nav-count">{attn}</span>}
-          </button>
-        </div>
-        <div className="side-search">
-          <Icon name="search" size={14} />
-          <input
-            value={filter}
-            placeholder={tx('searchSessionsMessages')}
-            onChange={(e) => setFilter(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') setFilter('');
-              if (e.key === 'Enter' && filter.trim()) searchMessages();
-            }}
-          />
-          {filter ? (
-            <button className="icon-btn" title={tx('clear')} onClick={() => setFilter('')}>
-              <Icon name="x" size={13} />
-            </button>
-          ) : (
-            <button
-              className="kbd-btn hide-mobile"
-              title={tx('commandPaletteJumpToSession')}
-              onClick={() => setState({ palette: true })}
-            >
-              {MOD}K
-            </button>
-          )}
-        </div>
-        {filter.trim() && (
-          <button className={`nav-item search-msgs ${view.kind === 'search' ? 'active' : ''}`} onClick={searchMessages}>
-            <Icon name="search" size={14} />
-            <span className="truncate">{tx('searchMessagesFor', { v: filter.trim() })}</span>
-            <span className="kbd-hint">Enter</span>
-          </button>
-        )}
-        <div className="hosts-scroll">
-          <BotsSections filter={filter} />
-          {hosts.map((h) => (
-            <HostBlock key={h.config.id} h={h} filter={filter} />
-          ))}
-          {!filter && (
-            <button
-              className={`add-host ${isSettingsView(view) ? 'active' : ''}`}
-              onClick={() => openSettings({ section: 'connect', addKind: 'ssh' })}
-            >
-              <Icon name="plus" size={13} /> {tx('addManageHosts')}
-            </button>
-          )}
+        <div className={`side-stage ${inSettings ? 'is-settings' : ''}`}>
+          <div className="side-pane side-pane-main" aria-hidden={inSettings} inert={inSettings}>
+            <div className="side-top">
+              <button
+                className={`nav-item ${view.kind === 'new' ? 'active' : ''}`}
+                onClick={() => openNewSession({})}
+              >
+                <Icon name="edit" size={15} /> {tx('newSession3')}
+              </button>
+              <button
+                className={`nav-item ${view.kind === 'home' ? 'active' : ''}`}
+                title={attn > 0 ? tx('sessionsNeedYou', { n: attn }) : ''}
+                onClick={() => navigate({ kind: 'home' })}
+              >
+                <Icon name="home" size={15} /> <span className="nav-label">{tx('overview')}</span>
+                {attn > 0 && <span className="pill pill-attn nav-count">{attn}</span>}
+              </button>
+            </div>
+            <div className="side-search">
+              <Icon name="search" size={14} />
+              <input
+                value={filter}
+                placeholder={tx('searchSessionsMessages')}
+                onChange={(e) => setFilter(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') setFilter('');
+                  if (e.key === 'Enter' && filter.trim()) searchMessages();
+                }}
+              />
+              {filter ? (
+                <button className="icon-btn" title={tx('clear')} onClick={() => setFilter('')}>
+                  <Icon name="x" size={13} />
+                </button>
+              ) : (
+                <button
+                  className="kbd-btn hide-mobile"
+                  title={tx('commandPaletteJumpToSession')}
+                  onClick={() => setState({ palette: true })}
+                >
+                  {MOD}K
+                </button>
+              )}
+            </div>
+            {filter.trim() && (
+              <button className={`nav-item search-msgs ${view.kind === 'search' ? 'active' : ''}`} onClick={searchMessages}>
+                <Icon name="search" size={14} />
+                <span className="truncate">{tx('searchMessagesFor', { v: filter.trim() })}</span>
+                <span className="kbd-hint">Enter</span>
+              </button>
+            )}
+            <div className="hosts-scroll">
+              <BotsSections filter={filter} />
+              {hosts.map((h) => (
+                <HostBlock key={h.config.id} h={h} filter={filter} />
+              ))}
+              {!filter && (
+                <button
+                  className={`add-host ${inSettings ? 'active' : ''}`}
+                  onClick={() => openSettings({ section: 'connect', addKind: 'ssh' })}
+                >
+                  <Icon name="plus" size={13} /> {tx('addManageHosts')}
+                </button>
+              )}
+            </div>
+          </div>
+          <div className="side-pane side-pane-settings" aria-hidden={!inSettings} inert={!inSettings}>
+            <SettingsSidebarPane active={inSettings} attn={attn} />
+          </div>
         </div>
         <div className="sidebar-foot">
           <div className="brand">
@@ -836,9 +850,9 @@ export function Sidebar() {
             {transport === 'closed' && <span className="pill pill-err">{tx('offline')}</span>}
           </div>
           <button
-            className={`icon-btn ${isSettingsView(view) ? 'active' : ''}`}
+            className={`icon-btn ${inSettings ? 'active' : ''}`}
             title={tx('preferencesAppearanceLanguageNotificationsProxy')}
-            onClick={() => openSettings({ section: 'appearance' })}
+            onClick={() => (inSettings ? leaveSettings() : openSettings({ section: 'appearance' }))}
           >
             <Icon name="settings" size={16} />
           </button>

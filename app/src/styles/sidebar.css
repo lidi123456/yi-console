@@ -45,6 +45,54 @@ body.resizing .side-resizer::after {
   background: var(--border-2);
 }
 
+/* Dual-pane navigation stack inside the persistent sidebar: keeps session scroll/collapse state alive
+   while gliding smoothly between sessions and Settings Space without moving the outer frame or footer */
+.side-stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.side-pane {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 150ms ease;
+}
+
+.side-pane-main {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.side-pane-settings {
+  transform: translateX(20px);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.side-stage.is-settings .side-pane-main {
+  transform: translateX(-16px);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.side-stage.is-settings .side-pane-settings {
+  transform: translateX(0);
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .side-pane {
+    transition: none;
+  }
+}
+
 .side-top {
   padding: 6px 0 4px;
 }
@@ -60,14 +108,22 @@ body.resizing .side-resizer::after {
   color: var(--text);
 }
 
+.nav-item > svg {
+  flex: none;
+}
+
 .nav-item .nav-label {
   flex: 1;
   min-width: 0;
   text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Count of sessions waiting for the user, on the Overview entry; same pill as a session row's approvals */
 .nav-item .nav-count {
+  flex: none;
   line-height: 16px;
   padding: 0 5px;
   font-size: 10.5px;

@@ -268,6 +268,40 @@ try {
     assert.ok((await ovPage.locator('.modal.acc2 .acc2-host-btn').textContent()).includes('dev-server'), 'host switcher should switch modal to dev-server');
     assert.ok((await ovPage.locator('.modal.acc2 .acc2-list').textContent()).includes('dev-work@company.com'), 'switched host accounts should load');
     await shot(ovPage, 'E2E-14-account-modal-host-switcher');
+    await ovPage.locator('.modal.acc2 .acc2-head .icon-btn').last().click();
+    await ovPage.waitForTimeout(100);
+
+    // Persistent sidebar check: entering & leaving Settings via bottom gear preserves brand position (0px shift) & filter state
+    const brandBefore = await ovPage.locator('.sidebar-foot .brand').boundingBox();
+    await ovPage.locator('.side-pane-main .side-search input').fill('keep-filter');
+    await ovPage.locator('.sidebar-foot .icon-btn').click();
+    await ovPage.waitForSelector('.ss-sidebar');
+    await ovPage.waitForTimeout(220);
+    const brandInSettings = await ovPage.locator('.sidebar-foot .brand').boundingBox();
+    assert.equal(Math.round(brandBefore.x), Math.round(brandInSettings.x), 'bottom brand X must not shift when entering Settings');
+    assert.equal(Math.round(brandBefore.y), Math.round(brandInSettings.y), 'bottom brand Y must not shift when entering Settings');
+    // Nav labels must truncate cleanly with ellipsis in narrow sidebars
+    const navEllipsis = await ovPage
+      .locator('.ss-nav-btn .nav-label')
+      .first()
+      .evaluate((el) => getComputedStyle(el).textOverflow);
+    assert.equal(navEllipsis, 'ellipsis', '.nav-item .nav-label must apply text-overflow: ellipsis');
+    // Switch to a non-appearance section, leave Settings, and verify the active highlight doesn't jump back to Appearance mid-slide-out
+    await ovPage.locator('.ss-nav-btn', { hasText: '片段与状态栏' }).click();
+    await ovPage.waitForSelector('.ss-sl-live');
+    await ovPage.locator('.sidebar-foot .icon-btn.active').click();
+    assert.equal(
+      await ovPage.locator('.ss-nav-btn.active').textContent(),
+      '片段与状态栏',
+      'leaving Settings must keep the last active section highlighted during slide-out',
+    );
+    await ovPage.waitForTimeout(220);
+    assert.equal(await ovPage.locator('.ss-sidebar').count(), 0, 'clicking active gear button should return to previous view');
+    assert.equal(
+      await ovPage.locator('.side-pane-main .side-search input').inputValue(),
+      'keep-filter',
+      'persistent session sidebar should keep filter input alive across Settings round-trip',
+    );
     assert.equal(await ovPage.locator('.toast-error').count(), 0, 'overview + accounts flow should have zero error toasts');
     await ovPage.close();
 

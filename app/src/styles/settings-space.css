@@ -13,8 +13,6 @@
   --ss-hairline-strong: rgba(15, 23, 42, 0.12);
   --ss-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
   --ss-pop-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.08);
-  --ss-side-pill: rgba(255, 255, 255, 0.46);
-  --ss-side-pill-border: rgba(0, 0, 0, 0.085);
   --ss-ok-bg: rgba(26, 127, 55, 0.1);
   --ss-warn-bg: rgba(180, 120, 0, 0.11);
   --ss-err-bg: rgba(207, 34, 46, 0.09);
@@ -32,8 +30,6 @@
     --ss-hairline-strong: rgba(255, 255, 255, 0.13);
     --ss-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
     --ss-pop-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.09);
-    --ss-side-pill: rgba(255, 255, 255, 0.08);
-    --ss-side-pill-border: rgba(255, 255, 255, 0.1);
     --ss-ok-bg: rgba(63, 185, 80, 0.14);
     --ss-warn-bg: rgba(210, 153, 34, 0.15);
     --ss-err-bg: rgba(248, 81, 73, 0.14);
@@ -51,8 +47,6 @@
   --ss-hairline-strong: rgba(255, 255, 255, 0.13);
   --ss-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
   --ss-pop-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.09);
-  --ss-side-pill: rgba(255, 255, 255, 0.08);
-  --ss-side-pill-border: rgba(255, 255, 255, 0.1);
   --ss-ok-bg: rgba(63, 185, 80, 0.14);
   --ss-warn-bg: rgba(210, 153, 34, 0.15);
   --ss-err-bg: rgba(248, 81, 73, 0.14);
@@ -60,156 +54,37 @@
   --ss-switch-off: rgba(255, 255, 255, 0.2);
 }
 
-/* ---- Settings Sidebar (sits natively on .app's shell gradient) ---- */
-
-.ss-sidebar {
-  padding: calc(6px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom));
-  gap: 2px;
-}
-
-.ss-back-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 8px;
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--text);
-  margin-bottom: 8px;
-}
-
-.ss-back-btn:hover {
-  background: var(--side-hover);
-}
-
-.ss-back-attn {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--ss-warn-bg);
-  color: var(--warn);
-}
-
-.ss-side-search {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  height: 31px;
-  padding: 0 10px;
-  border-radius: 8px;
-  background: var(--side-search-bg);
-  border: 1px solid var(--side-search-border);
-  margin-bottom: 10px;
-}
-
-.ss-side-search:focus-within {
-  background: var(--side-search-focus-bg);
-  border-color: var(--side-search-focus-border);
-}
-
-.ss-side-search > svg {
-  color: var(--shell-muted);
-  flex: none;
-}
-
-.ss-side-search input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  padding: 0;
-  font-size: 12.5px;
-  color: var(--text);
-  outline: none;
-  box-shadow: none;
-}
-
-.ss-side-search input::placeholder {
-  color: var(--shell-muted);
-}
-
-.ss-side-scroll {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  scrollbar-width: none;
-}
-
-.ss-side-scroll::-webkit-scrollbar {
-  display: none;
-}
+/* ---- Settings Sidebar pane (reuses Sidebar.css .side-top / .nav-item / .side-search / .host-head) ---- */
 
 .ss-side-group {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 11.5px;
+  font-weight: 500;
   color: var(--shell-muted);
-  padding: 12px 10px 5px;
-  letter-spacing: 0.03em;
+  padding: 6px 14px 4px;
 }
 
 .ss-side-group.first {
   padding-top: 2px;
 }
 
-.ss-side-group .ss-add-btn {
-  margin-left: auto;
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  display: inline-grid;
-  place-items: center;
-  color: var(--shell-muted);
-}
-
-.ss-side-group .ss-add-btn:hover {
-  background: var(--side-hover);
-  color: var(--text);
-}
-
 .ss-nav-btn {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  width: 100%;
-  height: 33px;
-  padding: 0 10px;
-  border-radius: 8px;
-  font-size: 13px;
   color: var(--text-2);
-  text-align: left;
   white-space: nowrap;
 }
 
 .ss-nav-btn:hover {
-  background: var(--side-hover);
   color: var(--text);
-}
-
-.ss-nav-btn.active {
-  background: var(--side-active);
-  color: var(--text);
-  font-weight: 600;
 }
 
 .ss-nav-btn.dimmed {
-  opacity: 0.58;
+  opacity: 0.55;
 }
 
 .ss-nav-end {
+  flex: none;
   margin-left: auto;
   display: inline-flex;
   align-items: center;
@@ -218,36 +93,26 @@
   color: var(--shell-muted);
 }
 
-/* Host switcher trigger & popover in settings sidebar */
+/* Transparent native host-head switcher matching Sidebar's HostBlock */
 
-.ss-host-wrap {
-  position: relative;
-  margin: 2px 0 6px;
+.ss-host-block {
+  margin-top: 6px;
 }
 
-.ss-host-trigger {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  height: 35px;
-  padding: 0 10px;
-  border-radius: 9px;
-  background: var(--ss-side-pill);
-  border: 1px solid var(--ss-side-pill-border);
-  color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
-  text-align: left;
-}
-
-.ss-host-trigger:hover {
-  border-color: var(--hairline-strong, var(--ss-hairline-strong));
+.ss-host-trigger.open {
+  background: var(--side-active);
 }
 
 .ss-host-tag {
+  margin-left: auto;
   font-size: 11px;
   font-weight: 400;
+  color: var(--shell-muted);
+  flex: none;
+}
+
+.ss-host-down {
+  display: inline-flex;
   color: var(--shell-muted);
   flex: none;
 }
@@ -305,7 +170,8 @@
 .ss-search-hits {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 1px;
+  padding: 2px 6px;
 }
 
 .ss-search-hit {
@@ -313,8 +179,8 @@
   flex-direction: column;
   gap: 1px;
   width: 100%;
-  padding: 7px 10px;
-  border-radius: 8px;
+  padding: 7px 8px;
+  border-radius: 7px;
   text-align: left;
   color: var(--text);
   font-size: 13px;

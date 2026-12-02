@@ -1,28 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useBack } from '../../back';
 import { getT, useLang } from '../../i18n';
-import { countAttentionSessions } from '../../overview';
 import {
+  isSettingsView,
   leaveSettings,
   openSettings,
   resolveSettingsView,
-  setState,
   useStore,
   type HostEntry,
   type SettingsSection,
 } from '../../store';
 import { useUpdate } from '../../update';
-import { lsGet, lsSet } from '../../util';
 import { Icon } from '../Icon';
 import { StatusPill } from './primitives';
 
 const ts = getT('settingsSpace');
-const tSide = getT('sidebar');
-const APP_BRAND = 'Yi Console';
-
-const SIDE_MIN = 244;
-const SIDE_MAX = 420;
-const clampSide = (w: number) => Math.min(SIDE_MAX, Math.max(SIDE_MIN, w));
 
 interface NavDef {
   id: SettingsSection;
@@ -59,6 +52,10 @@ export const SETTINGS_NAV: NavDef[] = [
   { id: 'snippets', group: 'host', icon: 'list', labelKey: 'navSnippets', kwKey: 'searchKwSnippets' },
 ];
 
+function hostIcon(kind?: string): string {
+  return kind === 'local' ? 'laptop' : kind === 'relay' || kind === 'proxy' ? 'cloud' : 'server';
+}
+
 function hostKindTag(h: HostEntry): string {
   if (h.config.kind === 'local') return h.status.hello?.os ?? ts('hostKindLocal');
   if (h.config.kind === 'ssh') return ts('hostKindSsh');
@@ -82,19 +79,26 @@ function hostSubText(h: HostEntry): string {
   return hostKindTag(h);
 }
 
-export function SettingsSidebar() {
+/** Settings navigation pane rendered inside the persistent Sidebar stack */
+export function SettingsSidebarPane({ active, attn }: { active: boolean; attn: number }) {
   const [, lang] = useLang();
-  const view = useStore((s) => s.view);
+  // Return null outside Settings so normal session switches don't re-render the hidden pane
+  const settingsView = useStore((s) => (isSettingsView(s.view) ? s.view : null));
   const hosts = useStore((s) => s.hosts);
-  const sessions = useStore((s) => s.sessions);
-  const transport = useStore((s) => s.transport);
-  const open = useStore((s) => s.sidebarOpen);
   const update = useUpdate();
 
-  const resolved = useMemo(() => resolveSettingsView(view, hosts), [view, hosts]);
+  // Keep the last active resolved section/host while sliding out so the highlight doesn't snap back to Appearance
+  const lastResolvedRef = useRef<ReturnType<typeof resolveSettingsView> | null>(null);
+  const resolved = useMemo(() => {
+    if (active && settingsView) {
+      const next = resolveSettingsView(settingsView, hosts);
+      lastResolvedRef.current = next;
+      return next;
+    }
+    return lastResolvedRef.current ?? resolveSettingsView({ kind: 'settings' }, hosts);
+  }, [active, settingsView, hosts]);
   const activeHost = hosts.find((h) => h.config.id === resolved.hostId) ?? hosts[0];
   const hostConnected = activeHost?.status.status === 'connected';
-  const attn = useMemo(() => countAttentionSessions(sessions), [sessions]);
 
   const [query, setQuery] = useState('');
   const [popOpen, setPopOpen] = useState(false);
@@ -102,13 +106,28 @@ export function SettingsSidebar() {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
-  const [sideW, setSideW] = useState(() => clampSide(lsGet<number>('side-w', SIDE_MIN)));
 
-  useBack(open, () => setState({ sidebarOpen: false }));
-  useBack(popOpen, () => setPopOpen(false));
+  useBack(active && popOpen, () => setPopOpen(false));
 
-  // Global keyboard shortcuts inside Settings Space: "/" focuses search, Escape leaves settings (when no input/modal is active)
+  // Close the portalled popover immediately on exit, and defer clearing the search query
+  // until after the 180ms slide-out completes so filtered results don't flash back mid-transition.
+  const prevActiveRef = useRef(active);
   useEffect(() => {
+    const prev = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (active) {
+      if (!prev) setQuery('');
+      return;
+    }
+    setPopOpen(false);
+    const delay = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 0 : 200;
+    const timer = window.setTimeout(() => setQuery(''), delay);
+    return () => window.clearTimeout(timer);
+  }, [active]);
+
+  // Global keyboard shortcuts inside Settings Space: "/" focuses search, Escape closes popover or leaves settings
+  useEffect(() => {
+    if (!active) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing) return;
       const target = e.target as HTMLElement | null;
@@ -129,11 +148,11 @@ export function SettingsSidebar() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [popOpen]);
+  }, [active, popOpen]);
 
   // Close host switcher popover on outside click
   useEffect(() => {
-    if (!popOpen) return;
+    if (!active || !popOpen) return;
     const onDown = (e: MouseEvent) => {
       const target = e.target as Node;
       if (popRef.current?.contains(target) || triggerRef.current?.contains(target)) return;
@@ -141,7 +160,7 @@ export function SettingsSidebar() {
     };
     window.addEventListener('mousedown', onDown);
     return () => window.removeEventListener('mousedown', onDown);
-  }, [popOpen]);
+  }, [active, popOpen]);
 
   const togglePop = () => {
     if (popOpen) {
@@ -153,26 +172,6 @@ export function SettingsSidebar() {
       setPopRect({ left: Math.max(8, r.left), top: Math.min(window.innerHeight - 280, r.bottom + 6) });
     }
     setPopOpen(true);
-  };
-
-  const dragSide = (e: React.PointerEvent) => {
-    e.preventDefault();
-    const x0 = e.clientX;
-    const w0 = sideW;
-    let w = w0;
-    const move = (ev: PointerEvent) => {
-      w = clampSide(w0 + ev.clientX - x0);
-      setSideW(w);
-    };
-    const up = () => {
-      window.removeEventListener('pointermove', move);
-      window.removeEventListener('pointerup', up);
-      document.body.classList.remove('resizing');
-      lsSet('side-w', w);
-    };
-    document.body.classList.add('resizing');
-    window.addEventListener('pointermove', move);
-    window.addEventListener('pointerup', up);
   };
 
   const searchHits = useMemo(() => {
@@ -207,113 +206,107 @@ export function SettingsSidebar() {
     openSettings({ section: nextSec, hostId });
   };
 
-  const localHost = hosts.find((h) => h.config.kind === 'local');
   const anyHostAlert = hosts.some((h) => h.status.status === 'error' || h.status.versionMismatch);
 
   return (
     <>
-      <div className={`scrim ${open ? 'show' : ''}`} onClick={() => setState({ sidebarOpen: false })} />
-      <aside className={`sidebar ss-sidebar ${open ? 'open' : ''}`} style={{ '--side-w': `${sideW}px` } as React.CSSProperties}>
-        <div
-          className="side-resizer hide-mobile"
-          title={tSide('dragToResizeDoubleClick')}
-          onPointerDown={dragSide}
-          onDoubleClick={() => (setSideW(SIDE_MIN), lsSet('side-w', SIDE_MIN))}
-        />
-
-        <button type="button" className="ss-back-btn" onClick={leaveSettings}>
-          <Icon name="back" size={14} />
-          <span>{ts('backToSessions')}</span>
-          {attn > 0 && (
-            <span className="ss-back-attn">
-              <span className="ss-dot ss-dot-warn" />
-              {attn}
-            </span>
-          )}
+      <div className="side-top">
+        <button type="button" className="nav-item ss-back-btn" onClick={leaveSettings}>
+          <Icon name="back" size={15} />
+          <span className="nav-label">{ts('backToSessions')}</span>
+          {attn > 0 && <span className="pill pill-attn nav-count">{attn}</span>}
         </button>
+      </div>
 
-        <div className="ss-side-search">
-          <Icon name="search" size={14} />
-          <input
-            ref={searchRef}
-            value={query}
-            placeholder={ts('searchPlaceholder')}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape') {
-                setQuery('');
-                (e.currentTarget as HTMLInputElement).blur();
-              } else if (e.key === 'Enter' && searchHits.length > 0) {
-                goSection(searchHits[0].id);
-              }
-            }}
-          />
-          {query && (
-            <button type="button" className="icon-btn" onClick={() => setQuery('')}>
-              <Icon name="x" size={12} />
-            </button>
-          )}
-        </div>
+      <div className="side-search ss-side-search">
+        <Icon name="search" size={14} />
+        <input
+          ref={searchRef}
+          value={query}
+          placeholder={ts('searchPlaceholder')}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setQuery('');
+              (e.currentTarget as HTMLInputElement).blur();
+            } else if (e.key === 'Enter' && searchHits.length > 0) {
+              goSection(searchHits[0].id);
+            }
+          }}
+        />
+        {query ? (
+          <button type="button" className="icon-btn" onClick={() => setQuery('')}>
+            <Icon name="x" size={13} />
+          </button>
+        ) : (
+          <span className="kbd-btn hide-mobile" aria-hidden="true">
+            /
+          </span>
+        )}
+      </div>
 
-        <div className="ss-side-scroll">
-          {query.trim() ? (
-            <div className="ss-search-hits">
-              {searchHits.length === 0 ? (
-                <div className="ss-search-empty">{ts('searchEmpty')}</div>
-              ) : (
-                searchHits.map((item) => (
-                  <button key={item.id} type="button" className="ss-search-hit" onClick={() => goSection(item.id)}>
-                    <span>{ts(item.labelKey)}</span>
-                    <small>{item.group === 'device' ? ts('groupDevice') : activeHost?.config.name ?? ts('groupHost')}</small>
-                  </button>
-                ))
-              )}
-            </div>
-          ) : (
-            <>
-              <div className="ss-side-group first">{ts('groupDevice')}</div>
-              {SETTINGS_NAV.filter((x) => x.group === 'device').map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  className={`ss-nav-btn ${resolved.section === item.id ? 'active' : ''}`}
-                  onClick={() => goSection(item.id)}
-                >
-                  <Icon name={item.icon} size={15} />
-                  <span className="grow truncate">{ts(item.labelKey)}</span>
-                  {item.id === 'about' && update.phase === 'available' && (
-                    <span className="ss-nav-end">
-                      <StatusPill tone="ok">{ts('updateBadge')}</StatusPill>
-                    </span>
-                  )}
+      <div className="hosts-scroll ss-side-scroll">
+        {query.trim() ? (
+          <div className="ss-search-hits">
+            {searchHits.length === 0 ? (
+              <div className="ss-search-empty">{ts('searchEmpty')}</div>
+            ) : (
+              searchHits.map((item) => (
+                <button key={item.id} type="button" className="ss-search-hit" onClick={() => goSection(item.id)}>
+                  <span>{ts(item.labelKey)}</span>
+                  <small>{item.group === 'device' ? ts('groupDevice') : activeHost?.config.name ?? ts('groupHost')}</small>
                 </button>
-              ))}
+              ))
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="ss-side-group first">{ts('groupDevice')}</div>
+            {SETTINGS_NAV.filter((x) => x.group === 'device').map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`nav-item ss-nav-btn ${resolved.section === item.id ? 'active' : ''}`}
+                onClick={() => goSection(item.id)}
+              >
+                <Icon name={item.icon} size={15} />
+                <span className="nav-label">{ts(item.labelKey)}</span>
+                {item.id === 'about' && update.phase === 'available' && (
+                  <span className="ss-nav-end">
+                    <StatusPill tone="ok">{ts('updateBadge')}</StatusPill>
+                  </span>
+                )}
+              </button>
+            ))}
 
-              <div className="ss-side-group">
-                <span>{ts('groupHost')}</span>
-                <button
-                  type="button"
-                  className="ss-add-btn"
-                  title={ts('addHostTooltip')}
-                  onClick={() => openSettings({ section: 'connect', hostId: activeHost?.config.id, addKind: 'ssh' })}
-                >
-                  <Icon name="plus" size={13} />
-                </button>
-              </div>
-
-              <div className="ss-host-wrap">
+            <div className="host-block ss-host-block">
+              <div className={`host-head ss-host-head ${hostConnected ? '' : 'off'}`}>
                 <button
                   ref={triggerRef}
                   type="button"
-                  className="ss-host-trigger"
+                  className={`host-name ss-host-trigger ${popOpen ? 'open' : ''}`}
                   aria-expanded={popOpen}
                   aria-label={ts('switchHostAria')}
                   onClick={togglePop}
                 >
-                  <span className={`ss-dot ${hostDotClass(activeHost)}`} />
-                  <span className="grow truncate">{activeHost?.config.name ?? ts('noHosts')}</span>
+                  <span className="host-icon">
+                    <Icon name={hostIcon(activeHost?.config.kind)} size={13} />
+                    <span className={`dot dot-${activeHost?.status.status ?? 'disconnected'}`} />
+                  </span>
+                  <span className="truncate">{activeHost?.config.name ?? ts('noHosts')}</span>
                   {activeHost && <span className="ss-host-tag">{hostKindTag(activeHost)}</span>}
-                  <Icon name="down" size={13} />
+                  <span className="ss-host-down">
+                    <Icon name="down" size={12} />
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="host-act"
+                  title={ts('addHostTooltip')}
+                  aria-label={ts('addHostTooltip')}
+                  onClick={() => openSettings({ section: 'connect', hostId: activeHost?.config.id, addKind: 'ssh' })}
+                >
+                  <Icon name="plus" size={13} />
                 </button>
               </div>
 
@@ -323,11 +316,11 @@ export function SettingsSidebar() {
                   <button
                     key={item.id}
                     type="button"
-                    className={`ss-nav-btn ${resolved.section === item.id ? 'active' : ''} ${needsConn ? 'dimmed' : ''}`}
+                    className={`nav-item ss-nav-btn ${resolved.section === item.id ? 'active' : ''} ${needsConn ? 'dimmed' : ''}`}
                     onClick={() => goSection(item.id)}
                   >
                     <Icon name={item.icon} size={15} />
-                    <span className="grow truncate">{ts(item.labelKey)}</span>
+                    <span className="nav-label">{ts(item.labelKey)}</span>
                     {item.id === 'connect' && anyHostAlert && (
                       <span className="ss-nav-end">
                         <span className="ss-dot ss-dot-err" />
@@ -336,70 +329,61 @@ export function SettingsSidebar() {
                   </button>
                 );
               })}
-            </>
-          )}
-        </div>
+            </div>
+          </>
+        )}
+      </div>
 
-        <div className="sidebar-foot">
-          <div className="brand">
-            <img src="/icon.svg" alt="" width={20} height={20} />
-            <span className="truncate">{APP_BRAND}</span>
-            {transport === 'closed' && <span className="pill pill-err">{tSide('offline')}</span>}
-          </div>
-          {localHost?.status.clientVersion && (
-            <span className="small" style={{ color: 'var(--shell-muted)' }}>
-              {localHost.status.clientVersion}
-            </span>
-          )}
-        </div>
-      </aside>
-
-      {popOpen && popRect && (
-        <div ref={popRef} className="ss-host-pop" style={{ left: popRect.left, top: popRect.top }}>
-          {hosts.map((h) => {
-            const on = h.config.id === activeHost?.config.id;
-            return (
-              <button key={h.config.id} type="button" className={`ss-host-opt ${on ? 'active' : ''}`} onClick={() => pickHost(h.config.id)}>
-                <span className={`ss-dot ${hostDotClass(h)}`} />
-                <div className="grow min0">
-                  <div className="truncate">{h.config.name}</div>
-                  <div className="ss-host-opt-sub truncate">{hostSubText(h)}</div>
-                </div>
-                {h.status.status === 'error' ? (
-                  <span className="ss-dot ss-dot-err" />
-                ) : h.status.versionMismatch ? (
-                  <span className="ss-dot ss-dot-warn" />
-                ) : on ? (
-                  <Icon name="check" size={14} />
-                ) : null}
-              </button>
-            );
-          })}
-          {hosts.length > 0 && <div className="ss-host-sep" />}
-          <button
-            type="button"
-            className="ss-host-opt"
-            onClick={() => {
-              setPopOpen(false);
-              openSettings({ section: 'connect', hostId: activeHost?.config.id, addKind: 'ssh' });
-            }}
-          >
-            <Icon name="plus" size={14} />
-            <span>{ts('addSshAction')}</span>
-          </button>
-          <button
-            type="button"
-            className="ss-host-opt"
-            onClick={() => {
-              setPopOpen(false);
-              openSettings({ section: 'connect', hostId: activeHost?.config.id, addKind: 'relay' });
-            }}
-          >
-            <Icon name="cloud" size={14} />
-            <span>{ts('pairDeviceAction')}</span>
-          </button>
-        </div>
-      )}
+      {active &&
+        popOpen &&
+        popRect &&
+        createPortal(
+          <div ref={popRef} className="ss-host-pop" style={{ left: popRect.left, top: popRect.top }}>
+            {hosts.map((h) => {
+              const on = h.config.id === activeHost?.config.id;
+              return (
+                <button key={h.config.id} type="button" className={`ss-host-opt ${on ? 'active' : ''}`} onClick={() => pickHost(h.config.id)}>
+                  <span className={`ss-dot ${hostDotClass(h)}`} />
+                  <div className="grow min0">
+                    <div className="truncate">{h.config.name}</div>
+                    <div className="ss-host-opt-sub truncate">{hostSubText(h)}</div>
+                  </div>
+                  {h.status.status === 'error' ? (
+                    <span className="ss-dot ss-dot-err" />
+                  ) : h.status.versionMismatch ? (
+                    <span className="ss-dot ss-dot-warn" />
+                  ) : on ? (
+                    <Icon name="check" size={14} />
+                  ) : null}
+                </button>
+              );
+            })}
+            {hosts.length > 0 && <div className="ss-host-sep" />}
+            <button
+              type="button"
+              className="ss-host-opt"
+              onClick={() => {
+                setPopOpen(false);
+                openSettings({ section: 'connect', hostId: activeHost?.config.id, addKind: 'ssh' });
+              }}
+            >
+              <Icon name="plus" size={14} />
+              <span>{ts('addSshAction')}</span>
+            </button>
+            <button
+              type="button"
+              className="ss-host-opt"
+              onClick={() => {
+                setPopOpen(false);
+                openSettings({ section: 'connect', hostId: activeHost?.config.id, addKind: 'relay' });
+              }}
+            >
+              <Icon name="cloud" size={14} />
+              <span>{ts('pairDeviceAction')}</span>
+            </button>
+          </div>,
+          document.body,
+        )}
     </>
   );
 }

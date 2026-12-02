@@ -7,7 +7,6 @@ import { NewSessionPage } from './components/NewSession';
 import { SessionView } from './components/SessionView';
 import { MemoryView } from './components/MemoryView';
 import { Sidebar } from './components/Sidebar';
-import { SettingsSidebar } from './components/settings/SettingsSidebar';
 import { SettingsSpace } from './components/settings/SettingsSpace';
 import { StatsView } from './components/StatsView';
 import { PortsView } from './components/PortsView';
@@ -126,7 +125,7 @@ export function App() {
     <div className={`app ${sideHidden && !inSettings ? 'side-hidden' : ''} ${customFrame ? 'framed' : ''}`}>
       <TitleBar />
       <div className="app-body">
-      {inSettings ? <SettingsSidebar /> : <Sidebar />}
+      <Sidebar />
       <main className="main">
         <div className="mobile-bar">
           <button className="icon-btn" onClick={() => setState({ sidebarOpen: true })} aria-label={t('menu')}>
