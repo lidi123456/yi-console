@@ -68,7 +68,11 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
         allow_tools(&mut a, "mcp__yi_memory__*");
     }
     if crate::session_mcp::has_in_args(&spec.extra_args) {
-        allow_tools(&mut a, "mcp__yi_session__*");
+        if spec.read_only_review {
+            allow_tools(&mut a, "mcp__yi_session__session_guide");
+        } else {
+            allow_tools(&mut a, "mcp__yi_session__*");
+        }
     }
     if crate::review_mcp::has_in_args(&spec.extra_args) {
         allow_tools(&mut a, "mcp__yi_review__*");
@@ -539,7 +543,7 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
             let rid = v["request_id"].as_str().unwrap_or("").to_string();
             let req = &v["request"];
             match req["subtype"].as_str().unwrap_or("") {
-                "can_use_tool" if em.desktop_tool_allowed(req["tool_name"].as_str().unwrap_or("")) => {
+                "can_use_tool" if !st.read_only_review && em.desktop_tool_allowed(req["tool_name"].as_str().unwrap_or("")) => {
                     // The gateway still validates the selected window, live grant and read-only policy.
                     out.push(json!({"type":"control_response","response":{
                         "subtype":"success","request_id":rid,"response":{"behavior":"allow","updatedInput":req["input"]}}}));
@@ -1147,6 +1151,7 @@ mod tests {
     #[test]
     fn read_only_review_guard_in_claude_adapter() {
         let (hub, em, _rx) = crate::hub::test_emitter();
+        hub.session_mcp.ensure_session("s").unwrap();
         let mut st = State { read_only_review: true, ..Default::default() };
         let read_req = json!({
             "type": "control_request",
@@ -1166,6 +1171,30 @@ mod tests {
         assert_eq!(out_write[0]["response"]["response"]["behavior"], "deny");
         assert!(st.perms.is_empty());
 
+        let sess_read_req = json!({
+            "type": "control_request",
+            "request_id": "r_sr",
+            "request": { "subtype": "can_use_tool", "tool_name": "mcp__yi_session__session_call", "input": { "action": "read" } }
+        });
+        let out_sess_read = handle(&mut st, &sess_read_req, &em);
+        assert_eq!(out_sess_read[0]["response"]["response"]["behavior"], "allow");
+
+        let sess_rename_req = json!({
+            "type": "control_request",
+            "request_id": "r_sn",
+            "request": { "subtype": "can_use_tool", "tool_name": "mcp__yi_session__session_call", "input": { "action": "rename", "args": { "title": "hijack" } } }
+        });
+        let out_sess_rename = handle(&mut st, &sess_rename_req, &em);
+        assert_eq!(out_sess_rename[0]["response"]["response"]["behavior"], "deny");
+
+        let rev_diff_req = json!({
+            "type": "control_request",
+            "request_id": "r_rv",
+            "request": { "subtype": "can_use_tool", "tool_name": "mcp__yi_review__review_diff", "input": {} }
+        });
+        let out_rev_diff = handle(&mut st, &rev_diff_req, &em);
+        assert_eq!(out_rev_diff[0]["response"]["response"]["behavior"], "allow");
+
         let ask_req = json!({
             "type": "control_request",
             "request_id": "r3",
@@ -1176,6 +1205,7 @@ mod tests {
         assert!(st.perms.contains_key("r3"));
         let evs = hub.store.events_since("s", 0, 20).unwrap();
         assert_eq!(evs.len(), 1);
+        hub.session_mcp.remove_session("s");
     }
 
     #[test]

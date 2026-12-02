@@ -2,7 +2,8 @@ import { ComputerUsePanel } from './ComputerUsePanel';
 import { BrowserUsePanel } from './BrowserUsePanel';
 import { canUseComputer } from '../computerUse';
 import { canUseBrowser } from '../browserUse';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, isEn, useLang } from '../i18n';
 import { errorToast, getState, hostStatus, loadOlder, loadSession, loadUserMessages, navigate, openBrowserCopilot, replaceView, setState, skey, toast, useSessionData, useStore } from '../store';
@@ -93,9 +94,15 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const everConnected = everConnectedKeyRef.current === key;
   const hostKind = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.config.kind);
   const [chatDrag, setChatDrag] = useState(false);
+  const [wtMenuAnchor, setWtMenuAnchor] = useState<HTMLElement | null>(null);
+  useBack(!!wtMenuAnchor, () => setWtMenuAnchor(null));
   useEffect(() => {
     setChatDrag(false);
+    setWtMenuAnchor(null);
   }, [key, connected]);
+  useEffect(() => {
+    if (!info?.worktree) setWtMenuAnchor(null);
+  }, [info?.worktree]);
   const attn = useStore((s) => countPendingApprovalSessions(s.sessions));
   const home = hostStatus(hostId).hello?.home;
   const desktopRevision = useMemo(() => data.events.reduce((seq, event) => event.kind === 'computer_use' && event.status === 'control' ? event.seq : seq, 0), [data.events, data.events.length]);
@@ -623,10 +630,16 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
               <button
                 type="button"
                 className="wt-head-pill"
+                aria-expanded={!!wtMenuAnchor}
+                aria-haspopup="dialog"
                 title={t('worktreeHeadPillTip', { branch: info.worktree.branch, cwd: info.cwd })}
-                onClick={() => showChanges(hostId, sessionId)}
+                onClick={(e) => {
+                  const target = e.currentTarget;
+                  setWtMenuAnchor((cur) => (cur ? null : target));
+                }}
                 onContextMenu={(e) => {
                   e.preventDefault();
+                  setWtMenuAnchor(null);
                   const sa = getT('sessionActions');
                   openMenu({ clientX: e.clientX, clientY: e.clientY }, [
                     { label: sa('renameWorktreeBranch'), icon: 'edit', run: () => void renameWorktreeBranch(hostId, info) },
@@ -642,7 +655,37 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
               >
                 <Icon name="git-branch" size={11} />
                 <span>{info.worktree.branch}</span>
+                <Icon name="down" size={10} />
               </button>
+            )}
+            {wtMenuAnchor && info.worktree && (
+              <WorktreeHeadPopover
+                anchor={wtMenuAnchor}
+                branch={info.worktree.branch}
+                baseBranch={info.worktree.baseBranch}
+                temporaryBranch={!!info.worktree.temporaryBranch}
+                cwd={info.cwd}
+                home={home}
+                onRename={() => {
+                  setWtMenuAnchor(null);
+                  void renameWorktreeBranch(hostId, info);
+                }}
+                onCopyBranch={() => {
+                  setWtMenuAnchor(null);
+                  const sa = getT('sessionActions');
+                  void writeClipboard(info.worktree!.branch).then(() => toast(sa('branchNameCopied')));
+                }}
+                onCopyDir={() => {
+                  setWtMenuAnchor(null);
+                  const sa = getT('sessionActions');
+                  void writeClipboard(info.cwd).then(() => toast(sa('pathCopied')));
+                }}
+                onViewChanges={() => {
+                  setWtMenuAnchor(null);
+                  showChanges(hostId, sessionId);
+                }}
+                onClose={() => setWtMenuAnchor(null)}
+              />
             )}
             {!filesOnly && !browserOnly && <span className={`status-chip st-${info.status}`}>{STATUS_LABEL[info.status]}</span>}
           </div>
@@ -1151,5 +1194,110 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
         />
       )}
     </div>
+  );
+}
+
+function WorktreeHeadPopover({
+  anchor,
+  branch,
+  baseBranch,
+  temporaryBranch,
+  cwd,
+  home,
+  onRename,
+  onCopyBranch,
+  onCopyDir,
+  onViewChanges,
+  onClose,
+}: {
+  anchor: HTMLElement;
+  branch: string;
+  baseBranch?: string | null;
+  temporaryBranch: boolean;
+  cwd: string;
+  home?: string;
+  onRename: () => void;
+  onCopyBranch: () => void;
+  onCopyDir: () => void;
+  onViewChanges: () => void;
+  onClose: () => void;
+}) {
+  useLang();
+  const [pos, setPos] = useState<CSSProperties | null>(null);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      onClose();
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [onClose]);
+
+  useLayoutEffect(() => {
+    const place = () => {
+      const ar = anchor.getBoundingClientRect();
+      const width = Math.min(316, window.innerWidth - 16);
+      const left = Math.max(8, Math.min(ar.left, window.innerWidth - width - 8));
+      const top = Math.min(ar.bottom + 6, Math.max(8, window.innerHeight - 210));
+      setPos({ left, top, width });
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, [anchor]);
+
+  return createPortal(
+    <div className="wp-bw-scrim" onMouseDown={onClose}>
+      <div
+        className="wt-head-pop"
+        role="dialog"
+        aria-label={t('wtPopoverAria')}
+        style={pos ?? { visibility: 'hidden' }}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
+        <div className="wt-head-pop-head">
+          <span className="wt-head-pop-k">{t('wtPopoverCurrentBranch')}</span>
+          <span className="wt-head-pop-branch mono truncate" title={branch}>
+            {branch}
+          </span>
+          {temporaryBranch && <span className="wt-head-pop-temp">{t('wtPopoverPendingTag')}</span>}
+        </div>
+        <div className="wt-head-pop-actions">
+          <button type="button" className="btn small" onClick={onRename}>
+            <Icon name="edit" size={12} />
+            <span>{t('wtPopoverRename')}</span>
+          </button>
+          <button type="button" className="btn small" onClick={onCopyBranch}>
+            <Icon name="copy" size={12} />
+            <span>{t('wtPopoverCopy')}</span>
+          </button>
+          <button type="button" className="btn small" onClick={onViewChanges}>
+            <Icon name="diff" size={12} />
+            <span>{t('wtPopoverViewChanges')}</span>
+          </button>
+        </div>
+        <div className="wt-head-pop-meta">
+          <button
+            type="button"
+            className="wt-head-pop-row"
+            onClick={onCopyDir}
+            title={t('wtPopoverCopyDirTip', { cwd })}
+          >
+            <span className="wt-head-pop-k">{t('wtPopoverDir')}</span>
+            <span className="wt-head-pop-v mono truncate">{shortPath(cwd, home)}</span>
+          </button>
+          {baseBranch && (
+            <div className="wt-head-pop-row static">
+              <span className="wt-head-pop-k">{t('wtPopoverBase')}</span>
+              <span className="wt-head-pop-v mono truncate">{baseBranch}</span>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }

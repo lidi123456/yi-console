@@ -26,6 +26,7 @@ mod browser;
 mod computer_use;
 mod guides;
 mod mcp;
+mod mcp_domain;
 mod memory;
 mod paths;
 mod ports;

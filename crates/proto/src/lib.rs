@@ -1430,15 +1430,42 @@ pub struct DaemonSettings {
     /// Branch prefix for new session worktrees (e.g. `yi`, `feat`, or `""` for no prefix); defaults to `yi` when unset
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_branch_prefix: Option<String>,
-    /// Automatically rename temporary worktree branches from the first prompt or session title; on when unset
+    /// Automatically rename temporary worktree branches from the first prompt or session title; on when unset (legacy compatibility)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_auto_rename: Option<bool>,
+    /// Directory / placeholder codename style for newly created worktrees (`nature`, `city`, `short-id`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_codename_style: Option<WorktreeCodenameStyle>,
+    /// Automatic branch/title naming strategy for worktree sessions (`mcp`, `background-cli`, `off`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_naming_mode: Option<WorktreeNamingMode>,
+    /// Allow the session AI to rename its own session title and managed worktree branch via `yi_session` MCP; on when unset
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_ai_session_rename: Option<bool>,
     /// The AI browser (`yi_browser`)
     #[serde(default, skip_serializing_if = "BrowserSettings::is_default")]
     pub browser: BrowserSettings,
     /// Host personal long-term memory (`yi_memory`)
     #[serde(default, skip_serializing_if = "MemorySettings::is_default")]
     pub memory: MemorySettings,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeCodenameStyle {
+    #[default]
+    Nature,
+    City,
+    ShortId,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum WorktreeNamingMode {
+    #[default]
+    Mcp,
+    BackgroundCli,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]

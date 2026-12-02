@@ -703,32 +703,6 @@ fn handle_request(
         let is_edit = req_kind == Some("edit") || req_name == "edit" || !known.diffs.is_empty();
         // Antigravity asks the user questions through request_permission with an `interaction_` id; the options are answers
         let question = tc_id.starts_with("interaction_");
-        if !question && (st.perm == "bypass" || (st.perm == "acceptEdits" && is_edit)) {
-            // Prefer "allow once": choosing "allow for this session" in Qoder also switches it into accept-edits mode
-            let once = options.iter().find(|o| o.kind == "allow_once");
-            if let Some(o) = once.or_else(|| options.iter().find(|o| o.kind.starts_with("allow"))) {
-                out.push(json!({"jsonrpc":"2.0","id":v["id"],
-                    "result":{"outcome":{"outcome":"selected","optionId":o.id}}}));
-                return Ok(out);
-            }
-        }
-        // A yi_browser, yi_memory, yi_session or yi_review call: the gateway enforces plan mode, write policy, family scope and secret checks
-        if !question && known.diffs.is_empty() {
-            if let Some(name) = gateway_tool(guard_name, req_kind, &title, &tc["rawInput"]) {
-                if em.browser_tool_allowed(&name)
-                    || (name == "mcp__yi_computer_use__desktop_guide" && em.desktop_tool_allowed(&name))
-                    || em.memory_tool_allowed(&name)
-                    || em.session_tool_allowed(&name)
-                    || em.review_tool_allowed(&name)
-                {
-                    if let Some(o) = options.iter().find(|o| o.kind == "allow_once").or_else(|| options.iter().find(|o| o.kind.starts_with("allow"))) {
-                        out.push(json!({"jsonrpc":"2.0","id":v["id"],
-                            "result":{"outcome":{"outcome":"selected","optionId":o.id}}}));
-                        return Ok(out);
-                    }
-                }
-            }
-        }
         if !question && st.read_only_review {
             match crate::adapters::review_guard::classify_review_action(
                 guard_name,
@@ -753,6 +727,33 @@ fn handle_request(
                     return Ok(out);
                 }
                 crate::adapters::review_guard::ReviewGuardDecision::Ask => {}
+            }
+        }
+        if !question && !st.read_only_review && (st.perm == "bypass" || (st.perm == "acceptEdits" && is_edit)) {
+            // Prefer "allow once": choosing "allow for this session" in Qoder also switches it into accept-edits mode
+            let once = options.iter().find(|o| o.kind == "allow_once");
+            if let Some(o) = once.or_else(|| options.iter().find(|o| o.kind.starts_with("allow"))) {
+                out.push(json!({"jsonrpc":"2.0","id":v["id"],
+                    "result":{"outcome":{"outcome":"selected","optionId":o.id}}}));
+                return Ok(out);
+            }
+        }
+        // A yi_browser, yi_memory, yi_session or yi_review call: the gateway enforces plan mode, write policy, family scope and secret checks.
+        // Read-only review sessions are handled exclusively by `classify_review_action` above and must never fall through here.
+        if !question && !st.read_only_review && known.diffs.is_empty() {
+            if let Some(name) = gateway_tool(guard_name, req_kind, &title, &tc["rawInput"]) {
+                if em.browser_tool_allowed(&name)
+                    || (name == "mcp__yi_computer_use__desktop_guide" && em.desktop_tool_allowed(&name))
+                    || em.memory_tool_allowed(&name)
+                    || em.session_tool_allowed(&name)
+                    || em.review_tool_allowed(&name)
+                {
+                    if let Some(o) = options.iter().find(|o| o.kind == "allow_once").or_else(|| options.iter().find(|o| o.kind.starts_with("allow"))) {
+                        out.push(json!({"jsonrpc":"2.0","id":v["id"],
+                            "result":{"outcome":{"outcome":"selected","optionId":o.id}}}));
+                        return Ok(out);
+                    }
+                }
             }
         }
         st.perms.insert(rid.clone(), v["id"].clone());

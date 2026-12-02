@@ -258,10 +258,10 @@ function SessionRow({
             <span className="row-wt-line">
               <span
                 className={`row-wt-sub ${wt.temporaryBranch ? 'is-temp' : ''}`}
-                title={`${wt.branch} · ${s.cwd}`}
+                title={`${wt.branch}${wt.temporaryBranch ? ` (${tx('worktreePendingRename')})` : ''} · ${s.cwd}`}
               >
                 <Icon name="git-branch" size={10} />
-                <span>{wt.temporaryBranch ? tx('worktreeTempBranch', { branch: wtBranch }) : wtBranch}</span>
+                <span>{wtBranch}</span>
               </span>
             </span>
           </>

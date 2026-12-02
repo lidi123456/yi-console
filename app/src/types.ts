@@ -816,13 +816,22 @@ export interface DaemonSettings {
   worktreeRoot?: string;
   /** Branch prefix for new session worktrees (e.g. `yi`, `feat`, or `""` for no prefix); defaults to `yi` */
   worktreeBranchPrefix?: string;
-  /** Automatically rename temporary worktree branches from the first prompt or session title; on if unset */
+  /** Automatically rename temporary worktree branches from the first prompt or session title; on if unset (legacy compatibility) */
   worktreeAutoRename?: boolean;
+  /** Directory / placeholder codename style for new worktrees (`nature` | `city` | `short-id`) */
+  worktreeCodenameStyle?: WorktreeCodenameStyle;
+  /** Automatic branch/title naming strategy (`mcp` | `background-cli` | `off`) */
+  worktreeNamingMode?: WorktreeNamingMode;
+  /** Allow the session AI to rename its own title and managed worktree branch via `yi_session` MCP; on if unset */
+  allowAiSessionRename?: boolean;
   /** The AI browser (`yi_browser`) */
   browser?: BrowserSettings;
   /** Host personal long-term memory (`yi_memory`) */
   memory?: MemorySettings;
 }
+
+export type WorktreeCodenameStyle = 'nature' | 'city' | 'short-id';
+export type WorktreeNamingMode = 'mcp' | 'background-cli' | 'off';
 
 export type MemoryScope = 'global' | 'project';
 export type MemoryMode = 'on-demand' | 'always';

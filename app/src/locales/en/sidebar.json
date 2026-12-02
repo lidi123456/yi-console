@@ -67,7 +67,7 @@
   "hosts": "Hosts",
   "preferencesAppearanceLanguageNotificationsProxy": "Preferences (Appearance, Language, Notifications, Proxy)",
   "sessionsNeedYou": "Sessions waiting for you: {{n}}",
-  "worktreeTempBranch": "{{branch}} · temp",
+  "worktreePendingRename": "pending semantic rename",
   "sideChatTooltipLine": "Side chat: {{title}} ({{status}})",
   "reviewSideTooltipLine": "AI review: {{title}} ({{status}})",
   "sideChatWaitingLimit": "usage limit reached, continues at {{v}}",

@@ -1087,22 +1087,74 @@ pub async fn dispatch(
         }
         GIT_WORKTREE_ADD => {
             let cwd = s(&p, "cwd")?.to_string();
-            let name = s(&p, "name")?.to_string();
-            let branch = p["branch"].as_str().map(str::to_string);
+            let auto_name = p["autoName"].as_bool().unwrap_or(false);
+            let name = p["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string);
+            if !auto_name && name.is_none() {
+                s(&p, "name")?;
+            }
+            let branch = p["branch"].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+            let branch_slug = p["branchSlug"]
+                .as_str()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string);
             let base = p["base"].as_str().map(str::to_string);
             let existing_branch = p["existingBranch"].as_bool().unwrap_or(false);
             let prepare_env = p["prepareEnv"].as_bool().unwrap_or(false);
-            let root = crate::gitops::worktree_root(&hub.settings.read().unwrap());
+            let settings = hub.settings.read().unwrap().clone();
             tokio::task::spawn_blocking(move || {
-                crate::gitops::worktree_add_with(
-                    &root,
-                    &cwd,
-                    &name,
-                    branch.as_deref(),
-                    base.as_deref(),
-                    existing_branch,
-                    prepare_env,
-                )
+                let root = crate::gitops::worktree_root(&settings);
+                if auto_name {
+                    let prefix = crate::gitops::effective_worktree_branch_prefix(&settings);
+                    let style = crate::gitops::effective_worktree_codename_style(&settings);
+                    let folder = crate::gitops::pick_worktree_codename(
+                        &root,
+                        &cwd,
+                        &uuid::Uuid::new_v4().to_string(),
+                        style,
+                        &prefix,
+                    );
+                    let effective_branch = if let Some(explicit) = branch {
+                        Some(explicit)
+                    } else if existing_branch {
+                        None
+                    } else {
+                        let slug = branch_slug
+                            .as_deref()
+                            .and_then(crate::gitops::parse_generated_branch_slug)
+                            .unwrap_or_else(|| folder.clone());
+                        let desired = crate::gitops::format_worktree_branch(&prefix, &slug);
+                        let dir_input = crate::paths::expand(&cwd);
+                        let resolved = crate::gitops::main_repo_root(&dir_input)
+                            .or_else(|| crate::gitops::repo_root(&dir_input))
+                            .and_then(|r| crate::gitops::resolve_available_branch_name(&r, &desired).ok())
+                            .unwrap_or(desired);
+                        Some(resolved)
+                    };
+                    crate::gitops::worktree_add_with(
+                        &root,
+                        &cwd,
+                        &folder,
+                        effective_branch.as_deref(),
+                        base.as_deref(),
+                        existing_branch,
+                        prepare_env,
+                    )
+                } else {
+                    crate::gitops::worktree_add_with(
+                        &root,
+                        &cwd,
+                        name.as_deref().unwrap_or(""),
+                        branch.as_deref(),
+                        base.as_deref(),
+                        existing_branch,
+                        prepare_env,
+                    )
+                }
             })
             .await??
         }

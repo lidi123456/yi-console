@@ -215,36 +215,27 @@ pub fn classify_review_action(
 
     // 1. Built-in MCP gateways (structured tool identity wins; title fallback is only for generic ACP metadata)
     if !non_mcp_mutating_kind {
-        if low_name.starts_with("mcp__yi_review__")
-            || low_name.starts_with("mcp_yi_review_")
-            || low_name.starts_with("mcp__yi_session__")
-            || low_name.starts_with("mcp_yi_session_")
-        {
-            return ReviewGuardDecision::Allow;
-        }
-        if let Some(mem_tool) = low_name
-            .strip_prefix("mcp__yi_memory__")
-            .or_else(|| low_name.strip_prefix("mcp_yi_memory_"))
-        {
-            return match mem_tool {
-                "memory_list" | "memory_read" | "memory_search" => ReviewGuardDecision::Allow,
-                _ => ReviewGuardDecision::Deny(READONLY_DENY_MSG),
-            };
+        if let Some(decision) = classify_gateway_mcp_name(&low_name, input) {
+            return decision;
         }
     }
-    if allow_title_fallback && title.ends_with(" (yi_memory)") {
-        if title.starts_with("memory_save ") || title.starts_with("memory_delete ") {
-            return ReviewGuardDecision::Deny(READONLY_DENY_MSG);
+    if allow_title_fallback {
+        let low_title = title.trim().to_ascii_lowercase();
+        let title_token = low_title.split_whitespace().next().unwrap_or("");
+        if let Some(decision) = classify_gateway_mcp_name(title_token, input) {
+            return decision;
         }
-        if title.starts_with("memory_list ")
-            || title.starts_with("memory_read ")
-            || title.starts_with("memory_search ")
-        {
+        if let Some(rest) = low_title.strip_suffix(" (yi_memory)") {
+            let mem_tool = rest.trim().split_whitespace().next().unwrap_or("");
+            return classify_memory_mcp_tool(mem_tool);
+        }
+        if low_title.ends_with(" (yi_review)") {
             return ReviewGuardDecision::Allow;
         }
-    }
-    if allow_title_fallback && (title.ends_with(" (yi_review)") || title.ends_with(" (yi_session)")) {
-        return ReviewGuardDecision::Allow;
+        if let Some(rest) = low_title.strip_suffix(" (yi_session)") {
+            let sess_tool = rest.trim().split_whitespace().next().unwrap_or("");
+            return classify_session_mcp_tool(sess_tool, input);
+        }
     }
 
     // 2. Explicit mutating tools or ACP edit/delete/move kinds
@@ -273,6 +264,49 @@ pub fn classify_review_action(
     }
 
     ReviewGuardDecision::Ask
+}
+
+fn classify_gateway_mcp_name(name: &str, input: &Value) -> Option<ReviewGuardDecision> {
+    if name.starts_with("mcp__yi_review__") || name.starts_with("mcp_yi_review_") {
+        return Some(ReviewGuardDecision::Allow);
+    }
+    if let Some(sess_tool) = name
+        .strip_prefix("mcp__yi_session__")
+        .or_else(|| name.strip_prefix("mcp_yi_session_"))
+    {
+        return Some(classify_session_mcp_tool(sess_tool, input));
+    }
+    if let Some(mem_tool) = name
+        .strip_prefix("mcp__yi_memory__")
+        .or_else(|| name.strip_prefix("mcp_yi_memory_"))
+    {
+        return Some(classify_memory_mcp_tool(mem_tool));
+    }
+    None
+}
+
+fn classify_memory_mcp_tool(tool: &str) -> ReviewGuardDecision {
+    match tool {
+        "memory_list" | "memory_read" | "memory_search" => ReviewGuardDecision::Allow,
+        _ => ReviewGuardDecision::Deny(READONLY_DENY_MSG),
+    }
+}
+
+fn classify_session_mcp_tool(tool: &str, input: &Value) -> ReviewGuardDecision {
+    match tool {
+        "session_guide" | "session_read" | "session_list_related" => ReviewGuardDecision::Allow,
+        "session_call" => {
+            let action = input["action"]
+                .as_str()
+                .or_else(|| input["params"]["action"].as_str())
+                .map(str::trim);
+            match action {
+                Some("read" | "list_related") => ReviewGuardDecision::Allow,
+                _ => ReviewGuardDecision::Deny(READONLY_DENY_MSG),
+            }
+        }
+        _ => ReviewGuardDecision::Deny(READONLY_DENY_MSG),
+    }
 }
 
 fn unwrap_tool_name<'a>(tool_name: &'a str, input: &'a Value) -> &'a str {
@@ -1065,6 +1099,65 @@ mod tests {
         );
         assert!(matches!(
             classify_review_action("mcp_yi_memory_memory_save", None, "", &json!({})),
+            ReviewGuardDecision::Deny(_)
+        ));
+        // yi_session 2-tool domain guard: guide & read/list_related are allowed; rename or missing action is denied
+        assert_eq!(
+            classify_review_action("mcp__yi_session__session_guide", None, "", &json!({})),
+            ReviewGuardDecision::Allow
+        );
+        assert_eq!(
+            classify_review_action("mcp_yi_session_session_call", None, "", &json!({"action": "read", "args": {"sessionId": "p"}})),
+            ReviewGuardDecision::Allow
+        );
+        assert_eq!(
+            classify_review_action("tool", Some("other"), "session_call (yi_session)", &json!({"action": "list_related"})),
+            ReviewGuardDecision::Allow
+        );
+        assert!(matches!(
+            classify_review_action("mcp__yi_session__session_call", None, "", &json!({"action": "rename", "args": {"title": "hijack"}})),
+            ReviewGuardDecision::Deny(_)
+        ));
+        assert!(matches!(
+            classify_review_action("DeferExecuteTool", None, "DeferExecuteTool", &json!({"toolName": "mcp__yi_session__session_call", "params": {"action": "rename"}})),
+            ReviewGuardDecision::Deny(_)
+        ));
+        assert!(matches!(
+            classify_review_action("tool", Some("other"), "session_call (yi_session)", &json!({})),
+            ReviewGuardDecision::Deny(_)
+        ));
+        // Generic ACP tool with prefixed MCP title (Antigravity / MCP title fallback)
+        assert_eq!(
+            classify_review_action("tool", None, "mcp_yi_review_review_diff", &json!({})),
+            ReviewGuardDecision::Allow
+        );
+        assert_eq!(
+            classify_review_action("tool", Some("other"), "mcp__yi_session__session_guide", &json!({})),
+            ReviewGuardDecision::Allow
+        );
+        assert_eq!(
+            classify_review_action("tool", None, "mcp_yi_session_session_call", &json!({"action": "read", "args": {"sessionId": "p"}})),
+            ReviewGuardDecision::Allow
+        );
+        assert!(matches!(
+            classify_review_action("tool", None, "mcp_yi_session_session_call", &json!({"action": "rename", "args": {"title": "hijack"}})),
+            ReviewGuardDecision::Deny(_)
+        ));
+        assert_eq!(
+            classify_review_action("tool", None, "mcp_yi_memory_memory_read", &json!({})),
+            ReviewGuardDecision::Allow
+        );
+        assert!(matches!(
+            classify_review_action("tool", None, "mcp_yi_memory_memory_save", &json!({})),
+            ReviewGuardDecision::Deny(_)
+        ));
+        assert!(matches!(
+            classify_review_action("tool", Some("other"), "mcp__yi_memory__memory_delete", &json!({})),
+            ReviewGuardDecision::Deny(_)
+        ));
+        // Non-generic tool with MCP-prefixed title still cannot spoof
+        assert!(matches!(
+            classify_review_action("run_command", Some("execute"), "mcp_yi_session_session_guide", &json!({"CommandLine": "rm -rf ."})),
             ReviewGuardDecision::Deny(_)
         ));
     }

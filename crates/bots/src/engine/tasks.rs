@@ -9,6 +9,18 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Mutex;
 
+fn worktree_add_payload(t: &TaskRow) -> Value {
+    let mut payload = json!({
+        "cwd": t.workspace,
+        "name": t.id.replace('_', "-"),
+        "autoName": true,
+    });
+    if let Some(slug) = t.spec["branchSlug"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        payload["branchSlug"] = json!(slug);
+    }
+    payload
+}
+
 impl Engine {
     /// A ready, reviewing or blocked (`needsYou`) task that gets more to do goes back to work; its timeout counts from now.
     pub(super) fn reopen(&self, t: &mut TaskRow) -> Result<()> {
@@ -96,9 +108,8 @@ impl Engine {
         }
 
         // 1. Create the worktree first; if this fails (e.g. non-git dir), the phase-1 session stays untouched
-        let name = t.id.replace('_', "-");
         let w = self
-            .rpc(&t.host, "git.worktreeAdd", json!({"cwd": t.workspace, "name": name, "branch": format!("yi/{name}")}))
+            .rpc(&t.host, "git.worktreeAdd", worktree_add_payload(t))
             .await
             .map_err(|e| anyhow!("无法创建 worktree（旧会话保持不变）：{e:#}"))?;
         let wt_path = w["path"].as_str().ok_or_else(|| anyhow!("worktree 路径缺失"))?.to_string();
@@ -471,8 +482,7 @@ impl Engine {
         };
         let mut created_worktree: Option<String> = None;
         if mode == "worktree" {
-            let name = t.id.replace('_', "-");
-            match self.rpc(&t.host, "git.worktreeAdd", json!({"cwd": t.workspace, "name": name, "branch": format!("yi/{name}")})).await {
+            match self.rpc(&t.host, "git.worktreeAdd", worktree_add_payload(&t)).await {
                 Ok(w) => {
                     cwd = w["path"].as_str().unwrap_or(&cwd).to_string();
                     created_worktree = Some(cwd.clone());

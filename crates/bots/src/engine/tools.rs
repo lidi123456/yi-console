@@ -145,6 +145,9 @@ impl Engine {
                     "note": truncate(&s("note"), 400),
                     "request": s("request"),
                 });
+                if let Some(slug) = a["branch_slug"].as_str().map(str::trim).filter(|x| !x.is_empty()) {
+                    spec["branchSlug"] = json!(truncate(slug, 64));
+                }
                 if let Some(sop) = &sop {
                     spec["sop"] = json!(sop.id);
                     spec["sopName"] = json!(sop.name);

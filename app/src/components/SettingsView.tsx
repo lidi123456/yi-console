@@ -5,7 +5,7 @@ import { getT, isEn } from '../i18n';
 import { Icon } from './Icon';
 import { errorToast, invalidateSnippets, navigate, redetectTools, toast, useStore } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type BrowserSettings, type DaemonSettings, type MemorySettings, type Snippet, type StatusLineSettings, type ToolKind } from '../types';
+import { TOOL_LABEL, type BrowserSettings, type DaemonSettings, type MemorySettings, type Snippet, type StatusLineSettings, type ToolKind, type WorktreeCodenameStyle, type WorktreeNamingMode } from '../types';
 import { DEFAULT_STATUS_LINE, getStatusFields, invalidateStatusLine, TEMPLATE_VARS } from './StatusLine';
 
 const t = getT('settingsView');
@@ -161,15 +161,63 @@ export function SettingsView({ hostId }: { hostId: string }) {
               })(),
             })}
           </p>
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={s.worktreeAutoRename ?? true}
-              onChange={(e) => setS({ ...s, worktreeAutoRename: e.target.checked })}
-            />
-            {t('worktreeAutoRename')}
+          <label>
+            {t('worktreeCodenameStyle')}
+            <select
+              value={s.worktreeCodenameStyle ?? 'nature'}
+              onChange={(e) => setS({ ...s, worktreeCodenameStyle: e.target.value as WorktreeCodenameStyle })}
+            >
+              <option value="nature">{t('codenameNature')}</option>
+              <option value="city">{t('codenameCity')}</option>
+              <option value="short-id">{t('codenameShortId')}</option>
+            </select>
           </label>
-          <p className="muted small">{t('worktreeAutoRenameHint')}</p>
+          <p className="muted small">{t('worktreeCodenameStyleHint')}</p>
+          {(() => {
+            const namingMode: WorktreeNamingMode =
+              s.worktreeNamingMode ?? (s.worktreeAutoRename === false ? 'off' : 'mcp');
+            const allowAiRename = s.allowAiSessionRename ?? true;
+            return (
+              <>
+                <label>
+                  {t('worktreeNamingMode')}
+                  <select
+                    value={namingMode}
+                    onChange={(e) => {
+                      const mode = e.target.value as WorktreeNamingMode;
+                      setS({
+                        ...s,
+                        worktreeNamingMode: mode,
+                        worktreeAutoRename: mode !== 'off',
+                        ...(mode === 'mcp' && s.allowAiSessionRename === false
+                          ? { allowAiSessionRename: true }
+                          : {}),
+                      });
+                    }}
+                  >
+                    <option value="mcp">{t('namingModeMcp')}</option>
+                    <option value="background-cli">{t('namingModeBackgroundCli')}</option>
+                    <option value="off">{t('namingModeOff')}</option>
+                  </select>
+                </label>
+                <p className="muted small">{t('worktreeNamingModeHint')}</p>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={allowAiRename}
+                    onChange={(e) => setS({ ...s, allowAiSessionRename: e.target.checked })}
+                  />
+                  {t('allowAiSessionRename')}
+                </label>
+                <p className="muted small">{t('allowAiSessionRenameHint')}</p>
+                {namingMode === 'mcp' && !allowAiRename && (
+                  <p className="small" style={{ color: 'var(--warn)' }}>
+                    {t('worktreeNamingMcpDisabledHint')}
+                  </p>
+                )}
+              </>
+            );
+          })()}
         </div>
       </div>
       <div className="card">

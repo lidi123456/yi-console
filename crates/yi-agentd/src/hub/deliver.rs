@@ -330,9 +330,63 @@ impl Hub {
         } else {
             rt.turn.lock().unwrap().pending_handoff.take()
         };
-        let adapter_text = match &handoff {
-            Some(h) if !h.is_empty() => format!("{h}\n\n{text}"),
-            _ => text.to_string(),
+        let naming_hint = if !defer_handoff
+            && !is_control_slash
+            && info.mode == SessionMode::Structured
+            && info.parent_id.is_none()
+            && info.bot.is_none()
+            && info.review.is_none()
+            && crate::mcp::supported(info.tool)
+        {
+            let settings = self.settings.read().unwrap().clone();
+            let naming_ok = crate::gitops::effective_worktree_naming_mode(&settings) == WorktreeNamingMode::Mcp
+                && crate::gitops::effective_allow_ai_session_rename(&settings);
+            let (live_wt, has_title) = {
+                let i = rt.info.lock().unwrap();
+                (i.worktree.clone(), !i.title.trim().is_empty())
+            };
+            if naming_ok {
+                if let Some(wt) = live_wt.filter(|w| w.temporary_branch && !w.attached) {
+                    if !rt.naming_hint_sent.swap(true, Ordering::AcqRel) {
+                        let expected = serde_json::to_string(&wt.branch).unwrap_or_else(|_| "\"\"".into());
+                        let hint = if has_title {
+                            format!(
+                                "<yi-session-naming>\nThis session already has a title and is on a placeholder Git worktree branch (`{}`). Early in this turn, call `session_call` (in `yi_session`) once with `{{\"action\":\"rename\",\"args\":{{\"branchSlug\":\"<2-5 lowercase English kebab-case words, no prefix>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}` to name its branch without changing the existing title. Do not call it again unless the user explicitly asks to rename.\n</yi-session-naming>",
+                                wt.branch
+                            )
+                        } else {
+                            format!(
+                                "<yi-session-naming>\nThis session is on a placeholder Git worktree branch (`{}`). Early in this turn, call `session_call` (in `yi_session`) once with `{{\"action\":\"rename\",\"args\":{{\"title\":\"<concise title in user's language>\",\"branchSlug\":\"<2-5 lowercase English kebab-case words, no prefix>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}` to name both the session and its branch. Do not call it again unless the user explicitly asks to rename.\n</yi-session-naming>",
+                                wt.branch
+                            )
+                        };
+                        Some(hint)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut prefix_parts: Vec<&str> = Vec::new();
+        if let Some(ref h) = handoff {
+            if !h.is_empty() {
+                prefix_parts.push(h.as_str());
+            }
+        }
+        if let Some(ref nh) = naming_hint {
+            prefix_parts.push(nh.as_str());
+        }
+        let adapter_text = if prefix_parts.is_empty() {
+            text.to_string()
+        } else {
+            prefix_parts.push(text);
+            prefix_parts.join("\n\n")
         };
 
         let (user_seq, prev_turn, started_new_turn) =
@@ -340,6 +394,9 @@ impl Hub {
         if user_seq == 0 {
             if handoff.is_some() {
                 rt.turn.lock().unwrap().pending_handoff = handoff;
+            }
+            if naming_hint.is_some() {
+                rt.naming_hint_sent.store(false, Ordering::Release);
             }
             cleanup_pre_ckpt(&pre_ckpt);
             return Err(DeliverError::BeforeCommit(anyhow!("写入会话消息失败")));
@@ -394,6 +451,9 @@ impl Hub {
                         None
                     }
                 };
+                if naming_hint.is_some() {
+                    rt.naming_hint_sent.store(false, Ordering::Release);
+                }
                 if let Some(aborted) = aborted {
                     crate::gitops::delete_ref(&info.cwd, &aborted.base_ref);
                 }
@@ -882,14 +942,14 @@ impl Hub {
             }
         }
         out.push_str(&format!(
-            "\nUse session_read({{\"sessionId\":\"{parent_id}\"}}) from yi_session if you need the main conversation's latest live state.\n</yi-side-context>"
+            "\nUse session_call({{\"action\":\"read\",\"args\":{{\"sessionId\":\"{parent_id}\"}}}}) from yi_session if you need the main conversation's latest live state.\n</yi-side-context>"
         ));
         out
     }
 
     /// Portable side-chat context: framing guardrail + budgeted intact-message selection (T3 Code priority:
     /// live streaming output -> latest user -> latest assistant -> original first user -> newest-to-oldest fill)
-    /// + omitted seq pointers for on-demand recovery via `yi_session` `session_read`.
+    /// + omitted seq pointers for on-demand recovery via `yi_session` `session_call(action="read")`.
     pub(super) fn side_context_digest(&self, parent_id: &str) -> String {
         const TOTAL_BUDGET: usize = 16_000;
         const ITEM_MAX_CHARS: usize = 6_000;
@@ -1028,7 +1088,7 @@ impl Hub {
         }
 
         let footer = format!(
-            "\nUse session_read({{\"sessionId\":\"{parent_id}\"}}) from yi_session to see the main conversation's live progress or recover omitted/truncated items by seq.\n</yi-side-context>"
+            "\nUse session_call({{\"action\":\"read\",\"args\":{{\"sessionId\":\"{parent_id}\"}}}}) from yi_session to see the main conversation's live progress or recover omitted/truncated items by seq.\n</yi-side-context>"
         );
         let fixed_chars = out.chars().count()
             + footer.chars().count()
@@ -1150,12 +1210,17 @@ fn truncate_for_side(text: &str, max_chars: usize, parent_id: &str, seq: i64) ->
         return text.to_string();
     }
     let kept: String = text.chars().take(max_chars).collect();
-    format!("{kept}\n... [truncated; call session_read({{\"sessionId\":\"{parent_id}\",\"seq\":{seq},\"textOffset\":{max_chars}}}) for remainder]")
+    format!("{kept}\n... [truncated; call session_call({{\"action\":\"read\",\"args\":{{\"sessionId\":\"{parent_id}\",\"seq\":{seq},\"textOffset\":{max_chars}}}}}) for remainder]")
 }
 
 pub(crate) fn strip_handoff_prefix(text: &str) -> &str {
     let mut t = text.trim();
-    for tag in ["</yi-account-handoff>", "</yi-workspace-handoff>", "</yi-side-context>"] {
+    for tag in [
+        "</yi-account-handoff>",
+        "</yi-workspace-handoff>",
+        "</yi-side-context>",
+        "</yi-session-naming>",
+    ] {
         if let Some(idx) = t.find(tag) {
             t = t[idx + tag.len()..].trim();
         }

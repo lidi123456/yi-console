@@ -1250,12 +1250,222 @@ pub fn sanitize_branch_prefix(raw: &str) -> String {
         .join("/")
 }
 
+/// Effective directory / placeholder codename style (`None` -> `Nature`)
+pub fn effective_worktree_codename_style(settings: &yi_proto::DaemonSettings) -> yi_proto::WorktreeCodenameStyle {
+    settings.worktree_codename_style.unwrap_or_default()
+}
+
+/// Effective automatic naming mode (`worktree_naming_mode` wins; falls back to legacy `worktree_auto_rename`)
+pub fn effective_worktree_naming_mode(settings: &yi_proto::DaemonSettings) -> yi_proto::WorktreeNamingMode {
+    if let Some(mode) = settings.worktree_naming_mode {
+        return mode;
+    }
+    if settings.worktree_auto_rename == Some(false) {
+        yi_proto::WorktreeNamingMode::Off
+    } else {
+        yi_proto::WorktreeNamingMode::Mcp
+    }
+}
+
+/// Whether the AI may rename its own session title and managed worktree branch via `yi_session` MCP
+pub fn effective_allow_ai_session_rename(settings: &yi_proto::DaemonSettings) -> bool {
+    settings.allow_ai_session_rename.unwrap_or(true)
+}
+
 /// Effective branch prefix from `DaemonSettings` (`None` -> `"yi"`, `Some("")` -> `""`)
 pub fn effective_worktree_branch_prefix(settings: &yi_proto::DaemonSettings) -> String {
     match settings.worktree_branch_prefix.as_deref() {
         None => "yi".to_string(),
         Some(raw) => sanitize_branch_prefix(raw),
     }
+}
+
+const NATURE_ADJS: &[&str] = &[
+    "amber", "azure", "birch", "brisk", "calm", "cedar", "clear", "cobalt", "coral", "crisp",
+    "dawn", "ember", "fern", "flint", "frost", "golden", "harbor", "hazel", "ivory", "jade",
+    "linden", "lunar", "maple", "misty", "moss", "noble", "olive", "opal", "pine", "quiet",
+    "river", "sage", "silver", "slate", "solar", "swift", "tidal", "timber", "velvet", "wild",
+];
+
+const NATURE_NOUNS: &[&str] = &[
+    "badger", "brook", "canyon", "comet", "crane", "creek", "delta", "eagle", "falcon", "finch",
+    "fjord", "fox", "grove", "hawk", "heron", "island", "jay", "kestrel", "lagoon", "lark",
+    "lynx", "meadow", "orca", "osprey", "otter", "owl", "peak", "pebble", "plover", "puma",
+    "raven", "reef", "ridge", "robin", "sparrow", "spruce", "stone", "summit", "swift", "wren",
+];
+
+const CITY_NAMES: &[&str] = &[
+    "kyoto", "osaka", "tokyo", "zurich", "vienna", "prague", "lisbon", "porto", "seoul", "taipei",
+    "oslo", "bergen", "dublin", "galway", "lyon", "nice", "milan", "turin", "verona", "naples",
+    "venice", "munich", "berlin", "hamburg", "bremen", "basel", "bern", "geneva", "ghent", "bruges",
+    "utrecht", "delft", "leiden", "aarhus", "malmo", "lund", "turku", "tallinn", "riga", "vilnius",
+    "krakow", "gdansk", "warsaw", "brno", "graz", "salzburg", "innsbruck", "bilbao", "seville", "granada",
+    "valencia", "malaga", "athens", "rhodes", "sofia", "zagreb", "split", "kobe", "nara", "sendai",
+    "sapporo", "nagoya", "fukuoka", "suzhou", "hangzhou", "chengdu", "xiamen", "qingdao", "nanjing", "dalian",
+    "sydney", "perth", "hobart", "darwin", "ottawa", "quebec", "halifax", "austin", "seattle", "denver",
+    "boston", "miami",
+];
+
+/// Compute the per-repository worktree container directory `<root>/<repo_name>-<hash8>`
+pub(crate) fn worktree_repo_dir(root: &Path, repo: &Path) -> std::path::PathBuf {
+    let repo_name = repo
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "repo".into());
+    let repo_name: String = repo_name
+        .chars()
+        .map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' })
+        .collect();
+    let hash = format!("{:x}", md5::compute(repo.to_string_lossy().as_bytes()));
+    root.join(format!("{repo_name}-{}", &hash[..8]))
+}
+
+fn existing_worktree_folders(repo_dir: &Path) -> HashSet<String> {
+    let Ok(entries) = std::fs::read_dir(repo_dir) else {
+        return HashSet::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(|s| s.to_ascii_lowercase()))
+        .collect()
+}
+
+/// Pick a collision-free readable codename (directory + placeholder slug) for a repository worktree
+pub fn pick_worktree_codename(
+    root: &Path,
+    cwd: &str,
+    seed_id: &str,
+    style: yi_proto::WorktreeCodenameStyle,
+    branch_prefix: &str,
+) -> String {
+    let dir_input = crate::paths::expand(cwd);
+    let repo = main_repo_root(&dir_input).or_else(|| repo_root(&dir_input));
+    let used_dirs = repo
+        .as_deref()
+        .map(|r| existing_worktree_folders(&worktree_repo_dir(root, r)))
+        .unwrap_or_default();
+    let used_branches: HashSet<String> = repo
+        .as_deref()
+        .and_then(|r| list_local_branches(r).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|b| b.to_ascii_lowercase())
+        .collect();
+
+    let is_taken = |cand: &str| {
+        if used_dirs.contains(&cand.to_ascii_lowercase()) {
+            return true;
+        }
+        let branch = format_worktree_branch(branch_prefix, cand).to_ascii_lowercase();
+        let slash = format!("{branch}/");
+        used_branches
+            .iter()
+            .any(|b| b == &branch || b.starts_with(&slash) || branch.starts_with(&format!("{b}/")))
+    };
+
+    let seed = if seed_id.trim().is_empty() {
+        uuid::Uuid::new_v4().to_string()
+    } else {
+        seed_id.trim().to_string()
+    };
+
+    let fallback;
+    match style {
+        yi_proto::WorktreeCodenameStyle::ShortId => {
+            let short_id: String = seed
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .take(8)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let base = if short_id.is_empty() {
+                "s-wt".to_string()
+            } else {
+                format!("s-{short_id}")
+            };
+            if !is_taken(&base) {
+                return base;
+            }
+            fallback = base;
+        }
+        yi_proto::WorktreeCodenameStyle::Nature => {
+            let digest = md5::compute(seed.as_bytes()).0;
+            let a0 = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize;
+            let n0 = u32::from_le_bytes([digest[4], digest[5], digest[6], digest[7]]) as usize;
+            fallback = format!(
+                "{}-{}",
+                NATURE_ADJS[a0 % NATURE_ADJS.len()],
+                NATURE_NOUNS[n0 % NATURE_NOUNS.len()]
+            );
+            for i in 0..128usize {
+                let adj = NATURE_ADJS[(a0 + i) % NATURE_ADJS.len()];
+                let noun = NATURE_NOUNS[(n0 + i + (i / NATURE_ADJS.len())) % NATURE_NOUNS.len()];
+                let cand = format!("{adj}-{noun}");
+                if !is_taken(&cand) {
+                    return cand;
+                }
+            }
+        }
+        yi_proto::WorktreeCodenameStyle::City => {
+            let digest = md5::compute(seed.as_bytes()).0;
+            let c0 = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize;
+            fallback = CITY_NAMES[c0 % CITY_NAMES.len()].to_string();
+            for i in 0..CITY_NAMES.len() {
+                let cand = CITY_NAMES[(c0 + i) % CITY_NAMES.len()];
+                if !is_taken(cand) {
+                    return cand.to_string();
+                }
+            }
+        }
+    }
+    for n in 2..=100 {
+        let cand = format!("{fallback}-{n}");
+        if !is_taken(&cand) {
+            return cand;
+        }
+    }
+    let uniq = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    format!("{fallback}-{uniq}")
+}
+
+/// Convert an explicit branch name into a filesystem-safe, collision-free folder name matching `safe_name`
+pub fn sanitize_worktree_folder_name(root: &Path, cwd: &str, raw: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    let mut last_dash = false;
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            cleaned.push(ch);
+            last_dash = false;
+        } else if !cleaned.is_empty() && !last_dash {
+            cleaned.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed: String = cleaned
+        .trim_matches(['-', '.'])
+        .chars()
+        .take(48)
+        .collect::<String>()
+        .trim_end_matches(['-', '.'])
+        .to_string();
+    if !safe_name(&trimmed) {
+        return None;
+    }
+    let dir_input = crate::paths::expand(cwd);
+    let used_dirs = main_repo_root(&dir_input)
+        .or_else(|| repo_root(&dir_input))
+        .map(|r| existing_worktree_folders(&worktree_repo_dir(root, &r)))
+        .unwrap_or_default();
+    if !used_dirs.contains(&trimmed.to_ascii_lowercase()) {
+        return Some(trimmed);
+    }
+    for n in 2..=100 {
+        let cand = format!("{trimmed}-{n}");
+        if safe_name(&cand) && !used_dirs.contains(&cand.to_ascii_lowercase()) {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 /// Combine an optional sanitized prefix and a branch slug without duplicating an existing prefix
@@ -1567,10 +1777,7 @@ pub fn worktree_add_with(
     let repo = main_repo_root(&dir_input)
         .or_else(|| repo_root(&dir_input))
         .ok_or_else(|| anyhow!("不是 git 仓库: {cwd}"))?;
-    let repo_name = repo.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "repo".into());
-    let repo_name: String = repo_name.chars().map(|c| if c.is_alphanumeric() || "._-".contains(c) { c } else { '_' }).collect();
-    let hash = format!("{:x}", md5::compute(repo.to_string_lossy().as_bytes()));
-    let dir = root.join(format!("{repo_name}-{}", &hash[..8])).join(name);
+    let dir = worktree_repo_dir(root, &repo).join(name);
     if dir.exists() {
         bail!("worktree 目录已存在: {}", dir.display());
     }
@@ -4753,6 +4960,61 @@ mod tests {
         );
         assert_eq!(parse_generated_branch_slug("`add-dark-mode`"), Some("add-dark-mode".to_string()));
         assert_eq!(parse_generated_branch_slug("ok"), None);
+    }
+
+    #[test]
+    fn codename_styles_and_collision_avoidance() {
+        let def = yi_proto::DaemonSettings::default();
+        assert_eq!(effective_worktree_codename_style(&def), yi_proto::WorktreeCodenameStyle::Nature);
+        assert_eq!(effective_worktree_naming_mode(&def), yi_proto::WorktreeNamingMode::Mcp);
+        assert!(effective_allow_ai_session_rename(&def));
+
+        let legacy_off = yi_proto::DaemonSettings { worktree_auto_rename: Some(false), ..Default::default() };
+        assert_eq!(effective_worktree_naming_mode(&legacy_off), yi_proto::WorktreeNamingMode::Off);
+        let explicit_mode = yi_proto::DaemonSettings {
+            worktree_auto_rename: Some(false),
+            worktree_naming_mode: Some(yi_proto::WorktreeNamingMode::BackgroundCli),
+            ..Default::default()
+        };
+        assert_eq!(effective_worktree_naming_mode(&explicit_mode), yi_proto::WorktreeNamingMode::BackgroundCli);
+
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        let wt_root = d.path().join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |dir: &Path, a: &[&str]| assert!(git(dir, a).unwrap().status.success(), "{a:?}");
+        run(&repo, &["init", "-q", "-b", "main"]);
+        run(&repo, &["config", "user.email", "t@t"]);
+        run(&repo, &["config", "user.name", "t"]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+        run(&repo, &["add", "."]);
+        run(&repo, &["commit", "-qm", "init"]);
+
+        let cwd = repo.to_string_lossy().to_string();
+        let nature1 = pick_worktree_codename(&wt_root, &cwd, "11111111-1111-1111-1111-111111111111", yi_proto::WorktreeCodenameStyle::Nature, "yi");
+        assert!(nature1.contains('-') && safe_name(&nature1), "{nature1}");
+        // Colliding folder and branch forces a distinct second codename
+        std::fs::create_dir_all(worktree_repo_dir(&wt_root, &repo).join(&nature1)).unwrap();
+        let nature2 = pick_worktree_codename(&wt_root, &cwd, "11111111-1111-1111-1111-111111111111", yi_proto::WorktreeCodenameStyle::Nature, "yi");
+        assert_ne!(nature2, nature1);
+        assert!(safe_name(&nature2), "{nature2}");
+
+        let city1 = pick_worktree_codename(&wt_root, &cwd, "22222222-2222-2222-2222-222222222222", yi_proto::WorktreeCodenameStyle::City, "yi");
+        assert!(CITY_NAMES.contains(&city1.as_str()), "{city1}");
+        run(&repo, &["branch", &format!("yi/{city1}")]);
+        let city2 = pick_worktree_codename(&wt_root, &cwd, "22222222-2222-2222-2222-222222222222", yi_proto::WorktreeCodenameStyle::City, "yi");
+        assert_ne!(city2, city1);
+
+        let sid1 = pick_worktree_codename(&wt_root, &cwd, "33333333-3333-3333-3333-333333333333", yi_proto::WorktreeCodenameStyle::ShortId, "yi");
+        assert_eq!(sid1, "s-33333333");
+        run(&repo, &["branch", "yi/s-33333333"]);
+        let sid2 = pick_worktree_codename(&wt_root, &cwd, "33333333-3333-3333-3333-333333333333", yi_proto::WorktreeCodenameStyle::ShortId, "yi");
+        assert_eq!(sid2, "s-33333333-2");
+
+        let sanitized = sanitize_worktree_folder_name(&wt_root, &cwd, "feat/my-branch").unwrap();
+        assert_eq!(sanitized, "feat-my-branch");
+        std::fs::create_dir_all(worktree_repo_dir(&wt_root, &repo).join("feat-my-branch")).unwrap();
+        assert_eq!(sanitize_worktree_folder_name(&wt_root, &cwd, "feat/my-branch").as_deref(), Some("feat-my-branch-2"));
     }
 
     #[test]

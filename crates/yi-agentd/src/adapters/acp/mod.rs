@@ -245,7 +245,11 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
             rules.extend(crate::memory::tool_names().map(|name| format!("@{}/{name}", crate::mcp::MEMORY_SERVER)));
         }
         if has(crate::mcp::SESSION_SERVER) {
-            rules.extend(crate::session_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::SESSION_SERVER)));
+            if spec.read_only_review {
+                rules.push(format!("@{}/session_guide", crate::mcp::SESSION_SERVER));
+            } else {
+                rules.extend(crate::session_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::SESSION_SERVER)));
+            }
         }
         if has(crate::mcp::REVIEW_SERVER) {
             rules.extend(crate::review_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::REVIEW_SERVER)));
@@ -900,7 +904,7 @@ fn gateway_tool(name: &str, kind: Option<&str>, title: &str, input: &Value) -> O
     check_server(crate::mcp::BROWSER_SERVER, &|t| crate::browser::tool_names().any(|x| x == t))
         .or_else(|| check_server(crate::mcp::DESKTOP_SERVER, &|t| t == crate::computer_use::GUIDE_TOOL))
         .or_else(|| check_server(crate::mcp::MEMORY_SERVER, &|t| crate::memory::tool_names().any(|x| x == t)))
-        .or_else(|| check_server(crate::mcp::SESSION_SERVER, &|t| crate::session_mcp::tool_names().any(|x| x == t)))
+        .or_else(|| check_server(crate::mcp::SESSION_SERVER, &|t| crate::session_mcp::is_known_tool(t)))
         .or_else(|| check_server(crate::mcp::REVIEW_SERVER, &|t| crate::review_mcp::tool_names().any(|x| x == t)))
 }
 

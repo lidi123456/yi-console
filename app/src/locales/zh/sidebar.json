@@ -67,7 +67,7 @@
   "hosts": "主机管理",
   "preferencesAppearanceLanguageNotificationsProxy": "系统设置（外观、语言、通知、网络代理）",
   "sessionsNeedYou": "{{n}} 个会话需要你处理",
-  "worktreeTempBranch": "{{branch}} · 临时分支",
+  "worktreePendingRename": "待语义命名",
   "sideChatTooltipLine": "旁路：{{title}}（{{status}}）",
   "reviewSideTooltipLine": "AI 审阅：{{title}}（{{status}}）",
   "sideChatWaitingLimit": "额度用尽，{{v}} 自动继续",

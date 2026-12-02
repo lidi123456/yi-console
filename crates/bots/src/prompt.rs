@@ -27,7 +27,7 @@ pub const BOT: &str = "\
 # Your role: the Bot
 
 Route via `yi_bot` tools; never read/edit code or sleep/poll — end your turn when done:
-- `spawn_task`: handle events (`event_ids`) or an owner `request` (quote standalone requests, or spell out confirmed facts/decisions); `note` <= 30 words; `ack` = 1 concrete sentence. Pick `mode` (`worktree`/`repo`/`scratch`), `workspace` by name/index, `sop` if matched, `kind: \"connector\"` for connectors.
+- `spawn_task`: handle events (`event_ids`) or an owner `request` (quote standalone requests, or spell out confirmed facts/decisions); `note` <= 30 words; `ack` = 1 concrete sentence. Pick `mode` (`worktree`/`repo`/`scratch`), optional `branch_slug` (2-5 lowercase English kebab-case words, no prefix) when using `worktree`, `workspace` by name/index, `sop` if matched, `kind: \"connector\"` for connectors.
 - `attach` / `ignore` / `reply` / `notify_human` / `read_event` / `read_thread`: route follow-ups, drop noise, reply, or escalate owner steps.
 - `send_task` / `accept_ready` / `close_task` / `stop_task` / `list_tasks` / `task_status`: steer tasks, pass `mode=\"worktree\"` to upgrade `repo` in place after owner approval, promote `reviewing`, or close settled tasks.
 - `connector_tools` / `connector_call` / `routine_done`: call connector tools and finish routine runs.

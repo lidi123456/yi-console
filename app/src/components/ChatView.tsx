@@ -1649,7 +1649,7 @@ function toolView(it: Item & { k: 'tool' }, cwd?: string) {
   const memTool = memoryToolName(it);
   if (memTool) return { shown, kind, arg: memoryToolArg(it), parsed, err, label: memoryToolLabel(memTool) };
   const sessTool = sessionToolName(it);
-  if (sessTool) return { shown, kind, arg: sessionToolArg(it), parsed, err, label: sessionToolLabel(sessTool) };
+  if (sessTool) return { shown, kind, arg: sessionToolArg(sessTool, it), parsed, err, label: sessionToolLabel(sessTool, it) };
   if (shown === 'ReviewDiff') return { shown, kind, arg, parsed, err, label: t('reviewToolDiff') };
   if (shown === 'ReviewScope') return { shown, kind, arg, parsed, err, label: t('reviewToolScope') };
   return { shown, kind, arg, parsed, err, label: generic ? it.title : toolUiLabel(shown) };
@@ -1719,36 +1719,65 @@ function reviewToolArg(it: Item & { k: 'tool' }, tool: string): string {
   }
 }
 
-/** The yi_session read-only tool a row calls across Claude / Codex / ACP providers */
+/** The yi_session tool a row calls across Claude / Codex / ACP providers (`session_guide`, `session_call`, or legacy read tools) */
 function sessionToolName(it: Item & { k: 'tool' }): string | null {
   const wrapped = (it.input as { toolName?: unknown } | null)?.toolName;
   for (const s of [it.name, typeof wrapped === 'string' ? wrapped : '', it.title]) {
     const m =
-      /^(?:mcp__yi_session__|yi_session\.|mcp_yi_session_|@yi_session\/)?(session_(?:read|list_related))$/.exec(s ?? '') ??
-      /^(session_(?:read|list_related)) \(yi_session\)$/.exec(s ?? '');
+      /^(?:mcp__yi_session__|yi_session\.|mcp_yi_session_|@yi_session\/)?(session_(?:guide|call|read|list_related))$/.exec(s ?? '') ??
+      /^(session_(?:guide|call|read|list_related)) \(yi_session\)$/.exec(s ?? '');
     if (m) return m[1];
   }
   return null;
 }
 
-function sessionToolLabel(tool: string): string {
-  switch (tool) {
-    case 'session_read':
-      return t('sessionToolRead');
-    case 'session_list_related':
-      return t('sessionToolList');
-    default:
-      return tool;
-  }
+function sessionToolInner(it: Item & { k: 'tool' }): Record<string, unknown> {
+  const inp = (it.input as Record<string, unknown> | null) ?? {};
+  return (inp.params as Record<string, unknown> | undefined) ?? inp;
 }
 
-function sessionToolArg(it: Item & { k: 'tool' }): string {
-  const inp = (it.input as Record<string, unknown> | null) ?? {};
-  const inner = (inp.params as Record<string, unknown> | undefined) ?? inp;
+function sessionToolLabel(tool: string, it: Item & { k: 'tool' }): string {
+  if (tool === 'session_guide') return t('sessionToolGuide');
+  if (tool === 'session_read') return t('sessionToolRead');
+  if (tool === 'session_list_related') return t('sessionToolList');
+  if (tool === 'session_call') {
+    const action = typeof sessionToolInner(it).action === 'string' ? (sessionToolInner(it).action as string).trim() : '';
+    switch (action) {
+      case 'read':
+        return t('sessionToolRead');
+      case 'list_related':
+        return t('sessionToolList');
+      case 'rename':
+        return t('sessionToolRename');
+      default:
+        return t('sessionToolCall');
+    }
+  }
+  return tool;
+}
+
+function sessionToolArg(tool: string, it: Item & { k: 'tool' }): string {
+  const inner = sessionToolInner(it);
+  if (tool === 'session_guide') {
+    return typeof inner.action === 'string' && inner.action.trim() ? inner.action.trim() : '';
+  }
+  const args = tool === 'session_call' ? ((inner.args as Record<string, unknown> | undefined) ?? inner) : inner;
+  const action = tool === 'session_call' && typeof inner.action === 'string' ? inner.action.trim() : '';
+  if (action === 'rename') {
+    const parts: string[] = [];
+    const title = typeof args.title === 'string' ? args.title.trim() : '';
+    const branch = typeof args.branch === 'string' ? args.branch.trim() : typeof args.branchSlug === 'string' ? args.branchSlug.trim() : '';
+    if (title) parts.push(title);
+    if (branch) parts.push(branch);
+    return parts.join(' · ');
+  }
   const parts: string[] = [];
-  if (typeof inner.sessionId === 'string' && inner.sessionId) parts.push(inner.sessionId);
-  if (typeof inner.seq === 'number') parts.push(`#${inner.seq}`);
-  else if (typeof inner.view === 'string' && inner.view !== 'messages') parts.push(inner.view);
+  if (typeof args.sessionId === 'string' && args.sessionId) parts.push(args.sessionId);
+  if (typeof args.seq === 'number') parts.push(`#${args.seq}`);
+  else if (typeof args.view === 'string' && args.view !== 'messages') parts.push(args.view);
+  if (!parts.length && tool === 'session_call' && action && action !== 'read' && action !== 'list_related') {
+    parts.push(action);
+  }
   return parts.join(' ');
 }
 

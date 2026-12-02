@@ -1794,7 +1794,7 @@ async fn side_chat_digest_captures_live_deltas_and_budget_prioritizes_first_and_
     assert!(digest.contains("LATEST_ASSISTANT_TOKEN"), "must retain latest assistant reply");
     assert!(digest.contains("STREAMING_NOW: running billing test suite..."), "must include live streaming output");
     assert!(digest.contains("Latest omitted seqs:"), "must report omitted seqs for on-demand recovery");
-    assert!(digest.contains("session_read"), "must guide model to yi_session session_read");
+    assert!(digest.contains("session_call"), "must guide model to yi_session session_call");
 
     // Finalizing stream-1 clears it from live_text_snapshot
     hub.emit("parent", 0, EventBody::AssistantText {
@@ -2855,7 +2855,8 @@ async fn worktree_rename_sync_prefix_and_auto_rename() {
     let _rx3 = live(&hub, sid3, SessionMode::Structured, SessionStatus::Idle, 1);
     hub.get(sid3).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
     let wt3 = hub.enter_worktree(sid3, None, None, None).unwrap();
-    assert_eq!(wt3.worktree.as_ref().unwrap().branch, "s-66666666");
+    let wt3_branch = wt3.worktree.as_ref().unwrap().branch.clone();
+    assert!(wt3_branch.contains('-') && !wt3_branch.starts_with("yi/"), "{wt3_branch}");
     assert!(wt3.worktree.as_ref().unwrap().temporary_branch);
     assert!(hub.apply_auto_worktree_branch_slug(sid3, "fix-review-panel").unwrap());
     let wt3_after = hub.info(sid3).unwrap();
@@ -2870,9 +2871,313 @@ async fn worktree_rename_sync_prefix_and_auto_rename() {
     let _rx4 = live(&hub, sid4, SessionMode::Structured, SessionStatus::Idle, 1);
     hub.get(sid4).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
     let wt4 = hub.enter_worktree(sid4, None, None, None).unwrap();
-    run(Path::new(&wt4.cwd), &["push", "-qu", "origin", "s-77777777"]);
+    let wt4_branch = wt4.worktree.as_ref().unwrap().branch.clone();
+    run(Path::new(&wt4.cwd), &["push", "-qu", "origin", &wt4_branch]);
     assert!(!hub.apply_auto_worktree_branch_slug(sid4, "should-not-rename-pushed").unwrap());
-    assert_eq!(hub.info(sid4).unwrap().worktree.as_ref().unwrap().branch, "s-77777777");
+    assert_eq!(hub.info(sid4).unwrap().worktree.as_ref().unwrap().branch, wt4_branch);
+}
+
+#[test]
+fn session_domain_mcp_rename_worktree_naming_modes_and_short_id_compat() {
+    let d = tempfile::tempdir().unwrap();
+    let wt_root = d.path().join("worktrees");
+    let repo = d.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |dir: &Path, a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(dir)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&repo, &["init", "-q", "-b", "main"]);
+    run(&repo, &["config", "user.email", "t@t"]);
+    run(&repo, &["config", "user.name", "t"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    run(&repo, &["add", "."]);
+    run(&repo, &["commit", "-qm", "init"]);
+
+    let settings = DaemonSettings {
+        worktree_root: Some(wt_root.to_string_lossy().to_string()),
+        ..Default::default()
+    };
+    let hub = Hub::new(Store::open_memory().unwrap(), settings);
+
+    let tmp_tickets = tempfile::tempdir().unwrap();
+    let smcp = crate::session_mcp::SessionMcp::new(tmp_tickets.path().to_path_buf());
+    let ticket_of = |sid: &str| {
+        smcp.ensure_session(sid).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(tmp_tickets.path().join(format!("{sid}.json"))).unwrap()).unwrap();
+        v["ticket"].as_str().unwrap().to_string()
+    };
+
+    // 1) tools/list exposes exactly the 2 domain tools: session_guide + session_call
+    let sid1 = "11111111-1111-1111-1111-111111111111";
+    let _rx1 = live(&hub, sid1, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid1).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt1 = hub.enter_worktree(sid1, None, None, None).unwrap();
+    let wt1_dir = wt1.cwd.clone();
+    let wt1_init_branch = wt1.worktree.as_ref().unwrap().branch.clone();
+    assert!(wt1_init_branch.starts_with("yi/"), "{wt1_init_branch}");
+    assert!(wt1.worktree.as_ref().unwrap().temporary_branch);
+
+    let t1 = ticket_of(sid1);
+    let listed = smcp.mcp(&hub, sid1, &t1, json!({"method": "tools/list"})).unwrap();
+    let tool_names: Vec<&str> = listed["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(tool_names, vec!["session_guide", "session_call"]);
+
+    // session_guide lists read, list_related, and rename
+    let guide = smcp.mcp(&hub, sid1, &t1, json!({"method": "tools/call", "params": {"name": "session_guide", "arguments": {}}})).unwrap();
+    let guide_actions: Vec<&str> = guide["structuredContent"]["actions"].as_array().unwrap().iter().filter_map(|a| a["name"].as_str()).collect();
+    assert_eq!(guide_actions, vec!["read", "list_related", "rename"]);
+
+    // session_call(rename) updates both title and managed worktree branch, keeping directory intact
+    let renamed = smcp.mcp(&hub, sid1, &t1, json!({
+        "method": "tools/call",
+        "params": {
+            "name": "session_call",
+            "arguments": {"action": "rename", "args": {"title": "排查 Worktree 命名规则", "branchSlug": "inspect-worktree-naming"}}
+        }
+    })).unwrap();
+    assert_eq!(renamed["isError"], false);
+    assert_eq!(renamed["structuredContent"]["title"], "排查 Worktree 命名规则");
+    assert_eq!(renamed["structuredContent"]["branch"], "yi/inspect-worktree-naming");
+    assert_eq!(renamed["structuredContent"]["branchChanged"], true);
+
+    let info1 = hub.info(sid1).unwrap();
+    assert_eq!(info1.cwd, wt1_dir);
+    assert_eq!(info1.title, "排查 Worktree 命名规则");
+    assert_eq!(info1.worktree.as_ref().unwrap().branch, "yi/inspect-worktree-naming");
+    assert!(!info1.worktree.as_ref().unwrap().temporary_branch);
+
+    // session_call(list_related) works through the domain router
+    let rel = smcp.mcp(&hub, sid1, &t1, json!({"method": "tools/call", "params": {"name": "session_call", "arguments": {"action": "list_related"}}})).unwrap();
+    assert_eq!(rel["isError"], false);
+    assert!(rel["structuredContent"]["sessions"].as_array().unwrap().iter().any(|r| r["sessionId"] == sid1));
+
+    // 2) allow_ai_session_rename = false hides rename in guide and blocks it in session_call
+    {
+        hub.settings.write().unwrap().allow_ai_session_rename = Some(false);
+    }
+    let guide_off = smcp.mcp(&hub, sid1, &t1, json!({"method": "tools/call", "params": {"name": "session_guide", "arguments": {}}})).unwrap();
+    let actions_off: Vec<&str> = guide_off["structuredContent"]["actions"].as_array().unwrap().iter().filter_map(|a| a["name"].as_str()).collect();
+    assert_eq!(actions_off, vec!["read", "list_related"]);
+    let blocked = smcp.mcp(&hub, sid1, &t1, json!({
+        "method": "tools/call",
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"title": "nope"}}}
+    })).unwrap();
+    assert_eq!(blocked["isError"], true);
+    {
+        hub.settings.write().unwrap().allow_ai_session_rename = Some(true);
+    }
+
+    // 3) Read-only review side chat cannot see or call rename
+    let sid_rev = "22222222-2222-2222-2222-222222222222";
+    let _rx_rev = live(&hub, sid_rev, SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get(sid_rev).unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.parent_id = Some(sid1.into());
+        info.side_chat = true;
+        info.review = Some(ReviewMeta {
+            scope: "uncommitted".into(),
+            uncommitted_filter: None,
+            base: None,
+            target: None,
+            include_uncommitted: None,
+            merge_base: None,
+            base_rev: None,
+            end_rev: None,
+            commits: vec![],
+            contiguous: Some(true),
+            range_expr: None,
+            scope_label: Some("Uncommitted".into()),
+            included_files: vec![],
+            excluded_files: vec![],
+            total_files_count: Some(0),
+        });
+        hub.store.save_session(&info).unwrap();
+    }
+    let t_rev = ticket_of(sid_rev);
+    let guide_rev = smcp.mcp(&hub, sid_rev, &t_rev, json!({"method": "tools/call", "params": {"name": "session_guide", "arguments": {}}})).unwrap();
+    let actions_rev: Vec<&str> = guide_rev["structuredContent"]["actions"].as_array().unwrap().iter().filter_map(|a| a["name"].as_str()).collect();
+    assert_eq!(actions_rev, vec!["read", "list_related"]);
+    let blocked_rev = smcp.mcp(&hub, sid_rev, &t_rev, json!({
+        "method": "tools/call",
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"title": "nope"}}}
+    })).unwrap();
+    assert_eq!(blocked_rev["isError"], true);
+
+    // 4) Main-directory session allows title update while safely skipping Git branch rename
+    let sid_main = "33333333-3333-3333-3333-333333333333";
+    let _rx_main = live(&hub, sid_main, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_main).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let t_main = ticket_of(sid_main);
+    let main_res = smcp.mcp(&hub, sid_main, &t_main, json!({
+        "method": "tools/call",
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"title": "Main repo task", "branchSlug": "should-skip"}}}
+    })).unwrap();
+    assert_eq!(main_res["isError"], false);
+    assert_eq!(main_res["structuredContent"]["titleChanged"], true);
+    assert_eq!(main_res["structuredContent"]["branchChanged"], false);
+    assert!(main_res["structuredContent"]["branchSkippedReason"].as_str().is_some());
+    // Branch-only rename on main-dir session is rejected
+    let main_branch_only = smcp.mcp(&hub, sid_main, &t_main, json!({
+        "method": "tools/call",
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"branchSlug": "should-fail"}}}
+    })).unwrap();
+    assert_eq!(main_branch_only["isError"], true);
+
+    // 5) Pushed branch refuses AI rename
+    let remote = d.path().join("remote.git");
+    run(d.path(), &["init", "--bare", "-q", &remote.to_string_lossy()]);
+    run(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
+    run(Path::new(&wt1_dir), &["push", "-qu", "origin", "yi/inspect-worktree-naming"]);
+    let pushed_err = smcp.mcp(&hub, sid1, &t1, json!({
+        "method": "tools/call",
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"branchSlug": "overwrite-pushed"}}}
+    })).unwrap();
+    assert_eq!(pushed_err["isError"], true);
+
+    // 6) WorktreeCodenameStyle::ShortId + WorktreeNamingMode::Off compatibility
+    {
+        let mut s = hub.settings.write().unwrap();
+        s.worktree_codename_style = Some(WorktreeCodenameStyle::ShortId);
+        s.worktree_naming_mode = Some(WorktreeNamingMode::Off);
+    }
+    let sid_compat = "abcdef12-3456-7890-abcd-ef1234567890";
+    let _rx_c = live(&hub, sid_compat, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_compat).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt_compat = hub.enter_worktree(sid_compat, None, None, None).unwrap();
+    assert_eq!(wt_compat.worktree.as_ref().unwrap().branch, "yi/s-abcdef12");
+    assert!(!wt_compat.worktree.as_ref().unwrap().temporary_branch);
+
+    // 7) Mcp mode with allow_ai_session_rename = false must not leave temporary_branch stuck true
+    {
+        let mut s = hub.settings.write().unwrap();
+        s.worktree_codename_style = Some(WorktreeCodenameStyle::Nature);
+        s.worktree_naming_mode = Some(WorktreeNamingMode::Mcp);
+        s.allow_ai_session_rename = Some(false);
+    }
+    let sid_mcp_off = "44444444-4444-4444-4444-444444444444";
+    let _rx_mo = live(&hub, sid_mcp_off, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_mcp_off).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt_mcp_off = hub.enter_worktree(sid_mcp_off, None, None, None).unwrap();
+    assert!(!wt_mcp_off.worktree.as_ref().unwrap().temporary_branch);
+
+    // Re-enable AI rename for guard, atomicity, and naming-hint checks
+    {
+        let mut s = hub.settings.write().unwrap();
+        s.worktree_naming_mode = Some(WorktreeNamingMode::Mcp);
+        s.allow_ai_session_rename = Some(true);
+    }
+
+    // 8) Managed-branch ownership guard, expectedBranch/onlyIfTemporary guards, and atomic title+branch failure
+    let sid_guard = "55555555-5555-5555-5555-555555555555";
+    let _rx_g = live(&hub, sid_guard, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_guard).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt_guard = hub.enter_worktree(sid_guard, None, None, None).unwrap();
+    let wt_guard_dir = wt_guard.cwd.clone();
+    let wt_guard_orig_branch = wt_guard.worktree.as_ref().unwrap().branch.clone();
+    assert!(wt_guard.worktree.as_ref().unwrap().temporary_branch);
+    let t_guard = ticket_of(sid_guard);
+
+    // 8a) Failed exact branch rename (collision with `main`) must NOT half-commit the title
+    hub.rename(sid_guard, "Original Title").unwrap();
+    let collide_err = smcp.mcp(&hub, sid_guard, &t_guard, json!({
+        "method": "tools/call",
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"title": "Must Not Commit", "branch": "main"}}}
+    })).unwrap();
+    assert_eq!(collide_err["isError"], true);
+    assert_eq!(hub.info(sid_guard).unwrap().title, "Original Title");
+    assert_eq!(hub.info(sid_guard).unwrap().worktree.as_ref().unwrap().branch, wt_guard_orig_branch);
+
+    // 8b) Switching git HEAD to another local branch inside the worktree blocks AI from renaming that switched branch
+    run(Path::new(&wt_guard_dir), &["checkout", "-qb", "local-other"]);
+    let switched_branch_only = smcp.mcp(&hub, sid_guard, &t_guard, json!({
+        "method": "tools/call",
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"branchSlug": "hijack-switched"}}}
+    })).unwrap();
+    assert_eq!(switched_branch_only["isError"], true);
+    assert_eq!(crate::gitops::current_branch(Path::new(&wt_guard_dir)).as_deref(), Some("local-other"));
+
+    let switched_with_title = smcp.mcp(&hub, sid_guard, &t_guard, json!({
+        "method": "tools/call",
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"title": "Updated Title Only", "branchSlug": "hijack-switched"}}}
+    })).unwrap();
+    assert_eq!(switched_with_title["isError"], false);
+    assert_eq!(switched_with_title["structuredContent"]["titleChanged"], true);
+    assert_eq!(switched_with_title["structuredContent"]["branchChanged"], false);
+    assert!(switched_with_title["structuredContent"]["branchSkippedReason"].as_str().is_some());
+    assert_eq!(crate::gitops::current_branch(Path::new(&wt_guard_dir)).as_deref(), Some("local-other"));
+
+    // Switch back to the managed branch and manually rename it via UI (`rename_worktree_branch`), clearing temporary_branch
+    run(Path::new(&wt_guard_dir), &["checkout", "-q", &wt_guard_orig_branch]);
+    let manual = hub.rename_worktree_branch(sid_guard, "yi/manual-branch").unwrap();
+    assert_eq!(manual.worktree.as_ref().unwrap().branch, "yi/manual-branch");
+    assert!(!manual.worktree.as_ref().unwrap().temporary_branch);
+
+    // 8c) First-turn guarded auto-naming (`expectedBranch` + `onlyIfTemporary`) skips without error and preserves manual rename
+    let guarded_skip = smcp.mcp(&hub, sid_guard, &t_guard, json!({
+        "method": "tools/call",
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {
+            "branchSlug": "auto-overwrite",
+            "expectedBranch": wt_guard_orig_branch,
+            "onlyIfTemporary": true
+        }}}
+    })).unwrap();
+    assert_eq!(guarded_skip["isError"], false);
+    assert_eq!(guarded_skip["structuredContent"]["branchChanged"], false);
+    assert!(guarded_skip["structuredContent"]["branchSkippedReason"].as_str().is_some());
+    assert_eq!(hub.info(sid_guard).unwrap().worktree.as_ref().unwrap().branch, "yi/manual-branch");
+    assert_eq!(crate::gitops::current_branch(Path::new(&wt_guard_dir)).as_deref(), Some("yi/manual-branch"));
+
+    // 9) `<yi-session-naming>` carries `expectedBranch`/`onlyIfTemporary` and preserves pre-existing session titles
+    let sid_untitled = "66666666-6666-6666-6666-666666666666";
+    let _rx_u0 = live(&hub, sid_untitled, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_untitled).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt_u = hub.enter_worktree(sid_untitled, None, None, None).unwrap();
+    let wt_u_branch = wt_u.worktree.as_ref().unwrap().branch.clone();
+    let rt_u = hub.get(sid_untitled).unwrap();
+    let (tx_u, mut rx_u) = mpsc::unbounded_channel();
+    rt_u.proc.lock().unwrap().cmd = Some(tx_u);
+    hub.deliver(&rt_u, &hub.info(sid_untitled).unwrap(), "fix login timeout", vec![], vec![], None).unwrap();
+    let prompt_u = match rx_u.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(prompt_u.contains("<yi-session-naming>"), "{prompt_u}");
+    assert!(prompt_u.contains("\"title\":"), "{prompt_u}");
+    assert!(prompt_u.contains("\"branchSlug\":"), "{prompt_u}");
+    assert!(prompt_u.contains(&format!("\"expectedBranch\":\"{wt_u_branch}\"")), "{prompt_u}");
+    assert!(prompt_u.contains("\"onlyIfTemporary\":true"), "{prompt_u}");
+
+    let sid_titled = "77777777-7777-7777-7777-777777777777";
+    let _rx_t0 = live(&hub, sid_titled, SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt_t = hub.get(sid_titled).unwrap();
+        let mut info = rt_t.info.lock().unwrap();
+        info.cwd = repo.to_string_lossy().to_string();
+        info.title = "Keep Existing Title".into();
+        hub.store.save_session(&info).unwrap();
+    }
+    let wt_t = hub.enter_worktree(sid_titled, None, None, None).unwrap();
+    let wt_t_branch = wt_t.worktree.as_ref().unwrap().branch.clone();
+    let rt_t = hub.get(sid_titled).unwrap();
+    let (tx_t, mut rx_t) = mpsc::unbounded_channel();
+    rt_t.proc.lock().unwrap().cmd = Some(tx_t);
+    hub.deliver(&rt_t, &hub.info(sid_titled).unwrap(), "continue work in worktree", vec![], vec![], None).unwrap();
+    let prompt_t = match rx_t.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(prompt_t.contains("<yi-session-naming>"), "{prompt_t}");
+    assert!(!prompt_t.contains("\"title\":"), "should not instruct overwriting existing title: {prompt_t}");
+    assert!(prompt_t.contains("\"branchSlug\":"), "{prompt_t}");
+    assert!(prompt_t.contains(&format!("\"expectedBranch\":\"{wt_t_branch}\"")), "{prompt_t}");
+    assert!(prompt_t.contains("\"onlyIfTemporary\":true"), "{prompt_t}");
 }
 
 #[tokio::test]

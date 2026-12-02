@@ -10,6 +10,7 @@ mod worktree;
 mod tests;
 
 pub use emit::Emitter;
+pub use worktree::RenameSessionMetaOpts;
 pub(crate) use deliver::strip_handoff_prefix;
 #[cfg(test)]
 pub(crate) use terminal::{codex_owners, kiro_owned, RunRef};
@@ -26,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use terminal::{norm_cwd, start_when_sized};
 use tokio::sync::{broadcast, mpsc, watch};
-use worktree::{derive_worktree_name, plan_session_worktree_naming};
+use worktree::plan_session_worktree_naming;
 use yi_proto::*;
 
 /// Terminal replay buffer limit
@@ -347,6 +348,8 @@ struct SessionRt {
     worktree_busy: AtomicBool,
     /// Guards in-flight background semantic branch auto-rename so at most one runs per session
     worktree_auto_renaming: AtomicBool,
+    /// Ensures the one-shot MCP session/branch naming hint is only injected once per temporary worktree lifecycle
+    naming_hint_sent: AtomicBool,
     /// Guards in-flight `/clear` against concurrent sends, queue dispatches, resumes, or mode switches
     clearing: AtomicBool,
     /// Guards in-flight mode transitions (`set_mode`) against concurrent operations
@@ -397,6 +400,7 @@ impl SessionRt {
             watch_active,
             worktree_busy: _,
             worktree_auto_renaming: _,
+            naming_hint_sent,
             clearing: _,
             transitioning: _,
             deleted: _,
@@ -405,6 +409,9 @@ impl SessionRt {
         term.lock().unwrap().clear();
         proc.lock().unwrap().reset(kind);
         watch_active.store(false, Ordering::Relaxed);
+        if matches!(kind, ResetKind::Clear) {
+            naming_hint_sent.store(false, Ordering::Release);
+        }
         turn.lock().unwrap().reset(kind)
     }
 }
@@ -1226,18 +1233,26 @@ impl Hub {
         let (cwd, session_worktree) = if p.worktree {
             let settings = self.settings.read().unwrap().clone();
             let wt_root = crate::gitops::worktree_root(&settings);
-            let folder_name = derive_worktree_name(&id, p.title.as_deref(), p.prompt.as_deref());
+            let wt_prefix = crate::gitops::effective_worktree_branch_prefix(&settings);
+            let codename_style = crate::gitops::effective_worktree_codename_style(&settings);
+            let cwd_str = cwd.to_string_lossy().to_string();
+            let explicit_wt_branch = p.worktree_branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let folder_name = explicit_wt_branch
+                .and_then(|b| crate::gitops::sanitize_worktree_folder_name(&wt_root, &cwd_str, b))
+                .unwrap_or_else(|| {
+                    crate::gitops::pick_worktree_codename(&wt_root, &cwd_str, &id, codename_style, &wt_prefix)
+                });
             let (auto_slug, wt_prefix, wt_temp) = plan_session_worktree_naming(
-                &id,
+                &folder_name,
                 &settings,
-                p.worktree_branch.as_deref(),
+                explicit_wt_branch,
                 auto_rename_seed.as_deref(),
             );
             let (wt_path, wt_meta) = crate::gitops::worktree_add_session(
                 &wt_root,
-                &cwd.to_string_lossy(),
+                &cwd_str,
                 &folder_name,
-                p.worktree_branch.as_deref(),
+                explicit_wt_branch,
                 auto_slug.as_deref(),
                 p.worktree_base.as_deref(),
                 &wt_prefix,
@@ -1428,8 +1443,11 @@ impl Hub {
             .unwrap()
             .insert(info.id.clone(), rt.clone());
         if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) {
-            if let Some(seed) = auto_rename_seed.as_deref() {
-                self.maybe_auto_rename_worktree(&info.id, seed);
+            let settings = self.settings.read().unwrap().clone();
+            if crate::gitops::effective_worktree_naming_mode(&settings) == WorktreeNamingMode::BackgroundCli {
+                if let Some(seed) = auto_rename_seed.as_deref() {
+                    self.maybe_auto_rename_worktree(&info.id, seed);
+                }
             }
         }
         if !tool.has_process() {
@@ -3896,6 +3914,7 @@ fn new_rt(info: SessionInfo) -> SessionRt {
         watch_active: AtomicBool::new(false),
         worktree_busy: AtomicBool::new(false),
         worktree_auto_renaming: AtomicBool::new(false),
+        naming_hint_sent: AtomicBool::new(false),
         clearing: AtomicBool::new(false),
         transitioning: AtomicBool::new(false),
         deleted: AtomicBool::new(false),
