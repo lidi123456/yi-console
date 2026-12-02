@@ -64,20 +64,27 @@ fn handle_error(
     let msg = err["data"]["message"]
         .as_str()
         .or(err["message"].as_str())
-        .unwrap_or("ACP 错误")
+        .unwrap_or("ACP error")
         .to_string();
     // Kiro won't let two processes open a session at once; when it's taken, load only reports "Internal error", so check its lock file to explain
     if matches!(kind, Pending::Load) && spec.tool == ToolKind::Kiro {
         if let Some(pid) = spec.resume.as_deref().and_then(kiro_lock_holder) {
             return Err(format!(
-                "这个会话正在另一个 Kiro 里打开（进程 {pid}），Kiro 不允许同时打开同一个会话。\
-                 先退出那个 Kiro（比如关掉运行 kiro-cli 的终端窗口），再恢复会话"
+                "This session is currently open in another Kiro process (PID {pid}); Kiro does not allow opening the same session simultaneously. \
+                 Close that Kiro instance (for example, exit the terminal running kiro-cli) and resume again."
             ));
         }
     }
     if st.cursor.compact.is_some() && matches!(kind, Pending::Prompt | Pending::Session) {
-        let msg = if kind == Pending::Session { format!("压缩上下文时创建新会话失败: {msg}") } else { msg };
-        cursor_compact_fail(st, em, Some(msg), "error");
+        let pair = if kind == Pending::Session {
+            (
+                format!("Creating the new session for compaction failed: {msg}"),
+                Some(ErrorDetail::new("compact.newSessionFailed").param("cause", msg)),
+            )
+        } else {
+            (msg, None)
+        };
+        cursor_compact_fail(st, em, Some(pair), "error");
         return Ok(out);
     }
     return match kind {
@@ -151,7 +158,7 @@ fn handle_error(
                     duration_ms,
                 });
             }
-            em.event(EventBody::Error { message: msg });
+            em.event(EventBody::error(msg));
             em.event(EventBody::TurnEnd {
                 stop_reason: Some("error".into()),
                 model: None,
@@ -167,20 +174,29 @@ fn handle_error(
             if spec.tool == ToolKind::Cursor { em.model_config_settled(); }
             // The process stays on its model: show that one again, the session would otherwise claim the new
             // one. Only while the session still names the rejected model: a newer pick may be on its way here
-            let message = match st.model_current.clone().filter(|c| *c != target) {
-                Some(current) if em.model_replaced(&target, &current) => {
-                    format!("切换模型失败，仍在使用 {current}（刚刷新出的模型可能要停止进程后再发消息才能用）: {msg}")
-                }
-                _ => format!("切换模型失败: {msg}"),
+            let (message, detail) = match st.model_current.clone().filter(|c| *c != target) {
+                Some(current) if em.model_replaced(&target, &current) => (
+                    format!("Could not switch models, still on {current} (a model that just appeared after a refresh may need the process stopped and a new message sent): {msg}"),
+                    ErrorDetail::new("model.switchFailedStillOn")
+                        .param("current", current)
+                        .param("cause", msg),
+                ),
+                _ => (
+                    format!("Failed to switch model: {msg}"),
+                    ErrorDetail::new("model.switchFailed").param("cause", msg),
+                ),
             };
-            em.event(EventBody::Error { message });
+            em.event(EventBody::error_coded(detail, message));
             Ok(out)
         }
         Pending::SetEffort => {
             // Don't try again on every option update
             st.agy.effort = None;
             st.agy.thought_current = None;
-            em.event(EventBody::Error { message: format!("设置思考等级失败: {msg}") });
+            em.event(EventBody::error_coded(
+                ErrorDetail::new("model.effortFailed").param("cause", msg.clone()),
+                format!("Failed to set thinking level: {msg}"),
+            ));
             Ok(out)
         }
         Pending::SetConfig => {
@@ -209,25 +225,39 @@ fn handle_error(
                         st.cursor.wanted.clear();
                         // Cursor's own values for its model: the session's were picked for the rejected one.
                         // Not when the session names another model by now: that pick is on its way here
-                        let message = if em.model_config_restored(&value, &current, st.cursor.config_options.clone()) {
-                            format!("切换模型失败，仍在使用 {current}（刚刷新出的模型可能要停止进程后再发消息才能用）: {msg}")
+                        let (message, detail) = if em.model_config_restored(&value, &current, st.cursor.config_options.clone()) {
+                            (
+                                format!("Could not switch models, still on {current} (a model that just appeared after a refresh may need the process stopped and a new message sent): {msg}"),
+                                ErrorDetail::new("model.switchFailedStillOn")
+                                    .param("current", current)
+                                    .param("cause", msg),
+                            )
                         } else {
-                            format!("切换模型失败: {msg}")
+                            (
+                                format!("Failed to switch model: {msg}"),
+                                ErrorDetail::new("model.switchFailed").param("cause", msg),
+                            )
                         };
-                        em.event(EventBody::Error { message });
+                        em.event(EventBody::error_coded(detail, message));
                     }
                     // Switching to the model Cursor is already on only reads its parameters: try again later
                     None => {
                         em.model_config_settled();
                         st.cursor.model_failed = Some(value);
-                        em.event(EventBody::Error { message: format!("切换模型失败，发下一条消息时会再试: {msg}") });
+                        em.event(EventBody::error_coded(
+                            ErrorDetail::new("model.switchRetryNext").param("cause", msg.clone()),
+                            format!("Could not switch models; it will be tried again with the next message: {msg}"),
+                        ));
                     }
                 }
             } else {
                 st.cursor.wanted.retain(|(k, _)| *k != id);
                 let actual = st.cursor.config_options.iter().find(|o| o.id == id).map(|o| o.current_value.clone()).unwrap_or_default();
                 em.model_config_value(&id, &actual);
-                em.event(EventBody::Error { message: format!("切换模型参数失败: {msg}") });
+                em.event(EventBody::error_coded(
+                    ErrorDetail::new("model.paramSwitchFailed").param("cause", msg.clone()),
+                    format!("Could not change model parameter: {msg}"),
+                ));
             }
             Ok(out)
         }
@@ -246,7 +276,7 @@ fn handle_result(
     match kind {
         Pending::Init => {
             if spec.mcp_servers.iter().any(|server| server["type"] == "http") && r["agentCapabilities"]["mcpCapabilities"]["http"] != true {
-                return Err("该工具未声明支持 HTTP MCP，请改用 stdio 或调整服务的工具范围".into());
+                return Err("This tool does not advertise HTTP MCP support; use stdio or change its tool scope".into());
             }
             st.image_ok = r["agentCapabilities"]["promptCapabilities"]["image"]
                 .as_bool()
@@ -350,7 +380,10 @@ fn handle_result(
                 let target = match (&want, &current) {
                     (Some(w), _) if listed(w) => Some(w.clone()),
                     (Some(w), Some(c)) => {
-                        em.event(EventBody::Error { message: format!("Cursor 没有模型 {w}，改用 {c}") });
+                        em.event(EventBody::error_coded(
+                            ErrorDetail::new("model.cursorMissingFallback").param("wanted", w.clone()).param("current", c.clone()),
+                            format!("Cursor has no model {w}; using {c}"),
+                        ));
                         em.model(c);
                         Some(c.clone())
                     }
@@ -442,7 +475,7 @@ fn handle_result(
             flush(st, em);
             let meta_err = meta_error(r);
             if let Some(msg) = meta_err.as_ref() {
-                em.event(EventBody::Error { message: login_hint(spec, msg) });
+                em.event(EventBody::error(login_hint(spec, msg)));
             }
             if st.kiro.turn_credits > 0.0 {
                 em.event(EventBody::Usage {
@@ -697,6 +730,7 @@ fn handle_request(
                 id: o["optionId"].as_str().unwrap_or("").to_string(),
                 label: o["name"].as_str().unwrap_or("").to_string(),
                 kind: o["kind"].as_str().unwrap_or("").to_string(),
+                label_key: None,
             })
             .collect();
         // Allow everything, or accept-edits mode and this is a file edit
@@ -770,6 +804,7 @@ fn handle_request(
                 req_name.to_string()
             },
             title,
+            title_detail: None,
             input: tc["rawInput"].clone(),
             options,
             questions: vec![],
@@ -795,6 +830,7 @@ fn handle_request(
                         id: o["id"].as_str().unwrap_or("").to_string(),
                         label: o["label"].as_str().unwrap_or("").to_string(),
                         description: String::new(),
+                        label_key: None,
                     })
                     .collect(),
                 multi_select: q["allowMultiple"].as_bool().unwrap_or(false),
@@ -803,10 +839,18 @@ fn handle_request(
             })
             .collect();
         st.cursor.asks.insert(rid.clone(), v["id"].clone());
+        let (title, title_detail) = match params["title"].as_str().filter(|t| !t.is_empty()) {
+            Some(t) => (t.to_string(), None),
+            None => (
+                "Cursor has a question for you".to_string(),
+                Some(ErrorDetail::new("question.promptTitle").param("name", "Cursor")),
+            ),
+        };
         em.event(EventBody::PermissionRequest {
             request_id: rid,
             tool_name: "ask_question".into(),
-            title: params["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("Cursor 有问题想问你").to_string(),
+            title,
+            title_detail,
             input: params.clone(),
             options: crate::adapters::question_options(),
             questions,
@@ -833,10 +877,12 @@ fn handle_request(
             if st.agy.watch.is_some() {
                 em.watch_active(true);
             }
+            let (title, title_detail) = elicit_title(spec.tool, params["message"].as_str());
             em.event(EventBody::PermissionRequest {
                 request_id: rid,
                 tool_name: "ask_question".into(),
-                title: elicit_title(spec.tool, params["message"].as_str()),
+                title,
+                title_detail,
                 input,
                 options: crate::adapters::question_options(),
                 questions,

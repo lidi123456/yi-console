@@ -1,7 +1,6 @@
 # 方案：Bot 与任务（常驻编排会话 + 插件化触发器）
 
 > 状态：方案草稿，待评审。先用中文；定稿后实现说明写进 `docs/internals/bots.md`（英文），面向用户的说明写进 `docs/guide.md` / `guide.en.md`。
-> 参考：DeepSeek [dsh-superagent-prototype](https://github.com/deepseek-ai/dsh-superagent-prototype)（Router/Worker、Ticket、Source 插件、分层提示词），Zed 扩展（WASM），Tauri sidecar（以后接 Node），OpenAI Dots / Claude Duet / Grok Bot / OpenBot（常驻 agent 的产品形态）。
 
 ## 1. 目标与非目标
 
@@ -274,7 +273,7 @@ Bot 会话挂 `yi_bot`，任务会话挂 `yi_task`，两者都由桌面 App 提�
 
 ### 6.1 例行任务、先起草再批准、费用护栏（2026-11-10 新增）
 
-参考 Grok 的 Routines 和审批、OpenClaw 的定时任务做的三项，都在对话里设置，详情页只读展示。
+以下三项都在对话里设置，详情页只读展示：
 
 - **例行任务**：Bot 配置里的 `routines`（名称、5 段 cron、要做的事、是否启用）。到点时引擎把这件事作为一条消息交给 Bot，并记一条运行记录（每个例行任务保留最近 20 条）。Bot 做完用 `routine_done` 收尾：没有新内容就记「无新内容」、不打扰人；有结果写一两句摘要；失败写原因。没收尾的，Bot 这一轮结束时算完成。App 关着时错过的不补跑；上一次还没结束时，这一次记为跳过。详情页可以「立即运行」并查看运行记录。例行任务不受活跃时段限制。
 - **先起草再批准**：`approval {reply, write}`，新建的 Bot 默认都开。只在自动执行模式、并且这一轮不是主人在会话里直接发起时生效：回复和会改动外部的插件操作先存成草稿，Bot 会话顶部和详情页显示卡片，同时发到提醒渠道。主人可以批准、修改回复后批准或拒绝；结果告诉 Bot。2 小时内不处理的作废，也告诉 Bot。关闭审批算敏感修改，要主人确认。
@@ -283,7 +282,7 @@ Bot 会话挂 `yi_bot`，任务会话挂 `yi_task`，两者都由桌面 App 提�
 
 ## 7. 提示词
 
-### 7.1 三层结构（照搬 dsh）
+### 7.1 三层结构
 
 | 层 | 内容 | 谁维护 |
 |---|---|---|
@@ -313,7 +312,7 @@ Bot 会话挂 `yi_bot`，任务会话挂 `yi_task`，两者都由桌面 App 提�
 
 ## 8. 用对话创建和修改 Bot（没有表单）
 
-参考 Grok 的做法（2026-11-10 修订）：去掉 Bot 表单和单独的配置助手，Bot 自己在对话里引导设置。
+（2026-11-10 修订）：去掉 Bot 表单和单独的配置助手，Bot 自己在对话里引导设置。
 
 - **新建**：侧边栏 Bots 区的「+」打开新建会话页的 Bot 模式。和新建普通会话一样选主机、目录、工具、权限模式和模型（只能是 AI 工具、只能是对话模式），第一条消息写这个 Bot 负责什么。其余都用默认值：名字取自角色开头，工作区就是所选目录，任务用同一个工具和模型，只观察（observe），通知到 App。
 - **引导**：还没接消息来源时，Bot 的提示词里有一段「开始」：先用一句话确认职责、给自己起个短名字，再用一个简短清单问消息来源、通知方式和是否自动执行；没回答的项保持默认。
@@ -439,8 +438,8 @@ interface plugin {
 world yi-plugin { import host; export plugin; }
 ```
 
-- `reply` / `notify` 带 `key` 作为幂等键（dsh 也这样做）：重试时插件要保证不重复发送。
-- 接口按版本号管理，参照 Zed 的 `since_v0_x`：App 同时支持几个旧版本，旧插件在新版本上能继续运行。
+- `reply` / `notify` 带 `key` 作为幂等键：重试时插件要保证不重复发送。
+- 接口按版本号管理（`since_v0_x` 风格）：App 同时支持几个旧版本，旧插件在新版本上能继续运行。
 
 ### 9.3 运行时
 
@@ -450,7 +449,7 @@ world yi-plugin { import host; export plugin; }
   - 网络、WebSocket、命令都只能通过 `host` 接口访问，并按 `permissions` 检查；不给 WASI 的文件和网络权限。
   - 热插拔：安装、升级、停用时只销毁或重新实例化这一个插件，先调用它的 `stop`。
   - 体积：wasmtime 只打包进桌面 App，daemon 不受影响。
-- **Node（预留）**：以后作为第三种 `PluginRuntime` 接入，形态是 Tauri sidecar 起一个共享的 Node 插件宿主进程，所有 Node 插件都在里面运行，cordis 式的 `apply(ctx, config)` + `ctx.effect` 热插拔，和宿主之间用 JSON-RPC 实现同一份 WIT 接口。Node 不是沙箱，安装时要明确提示。
+- **Node（预留）**：以后作为第三种 `PluginRuntime` 接入，形态是 Tauri sidecar 起一个共享的 Node 插件宿主进程，所有 Node 插件都在里面运行，支持基于 `apply(ctx, config)` + `ctx.effect` 的热插拔，和宿主之间用 JSON-RPC 实现同一份 WIT 接口。Node 不是沙箱，安装时要明确提示。
 
 ### 9.4 内置插件（Rust，走同一套接口）
 

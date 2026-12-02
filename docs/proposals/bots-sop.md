@@ -2,7 +2,7 @@
 
 > 状态：修订方案，待评审（保留原稿 [bots-sop.md](bots-sop.md) 不改动；定稿实现后同步更新 `docs/internals/bots.md`（英文）与 `docs/guide.md` / `guide.en.md`（中英文））。
 > 基线：建立在现有 `crates/bots`（P1–P5，见 [docs/proposals/bots.md](bots.md) 与 [docs/internals/bots.md](../internals/bots.md)）之上，**零改动 `crates/yi-agentd` 与 `crates/proto`**（直接复用客户端 MCP 桥、`session.create` 的 `handoffFrom`、`client.call` 跨端遥控透传，以及前端文件面板 `showChanges`）。
-> 核心理念：延续 DSH SuperAgent —— **人的注意力是唯一预算（Human attention is the budget）**。平时 95% 的时间 AI 在后台静默自治；只在**需要人拍板方向、放行对外动作、验收最终成果（以及敏感配置确认/填密钥）**时通过统一「待你处理」入口打扰人；人每一次介入与纠偏，都在代码级安全护栏下自动沉淀为 SOP 或分层记忆，越用越少打扰人。
+> 核心理念：**人的注意力是唯一预算（Human attention is the budget）**。平时 95% 的时间 AI 在后台静默自治；只在**需要人拍板方向、放行对外动作、验收最终成果（以及敏感配置确认/填密钥）**时通过统一「待你处理」入口打扰人；人每一次介入与纠偏，都在代码级安全护栏下自动沉淀为 SOP 或分层记忆，越用越少打扰人。
 
 ### 相对原稿 [bots-sop.md](bots-sop.md) 的核心修订
 

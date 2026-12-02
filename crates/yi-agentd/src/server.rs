@@ -2,7 +2,7 @@
 
 use crate::adapters::AdapterCmd;
 use crate::hub::{CreateParams, Hub};
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use base64::Engine;
 use yi_proto::*;
 use serde_json::{json, Value};
@@ -31,14 +31,13 @@ async fn wait_dead(rx: &mut watch::Receiver<bool>) {
 static TOOLS: Mutex<Option<Vec<ToolInfo>>> = Mutex::new(None);
 
 fn to_rpc_error(e: &anyhow::Error) -> RpcError {
-    let code = e
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<AppError>())
-        .map(|app| app.code)
-        .unwrap_or(error_codes::INTERNAL);
+    let app = e.chain().find_map(|cause| cause.downcast_ref::<AppError>());
+    let code = app.map(|a| a.code).unwrap_or(error_codes::INTERNAL);
+    let data = app.and_then(|a| a.detail.clone());
     RpcError {
         code,
         message: e.to_string(),
+        data,
     }
 }
 
@@ -283,7 +282,12 @@ where
         ) {
             // Execute live-view lifecycle methods inline in the read loop to guarantee strict FIFO ordering.
             let r = if local && is_browser_admin_method(&req.method) && from_tool(peer_pid) {
-                Err(anyhow!("AI 工具启动的进程不能直接调用 {}", req.method))
+                Err(AppError::forbidden(
+                    "server.toolProcessForbidden",
+                    format!("Processes started by AI tools cannot call {} directly", req.method),
+                )
+                .param("method", req.method.clone())
+                .into())
             } else {
                 match req.method.as_str() {
                     methods::BROWSER_VIEW_ATTACH => match s(&req.params, "sessionId") {
@@ -344,7 +348,7 @@ where
             let id = req.id;
             // Host credentials can only be written by the desktop client on this machine, not by devices coming in through the relay or SSH
             let r = if req.method == methods::COMPUTER_USE_MCP && !local {
-                Err(anyhow!("桌面代理只接受本机连接"))
+                Err(AppError::forbidden("server.desktopProxyLocalOnly", "Desktop proxy accepts local connections only").into())
             } else if req.method == methods::COMPUTER_USE_MCP {
                 let p = &req.params;
                 match (s(p, "sessionId"), s(p, "ticket")) {
@@ -352,7 +356,7 @@ where
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             } else if req.method == methods::BROWSER_USE_MCP && !local {
-                Err(anyhow!("浏览器代理只接受本机连接"))
+                Err(AppError::forbidden("server.browserProxyLocalOnly", "Browser proxy accepts local connections only").into())
             } else if req.method == methods::BROWSER_USE_MCP {
                 let p = &req.params;
                 match (s(p, "sessionId"), s(p, "ticket")) {
@@ -360,7 +364,7 @@ where
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             } else if req.method == methods::MEMORY_MCP && !local {
-                Err(anyhow!("记忆代理只接受本机连接"))
+                Err(AppError::forbidden("server.memoryProxyLocalOnly", "Memory proxy accepts local connections only").into())
             } else if req.method == methods::MEMORY_MCP {
                 let p = &req.params;
                 match (s(p, "sessionId"), s(p, "ticket")) {
@@ -368,7 +372,7 @@ where
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             } else if req.method == methods::SESSION_MCP && !local {
-                Err(anyhow!("会话读取代理只接受本机连接"))
+                Err(AppError::forbidden("server.sessionProxyLocalOnly", "Session reader proxy accepts local connections only").into())
             } else if req.method == methods::SESSION_MCP {
                 let p = &req.params;
                 match (s(p, "sessionId"), s(p, "ticket")) {
@@ -376,7 +380,7 @@ where
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             } else if req.method == methods::REVIEW_MCP && !local {
-                Err(anyhow!("代码审阅代理只接受本机连接"))
+                Err(AppError::forbidden("server.reviewProxyLocalOnly", "Code review proxy accepts local connections only").into())
             } else if req.method == methods::REVIEW_MCP {
                 let p = &req.params;
                 match (s(p, "sessionId"), s(p, "ticket")) {
@@ -384,7 +388,7 @@ where
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             } else if req.method == methods::CONSOLE_MCP && !local {
-                Err(anyhow!("yi_console 代理只接受本机连接"))
+                Err(AppError::forbidden("server.consoleProxyLocalOnly", "yi_console proxy accepts local connections only").into())
             } else if req.method == methods::CONSOLE_MCP {
                 let p = &req.params;
                 match (s(p, "sessionId"), s(p, "ticket")) {
@@ -408,21 +412,41 @@ where
                 && from_tool(peer_pid)
             {
                 // AI tools and their subprocesses must go through `yi_console` MCP gateway, never direct admin/approval RPCs
-                Err(anyhow!("AI 工具启动的进程不能直接调用 {}", req.method))
+                Err(AppError::forbidden(
+                    "server.toolProcessForbidden",
+                    format!("Processes started by AI tools cannot call {} directly", req.method),
+                )
+                .param("method", req.method.clone())
+                .into())
             } else if local && grants_session_read(&req.method, &req.params) && from_tool(peer_pid) {
                 // Same rule as the memory admin RPCs: read grants come from user actions in the client, never from a tool
-                Err(anyhow!("AI 工具启动的进程不能授权或读取其他会话（{}）", req.method))
+                Err(AppError::forbidden(
+                    "server.toolProcessSessionReadForbidden",
+                    format!("Processes started by AI tools cannot grant or read other sessions ({})", req.method),
+                )
+                .param("method", req.method.clone())
+                .into())
             } else if local && is_browser_admin_method(&req.method) && from_tool(peer_pid) {
                 // AI tools and their subprocesses must go through `yi_browser` MCP, never direct cookie/devtools/profile/control RPCs
-                Err(anyhow!("AI 工具启动的进程不能直接调用 {}", req.method))
+                Err(AppError::forbidden(
+                    "server.toolProcessForbidden",
+                    format!("Processes started by AI tools cannot call {} directly", req.method),
+                )
+                .param("method", req.method.clone())
+                .into())
             } else if req.method == methods::CLIENT_MCP_PROXY && !local {
-                Err(anyhow!("MCP 代理只接受本机连接"))
+                Err(AppError::forbidden("server.mcpProxyLocalOnly", "MCP proxy accepts local connections only").into())
             } else if req.method == methods::CLIENT_MCP_PROXY {
                 hub.clients.proxy(&hub, &req.params, peer_pid).await
             } else if local && (req.method == methods::CLIENT_CALL && from_tool(peer_pid) || req.method == methods::CLIENT_HELLO && peer_pid.is_some_and(crate::clientmcp::spawned_by_daemon)) {
                 // The AI tools (and anything they run) are children of this daemon: they must not pose as the
                 // desktop app or drive its Bot engine
-                Err(anyhow!("AI 工具启动的进程不能调用 {}", req.method))
+                Err(AppError::forbidden(
+                    "server.toolProcessForbidden",
+                    format!("Processes started by AI tools cannot call {} directly", req.method),
+                )
+                .param("method", req.method.clone())
+                .into())
             } else if req.method == methods::CLIENT_HELLO {
                 let r = hub.clients.hello(conn_id, tx.clone(), local, &req.params);
                 if matches!(r, Ok(true)) {
@@ -441,10 +465,10 @@ where
                     Value::Null
                 })
             } else if req.method == methods::PROXY_SET_HOSTS && !local {
-                Err(anyhow!("只能由本机客户端同步主机"))
+                Err(AppError::forbidden("server.syncHostsLocalOnly", "Only the local client can sync hosts").into())
             } else if req.method == methods::FS_OPEN && !local {
                 // Remote devices can't launch programs on this computer
-                Err(anyhow!("只能在本机打开文件"))
+                Err(AppError::forbidden("server.openFileLocalOnly", "Files can only be opened on the local machine").into())
             } else if req.method == methods::FS_OPEN {
                 let p = &req.params;
                 match p["path"].as_str().map(str::to_string) {
@@ -452,10 +476,14 @@ where
                         let reveal = p["reveal"].as_bool().unwrap_or(false);
                         match tokio::task::spawn_blocking(move || crate::fsapi::open_native(&path, reveal)).await {
                             Ok(res) => res,
-                            Err(e) => Err(anyhow!("执行失败: {e}")),
+                            Err(e) => Err(AppError::i18n("common.executionFailed", format!("Execution failed: {e}"))
+                                .param("cause", e.to_string())
+                                .into()),
                         }
                     }
-                    None => Err(anyhow!("缺少参数 path")),
+                    None => Err(AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: path")
+                        .param("param", "path")
+                        .into()),
                 }
             } else {
                 dispatch(&hub, &subs, &req.method, req.params).await
@@ -564,7 +592,27 @@ fn grants_session_read(method: &str, p: &Value) -> bool {
 }
 
 fn s<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
-    p[k].as_str().ok_or_else(|| anyhow!("缺少参数 {k}"))
+    p[k].as_str().ok_or_else(|| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "common.missingParam",
+            format!("Missing parameter: {k}"),
+        )
+        .param("param", k)
+        .into()
+    })
+}
+
+fn parse_tool(name: &str) -> Result<ToolKind> {
+    ToolKind::parse(name).ok_or_else(|| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "session.unknownTool",
+            format!("Unknown tool: {name}"),
+        )
+        .param("tool", name)
+        .into()
+    })
 }
 
 pub async fn dispatch(
@@ -607,7 +655,7 @@ pub async fn dispatch(
             hub.computer_use(s(&p, "sessionId")?, s(&p, "action")?).await?
         }
         // Handled in serve_conn, which knows the peer and its process id
-        COMPUTER_USE_MCP => anyhow::bail!("桌面代理只接受本机连接"),
+        COMPUTER_USE_MCP => return Err(AppError::forbidden("server.desktopProxyLocalOnly", "Desktop proxy accepts local connections only").into()),
         BROWSER_USE_STATUS => hub.browser_status(p["sessionId"].as_str()),
         SESSION_BROWSER_USE => hub.browser_use(s(&p, "sessionId")?, s(&p, "action")?, &p).await?,
         BROWSER_VIEW_INPUT => {
@@ -696,8 +744,8 @@ pub async fn dispatch(
             tokio::task::spawn_blocking(move || hub2.delete_browser_bookmark(&id)).await??;
             Value::Null
         }
-        BROWSER_USE_MCP => anyhow::bail!("浏览器代理只接受本机连接"),
-        MEMORY_MCP => anyhow::bail!("记忆代理只接受本机连接"),
+        BROWSER_USE_MCP => return Err(AppError::forbidden("server.browserProxyLocalOnly", "Browser proxy accepts local connections only").into()),
+        MEMORY_MCP => return Err(AppError::forbidden("server.memoryProxyLocalOnly", "Memory proxy accepts local connections only").into()),
         MEMORY_LIST => {
             let h = hub.clone();
             let cwd = p["cwd"].as_str().filter(|x| !x.trim().is_empty()).map(std::path::PathBuf::from);
@@ -710,7 +758,9 @@ pub async fn dispatch(
         }
         MEMORY_GET => {
             let h = hub.clone();
-            let scope: MemoryScope = serde_json::from_value(p["scope"].clone()).map_err(|_| anyhow!("scope 无效（应为 global 或 project）"))?;
+            let scope: MemoryScope = serde_json::from_value(p["scope"].clone()).map_err(|_| {
+                AppError::coded(error_codes::INVALID_PARAMS, "memory.invalidScope", "Invalid scope (expected global or project)")
+            })?;
             let pkey = p["projectKey"].as_str().map(str::to_string);
             let cwd = p["cwd"].as_str().filter(|x| !x.trim().is_empty()).map(std::path::PathBuf::from);
             let id = s(&p, "id")?.to_string();
@@ -719,7 +769,9 @@ pub async fn dispatch(
         }
         MEMORY_SAVE => {
             let h = hub.clone();
-            let scope: MemoryScope = serde_json::from_value(p["scope"].clone()).map_err(|_| anyhow!("scope 无效（应为 global 或 project）"))?;
+            let scope: MemoryScope = serde_json::from_value(p["scope"].clone()).map_err(|_| {
+                AppError::coded(error_codes::INVALID_PARAMS, "memory.invalidScope", "Invalid scope (expected global or project)")
+            })?;
             let project_key = p["projectKey"].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string);
             let cwd = p["cwd"].as_str().filter(|x| !x.trim().is_empty()).map(std::path::PathBuf::from);
             let id = s(&p, "id")?.trim().to_string();
@@ -729,10 +781,17 @@ pub async fn dispatch(
             let mode: Option<MemoryMode> = if p["mode"].is_null() {
                 None
             } else {
-                Some(serde_json::from_value(p["mode"].clone()).map_err(|_| anyhow!("mode 无效（应为 on-demand 或 always）"))?)
+                Some(serde_json::from_value(p["mode"].clone()).map_err(|_| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "memory.invalidMode", "Invalid mode (expected on-demand or always)")
+                })?)
             };
             let tags: Option<Vec<String>> = p["tags"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
-            let content = p["content"].as_str().ok_or_else(|| anyhow!("缺少参数 content"))?.to_string();
+            let content = p["content"]
+                .as_str()
+                .ok_or_else(|| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: content").param("param", "content")
+                })?
+                .to_string();
             let out = tokio::task::spawn_blocking(move || {
                 h.memories.store.save(crate::memory::store::SaveInput {
                     scope,
@@ -753,7 +812,9 @@ pub async fn dispatch(
         }
         MEMORY_DELETE => {
             let h = hub.clone();
-            let scope: MemoryScope = serde_json::from_value(p["scope"].clone()).map_err(|_| anyhow!("scope 无效（应为 global 或 project）"))?;
+            let scope: MemoryScope = serde_json::from_value(p["scope"].clone()).map_err(|_| {
+                AppError::coded(error_codes::INVALID_PARAMS, "memory.invalidScope", "Invalid scope (expected global or project)")
+            })?;
             let pkey = p["projectKey"].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string);
             let cwd = p["cwd"].as_str().filter(|x| !x.trim().is_empty()).map(std::path::PathBuf::from);
             let id = s(&p, "id")?.trim().to_string();
@@ -763,10 +824,14 @@ pub async fn dispatch(
         }
         MEMORY_MOVE => {
             let h = hub.clone();
-            let from_scope: MemoryScope = serde_json::from_value(p["fromScope"].clone()).map_err(|_| anyhow!("fromScope 无效"))?;
+            let from_scope: MemoryScope = serde_json::from_value(p["fromScope"].clone()).map_err(|_| {
+                AppError::coded(error_codes::INVALID_PARAMS, "common.invalidParam", "Invalid parameter: fromScope").param("param", "fromScope")
+            })?;
             let from_key = p["fromProjectKey"].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string);
             let id = s(&p, "id")?.trim().to_string();
-            let to_scope: MemoryScope = serde_json::from_value(p["toScope"].clone()).map_err(|_| anyhow!("toScope 无效"))?;
+            let to_scope: MemoryScope = serde_json::from_value(p["toScope"].clone()).map_err(|_| {
+                AppError::coded(error_codes::INVALID_PARAMS, "common.invalidParam", "Invalid parameter: toScope").param("param", "toScope")
+            })?;
             let to_key = p["toProjectKey"].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string);
             let cwd = p["cwd"].as_str().filter(|x| !x.trim().is_empty()).map(std::path::PathBuf::from);
             let new_id = p["newId"].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string);
@@ -799,7 +864,9 @@ pub async fn dispatch(
             let scope_override: Option<MemoryScope> = if p["scope"].is_null() {
                 None
             } else {
-                Some(serde_json::from_value(p["scope"].clone()).map_err(|_| anyhow!("scope 无效"))?)
+                Some(serde_json::from_value(p["scope"].clone()).map_err(|_| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "memory.invalidScope", "Invalid scope (expected global or project)")
+                })?)
             };
             let project_key_override = p["projectKey"].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string);
             let id_override = p["id"].as_str().filter(|x| !x.trim().is_empty()).map(str::to_string);
@@ -808,7 +875,9 @@ pub async fn dispatch(
             let mode_override: Option<MemoryMode> = if p["mode"].is_null() {
                 None
             } else {
-                Some(serde_json::from_value(p["mode"].clone()).map_err(|_| anyhow!("mode 无效"))?)
+                Some(serde_json::from_value(p["mode"].clone()).map_err(|_| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "memory.invalidMode", "Invalid mode (expected on-demand or always)")
+                })?)
             };
             let tags_override: Option<Vec<String>> = p["tags"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
             let content_override = p["content"].as_str().map(str::to_string);
@@ -892,7 +961,7 @@ pub async fn dispatch(
             let h = hub.clone();
             let parent_session_id = s(&p, "parentSessionId")?.trim().to_string();
             let tool = match p["tool"].as_str().map(str::trim).filter(|x| !x.is_empty()) {
-                Some(t) => Some(ToolKind::parse(t).ok_or_else(|| anyhow!("未知工具：{t}"))?),
+                Some(t) => Some(parse_tool(t)?),
                 None => None,
             };
             let str_vec = |k: &str| -> Vec<String> {
@@ -933,7 +1002,9 @@ pub async fn dispatch(
             let items = p["items"]
                 .as_array()
                 .cloned()
-                .ok_or_else(|| anyhow!("缺少参数 items"))?;
+                .ok_or_else(|| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: items").param("param", "items")
+                })?;
             let (imported, skipped) = tokio::task::spawn_blocking(move || -> Result<(usize, usize)> {
                 let mut imported = 0usize;
                 let mut skipped = 0usize;
@@ -1092,7 +1163,7 @@ pub async fn dispatch(
             let images: Vec<crate::hub::IncomingImage> =
                 serde_json::from_value(p["images"].clone()).unwrap_or_default();
             if text.trim().is_empty() && images.is_empty() {
-                return Err(anyhow!("消息不能为空"));
+                return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.messageEmpty", "Message cannot be empty").into());
             }
             let queue = p["queue"].as_bool().unwrap_or(false);
             let origin = p["origin"].as_str().filter(|o| !o.is_empty()).map(|o| o.chars().take(32).collect::<String>());
@@ -1127,7 +1198,8 @@ pub async fn dispatch(
             serde_json::to_value(cmds)?
         }
         SESSION_SET_MODE => {
-            let mode: SessionMode = serde_json::from_value(p["mode"].clone()).map_err(|_| anyhow!("未知模式"))?;
+            let mode: SessionMode = serde_json::from_value(p["mode"].clone())
+                .map_err(|_| AppError::coded(error_codes::INVALID_PARAMS, "session.unknownMode", "Unknown session mode"))?;
             hub.set_mode(s(&p, "sessionId")?, mode).await?;
             Value::Null
         }
@@ -1286,7 +1358,10 @@ pub async fn dispatch(
         }
         SESSION_SET_CLIENT_MCP => {
             let sid = s(&p, "sessionId")?.to_string();
-            let list: Vec<ClientMcp> = serde_json::from_value(p["clientMcp"].clone()).map_err(|e| anyhow!("clientMcp 无效: {e}"))?;
+            let list: Vec<ClientMcp> = serde_json::from_value(p["clientMcp"].clone()).map_err(|e| {
+                AppError::coded(error_codes::INVALID_PARAMS, "clientMcp.invalid", format!("Invalid clientMcp: {e}"))
+                    .param("cause", e.to_string())
+            })?;
             let hub2 = hub.clone();
             let info = tokio::task::spawn_blocking(move || hub2.set_client_mcp(&sid, list)).await??;
             serde_json::to_value(info)?
@@ -1300,13 +1375,18 @@ pub async fn dispatch(
         }
         SESSION_SET_BOT => {
             let sid = s(&p, "sessionId")?.to_string();
-            let bot: Option<BotLink> = serde_json::from_value(p["bot"].clone()).map_err(|e| anyhow!("bot 无效: {e}"))?;
+            let bot: Option<BotLink> = serde_json::from_value(p["bot"].clone()).map_err(|e| {
+                AppError::coded(error_codes::INVALID_PARAMS, "bots.invalidLink", format!("Invalid bot link: {e}"))
+                    .param("cause", e.to_string())
+            })?;
             let hub2 = hub.clone();
             let info = tokio::task::spawn_blocking(move || hub2.set_bot(&sid, bot)).await??;
             serde_json::to_value(info)?
         }
         // Handled in serve_conn, which knows the connection
-        CLIENT_HELLO | CLIENT_MCP_RESULT | CLIENT_MCP_PROXY | CLIENTS_LIST | CLIENT_CALL | CLIENT_RESULT | CLIENT_EVENT => anyhow::bail!("只能在客户端连接上调用"),
+        CLIENT_HELLO | CLIENT_MCP_RESULT | CLIENT_MCP_PROXY | CLIENTS_LIST | CLIENT_CALL | CLIENT_RESULT | CLIENT_EVENT => {
+            return Err(AppError::forbidden("server.clientConnOnly", "Can only be called on a client connection").into());
+        }
         GIT_DISCARD => {
             let cwd = s(&p, "cwd")?.to_string();
             let paths: Vec<String> = serde_json::from_value(p["paths"].clone())?;
@@ -1629,7 +1709,7 @@ pub async fn dispatch(
             Value::Null
         }
         TOOLS_MODELS => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             // The new session page's account, the tool's active one when absent; resolved once, so reading, probing
             // and saving all use the same account even if the active one changes meanwhile
             let account = hub.model_account(tool, p["accountId"].as_str().filter(|s| !s.is_empty()));
@@ -1651,7 +1731,11 @@ pub async fn dispatch(
         }
         TOOLS_MODEL_CONFIG => {
             let model = s(&p, "model")?;
-            if model.is_empty() { return Err(anyhow!("缺少模型")); }
+            if model.is_empty() {
+                return Err(AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: model")
+                    .param("param", "model")
+                    .into());
+            }
             let account_id = p["accountId"].as_str().filter(|s| !s.is_empty());
             serde_json::to_value(hub.model_config_for(model, p["cwd"].as_str().unwrap_or(""), account_id).await?)?
         }
@@ -1661,18 +1745,18 @@ pub async fn dispatch(
             tokio::task::spawn_blocking(move || crate::toolupdate::latest(&hub2, refresh)).await?
         }
         TOOLS_UPDATE => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             crate::toolupdate::start(hub, tool).await?
         }
         TOOLS_QUOTA => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             let account_id = p["accountId"].as_str().filter(|s| !s.is_empty());
             let settings = hub.settings.read().unwrap().clone();
             crate::probe::quota(hub, tool, &settings, account_id, p["refresh"].as_bool().unwrap_or(false)).await?
         }
         TOOLS_QUOTAS => {
             let tool_filter = match p["tool"].as_str().filter(|s| !s.is_empty()) {
-                Some(name) => Some(ToolKind::parse(name).ok_or_else(|| anyhow!("未知工具"))?),
+                Some(name) => Some(parse_tool(name)?),
                 None => None,
             };
             let refresh = p["refresh"].as_bool().unwrap_or(false);
@@ -1681,7 +1765,7 @@ pub async fn dispatch(
         }
         TOOLS_ACCOUNTS_LIST => {
             let tool_filter = match p["tool"].as_str().filter(|s| !s.is_empty()) {
-                Some(name) => Some(ToolKind::parse(name).ok_or_else(|| anyhow!("未知工具"))?),
+                Some(name) => Some(parse_tool(name)?),
                 None => None,
             };
             let check_native = p["checkNative"].as_bool().unwrap_or(true);
@@ -1701,7 +1785,7 @@ pub async fn dispatch(
             json!({ "tools": list, "logins": active_logins })
         }
         TOOLS_ACCOUNTS_CAPTURE => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             let label = p["label"].as_str().map(str::to_string);
             let source = p["source"].as_str().map(str::to_string);
             let hub2 = hub.clone();
@@ -1746,7 +1830,7 @@ pub async fn dispatch(
             serde_json::to_value(view)?
         }
         TOOLS_ACCOUNTS_SAVE => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             let auth_kind = p
                 .get("authKind")
                 .filter(|v| !v.is_null())
@@ -1804,12 +1888,14 @@ pub async fn dispatch(
             serde_json::to_value(view)?
         }
         TOOLS_ACCOUNTS_CONVERT => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             if tool != ToolKind::Codex {
-                return Err(anyhow!("只有 Codex 账号可以转换"));
+                return Err(AppError::unsupported("account.convertCodexOnly", "Only Codex accounts can be converted").into());
             }
             let account_id = s(&p, "accountId")?.to_string();
-            let to = serde_json::from_value::<AccountAuthKind>(p["to"].clone()).map_err(|_| anyhow!("to 必须是 apiKey 或 oauth"))?;
+            let to = serde_json::from_value::<AccountAuthKind>(p["to"].clone()).map_err(|_| {
+                AppError::coded(error_codes::INVALID_PARAMS, "account.invalidConvertTarget", "Parameter 'to' must be apiKey or oauth")
+            })?;
             let hub2 = hub.clone();
             let view = tokio::task::spawn_blocking(move || {
                 let v = hub2.accounts.convert_codex(&account_id, to)?;
@@ -1822,7 +1908,7 @@ pub async fn dispatch(
             serde_json::to_value(view)?
         }
         TOOLS_ACCOUNTS_DELETE => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             let account_id = s(&p, "accountId")?.to_string();
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || {
@@ -1835,7 +1921,7 @@ pub async fn dispatch(
             Value::Null
         }
         TOOLS_ACCOUNTS_ACTIVATE => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             let account_id = s(&p, "accountId")?.to_string();
             let hub2 = hub.clone();
             let outcome = tokio::task::spawn_blocking(move || {
@@ -1851,8 +1937,10 @@ pub async fn dispatch(
             json!({ "account": outcome.account, "hostSwitched": outcome.host_switched })
         }
         TOOLS_ACCOUNTS_REORDER => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
-            let ids: Vec<String> = serde_json::from_value(p["ids"].clone()).map_err(|_| anyhow!("缺少参数 ids"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let ids: Vec<String> = serde_json::from_value(p["ids"].clone()).map_err(|_| {
+                AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: ids").param("param", "ids")
+            })?;
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 hub2.accounts.reorder(tool, &ids)?;
@@ -1863,8 +1951,10 @@ pub async fn dispatch(
             Value::Null
         }
         TOOLS_ACCOUNTS_TEST => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
-            let mut cfg: ApiKeyConfig = serde_json::from_value(p["apiConfig"].clone()).map_err(|_| anyhow!("缺少参数 apiConfig"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let mut cfg: ApiKeyConfig = serde_json::from_value(p["apiConfig"].clone()).map_err(|_| {
+                AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: apiConfig").param("param", "apiConfig")
+            })?;
             if let Some(id) = p["accountId"].as_str() {
                 if let Some(saved) = hub.accounts.get_stored(tool, id).and_then(|a| a.api_config) {
                     if cfg.api_key == "********" {
@@ -1877,13 +1967,23 @@ pub async fn dispatch(
             }
             tokio::task::spawn_blocking(move || match crate::probe::test_api_key(tool, &cfg) {
                 Ok(models) => json!({ "ok": true, "models": models }),
-                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                Err(e) => {
+                    let detail = e.chain().find_map(|c| c.downcast_ref::<AppError>()).and_then(|a| a.detail.clone());
+                    let mut v = json!({ "ok": false, "error": e.to_string() });
+                    if let Some(d) = detail {
+                        v["errorDetail"] = json!(d);
+                    }
+                    v
+                }
             })
             .await?
         }
         TOOLS_ACCOUNTS_SET_POLICY => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
-            let auto_failover = p["autoFailover"].as_bool().ok_or_else(|| anyhow!("缺少参数 autoFailover"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
+            let auto_failover = p["autoFailover"].as_bool().ok_or_else(|| {
+                AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: autoFailover")
+                    .param("param", "autoFailover")
+            })?;
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 hub2.accounts.set_policy(tool, auto_failover)?;
@@ -1894,7 +1994,7 @@ pub async fn dispatch(
             Value::Null
         }
         TOOLS_ACCOUNTS_LOGIN_START => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             let req = crate::account_login::StartLoginRequest {
                 tool,
                 mode: p["mode"].as_str().map(str::to_string),
@@ -1942,13 +2042,13 @@ pub async fn dispatch(
             serde_json::to_value(upd)?
         }
         TOOLS_ACCOUNTS_EXPORT => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             let account_id = s(&p, "accountId")?.to_string();
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || hub2.accounts.export_bundle(tool, &account_id)).await??
         }
         TOOLS_ACCOUNTS_REVEAL => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             let account_id = s(&p, "accountId")?.to_string();
             let hub2 = hub.clone();
             let cfg = tokio::task::spawn_blocking(move || hub2.accounts.reveal_api_config(tool, &account_id)).await??;
@@ -2069,7 +2169,7 @@ pub async fn dispatch(
             }
         }
         HISTORY_READ => {
-            let tool = ToolKind::parse(s(&p, "tool")?).ok_or_else(|| anyhow!("未知工具"))?;
+            let tool = parse_tool(s(&p, "tool")?)?;
             let id = s(&p, "id")?.to_string();
             let limit = p["limit"].as_u64().map(|n| (n as usize).clamp(1, 5000));
             let envelope = p["envelope"].as_bool().unwrap_or(false);
@@ -2319,15 +2419,15 @@ mod tests {
     #[tokio::test]
     async fn desktop_proxy_rejects_remote_peers_and_forwarded_local_connections() {
         for (method, error, peer, marker) in [
-            (methods::COMPUTER_USE_MCP, "桌面代理只接受本机连接", "ssh", ""),
-            (methods::COMPUTER_USE_MCP, "桌面代理只接受本机连接", "relay", ""),
-            (methods::COMPUTER_USE_MCP, "桌面代理只接受本机连接", "local", yi_proto::BRIDGE_REMOTE_MARK),
-            (methods::BROWSER_USE_MCP, "浏览器代理只接受本机连接", "ssh", ""),
-            (methods::BROWSER_USE_MCP, "浏览器代理只接受本机连接", "relay", ""),
-            (methods::BROWSER_USE_MCP, "浏览器代理只接受本机连接", "local", yi_proto::BRIDGE_REMOTE_MARK),
-            (methods::MEMORY_MCP, "记忆代理只接受本机连接", "ssh", ""),
-            (methods::MEMORY_MCP, "记忆代理只接受本机连接", "relay", ""),
-            (methods::MEMORY_MCP, "记忆代理只接受本机连接", "local", yi_proto::BRIDGE_REMOTE_MARK),
+            (methods::COMPUTER_USE_MCP, "Desktop proxy accepts local connections only", "ssh", ""),
+            (methods::COMPUTER_USE_MCP, "Desktop proxy accepts local connections only", "relay", ""),
+            (methods::COMPUTER_USE_MCP, "Desktop proxy accepts local connections only", "local", yi_proto::BRIDGE_REMOTE_MARK),
+            (methods::BROWSER_USE_MCP, "Browser proxy accepts local connections only", "ssh", ""),
+            (methods::BROWSER_USE_MCP, "Browser proxy accepts local connections only", "relay", ""),
+            (methods::BROWSER_USE_MCP, "Browser proxy accepts local connections only", "local", yi_proto::BRIDGE_REMOTE_MARK),
+            (methods::MEMORY_MCP, "Memory proxy accepts local connections only", "ssh", ""),
+            (methods::MEMORY_MCP, "Memory proxy accepts local connections only", "relay", ""),
+            (methods::MEMORY_MCP, "Memory proxy accepts local connections only", "local", yi_proto::BRIDGE_REMOTE_MARK),
         ] {
             let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
             let (mut client, server) = tokio::io::duplex(4096);

@@ -26,5 +26,14 @@
   "modelsRefreshedAdded": "已刷新，新增 {{n}} 个模型",
   "modelsRefreshedNoChange": "已刷新，模型列表没有变化",
   "needsNewerDaemonForModels": "升级这台主机的 yi-agentd 后才能刷新模型",
-  "modelsRefreshedChanged": "已刷新，模型列表有变化"
+  "modelsRefreshedChanged": "已刷新，模型列表有变化",
+  "effortNone": "无",
+  "effortExtraHigh": "很高",
+  "effortMinimal": "最少",
+  "effortLow": "低",
+  "effortMedium": "中",
+  "effortHigh": "高",
+  "effortXhigh": "很高",
+  "effortMax": "最高",
+  "effortUltra": "极限"
 }

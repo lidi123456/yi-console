@@ -7,7 +7,8 @@ import { ContextRefBar } from './ContextRefBar';
 import { parseContextMessage } from '../contextRefs';
 import { parseFindingFollowUp } from '../reviewState';
 import { type ImgCtx } from '../chatImages';
-import { getT, isEn, trErr, useLang } from '../i18n';
+import { getT, trErr, trKey, useLang } from '../i18n';
+import { rpcErrorDetail, rpcErrorKey, rpcErrorMessage, type ErrorDetail } from '../rpcError';
 import { rpc } from '../transport';
 import { TOOL_LABEL, type ConsoleActionEvent, type FileDiff, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
 import { isMobile } from '../util';
@@ -65,6 +66,7 @@ type Item =
       key: string;
       requestId: string;
       title: string;
+      titleDetail?: ErrorDetail | null;
       toolName: string;
       input: unknown;
       options: PermissionOption[];
@@ -178,7 +180,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
           break;
         }
         // A desktop action is the AI tool's own MCP call seen from the gateway: fold it into that tool row
-        // (OpenBot shows them as ordinary tool steps). Match by server and tool name first; otherwise take the
+        // as an ordinary tool step. Match by server and tool name first; otherwise take the
         // latest call of this turn still waiting for its result, since the gateway action runs inside it
         // (CodeBuddy calls MCP tools through a DeferExecuteTool wrapper whose name and input don't say which).
         // Unmatched ones wait in earlyGateways (and render standalone once settled/with screenshots) until a matching tool_call arrives.
@@ -252,6 +254,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
           key,
           requestId: e.requestId,
           title: e.title,
+          titleDetail: e.titleDetail,
           toolName: e.toolName,
           input: e.input,
           options: e.options,
@@ -270,26 +273,64 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
         break;
       }
       case 'error':
-        // yi-agentd's own wording for a failed automatic continue is Chinese; tool errors are shown as they are
-        items.push({ k: 'note', key, text: /^(自动继续失败|子 agent 在等待审批)/.test(e.message) ? trErr(e.message) : e.message, tone: 'err' });
+        items.push({ k: 'note', key, text: trErr(e.message, e.detail), tone: 'err' });
         break;
       case 'system': {
-        // yi-agentd records Claude's task_notification as "后台任务完成：<command>"; draw it as a single line
-        const bg = /^后台任务(完成|失败|已停止|\s*\S+?)：([\s\S]*)$/.exec(e.text.trim());
-        if (bg) {
-          const s = bg[1] === '完成' ? 'done' : bg[1] === '失败' ? 'failed' : bg[1] === '已停止' ? 'stopped' : 'other';
-          // Codex / Antigravity subagents: "后台任务完成：子 agent <name>"
-          const sub = /^子 agent /.test(bg[2]);
+        const d = e.detail;
+        if (
+          d &&
+          (d.key === 'bgTask.completed' ||
+            d.key === 'bgTask.failed' ||
+            d.key === 'bgTask.stopped' ||
+            d.key === 'bgTask.other')
+        ) {
+          const s =
+            d.key === 'bgTask.completed'
+              ? 'done'
+              : d.key === 'bgTask.failed'
+                ? 'failed'
+                : d.key === 'bgTask.stopped'
+                  ? 'stopped'
+                  : 'other';
+          const sub = Boolean(d.params?.subagent);
+          const rawStatus = typeof d.params?.status === 'string' ? d.params.status.trim() : '';
           const label =
-            s === 'done' ? t(sub ? 'subagentTaskDone' : 'backgroundTaskDone')
-            : s === 'failed' ? t(sub ? 'subagentTaskFailed' : 'backgroundTaskFailed')
-            : s === 'stopped' ? t(sub ? 'subagentTaskStopped' : 'backgroundTaskStopped')
-            : t('backgroundTask', { v: bg[1].trim() });
-          const what = (sub ? bg[2].replace(/^子 agent /, '') : bg[2]).replace(/\s+/g, ' ').trim();
+            s === 'done'
+              ? t(sub ? 'subagentTaskDone' : 'backgroundTaskDone')
+              : s === 'failed'
+                ? t(sub ? 'subagentTaskFailed' : 'backgroundTaskFailed')
+                : s === 'stopped'
+                  ? t(sub ? 'subagentTaskStopped' : 'backgroundTaskStopped')
+                  : t('backgroundTask', { v: rawStatus });
+          const rawWhat = typeof d.params?.what === 'string' ? d.params.what : e.text;
+          const what = rawWhat.replace(/\s+/g, ' ').trim();
           items.push({ k: 'bgdone', key, status: s, label, what });
-        } else if (e.text.trim()) {
-          const text = /^已切入独立 Worktree/.test(e.text) ? trErr(e.text) : e.text;
-          items.push({ k: 'note', key, text, tone: 'muted' });
+        } else {
+          // Fallback for events without structured detail (English format)
+          const bg = /^Background task\s+(completed|failed|stopped|\S+?):\s*([\s\S]*)$/.exec(e.text.trim());
+          if (bg) {
+            const s =
+              bg[1] === 'completed'
+                ? 'done'
+                : bg[1] === 'failed'
+                  ? 'failed'
+                  : bg[1] === 'stopped'
+                    ? 'stopped'
+                    : 'other';
+            const sub = /^subagent /.test(bg[2]);
+            const label =
+              s === 'done'
+                ? t(sub ? 'subagentTaskDone' : 'backgroundTaskDone')
+                : s === 'failed'
+                  ? t(sub ? 'subagentTaskFailed' : 'backgroundTaskFailed')
+                  : s === 'stopped'
+                    ? t(sub ? 'subagentTaskStopped' : 'backgroundTaskStopped')
+                    : t('backgroundTask', { v: bg[1].trim() });
+            const what = (sub ? bg[2].replace(/^subagent /, '') : bg[2]).replace(/\s+/g, ' ').trim();
+            items.push({ k: 'bgdone', key, status: s, label, what });
+          } else if (e.text.trim() || d) {
+            items.push({ k: 'note', key, text: trErr(e.text, d), tone: 'muted' });
+          }
         }
         break;
       }
@@ -523,10 +564,22 @@ function SelectTextModal({ text, onClose }: { text: string; onClose: () => void 
 }
 
 function reasonText(r: string) {
-  const map: Record<string, string> = isEn()
-    ? { interrupted: 'Interrupted', cancelled: 'Cancelled', max_tokens: 'Output limit reached', error: 'Error', failed: 'Failed', refusal: 'Refused' }
-    : { interrupted: '已中断', cancelled: '已取消', max_tokens: '达到输出上限', error: '出错', failed: '失败', refusal: '模型拒绝' };
-  return map[r] ?? r;
+  switch (r) {
+    case 'interrupted':
+      return t('stopInterrupted');
+    case 'cancelled':
+      return t('stopCancelled');
+    case 'max_tokens':
+      return t('stopMaxTokens');
+    case 'error':
+      return t('stopError');
+    case 'failed':
+      return t('stopFailed');
+    case 'refusal':
+      return t('stopRefusal');
+    default:
+      return r;
+  }
 }
 
 /** Which host and directory images in replies are loaded from (chatImages.ts) */
@@ -892,7 +945,7 @@ function LimitNote({ it, live, hostId, info }: { it: Extract<Item, { k: 'limit' 
       <Icon name="clock" size={13} />
       <span>
         {limitHead(it.hit ?? it.last, resets)}
-        {tail && (isEn() ? `; ${tail}` : `，${tail}`)}
+        {tail && t('limitTailSep', { tail })}
       </span>
       {canRestore && (
         <button className="btn small" disabled={!connected || busy} onClick={restore}>
@@ -968,12 +1021,8 @@ function CompactNote({ ev, live }: { ev: HubEvent & { kind: 'compact' }; live: b
     const elapsed =
       sec >= 1
         ? sec >= 60
-          ? isEn()
-            ? `${Math.floor(sec / 60)}m ${sec % 60}s`
-            : `${Math.floor(sec / 60)}分${sec % 60}秒`
-          : isEn()
-            ? `${sec}s`
-            : `${sec}秒`
+          ? t('durMinSec', { m: Math.floor(sec / 60), s: sec % 60 })
+          : t('durSec', { s: sec })
         : '';
     return (
       <div className="note note-muted compact-note">
@@ -994,7 +1043,7 @@ function CompactNote({ ev, live }: { ev: HubEvent & { kind: 'compact' }; live: b
   }
   if (ev.phase === 'failed') return <div className="note note-err">{t('contextCompactionFailed')}</div>;
   const how = ev.trigger === 'auto' ? t('auto') : ev.trigger === 'manual' ? t('manual') : '';
-  const parts = [isEn() ? `Context compacted${how ? ` (${how})` : ''}` : `上下文已${how}压缩`];
+  const parts: string[] = [how ? t('contextCompactedHow', { how }) : t('contextCompacted')];
   if (ev.preTokens != null && ev.postTokens != null) parts.push(`${ktok(ev.preTokens)} → ${ktok(ev.postTokens)} tokens`);
   else if (ev.preTokens != null) parts.push(t('tokensBefore', { v: ktok(ev.preTokens) }));
   if (ev.durationMs != null) parts.push(t('s', { v: Math.max(1, Math.round(ev.durationMs / 1000)) }));
@@ -1163,6 +1212,7 @@ export function PermissionCard({
   it: {
     requestId: string;
     title: string;
+    titleDetail?: ErrorDetail | null;
     toolName: string;
     input: unknown;
     options: PermissionOption[];
@@ -1177,6 +1227,7 @@ export function PermissionCard({
     return (
       <QuestionCard
         title={it.title}
+        titleDetail={it.titleDetail}
         questions={it.questions}
         compact={compact}
         resolved={it.resolved ? { optionId: it.resolved, answers: it.answers ?? [] } : undefined}
@@ -1192,24 +1243,28 @@ function PermissionBody({
   onAnswer,
   compact,
 }: {
-  it: { requestId: string; title: string; toolName: string; input: unknown; options: PermissionOption[]; resolved?: string };
+  it: { requestId: string; title: string; titleDetail?: ErrorDetail | null; toolName: string; input: unknown; options: PermissionOption[]; resolved?: string };
   onAnswer?: (requestId: string, optionId: string) => void | Promise<void>;
   compact?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [showInput, setShowInput] = useState(false);
   const [folded, setFolded] = useState(false);
+  const optLabel = (o: PermissionOption) => (o.labelKey ? trKey(o.labelKey, o.label) : o.label);
+  const resolvedOpt = it.resolved ? it.options.find((o) => o.id === it.resolved) : undefined;
   const resolvedLabel = it.resolved
     ? it.resolved === 'cancelled'
       ? t('cancelled')
-      : (it.options.find((o) => o.id === it.resolved)?.label ?? it.resolved)
+      : resolvedOpt
+        ? optLabel(resolvedOpt)
+        : it.resolved
     : null;
   const cmd = (it.input as any)?.command;
   return (
     <div className={`perm-card ${it.resolved ? 'resolved' : ''} ${compact ? 'compact' : ''} ${folded ? 'folded' : ''}`}>
       <div className="perm-head" onClick={!it.resolved && compact ? () => setFolded(!folded) : undefined}>
         <Icon name="shield" size={16} />
-        <span className="perm-title">{it.title}</span>
+        <span className="perm-title">{trErr(it.title, it.titleDetail)}</span>
         {resolvedLabel && <span className="pill">{resolvedLabel}</span>}
         {!it.resolved && compact && (
           <button
@@ -1257,7 +1312,7 @@ function PermissionBody({
                 }
               }}
             >
-              {o.label}
+              {optLabel(o)}
             </button>
           ))}
         </div>
@@ -1272,43 +1327,41 @@ function PermissionBody({
 
 /** UI names for tools (used by the compact style) */
 function toolUiLabel(shown: string): string {
-  const en: Record<string, string> = {
-    Bash: 'Command',
-    PowerShell: 'Command',
-    Read: 'Read file',
-    Write: 'Write file',
-    Update: 'Edit file',
-    Grep: 'Search text',
-    Glob: 'Find files',
-    LS: 'List directory',
-    Search: 'Search',
-    'Web Search': 'Web search',
-    Fetch: 'Open page',
-    Task: 'Subagent',
-    AskUserQuestion: 'Ask user',
-    Delete: 'Delete file',
-    Move: 'Move file',
-    Think: 'Think',
-  };
-  const zh: Record<string, string> = {
-    Bash: '终端命令',
-    PowerShell: '终端命令',
-    Read: '读取文件',
-    Write: '写入文件',
-    Update: '编辑文件',
-    Grep: '搜索内容',
-    Glob: '查找文件',
-    LS: '列出目录',
-    Search: '搜索',
-    'Web Search': '搜索网页',
-    Fetch: '打开网页',
-    Task: '子 Agent',
-    AskUserQuestion: '向你提问',
-    Delete: '删除文件',
-    Move: '移动文件',
-    Think: '思考',
-  };
-  return (isEn() ? en : zh)[shown] ?? shown;
+  switch (shown) {
+    case 'Bash':
+    case 'PowerShell':
+      return t('toolBash');
+    case 'Read':
+      return t('toolRead');
+    case 'Write':
+      return t('toolWrite');
+    case 'Update':
+      return t('toolUpdate');
+    case 'Grep':
+      return t('toolGrep');
+    case 'Glob':
+      return t('toolGlob');
+    case 'LS':
+      return t('toolLS');
+    case 'Search':
+      return t('toolSearch');
+    case 'Web Search':
+      return t('toolWebSearch');
+    case 'Fetch':
+      return t('toolFetch');
+    case 'Task':
+      return t('toolTask');
+    case 'AskUserQuestion':
+      return t('toolAskUserQuestion');
+    case 'Delete':
+      return t('toolDelete');
+    case 'Move':
+      return t('toolMove');
+    case 'Think':
+      return t('toolThink');
+    default:
+      return shown;
+  }
 }
 
 const KIND_ICON: Record<ToolKind, string> = { bash: 'terminal', read: 'file', edit: 'edit', search: 'search', other: 'settings' };
@@ -1670,8 +1723,9 @@ function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string; 
 
 function fmtDur(ms: number) {
   const s = Math.max(0, Math.round(ms / 1000));
-  if (isEn()) return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, '0')}s`;
-  return s < 60 ? `${s}秒` : `${Math.floor(s / 60)}分${String(s % 60).padStart(2, '0')}秒`;
+  return s < 60
+    ? t('durSec', { s })
+    : t('durMinSec', { m: Math.floor(s / 60), s: String(s % 60).padStart(2, '0') });
 }
 
 /** Current time refreshed every second, only enabled when something needs a timer */
@@ -1821,7 +1875,7 @@ function ActGroup({
     if (cur) {
       const v = toolView(cur, cwd);
       const d = v.kind === 'read' || v.kind === 'edit' ? baseName(v.arg) : v.arg;
-      summary = isEn() ? `${v.label}${d ? ` · ${d}` : ''}` : `正在${v.label.replace(/^正在/, '')}${d ? ` · ${d}` : ''}`;
+      summary = d ? t('activeStepWithDetail', { label: v.label, detail: d }) : t('activeStep', { label: v.label });
     } else summary = liveThought != null || items[items.length - 1]?.k === 'thinking' ? t('thinking3') : t('working');
   } else if (!tools.length) summary = t('thought2');
   else if (allSubagentTools)
@@ -1880,18 +1934,28 @@ function groupRuns(items: Item[]): MBlock[] {
   return out;
 }
 
-const PHRASES_ZH = ['正在思考', '琢磨一下', '整理思路', '马上就好', '稍等片刻', '推敲中', '连点成线', '酝酿中'];
-const PHRASES_EN = ['Thinking', 'Working on it', 'Putting it together', 'Almost there', 'One moment', 'Considering', 'Connecting the dots', 'Mulling it over'];
+const WAITING_PHRASE_KEYS = [
+  'waitingPhrase0',
+  'waitingPhrase1',
+  'waitingPhrase2',
+  'waitingPhrase3',
+  'waitingPhrase4',
+  'waitingPhrase5',
+  'waitingPhrase6',
+  'waitingPhrase7',
+] as const;
 
 /** Compact-style waiting indicator: dot animation + rotating short phrases + seconds waited */
 function ModernWaiting({ since, starting }: { since: number; starting?: boolean }) {
-  const phrases = isEn() ? PHRASES_EN : PHRASES_ZH;
   const now = useNow(true);
-  const [i, setI] = useState(() => Math.floor(Math.random() * phrases.length));
+  const [i, setI] = useState(() => Math.floor(Math.random() * WAITING_PHRASE_KEYS.length));
   useEffect(() => {
-    const t = setInterval(() => setI((x) => (x + 1 + Math.floor(Math.random() * (phrases.length - 1))) % phrases.length), 10_000);
-    return () => clearInterval(t);
-  }, [phrases.length]);
+    const timer = setInterval(
+      () => setI((x) => (x + 1 + Math.floor(Math.random() * (WAITING_PHRASE_KEYS.length - 1))) % WAITING_PHRASE_KEYS.length),
+      10_000,
+    );
+    return () => clearInterval(timer);
+  }, []);
   const sec = Math.floor((now - since) / 1000);
   return (
     <div className="m-waiting" role="status">
@@ -1900,8 +1964,12 @@ function ModernWaiting({ since, starting }: { since: number; starting?: boolean 
           <i key={k} style={{ animationDelay: `${[0, 1, 2, 1, 2, 3, 2, 3, 4][k] * 0.14}s` }} />
         ))}
       </span>
-      <span>{starting ? t('startingTool') : phrases[i % phrases.length]}</span>
-      {sec >= 1 && <span className="m-waiting-sec">{sec >= 60 ? (isEn() ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 60)}分${sec % 60}秒`) : isEn() ? `${sec}s` : `${sec}秒`}</span>}
+      <span>{starting ? t('startingTool') : t(WAITING_PHRASE_KEYS[i % WAITING_PHRASE_KEYS.length])}</span>
+      {sec >= 1 && (
+        <span className="m-waiting-sec">
+          {sec >= 60 ? t('durMinSec', { m: Math.floor(sec / 60), s: sec % 60 }) : t('durSec', { s: sec })}
+        </span>
+      )}
       {sec >= 60 && (
         <span className="m-waiting-sec">
           {isMobile()
@@ -2919,10 +2987,12 @@ function ConsoleActionCard({ ev, hostId }: { ev: ConsoleActionEvent; hostId?: st
   const [busy, setBusy] = useState(false);
   const [localStatus, setLocalStatus] = useState<string | null>(null);
   const [localResult, setLocalResult] = useState<string | null>(null);
+  const [localResultDetail, setLocalResultDetail] = useState<ErrorDetail | null>(null);
   const [showArgs, setShowArgs] = useState(false);
 
   const status = ev.status !== 'pending' ? ev.status : (localStatus ?? ev.status);
   const resultSummary = ev.resultSummary ?? localResult;
+  const resultDetail = ev.resultDetail ?? localResultDetail;
   const isPending = status === 'pending';
   const fq = `${ev.domain}.${ev.action}`;
   const hasArgs = ev.args != null && typeof ev.args === 'object' && Object.keys(ev.args as Record<string, unknown>).length > 0;
@@ -2942,18 +3012,20 @@ function ConsoleActionCard({ ev, hostId }: { ev: ConsoleActionEvent; hostId?: st
     if (!hostId) return;
     setBusy(true);
     try {
-      const res = await rpc<{ status?: string; resultSummary?: string }>(hostId, 'console.resolveConfirm', {
+      const res = await rpc<{ status?: string; resultSummary?: string; resultDetail?: ErrorDetail | null }>(hostId, 'console.resolveConfirm', {
         confirmId: ev.confirmId,
         approve,
       });
       setLocalStatus(res?.status ?? (approve ? 'approved' : 'rejected'));
       if (res?.resultSummary) setLocalResult(res.resultSummary);
+      if (res?.resultDetail) setLocalResultDetail(res.resultDetail);
       toast(approve ? t('consoleActionApprovedToast') : t('consoleActionRejectedToast'));
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      if (/确认请求不存在或已处理/.test(msg)) {
+      const msg = rpcErrorMessage(e);
+      if (rpcErrorKey(e) === 'console.confirmNotFound' || /confirmation request does not exist|already been handled/i.test(msg)) {
         setLocalStatus('rejected');
         setLocalResult(msg);
+        setLocalResultDetail(rpcErrorDetail(e) ?? null);
       }
       errorToast(e);
     } finally {
@@ -2970,7 +3042,7 @@ function ConsoleActionCard({ ev, hostId }: { ev: ConsoleActionEvent; hostId?: st
         <span className={badge.cls}>{badge.text}</span>
       </div>
       {ev.summary && <div className="small">{ev.summary}</div>}
-      {resultSummary && <div className="muted small">{trErr(resultSummary)}</div>}
+      {(resultSummary || resultDetail) && <div className="muted small">{trErr(resultSummary ?? '', resultDetail)}</div>}
       {hasArgs && showArgs && (
         <pre className="mono small" style={{ margin: '2px 0', overflowX: 'auto', maxHeight: 200 }}>
           {JSON.stringify(ev.args, null, 2)}

@@ -26,7 +26,7 @@ fn candidates() -> Vec<PathBuf> {
         for base in [env("LOCALAPPDATA"), env("ProgramFiles"), env("ProgramFiles(x86)")].into_iter().flatten() {
             out.push(base.join(r"Google\Chrome\Application\chrome.exe"));
         }
-        // agent-browser stops at Chrome; Windows ships Edge, so it is the fallback here
+        // Fall back to Microsoft Edge on Windows when Chrome is not installed
         for base in [env("ProgramFiles(x86)"), env("ProgramFiles"), env("LOCALAPPDATA")].into_iter().flatten() {
             out.push(base.join(r"Microsoft\Edge\Application\msedge.exe"));
         }
@@ -133,7 +133,7 @@ pub fn has_display() -> bool {
     true
 }
 
-/// Linux without a display: start an Xvfb only this browser uses (agent-browser does the same). Returns the server
+/// Linux without a display: start a private Xvfb server dedicated to this browser. Returns the server
 /// and its DISPLAY, or None when there is a display already
 pub async fn private_display(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -> Result<Option<(Child, String)>> {
     if has_display() {
@@ -142,7 +142,7 @@ pub async fn private_display(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let exe = std::env::split_paths(&path).map(|d| d.join("Xvfb")).find(|p| p.is_file()).ok_or_else(|| anyhow!("这台主机没有图形桌面，也没有安装 Xvfb，不能用有窗口模式打开浏览器"))?;
+        let exe = std::env::split_paths(&path).map(|d| d.join("Xvfb")).find(|p| p.is_file()).ok_or_else(|| anyhow!("No graphical display or Xvfb found on this host; cannot open browser in headed mode"))?;
         let mut cmd = Command::new(exe);
         // -displayfd: the server picks a free display number and writes it to stdout
         cmd.args(["-displayfd", "1", "-screen", "0", &format!("{}x{}x24", o.viewport.0, o.viewport.1), "-nolisten", "tcp"])
@@ -151,15 +151,15 @@ pub async fn private_display(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) 
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
         prepare(&mut cmd);
-        let mut child = cmd.spawn().map_err(|e| anyhow!("无法启动 Xvfb：{e}"))?;
-        let out = child.stdout.take().ok_or_else(|| anyhow!("Xvfb 没有输出"))?;
+        let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to start Xvfb: {e}"))?;
+        let out = child.stdout.take().ok_or_else(|| anyhow!("Xvfb produced no output"))?;
         use tokio::io::AsyncBufReadExt;
         let mut lines = tokio::io::BufReader::new(out).lines();
-        let n = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.map_err(|_| anyhow!("Xvfb 启动超时"))??;
+        let n = tokio::time::timeout(Duration::from_secs(10), lines.next_line()).await.map_err(|_| anyhow!("Timed out waiting for Xvfb to start"))??;
         let n = n.unwrap_or_default().trim().to_string();
         if n.is_empty() || !n.chars().all(|c| c.is_ascii_digit()) {
             let _ = child.kill().await;
-            bail!("Xvfb 没有给出显示编号");
+            bail!("Xvfb did not report a display number");
         }
         Ok(Some((child, format!(":{n}"))))
     }
@@ -177,7 +177,7 @@ pub fn build_args(o: &LaunchOptions) -> Vec<String> {
         "--no-default-browser-check",
         "--disable-background-networking",
         "--disable-backgrounding-occluded-windows",
-        // Background tabs keep full-speed timers: the AI comes back to a tab it opened earlier (agent-browser 3f6600a)
+        // Keep full-speed timers in background tabs when the AI returns to an earlier tab
         "--disable-renderer-backgrounding",
         "--disable-background-timer-throttling",
         // No "Restore pages?" bubble over the page after a crash of a kept profile
@@ -204,7 +204,7 @@ pub fn build_args(o: &LaunchOptions) -> Vec<String> {
         a.push("--enable-unsafe-swiftshader".into());
         if o.hi_dpi {
             // Render at 2x so the live view stays sharp on high-DPI screens; layout is unchanged (CSS pixels),
-            // and the AI's screenshots are scaled back to CSS size (agent-browser leaves this to `--args`)
+            // and AI screenshots are scaled back to CSS pixel size
             a.push(format!("--force-device-scale-factor={HI_DPI_SCALE}"));
         }
     }
@@ -282,7 +282,7 @@ pub async fn spawn(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console for the browser process
     prepare(&mut cmd);
-    let mut child = cmd.spawn().map_err(|e| anyhow!("无法启动浏览器 {}：{e}", o.executable.display()))?;
+    let mut child = cmd.spawn().map_err(|e| anyhow!("Failed to start browser {}: {e}", o.executable.display()))?;
     // Chrome logs to stderr all the time: drain it so the pipe never fills, keeping the last lines for errors
     let tail = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<String>::new()));
     if let Some(e) = child.stderr.take() {
@@ -310,14 +310,14 @@ pub async fn spawn(o: &LaunchOptions, prepare: &(dyn Fn(&mut Command) + Sync)) -
             tokio::time::sleep(Duration::from_millis(200)).await;
             let err = tail.lock().unwrap().iter().cloned().collect::<Vec<_>>().join("\n");
             if err.contains("ProcessSingleton") || err.contains("profile appears to be in use") {
-                bail!("浏览器资料目录正被另一个浏览器进程使用");
+                bail!("Browser profile directory is in use by another browser process");
             }
-            bail!("浏览器启动后退出了（{status}）{}", if err.is_empty() { String::new() } else { format!("：{err}") });
+            bail!("Browser exited right after launch ({status}){}", if err.is_empty() { String::new() } else { format!(": {err}") });
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = child.kill().await;
-    bail!("浏览器启动超时，没有写出调试端口")
+    bail!("Timed out waiting for browser to write DevToolsActivePort")
 }
 
 /// `DevToolsActivePort`: the port on the first line, the browser target path on the second

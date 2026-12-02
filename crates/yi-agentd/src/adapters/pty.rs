@@ -182,7 +182,10 @@ pub fn start(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<Adapt
         pixel_height: 0,
     }) {
         Ok(p) => p,
-        Err(e) => return em.exited(Some(format!("创建 PTY 失败: {e}"))),
+        Err(e) => return em.exited_coded(
+            yi_proto::ErrorDetail::new("process.ptyCreateFailed").param("cause", e.to_string()),
+            format!("Failed to create PTY: {e}"),
+        ),
     };
 
     let args = interactive_args(&spec);
@@ -233,17 +236,28 @@ pub fn start(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<Adapt
 
     let mut child = match pair.slave.spawn_command(cmd) {
         Ok(c) => c,
-        Err(e) => return em.exited(Some(format!("启动 {} 失败: {e}", program.display()))),
+        Err(e) => return em.exited_coded(
+            yi_proto::ErrorDetail::new("process.spawnFailed")
+                .param("program", program.display().to_string())
+                .param("cause", e.to_string()),
+            format!("Failed to start {}: {e}", program.display()),
+        ),
     };
     drop(pair.slave);
     let master = pair.master;
     let mut reader = match master.try_clone_reader() {
         Ok(r) => r,
-        Err(e) => return em.exited(Some(format!("PTY 读取失败: {e}"))),
+        Err(e) => return em.exited_coded(
+            yi_proto::ErrorDetail::new("process.ptyReadFailed").param("cause", e.to_string()),
+            format!("PTY read failed: {e}"),
+        ),
     };
     let mut writer = match master.take_writer() {
         Ok(w) => w,
-        Err(e) => return em.exited(Some(format!("PTY 写入失败: {e}"))),
+        Err(e) => return em.exited_coded(
+            yi_proto::ErrorDetail::new("process.ptyWriteFailed").param("cause", e.to_string()),
+            format!("PTY write failed: {e}"),
+        ),
     };
     let mut killer = child.clone_killer();
     em.status(SessionStatus::Running, None);
@@ -322,8 +336,8 @@ pub fn start(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<Adapt
         sampling.store(false, Ordering::Relaxed);
         let msg = match status {
             Ok(s) if s.success() => None,
-            Ok(s) => Some(format!("进程退出，退出码 {}", s.exit_code())),
-            Err(e) => Some(format!("等待进程失败: {e}")),
+            Ok(s) => Some(format!("Process exited with code {}", s.exit_code())),
+            Err(e) => Some(format!("Failed to wait for process: {e}")),
         };
         // Give the reader thread a moment to push out the last output
         std::thread::sleep(std::time::Duration::from_millis(200));

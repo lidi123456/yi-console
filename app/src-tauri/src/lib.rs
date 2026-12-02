@@ -19,7 +19,12 @@ mod webtab {
     pub struct Bounds {}
     #[derive(serde::Serialize, serde::Deserialize)]
     pub struct NativeCookie {}
-    const NO: &str = "这个平台不支持原生网页标签";
+    fn unsupported() -> crate::HubCallError {
+        crate::HubCallError::coded(
+            "webtab.unsupportedPlatform",
+            "Native web tabs are not supported on this platform",
+        )
+    }
     #[tauri::command]
     pub async fn webtab_open(
         label: String,
@@ -28,100 +33,100 @@ mod webtab {
         profile_id: Option<String>,
         nav_seq: Option<u64>,
         cookies: Option<Vec<NativeCookie>>,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, crate::HubCallError> {
         let _ = (label, url, bounds, profile_id, nav_seq, cookies);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_bounds(label: String, bounds: Bounds, visible: bool, holes: Option<Vec<Bounds>>) -> Result<(), String> {
+    pub async fn webtab_bounds(label: String, bounds: Bounds, visible: bool, holes: Option<Vec<Bounds>>) -> Result<(), crate::HubCallError> {
         let _ = (label, bounds, visible, holes);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_nav(label: String, action: String, url: Option<String>, nav_seq: Option<u64>) -> Result<(), String> {
+    pub async fn webtab_nav(label: String, action: String, url: Option<String>, nav_seq: Option<u64>) -> Result<(), crate::HubCallError> {
         let _ = (label, action, url, nav_seq);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_close(label: String) -> Result<(), String> {
+    pub async fn webtab_close(label: String) -> Result<(), crate::HubCallError> {
         let _ = label;
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
     pub async fn webtab_reset() {}
     #[tauri::command]
-    pub async fn webtab_capture(label: String) -> Result<String, String> {
+    pub async fn webtab_capture(label: String) -> Result<String, crate::HubCallError> {
         let _ = label;
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_cookies_list(label: String, url: Option<String>, all: bool) -> Result<Vec<NativeCookie>, String> {
+    pub async fn webtab_cookies_list(label: String, url: Option<String>, all: bool) -> Result<Vec<NativeCookie>, crate::HubCallError> {
         let _ = (label, url, all);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_cookies_set(label: String, cookie: NativeCookie, url: Option<String>) -> Result<(), String> {
+    pub async fn webtab_cookies_set(label: String, cookie: NativeCookie, url: Option<String>) -> Result<(), crate::HubCallError> {
         let _ = (label, cookie, url);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_cookies_import(label: String, cookies: Vec<NativeCookie>) -> Result<serde_json::Value, String> {
+    pub async fn webtab_cookies_import(label: String, cookies: Vec<NativeCookie>) -> Result<serde_json::Value, crate::HubCallError> {
         let _ = (label, cookies);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_cookies_delete(label: String, name: String, domain: String, path: String) -> Result<(), String> {
+    pub async fn webtab_cookies_delete(label: String, name: String, domain: String, path: String) -> Result<(), crate::HubCallError> {
         let _ = (label, name, domain, path);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_clear_data(label: String, scope: String) -> Result<(), String> {
+    pub async fn webtab_clear_data(label: String, scope: String) -> Result<(), crate::HubCallError> {
         let _ = (label, scope);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_clear_profile_data(profile_id: String, scope: String) -> Result<(), String> {
+    pub async fn webtab_clear_profile_data(profile_id: String, scope: String) -> Result<(), crate::HubCallError> {
         let _ = (profile_id, scope);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_open_devtools(label: String) -> Result<(), String> {
+    pub async fn webtab_open_devtools(label: String) -> Result<(), crate::HubCallError> {
         let _ = label;
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_set_zoom(label: String, zoom: f64) -> Result<(), String> {
+    pub async fn webtab_set_zoom(label: String, zoom: f64) -> Result<(), crate::HubCallError> {
         let _ = (label, zoom);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_downloads_dir() -> Result<String, String> {
-        Err(NO.into())
+    pub async fn webtab_downloads_dir() -> Result<String, crate::HubCallError> {
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_open_path(path: String, reveal: bool) -> Result<(), String> {
+    pub async fn webtab_open_path(path: String, reveal: bool) -> Result<(), crate::HubCallError> {
         let _ = (path, reveal);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_cancel_download(label: String, download_id: String) -> Result<(), String> {
+    pub async fn webtab_cancel_download(label: String, download_id: String) -> Result<(), crate::HubCallError> {
         let _ = (label, download_id);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_profile_size(profile_id: String) -> Result<u64, String> {
+    pub async fn webtab_profile_size(profile_id: String) -> Result<u64, crate::HubCallError> {
         let _ = profile_id;
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_profile_clone(src_id: String, dst_id: String) -> Result<(), String> {
+    pub async fn webtab_profile_clone(src_id: String, dst_id: String) -> Result<(), crate::HubCallError> {
         let _ = (src_id, dst_id);
-        Err(NO.into())
+        Err(unsupported())
     }
     #[tauri::command]
-    pub async fn webtab_profile_delete(profile_id: String) -> Result<(), String> {
+    pub async fn webtab_profile_delete(profile_id: String) -> Result<(), crate::HubCallError> {
         let _ = profile_id;
-        Err(NO.into())
+        Err(unsupported())
     }
 }
 
@@ -129,12 +134,12 @@ mod webtab {
 #[cfg(mobile)]
 mod updater {
     #[tauri::command]
-    pub async fn update_check() -> Result<serde_json::Value, String> {
-        Err("手机上不支持".into())
+    pub async fn update_check() -> Result<serde_json::Value, crate::HubCallError> {
+        Err(crate::HubCallError::coded("updater.mobileUnsupported", "Not supported on mobile"))
     }
     #[tauri::command]
-    pub async fn update_install() -> Result<(), String> {
-        Err("手机上不支持".into())
+    pub async fn update_install() -> Result<(), crate::HubCallError> {
+        Err(crate::HubCallError::coded("updater.mobileUnsupported", "Not supported on mobile"))
     }
 }
 
@@ -162,6 +167,7 @@ impl HubBackend {
         res.map_err(|e| HubCallError {
             message: format!("{e:#}"),
             code: yi_client::error_code(&e),
+            detail: yi_client::error_detail(&e),
         })
     }
 
@@ -177,11 +183,44 @@ impl HubBackend {
 
 struct Hub(HubBackend);
 
-#[derive(serde::Serialize)]
-struct HubCallError {
-    message: String,
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HubCallError {
+    pub(crate) message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<i32>,
+    pub(crate) code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) detail: Option<yi_client::ErrorDetail>,
+}
+
+impl HubCallError {
+    #[allow(dead_code)]
+    pub(crate) fn coded(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+            detail: Some(yi_client::ErrorDetail::new(key)),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn with_detail(detail: yi_client::ErrorDetail, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+            detail: Some(detail),
+        }
+    }
+}
+
+impl From<String> for HubCallError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            code: None,
+            detail: None,
+        }
+    }
 }
 
 #[tauri::command]
@@ -192,19 +231,27 @@ async fn hub_call(hub: State<'_, Hub>, cmd: String, args: Value) -> Result<Value
 
 /// Show the system "Save as" dialog and write the base64 content to the chosen location; returns false if the user cancels
 #[tauri::command]
-async fn save_file(app: tauri::AppHandle, name: String, data: String) -> Result<bool, String> {
+async fn save_file(app: tauri::AppHandle, name: String, data: String) -> Result<bool, HubCallError> {
     #[cfg(desktop)]
     {
         use base64::Engine;
         use tauri_plugin_dialog::DialogExt;
         let bytes = tauri::async_runtime::spawn_blocking(move || {
-            base64::engine::general_purpose::STANDARD
-                .decode(data)
-                .map_err(|e| format!("数据有误: {e}"))
+            base64::engine::general_purpose::STANDARD.decode(data).map_err(|e| {
+                HubCallError::with_detail(
+                    yi_client::ErrorDetail::new("common.invalidData").param("cause", e.to_string()),
+                    format!("Invalid data: {e}"),
+                )
+            })
         })
         .await
-        .map_err(|e| format!("保存失败: {e}"))??;
-        let saved = tauri::async_runtime::spawn_blocking(move || -> Result<bool, String> {
+        .map_err(|e| {
+            HubCallError::with_detail(
+                yi_client::ErrorDetail::new("common.saveFailed").param("cause", e.to_string()),
+                format!("Failed to save: {e}"),
+            )
+        })??;
+        let saved = tauri::async_runtime::spawn_blocking(move || -> Result<bool, HubCallError> {
             let mut dlg = app.dialog().file().set_file_name(&name);
             if let Some(ext) = std::path::Path::new(&name).extension().and_then(|e| e.to_str()) {
                 dlg = dlg.add_filter(ext.to_uppercase(), &[ext]);
@@ -212,18 +259,31 @@ async fn save_file(app: tauri::AppHandle, name: String, data: String) -> Result<
             let Some(path) = dlg.blocking_save_file() else {
                 return Ok(false);
             };
-            let path = path.into_path().map_err(|e| format!("{e}"))?;
-            std::fs::write(&path, bytes).map_err(|e| format!("保存失败: {e}"))?;
+            let path = path.into_path().map_err(|e| HubCallError::from(format!("{e}")))?;
+            std::fs::write(&path, bytes).map_err(|e| {
+                HubCallError::with_detail(
+                    yi_client::ErrorDetail::new("common.saveFailed").param("cause", e.to_string()),
+                    format!("Failed to save: {e}"),
+                )
+            })?;
             Ok(true)
         })
         .await
-        .map_err(|e| format!("保存失败: {e}"))??;
+        .map_err(|e| {
+            HubCallError::with_detail(
+                yi_client::ErrorDetail::new("common.saveFailed").param("cause", e.to_string()),
+                format!("Failed to save: {e}"),
+            )
+        })??;
         Ok(saved)
     }
     #[cfg(mobile)]
     {
         let _ = (app, name, data);
-        Err("手机上暂不支持另存为".into())
+        Err(HubCallError::coded(
+            "common.saveAsMobileUnsupported",
+            "Save As is not yet supported on mobile",
+        ))
     }
 }
 
@@ -356,7 +416,7 @@ pub fn run() {
                         yi_bots::start(&h, &data_dir, &yi_client::api::device_name(), bundled.as_deref())
                     });
                     if let Err(e) = bots {
-                        eprintln!("Bots 启动失败: {e:#}");
+                        eprintln!("failed to start Bots: {e:#}");
                     }
                 }
                 #[cfg(mobile)]
@@ -397,7 +457,7 @@ pub fn run() {
     {
         let suspended_at: Arc<std::sync::Mutex<Option<std::time::Instant>>> = Default::default();
         let suspend_timer: Arc<std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>> = Default::default();
-        let app = builder.build(tauri::generate_context!()).expect("启动 Yi Console 失败");
+        let app = builder.build(tauri::generate_context!()).expect("failed to start Yi Console");
         app.run(move |_handle, event| {
             let Some(hub) = ios_hub.lock().unwrap().clone() else { return };
             match event {
@@ -446,5 +506,5 @@ pub fn run() {
     #[cfg(not(target_os = "ios"))]
     builder
         .run(tauri::generate_context!())
-        .expect("启动 Yi Console 失败");
+        .expect("failed to start Yi Console");
 }

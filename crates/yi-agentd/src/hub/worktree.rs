@@ -34,21 +34,21 @@ impl Hub {
         let rt = self.get(id)?;
         let cwd = rt.info.lock().unwrap().cwd.clone();
         if crate::gitops::repo_root(&crate::paths::expand(&cwd)).is_none() {
-            bail!("当前目录不是 Git 仓库");
+            return Err(AppError::i18n("git.notRepo", "Not a Git repository").into());
         }
         let should_defer = {
             let _delivery = rt.delivery_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             if rt.clearing.load(Ordering::Acquire) {
-                bail!("会话正在清空，请稍候");
+                return Err(AppError::busy("session.clearing", "Session is clearing, please wait").into());
             }
             if rt.transitioning.load(Ordering::Acquire) {
-                bail!("会话正在切换模式，请稍候");
+                return Err(AppError::busy("session.switchingMode", "Session is switching mode, please wait").into());
             }
             if rt.worktree_busy.load(Ordering::Acquire) {
-                bail!("Worktree 切换进行中，请稍候");
+                return Err(AppError::busy("worktree.inProgress", "Worktree switch in progress, please wait").into());
             }
             let cur = rt.info.lock().unwrap().clone();
             if cur.parent_id.is_some()
@@ -58,10 +58,19 @@ impl Hub {
                 || !cur.tool.has_process()
                 || cur.tool == ToolKind::Shell
             {
-                bail!("只有顶层 AI 对话会话支持切入独立 Worktree");
+                return Err(AppError::unsupported(
+                    "worktree.topLevelChatOnly",
+                    "Only top-level AI chat sessions can enter an isolated worktree",
+                )
+                .into());
             }
             if cur.worktree.is_some() {
-                bail!("当前会话已在独立 Worktree 中");
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "worktree.alreadyInWorktree",
+                    "Session is already in an isolated worktree",
+                )
+                .into());
             }
             let busy = matches!(cur.status, SessionStatus::Running | SessionStatus::WaitingPermission)
                 || !cur.background_tasks.is_empty()
@@ -97,13 +106,13 @@ impl Hub {
         let (cur, wt_root, folder_name, auto_slug, wt_prefix, wt_temp, auto_rename_seed, mut busy_guard) = {
             let _delivery = rt.delivery_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             if rt.clearing.load(Ordering::Acquire) {
-                bail!("会话正在清空，请稍候");
+                return Err(AppError::busy("session.clearing", "Session is clearing, please wait").into());
             }
             if rt.transitioning.load(Ordering::Acquire) {
-                bail!("会话正在切换模式，请稍候");
+                return Err(AppError::busy("session.switchingMode", "Session is switching mode, please wait").into());
             }
             if rt
                 .worktree_busy
@@ -115,21 +124,34 @@ impl Hub {
                 )
                 .is_err()
             {
-                bail!("Worktree 切换进行中，请稍候");
+                return Err(AppError::busy("worktree.inProgress", "Worktree switch in progress, please wait").into());
             }
             let busy_guard = Some(FlagGuard(&rt.worktree_busy));
             let cur = rt.info.lock().unwrap().clone();
             if cur.parent_id.is_some() || cur.side_chat || cur.review.is_some() || cur.mode != SessionMode::Structured || !cur.tool.has_process() || cur.tool == ToolKind::Shell {
-                bail!("只有顶层 AI 对话会话支持切入独立 Worktree");
+                return Err(AppError::unsupported(
+                    "worktree.topLevelChatOnly",
+                    "Only top-level AI chat sessions can enter an isolated worktree",
+                )
+                .into());
             }
             if cur.worktree.is_some() {
-                bail!("当前会话已在独立 Worktree 中");
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "worktree.alreadyInWorktree",
+                    "Session is already in an isolated worktree",
+                )
+                .into());
             }
             if matches!(cur.status, SessionStatus::Running | SessionStatus::WaitingPermission)
                 || !cur.background_tasks.is_empty()
                 || rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
             {
-                bail!("会话正在回复中，请等当前轮次结束后再切入 Worktree");
+                return Err(AppError::busy(
+                    "worktree.waitTurnEnd",
+                    "Session is still replying; wait for the current turn to finish before entering a worktree",
+                )
+                .into());
             }
 
             let settings = self.settings.read().unwrap().clone();
@@ -193,14 +215,14 @@ impl Hub {
             if rt.deleted.load(Ordering::Acquire) {
                 crate::gitops::worktree_remove_best_effort(&wt_root, &wt_path, true, true);
                 drop(busy_guard.take());
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             let retired = self.retire_idle_process(id, &rt, cur.mode);
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
                 crate::gitops::worktree_remove_best_effort(&wt_root, &wt_path, true, true);
                 drop(busy_guard.take());
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             let (prev_info, updated) = {
                 let mut i = rt.info.lock().unwrap();
@@ -255,9 +277,12 @@ impl Hub {
         self.emit(
             id,
             0,
-            EventBody::System {
-                text: format!("已切入独立 Worktree：{}（基于 {}）", wt_meta.branch, base_label),
-            },
+            EventBody::system_coded(
+                ErrorDetail::new("worktree.entered")
+                    .param("branch", wt_meta.branch.clone())
+                    .param("base", base_label.clone()),
+                format!("Moved into isolated worktree: {} (based on {})", wt_meta.branch, base_label),
+            ),
         );
         if wt_meta.temporary_branch {
             let settings = self.settings.read().unwrap().clone();
@@ -285,7 +310,7 @@ impl Hub {
         let rt = self.get(id)?;
         let cur = rt.info.lock().unwrap().clone();
         if cur.worktree.is_none() {
-            bail!("当前会话没有绑定独立 Worktree");
+            return Err(AppError::i18n("worktree.notBound", "Session is not bound to an isolated worktree").into());
         }
         self.bump_worktree_sync_gen();
         let res = crate::gitops::rename_branch(&cur.cwd, None, new_branch, false)?;
@@ -310,9 +335,12 @@ impl Hub {
             self.emit(
                 id,
                 0,
-                EventBody::System {
-                    text: format!("Worktree 分支已重命名：{old_branch} → {final_branch}"),
-                },
+                EventBody::system_coded(
+                    ErrorDetail::new("worktree.branchRenamed")
+                        .param("from", old_branch)
+                        .param("to", final_branch),
+                    format!("Worktree branch renamed: {old_branch} -> {final_branch}"),
+                ),
             );
         }
         self.info(id)
@@ -326,7 +354,7 @@ impl Hub {
     ) -> Result<Value> {
         let rt = self.get(id)?;
         if rt.deleted.load(Ordering::Acquire) {
-            bail!("会话已删除");
+            return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
         }
         let cur = rt.info.lock().unwrap().clone();
         let clean_title = opts
@@ -340,15 +368,22 @@ impl Hub {
         let clean_branch = opts.exact_branch.map(str::trim).filter(|s| !s.is_empty());
         let clean_expected_branch = opts.expected_branch.map(str::trim).filter(|s| !s.is_empty());
         if clean_title.is_none() && clean_slug_raw.is_none() && clean_branch.is_none() {
-            bail!("请至少提供 title、branchSlug 或 branch 之一");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "worktree.renameMissingArgs",
+                "Provide at least one of title, branchSlug, or branch",
+            )
+            .into());
         }
         let parsed_slug = if clean_branch.is_none() {
             match clean_slug_raw {
-                Some(raw) => Some(
-                    crate::gitops::parse_generated_branch_slug(raw).ok_or_else(|| {
-                        anyhow!("branchSlug 无效：请提供 2 到 5 个英文小写单词（kebab-case，不含前缀）")
-                    })?,
-                ),
+                Some(raw) => Some(crate::gitops::parse_generated_branch_slug(raw).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "worktree.invalidBranchSlug",
+                        "Invalid branchSlug: provide 2 to 5 lowercase English words (kebab-case, without prefix)",
+                    )
+                })?),
                 None => None,
             }
         } else {
@@ -366,51 +401,85 @@ impl Hub {
         let mut renamed_branch: Option<(String, String, bool)> = None;
 
         if want_branch {
-            let (skip_reason, hard_error_if_no_title) = if cur.review.is_some() || cur.side_chat {
-                (Some("侧聊与审阅会话不允许修改 Git 分支".to_string()), true)
+            let (skip_err, hard_error_if_no_title): (Option<AppError>, bool) = if cur.review.is_some() || cur.side_chat {
+                (
+                    Some(AppError::forbidden(
+                        "worktree.sideChatNoRenameBranch",
+                        "Side chat and review sessions cannot modify Git branches",
+                    )),
+                    true,
+                )
             } else if cur.worktree.is_none() {
                 (
-                    Some("当前会话运行在主目录而非独立 Worktree 中，未修改 Git 分支".to_string()),
+                    Some(AppError::i18n(
+                        "worktree.mainDirNoRenameBranch",
+                        "Session is running in the main directory rather than an isolated worktree; Git branch was not modified",
+                    )),
                     true,
                 )
             } else if let Some(wt) = cur.worktree.as_ref() {
                 if wt.attached {
                     (
-                        Some("当前会话挂载的是外部已有 Worktree，不会自动重命名其分支".to_string()),
+                        Some(AppError::unsupported(
+                            "worktree.attachedNoAutoRename",
+                            "Session is attached to an existing external worktree; its branch will not be auto-renamed",
+                        )),
                         true,
                     )
                 } else if opts.only_if_temporary && !wt.temporary_branch {
                     (
-                        Some("当前 Worktree 分支已完成命名或非临时分支，跳过自动重命名".to_string()),
+                        Some(AppError::i18n(
+                            "worktree.alreadyNamed",
+                            "Current worktree branch is already named or not temporary; skipped auto-rename",
+                        )),
                         false,
                     )
                 } else if let Some(exp) = clean_expected_branch.filter(|e| *e != wt.branch.as_str()) {
                     (
-                        Some(format!(
-                            "当前 Worktree 分支已变更为 {}（不再是预期的 {exp}），跳过重命名",
-                            wt.branch
-                        )),
+                        Some(
+                            AppError::coded(
+                                error_codes::CONFLICT,
+                                "worktree.branchMismatchExpected",
+                                format!("Current worktree branch changed to {} (expected {exp}); skipped rename", wt.branch),
+                            )
+                            .param("actual", wt.branch.clone())
+                            .param("expected", exp),
+                        ),
                         false,
                     )
                 } else {
                     let live_branch = crate::gitops::current_branch(Path::new(&cur.cwd));
                     if live_branch.is_none() {
                         (
-                            Some("当前 Worktree 处于分离头指针状态，未修改 Git 分支".to_string()),
+                            Some(AppError::i18n(
+                                "worktree.detachedHead",
+                                "Current worktree is in detached HEAD state; Git branch was not modified",
+                            )),
                             !is_guarded,
                         )
                     } else if live_branch.as_deref() != Some(wt.branch.as_str()) {
                         let actual = live_branch.as_deref().unwrap_or("");
                         (
-                            Some(format!(
-                                "当前 Worktree 已切换到其他分支（{actual}），与托管分支（{}）不一致，未修改 Git 分支",
-                                wt.branch
-                            )),
+                            Some(
+                                AppError::coded(
+                                    error_codes::CONFLICT,
+                                    "worktree.branchDiverged",
+                                    format!(
+                                        "Current worktree is on branch {actual}, which differs from managed branch {}; Git branch was not modified",
+                                        wt.branch
+                                    ),
+                                )
+                                .param("actual", actual)
+                                .param("managed", wt.branch.clone()),
+                            ),
                             !is_guarded,
                         )
                     } else if opts.from_ai && crate::gitops::has_upstream(Path::new(&cur.cwd)) {
                         (
-                            Some("当前 Worktree 分支已推送到远程上游，请手动重命名".to_string()),
+                            Some(AppError::forbidden(
+                                "worktree.pushedToUpstream",
+                                "Current worktree branch has an upstream remote branch; rename it manually",
+                            )),
                             true,
                         )
                     } else {
@@ -421,11 +490,11 @@ impl Hub {
                 (None, false)
             };
 
-            if let Some(reason) = skip_reason {
+            if let Some(err) = skip_err {
                 if hard_error_if_no_title && clean_title.is_none() {
-                    bail!("{reason}");
+                    return Err(err.into());
                 }
-                branch_skipped_reason = Some(reason);
+                branch_skipped_reason = Some(err.message);
             } else {
                 let wt = cur.worktree.as_ref().unwrap();
                 let (desired, resolve_collision) = if let Some(exact) = clean_branch {
@@ -485,9 +554,12 @@ impl Hub {
                 self.emit(
                     id,
                     0,
-                    EventBody::System {
-                        text: format!("Worktree 分支已重命名：{prev} → {next}"),
-                    },
+                    EventBody::system_coded(
+                        ErrorDetail::new("worktree.branchRenamed")
+                            .param("from", prev.clone())
+                            .param("to", next.clone()),
+                        format!("Worktree branch renamed: {prev} -> {next}"),
+                    ),
                 );
             }
             old_branch = Some(prev);
@@ -797,7 +869,7 @@ impl Hub {
 
 fn valid_synced_branch_name(s: &str) -> Option<&str> {
     let b = s.trim();
-    if b.is_empty() || b == "HEAD" || b == "HEAD（游离）" {
+    if b.is_empty() || b == "HEAD" || b == "HEAD (detached)" {
         None
     } else {
         Some(b)

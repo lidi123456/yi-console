@@ -2,8 +2,9 @@
 //! Supports `*`, lists, ranges and steps; day of week 0–7 (0 and 7 are Sunday). As in Vixie cron, when both day
 //! fields are restricted a day matches if either does.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDateTime, TimeZone, Timelike};
+use yi_proto::{error_codes, AppError};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cron {
@@ -21,22 +22,68 @@ fn field(s: &str, min: u32, max: u32) -> Result<(Vec<bool>, bool)> {
     let any = s == "*";
     for part in s.split(',') {
         let (range, step) = match part.split_once('/') {
-            Some((r, st)) => (r, st.parse::<u32>().map_err(|_| anyhow!("步长无效: {part}"))?),
+            Some((r, st)) => (
+                r,
+                st.parse::<u32>().map_err(|_| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.cronInvalidStep",
+                        format!("Invalid cron step: {part}"),
+                    )
+                    .param("part", part)
+                })?,
+            ),
             None => (part, 1),
         };
         if step == 0 {
-            bail!("步长无效: {part}");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.cronInvalidStep",
+                format!("Invalid cron step: {part}"),
+            )
+            .param("part", part)
+            .into());
         }
         let (lo, hi) = if range == "*" {
             (min, max)
         } else if let Some((a, b)) = range.split_once('-') {
-            (a.parse().map_err(|_| anyhow!("范围无效: {part}"))?, b.parse().map_err(|_| anyhow!("范围无效: {part}"))?)
+            (
+                a.parse::<u32>().map_err(|_| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.cronInvalidRange",
+                        format!("Invalid cron range: {part}"),
+                    )
+                    .param("part", part)
+                })?,
+                b.parse::<u32>().map_err(|_| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.cronInvalidRange",
+                        format!("Invalid cron range: {part}"),
+                    )
+                    .param("part", part)
+                })?,
+            )
         } else {
-            let v: u32 = range.parse().map_err(|_| anyhow!("取值无效: {part}"))?;
+            let v: u32 = range.parse().map_err(|_| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "connector.cronInvalidValue",
+                    format!("Invalid cron value: {part}"),
+                )
+                .param("part", part)
+            })?;
             (v, if part.contains('/') { max } else { v })
         };
         if lo < min || hi > max || lo > hi {
-            bail!("超出范围: {part}");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.cronOutOfRange",
+                format!("Cron value out of range: {part}"),
+            )
+            .param("part", part)
+            .into());
         }
         let mut v = lo;
         while v <= hi {
@@ -51,7 +98,13 @@ impl Cron {
     pub fn parse(expr: &str) -> Result<Cron> {
         let parts: Vec<&str> = expr.split_whitespace().collect();
         if parts.len() != 5 {
-            bail!("cron 表达式需要 5 段（分 时 日 月 周）: {expr}");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.cronNeedsFiveFields",
+                format!("Cron expression must have 5 fields (minute hour day month weekday): {expr}"),
+            )
+            .param("expr", expr)
+            .into());
         }
         let (minute, _) = field(parts[0], 0, 59)?;
         let (hour, _) = field(parts[1], 0, 23)?;

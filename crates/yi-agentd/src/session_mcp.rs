@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use yi_proto::{DaemonSettings, Event, EventBody, SessionInfo, SessionMode, ToolKind};
+use yi_proto::{error_codes, AppError, DaemonSettings, Event, EventBody, SessionInfo, SessionMode, ToolKind};
 
 pub const SERVER: &str = "yi_session";
 pub const TOOLS: &[&str] = &["session_guide", "session_call"];
@@ -85,7 +85,12 @@ impl SessionMcp {
     #[allow(dead_code)]
     pub fn ensure_session(&self, sid: &str) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
-            bail!("会话 ID 无效");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.invalidId",
+                "Invalid session ID",
+            )
+            .into());
         }
         let path = self.ticket_path(sid);
         let mut grants = self.grants.lock().unwrap();
@@ -144,19 +149,35 @@ impl SessionMcp {
         packet: Value,
         pid: Option<u32>,
     ) -> Result<Value> {
-        let pid = pid.ok_or_else(|| anyhow!("无法确认会话只读代理进程"))?;
+        let pid = pid.ok_or_else(|| {
+            AppError::unauthorized(
+                "session.mcpProxyPidUnknown",
+                "Unable to verify session MCP proxy process",
+            )
+        })?;
         {
             let mut grants = self.grants.lock().unwrap();
-            let g = grants
-                .get_mut(sid)
-                .ok_or_else(|| anyhow!("当前会话未启用会话读取工具"))?;
+            let g = grants.get_mut(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "session.mcpNotEnabled",
+                    "Session MCP tools are not enabled for this session",
+                )
+            })?;
             if g.ticket != ticket {
-                bail!("会话读取代理凭据已失效，请重新打开会话");
+                return Err(AppError::unauthorized(
+                    "session.mcpTicketInvalid",
+                    "Session MCP proxy ticket is no longer valid; reopen the session",
+                )
+                .into());
             }
             let parent = process::parent(pid);
             match proxy_access(g.proxy, pid, parent, process::alive) {
                 ProxyAccess::Deny => {
-                    bail!("yi_session 只接受 AI 工具自己启动的代理，请直接调用 yi_session 工具")
+                    return Err(AppError::forbidden(
+                        "session.mcpProxyDenied",
+                        "yi_session only accepts the proxy started by the AI tool itself; call yi_session tools directly",
+                    )
+                    .into());
                 }
                 ProxyAccess::Bind => g.proxy = Some((pid, parent)),
                 ProxyAccess::Allow => {}
@@ -176,11 +197,18 @@ impl SessionMcp {
     ) -> Result<Value> {
         {
             let grants = self.grants.lock().unwrap();
-            let g = grants
-                .get(sid)
-                .ok_or_else(|| anyhow!("当前会话未启用会话读取工具"))?;
+            let g = grants.get(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "session.mcpNotEnabled",
+                    "Session MCP tools are not enabled for this session",
+                )
+            })?;
             if g.ticket != ticket {
-                bail!("会话读取代理凭据已失效，请重新打开会话");
+                return Err(AppError::unauthorized(
+                    "session.mcpTicketInvalid",
+                    "Session MCP proxy ticket is no longer valid; reopen the session",
+                )
+                .into());
             }
         }
         let params = &packet["params"];
@@ -197,7 +225,7 @@ impl SessionMcp {
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "prompts/list" => Ok(json!({"prompts": []})),
             "tools/call" => self.tool_call(hub, sid, params),
-            m => bail!("不支持的 yi_session MCP 请求：{m}"),
+            m => bail!("Unsupported yi_session MCP request: {m}"),
         }
     }
 
@@ -209,9 +237,9 @@ impl SessionMcp {
     ) -> Result<Value> {
         let tool = params["name"]
             .as_str()
-            .ok_or_else(|| anyhow!("缺少工具名称"))?;
+            .ok_or_else(|| anyhow!("Missing tool name"))?;
         if !is_known_tool(tool) {
-            bail!("未知的 yi_session 工具：{tool}");
+            bail!("Unknown yi_session tool: {tool}");
         }
         let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
         args.remove("__tool_use_purpose");
@@ -223,7 +251,7 @@ impl SessionMcp {
             "session_call" => Ok(call_domain_action(hub, caller_sid, &args)),
             "session_read" => Ok(call_read(hub, caller_sid, &args)),
             "session_list_related" => Ok(call_list_related(hub, caller_sid)),
-            _ => bail!("未知的 yi_session 工具：{tool}"),
+            _ => bail!("Unknown yi_session tool: {tool}"),
         }
     }
 }
@@ -233,11 +261,11 @@ fn action_allowed(caller: &SessionInfo, settings: &DaemonSettings, action: &Acti
         ActionAccess::ReadOnly => Ok(()),
         ActionAccess::SelfMetaWrite | ActionAccess::ScopedWrite | ActionAccess::Confirm => {
             if caller.bot.is_some() {
-                Err("Bot 会话不允许通过 yi_session 修改元数据".into())
+                Err("Bot sessions cannot modify metadata via yi_session".into())
             } else if caller.review.is_some() {
-                Err("代码审阅侧聊为只读模式，不允许重命名会话或分支".into())
+                Err("Code review side chats are read-only and cannot rename sessions or branches".into())
             } else if !crate::gitops::effective_allow_ai_session_rename(settings) {
-                Err("已在主机设置中禁用 AI 通过 MCP 修改会话名与分支名".into())
+                Err("AI session and branch renaming via MCP is disabled in host settings".into())
             } else {
                 Ok(())
             }
@@ -247,7 +275,7 @@ fn action_allowed(caller: &SessionInfo, settings: &DaemonSettings, action: &Acti
 
 fn call_guide(hub: &crate::hub::Hub, caller_sid: &str, args: &Value) -> Value {
     let Ok(caller) = hub.info(caller_sid) else {
-        return tool_error("当前会话不存在");
+        return tool_error("Current session does not exist");
     };
     let settings = hub.settings.read().unwrap().clone();
     let wt_ctx = caller.worktree.as_ref().map(|w| {
@@ -280,7 +308,7 @@ fn call_domain_action(
     args: &Value,
 ) -> Value {
     let Ok(caller) = hub.info(caller_sid) else {
-        return tool_error("当前会话不存在");
+        return tool_error("Current session does not exist");
     };
     let settings = hub.settings.read().unwrap().clone();
     let (action, inner) = match SESSION_DOMAIN.parse_call(args, |a| action_allowed(&caller, &settings, a)) {
@@ -291,7 +319,7 @@ fn call_domain_action(
         "read" => call_read(hub, caller_sid, &inner),
         "list_related" => call_list_related(hub, caller_sid),
         "rename" => call_rename(hub, caller_sid, action, &inner),
-        _ => tool_error("未知的 yi_session 动作"),
+        _ => tool_error("Unknown yi_session action"),
     }
 }
 
@@ -394,13 +422,26 @@ pub fn grant(hub: &crate::hub::Hub, caller_id: &str, target_id: &str) -> Result<
         return Ok(());
     }
     if caller.bot.is_some() {
-        bail!("Bot 会话不能读取其他会话");
+        return Err(AppError::forbidden(
+            "session.grantBotForbidden",
+            "Bot sessions cannot read other sessions",
+        )
+        .into());
     }
     if caller.review.is_some() {
-        bail!("代码审查侧聊不能读取其他会话");
+        return Err(AppError::forbidden(
+            "session.grantReviewForbidden",
+            "Code review side chats cannot read other sessions",
+        )
+        .into());
     }
     if !grantable_target(&target) {
-        bail!("只能引用 AI 工具会话");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "session.grantAiOnly",
+            "Only AI tool sessions can be referenced",
+        )
+        .into());
     }
     hub.store
         .grant_session_read(&caller.id, &target.id, crate::util::now_ms())
@@ -584,7 +625,7 @@ pub fn reference_digest(hub: &crate::hub::Hub, sid: &str) -> Result<String> {
 
 pub(crate) fn call_list_related(hub: &crate::hub::Hub, caller_sid: &str) -> Value {
     let Ok(caller) = hub.info(caller_sid) else {
-        return tool_error("当前会话不存在");
+        return tool_error("Current session does not exist");
     };
     let root = family_root(&caller).to_string();
     let mut rows: Vec<Value> = hub
@@ -653,7 +694,7 @@ pub(crate) fn call_list_related(hub: &crate::hub::Hub, caller_sid: &str) -> Valu
 
 pub(crate) fn call_read(hub: &crate::hub::Hub, caller_sid: &str, args: &Value) -> Value {
     let Ok(caller) = hub.info(caller_sid) else {
-        return tool_error("当前会话不存在");
+        return tool_error("Current session does not exist");
     };
     let requested_id = args["sessionId"]
         .as_str()
@@ -668,13 +709,13 @@ pub(crate) fn call_read(hub: &crate::hub::Hub, caller_sid: &str, args: &Value) -
         None => caller.id.clone(),
     };
     let Ok(target) = hub.info(&target_id) else {
-        return tool_error(&format!("找不到会话：{target_id}"));
+        return tool_error(&format!("Session not found: {target_id}"));
     };
     if !can_read(hub, &caller, &target) {
-        return tool_error("无权读取该会话：yi_session 只能读取当前会话、其父子侧聊，以及用户用 @ 引用或转交过来的会话");
+        return tool_error("Not authorized to read this session: yi_session can only read the current session, its parent/child side chats, and sessions granted via @ mention or handoff");
     }
     if !grantable_target(&target) && target.id != caller.id {
-        return tool_error("不支持读取终端子会话");
+        return tool_error("Reading terminal sub-sessions is not supported");
     }
     let timeline = Timeline::for_target(&target);
     let partial_terminal = target.mode == SessionMode::Terminal && matches!(timeline, Timeline::Store);
@@ -721,10 +762,10 @@ pub(crate) fn call_read(hub: &crate::hub::Hub, caller_sid: &str, args: &Value) -
         let offset = args["textOffset"].as_u64().unwrap_or(0) as usize;
         let evs = timeline.since(hub, &target.id, exact_seq.saturating_sub(1), 1);
         let Some(ev) = evs.into_iter().find(|e| e.seq == exact_seq) else {
-            return tool_error(&format!("会话 {target_id} 中不存在序号为 {exact_seq} 的事件"));
+            return tool_error(&format!("Event seq {exact_seq} does not exist in session {target_id}"));
         };
         let Some((kind, full)) = format_event_full(&ev) else {
-            return tool_error(&format!("序号 {exact_seq} 的事件不包含可读文本内容"));
+            return tool_error(&format!("Event seq {exact_seq} does not contain readable text"));
         };
         let total_chars = full.chars().count();
         let (chunk, truncated) = slice_chars(&full, offset, max_chars);
@@ -958,7 +999,7 @@ fn format_event_full(ev: &Event) -> Option<(&'static str, String)> {
                 Some(("tool_result", clean.to_string()))
             }
         }
-        EventBody::Error { message } => {
+        EventBody::Error { message, .. } => {
             let clean = message.trim();
             if clean.is_empty() {
                 None
@@ -1173,8 +1214,8 @@ pub fn proxy_main(args: &[String]) -> Result<()> {
         StdioProxyConfig {
             method: yi_proto::methods::SESSION_MCP,
             timeout_secs: 30,
-            missing_ticket_err: "缺少会话读取连接凭据",
-            invalid_ticket_err: "会话读取连接凭据无效",
+            missing_ticket_err: "Missing session MCP connection ticket",
+            invalid_ticket_err: "Invalid session MCP connection ticket",
             require_server: false,
         },
     )

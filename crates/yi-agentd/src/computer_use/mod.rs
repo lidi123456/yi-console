@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{watch, Mutex as AsyncMutex};
-use yi_proto::{EventBody, ImageRef};
+use yi_proto::{error_codes, AppError, EventBody, ImageRef};
 
 #[cfg(target_os = "macos")]
 mod mac;
@@ -25,16 +25,41 @@ const DRIVER_ENV: &[(&str, &str)] = &[("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0"), 
 const START_TIMEOUT: Duration = Duration::from_secs(45);
 #[cfg(not(target_os = "macos"))]
 const START_TIMEOUT: Duration = Duration::from_secs(15);
-const UNSUPPORTED: &str = "操作电脑仅支持 Windows x64 和 macOS";
-#[cfg(target_os = "macos")]
-const NO_DESKTOP: &str = "桌面不可用，请在这台 Mac 上登录桌面后再试";
-#[cfg(not(target_os = "macos"))]
-const NO_DESKTOP: &str = "桌面不可用，请在已登录且解锁的 Windows 用户会话中运行 Yi Console";
+fn err_unsupported() -> AppError {
+    AppError::unsupported(
+        "computerUse.unsupported",
+        "Computer use is only supported on Windows x64 and macOS",
+    )
+}
+
+fn err_no_desktop() -> AppError {
+    #[cfg(target_os = "macos")]
+    {
+        AppError::i18n(
+            "computerUse.desktopUnavailableMac",
+            "Desktop unavailable; sign in to the desktop on this Mac and try again",
+        )
+    }
+    #[cfg(windows)]
+    {
+        AppError::i18n(
+            "computerUse.desktopUnavailableWin",
+            "Desktop unavailable; run Yi Console in a signed-in, unlocked Windows user session",
+        )
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        AppError::i18n(
+            "computerUse.desktopUnavailable",
+            "Desktop unavailable; sign in to an interactive desktop session and try again",
+        )
+    }
+}
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 const BINARY_SHA: &str = "77f5cac754b42b6a8bae126414fc8f7487432ace93466967965188e24e9e53fb";
 const SERVER: &str = "yi_computer_use";
 pub const GUIDE_TOOL: &str = "desktop_guide";
-/// The whole desktop, as in OpenBot. Left out: browser CDP tools (use the browser tools), recording/replay, driver
+/// Scope covers the whole desktop. Left out: browser CDP tools (use the browser tools), recording/replay, driver
 /// sessions, config, cursor themes, installers/updates, diagnostics, and kill_app (close a window instead).
 const READ_TOOLS: &[&str] = &[
     "list_apps",
@@ -107,7 +132,7 @@ struct Grant {
 
 #[derive(Default)]
 struct Control {
-    /// Several sessions may hold the desktop at once, as in OpenBot: driver requests are serialized and each
+    /// Several sessions may hold desktop grants at once: driver requests are serialized and each
     /// session's element tokens are its own, but their actions can still interleave on the one screen.
     grants: HashMap<String, Grant>,
 }
@@ -153,13 +178,18 @@ impl Desktop {
 
     pub fn configure(&self, sid: &str) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
-            bail!("会话 ID 无效");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.invalidId",
+                "Invalid session ID",
+            )
+            .into());
         }
         if !SUPPORTED {
-            bail!(UNSUPPORTED);
+            return Err(err_unsupported().into());
         }
         if !desktop_available() {
-            bail!(NO_DESKTOP);
+            return Err(err_no_desktop().into());
         }
         // Unpack and verify CuaDriver.app now, so a missing driver fails the switch instead of the first action
         #[cfg(target_os = "macos")]
@@ -195,13 +225,29 @@ impl Desktop {
     /// same tool started it, or when the bound proxy has exited (the tool restarted its MCP servers).
     pub async fn proxy_call(&self, hub: &crate::hub::Hub, sid: &str, ticket: &str, packet: Value, pid: Option<u32>) -> Result<Value> {
         self.grant(sid, ticket, false)?;
-        let pid = pid.ok_or_else(|| anyhow!("无法确认桌面代理进程"))?;
+        let pid = pid.ok_or_else(|| {
+            AppError::unauthorized(
+                "computerUse.proxyPidUnknown",
+                "Unable to verify desktop proxy process",
+            )
+        })?;
         {
             let mut control = self.control.lock().unwrap();
-            let grant = control.grants.get_mut(sid).ok_or_else(|| anyhow!("操作电脑已关闭，请由用户重新开启"))?;
+            let grant = control.grants.get_mut(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "computerUse.disabled",
+                    "Computer use is turned off; ask the user to enable it again",
+                )
+            })?;
             let parent = process::parent(pid);
             match proxy_access(grant.proxy, pid, parent, process::alive) {
-                ProxyAccess::Deny => bail!("操作电脑只接受 AI 工具自己启动的桌面代理，请直接调用 yi_computer_use 工具"),
+                ProxyAccess::Deny => {
+                    return Err(AppError::forbidden(
+                        "computerUse.proxyDenied",
+                        "Computer use only accepts the desktop proxy started by the AI tool itself; call yi_computer_use tools directly",
+                    )
+                    .into());
+                }
                 ProxyAccess::Bind => grant.proxy = Some((pid, parent)),
                 ProxyAccess::Allow => {}
             }
@@ -219,10 +265,12 @@ impl Desktop {
                 }
             }
             "pause" => {
-                let grant = control
-                    .grants
-                    .get_mut(sid)
-                    .ok_or_else(|| anyhow!("当前会话未开启操作电脑"))?;
+                let grant = control.grants.get_mut(sid).ok_or_else(|| {
+                    AppError::i18n(
+                        "computerUse.notEnabled",
+                        "Computer use is not enabled for this session",
+                    )
+                })?;
                 grant.paused = true;
                 grant.tokens.clear();
                 grant.captures.clear();
@@ -231,10 +279,22 @@ impl Desktop {
                 control
                     .grants
                     .get_mut(sid)
-                    .ok_or_else(|| anyhow!("当前会话未开启操作电脑"))?
+                    .ok_or_else(|| {
+                        AppError::i18n(
+                            "computerUse.notEnabled",
+                            "Computer use is not enabled for this session",
+                        )
+                    })?
                     .paused = false;
             }
-            _ => bail!("未知的操作电脑控制命令"),
+            _ => {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "computerUse.unknownAction",
+                    "Unknown computer use control action",
+                )
+                .into());
+            }
         }
         drop(control);
         if had {
@@ -247,7 +307,7 @@ impl Desktop {
         self.cancel.send_modify(|m| *m.entry(sid.to_string()).or_default() += 1);
     }
 
-    /// Stopping a reply pauses the grant; the user's next message is the go-ahead again (no resume button, as in OpenBot).
+    /// Stopping a reply pauses the grant; the user's next message is the go-ahead again (no separate resume button).
     pub fn resume_if_paused(&self, sid: &str) {
         let paused = self.control.lock().unwrap().grants.get(sid).is_some_and(|g| g.paused);
         if paused { let _ = self.change(sid, "resume"); }
@@ -270,15 +330,25 @@ impl Desktop {
 
     fn grant(&self, sid: &str, ticket: &str, active: bool) -> Result<Grant> {
         let control = self.control.lock().unwrap();
-        let grant = control
-            .grants
-            .get(sid)
-            .ok_or_else(|| anyhow!("操作电脑已关闭，请由用户重新开启"))?;
+        let grant = control.grants.get(sid).ok_or_else(|| {
+            AppError::forbidden(
+                "computerUse.disabled",
+                "Computer use is turned off; ask the user to enable it again",
+            )
+        })?;
         if grant.ticket != ticket {
-            bail!("操作电脑连接已失效，请重连会话");
+            return Err(AppError::unauthorized(
+                "computerUse.ticketInvalid",
+                "Computer use connection is no longer valid; reconnect the session",
+            )
+            .into());
         }
         if active && grant.paused {
-            bail!("操作电脑已暂停，用户发下一条消息后恢复");
+            return Err(AppError::forbidden(
+                "computerUse.paused",
+                "Computer use is paused and will resume on the user's next message",
+            )
+            .into());
         }
         Ok(grant.clone())
     }
@@ -309,33 +379,46 @@ impl Desktop {
                         .is_ok_and(|info| info.permission_mode.as_deref() == Some("plan"))
                 })
             {
-                bail!("只读规划模式不能操作桌面输入");
+                return Err(AppError::forbidden(
+                    "computerUse.planModeReadOnly",
+                    "Desktop input actions are not allowed in read-only plan mode",
+                )
+                .into());
             }
         }
         if !SUPPORTED {
-            bail!(UNSUPPORTED);
+            return Err(err_unsupported().into());
         }
         if !desktop_available() {
-            bail!(NO_DESKTOP);
+            return Err(err_no_desktop().into());
         }
         // Only desktop actions (auth) are cancelled by pause/stop. Tool discovery must not be: a client that sees
         // tools/list fail once (Qoder) keeps an empty tool list for the whole process.
         let action = auth.is_some();
         if action && changed(&cancel.borrow()) {
-            bail!("桌面控制状态已变化，请重新读取窗口");
+            return Err(AppError::i18n(
+                "computerUse.stateChanged",
+                "Desktop control state changed; read the window again",
+            )
+            .into());
         }
         if lock.is_none() {
             *lock = Some(
                 tokio::time::timeout(START_TIMEOUT, Peer::start())
                     .await
-                    .map_err(|_| anyhow!("桌面驱动启动超时"))??,
+                    .map_err(|_| {
+                        AppError::timeout(
+                            "computerUse.driverStartTimeout",
+                            "Desktop driver startup timed out",
+                        )
+                    })??,
             );
         }
         let peer = lock.as_mut().unwrap();
         let result = tokio::select! {
             biased;
-            _ = cancel.wait_for(|m| changed(m)), if action => Err(anyhow!("桌面操作已中断，结果待核验，请重新读取窗口")),
-            response = tokio::time::timeout(Duration::from_secs(25), peer.request(method, params)) => response.unwrap_or_else(|_| Err(anyhow!("桌面操作超时，结果待核验，请读取窗口后再继续"))),
+            _ = cancel.wait_for(|m| changed(m)), if action => Err(AppError::i18n("computerUse.actionInterrupted", "Desktop action interrupted; verify the result and read the window again").into()),
+            response = tokio::time::timeout(Duration::from_secs(25), peer.request(method, params)) => response.unwrap_or_else(|_| Err(AppError::timeout("computerUse.actionTimeout", "Desktop action timed out; read the window before continuing").into())),
         };
         if result.is_err() {
             if let Some(mut peer) = lock.take() {
@@ -377,8 +460,20 @@ impl Desktop {
                         value["status"] = json!("permissionsRequired");
                     }
                 }
-                Ok(Err(error)) => value["driverError"] = json!(format!("{error:#}")),
-                Err(_) => value["driverError"] = json!("桌面驱动启动超时"),
+                Ok(Err(error)) => {
+                    value["driverError"] = json!(format!("{error:#}"));
+                    if let Some(detail) = error
+                        .chain()
+                        .find_map(|c| c.downcast_ref::<AppError>())
+                        .and_then(|a| a.detail.clone())
+                    {
+                        value["driverErrorDetail"] = json!(detail);
+                    }
+                }
+                Err(_) => {
+                    value["driverError"] = json!("Desktop driver startup timed out");
+                    value["driverErrorDetail"] = json!(yi_proto::ErrorDetail::new("computerUse.driverStartTimeout"));
+                }
             }
         }
         value
@@ -391,7 +486,11 @@ impl Desktop {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = kind;
-            bail!("只有 macOS 需要在系统设置里授权")
+            Err(AppError::unsupported(
+                "computerUse.settingsMacOnly",
+                "Opening System Settings permissions is only supported on macOS",
+            )
+            .into())
         }
     }
 
@@ -402,12 +501,21 @@ impl Desktop {
             .unwrap()
             .grants
             .get(sid)
-            .ok_or_else(|| anyhow!("当前会话未开启操作电脑"))?
+            .ok_or_else(|| {
+                AppError::i18n(
+                    "computerUse.notEnabled",
+                    "Computer use is not enabled for this session",
+                )
+            })?
             .ticket
             .clone();
         let result = self.mcp(hub, sid, &ticket, json!({"method":"tools/call","params":{"name":"get_desktop_state","arguments":{"max_image_dimension":1600}}})).await?;
         if result["isError"] == true {
-            bail!("无法截取桌面，请确认已登录并解锁桌面");
+            return Err(AppError::i18n(
+                "computerUse.captureFailed",
+                "Unable to capture the desktop; make sure you are signed in and the desktop is unlocked",
+            )
+            .into());
         }
         Ok(())
     }
@@ -419,7 +527,11 @@ impl Desktop {
         self.close_if_idle().await;
         let response = response?;
         if response["isError"] == true {
-            bail!("无法读取桌面窗口，请确认已登录并解锁桌面");
+            return Err(AppError::i18n(
+                "computerUse.listWindowsFailed",
+                "Unable to list desktop windows; make sure you are signed in and the desktop is unlocked",
+            )
+            .into());
         }
         let value = structured(&response);
         let mut found = vec![];
@@ -427,7 +539,12 @@ impl Desktop {
         found.sort_by(|a, b| a.title.cmp(&b.title));
         found.dedup_by_key(|t| t.window_id);
         if found.is_empty() {
-            bail!("未发现可操作窗口，请确认 daemon 运行在已登录的桌面中");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "computerUse.noTargetsFound",
+                "No operable windows found; make sure the daemon is running in a signed-in desktop session",
+            )
+            .into());
         }
         Ok(found)
     }
@@ -458,7 +575,7 @@ impl Desktop {
                 } else if let Some(rest) = uri.strip_prefix("yi://computer-use/guide/") {
                     rest
                 } else {
-                    bail!("未知的桌面控制资源：{uri}");
+                    bail!("Unknown computer use resource: {uri}");
                 };
                 let ctx = runtime_ctx(hub, sid);
                 let (_canonical, text) = crate::guides::render_desktop_guide(Some(topic), Some(&ctx))?;
@@ -475,7 +592,7 @@ impl Desktop {
             "tools/call" => {
                 let tool = params["name"]
                     .as_str()
-                    .ok_or_else(|| anyhow!("缺少工具名称"))?;
+                    .ok_or_else(|| anyhow!("Missing tool name"))?;
                 if tool == GUIDE_TOOL {
                     let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
                     args.remove("__tool_use_purpose");
@@ -498,22 +615,26 @@ impl Desktop {
                     ));
                 }
                 if !allowed(tool) {
-                    bail!("该桌面工具不在当前会话允许范围内");
+                    bail!("Desktop tool is not allowed in this session");
                 }
                 self.grant(sid, ticket, true)?;
                 let info = hub.info(sid)?;
                 if WRITE_TOOLS.contains(&tool) && info.permission_mode.as_deref() == Some("plan") {
-                    bail!("只读规划模式不能操作桌面输入");
+                    return Err(AppError::forbidden(
+                        "computerUse.planModeReadOnly",
+                        "Desktop input actions are not allowed in read-only plan mode",
+                    )
+                    .into());
                 }
                 let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
                 args.remove("__tool_use_purpose");
                 if serde_json::to_vec(&args)?.len() > 64 * 1024 {
-                    bail!("桌面工具参数过大");
+                    bail!("Desktop tool arguments are too large");
                 }
                 // An agent cannot attach its request to a different driver lifecycle session.
                 args.remove("session");
                 if args.contains_key("screenshot_out_file") {
-                    bail!("截图只能保存在当前会话的产物目录");
+                    bail!("Screenshots can only be saved in the current session's artifact directory");
                 }
                 validate_snapshot(&json!(args), &grant, tool)?;
                 let window = args.get("window_id").and_then(Value::as_u64);
@@ -582,7 +703,7 @@ impl Desktop {
                     value
                 })
             }
-            _ => bail!("不支持的 Computer Use MCP 请求"),
+            _ => bail!("Unsupported Computer Use MCP request"),
         }
     }
 }
@@ -628,18 +749,18 @@ fn validate_snapshot(args: &Value, grant: &Grant, tool: &str) -> Result<()> {
             None => grant.tokens.values().any(|t| t.contains(token)),
         };
         if !known {
-            bail!("界面元素已失效，请先重新读取窗口");
+            bail!("UI element token is stale; read the window again first");
         }
     }
     if WRITE_TOOLS.contains(&tool)
         && (args.get("x").is_some() || args.get("from_x").is_some())
         && grant.captures.is_empty()
     {
-        bail!("坐标操作前请先读取窗口截图");
+        bail!("Capture a window screenshot before using coordinate actions");
     }
     if let Some(capture) = args["capture_id"].as_str() {
         if !grant.captures.values().any(|c| c == capture) {
-            bail!("界面截图已失效，请先重新读取窗口");
+            bail!("Window screenshot capture is stale; read the window again first");
         }
     }
     Ok(())
@@ -820,7 +941,11 @@ fn driver_path() -> Result<PathBuf> {
             std::fs::read(&path).is_ok_and(|b| format!("{:x}", Sha256::digest(b)) == BINARY_SHA);
         if !valid {
             if format!("{:x}", Sha256::digest(BYTES)) != BINARY_SHA {
-                bail!("内置桌面驱动校验失败");
+                return Err(AppError::i18n(
+                    "computerUse.driverChecksumFailed",
+                    "Bundled desktop driver checksum verification failed",
+                )
+                .into());
             }
             let temp = dir.join("cua-driver.tmp");
             std::fs::write(&temp, BYTES)?;
@@ -835,7 +960,7 @@ fn driver_path() -> Result<PathBuf> {
     #[cfg(not(all(windows, target_arch = "x86_64")))]
     {
         let _ = BINARY_SHA;
-        bail!(UNSUPPORTED);
+        Err(err_unsupported().into())
     }
 }
 
@@ -900,20 +1025,31 @@ impl Peer {
         loop {
             let mut line = String::new();
             if self.output.read_line(&mut line).await? == 0 {
-                bail!("桌面驱动连接已断开，请重新读取窗口");
+                return Err(AppError::disconnected(
+                    "computerUse.driverDisconnected",
+                    "Desktop driver connection closed; read the window again",
+                )
+                .into());
             }
             if line.len() > 32 * 1024 * 1024 {
-                bail!("桌面驱动结果过大");
+                return Err(AppError::i18n(
+                    "computerUse.driverResponseTooLarge",
+                    "Desktop driver response is too large",
+                )
+                .into());
             }
             let value: Value = serde_json::from_str(&line)?;
             if value["id"] != id {
                 continue;
             }
             if !value["error"].is_null() {
-                bail!(
-                    "桌面驱动请求失败：{}",
-                    value["error"]["message"].as_str().unwrap_or("unknown")
-                );
+                let msg = value["error"]["message"].as_str().unwrap_or("unknown");
+                return Err(AppError::i18n(
+                    "computerUse.driverRequestFailed",
+                    format!("Desktop driver request failed: {msg}"),
+                )
+                .param("cause", msg)
+                .into());
             }
             return Ok(value["result"].clone());
         }
@@ -988,8 +1124,8 @@ pub fn proxy_main(args: &[String]) -> Result<()> {
         crate::mcp::StdioProxyConfig {
             method: yi_proto::methods::COMPUTER_USE_MCP,
             timeout_secs: 30,
-            missing_ticket_err: "缺少桌面连接凭据",
-            invalid_ticket_err: "桌面连接凭据无效",
+            missing_ticket_err: "Missing desktop connection ticket",
+            invalid_ticket_err: "Invalid desktop connection ticket",
             require_server: false,
         },
     )
@@ -1223,7 +1359,7 @@ mod tests {
         desktop.change(&sid, "stop").unwrap();
         drop(driver);
         let error = task.await.unwrap().unwrap_err().to_string();
-        assert!(error.contains("已关闭"), "{error}");
+        assert!(error.contains("turned off"), "{error}");
     }
     #[test]
     fn sessions_share_the_desktop_and_cancel_only_their_own_actions() {

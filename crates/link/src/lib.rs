@@ -32,7 +32,7 @@ pub use wire::{agent_control, next_control, send_control, ws_connect, AgentLink,
 
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
-    getrandom::fill(&mut b).expect("系统随机数不可用");
+    getrandom::fill(&mut b).expect("system CSPRNG unavailable");
     b
 }
 
@@ -50,12 +50,12 @@ pub fn b64(b: &[u8]) -> String {
 
 /// Decode 32 bytes from base64url (unpadded)
 pub fn unb64_32(s: &str) -> Result<[u8; 32]> {
-    let raw = B64.decode(s.trim().as_bytes()).context("base64 格式错误")?;
-    raw.try_into().map_err(|_| anyhow!("长度应为 32 字节"))
+    let raw = B64.decode(s.trim().as_bytes()).context("invalid base64 format")?;
+    raw.try_into().map_err(|_| anyhow!("expected 32 bytes"))
 }
 
 pub fn unb64(s: &str) -> Result<Vec<u8>> {
-    B64.decode(s.trim().as_bytes()).context("base64 格式错误")
+    B64.decode(s.trim().as_bytes()).context("invalid base64 format")
 }
 
 pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
@@ -124,7 +124,7 @@ pub fn normalize_fp(s: &str) -> Result<String> {
         return Ok(s);
     }
     if s.len() != 64 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
-        bail!("证书指纹格式错误（应为 64 位十六进制）");
+        bail!("invalid certificate fingerprint format (expected 64 hex characters)");
     }
     Ok(s)
 }
@@ -174,7 +174,7 @@ impl Identity {
     }
 
     pub fn decode(s: &str) -> Result<Identity> {
-        let (a, b) = s.trim().split_once('.').ok_or_else(|| anyhow!("身份密钥格式错误"))?;
+        let (a, b) = s.trim().split_once('.').ok_or_else(|| anyhow!("invalid identity key format"))?;
         Ok(Identity { sign: unb64_32(a)?, noise: unb64_32(b)? })
     }
 }
@@ -208,7 +208,7 @@ fn query_of(uri: &str, prefix: &str) -> Option<HashMap<String, String>> {
 
 fn check_version(q: &HashMap<String, String>, what: &str) -> Result<()> {
     if q.get("v").map(String::as_str) != Some(LINK_VERSION) {
-        bail!("这是旧版本的{what}，请在电脑上升级 Yi Console 后重新生成");
+        bail!("outdated {what} version; upgrade Yi Console on the computer and generate a new one");
     }
     Ok(())
 }
@@ -219,7 +219,7 @@ fn get<'a>(q: &'a HashMap<String, String>, k: &str) -> &'a str {
 
 fn check_relay_url(u: &str) -> Result<()> {
     if !(u.starts_with("ws://") || u.starts_with("wss://")) {
-        bail!("中继地址要以 ws:// 或 wss:// 开头");
+        bail!("relay URL must start with ws:// or wss://");
     }
     Ok(())
 }
@@ -255,19 +255,19 @@ impl PairOffer {
     }
 
     pub fn parse(uri: &str) -> Result<PairOffer> {
-        let q = query_of(uri, "yiconsole://pair?").ok_or_else(|| anyhow!("不是 Yi Console 配对链接"))?;
-        check_version(&q, "配对链接")?;
+        let q = query_of(uri, "yiconsole://pair?").ok_or_else(|| anyhow!("not a Yi Console pairing link"))?;
+        check_version(&q, "pairing link")?;
         let p = PairOffer {
             relay: get(&q, "relay").to_string(),
             fp: normalize_fp(get(&q, "fp"))?,
             device: get(&q, "device").to_string(),
-            apk: unb64_32(get(&q, "apk")).context("配对链接里的设备公钥无效")?,
-            code: unb64_32(get(&q, "code")).context("配对链接里的配对码无效")?,
+            apk: unb64_32(get(&q, "apk")).context("invalid device public key in pairing link")?,
+            code: unb64_32(get(&q, "code")).context("invalid pairing code in pairing link")?,
             name: get(&q, "name").to_string(),
         };
         check_relay_url(&p.relay)?;
         if p.device.is_empty() {
-            bail!("配对链接缺少设备 id");
+            bail!("pairing link is missing device id");
         }
         Ok(p)
     }
@@ -304,12 +304,12 @@ impl Credential {
     pub fn parse(uri: &str) -> Result<Credential> {
         let q = query_of(uri, "yiconsole://paired?").ok_or_else(|| {
             if uri.trim().starts_with("yiconsole://pair?") {
-                anyhow!("这台设备还没完成配对")
+                anyhow!("this device has not completed pairing yet")
             } else {
-                anyhow!("配对凭据格式错误")
+                anyhow!("invalid pairing credential format")
             }
         })?;
-        check_version(&q, "配对凭据")?;
+        check_version(&q, "pairing credential")?;
         let c = Credential {
             relay: get(&q, "relay").to_string(),
             fp: normalize_fp(get(&q, "fp"))?,
@@ -351,8 +351,8 @@ impl RelayAccess {
             let p = PairOffer::parse(uri)?;
             return Ok(RelayAccess { url: p.relay, fp: p.fp, invite: String::new() });
         }
-        let q = query_of(uri, "yiconsole://relay?").ok_or_else(|| anyhow!("不是 Yi Console 中继接入链接"))?;
-        check_version(&q, "中继接入链接")?;
+        let q = query_of(uri, "yiconsole://relay?").ok_or_else(|| anyhow!("not a Yi Console relay access link"))?;
+        check_version(&q, "relay access link")?;
         let a = RelayAccess {
             url: get(&q, "url").to_string(),
             fp: normalize_fp(get(&q, "fp"))?,
@@ -428,7 +428,7 @@ mod tests {
     #[test]
     fn old_links_rejected() {
         let e = PairOffer::parse("yiconsole://pair?v=1&relay=wss://x&device=d&key=AAAA&token=t").unwrap_err();
-        assert!(e.to_string().contains("旧版本"));
+        assert!(e.to_string().contains("outdated"));
         assert!(RelayAccess::parse("yiconsole://relay?v=1&url=wss://x&token=t").is_err());
     }
 

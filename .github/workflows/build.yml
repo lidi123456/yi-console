@@ -244,8 +244,9 @@ jobs:
         working-directory: app
         run: |
           npx tauri android init --ci
-          # Swap in our own Android Kotlin sources (MainActivity + BackgroundService), see app/src-tauri/android/
+          # Swap in our own Android Kotlin sources (MainActivity + BackgroundService) and localized string resources
           cp src-tauri/android/*.kt src-tauri/gen/android/app/src/main/java/dev/yiconsole/app/
+          cp -r src-tauri/android/res/. src-tauri/gen/android/app/src/main/res/
           # Launcher icons come from src-tauri/icons/android; don't rely on init picking them up
           cp -r src-tauri/icons/android/. src-tauri/gen/android/app/src/main/res/
           npx tauri android build --apk --target aarch64 --target armv7 --target x86_64

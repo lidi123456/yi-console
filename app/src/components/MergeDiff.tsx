@@ -26,7 +26,7 @@ import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit, Lan
 import { highlightSelectionMatches, searchPanelOpen } from '@codemirror/search';
 import { languages } from '@codemirror/language-data';
 import { Chunk, getChunks, getOriginalDoc, MergeView, originalDocChangeEffect, unifiedMergeView } from '@codemirror/merge';
-import { getT, isEn, useLang } from '../i18n';
+import { getT, useLang } from '../i18n';
 import { detectEol, detectIndent } from '../textFormat';
 import {
   applyGoto,
@@ -291,7 +291,7 @@ const mergeTheme = EditorView.theme({
 });
 
 function phrases() {
-  const p = isEn() ? { '$ unchanged lines': '$ unchanged lines' } : { '$ unchanged lines': '$ 行未改动' };
+  const p = { '$ unchanged lines': t('unchangedLinesPhrase') };
   return [searchPhrases(), EditorState.phrases.of(p)];
 }
 
@@ -1237,7 +1237,7 @@ export const MergeDiff = forwardRef<
           const eff = langComp.current.reconfigure(ext);
           for (const v of allViews(live.current)) v.dispatch({ effects: eff });
         })
-        .catch((e) => console.warn('加载语法高亮失败', fname, e));
+        .catch((e) => console.warn('Failed to load syntax highlighting', fname, e));
     }
     return () => {
       alive = false;
@@ -1298,7 +1298,7 @@ export const MergeDiff = forwardRef<
     builtFilenameRef.current = filename;
     let alive = true;
     const desc = LanguageDescription.matchFilename(languages, filename);
-    (desc ? desc.load().catch((e) => (console.warn('加载语法高亮失败', filename, e), [] as Extension)) : Promise.resolve([] as Extension)).then((ext) => {
+    (desc ? desc.load().catch((e) => (console.warn('Failed to load syntax highlighting', filename, e), [] as Extension)) : Promise.resolve([] as Extension)).then((ext) => {
       if (!alive) return;
       const eff = langComp.current.reconfigure(ext);
       for (const v of allViews(live.current)) v.dispatch({ effects: eff });

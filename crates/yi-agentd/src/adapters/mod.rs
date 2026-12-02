@@ -338,7 +338,7 @@ impl JsonProc {
                 let tail = self.stderr_tail.lock().unwrap();
                 let tail: Vec<String> = tail.iter().cloned().collect();
                 Some(format!(
-                    "进程退出（{s}）{}",
+                    "Process exited ({s}){}",
                     if tail.is_empty() {
                         String::new()
                     } else {
@@ -361,7 +361,7 @@ pub fn summarize_input(name: &str, input: &serde_json::Value) -> String {
         "WebFetch" => s("url"),
         "WebSearch" => s("query"),
         "Task" | "Agent" => s("description"),
-        "TodoWrite" => Some("更新任务列表".into()),
+        "TodoWrite" => Some("Update task list".into()),
         _ => None,
     };
     let t = t.unwrap_or_else(|| {
@@ -380,15 +380,47 @@ pub fn question_options() -> Vec<yi_proto::PermissionOption> {
     vec![
         yi_proto::PermissionOption {
             id: yi_proto::QUESTION_ANSWER.into(),
-            label: "提交".into(),
+            label: "Submit".into(),
             kind: "answer".into(),
+            label_key: Some("perm.submit".into()),
         },
         yi_proto::PermissionOption {
             id: yi_proto::QUESTION_SKIP.into(),
-            label: "跳过".into(),
+            label: "Skip".into(),
             kind: "skip".into(),
+            label_key: Some("perm.skip".into()),
         },
     ]
+}
+
+/// Emit a structured background-task status notice (used by Claude, Codex, and Antigravity).
+pub fn bg_task_event(status: &str, what: &str, subagent: bool) -> yi_proto::EventBody {
+    let (key, label) = match status {
+        "completed" => ("bgTask.completed", "Background task completed"),
+        "failed" => ("bgTask.failed", "Background task failed"),
+        "stopped" | "killed" => ("bgTask.stopped", "Background task stopped"),
+        other => {
+            let text = if subagent {
+                format!("Background task {other}: subagent {what}")
+            } else {
+                format!("Background task {other}: {what}")
+            };
+            let detail = yi_proto::ErrorDetail::new("bgTask.other")
+                .param("status", other)
+                .param("what", what)
+                .param("subagent", subagent);
+            return yi_proto::EventBody::system_coded(detail, text);
+        }
+    };
+    let text = if subagent {
+        format!("{label}: subagent {what}")
+    } else {
+        format!("{label}: {what}")
+    };
+    let detail = yi_proto::ErrorDetail::new(key)
+        .param("what", what)
+        .param("subagent", subagent);
+    yi_proto::EventBody::system_coded(detail, text)
 }
 
 /// Write one question's answer as text: the selected option names plus any free text

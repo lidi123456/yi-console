@@ -204,8 +204,8 @@ describe('CSS layer structure and cascade guardrails', () => {
     }
   });
 
-  test('dead shadowed overrides stay removed in buzz-look, command-overlays, and typography', () => {
-    for (const file of ['buzz-look.css', 'command-overlays.css']) {
+  test('dead shadowed overrides stay removed in shell-look, command-overlays, and typography', () => {
+    for (const file of ['shell-look.css', 'command-overlays.css']) {
       const raw = fs.readFileSync(path.join(stylesDir, file), 'utf8');
       const rules = parseRules(stripComments(raw), [], file);
       for (const r of rules) {

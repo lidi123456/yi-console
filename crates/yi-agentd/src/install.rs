@@ -3,9 +3,10 @@
 //! - macOS: launchd LaunchAgent
 //! - Windows: HKCU Run registry entry (no admin needed), and start it right away via WMI (outside the SSH session's job)
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use yi_proto::AppError;
 
 const UNIT: &str = "yi-console.service";
 #[cfg(target_os = "macos")]
@@ -63,14 +64,21 @@ fn platform_install(exe: &Path) -> Result<String> {
         stop_running();
         let (ok, out2) = run(Command::new("systemctl").args(["--user", "enable", "--now", UNIT]));
         if !ok {
-            return Err(anyhow!("systemctl enable 失败: {out2}"));
+            return Err(
+                AppError::i18n(
+                    "install.systemctlEnableFailed",
+                    format!("systemctl enable failed: {out2}"),
+                )
+                .param("cause", out2)
+                .into(),
+            );
         }
         let user = std::env::var("USER").unwrap_or_default();
         let (linger, lout) = run(Command::new("loginctl").args(["enable-linger", &user]));
-        let mut msg = format!("已注册 systemd 用户服务 {UNIT}");
+        let mut msg = format!("Registered systemd user service {UNIT}");
         if !linger {
             msg.push_str(&format!(
-                "\n注意：enable-linger 失败（{lout}），退出登录后服务可能被停止；可让管理员执行 `sudo loginctl enable-linger {user}`"
+                "\nNote: enable-linger failed ({lout}), so the service may stop after logout; ask an administrator to run `sudo loginctl enable-linger {user}`"
             ));
         }
         return Ok(msg);
@@ -91,7 +99,7 @@ fn platform_install(exe: &Path) -> Result<String> {
     }
     crate::spawn_detached()?;
     Ok(format!(
-        "systemd --user 不可用（{out}），已改用 crontab @reboot 自启并在后台启动"
+        "systemd --user is unavailable ({out}); configured crontab @reboot autostart and started in background"
     ))
 }
 
@@ -122,7 +130,7 @@ fn platform_uninstall() -> Result<String> {
         }
     }
     stop_running();
-    Ok("已移除自启服务".into())
+    Ok("Removed autostart service".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -160,10 +168,18 @@ fn platform_install(exe: &Path) -> Result<String> {
         let (ok2, out2) =
             run(Command::new("launchctl").args(["bootstrap", &target, &plist.display().to_string()]));
         if !ok2 {
-            return Err(anyhow!("launchctl bootstrap 失败: {out} / {out2}"));
+            let cause = format!("{out} / {out2}");
+            return Err(
+                AppError::i18n(
+                    "install.launchctlBootstrapFailed",
+                    format!("launchctl bootstrap failed: {cause}"),
+                )
+                .param("cause", cause)
+                .into(),
+            );
         }
     }
-    Ok(format!("已注册 LaunchAgent {LABEL}"))
+    Ok(format!("Registered LaunchAgent {LABEL}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -181,7 +197,7 @@ fn platform_uninstall() -> Result<String> {
     }
     let _ = std::fs::remove_file(plist);
     stop_running();
-    Ok("已移除 LaunchAgent".into())
+    Ok("Removed LaunchAgent".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -199,22 +215,35 @@ fn platform_install(exe: &Path) -> Result<String> {
         "add", RUN_KEY, "/v", "YiConsole", "/t", "REG_SZ", "/d", &value, "/f",
     ]));
     if !ok {
-        return Err(anyhow!("写注册表失败: {out}"));
+        return Err(
+            AppError::i18n(
+                "install.registryWriteFailed",
+                format!("Failed to write registry entry: {out}"),
+            )
+            .param("cause", out)
+            .into(),
+        );
     }
     crate::spawn_detached()?;
-    Ok("已加入登录自启（HKCU Run），并已在后台启动".into())
+    Ok("Added login autostart entry (HKCU Run) and started in background".into())
 }
 
 #[cfg(windows)]
 fn platform_uninstall() -> Result<String> {
     let _ = run(Command::new("reg").args(["delete", RUN_KEY, "/v", "YiConsole", "/f"]));
     stop_running();
-    Ok("已移除登录自启".into())
+    Ok("Removed login autostart entry".into())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn platform_install(_exe: &Path) -> Result<String> {
-    Err(anyhow!("当前平台不支持安装服务，请手动运行 `yi-agentd serve`"))
+    Err(
+        AppError::unsupported(
+            "install.unsupportedPlatform",
+            "Service installation is not supported on this platform; run `yi-agentd serve` manually",
+        )
+        .into(),
+    )
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -249,19 +278,24 @@ pub fn status() -> String {
         rt.block_on(async { crate::transport::connect().await.is_ok() })
     };
     let mut s = format!(
-        "yi-agentd {}：{}\n数据目录：{}",
+        "yi-agentd {}: {}\nData directory: {}",
         yi_proto::DAEMON_VERSION,
-        if running { "运行中" } else { "未运行" },
+        if running { "running" } else { "not running" },
         crate::paths::base_dir().display()
     );
     #[cfg(target_os = "linux")]
     {
         let (_, out) = run(Command::new("systemctl").args(["--user", "is-enabled", UNIT]));
-        s.push_str(&format!("\nsystemd 服务：{out}"));
+        s.push_str(&format!("\nsystemd service: {out}"));
     }
     let relay = crate::relay::load_config();
     if let Some(r) = relay.filter(|r| r.enabled) {
-        s.push_str(&format!("\n中继：{}（设备 {}，已配对 {} 台）", r.url, r.device_id(), r.clients.len()));
+        s.push_str(&format!(
+            "\nRelay: {} (device {}, {} paired)",
+            r.url,
+            r.device_id(),
+            r.clients.len()
+        ));
     }
     s
 }

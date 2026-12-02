@@ -34,13 +34,13 @@ for (const [key, suffix] of Object.entries(targets)) {
   const name = `yi-console_${version}_${suffix}`;
   if (!files.includes(name)) continue;
   if (!files.includes(`${name}.sig`)) {
-    console.error(`${name} 没有签名文件（.sig），检查 TAURI_SIGNING_PRIVATE_KEY 是否配置`);
+    console.error(`${name} is missing its signature file (.sig); verify TAURI_SIGNING_PRIVATE_KEY is configured`);
     process.exit(1);
   }
   platforms[key] = { url: url(name), signature: readFileSync(join(dir, `${name}.sig`), 'utf8').trim() };
 }
 if (!Object.keys(platforms).length) {
-  console.error('没有找到任何桌面端更新包');
+  console.error('No desktop updater bundles found');
   process.exit(1);
 }
 writeFileSync(join(dir, 'latest.json'), JSON.stringify({ version, notes, pub_date: pubDate, platforms }, null, 2) + '\n');

@@ -286,7 +286,7 @@ export function Palette() {
         <div className="palette-foot hide-mobile">
           {getShortcuts().slice(0, 7).map(([k, d]) => (
             <span key={k}>
-              <kbd>{k}</kbd> {d.split(/（|\(/)[0].trim()}
+              <kbd>{k}</kbd> {d.split(/\uff08|\(/)[0].trim()}
             </span>
           ))}
         </div>

@@ -22,7 +22,7 @@ import {
 import { useSyncExternalStore } from 'react';
 import { getLang, getT, onLangChange, trErr } from './i18n';
 import { fmtAt } from './limit';
-import { isUnknownMethod } from './rpcError';
+import { isUnknownMethod, rpcErrorDetail, type ErrorDetail } from './rpcError';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { markSeen, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
 import { dropRemoteHost, findBot, mapHost, refreshBots, refreshRemote, refreshRemoteHost, remoteKey, sourceOf } from './bots';
@@ -97,6 +97,7 @@ export interface Upgrade {
   /** waiting: waiting for the turn to end; uploading / restarting: upgrading, UI temporarily unusable */
   phase: 'waiting' | 'uploading' | 'restarting' | 'done' | 'error';
   message: string;
+  detail?: ErrorDetail | null;
   progress?: number | null;
   /** Collapsed from UpgradeOverlay into the title-bar status pill */
   background?: boolean;
@@ -119,6 +120,7 @@ export interface State {
   /** This device's settings (proxy, notifications), stored in the client data directory */
   client: ClientSettings | null;
   detectedProxy: string | null;
+  detectedProxyDetail: ErrorDetail | null;
   /** Ctrl+K command palette */
   palette: boolean;
   /** Quick modal to continue or batch-import external CLI sessions */
@@ -144,6 +146,7 @@ let state: State = {
   sidebarOpen: false,
   client: null,
   detectedProxy: null,
+  detectedProxyDetail: null,
   palette: false,
   cliImportModal: null,
   sidebarHidden: (() => {
@@ -559,7 +562,7 @@ export async function refreshHosts() {
   const r = await hubCall<{
     hosts: HostEntry[];
     localSupported: boolean;
-    upgrades?: Record<string, { phase: Upgrade['phase']; message: string; progress?: number | null; seq?: number }>;
+    upgrades?: Record<string, { phase: Upgrade['phase']; message: string; detail?: ErrorDetail | null; progress?: number | null; seq?: number }>;
     upgradeSeq?: number;
   }>('hosts.list');
   const hosts = r.hosts.map((h) => ({ ...h, status: h.status ?? { status: 'disconnected' as const } }));
@@ -597,6 +600,7 @@ export async function refreshHosts() {
         upgrades[id] = {
           phase: active.phase,
           message: active.message,
+          detail: active.detail ?? null,
           progress: active.progress,
           background,
         };
@@ -760,10 +764,12 @@ export function toast(text: string, kind: Toast['kind'] = 'info', action?: Toast
 
 /// Turn all kinds of errors into one sentence: Tauri mobile plugins reject with objects like {message, code}
 export function errText(e: unknown): string {
-  if (e instanceof Error) return trErr(e.message);
+  if (e instanceof Error) return trErr(e);
   if (typeof e === 'string') return trErr(e);
   if (e && typeof e === 'object') {
+    const detail = rpcErrorDetail(e);
     const m = (e as { message?: unknown; error?: unknown }).message ?? (e as { error?: unknown }).error;
+    if (detail) return trErr(typeof m === 'string' ? m : '', detail);
     if (typeof m === 'string' && m) return trErr(m);
     try {
       return JSON.stringify(e);
@@ -808,7 +814,7 @@ function syncUiState(foreground?: boolean) {
 
 export async function loadClientSettings() {
   try {
-    const r = await hubCall<{ settings: ClientSettings; detectedProxy: string | null }>('client.getSettings');
+    const r = await hubCall<{ settings: ClientSettings; detectedProxy: string | null; detectedProxyDetail?: ErrorDetail | null }>('client.getSettings');
     setState({
       client: {
         ...r.settings,
@@ -816,6 +822,7 @@ export async function loadClientSettings() {
         background: { ...DEFAULT_BACKGROUND, ...(r.settings.background ?? {}) },
       },
       detectedProxy: r.detectedProxy,
+      detectedProxyDetail: r.detectedProxyDetail ?? null,
     });
     syncUiState();
   } catch {
@@ -825,7 +832,7 @@ export async function loadClientSettings() {
 
 /** Only change the given parts; returns the full settings after saving */
 export async function saveClientSettings(patch: Partial<ClientSettings>) {
-  const r = await hubCall<{ settings: ClientSettings; detectedProxy: string | null }>('client.setSettings', { settings: patch });
+  const r = await hubCall<{ settings: ClientSettings; detectedProxy: string | null; detectedProxyDetail?: ErrorDetail | null }>('client.setSettings', { settings: patch });
   const background = { ...DEFAULT_BACKGROUND, ...(r.settings.background ?? {}) };
   setState({
     client: {
@@ -834,6 +841,7 @@ export async function saveClientSettings(patch: Partial<ClientSettings>) {
       background,
     },
     detectedProxy: r.detectedProxy,
+    detectedProxyDetail: r.detectedProxyDetail ?? null,
   });
   if (patch.background) {
     getAndroidBridge()?.syncBackgroundPrefs?.(
@@ -1370,7 +1378,13 @@ export async function triggerHostUpgrade(hostId: string) {
         return {
           upgrades: {
             ...s.upgrades,
-            [hostId]: { phase: 'error', message: fallbackMsg, progress: null, background: cur.background },
+            [hostId]: {
+              phase: 'error',
+              message: fallbackMsg,
+              detail: rpcErrorDetail(e) ?? null,
+              progress: null,
+              background: cur.background,
+            },
           },
         };
       }
@@ -1433,7 +1447,7 @@ export function startEventLoop() {
         refreshHosts().catch(() => {});
         break;
       case 'upgrade': {
-        const { hostId, phase, message, progress, seq } = ev;
+        const { hostId, phase, message, detail, progress, seq } = ev;
         if (typeof seq === 'number') {
           const last = upgradeHostSeq.get(hostId) ?? 0;
           if (seq <= last) break;
@@ -1454,7 +1468,7 @@ export function startEventLoop() {
                   ? Boolean(prev.background)
                   : false;
             if (phase === 'error' && background) notifyBgError = true;
-            upgrades[hostId] = { phase, message, progress, background };
+            upgrades[hostId] = { phase, message, detail: detail ?? null, progress, background };
           }
           return { upgrades };
         });
@@ -1462,14 +1476,16 @@ export function startEventLoop() {
           const name = state.hosts.find((h) => h.config.id === hostId)?.config.name ?? hostId;
           toast(t('yiAgentdOnHasBeen', { name }));
         } else if (notifyBgError) {
-          toast(trErr(message), 'error');
+          toast(trErr(message, detail), 'error');
         }
         break;
       }
-      case 'deploy':
-        setState((s) => ({ deploy: { ...s.deploy, [ev.hostId]: [...(s.deploy[ev.hostId] ?? []), ev.message] } }));
-        toast(ev.message);
+      case 'deploy': {
+        const msg = trErr(ev.message, ev.detail);
+        setState((s) => ({ deploy: { ...s.deploy, [ev.hostId]: [...(s.deploy[ev.hostId] ?? []), msg] } }));
+        toast(msg);
         break;
+      }
       case 'notification':
         onNotification(ev.hostId, ev.method, ev.params);
         break;
@@ -1672,8 +1688,8 @@ function onNotification(hostId: string, method: string, p: any) {
       // A window behind others (covered, minimized) also counts as not watching, hence hasFocus rather than just hidden
       const away = document.hidden || !document.hasFocus() || !viewing;
       const want = p.kind === 'permission' ? prefs.onPermission : prefs.onTurnEnd;
-      let title: string = p.title;
-      let body: string = p.body || '';
+      let title: string = trErr(p.title ?? '', p.titleDetail);
+      let body: string = trErr(p.body || '', p.bodyDetail);
       if (p.kind === 'rate_limit' && p.limit) {
         // Usage limit: built here so it follows this device's language
         const at: number | null = p.limit.resumeAt ?? null;

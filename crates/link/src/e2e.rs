@@ -57,7 +57,7 @@ async fn next_frame<S: WsLike>(ws: &mut S) -> Result<Vec<u8>> {
                     None => continue,
                 }
             }
-            Some(Ok(Message::Close(_))) | None => bail!("连接被对方关闭"),
+            Some(Ok(Message::Close(_))) | None => bail!("connection closed by peer"),
             Some(Ok(_)) => continue,
             Some(Err(e)) => return Err(e.into()),
         }
@@ -87,10 +87,10 @@ async fn initiate<S: WsLike>(
     ws.send(Message::Binary(buf[..n].to_vec().into())).await?;
     let reply = tokio::time::timeout(Duration::from_secs(20), next_frame(ws))
         .await
-        .map_err(|_| anyhow!("等待设备响应超时"))??;
+        .map_err(|_| anyhow!("timed out waiting for device response"))??;
     let mut pl = vec![0u8; MAX_MSG];
     hs.read_message(&reply, &mut pl)
-        .map_err(|_| anyhow!("设备身份校验失败：对方不是配对时的那台电脑（电脑重置过身份的话请重新配对）"))?;
+        .map_err(|_| anyhow!("device identity verification failed: peer is not the computer originally paired (pair again if the computer reset its identity)"))?;
     Ok(hs.into_transport_mode()?)
 }
 
@@ -114,12 +114,12 @@ where
     let mut hs = b.build_responder()?;
     let msg1 = tokio::time::timeout(Duration::from_secs(20), next_frame(ws))
         .await
-        .map_err(|_| anyhow!("等待客户端握手超时"))??;
+        .map_err(|_| anyhow!("timed out waiting for client handshake"))??;
     let mut pl = vec![0u8; MAX_MSG];
     let n = match hs.read_message(&msg1, &mut pl) {
         Ok(n) => n,
         Err(_) => {
-            let e = if psk.is_some() { "配对码不对或已失效，请重新生成配对二维码" } else { "握手失败" };
+            let e = if psk.is_some() { "invalid or expired pairing code; generate a new pairing QR code" } else { "handshake failed" };
             reject(ws, e).await;
             bail!("{e}");
         }
@@ -127,7 +127,7 @@ where
     let remote: [u8; 32] = hs
         .get_remote_static()
         .and_then(|k| k.try_into().ok())
-        .ok_or_else(|| anyhow!("握手里没有客户端公钥"))?;
+        .ok_or_else(|| anyhow!("missing client public key in handshake"))?;
     let v: Value = serde_json::from_slice(&pl[..n]).unwrap_or_default();
     let hello = Hello {
         name: v["name"].as_str().unwrap_or("").to_string(),
@@ -428,7 +428,7 @@ pub async fn client_pair(o: &PairOffer, my_name: &str, me: Option<Identity>) -> 
         .await
         .map_err(|e| {
             if e.to_string().contains("4403") {
-                anyhow!("配对二维码已失效（10 分钟内有效、只能用一次），请在电脑上重新生成：{e}")
+                anyhow!("pairing QR code expired (valid for 10 minutes, single use); generate a new one on the computer: {e}")
             } else {
                 e
             }
@@ -503,7 +503,7 @@ mod tests {
         let (mut c, mut s) = pair().await;
         let agent = agent.clone();
         let srv = tokio::spawn(async move {
-            let r = respond(&mut s, &agent, "dev", apsk.as_ref(), |_| if allow { Ok(()) } else { Err(anyhow!("未授权")) }).await;
+            let r = respond(&mut s, &agent, "dev", apsk.as_ref(), |_| if allow { Ok(()) } else { Err(anyhow!("unauthorized")) }).await;
             (r, s)
         });
         let cr = initiate(&mut c, client, &apk, "dev", "phone", cpsk.as_ref()).await;
@@ -547,7 +547,7 @@ mod tests {
         let (cl, ag) = (Identity::generate(), Identity::generate());
         let (cr, sr, _, _) = run(&cl, ag.noise_pub(), &ag, None, None, false).await;
         assert!(sr.is_err());
-        assert!(cr.unwrap_err().to_string().contains("未授权"));
+        assert!(cr.unwrap_err().to_string().contains("unauthorized"));
     }
 
     #[tokio::test]
@@ -560,7 +560,7 @@ mod tests {
         let wrong = crate::random_bytes::<32>();
         let (cr, sr, _, _) = run(&cl, ag.noise_pub(), &ag, Some(psk_of(&wrong)), Some(psk_of(&code)), true).await;
         assert!(sr.is_err());
-        assert!(cr.unwrap_err().to_string().contains("配对码"));
+        assert!(cr.unwrap_err().to_string().contains("pairing code"));
     }
 
     #[tokio::test]

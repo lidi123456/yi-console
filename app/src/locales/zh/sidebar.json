@@ -76,8 +76,15 @@
   "autoResumePausedTooltip": "连续多次触发额度上限，自动续跑已暂停",
   "sideChatAutoResumePaused": "自动续跑已暂停",
   "nativeWebviewEngine": "原生 WebView",
-  "tabsCount": "{{count}} 个标签页",
+  "tabsCount_other": "{{count}} 个标签页",
   "newWebBrowser": "新建 Web 浏览器",
   "webBrowserGroup": "Web 浏览器",
-  "manageContainers": "管理浏览器容器…"
+  "manageContainers": "管理浏览器容器…",
+  "shortMinutes": "{{n}} 分钟",
+  "shortHours": "{{n}} 小时",
+  "shortDays": "{{n}} 天",
+  "hostTooltipExpand": "{{name}}\n{{status}}\n点击展开，右键更多操作",
+  "hostTooltipCollapse": "{{name}}\n{{status}}\n点击收起，右键更多操作",
+  "dirTooltipExpand": "{{cwd}}\n点击展开，右键更多操作",
+  "dirTooltipCollapse": "{{cwd}}\n点击折叠，右键更多操作"
 }

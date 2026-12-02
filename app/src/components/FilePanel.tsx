@@ -4,7 +4,7 @@ import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState
 import { deleteDirtyDraft, getDirtyDraft, setDirtyDraft } from '../draftCache';
 import { getT, trErr, useLang } from '../i18n';
 import { usePageVisible } from '../overview';
-import { isAlreadyExists, isBranchNotMerged, isConflict, isUnknownMethod, rpcErrorMessage } from '../rpcError';
+import { isAlreadyExists, isBranchNotMerged, isConflict, isDisconnectedOrTimeout, isUnknownMethod } from '../rpcError';
 import { errorToast, getState, hostStatus, loadSession, navigate, openNewSession, skey, toast, useSessionData, useSessionDiffEvents, useStore } from '../store';
 import { isTauri, rpc } from '../transport';
 import {
@@ -1033,8 +1033,7 @@ export function FilePanel({
         return;
       }
       if (!quiet) errorToast(e);
-      const msg = String((e as Error)?.message ?? e);
-      if (!/(连接|超时|timeout|disconnect|未连接)/i.test(msg)) {
+      if (!isDisconnectedOrTimeout(e)) {
         fileRef.current = null;
         setFile((cur) =>
           cur && cur.path === cached.path && cur.rev === cached.rev && !isDirtyOpenFile(cur) && !hasUnsyncedEdits() ? null : cur,
@@ -2120,7 +2119,7 @@ export function FilePanel({
       loadGit(true);
       toast(tx('saved', { v: baseName(targetPath) }));
     } catch (e) {
-      const msg = rpcErrorMessage(e);
+      const msg = trErr(e);
       const conflict = isConflict(e);
       if (openTabsRef.current.includes(targetPath) && fileRef.current?.path === targetPath && fileRef.current?.rev === targetRev) {
         setSaveError(msg);

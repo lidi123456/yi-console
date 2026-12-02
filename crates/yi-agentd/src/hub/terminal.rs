@@ -99,7 +99,7 @@ impl Hub {
             owned.into_iter().filter(|c| !taken.contains(&c.id)).max_by_key(|c| c.updated).map(|c| c.id)
         };
         if let Some(ext) = pick.filter(|e| info.external_id.as_deref() != Some(e.as_str())) {
-            crate::info!("终端会话 {id} 对应 {} 会话 {ext}（原来 {:?}）", info.tool.as_str(), info.external_id);
+            crate::info!("terminal session {id} matched {} session {ext} (was {:?})", info.tool.as_str(), info.external_id);
             self.set_external_id(id, &ext);
         }
     }

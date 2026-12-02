@@ -1,10 +1,9 @@
 //! Requests, routes, the domain allowlist and downloads.
 //!
 //! Interception (`Fetch`) runs on every tab, iframe and (with an allowlist) dedicated worker session; the browser
-//! target's own `Fetch` doesn't see page requests. The allowlist follows agent-browser's design: requests are checked
-//! there, and an init script guards what `Fetch` does not see (WebSocket, sendBeacon, WebRTC, worker scripts, service
-//! worker registration). As agent-browser notes, the script is best effort: page code with `eval` can restore the
-//! originals.
+//! target's own `Fetch` doesn't see page requests. Requests are checked against the allowlist here, and an init
+//! script guards what `Fetch` does not see (WebSocket, sendBeacon, WebRTC, worker scripts, service worker
+//! registration). The script is best effort: page code with `eval` can restore the originals.
 
 use crate::browser::{Browser, Inner};
 use anyhow::{anyhow, bail, Result};
@@ -47,7 +46,7 @@ pub struct Route {
     pub resource_type: Option<String>,
 }
 
-/// Headers added to requests whose origin is `origin` (agent-browser's origin-scoped `--headers`)
+/// Headers added only to requests whose origin is `origin`
 #[derive(Debug, Clone)]
 pub struct ScopedHeaders {
     pub origin: String,
@@ -75,7 +74,7 @@ pub fn header_lines(h: &Value) -> Vec<String> {
     v.into_iter()
         .map(|(k, val)| {
             if SECRET_HEADERS.contains(&k.to_ascii_lowercase().as_str()) {
-                format!("{k}: <已隐藏，{} 个字符>", val.chars().count())
+                format!("{k}: <redacted, {} chars>", val.chars().count())
             } else {
                 format!("{k}: {}", crate::clip(&val, 300))
             }
@@ -329,9 +328,9 @@ impl Inner {
                     st.blocked.push(host.clone());
                 }
                 st.notes.push(if document {
-                    format!("已拦截跳转到 {}：不在这台主机设置的允许域名列表里", crate::clip(url, 200))
+                    format!("Blocked navigation to {}: not in the allowed domains configured on this host", crate::clip(url, 200))
                 } else {
-                    format!("已拦截不在允许域名列表里的请求：{host}")
+                    format!("Blocked request outside allowed domains: {host}")
                 });
             }
             return;
@@ -389,7 +388,7 @@ impl Inner {
             None => json!({"response": "CancelAuth"}),
         };
         if c.is_none() {
-            st.notes.push(format!("{origin} 要求 HTTP 登录（{}）：如果知道用户名和密码，用 browser_set credentials 设置后重新打开；否则请用户提供", p["authChallenge"]["scheme"].as_str().unwrap_or("Basic")));
+            st.notes.push(format!("{origin} requires HTTP authentication ({}): if you know the username and password, set them with browser_set credentials and reopen; otherwise ask the user", p["authChallenge"]["scheme"].as_str().unwrap_or("Basic")));
         }
         drop(st);
         self.cdp.notify(Some(session), "Fetch.continueWithAuth", json!({"requestId": p["requestId"], "authChallengeResponse": answer}));
@@ -482,7 +481,7 @@ impl Inner {
 impl Browser {
     pub(crate) fn check_allowed(&self, url: &str) -> Result<()> {
         if !self.inner.allowed.is_empty() && !domain_allowed(&self.inner.allowed, url) {
-            bail!("{} 不在这台主机设置的允许域名列表里", crate::tools::origin(url));
+            bail!("{} is not in the allowed domains configured on this host", crate::tools::origin(url));
         }
         Ok(())
     }
@@ -514,15 +513,15 @@ impl Browser {
                     .collect();
                 let skip = list.len().saturating_sub(limit);
                 if list.is_empty() {
-                    return Ok("（没有匹配的请求）".into());
+                    return Ok("(no matching requests)".into());
                 }
                 Ok(list[skip..]
                     .iter()
                     .map(|r| {
                         let status = match (&r.failed, r.status) {
-                            (Some(f), _) => format!("失败 {f}"),
+                            (Some(f), _) => format!("failed {f}"),
                             (None, Some(s)) => s.to_string(),
-                            (None, None) => "进行中".into(),
+                            (None, None) => "pending".into(),
                         };
                         let ms = r.ms.map(|m| format!(" {m:.0}ms")).unwrap_or_default();
                         format!("#{} {} {} {} [{}]{}", r.id, r.method, r.url, status, r.kind, ms)
@@ -531,16 +530,16 @@ impl Browser {
                     .join("\n"))
             }
             "detail" => {
-                let id = a["id"].as_str().map(|s| s.trim().trim_start_matches('#').to_string()).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("detail 需要 id（requests 列表里 # 后面的编号）"))?;
+                let id = a["id"].as_str().map(|s| s.trim().trim_start_matches('#').to_string()).filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("detail requires id (the number after # in requests)"))?;
                 let tab = self.current()?;
-                let r = self.state().requests.get(&tab.target_id).and_then(|l| l.iter().rev().find(|r| r.id == id).cloned()).ok_or_else(|| anyhow!("没有请求 #{id}（记录只保留每个标签页最近 {REQUEST_LIMIT} 个）"))?;
+                let r = self.state().requests.get(&tab.target_id).and_then(|l| l.iter().rev().find(|r| r.id == id).cloned()).ok_or_else(|| anyhow!("Request #{id} not found (only the last {REQUEST_LIMIT} requests per tab are kept)"))?;
                 let mut out = vec![format!("{} {}", r.method, r.url)];
                 out.push(match (&r.failed, r.status) {
-                    (Some(f), _) => format!("结果：失败 {f}"),
-                    (None, Some(s)) => format!("状态：{s}{}", if r.mime.is_empty() { String::new() } else { format!("，{}", r.mime) }),
-                    (None, None) => "状态：进行中".into(),
+                    (Some(f), _) => format!("Result: failed ({f})"),
+                    (None, Some(s)) => format!("Status: {s}{}", if r.mime.is_empty() { String::new() } else { format!(", {}", r.mime) }),
+                    (None, None) => "Status: pending".into(),
                 });
-                out.push("请求头：".into());
+                out.push("Request headers:".into());
                 out.extend(header_lines(&r.req_headers).into_iter().map(|l| format!("  {l}")));
                 let post = match (&r.post_data, r.has_post) {
                     (Some(p), _) => Some(p.clone()),
@@ -548,10 +547,10 @@ impl Browser {
                     _ => None,
                 };
                 if let Some(p) = post {
-                    out.push(format!("请求体：\n{p}"));
+                    out.push(format!("Request body:\n{p}"));
                 }
                 if !r.resp_headers.is_null() {
-                    out.push("返回头：".into());
+                    out.push("Response headers:".into());
                     out.extend(header_lines(&r.resp_headers).into_iter().map(|l| format!("  {l}")));
                 }
                 if r.status.is_some() && r.failed.is_none() {
@@ -562,34 +561,34 @@ impl Browser {
                                 let bytes = base64::engine::general_purpose::STANDARD.decode(raw).unwrap_or_default();
                                 match String::from_utf8(bytes.clone()) {
                                     Ok(t) if !r.mime.starts_with("image/") => t,
-                                    _ => format!("（二进制内容，{} 字节）", bytes.len()),
+                                    _ => format!("(binary content, {} bytes)", bytes.len()),
                                 }
                             } else {
                                 raw.to_string()
                             };
-                            out.push(format!("返回内容：\n{}", crate::clip(&text, 20_000)));
+                            out.push(format!("Response body:\n{}", crate::clip(&text, 20_000)));
                         }
-                        Err(_) => out.push("返回内容：读不到（重定向、被缓存清掉或页面已离开）".into()),
+                        Err(_) => out.push("Response body: unavailable (redirect, evicted from cache, or page navigated)".into()),
                     }
                 }
                 Ok(out.join("\n"))
             }
             "route" => {
-                let pattern = a["url"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("route 需要 url 匹配模式"))?.to_string();
+                let pattern = a["url"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("route requires a url pattern"))?.to_string();
                 let body = match &a["body"] {
                     Value::Null => String::new(),
                     Value::String(s) => s.clone(),
                     v => v.to_string(),
                 };
                 if body.len() > 1 << 20 {
-                    bail!("返回内容过大");
+                    bail!("Response body is too large");
                 }
                 let headers: Vec<(String, String)> = a["headers"]
                     .as_object()
                     .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect())
                     .unwrap_or_default();
                 if headers.iter().any(|(k, v)| k.is_empty() || k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n'])) {
-                    bail!("headers 里有无效的名称或值");
+                    bail!("headers contain an invalid name or value");
                 }
                 // A JSON body given as text is still JSON
                 let looks_json = |b: &str| {
@@ -612,12 +611,12 @@ impl Browser {
                     let mut st = self.state();
                     st.routes.retain(|r| r.pattern != pattern);
                     if st.routes.len() >= 50 {
-                        bail!("拦截规则太多（最多 50 条）");
+                        bail!("Too many routes (max 50)");
                     }
                     st.routes.push(route.clone());
                 }
                 self.inner.sync_fetch().await?;
-                Ok(format!("已添加拦截规则：{pattern} → {}", if route.abort { "中止请求".to_string() } else { format!("返回 {}", route.status) }))
+                Ok(format!("Added route: {pattern} -> {}", if route.abort { "abort".to_string() } else { format!("status {}", route.status) }))
             }
             "unroute" => {
                 let n = {
@@ -630,41 +629,41 @@ impl Browser {
                     before - st.routes.len()
                 };
                 self.inner.sync_fetch().await?;
-                Ok(format!("已移除 {n} 条拦截规则"))
+                Ok(format!("Removed {n} route(s)"))
             }
             "clear" => {
                 let tab = self.current()?;
                 self.state().requests.remove(&tab.target_id);
-                Ok("已清空请求记录".into())
+                Ok("Cleared request log".into())
             }
-            other => bail!("未知的 action {other}"),
+            other => bail!("Unknown action: {other}"),
         }
     }
 
-    /// Wait for the oldest finished download not reported yet (among those not in `skip`), and claim it, like
-    /// agent-browser's download ledger: two downloads finishing close together each go to one call
+    /// Wait for the oldest finished download not reported yet (among those not in `skip`), and claim it so two
+    /// downloads finishing close together each go to one call
     async fn next_download(&self, skip: &[String], timeout: Duration) -> Result<String> {
         if self.inner.download_dir.is_none() {
-            bail!("这台主机不允许浏览器下载文件");
+            bail!("Browser downloads are disabled on this host");
         }
         let pick = |st: &crate::browser::State| st.downloads.iter().position(|d| d.state != "inProgress" && !d.claimed && !skip.contains(&d.guid));
         self.wait_until(timeout, |st| pick(st).is_some()).await.map_err(|_| {
             let running = self.state().downloads.iter().filter(|d| d.state == "inProgress").count();
-            if running > 0 { anyhow!("等待下载超时：还有 {running} 个下载没有完成") } else { anyhow!("等待下载超时：没有开始任何下载") }
+            if running > 0 { anyhow!("Timed out waiting for download: {running} download(s) still in progress") } else { anyhow!("Timed out waiting for download: no download started") }
         })?;
         let d = {
             let mut st = self.state();
-            let i = pick(&st).ok_or_else(|| anyhow!("没有下载"))?;
+            let i = pick(&st).ok_or_else(|| anyhow!("No download available"))?;
             st.downloads[i].claimed = true;
             st.downloads[i].clone()
         };
         match (d.state.as_str(), &d.path) {
             ("completed", Some(p)) => {
                 let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-                Ok(format!("已下载 {}（{size} 字节）到 {}", d.name, p.display()))
+                Ok(format!("Downloaded {} ({size} bytes) to {}", d.name, p.display()))
             }
-            ("canceled", _) => bail!("下载 {} 被取消了（页面取消、磁盘空间不足或文件被拦截）", d.name),
-            _ => bail!("下载 {} 没有完成（{}）", d.name, d.state),
+            ("canceled", _) => bail!("Download {} was canceled (by the page, insufficient disk space, or blocked)", d.name),
+            _ => bail!("Download {} did not complete ({})", d.name, d.state),
         }
     }
 
@@ -735,7 +734,7 @@ mod tests {
     #[test]
     fn headers_status_and_cors() {
         let lines = header_lines(&json!({"Cookie": "a=1; b=2", "accept": "text/html", "Authorization": "Bearer xyz"}));
-        assert_eq!(lines, ["accept: text/html", "Authorization: <已隐藏，10 个字符>", "Cookie: <已隐藏，8 个字符>"]);
+        assert_eq!(lines, ["accept: text/html", "Authorization: <redacted, 10 chars>", "Cookie: <redacted, 8 chars>"]);
         assert!(status_matches("404", Some(404)) && !status_matches("404", Some(400)));
         assert!(status_matches("4xx", Some(418)) && !status_matches("4xx", Some(500)));
         assert!(status_matches(">=400", Some(503)) && !status_matches(">=400", Some(302)));

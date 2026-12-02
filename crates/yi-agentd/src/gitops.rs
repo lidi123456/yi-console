@@ -1,11 +1,159 @@
 //! git operations for summarizing session changes: which files changed and their diffs, discarding changes, committing.
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use yi_proto::{error_codes, AppError, ErrorDetail};
+
+fn git_exec_failed(e: std::io::Error) -> anyhow::Error {
+    AppError::i18n(
+        "git.execFailed",
+        format!("Failed to run git (is git installed?): {e}"),
+    )
+    .param("cause", e.to_string())
+    .into()
+}
+
+fn git_wait_failed(e: std::io::Error) -> anyhow::Error {
+    AppError::i18n(
+        "git.waitFailed",
+        format!("Failed while waiting for git process: {e}"),
+    )
+    .param("cause", e.to_string())
+    .into()
+}
+
+fn not_git_repo() -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "git.notRepo",
+        "Not a Git repository",
+    )
+    .into()
+}
+
+fn invalid_path(path: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "git.invalidPath",
+        format!("Invalid path: {path}"),
+    )
+    .param("path", path)
+    .into()
+}
+
+fn invalid_commit(rev: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "git.invalidCommit",
+        format!("Invalid commit reference: {rev}"),
+    )
+    .param("rev", rev)
+    .into()
+}
+
+fn invalid_branch_name(branch: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "git.invalidBranchName",
+        format!("Invalid branch name: {branch}"),
+    )
+    .param("branch", branch)
+    .into()
+}
+
+fn invalid_remote_branch(branch: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "git.invalidRemoteBranch",
+        format!("Invalid remote branch name: {branch}"),
+    )
+    .param("branch", branch)
+    .into()
+}
+
+fn invalid_base_ref(base: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "git.invalidBaseRef",
+        format!("Invalid base reference: {base}"),
+    )
+    .param("base", base)
+    .into()
+}
+
+fn invalid_remote_name(remote: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "git.invalidRemoteName",
+        format!("Invalid remote name: {remote}"),
+    )
+    .param("remote", remote)
+    .into()
+}
+
+fn branch_not_found(branch: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::NOT_FOUND,
+        "git.branchNotFound",
+        format!("Branch not found: {branch}"),
+    )
+    .param("branch", branch)
+    .into()
+}
+
+fn branch_already_exists(branch: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::ALREADY_EXISTS,
+        "git.branchAlreadyExists",
+        format!("Branch already exists: {branch}"),
+    )
+    .param("branch", branch)
+    .into()
+}
+
+fn branch_not_merged(branch: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::BRANCH_NOT_MERGED,
+        "git.branchNotMerged",
+        format!("Branch '{branch}' is not fully merged"),
+    )
+    .param("branch", branch)
+    .into()
+}
+
+fn worktree_not_found(path: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::NOT_FOUND,
+        "git.worktreeNotFound",
+        format!("Worktree not found: {path}"),
+    )
+    .param("path", path)
+    .into()
+}
+
+fn ref_not_found(r: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::NOT_FOUND,
+        "git.refNotFound",
+        format!("Branch or commit not found: {r}"),
+    )
+    .param("ref", r)
+    .into()
+}
+
+fn invalid_checkpoint_ref(r: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "git.invalidCheckpointRef",
+        format!("Invalid checkpoint reference: {r}"),
+    )
+    .param("ref", r)
+    .into()
+}
 
 /// Size limit for a single file's diff; larger ones just get a notice
 const DIFF_MAX: usize = 200 * 1024;
@@ -53,7 +201,7 @@ pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<std::process::Output> {
     git_cmd(cwd, args)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| anyhow!("运行 git 失败（这台机器装了 git 吗）: {e}"))
+        .map_err(git_exec_failed)
 }
 
 fn git_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<std::process::Output> {
@@ -63,7 +211,7 @@ fn git_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<std::proc
     }
     cmd.stdin(Stdio::null())
         .output()
-        .map_err(|e| anyhow!("运行 git 失败（这台机器装了 git 吗）: {e}"))
+        .map_err(git_exec_failed)
 }
 
 fn git_env_ok(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String> {
@@ -85,7 +233,7 @@ fn git_stdin(cwd: &Path, args: &[&str], envs: &[(&str, &str)], input: &[u8]) -> 
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| anyhow!("运行 git 失败（这台机器装了 git 吗）: {e}"))?;
+        .map_err(git_exec_failed)?;
     // Write stdin on a scoped thread while wait_with_output drains stdout/stderr so large payloads cannot deadlock.
     let stdin = child.stdin.take();
     std::thread::scope(|s| {
@@ -96,7 +244,7 @@ fn git_stdin(cwd: &Path, args: &[&str], envs: &[(&str, &str)], input: &[u8]) -> 
         });
         let out = child
             .wait_with_output()
-            .map_err(|e| anyhow!("等待 git 执行失败: {e}"));
+            .map_err(git_wait_failed);
         let _ = writer.join();
         out
     })
@@ -252,7 +400,7 @@ pub(crate) fn check_paths(paths: &[String]) -> Result<()> {
             || Path::new(p).components().any(|c| matches!(c, Component::Prefix(_) | Component::RootDir | Component::ParentDir))
             || p.split(['/', '\\']).any(|c| c == "..")
         {
-            bail!("路径无效: {p}");
+            return Err(invalid_path(p));
         }
     }
     Ok(())
@@ -579,13 +727,13 @@ pub fn log_with(cwd: &str, skip: usize, limit: usize, query: Option<&str>) -> Re
 /// Without paths only statuses and line counts are listed; diffs are returned for the files in paths (relative to the repo root)
 pub fn show(cwd: &str, hash: &str, only: Option<&[String]>) -> Result<Value> {
     if hash.len() < 4 || hash.len() > 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
-        bail!("提交号无效: {hash}");
+        return Err(invalid_commit(hash));
     }
     if let Some(o) = only {
         check_paths(o)?;
     }
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     let full = git_ok(&root, &["rev-parse", "--verify", &format!("{hash}^{{commit}}")])?.trim().to_string();
     let parent = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{full}^1")]).ok().map(|s| s.trim().to_string());
     // No parent: compare with the empty tree (hash-object computes it in the repo's own hash format)
@@ -660,10 +808,10 @@ pub fn blob(cwd: &str, path: &str, rev: &str) -> Result<Value> {
     let hash = rev.strip_suffix('^').unwrap_or(rev);
     let is_hash = hash.len() >= 4 && hash.len() <= 64 && hash.bytes().all(|c| c.is_ascii_hexdigit());
     if rev != "HEAD" && !is_hash && !is_valid_checkpoint_ref(rev) {
-        bail!("提交号无效: {rev}");
+        return Err(invalid_commit(rev));
     }
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     // Backslashes from Windows paths aren't separators in a tree path, while Unix filenames can contain literal `\`
     let norm_path = if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() };
     let spec = format!("{rev}:{norm_path}");
@@ -756,14 +904,14 @@ pub fn discard(cwd: &str, paths: &[String]) -> Result<()> {
             continue;
         }
         if p.split('/').any(|seg| seg == ".git") {
-            bail!("路径无效: {raw}");
+            return Err(invalid_path(raw));
         }
         if seen.insert(p.clone()) {
             norm_paths.push(p);
         }
     }
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     if norm_paths.is_empty() {
         return Ok(());
     }
@@ -926,7 +1074,12 @@ fn check_commit_cmdline_limits(add_args: Option<&[&str]>, commit_args: &[&str], 
     let add_over = add_args.is_some_and(|args| estimate_cmdline_utf16(args) > limit);
     let commit_over = estimate_cmdline_utf16(commit_args) > limit;
     if add_over || commit_over {
-        bail!("选中文件过多，超出当前 Git 版本的命令行长度限制，请分批提交或升级 Git");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "git.tooManyFilesForCmdline",
+            "Too many files selected for this Git version's command-line length limit; commit in smaller batches or upgrade Git",
+        )
+        .into());
     }
     Ok(())
 }
@@ -965,7 +1118,16 @@ fn acquire_index_lock(real_index: &Path) -> Result<IndexLockGuard> {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 9 => {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(e) => bail!("无法锁定 git 索引 ({}): {e}", lock_path.display()),
+            Err(e) => {
+                return Err(AppError::coded(
+                    error_codes::BUSY,
+                    "git.indexLockFailed",
+                    format!("Unable to lock git index ({}): {e}", lock_path.display()),
+                )
+                .param("path", lock_path.display().to_string())
+                .param("cause", e.to_string())
+                .into());
+            }
         }
     }
     unreachable!()
@@ -1113,14 +1275,24 @@ fn commit_with_options(
 ) -> Result<Value> {
     check_paths(paths)?;
     if paths.is_empty() {
-        bail!("没有选文件");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "git.noFilesSelected",
+            "No files selected",
+        )
+        .into());
     }
     let msg = message.trim();
     if msg.is_empty() {
-        bail!("提交说明不能为空");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "git.emptyCommitMessage",
+            "Commit message cannot be empty",
+        )
+        .into());
     }
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     let lit_paths: Vec<String> = paths.iter().map(|p| literal_pathspec(p)).collect();
     let lit_refs: Vec<&str> = lit_paths.iter().map(String::as_str).collect();
     let mut to_add: Vec<&str> = Vec::new();
@@ -1205,7 +1377,11 @@ fn commit_with_options(
     let commit_id = head.trim();
     if let Err(e) = sync_real_index_after_commit(&root, &real_index, tmp_dir, paths, &lit_refs, &pre_entries, use_from_file) {
         eprintln!("git commit created {commit_id} but real index sync failed: {e}");
-        return Ok(json!({ "commit": commit_id, "indexSyncWarning": e.to_string() }));
+        let mut res = json!({ "commit": commit_id, "indexSyncWarning": e.to_string() });
+        if let Some(detail) = e.downcast_ref::<AppError>().and_then(|ae| ae.detail.clone()) {
+            res["indexSyncWarningDetail"] = json!(detail);
+        }
+        return Ok(res);
     }
     Ok(json!({ "commit": commit_id }))
 }
@@ -1558,31 +1734,58 @@ pub fn sanitize_branch_slug(raw: &str) -> Option<String> {
 
 /// Deterministic semantic slug extraction from an initial prompt or session title
 pub fn derive_semantic_slug(text: &str) -> Option<String> {
+    const CANONICAL_PREFIXES: &[&str] = &["fix", "feat", "refactor", "docs", "chore", "perf", "test"];
+    const FIX_VERBS: &[&str] = &[
+        "bugfix", "hotfix", "debug", "resolve", "patch", "repair", "investigate", "troubleshoot",
+    ];
+    const FEAT_VERBS: &[&str] = &[
+        "add", "implement", "support", "create", "introduce", "enable", "build",
+    ];
+    const REFACTOR_VERBS: &[&str] = &[
+        "cleanup", "clean", "optimize", "improve", "simplify", "restructure", "rewrite",
+    ];
+    const DOCS_VERBS: &[&str] = &["doc", "document", "readme"];
+    const FIX_SYMPTOMS: &[&str] = &[
+        "crash", "bug", "error", "exception", "panic", "broken", "regression",
+    ];
+
     let base = sanitize_branch_slug(text)?;
-    let has_action = base.starts_with("fix-") || base.starts_with("feat-") || base.starts_with("refactor-");
-    if has_action {
+    let parts: Vec<&str> = base.split('-').collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let first = parts[0];
+    if CANONICAL_PREFIXES.contains(&first) {
         return Some(base);
     }
-    let action = if ["修复", "排查", "解决", "崩溃", "白屏", "报错", "异常"]
-        .iter()
-        .any(|k| text.contains(k))
-    {
-        Some("fix")
-    } else if ["新增", "添加", "支持", "实现", "增加"].iter().any(|k| text.contains(k)) {
-        Some("feat")
-    } else if ["重构", "优化", "改进"].iter().any(|k| text.contains(k)) {
-        Some("refactor")
-    } else {
-        None
-    };
-    if let Some(act) = action {
-        if base != act {
-            let parts: Vec<String> = std::iter::once(act.to_string())
-                .chain(base.split('-').map(str::to_string))
-                .collect();
-            if let Some(combined) = join_slug_tokens(&parts, 5, 36) {
+    if parts.len() >= 2 {
+        let mapped = if FIX_VERBS.contains(&first) {
+            Some("fix")
+        } else if FEAT_VERBS.contains(&first) {
+            Some("feat")
+        } else if REFACTOR_VERBS.contains(&first) {
+            Some("refactor")
+        } else if DOCS_VERBS.contains(&first) {
+            Some("docs")
+        } else {
+            None
+        };
+        if let Some(act) = mapped {
+            let mut normalized = Vec::with_capacity(parts.len());
+            normalized.push(act.to_string());
+            let rest = if parts.get(1) == Some(&act) { &parts[2..] } else { &parts[1..] };
+            normalized.extend(rest.iter().map(|s| (*s).to_string()));
+            if let Some(combined) = join_slug_tokens(&normalized, 5, 36) {
                 return Some(combined);
             }
+        }
+    }
+    if parts.iter().any(|p| FIX_SYMPTOMS.contains(p)) && base != "fix" {
+        let normalized: Vec<String> = std::iter::once("fix".to_string())
+            .chain(parts.iter().map(|s| (*s).to_string()))
+            .collect();
+        if let Some(combined) = join_slug_tokens(&normalized, 5, 36) {
+            return Some(combined);
         }
     }
     Some(base)
@@ -1669,7 +1872,13 @@ fn resolve_available_branch_name_excluding(
             return Ok(cand);
         }
     }
-    bail!("无法为分支找到可用名称: {desired}")
+    Err(AppError::coded(
+        error_codes::CONFLICT,
+        "git.noAvailableBranchName",
+        format!("Could not find an available branch name for: {desired}"),
+    )
+    .param("name", desired)
+    .into())
 }
 
 /// Pick `desired` if unused (and free of slash-ref hierarchy conflicts), else append `-2`..`-100`
@@ -1685,28 +1894,33 @@ pub fn rename_branch(
     resolve_collision: bool,
 ) -> Result<Value> {
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     let new_branch = new_branch.trim();
     if new_branch.is_empty()
         || new_branch.starts_with('-')
         || git_ok(&root, &["check-ref-format", "--branch", new_branch]).is_err()
     {
-        bail!("分支名无效: {new_branch}");
+        return Err(invalid_branch_name(new_branch));
     }
     let old = match old_branch.map(str::trim).filter(|s| !s.is_empty()) {
         Some(o) => {
             if o.starts_with('-') {
-                bail!("分支名无效: {o}");
+                return Err(invalid_branch_name(o));
             }
             if !git(&root, &["show-ref", "--verify", "-q", &format!("refs/heads/{o}")])
                 .is_ok_and(|out| out.status.success())
             {
-                bail!("找不到分支: {o}");
+                return Err(branch_not_found(o));
             }
             o.to_string()
         }
-        None => current_branch(&root)
-            .ok_or_else(|| anyhow!("当前处于分离头指针状态，无法重命名分支"))?,
+        None => current_branch(&root).ok_or_else(|| {
+            AppError::coded(
+                error_codes::CONFLICT,
+                "git.detachedHeadRename",
+                "HEAD is detached; cannot rename branch",
+            )
+        })?,
     };
     if old == new_branch {
         return Ok(json!({ "oldBranch": old, "branch": new_branch, "changed": false }));
@@ -1728,14 +1942,20 @@ pub fn rename_branch(
             .iter()
             .any(|b| *b == new_branch || (!same_ci_self && b.eq_ignore_ascii_case(new_branch)))
         {
-            bail!("目标分支已存在: {new_branch}");
+            return Err(branch_already_exists(new_branch));
         }
         let new_slash = format!("{new_low}/");
         if others.iter().any(|b| {
             let b_low = b.to_ascii_lowercase();
             b_low.starts_with(&new_slash) || new_low.starts_with(&format!("{b_low}/"))
         }) {
-            bail!("分支名与已有分支层级冲突: {new_branch}");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "git.branchHierarchyConflict",
+                format!("Branch name conflicts with an existing branch hierarchy: {new_branch}"),
+            )
+            .param("branch", new_branch)
+            .into());
         }
         new_branch.to_string()
     };
@@ -1771,15 +1991,27 @@ pub fn worktree_add_with(
     prepare_env: bool,
 ) -> Result<Value> {
     if !safe_name(name) {
-        bail!("worktree 名称只能包含字母、数字、点、下划线和短横线: {name}");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "git.invalidWorktreeName",
+            format!("Worktree name may only contain letters, digits, dots, underscores, and hyphens: {name}"),
+        )
+        .param("name", name)
+        .into());
     }
     let dir_input = crate::paths::expand(cwd);
     let repo = main_repo_root(&dir_input)
         .or_else(|| repo_root(&dir_input))
-        .ok_or_else(|| anyhow!("不是 git 仓库: {cwd}"))?;
+        .ok_or_else(not_git_repo)?;
     let dir = worktree_repo_dir(root, &repo).join(name);
     if dir.exists() {
-        bail!("worktree 目录已存在: {}", dir.display());
+        return Err(AppError::coded(
+            error_codes::ALREADY_EXISTS,
+            "git.worktreeDirAlreadyExists",
+            format!("Worktree directory already exists: {}", dir.display()),
+        )
+        .param("path", dir.display().to_string())
+        .into());
     }
     std::fs::create_dir_all(dir.parent().unwrap())?;
     let path = dir.to_string_lossy().to_string();
@@ -1788,9 +2020,15 @@ pub fn worktree_add_with(
         let raw_branch = branch
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("请指定分支名"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "git.branchRequired",
+                    "Branch name is required",
+                )
+            })?;
         if !is_safe_ref_token(raw_branch) {
-            bail!("分支名无效: {raw_branch}");
+            return Err(invalid_branch_name(raw_branch));
         }
         if git(&repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{raw_branch}")])
             .is_ok_and(|o| o.status.success())
@@ -1804,9 +2042,9 @@ pub fn worktree_add_with(
                 .split_once('/')
                 .map(|(_, rest)| rest)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("远程分支名无效: {raw_branch}"))?;
+                .ok_or_else(|| invalid_remote_branch(raw_branch))?;
             if git_ok(&repo, &["check-ref-format", "--branch", local]).is_err() {
-                bail!("分支名无效: {local}");
+                return Err(invalid_branch_name(local));
             }
             if git(&repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{local}")])
                 .is_ok_and(|o| o.status.success())
@@ -1817,18 +2055,25 @@ pub fn worktree_add_with(
             }
             local.to_string()
         } else {
-            bail!("找不到分支: {raw_branch}");
+            return Err(branch_not_found(raw_branch));
         }
     } else {
         let branch_name = branch.map(str::to_string).unwrap_or_else(|| format!("yi/{name}"));
         let base_ref = base.unwrap_or("HEAD");
+        if base_ref.starts_with('-') {
+            return Err(invalid_base_ref(base_ref));
+        }
         if branch_name.starts_with('-')
-            || base_ref.starts_with('-')
             || git_ok(&repo, &["check-ref-format", "--branch", &branch_name]).is_err()
         {
-            bail!("分支名无效: {branch_name}");
+            return Err(invalid_branch_name(&branch_name));
         }
-        git_ok(&repo, &["worktree", "add", "-b", &branch_name, &path, base_ref])?;
+        if let Err(e) = git_ok(&repo, &["worktree", "add", "-b", &branch_name, &path, base_ref]) {
+            if e.to_string().to_ascii_lowercase().contains("already exists") {
+                return Err(branch_already_exists(&branch_name));
+            }
+            return Err(e);
+        }
         branch_name
     };
 
@@ -1863,10 +2108,21 @@ fn unlink_worktree_deps(wt_dir: &Path) {
 
 /// Remove a worktree made by `worktree_add`; only paths under the worktree root are accepted
 pub fn worktree_remove(root: &Path, path: &str, force: bool, delete_branch: bool) -> Result<()> {
-    let dir = Path::new(path).canonicalize().map_err(|_| anyhow!("worktree 不存在: {path}"))?;
-    let root = root.canonicalize().map_err(|_| anyhow!("worktree 根目录不存在"))?;
+    let dir = Path::new(path).canonicalize().map_err(|_| worktree_not_found(path))?;
+    let root = root.canonicalize().map_err(|_| {
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "git.worktreeRootNotFound",
+            "Worktree root directory does not exist",
+        )
+    })?;
     if !dir.starts_with(&root) || dir == root {
-        bail!("只能删除 worktree 根目录下的 worktree: {path}");
+        return Err(AppError::forbidden(
+            "git.worktreeOutsideRoot",
+            format!("Only worktrees inside the worktree root can be removed: {path}"),
+        )
+        .param("path", path)
+        .into());
     }
     let common = git_ok(&dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
     let common = std::path::PathBuf::from(common.trim());
@@ -1890,7 +2146,7 @@ pub fn worktree_remove(root: &Path, path: &str, force: bool, delete_branch: bool
 /// Remove any linked (non-main) worktree belonging to `cwd`'s repository, including sibling worktrees and prunable entries
 pub fn worktree_remove_in_repo(cwd: &str, path: &str, force: bool, delete_branch: bool) -> Result<()> {
     let dir_input = crate::paths::expand(cwd);
-    let root = repo_root(&dir_input).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir_input).ok_or_else(not_git_repo)?;
     let listed = worktrees_with(cwd, false)?;
     let default_branch = listed["defaultBranch"].as_str().map(str::to_string);
     let req_canon_key = Path::new(path)
@@ -1920,18 +2176,26 @@ pub fn worktree_remove_in_repo(cwd: &str, path: &str, force: bool, delete_branch
                 false
             })
         })
-        .ok_or_else(|| anyhow!("未找到对应的 worktree: {path}"))?
+        .ok_or_else(|| worktree_not_found(path))?
         .clone();
 
     if entry["isMain"].as_bool().unwrap_or(false) {
-        bail!("不能删除主仓库目录");
+        return Err(AppError::forbidden(
+            "git.cannotRemoveMainWorktree",
+            "Cannot remove the main repository directory",
+        )
+        .into());
     }
     if entry["bare"].as_bool().unwrap_or(false) {
-        bail!("不能删除 bare 仓库");
+        return Err(AppError::forbidden(
+            "git.cannotRemoveBareRepo",
+            "Cannot remove a bare repository",
+        )
+        .into());
     }
     let wt_path = entry["path"]
         .as_str()
-        .ok_or_else(|| anyhow!("worktree 路径无效"))?
+        .ok_or_else(|| AppError::i18n("git.invalidWorktreePath", "Invalid worktree path"))?
         .to_string();
     let branch = entry["branch"].as_str().map(str::to_string);
     let prunable = entry["prunable"].as_bool().unwrap_or(false);
@@ -1957,7 +2221,13 @@ pub fn worktree_remove_in_repo(cwd: &str, path: &str, force: bool, delete_branch
                 .is_ok_and(|o| o.status.success())
             {
                 let flag = if force { "-D" } else { "-d" };
-                git_ok(&common, &["branch", flag, &b])?;
+                if let Err(e) = git_ok(&common, &["branch", flag, &b]) {
+                    let msg = e.to_string();
+                    if !force && (msg.contains("not fully merged") || msg.contains("git branch -D")) {
+                        return Err(branch_not_merged(&b));
+                    }
+                    return Err(e);
+                }
             }
         }
     }
@@ -2009,24 +2279,46 @@ pub fn worktree_prune_excluding(
             let merged = w["merged"].as_bool().unwrap_or(false);
 
             if is_current {
-                skipped.push(json!({ "path": wt_path, "reason": "当前正在浏览此 Worktree" }));
+                skipped.push(json!({
+                    "path": wt_path,
+                    "reason": "Currently browsing this worktree",
+                    "reasonDetail": ErrorDetail::new("git.pruneSkipCurrent"),
+                }));
                 continue;
             }
             if exclude_keys.contains(&raw_k) || exclude_keys.contains(&canon_k) {
-                skipped.push(json!({ "path": wt_path, "reason": "该 Worktree 仍有打开的会话绑定" }));
+                skipped.push(json!({
+                    "path": wt_path,
+                    "reason": "This worktree still has an active session bound to it",
+                    "reasonDetail": ErrorDetail::new("git.pruneSkipActiveSession"),
+                }));
                 continue;
             }
             if !prunable && dirty_count > 0 {
-                skipped.push(json!({ "path": wt_path, "reason": "存在未提交改动" }));
+                skipped.push(json!({
+                    "path": wt_path,
+                    "reason": "Worktree has uncommitted changes",
+                    "reasonDetail": ErrorDetail::new("git.pruneSkipDirty"),
+                }));
                 continue;
             }
             if !prunable && !merged {
-                skipped.push(json!({ "path": wt_path, "reason": "尚未合并到默认分支" }));
+                skipped.push(json!({
+                    "path": wt_path,
+                    "reason": "Branch has not been merged into the default branch",
+                    "reasonDetail": ErrorDetail::new("git.pruneSkipUnmerged"),
+                }));
                 continue;
             }
             match worktree_remove_in_repo(cwd, wt_path, false, delete_branches) {
                 Ok(()) => removed.push(wt_path.to_string()),
-                Err(e) => skipped.push(json!({ "path": wt_path, "reason": e.to_string() })),
+                Err(e) => {
+                    let mut entry = json!({ "path": wt_path, "reason": e.to_string() });
+                    if let Some(detail) = e.downcast_ref::<AppError>().and_then(|ae| ae.detail.clone()) {
+                        entry["reasonDetail"] = json!(detail);
+                    }
+                    skipped.push(entry);
+                }
             }
         }
     }
@@ -2239,10 +2531,12 @@ pub fn worktree_add_session(
     temporary_branch: bool,
 ) -> Result<(String, yi_proto::SessionWorktree)> {
     let dir = crate::paths::expand(cwd);
-    let main_repo = main_repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库: {cwd}"))?;
+    let main_repo = main_repo_root(&dir).ok_or_else(not_git_repo)?;
     let base_arg = base.map(str::trim).filter(|s| !s.is_empty());
-    if base_arg.is_some_and(|b| b.starts_with('-')) {
-        bail!("基准分支无效");
+    if let Some(b) = base_arg {
+        if b.starts_with('-') {
+            return Err(invalid_base_ref(b));
+        }
     }
     let base_branch = match base_arg {
         Some(b) => {
@@ -2286,11 +2580,21 @@ pub fn worktree_add_session(
     let added = worktree_add(root, &main_cwd, folder_name, Some(&chosen_branch), base_for_add)?;
     let wt_path = added["path"]
         .as_str()
-        .ok_or_else(|| anyhow!("worktree 创建结果缺少路径"))?
+        .ok_or_else(|| {
+            AppError::i18n(
+                "git.worktreeCreateMissingPath",
+                "Worktree creation result is missing path",
+            )
+        })?
         .to_string();
     let wt_branch = added["branch"]
         .as_str()
-        .ok_or_else(|| anyhow!("worktree 创建结果缺少分支"))?
+        .ok_or_else(|| {
+            AppError::i18n(
+                "git.worktreeCreateMissingBranch",
+                "Worktree creation result is missing branch",
+            )
+        })?
         .to_string();
     prepare_worktree_env(&main_repo, Path::new(&wt_path));
     Ok((
@@ -2760,22 +3064,27 @@ pub fn branches_with(cwd: &str, include_remote: bool) -> Result<Value> {
 pub fn checkout(cwd: &str, branch: &str, create: bool, base: Option<&str>) -> Result<Value> {
     let branch = branch.trim();
     if branch.is_empty() || branch.starts_with('-') {
-        bail!("分支名无效: {branch}");
+        return Err(invalid_branch_name(branch));
     }
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     if git_ok(&root, &["check-ref-format", "--branch", branch]).is_err() {
-        bail!("分支名无效: {branch}");
+        return Err(invalid_branch_name(branch));
     }
     if create {
         let mut args = vec!["checkout", "-b", branch];
         if let Some(b) = base.map(str::trim).filter(|s| !s.is_empty()) {
             if b.starts_with('-') {
-                bail!("基准分支无效: {b}");
+                return Err(invalid_base_ref(b));
             }
             args.push(b);
         }
-        git_ok(&root, &args)?;
+        if let Err(e) = git_ok(&root, &args) {
+            if e.to_string().to_ascii_lowercase().contains("already exists") {
+                return Err(branch_already_exists(branch));
+            }
+            return Err(e);
+        }
         Ok(json!({ "branch": branch }))
     } else if git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
         .is_ok_and(|o| o.status.success())
@@ -2789,9 +3098,9 @@ pub fn checkout(cwd: &str, branch: &str, create: bool, base: Option<&str>) -> Re
             .split_once('/')
             .map(|(_, rest)| rest)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("远程分支名无效: {branch}"))?;
+            .ok_or_else(|| invalid_remote_branch(branch))?;
         if git_ok(&root, &["check-ref-format", "--branch", local]).is_err() {
-            bail!("分支名无效: {local}");
+            return Err(invalid_branch_name(local));
         }
         if git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{local}")])
             .is_ok_and(|o| o.status.success())
@@ -2810,11 +3119,11 @@ pub fn checkout(cwd: &str, branch: &str, create: bool, base: Option<&str>) -> Re
 /// Push the current branch to its upstream or to `remote` (setting upstream when absent)
 pub fn push(cwd: &str, remote: Option<&str>, branch: Option<&str>, set_upstream: bool) -> Result<Value> {
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     let current_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
         Some(b) => {
             if b.starts_with('-') || git_ok(&root, &["check-ref-format", "--branch", b]).is_err() {
-                bail!("分支名无效: {b}");
+                return Err(invalid_branch_name(b));
             }
             b.to_string()
         }
@@ -2822,12 +3131,18 @@ pub fn push(cwd: &str, remote: Option<&str>, branch: Option<&str>, set_upstream:
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow!("当前处于分离头指针状态，请先切换到分支再推送"))?,
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::CONFLICT,
+                    "git.detachedHeadPush",
+                    "HEAD is detached; switch to a branch before pushing",
+                )
+            })?,
     };
     let explicit_remote = remote.map(str::trim).filter(|s| !s.is_empty());
     if let Some(r) = explicit_remote {
         if r.starts_with('-') {
-            bail!("远程仓库名无效: {r}");
+            return Err(invalid_remote_name(r));
         }
     }
     let has_upstream = git(&root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
@@ -2845,7 +3160,12 @@ pub fn push(cwd: &str, remote: Option<&str>, branch: Option<&str>, set_upstream:
             let remotes = git_ok(&root, &["remote"])?;
             let list: Vec<&str> = remotes.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
             if list.is_empty() {
-                bail!("未配置远程仓库（remote）");
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "git.noRemoteConfigured",
+                    "No Git remote is configured",
+                )
+                .into());
             }
             if list.contains(&"origin") {
                 "origin".to_string()
@@ -2887,11 +3207,11 @@ fn combine_git_output(out: &std::process::Output) -> String {
 /// Fetch updates from remote(s)
 pub fn fetch(cwd: &str, remote: Option<&str>, prune: bool) -> Result<Value> {
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     let explicit_remote = remote.map(str::trim).filter(|s| !s.is_empty());
     if let Some(r) = explicit_remote {
         if r.starts_with('-') || !is_safe_ref_token(r) {
-            bail!("远程仓库名无效: {r}");
+            return Err(invalid_remote_name(r));
         }
     }
     let mut args = vec!["fetch"];
@@ -2906,7 +3226,10 @@ pub fn fetch(cwd: &str, remote: Option<&str>, prune: bool) -> Result<Value> {
     let out = git(&root, &args)?;
     let combined = combine_git_output(&out);
     if !out.status.success() {
-        bail!("{}", if combined.is_empty() { "拉取远程更新失败".into() } else { combined });
+        if combined.is_empty() {
+            return Err(AppError::i18n("git.fetchFailed", "Failed to fetch remote updates").into());
+        }
+        bail!("{combined}");
     }
     Ok(json!({ "output": combined }))
 }
@@ -2914,12 +3237,18 @@ pub fn fetch(cwd: &str, remote: Option<&str>, prune: bool) -> Result<Value> {
 /// Pull remote updates into the current branch
 pub fn pull(cwd: &str, rebase: bool) -> Result<Value> {
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     let current_branch = git_ok(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("当前处于分离头指针状态，请先切换到分支再拉取"))?;
+        .ok_or_else(|| {
+            AppError::coded(
+                error_codes::CONFLICT,
+                "git.detachedHeadPull",
+                "HEAD is detached; switch to a branch before pulling",
+            )
+        })?;
     let mut args = vec!["pull"];
     if rebase {
         args.push("--rebase");
@@ -2930,7 +3259,10 @@ pub fn pull(cwd: &str, rebase: bool) -> Result<Value> {
         if rebase {
             let _ = git(&root, &["rebase", "--abort"]);
         }
-        bail!("{}", if combined.is_empty() { "拉取更新失败".into() } else { combined });
+        if combined.is_empty() {
+            return Err(AppError::i18n("git.pullFailed", "Failed to pull remote updates").into());
+        }
+        bail!("{combined}");
     }
     Ok(json!({ "branch": current_branch, "output": combined }))
 }
@@ -2940,14 +3272,14 @@ pub fn pull(cwd: &str, rebase: bool) -> Result<Value> {
 pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, message: Option<&str>) -> Result<Value> {
     let source = source.trim();
     if source.is_empty() || !is_safe_ref_token(source) {
-        bail!("分支名无效: {source}");
+        return Err(invalid_branch_name(source));
     }
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     if !git(&root, &["rev-parse", "--verify", "-q", &format!("{source}^{{commit}}")])
         .is_ok_and(|o| o.status.success())
     {
-        bail!("找不到分支或提交: {source}");
+        return Err(ref_not_found(source));
     }
 
     let (target_dir, target_branch) = match target.map(str::trim).filter(|s| !s.is_empty()) {
@@ -2956,17 +3288,35 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
                 .ok()
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow!("当前处于分离头指针状态，请先切换到分支再合并"))?;
+                .ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::CONFLICT,
+                        "git.detachedHeadMerge",
+                        "HEAD is detached; switch to a branch before merging",
+                    )
+                })?;
             (root.clone(), cur)
         }
         Some(t) => {
             if !is_safe_ref_token(t) {
-                bail!("目标分支无效: {t}");
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "git.invalidTargetBranch",
+                    format!("Invalid target branch: {t}"),
+                )
+                .param("branch", t)
+                .into());
             }
             if !git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{t}")])
                 .is_ok_and(|o| o.status.success())
             {
-                bail!("找不到目标分支: {t}");
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "git.targetBranchNotFound",
+                    format!("Target branch not found: {t}"),
+                )
+                .param("branch", t)
+                .into());
             }
             let listed = worktrees_with(cwd, false)?;
             let matched_wt = listed["worktrees"]
@@ -2986,7 +3336,12 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
                 let main_dir = main_repo_root(&dir).unwrap_or_else(|| root.clone());
                 let st = git_ok(&main_dir, &["status", "--porcelain"])?;
                 if !st.trim().is_empty() {
-                    bail!("目标分支未检出且主仓库有未提交改动，请先提交或清理");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "git.mainRepoDirtyForTarget",
+                        "Target branch is not checked out and the main repository has uncommitted changes; commit or clean them first",
+                    )
+                    .into());
                 }
                 git_ok(&main_dir, &["checkout", t])?;
                 (main_dir, t.to_string())
@@ -2995,25 +3350,40 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
     };
 
     if source == target_branch {
-        bail!("源分支与目标分支相同");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "git.sameSourceAndTarget",
+            "Source and target branches are the same",
+        )
+        .into());
     }
     let st = git_ok(&target_dir, &["status", "--porcelain"])?;
     if !st.trim().is_empty() {
-        bail!("目标分支目录有未提交改动，请先提交或清理后再合并");
+        return Err(AppError::coded(
+            error_codes::CONFLICT,
+            "git.targetWorktreeDirty",
+            "Target branch directory has uncommitted changes; commit or clean them before merging",
+        )
+        .into());
     }
 
     if squash {
         let out = git(&target_dir, &["merge", "--squash", source])?;
         if !out.status.success() {
             let _ = git(&target_dir, &["reset", "--merge"]);
-            bail!("合并存在冲突，已自动中止，请在终端手动解决冲突");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "git.mergeConflictAborted",
+                "Merge conflicts detected; merge was aborted automatically. Resolve conflicts in the terminal",
+            )
+            .into());
         }
         let staged = git(&target_dir, &["diff", "--cached", "--quiet"])?;
         if staged.status.success() {
             return Ok(json!({
                 "source": source,
                 "target": target_branch,
-                "output": "已经是最新，无需合并",
+                "output": "Already up to date.",
                 "alreadyUpToDate": true,
             }));
         }
@@ -3026,7 +3396,10 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
         let combined = combine_git_output(&commit_out);
         if !commit_out.status.success() {
             let _ = git(&target_dir, &["reset", "--merge"]);
-            bail!("{}", if combined.is_empty() { "提交合并结果失败".into() } else { combined });
+            if combined.is_empty() {
+                return Err(AppError::i18n("git.mergeCommitFailed", "Failed to commit merge result").into());
+            }
+            bail!("{combined}");
         }
         Ok(json!({
             "source": source,
@@ -3038,7 +3411,12 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
         let combined = combine_git_output(&out);
         if !out.status.success() {
             let _ = git(&target_dir, &["merge", "--abort"]);
-            bail!("合并存在冲突，已自动中止，请在终端手动解决冲突");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "git.mergeConflictAborted",
+                "Merge conflicts detected; merge was aborted automatically. Resolve conflicts in the terminal",
+            )
+            .into());
         }
         let lower = combined.to_ascii_lowercase();
         let already_up_to_date =
@@ -3056,29 +3434,45 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
 pub fn rebase(cwd: &str, onto: &str) -> Result<Value> {
     let onto = onto.trim();
     if onto.is_empty() || !is_safe_ref_token(onto) {
-        bail!("基准分支无效: {onto}");
+        return Err(invalid_base_ref(onto));
     }
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     let current_branch = git_ok(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("当前处于分离头指针状态，无法变基"))?;
+        .ok_or_else(|| {
+            AppError::coded(
+                error_codes::CONFLICT,
+                "git.detachedHeadRebase",
+                "HEAD is detached; cannot rebase",
+            )
+        })?;
     if !git(&root, &["rev-parse", "--verify", "-q", &format!("{onto}^{{commit}}")])
         .is_ok_and(|o| o.status.success())
     {
-        bail!("找不到分支或提交: {onto}");
+        return Err(ref_not_found(onto));
     }
     let st = git_ok(&root, &["status", "--porcelain"])?;
     if !st.trim().is_empty() {
-        bail!("当前工作区有未提交改动，请先提交或放弃后再变基");
+        return Err(AppError::coded(
+            error_codes::CONFLICT,
+            "git.dirtyWorktreeForRebase",
+            "Working tree has uncommitted changes; commit or discard them before rebasing",
+        )
+        .into());
     }
     let out = git(&root, &["rebase", onto])?;
     let combined = combine_git_output(&out);
     if !out.status.success() {
         let _ = git(&root, &["rebase", "--abort"]);
-        bail!("变基存在冲突，已自动中止，请在终端手动处理");
+        return Err(AppError::coded(
+            error_codes::CONFLICT,
+            "git.rebaseConflictAborted",
+            "Rebase conflicts detected; rebase was aborted automatically. Resolve conflicts in the terminal",
+        )
+        .into());
     }
     Ok(json!({
         "branch": current_branch,
@@ -3091,25 +3485,31 @@ pub fn rebase(cwd: &str, onto: &str) -> Result<Value> {
 pub fn branch_delete(cwd: &str, branch: &str, force: bool) -> Result<Value> {
     let branch = branch.trim();
     if branch.is_empty() || branch.starts_with('-') {
-        bail!("分支名无效: {branch}");
+        return Err(invalid_branch_name(branch));
     }
     let dir = crate::paths::expand(cwd);
-    let root = repo_root(&dir).ok_or_else(|| anyhow!("不是 git 仓库"))?;
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     if git_ok(&root, &["check-ref-format", "--branch", branch]).is_err() {
-        bail!("分支名无效: {branch}");
+        return Err(invalid_branch_name(branch));
     }
     let listed = worktrees_with(cwd, false)?;
     if listed["worktrees"]
         .as_array()
         .is_some_and(|arr| arr.iter().any(|w| w["branch"].as_str() == Some(branch)))
     {
-        bail!("分支 {branch} 正被 Worktree 占用，请先切换或删除对应 Worktree");
+        return Err(AppError::coded(
+            error_codes::CONFLICT,
+            "git.branchOccupiedByWorktree",
+            format!("Branch '{branch}' is checked out in a worktree; switch or remove that worktree first"),
+        )
+        .param("branch", branch)
+        .into());
     }
     let flag = if force { "-D" } else { "-d" };
     if let Err(e) = git_ok(&root, &["branch", flag, branch]) {
         let msg = e.to_string();
         if !force && (msg.contains("not fully merged") || msg.contains("git branch -D")) {
-            return Err(yi_proto::AppError::branch_not_merged(msg).into());
+            return Err(branch_not_merged(branch));
         }
         return Err(e);
     }
@@ -3140,7 +3540,7 @@ pub fn branch_diff(cwd: &str, base: Option<&str>, with_diff: bool, only: Option<
     let chosen_base = match base.map(str::trim).filter(|s| !s.is_empty()) {
         Some(b) => {
             if b.starts_with('-') {
-                bail!("基准分支无效: {b}");
+                return Err(invalid_base_ref(b));
             }
             b.to_string()
         }
@@ -3976,7 +4376,8 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                             "mode": "branch",
                             "branch": branch,
                             "files": [],
-                            "error": "未找到可用的基准分支",
+                            "error": "No available base branch found",
+                            "errorDetail": ErrorDetail::new("git.noBaseBranchFound"),
                         }));
                     }
                 },
@@ -3994,7 +4395,8 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                     "base": chosen_base,
                     "target": chosen_target,
                     "files": [],
-                    "error": format!("找不到分支或提交: {chosen_base}"),
+                    "error": format!("Branch or commit not found: {chosen_base}"),
+                    "errorDetail": ErrorDetail::new("git.refNotFound").param("ref", chosen_base.as_str()),
                 }));
             }
             if !is_safe_ref_token(&chosen_target) {
@@ -4005,7 +4407,8 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                     "base": chosen_base,
                     "target": chosen_target,
                     "files": [],
-                    "error": format!("找不到分支或提交: {chosen_target}"),
+                    "error": format!("Branch or commit not found: {chosen_target}"),
+                    "errorDetail": ErrorDetail::new("git.refNotFound").param("ref", chosen_target.as_str()),
                 }));
             }
             let Ok(base_oid) = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{chosen_base}^{{commit}}")]) else {
@@ -4016,7 +4419,8 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                     "base": chosen_base,
                     "target": chosen_target,
                     "files": [],
-                    "error": format!("找不到分支或提交: {chosen_base}"),
+                    "error": format!("Branch or commit not found: {chosen_base}"),
+                    "errorDetail": ErrorDetail::new("git.refNotFound").param("ref", chosen_base.as_str()),
                 }));
             };
             let base_oid = base_oid.trim().to_string();
@@ -4028,7 +4432,8 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                     "base": chosen_base,
                     "target": chosen_target,
                     "files": [],
-                    "error": format!("找不到分支或提交: {chosen_target}"),
+                    "error": format!("Branch or commit not found: {chosen_target}"),
+                    "errorDetail": ErrorDetail::new("git.refNotFound").param("ref", chosen_target.as_str()),
                 }));
             };
             let target_oid = target_oid.trim().to_string();
@@ -4044,7 +4449,8 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                     "targetIsHead": target_is_head,
                     "includeUncommitted": include_uncommitted,
                     "files": [],
-                    "error": "两个分支没有共同祖先",
+                    "error": "The two branches share no common ancestor",
+                    "errorDetail": ErrorDetail::new("git.noCommonAncestor"),
                 }));
             };
             let merge_base = mb_raw.trim().to_string();
@@ -4286,7 +4692,8 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                         "branch": branch,
                         "commits": [],
                         "files": [],
-                        "error": format!("找不到提交: {raw}"),
+                        "error": format!("Commit not found: {raw}"),
+                        "errorDetail": ErrorDetail::new("git.commitNotFound").param("commit", raw.as_str()),
                     }));
                 }
                 let Ok(full) = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{raw}^{{commit}}")]) else {
@@ -4296,7 +4703,8 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                         "branch": branch,
                         "commits": [],
                         "files": [],
-                        "error": format!("找不到提交: {raw}"),
+                        "error": format!("Commit not found: {raw}"),
+                        "errorDetail": ErrorDetail::new("git.commitNotFound").param("commit", raw.as_str()),
                     }));
                 };
                 let full = full.trim().to_string();
@@ -4307,7 +4715,12 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                 let line = info.trim_end_matches(&['\n', '\r'][..]);
                 let f: Vec<&str> = line.splitn(6, FS).collect();
                 let [hash, short, parents, author, time, subject] = f[..] else {
-                    bail!("无法解析提交信息: {full}");
+                    return Err(AppError::i18n(
+                        "git.parseCommitFailed",
+                        format!("Failed to parse commit metadata: {full}"),
+                    )
+                    .param("commit", full)
+                    .into());
                 };
                 metas.push(Meta {
                     hash: hash.to_string(),
@@ -4507,7 +4920,7 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                     "files": [],
                 }));
             }
-            let err_res = |msg: String| {
+            let err_res = |msg: String, detail: ErrorDetail| {
                 Ok(json!({
                     "repo": repo,
                     "mode": "range",
@@ -4515,46 +4928,77 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                     "rangeExpr": raw,
                     "files": [],
                     "error": msg,
+                    "errorDetail": detail,
                 }))
             };
             if raw.len() > 256 || raw.starts_with('-') {
-                return err_res(format!("范围表达式无效: {raw}"));
+                return err_res(
+                    format!("Invalid range expression: {raw}"),
+                    ErrorDetail::new("git.invalidRangeExpr").param("range", raw),
+                );
             }
             let (base_oid, end_oid) = if let Some((left, right)) = raw.split_once("...") {
                 let right = if right.is_empty() { "HEAD" } else { right };
                 if left.is_empty() || !is_safe_ref_token(left) || !is_safe_ref_token(right) {
-                    return err_res(format!("范围表达式无效: {raw}"));
+                    return err_res(
+                        format!("Invalid range expression: {raw}"),
+                        ErrorDetail::new("git.invalidRangeExpr").param("range", raw),
+                    );
                 }
                 let Ok(l_oid) = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{left}^{{commit}}")]) else {
-                    return err_res(format!("找不到分支或提交: {left}"));
+                    return err_res(
+                        format!("Branch or commit not found: {left}"),
+                        ErrorDetail::new("git.refNotFound").param("ref", left),
+                    );
                 };
                 let Ok(r_oid) = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{right}^{{commit}}")]) else {
-                    return err_res(format!("找不到分支或提交: {right}"));
+                    return err_res(
+                        format!("Branch or commit not found: {right}"),
+                        ErrorDetail::new("git.refNotFound").param("ref", right),
+                    );
                 };
                 let l_oid = l_oid.trim().to_string();
                 let r_oid = r_oid.trim().to_string();
                 let Ok(mb) = git_ok(&root, &["merge-base", &l_oid, &r_oid]) else {
-                    return err_res("两个分支没有共同祖先".to_string());
+                    return err_res(
+                        "The two branches share no common ancestor".to_string(),
+                        ErrorDetail::new("git.noCommonAncestor"),
+                    );
                 };
                 (mb.trim().to_string(), r_oid)
             } else if let Some((left, right)) = raw.split_once("..") {
                 let right = if right.is_empty() { "HEAD" } else { right };
                 if left.is_empty() || right.contains("..") || !is_safe_ref_token(left) || !is_safe_ref_token(right) {
-                    return err_res(format!("范围表达式无效: {raw}"));
+                    return err_res(
+                        format!("Invalid range expression: {raw}"),
+                        ErrorDetail::new("git.invalidRangeExpr").param("range", raw),
+                    );
                 }
                 let Ok(l_oid) = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{left}^{{commit}}")]) else {
-                    return err_res(format!("找不到分支或提交: {left}"));
+                    return err_res(
+                        format!("Branch or commit not found: {left}"),
+                        ErrorDetail::new("git.refNotFound").param("ref", left),
+                    );
                 };
                 let Ok(r_oid) = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{right}^{{commit}}")]) else {
-                    return err_res(format!("找不到分支或提交: {right}"));
+                    return err_res(
+                        format!("Branch or commit not found: {right}"),
+                        ErrorDetail::new("git.refNotFound").param("ref", right),
+                    );
                 };
                 (l_oid.trim().to_string(), r_oid.trim().to_string())
             } else {
                 if !is_safe_ref_token(raw) {
-                    return err_res(format!("范围表达式无效: {raw}"));
+                    return err_res(
+                        format!("Invalid range expression: {raw}"),
+                        ErrorDetail::new("git.invalidRangeExpr").param("range", raw),
+                    );
                 }
                 let Ok(end_oid) = git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{raw}^{{commit}}")]) else {
-                    return err_res(format!("找不到提交: {raw}"));
+                    return err_res(
+                        format!("Commit not found: {raw}"),
+                        ErrorDetail::new("git.commitNotFound").param("commit", raw),
+                    );
                 };
                 let end_oid = end_oid.trim().to_string();
                 let base_oid = match git_ok(&root, &["rev-parse", "--verify", "-q", &format!("{end_oid}^1")]) {
@@ -4578,7 +5022,13 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
                 "files": files,
             }))
         }
-        _ => bail!("不支持的审阅范围模式: {mode}"),
+        _ => Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "git.unsupportedReviewMode",
+            format!("Unsupported review scope mode: {mode}"),
+        )
+        .param("mode", mode)
+        .into()),
     }
 }
 
@@ -4642,7 +5092,7 @@ fn write_working_tree(root: &Path) -> Result<Option<String>> {
 /// under `refs/yi/checkpoints/<sid>/<name>`. Returns `Ok(None)` for non-git directories or oversized untracked trees.
 pub fn capture_checkpoint(cwd: &str, ref_name: &str) -> Result<Option<String>> {
     if !is_valid_checkpoint_ref(ref_name) {
-        bail!("快照引用无效: {ref_name}");
+        return Err(invalid_checkpoint_ref(ref_name));
     }
     let dir = crate::paths::expand(cwd);
     let Some(root) = repo_root(&dir) else {
@@ -4669,8 +5119,11 @@ pub fn diff_stat_refs_filtered(cwd: &str, base_ref: &str, end_ref: &str, only: O
     if let Some(o) = only {
         check_paths(o)?;
     }
-    if !is_valid_checkpoint_ref(base_ref) || !is_valid_checkpoint_ref(end_ref) {
-        bail!("快照引用无效");
+    if !is_valid_checkpoint_ref(base_ref) {
+        return Err(invalid_checkpoint_ref(base_ref));
+    }
+    if !is_valid_checkpoint_ref(end_ref) {
+        return Err(invalid_checkpoint_ref(end_ref));
     }
     let dir = crate::paths::expand(cwd);
     let Some(root) = repo_root(&dir) else {
@@ -4710,8 +5163,11 @@ pub fn ref_diff(cwd: &str, base_ref: &str, end_ref: &str, with_diff: bool, only:
     if let Some(o) = only {
         check_paths(o)?;
     }
-    if !is_valid_checkpoint_ref(base_ref) || !is_valid_checkpoint_ref(end_ref) {
-        bail!("快照引用无效");
+    if !is_valid_checkpoint_ref(base_ref) {
+        return Err(invalid_checkpoint_ref(base_ref));
+    }
+    if !is_valid_checkpoint_ref(end_ref) {
+        return Err(invalid_checkpoint_ref(end_ref));
     }
     let dir = crate::paths::expand(cwd);
     let Some(root) = repo_root(&dir) else {
@@ -4964,13 +5420,34 @@ mod tests {
         assert!(en_slug.starts_with("fix-white-screen"), "{en_slug}");
         assert!(is_strong_ascii_slug(en_prompt, &en_slug));
 
+        assert_eq!(
+            derive_semantic_slug("Bugfix login timeout").as_deref(),
+            Some("fix-login-timeout")
+        );
+        assert_eq!(
+            derive_semantic_slug("Implement SideChatTab branch rename").as_deref(),
+            Some("feat-sidechattab-branch-rename")
+        );
+        assert_eq!(
+            derive_semantic_slug("Optimize history import speed").as_deref(),
+            Some("refactor-history-import-speed")
+        );
+        assert_eq!(
+            derive_semantic_slug("Document relay handshake").as_deref(),
+            Some("docs-relay-handshake")
+        );
+        assert_eq!(
+            derive_semantic_slug("Startup crash on Windows").as_deref(),
+            Some("fix-startup-crash-windows")
+        );
+
         let zh_prompt = "排查删除 ai 审阅旁路后白屏的问题";
         if let Some(zh_slug) = derive_semantic_slug(zh_prompt) {
             assert!(!is_strong_ascii_slug(zh_prompt, &zh_slug));
         }
         let zh_mixed = "新增 SideChatTab 分支重命名功能";
         let zh_mixed_slug = derive_semantic_slug(zh_mixed).unwrap();
-        assert!(zh_mixed_slug.starts_with("feat-sidechattab"), "{zh_mixed_slug}");
+        assert_eq!(zh_mixed_slug, "sidechattab");
         assert!(!is_strong_ascii_slug(zh_mixed, &zh_mixed_slug));
 
         assert_eq!(

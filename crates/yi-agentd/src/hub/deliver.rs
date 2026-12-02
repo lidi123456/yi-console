@@ -26,33 +26,33 @@ impl Hub {
         reads: Vec<String>,
     ) -> Result<()> {
         let rt = self.get(id)?;
-        if let Some(msg) = rt.busy_transition_error() {
-            bail!("{msg}");
+        if let Some(err) = rt.busy_transition_error() {
+            return Err(err.into());
         }
         {
             let info = rt.info.lock().unwrap();
             if !info.tool.has_process() {
-                bail!("文件会话不能发送消息");
+                return Err(AppError::unsupported("session.filesNoMessages", "Files sessions cannot send messages").into());
             }
             if info.mode == SessionMode::Terminal && !images.is_empty() {
-                bail!("终端模式不支持发送图片");
+                return Err(AppError::unsupported("session.terminalNoImages", "Terminal mode does not support sending images").into());
             }
         }
         // Validate and save images first, so a failure doesn't start the process
         let (refs, prompt_images) = self.save_images(id, images)?;
         let _delivery = rt.delivery_lock.lock().unwrap();
-        if let Some(msg) = rt.busy_transition_error() {
+        if let Some(err) = rt.busy_transition_error() {
             self.remove_images(id, &refs);
-            bail!("{msg}");
+            return Err(err.into());
         }
         let info = rt.info.lock().unwrap().clone();
         if !info.tool.has_process() {
             self.remove_images(id, &refs);
-            bail!("文件会话不能发送消息");
+            return Err(AppError::unsupported("session.filesNoMessages", "Files sessions cannot send messages").into());
         }
         if info.mode == SessionMode::Terminal && !refs.is_empty() {
             self.remove_images(id, &refs);
-            bail!("终端模式不支持发送图片");
+            return Err(AppError::unsupported("session.terminalNoImages", "Terminal mode does not support sending images").into());
         }
         // The user carried on by hand: the automatic continue is no longer needed
         self.cancel_resume(id, "manual");
@@ -71,7 +71,7 @@ impl Hub {
             }
         }
         if !busy && info.mode == SessionMode::Structured && self.running_tx(&rt).is_some() {
-            // Turning computer use off reloads the tool here without its MCP entry, as OpenBot reloads the session
+            // Turning computer use off reloads the tool here without its MCP entry.
             let desktop = info.computer_use && self.desktop.mcp_config(id).is_some();
             let resolved = self.accounts.resolve(info.tool, info.account_id.as_deref());
             let expected = self.session_launch_fingerprint(&self.settings.read().unwrap(), &info, desktop, resolved.as_ref());
@@ -126,7 +126,7 @@ impl Hub {
             }
             match crate::session_mcp::grant(self, &info.id, t) {
                 Ok(()) => added.push(t.clone()),
-                Err(e) => crate::warn!("会话读取授权失败 {} -> {t}: {e}", info.id),
+                Err(e) => crate::warn!("failed to grant session read access {} -> {t}: {e}", info.id),
             }
         }
         let r = self.deliver_tracked(rt, info, text, refs, prompt_images, origin);
@@ -159,9 +159,9 @@ impl Hub {
         item: Queued,
         pause_on_error: Option<&str>,
     ) -> Result<()> {
-        if let Some(msg) = rt.busy_transition_error() {
+        if let Some(err) = rt.busy_transition_error() {
             self.requeue_front_locked(rt, item, pause_on_error);
-            bail!("{msg}");
+            return Err(err.into());
         }
         let id = rt.info.lock().unwrap().id.clone();
         let prompt_images = match self.load_images(&id, &item.images) {
@@ -304,7 +304,9 @@ impl Hub {
                 let spec = self.spec_for(info, false, 120, 32).map_err(DeliverError::BeforeCommit)?;
                 let tx2 = self.launch_if_stopped(rt, spec).map_err(DeliverError::BeforeCommit)?;
                 if tx2.send(AdapterCmd::Send(prompt)).is_err() {
-                    return Err(DeliverError::BeforeCommit(anyhow!("会话已结束")));
+                    return Err(DeliverError::BeforeCommit(
+                        AppError::i18n("session.ended", "Session has ended").into(),
+                    ));
                 }
             }
             return Ok(());
@@ -401,7 +403,9 @@ impl Hub {
                 rt.naming_hint_sent.store(false, Ordering::Release);
             }
             cleanup_pre_ckpt(&pre_ckpt);
-            return Err(DeliverError::BeforeCommit(anyhow!("写入会话消息失败")));
+            return Err(DeliverError::BeforeCommit(
+                AppError::i18n("session.writeMessageFailed", "Failed to write session message").into(),
+            ));
         }
 
         let installed_ckpt = if let Some((turn, base_ref, base_tree, worktree_key)) = pre_ckpt {
@@ -468,7 +472,9 @@ impl Hub {
                         true
                     });
                 }
-                return Err(DeliverError::AfterCommit(anyhow!("会话已结束")));
+                return Err(DeliverError::AfterCommit(
+                    AppError::i18n("session.ended", "Session has ended").into(),
+                ));
             }
         }
         if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) && !is_control_slash {
@@ -490,13 +496,26 @@ impl Hub {
         let dir = uploads_dir(sid);
         std::fs::create_dir_all(&dir)?;
         for img in images {
-            let ext = image_ext(&img.mime_type)
-                .ok_or_else(|| anyhow!("不支持的图片格式 {}，请用 PNG / JPEG / GIF / WebP", img.mime_type))?;
+            let ext = image_ext(&img.mime_type).ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "session.imageUnsupportedFormat",
+                    format!("Unsupported image format {}; please use PNG / JPEG / GIF / WebP", img.mime_type),
+                )
+                .param("mime", img.mime_type.clone())
+            })?;
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(img.data.as_bytes())
-                .map_err(|_| anyhow!("图片数据无效"))?;
+                .map_err(|_| AppError::coded(error_codes::INVALID_PARAMS, "session.imageInvalidData", "Invalid image data"))?;
             if bytes.len() > IMAGE_MAX {
-                bail!("图片超过 5MB（{:.1}MB），请压缩后再发", bytes.len() as f64 / 1048576.0);
+                let mb = format!("{:.1}", bytes.len() as f64 / 1048576.0);
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "session.imageTooLarge",
+                    format!("Image exceeds 5MB ({mb}MB); please compress it before sending"),
+                )
+                .param("mb", mb)
+                .into());
             }
             let iid = uuid::Uuid::new_v4().simple().to_string();
             let path = dir.join(format!("{iid}.{ext}"));
@@ -520,7 +539,9 @@ impl Hub {
         refs.iter()
             .map(|r| {
                 let path = uploads_dir(sid).join(&r.id);
-                let bytes = std::fs::read(&path).map_err(|_| anyhow!("排队消息里的图片已经不在了"))?;
+                let bytes = std::fs::read(&path).map_err(|_| {
+                    AppError::coded(error_codes::NOT_FOUND, "session.queuedImageMissing", "Image in queued message no longer exists")
+                })?;
                 Ok(PromptImage {
                     mime_type: r.mime_type.clone(),
                     data: base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -546,7 +567,7 @@ impl Hub {
             && image_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
             && !image_id.starts_with('.');
         if !ok {
-            bail!("图片 id 无效");
+            return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.imageInvalidId", "Invalid image ID").into());
         }
         let ext = image_id.rsplit('.').next().unwrap_or("");
         let mime = match ext {
@@ -554,9 +575,10 @@ impl Hub {
             "jpg" => "image/jpeg",
             "gif" => "image/gif",
             "webp" => "image/webp",
-            _ => bail!("图片 id 无效"),
+            _ => return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.imageInvalidId", "Invalid image ID").into()),
         };
-        let bytes = std::fs::read(uploads_dir(sid).join(image_id)).map_err(|_| anyhow!("图片不存在"))?;
+        let bytes = std::fs::read(uploads_dir(sid).join(image_id))
+            .map_err(|_| AppError::coded(error_codes::NOT_FOUND, "session.imageNotFound", "Image not found"))?;
         Ok(json!({
             "mimeType": mime,
             "data": base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -575,7 +597,7 @@ impl Hub {
         };
         let sid = rt.info.lock().unwrap().id.clone();
         if let Err(e) = self.store.save_queue(&sid, &items) {
-            crate::warn!("保存会话 {sid} 的排队消息失败: {e}");
+            crate::warn!("failed to save queued messages for session {sid}: {e}");
         }
         let info = {
             let mut i = rt.info.lock().unwrap();
@@ -620,16 +642,16 @@ impl Hub {
         match action {
             "pause" => {
                 let _delivery = rt.delivery_lock.lock().unwrap();
-                if let Some(msg) = rt.busy_transition_error() {
-                    bail!("{msg}");
+                if let Some(err) = rt.busy_transition_error() {
+                    return Err(err.into());
                 }
                 self.set_queue_paused(&rt, Some("user"));
                 return Ok(Value::Null);
             }
             "resume" => {
                 let _delivery = rt.delivery_lock.lock().unwrap();
-                if let Some(msg) = rt.busy_transition_error() {
-                    bail!("{msg}");
+                if let Some(err) = rt.busy_transition_error() {
+                    return Err(err.into());
                 }
                 self.set_queue_paused(&rt, None);
                 // The turn the restart cut off goes first; the queue follows once it ends
@@ -651,8 +673,8 @@ impl Hub {
             }
             "clear" => {
                 let _delivery = rt.delivery_lock.lock().unwrap();
-                if let Some(msg) = rt.busy_transition_error() {
-                    bail!("{msg}");
+                if let Some(err) = rt.busy_transition_error() {
+                    return Err(err.into());
                 }
                 let items: Vec<Queued> = rt.queue.lock().unwrap().drain(..).collect();
                 self.sync_queue(&rt);
@@ -663,11 +685,13 @@ impl Hub {
             }
             _ => {}
         }
-        let qid = p["id"].as_str().ok_or_else(|| anyhow!("缺少参数 id"))?;
-        let gone = || anyhow!("这条消息已经发出去了");
+        let qid = p["id"].as_str().ok_or_else(|| {
+            AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: id").param("param", "id")
+        })?;
+        let gone = || AppError::coded(error_codes::NOT_FOUND, "session.queueAlreadySent", "This message has already been sent");
         let _delivery = rt.delivery_lock.lock().unwrap();
-        if let Some(msg) = rt.busy_transition_error() {
-            bail!("{msg}");
+        if let Some(err) = rt.busy_transition_error() {
+            return Err(err.into());
         }
         match action {
             "edit" => {
@@ -676,7 +700,7 @@ impl Hub {
                     let mut q = rt.queue.lock().unwrap();
                     let item = q.iter_mut().find(|x| x.id == qid).ok_or_else(gone)?;
                     if text.trim().is_empty() && item.images.is_empty() {
-                        bail!("消息不能为空");
+                        return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.messageEmpty", "Message cannot be empty").into());
                     }
                     item.text = text.to_string();
                 }
@@ -684,7 +708,9 @@ impl Hub {
                 return Ok(Value::Null);
             }
             "move" => {
-                let to = p["to"].as_u64().ok_or_else(|| anyhow!("缺少参数 to"))? as usize;
+                let to = p["to"].as_u64().ok_or_else(|| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: to").param("param", "to")
+                })? as usize;
                 {
                     let mut q = rt.queue.lock().unwrap();
                     let pos = q.iter().position(|x| x.id == qid).ok_or_else(gone)?;
@@ -696,7 +722,15 @@ impl Hub {
                 return Ok(Value::Null);
             }
             "remove" | "sendNow" => {}
-            _ => bail!("未知操作: {action}"),
+            _ => {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "common.unknownAction",
+                    format!("Unknown action: {action}"),
+                )
+                .param("action", action)
+                .into());
+            }
         }
         let item = {
             let mut q = rt.queue.lock().unwrap();
@@ -765,12 +799,16 @@ impl Hub {
                     Ok(switched) => {
                         let text = self.failover_continue_text(&switched);
                         if let Err(e) = self.send(sid, &text, vec![], false, None) {
-                            self.emit(sid, 0, EventBody::Error { message: format!("切换备用账号后自动继续失败: {e}") });
+                            let detail = ErrorDetail::new("account.failoverContinueFailed")
+                                .param_cause("cause", error_detail_of(&e), e.to_string());
+                            self.emit(sid, 0, EventBody::error_coded(detail, format!("Auto-continue after switching to backup account failed: {e}")));
                         }
                         return;
                     }
                     Err(e) => {
-                        self.emit(sid, 0, EventBody::Error { message: format!("自动切换备用账号失败: {e}") });
+                        let detail = ErrorDetail::new("account.autoFailoverFailed")
+                            .param_cause("cause", error_detail_of(&e), e.to_string());
+                        self.emit(sid, 0, EventBody::error_coded(detail, format!("Automatic switch to backup account failed: {e}")));
                         self.fallback_plan_resume(sid, resets_at, limit);
                     }
                 }
@@ -793,7 +831,9 @@ impl Hub {
             }
             if std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
                 if let Err(e) = self.relaunch(&rt) {
-                    self.emit(sid, 0, EventBody::Error { message: format!("重启会话失败: {e}") });
+                    let detail = ErrorDetail::new("session.restartFailed")
+                        .param_cause("cause", error_detail_of(&e), e.to_string());
+                    self.emit(sid, 0, EventBody::error_coded(detail, format!("Failed to restart session: {e}")));
                 }
             }
         } else if rt.turn.lock().unwrap().pending_enter_worktree.is_some() {
@@ -809,7 +849,9 @@ impl Hub {
             self.dispatch_next_queued_locked(&rt, limited, was_interrupted)
         };
         if let Some(e) = err {
-            self.emit(sid, 0, EventBody::Error { message: format!("发送排队消息失败: {e}") });
+            let detail = ErrorDetail::new("session.sendQueuedFailed")
+                .param_cause("cause", error_detail_of(&e), e.to_string());
+            self.emit(sid, 0, EventBody::error_coded(detail, format!("Failed to send queued message: {e}")));
         }
     }
 
@@ -861,16 +903,18 @@ impl Hub {
                 req.branch.as_deref(),
                 req.base.as_deref(),
             ) {
+                let detail = ErrorDetail::new("worktree.deferredEnterFailed")
+                    .param_cause("cause", error_detail_of(&e), e.to_string());
                 hub.emit(
                     &sid,
                     0,
-                    EventBody::Error {
-                        message: format!("回合结束后切入 Worktree 失败: {e}"),
-                    },
+                    EventBody::error_coded(detail, format!("Failed to move into worktree after turn ended: {e}")),
                 );
                 if std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
                     if let Err(re) = hub.relaunch(&rt) {
-                        hub.emit(&sid, 0, EventBody::Error { message: format!("重启会话失败: {re}") });
+                        let rdetail = ErrorDetail::new("session.restartFailed")
+                            .param_cause("cause", error_detail_of(&re), re.to_string());
+                        hub.emit(&sid, 0, EventBody::error_coded(rdetail, format!("Failed to restart session: {re}")));
                     }
                 }
             }
@@ -893,7 +937,9 @@ impl Hub {
                 hub.dispatch_next_queued_locked(&rt, limited, false)
             };
             if let Some(e) = err {
-                hub.emit(&sid, 0, EventBody::Error { message: format!("发送排队消息失败: {e}") });
+                let detail = ErrorDetail::new("session.sendQueuedFailed")
+                    .param_cause("cause", error_detail_of(&e), e.to_string());
+                hub.emit(&sid, 0, EventBody::error_coded(detail, format!("Failed to send queued message: {e}")));
             }
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -1113,7 +1159,7 @@ impl Hub {
                 EventBody::ToolCall { name, title, .. } => {
                     (false, false, "Tool", format!("{name}: {}", truncate(title.trim(), 240)))
                 }
-                EventBody::Error { message } => {
+                EventBody::Error { message, .. } => {
                     let clean = message.trim();
                     if clean.is_empty() {
                         continue;
@@ -1266,7 +1312,7 @@ impl Hub {
                 EventBody::ToolCall { name, title, .. } => {
                     lines.push(format!("Tool {name}: {}", truncate(&title, 160)));
                 }
-                EventBody::Error { message } => {
+                EventBody::Error { message, .. } => {
                     lines.push(format!("Error: {}", truncate(&message, 160)));
                 }
                 _ => {}

@@ -23,9 +23,10 @@ interface CjkStrongToken extends Tokens.Generic {
 }
 
 const CJK_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const CJK_OR_ZH_PUNCT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}，。；！？、（）《》【】「」『』]/u;
+const CJK_OR_ZH_PUNCT_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\uFF0C\u3002\uFF1B\uFF01\uFF1F\u3001\uFF08\uFF09\u300A\u300B\u3010\u3011\u300C\u300D\u300E\u300F]/u;
 const OPEN_PUNCT_RE = /^[\p{Ps}\p{Pi}"'`$@#+\-~\\]$/u;
-const CLOSE_PUNCT_RE = /^[\p{Pe}\p{Pf}"'`$。！？：.!?:%]$/u;
+const CLOSE_PUNCT_RE = /^[\p{Pe}\p{Pf}"'`$\u3002\uFF01\uFF1F\uFF1A.!?:%]$/u;
 
 function isEscaped(src: string, idx: number): boolean {
   let slashes = 0;
@@ -94,7 +95,7 @@ function findInlineSingleDollarEnd(src: string, prevChar: string): number {
       const nextChar = src[i + 1] ?? '';
       if (nextChar && /[a-zA-Z0-9$\\]/.test(nextChar)) return -1;
       const body = src.slice(1, i);
-      // Avoid matching currency spans (e.g. `$0.10 or 100$`, `$10，占比$\alpha$`) starting with a digit and containing spaces or CJK prose without math operators
+      // Avoid matching currency spans (e.g. `$0.10 or 100$`, or `$10` followed by CJK prose) starting with a digit and containing spaces or CJK prose without math operators
       if (/^\d/.test(body) && (/\s/.test(body) || CJK_OR_ZH_PUNCT_RE.test(body)) && !/[=+\-*/^_\\<>()[\]{}|~,:]/.test(body)) return -1;
       return i;
     }
@@ -386,7 +387,7 @@ export function createMathMarkdownExtensions(marker: string, maths: MathItem[]):
     },
   };
 
-  // CommonMark fails to open/close `**` between CJK ideographs and adjacent punctuation (e.g. `叫**"零点"**。`).
+  // CommonMark fails to open/close `**` between CJK ideographs and adjacent punctuation (e.g. CJK char + `**"word"**` + fullwidth period).
   const cjkStrong: TokenizerAndRendererExtension = {
     name: 'cjkStrong',
     level: 'inline',

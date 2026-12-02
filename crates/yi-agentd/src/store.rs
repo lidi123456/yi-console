@@ -977,13 +977,14 @@ impl Store {
                 EventBody::Status {
                     status: yi_proto::SessionStatus::Exited | yi_proto::SessionStatus::Error,
                     message,
+                    ..
                 } => {
                     saw_exit = true;
                     if let Some(m) = message {
                         exit_err_msg = Some(m);
                     }
                 }
-                EventBody::Error { message } if exit_err_msg.as_deref() == Some(message.as_str()) => {
+                EventBody::Error { message, .. } if exit_err_msg.as_deref() == Some(message.as_str()) => {
                     exit_err_msg = None;
                 }
                 EventBody::PermissionResolved { option_id, .. } if saw_exit && option_id == "cancelled" => {}
@@ -1715,7 +1716,7 @@ mod tests {
         .unwrap();
         s.append_event(
             "polluted-turn",
-            &Event { seq: 2, ts: 2000, body: EventBody::Status { status: SessionStatus::Exited, message: None } },
+            &Event { seq: 2, ts: 2000, body: EventBody::Status { status: SessionStatus::Exited, message: None, detail: None } },
         )
         .unwrap();
         s.append_event("polluted-turn", &Event { seq: 3, ts: 5000, body: switch.clone() }).unwrap();
@@ -1732,7 +1733,7 @@ mod tests {
         .unwrap();
         s.append_event(
             "polluted-err",
-            &Event { seq: 2, ts: 1800, body: EventBody::Error { message: "boom".into() } },
+            &Event { seq: 2, ts: 1800, body: EventBody::error("boom") },
         )
         .unwrap();
         s.append_event(
@@ -1740,7 +1741,7 @@ mod tests {
             &Event {
                 seq: 3,
                 ts: 1801,
-                body: EventBody::Status { status: SessionStatus::Error, message: Some("boom".into()) },
+                body: EventBody::Status { status: SessionStatus::Error, message: Some("boom".into()), detail: None },
             },
         )
         .unwrap();
@@ -1756,7 +1757,7 @@ mod tests {
         s.save_session(&info("polluted-empty")).unwrap();
         s.append_event(
             "polluted-empty",
-            &Event { seq: 1, ts: 900, body: EventBody::Status { status: SessionStatus::Exited, message: None } },
+            &Event { seq: 1, ts: 900, body: EventBody::Status { status: SessionStatus::Exited, message: None, detail: None } },
         )
         .unwrap();
         s.append_event("polluted-empty", &Event { seq: 2, ts: 7000, body: switch.clone() }).unwrap();

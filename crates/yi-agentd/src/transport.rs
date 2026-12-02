@@ -33,8 +33,8 @@ pub async fn connect() -> std::io::Result<impl Duplex> {
             Err(e) if e.raw_os_error() == Some(5) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "守护进程以另一种权限运行（例如管理员），当前进程无权连接。\
-                     请先结束已有的 yi-agentd.exe，再重新连接",
+                    "The daemon is running under different privileges (e.g. Administrator), so this process cannot connect. \
+                     Stop the existing yi-agentd.exe process and reconnect.",
                 ))
             }
             Err(e) => return Err(e),
@@ -149,13 +149,21 @@ pub async fn bind() -> Result<Listener> {
         .write(true)
         .open(crate::paths::lock_path())?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        anyhow::bail!("yi-agentd 已在运行");
+        anyhow::bail!(yi_proto::AppError::coded(
+            yi_proto::error_codes::ALREADY_EXISTS,
+            "transport.alreadyRunning",
+            "yi-agentd is already running",
+        ));
     }
     let path = crate::paths::socket_path();
     // Daemons from before the lock existed don't hold it: if one still answers, leave it alone
     if path.exists() {
         if tokio::net::UnixStream::connect(&path).await.is_ok() {
-            anyhow::bail!("yi-agentd 已在运行");
+            anyhow::bail!(yi_proto::AppError::coded(
+                yi_proto::error_codes::ALREADY_EXISTS,
+                "transport.alreadyRunning",
+                "yi-agentd is already running",
+            ));
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -208,15 +216,24 @@ fn create_pipe(
 pub async fn bind() -> Result<Listener> {
     let name = crate::paths::pipe_name();
     if connect().await.is_ok() {
-        anyhow::bail!("yi-agentd 已在运行");
+        anyhow::bail!(yi_proto::AppError::coded(
+            yi_proto::error_codes::ALREADY_EXISTS,
+            "transport.alreadyRunning",
+            "yi-agentd is already running",
+        ));
     }
     let sec = pipe_sec::new()?;
     // first_pipe_instance makes creation atomic: it fails with access denied if another process already owns the name
     let server = create_pipe(&name, &sec, true).map_err(|e| {
         if e.raw_os_error() == Some(5) {
-            anyhow::anyhow!("yi-agentd 已在运行")
+            yi_proto::AppError::coded(
+                yi_proto::error_codes::ALREADY_EXISTS,
+                "transport.alreadyRunning",
+                "yi-agentd is already running",
+            )
+            .into()
         } else {
-            e.into()
+            anyhow::Error::from(e)
         }
     })?;
     crate::info!("listening on {name}");

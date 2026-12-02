@@ -21,8 +21,22 @@ fn main() {
                 "</network-security-config>\n",
             );
             if std::fs::read_to_string(&nsc_path).ok().as_deref() != Some(nsc_xml) {
-                std::fs::create_dir_all(&xml_dir).expect("创建 res/xml 目录失败");
-                std::fs::write(&nsc_path, nsc_xml).expect("写入 network_security_config.xml 失败");
+                std::fs::create_dir_all(&xml_dir).expect("failed to create res/xml directory");
+                std::fs::write(&nsc_path, nsc_xml).expect("failed to write network_security_config.xml");
+            }
+            // Copy localized Android string resources (values / values-zh) into gen/android
+            let res_src = std::path::Path::new("android/res");
+            for sub in ["values", "values-zh"] {
+                let src_file = res_src.join(sub).join("strings_yi.xml");
+                println!("cargo:rerun-if-changed={}", src_file.display());
+                if let Ok(content) = std::fs::read_to_string(&src_file) {
+                    let dst_dir = root.join("app/src/main/res").join(sub);
+                    let dst_file = dst_dir.join("strings_yi.xml");
+                    if std::fs::read_to_string(&dst_file).ok().as_deref() != Some(content.as_str()) {
+                        std::fs::create_dir_all(&dst_dir).expect("failed to create Android res values dir");
+                        std::fs::write(&dst_file, content).expect("failed to write Android strings_yi.xml");
+                    }
+                }
             }
         }
         tauri_utils::build::update_android_manifest(
@@ -34,14 +48,14 @@ fn main() {
             ]
             .join("\n"),
         )
-        .expect("更新 AndroidManifest.xml 失败");
+        .expect("failed to update AndroidManifest.xml");
         // Self-update (MainActivity.kt) hands the downloaded APK to the system installer, which needs this permission
         tauri_utils::build::update_android_manifest(
             "yi-console-update",
             "manifest",
             r#"<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />"#.to_string(),
         )
-        .expect("更新 AndroidManifest.xml 失败");
+        .expect("failed to update AndroidManifest.xml");
         // Dual-process background service (BackgroundService.kt) & notifications
         tauri_utils::build::update_android_manifest(
             "yi-console-background",
@@ -56,18 +70,18 @@ fn main() {
             ]
             .join("\n"),
         )
-        .expect("更新 AndroidManifest.xml 失败");
+        .expect("failed to update AndroidManifest.xml");
         tauri_utils::build::update_android_manifest(
             "yi-console-bg-service",
             "application",
             r#"<service android:name=".BackgroundService" android:process=":background" android:foregroundServiceType="remoteMessaging" android:exported="false" />"#.to_string(),
         )
-        .expect("更新 AndroidManifest.xml 失败");
+        .expect("failed to update AndroidManifest.xml");
 
         if let Some(dir) = std::env::var_os("TAURI_ANDROID_PROJECT_PATH") {
             let manifest_path = std::path::Path::new(&dir).join("app/src/main/AndroidManifest.xml");
             if manifest_path.exists() {
-                let mut manifest = std::fs::read_to_string(&manifest_path).expect("读取 AndroidManifest.xml 失败");
+                let mut manifest = std::fs::read_to_string(&manifest_path).expect("failed to read AndroidManifest.xml");
                 let mut changed = false;
                 if !manifest.contains("android:networkSecurityConfig=") {
                     if let Some(app_start) = manifest.find("<application") {
@@ -102,7 +116,7 @@ fn main() {
                     pos = tag_end + 1;
                 }
                 if changed {
-                    std::fs::write(&manifest_path, manifest).expect("写入 AndroidManifest.xml 失败");
+                    std::fs::write(&manifest_path, manifest).expect("failed to write AndroidManifest.xml");
                 }
             }
         }

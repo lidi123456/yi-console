@@ -8,6 +8,7 @@ use crate::tools;
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use yi_proto::{error_codes, AppError};
 
 // ---------- configuration changes a Bot asks for ----------
 
@@ -166,7 +167,13 @@ impl Engine {
             base64::engine::general_purpose::STANDARD.decode(r["base64"].as_str().unwrap_or("")).map_err(|e| anyhow!("{e}"))
         };
         let is_dir = self.rpc(host, "fs.list", json!({"path": path})).await.is_ok();
-        let wasm = self.wasm.clone().ok_or_else(|| anyhow!("连接器运行时没有启动"))?;
+        let wasm = self.wasm.clone().ok_or_else(|| {
+            AppError::coded(
+                error_codes::UNSUPPORTED,
+                "connector.runtimeNotStarted",
+                "Connector runtime is not running",
+            )
+        })?;
         if !is_dir {
             let zip = read(path.to_string()).await?;
             return blocking(move || -> Result<package::Staged> {
@@ -180,7 +187,18 @@ impl Engine {
         let manifest = read(join("connector.json")).await?;
         let main = serde_json::from_slice::<Value>(&manifest).ok().and_then(|m| m["main"].as_str().map(str::to_string)).unwrap_or_else(|| "connector.wasm".into());
         let mut files = vec![("connector.json".to_string(), manifest)];
-        files.push((main.clone(), read(join(&main)).await.map_err(|e| anyhow!("读取 {main} 失败: {e:#}"))?));
+        files.push((
+            main.clone(),
+            read(join(&main)).await.map_err(|e| {
+                AppError::coded(
+                    error_codes::INTERNAL,
+                    "connector.readFileFailed",
+                    format!("Failed to read {main}: {e:#}"),
+                )
+                .param("path", main.as_str())
+                .param_cause("cause", yi_client::error_detail(&e), format!("{e:#}"))
+            })?,
+        ));
         for extra in ["prompt.md", "README.md", "LICENSE"] {
             if let Ok(b) = read(join(extra)).await {
                 files.push((extra.to_string(), b));
@@ -320,7 +338,14 @@ impl Engine {
         let mut pending = vec![];
         for i in instances {
             let pid = i["connectorId"].as_str().unwrap_or("").to_string();
-            let m = self.manifest(&pid).ok_or_else(|| anyhow!("连接器不存在: {pid}"))?;
+            let m = self.manifest(&pid).ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "connector.notFound",
+                    format!("Connector not found: {pid}"),
+                )
+                .param("id", pid.as_str())
+            })?;
             let config = i["config"].clone();
             let missing: Vec<String> = m.config["required"]
                 .as_array()

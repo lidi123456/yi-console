@@ -1985,9 +1985,9 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step_idx: usi
                 }
                 if announce && !t.announced {
                     t.announced = true;
-                    let status = if *is_error { "后台任务失败" } else { "后台任务完成" };
+                    let status = if *is_error { "failed" } else { "completed" };
                     let what = if t.description.is_empty() { &t.id } else { &t.description };
-                    out.push(EventBody::System { text: format!("{status}：{what}") });
+                    out.push(crate::adapters::bg_task_event(status, what, false));
                 }
             }
             AgyTaskNotice::Canceled { id, output } if t.id == *id => {
@@ -2001,7 +2001,7 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step_idx: usi
                 if announce && !t.announced {
                     t.announced = true;
                     let what = if t.description.is_empty() { &t.id } else { &t.description };
-                    out.push(EventBody::System { text: format!("后台任务已停止：{what}") });
+                    out.push(crate::adapters::bg_task_event("stopped", what, false));
                 }
             }
             AgyTaskNotice::Message { sender: s, output } if t.id == *s => {
@@ -2015,7 +2015,7 @@ pub(super) fn settle_bg_tasks_with_system(tasks: &mut [AgyBgTask], step_idx: usi
                 if announce && !t.announced {
                     t.announced = true;
                     let what = if t.description.is_empty() { &t.id } else { &t.description };
-                    out.push(EventBody::System { text: format!("后台任务完成：{what}") });
+                    out.push(crate::adapters::bg_task_event("completed", what, false));
                 }
             }
             _ => {
@@ -2438,7 +2438,7 @@ impl AgyWatch {
             self.pending_calls.remove(&k);
             self.out.push(EventBody::ToolResult { id: k, output: String::new(), is_error: true });
         }
-        self.out.push(EventBody::System { text: format!("后台任务已停止：子 agent {name}") });
+        self.out.push(crate::adapters::bg_task_event("stopped", &name, true));
         true
     }
 
@@ -2687,9 +2687,10 @@ fn poll_agy_subagent_tracker(
         && tracker.transcript.changed_at.is_some_and(|t| t.elapsed() >= AGY_SUBAGENT_STALL)
     {
         tracker.stall_reported = true;
-        out.push(EventBody::Error {
-            message: "子 agent 在等待审批，但 agy 不会把子 agent 的审批请求转给 Yi Console。在后台任务里停止它，切到「全部放行」后重试，或在终端模式里处理".into(),
-        });
+        out.push(EventBody::error_coded(
+            ErrorDetail::new("agy.subagentWaitingApproval"),
+            "A subagent is waiting for approval, but agy does not forward subagent approval requests to Yi Console. Stop it in Background Tasks, switch to Bypass All and try again, or handle it in terminal mode.",
+        ));
     }
 }
 
@@ -2877,7 +2878,7 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                 for e in out {
                     em.event(e);
                 }
-                em.event(EventBody::System { text: format!("后台任务已停止：子 agent {name}") });
+                em.event(crate::adapters::bg_task_event("stopped", &name, true));
                 em.background_tasks(current_agy_tasks(st));
                 true
             } else {
@@ -2899,7 +2900,7 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                     !mine
                 });
                 let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc };
-                em.event(EventBody::System { text: format!("后台任务已停止：子 agent {name}") });
+                em.event(crate::adapters::bg_task_event("stopped", &name, true));
                 em.background_tasks(current_agy_tasks(st));
                 true
             }
@@ -3253,7 +3254,7 @@ pub(super) fn poll_agy_prompt_bg_loaded(
             if tracker.done && !tracker.announced {
                 tracker.announced = true;
                 let name = if tracker.desc.is_empty() { sub_id.chars().take(8).collect() } else { tracker.desc.clone() };
-                out.push(EventBody::System { text: format!("后台任务完成：子 agent {name}") });
+                out.push(crate::adapters::bg_task_event("completed", &name, true));
             }
         }
     }
@@ -3266,7 +3267,7 @@ pub(super) fn poll_agy_prompt_bg_loaded(
         if tracker.done && !tracker.announced {
             tracker.announced = true;
             let name = if tracker.desc.is_empty() { sub_id.chars().take(8).collect() } else { tracker.desc.clone() };
-            out.push(EventBody::System { text: format!("后台任务完成：子 agent {name}") });
+            out.push(crate::adapters::bg_task_event("completed", &name, true));
         }
     }
 
@@ -3871,7 +3872,7 @@ pub(super) fn step_agy_watch_inner(
         if let Some(t) = watch.subagents.get_mut(&id).filter(|t| t.done && !t.announced) {
             t.announced = true;
             let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc.clone() };
-            watch.out.push(EventBody::System { text: format!("后台任务完成：子 agent {name}") });
+            watch.out.push(crate::adapters::bg_task_event("completed", &name, true));
         }
     }
 

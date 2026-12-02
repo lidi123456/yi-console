@@ -2,8 +2,9 @@
 //! and events are pushed to the frontend through `Sink`.
 //!
 //! Events pushed to the frontend:
-//! - `{"type":"host.status","hostId","status":"connecting|connected|disconnected|error","error"?,"code"?,"hello"?,"versionMismatch"?}`
-//! - `{"type":"deploy","hostId","message"}` deployment progress
+//! - `{"type":"host.status","hostId","status":"connecting|connected|disconnected|error","error"?,"errorDetail"?,"code"?,"hello"?,"versionMismatch"?}`
+//! - `{"type":"deploy","hostId","message","detail"?}` deployment progress
+//! - `{"type":"upgrade","hostId","phase","message","detail"?,"progress"?,"seq"}` daemon upgrade progress
 //! - `{"type":"notification","hostId","method","params"}` yi-agentd notifications forwarded as is;
 //!   the backlog replayed after a reconnect is pushed with method = "session.backlog" (params = the session.subscribe result + sessionId)
 
@@ -14,8 +15,8 @@ use crate::hosts::{HostConfig, HostKind, HostStore};
 use crate::rpc::RpcConn;
 use crate::settings::ClientSettings;
 use crate::ssh::{self, KnownHosts, SshSession};
-use anyhow::{anyhow, bail, Result};
-use yi_proto::{Notification, DAEMON_VERSION};
+use anyhow::{bail, Result};
+use yi_proto::{error_codes, AppError, ErrorDetail, Notification, DAEMON_VERSION};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -42,7 +43,11 @@ pub struct NativeNotification {
     /// turn_end | permission | rate_limit | bot
     pub kind: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_detail: Option<ErrorDetail>,
     pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_detail: Option<ErrorDetail>,
     pub tag: String,
 }
 
@@ -56,6 +61,7 @@ pub type HeartbeatScheduleHook = Arc<dyn Fn(u64) + Send + Sync>;
 struct LifecycleState {
     foreground: bool,
     active_session: Option<(String, String)>,
+    #[allow(dead_code)]
     lang: String,
     network_available: bool,
     network_kind: String,
@@ -69,7 +75,7 @@ impl Default for LifecycleState {
         Self {
             foreground: true,
             active_session: None,
-            lang: "zh".into(),
+            lang: "en".into(),
             network_available: true,
             network_kind: "wifi".into(),
             suspended: false,
@@ -260,6 +266,7 @@ struct ActiveUpgrade {
     seq: u64,
     phase: String,
     message: String,
+    detail: Option<ErrorDetail>,
     progress: Option<f64>,
     /// Active upload/restart (false for `waiting`)
     in_progress: bool,
@@ -297,7 +304,7 @@ impl UpgradeTracker {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReconnectOutcome {
     Done(u64),
-    Error(&'static str, u64),
+    Error(&'static str, &'static str, u64),
     ClearWaiting(Option<u64>),
     KeepInProgress,
     KeepAndShutdownOld,
@@ -353,15 +360,58 @@ pub fn error_code(e: &anyhow::Error) -> Option<i32> {
         .map(|app| app.code)
 }
 
+/// Extract structured i18n error detail attached to an anyhow error chain, if any.
+pub fn error_detail(e: &anyhow::Error) -> Option<yi_proto::ErrorDetail> {
+    e.chain()
+        .find_map(|cause| cause.downcast_ref::<yi_proto::AppError>())
+        .and_then(|app| app.detail.clone())
+}
+
 /// Errors not worth retrying (they need the user to act)
-fn fatal_code(e: &str) -> Option<&'static str> {
+fn fatal_code(err: &anyhow::Error, msg: &str) -> Option<&'static str> {
     // The relay or the computer explicitly rejected this device (removed, pairings reset, identity mismatch): reconnecting won't help, so don't keep retrying
-    if ["（4403）", "（4410）", "请重新配对", "设备身份校验失败", "还没完成配对", "旧版本"].iter().any(|k| e.contains(k)) {
+    if error_code(err) == Some(error_codes::PAIRING_INVALID) {
+        return Some("PAIRING_INVALID");
+    }
+    let lower = msg.to_ascii_lowercase();
+    if [
+        "(4403)",
+        "(4410)",
+        "re-pair",
+        "pair again",
+        "device identity verification failed",
+        "not completed pairing",
+        "pairing has not been completed",
+        "outdated pairing",
+        "outdated relay",
+        "older version",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
         return Some("PAIRING_INVALID");
     }
     [ssh::ERR_HOSTKEY_UNKNOWN, ssh::ERR_HOSTKEY_CHANGED, ssh::ERR_AUTH, ssh::ERR_KEY, "NO_YI_AGENTD_BINARY"]
         .into_iter()
-        .find(|c| e.starts_with(c))
+        .find(|c| msg.starts_with(c))
+}
+
+fn proxy_source_detail(addr: String, src: yi_link::proxy::ProxySource) -> ErrorDetail {
+    match src {
+        yi_link::proxy::ProxySource::Manual => {
+            ErrorDetail::new("proxy.detectedManual").param("addr", addr)
+        }
+        yi_link::proxy::ProxySource::Env(name) => ErrorDetail::new("proxy.detectedEnv")
+            .param("addr", addr)
+            .param("name", name),
+        yi_link::proxy::ProxySource::System => {
+            ErrorDetail::new("proxy.detectedSystem").param("addr", addr)
+        }
+    }
+}
+
+fn detected_proxy_detail() -> Option<ErrorDetail> {
+    yi_link::proxy::describe_structured().map(|(addr, src)| proxy_source_detail(addr, src))
 }
 
 impl ClientHub {
@@ -409,13 +459,13 @@ impl ClientHub {
         let _ = std::fs::create_dir_all(&data_dir);
         let settings = ClientSettings::load(&data_dir);
         if let Err(e) = settings.apply() {
-            eprintln!("客户端设置无效，已忽略: {e:#}");
+            eprintln!("invalid client settings, ignored: {e:#}");
         }
         let mut store = HostStore::load(&data_dir);
         if local_supported && !store.hosts.iter().any(|h| h.kind == HostKind::Local) {
             store.upsert(HostConfig {
                 id: "local".into(),
-                name: "本机".into(),
+                name: "Local".into(),
                 kind: HostKind::Local,
                 ssh: None,
                 pairing: None,
@@ -675,7 +725,15 @@ impl ClientHub {
             .lock()
             .unwrap()
             .get(id)
-            .ok_or_else(|| anyhow!("主机不存在: {id}"))
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "host.notFound",
+                    format!("Host not found: {id}"),
+                )
+                .param("id", id)
+                .into()
+            })
     }
 
     /// Relay hosts already paired with device `device`, together with their pairing credentials; if there are several, prefer `prefer`, the one being edited
@@ -700,7 +758,15 @@ impl ClientHub {
                 .as_str()
                 .or(args["hostId"].as_str())
                 .map(str::to_string)
-                .ok_or_else(|| anyhow!("缺少主机 id"))
+                .ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing parameter: hostId",
+                    )
+                    .param("param", "hostId")
+                    .into()
+                })
         };
         Ok(match cmd {
             "hosts.list" => {
@@ -856,21 +922,54 @@ impl ClientHub {
             // (the relay must have --device-invites); the invite link only passes through here and never reaches the UI
             "relay.reuse" => {
                 let target = id()?;
-                let from = args["fromHostId"].as_str().ok_or_else(|| anyhow!("缺少 fromHostId"))?;
+                let from = args["fromHostId"].as_str().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing parameter: fromHostId",
+                    )
+                    .param("param", "fromHostId")
+                })?;
                 let src = self.host(from)?;
                 let src_rpc = self.conn(from).rpc();
-                let src_rpc = src_rpc.ok_or_else(|| anyhow!("{} 没有连接，先连上它再试", src.name))?;
+                let src_rpc = src_rpc.ok_or_else(|| {
+                    AppError::disconnected(
+                        "host.namedNotConnectedConnectFirst",
+                        format!("{} is not connected; connect to it first and try again", src.name),
+                    )
+                    .param("name", src.name.clone())
+                })?;
                 let inv = src_rpc.call("relay.invite", json!({})).await?;
-                let link = inv["link"].as_str().ok_or_else(|| anyhow!("{} 的 yi-agentd 版本太旧", src.name))?.to_string();
+                let link = inv["link"]
+                    .as_str()
+                    .ok_or_else(|| {
+                        AppError::unsupported(
+                            "host.daemonTooOld",
+                            format!("yi-agentd on {} is too old", src.name),
+                        )
+                        .param("name", src.name.clone())
+                    })?
+                    .to_string();
                 let rpc = self.conn(&target).rpc();
-                let rpc = rpc.ok_or_else(|| anyhow!("主机未连接"))?;
+                let rpc = rpc.ok_or_else(|| {
+                    AppError::disconnected("host.notConnected", "Host is not connected")
+                })?;
                 rpc.call("relay.configure", json!({ "link": link, "enabled": true })).await?
             }
             // ---------- Port forwarding ----------
             // {id, port, localPort?, label?} -> ForwardInfo; returned directly if already forwarding
             "ports.forward" => {
                 let id = id()?;
-                let port = args["port"].as_u64().filter(|p| (1..=65535).contains(p)).ok_or_else(|| anyhow!("端口无效"))? as u16;
+                let port = args["port"]
+                    .as_u64()
+                    .filter(|p| (1..=65535).contains(p))
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "forward.invalidPort",
+                            "Invalid port",
+                        )
+                    })? as u16;
                 let key = format!("{id}/{port}");
                 if let Some(f) = self.forwards.lock().unwrap().get(&key) {
                     return Ok(json!(f.snapshot()));
@@ -886,7 +985,9 @@ impl ClientHub {
                         let me = me.clone();
                         let hid = hid.clone();
                         Box::pin(async move {
-                            let me = me.upgrade().ok_or_else(|| anyhow!("客户端已关闭"))?;
+                            let me = me.upgrade().ok_or_else(|| {
+                                AppError::disconnected("client.closed", "Client is closed")
+                            })?;
                             me.open_port(&hid, port).await
                         })
                     });
@@ -926,18 +1027,37 @@ impl ClientHub {
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("缺少 sessionId"))?
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "common.missingParam",
+                            "Missing parameter: sessionId",
+                        )
+                        .param("param", "sessionId")
+                    })?
                     .to_string();
                 let info = self.rpc(&id, yi_proto::methods::BROWSER_SESSION_DEVTOOLS, json!({ "sessionId": sid })).await?;
                 let port = info["port"]
                     .as_u64()
                     .filter(|p| (1..=65535).contains(p))
-                    .ok_or_else(|| anyhow!("调试端口无效"))? as u16;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "devtools.invalidPort",
+                            "Invalid DevTools port",
+                        )
+                    })? as u16;
                 let target_id = info["targetId"]
                     .as_str()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("缺少调试目标 ID"))?
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "devtools.missingTargetId",
+                            "Missing DevTools target ID",
+                        )
+                    })?
                     .to_string();
                 let me = Arc::downgrade(self);
                 let hid = id.clone();
@@ -945,7 +1065,9 @@ impl ClientHub {
                     let me = me.clone();
                     let hid = hid.clone();
                     Box::pin(async move {
-                        let me = me.upgrade().ok_or_else(|| anyhow!("客户端已关闭"))?;
+                        let me = me.upgrade().ok_or_else(|| {
+                            AppError::disconnected("client.closed", "Client is closed")
+                        })?;
                         me.open_port(&hid, port).await
                     })
                 });
@@ -972,13 +1094,33 @@ impl ClientHub {
             // {id, root} -> {token}: lets browser tabs preview web pages in this directory
             "preview.root" => {
                 let id = id()?;
-                let root = args["root"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("缺少 root"))?;
+                let root = args["root"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "common.missingParam",
+                            "Missing parameter: root",
+                        )
+                        .param("param", "root")
+                    })?;
                 json!({ "token": self.previews.token(&id, root) })
             }
             // {id, path, kind?} -> {token, path, size?, modified?, mimeType?}: issues a streaming preview token for a file
             "preview.file" => {
                 let id = id()?;
-                let raw_path = args["path"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| anyhow!("缺少 path"))?;
+                let raw_path = args["path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "common.missingParam",
+                            "Missing parameter: path",
+                        )
+                        .param("param", "path")
+                    })?;
                 let kind = args["kind"].as_str().unwrap_or("");
                 let h = self.host(&id)?;
                 let max_bytes = if kind == "image" { 10 * 1024 * 1024 } else { 50 * 1024 * 1024 };
@@ -989,11 +1131,29 @@ impl ClientHub {
                         let file = open_local_preview_file(&p)?;
                         let meta = file.metadata()?;
                         if !meta.is_file() {
-                            bail!("不是有效的文件");
+                            return Err(AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "preview.notAFile",
+                                "Not a valid file",
+                            )
+                            .into());
                         }
                         let size = meta.len();
                         if size > max_bytes {
-                            bail!(if strict_image { "图片超过 10MB，无法预览" } else { "文件超过 50MB，太大了" });
+                            return Err(if strict_image {
+                                AppError::coded(
+                                    error_codes::INVALID_PARAMS,
+                                    "preview.imageTooLarge",
+                                    "Image exceeds 10 MB and cannot be previewed",
+                                )
+                            } else {
+                                AppError::coded(
+                                    error_codes::INVALID_PARAMS,
+                                    "preview.fileTooLarge50Mb",
+                                    "File exceeds 50 MB and is too large",
+                                )
+                            }
+                            .into());
                         }
                         let identity = local_file_identity(&file, &meta)?;
                         let modified = meta
@@ -1010,7 +1170,12 @@ impl ClientHub {
                 } else if kind == "image" {
                     let r = self.rpc(&id, "fs.read", json!({ "path": raw_path, "image": true, "probe": true })).await?;
                     if r["tooBig"].as_bool() == Some(true) {
-                        bail!("图片超过 10MB，无法预览");
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "preview.imageTooLarge",
+                            "Image exceeds 10 MB and cannot be previewed",
+                        )
+                        .into());
                     }
                     let resolved = r["path"].as_str().unwrap_or(raw_path);
                     let token = self.previews.file_token(&id, resolved, None, max_bytes);
@@ -1024,7 +1189,12 @@ impl ClientHub {
             "url.open" => {
                 let url = args["url"].as_str().unwrap_or("").to_string();
                 if !(url.starts_with("http://") || url.starts_with("https://")) {
-                    bail!("只能打开 http / https 地址");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "url.httpOnly",
+                        "Only http:// and https:// URLs can be opened",
+                    )
+                    .into());
                 }
                 tokio::task::spawn_blocking(move || open_url(&url)).await??;
                 Value::Null
@@ -1042,8 +1212,14 @@ impl ClientHub {
                 self.clone().ensure_loop(&id, Some(tx));
                 match rx.await {
                     Ok(Ok(v)) => v,
-                    Ok(Err(e)) => return Err(anyhow!(e)),
-                    Err(_) => return Err(anyhow!("连接已取消")),
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => {
+                        return Err(AppError::disconnected(
+                            "host.connectCancelled",
+                            "Connection cancelled",
+                        )
+                        .into())
+                    }
                 }
             }
             "hosts.disconnect" => {
@@ -1058,9 +1234,22 @@ impl ClientHub {
                     (Some(s), true) => self
                         .host(&s.jump_host_id)?
                         .ssh
-                        .ok_or_else(|| anyhow!("跳板机配置无效"))?,
+                        .ok_or_else(|| {
+                            AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "ssh.invalidJumpHost",
+                                "Invalid jump host configuration",
+                            )
+                        })?,
                     (Some(s), false) => s.clone(),
-                    _ => bail!("不是 SSH 主机"),
+                    _ => {
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "ssh.notSshHost",
+                            "Not an SSH host",
+                        )
+                        .into())
+                    }
                 };
                 self.known
                     .approved
@@ -1091,7 +1280,13 @@ impl ClientHub {
                             String::from_utf8_lossy(&out.stderr)
                         ))
                     }
-                    HostKind::Relay | HostKind::Proxy => bail!("这台主机请在它所在的电脑上执行 yi-agentd install"),
+                    HostKind::Relay | HostKind::Proxy => {
+                        return Err(AppError::unsupported(
+                            "deploy.installServiceOnHostDirectly",
+                            "Run `yi-agentd install` directly on that computer",
+                        )
+                        .into())
+                    }
                 }
             }
             "hosts.upgrade" => {
@@ -1104,7 +1299,11 @@ impl ClientHub {
             }
             "client.getSettings" => {
                 let s = self.settings.lock().unwrap().clone();
-                json!({ "settings": s, "detectedProxy": yi_link::proxy::describe() })
+                json!({
+                    "settings": s,
+                    "detectedProxy": yi_link::proxy::describe(),
+                    "detectedProxyDetail": detected_proxy_detail(),
+                })
             }
             "client.setSettings" => {
                 // Only change the parts passed in (e.g. just proxy); keep the rest of the current settings
@@ -1122,7 +1321,11 @@ impl ClientHub {
                     hook(&s);
                 }
                 // Only affects connections made later; existing ones aren't interrupted
-                json!({ "settings": s, "detectedProxy": yi_link::proxy::describe() })
+                json!({
+                    "settings": s,
+                    "detectedProxy": yi_link::proxy::describe(),
+                    "detectedProxyDetail": detected_proxy_detail(),
+                })
             }
             "client.setUiState" => {
                 let fg = args.get("foreground").and_then(|v| v.as_bool());
@@ -1162,16 +1365,20 @@ impl ClientHub {
             }
             "rpc" => {
                 let id = id()?;
-                let method = args["method"].as_str().ok_or_else(|| anyhow!("缺少 method"))?;
+                let method = args["method"].as_str().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing parameter: method",
+                    )
+                    .param("param", "method")
+                })?;
                 let params = args["params"].clone();
                 self.rpc(&id, method, params).await?
             }
             _ => match self.ext.get().filter(|e| e.handles(cmd)).cloned() {
                 Some(ext) => ext.call(cmd, args).await?,
-                None => return Err(yi_proto::AppError::new(
-                    yi_proto::error_codes::METHOD_NOT_FOUND,
-                    format!("未知命令: {cmd}"),
-                ).into()),
+                None => return Err(AppError::method_not_found(cmd).into()),
             },
         })
     }
@@ -1181,7 +1388,7 @@ impl ClientHub {
         let rpc = c
             .rpc()
             .filter(|r| !r.is_closed())
-            .ok_or_else(|| anyhow!("主机未连接"))?;
+            .ok_or_else(|| AppError::disconnected("host.notConnected", "Host is not connected"))?;
         let sid = params["sessionId"].as_str().map(str::to_string);
         let r = match method {
             "session.subscribe" => self.subscribe(&c, &rpc, params).await?,
@@ -1858,7 +2065,7 @@ impl ClientHub {
         &self,
         id: &str,
         c: &Arc<HostConn>,
-        first: &mut Option<oneshot::Sender<Result<Value, String>>>,
+        first: &mut Option<oneshot::Sender<Result<Value>>>,
     ) -> bool {
         Self::teardown_conn(c).await;
         if let Some(tx) = first.take() {
@@ -1871,7 +2078,7 @@ impl ClientHub {
         false
     }
 
-    fn ensure_loop(self: Arc<Self>, id: &str, first: Option<oneshot::Sender<Result<Value, String>>>) {
+    fn ensure_loop(self: Arc<Self>, id: &str, first: Option<oneshot::Sender<Result<Value>>>) {
         let c = self.conn(id);
         if c.running.swap(true, Ordering::SeqCst) {
             if let Some(tx) = first {
@@ -1922,7 +2129,14 @@ impl ClientHub {
                             if self.is_reconnect_paused() {
                                 self.set_status(&id, json!({"status":"disconnected"}));
                             } else {
-                                self.set_status(&id, json!({"status":"disconnected","error":"连接中断，正在重连"}));
+                                self.set_status(
+                                    &id,
+                                    json!({
+                                        "status": "disconnected",
+                                        "error": "Connection lost, reconnecting...",
+                                        "errorDetail": ErrorDetail::new("host.connectionLostReconnecting"),
+                                    }),
+                                );
                             }
                         }
                     }
@@ -1941,20 +2155,26 @@ impl ClientHub {
                             }
                         } else {
                             let msg = format!("{e:#}");
-                            let code = fatal_code(&msg);
+                            let detail = error_detail(&e);
+                            let code = fatal_code(&e, &msg);
                             let is_ssh = self.host(&id).is_ok_and(|h| h.kind == HostKind::Ssh);
                             self.handle_reconnect_failure_during_upgrade(
                                 &id,
                                 conn_id,
                                 config_ver,
                                 &msg,
+                                detail.clone(),
                                 code,
                                 is_ssh,
                                 ssh_was_opened,
                             );
-                            self.set_status(&id, json!({"status":"error","error":msg,"code":code}));
+                            let mut st = json!({"status":"error","error":msg,"code":code});
+                            if let Some(ref d) = detail {
+                                st["errorDetail"] = json!(d);
+                            }
+                            self.set_status(&id, st);
                             if let Some(tx) = first.take() {
-                                let _ = tx.send(Err(msg.clone()));
+                                let _ = tx.send(Err(e));
                             }
                             if code.is_some() {
                                 break;
@@ -2061,7 +2281,12 @@ impl ClientHub {
         if config_ver != c.config_ver.load(Ordering::SeqCst) {
             rpc.close();
             c.ssh.lock().unwrap().take();
-            bail!("主机配置已更新，正在重连");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "host.configUpdatedReconnecting",
+                "Host configuration updated, reconnecting...",
+            )
+            .into());
         }
         if let Some(old) = c.rpc.lock().unwrap().replace(BoundRpc {
             conn_id,
@@ -2103,9 +2328,20 @@ impl ClientHub {
             _ => {}
         }
         match self.evaluate_reconnect_upgrade(id, conn_id, config_ver, mismatch) {
-            ReconnectOutcome::Done(seq) => self.upgrade_event(id, "done", "升级完成", None, seq),
-            ReconnectOutcome::Error(m, seq) => self.upgrade_event(id, "error", m, None, seq),
-            ReconnectOutcome::ClearWaiting(Some(seq)) => self.upgrade_event(id, "cancelled", "", None, seq),
+            ReconnectOutcome::Done(seq) => self.upgrade_event(
+                id,
+                "done",
+                "Upgrade complete",
+                Some(&ErrorDetail::new("upgrade.done")),
+                None,
+                seq,
+            ),
+            ReconnectOutcome::Error(m, key, seq) => {
+                self.upgrade_event(id, "error", m, Some(&ErrorDetail::new(key)), None, seq)
+            }
+            ReconnectOutcome::ClearWaiting(Some(seq)) => {
+                self.upgrade_event(id, "cancelled", "", None, None, seq)
+            }
             ReconnectOutcome::ClearWaiting(None) | ReconnectOutcome::KeepInProgress => {}
             ReconnectOutcome::KeepAndShutdownOld => {
                 let old_rpc = rpc.clone();
@@ -2207,7 +2443,7 @@ impl ClientHub {
             }
             for (tid, name) in &items {
                 let id = format!("{via}~{tid}");
-                let name = format!("{name}（经 {via_name}）");
+                let name = format!("{name} (via {via_name})");
                 match st.get(&id) {
                     Some(old) if old.name == name => {}
                     Some(mut old) => {
@@ -2253,26 +2489,59 @@ impl ClientHub {
     }
 
     /// Upgrade progress: phase is waiting (for turns to end) / uploading / restarting / done / error / cancelled
-    fn upgrade_event(&self, id: &str, phase: &str, message: &str, progress: Option<f64>, seq: u64) {
-        self.emit(json!({"type":"upgrade","hostId":id,"phase":phase,"message":message,"progress":progress,"seq":seq}));
+    fn upgrade_event(
+        &self,
+        id: &str,
+        phase: &str,
+        message: &str,
+        detail: Option<&ErrorDetail>,
+        progress: Option<f64>,
+        seq: u64,
+    ) {
+        let mut ev = json!({
+            "type": "upgrade",
+            "hostId": id,
+            "phase": phase,
+            "message": message,
+            "progress": progress,
+            "seq": seq,
+        });
+        if let Some(d) = detail {
+            ev["detail"] = json!(d);
+        }
+        self.emit(ev);
     }
 
-    fn format_upgrade_error(raw: &str) -> String {
+    fn format_upgrade_error(raw: &str, detail: Option<ErrorDetail>) -> (String, Option<ErrorDetail>) {
         if raw.starts_with(ssh::ERR_HOSTKEY_UNKNOWN) {
-            return "远程主机指纹尚未信任，请到主机页确认后重试".into();
+            return (
+                "Remote host fingerprint is not trusted yet; confirm it on the Hosts page and retry".into(),
+                Some(ErrorDetail::new("upgrade.hostKeyUnknown")),
+            );
         }
         if raw.starts_with(ssh::ERR_HOSTKEY_CHANGED) {
-            return "远程主机指纹已变化，请到主机页确认后重试".into();
+            return (
+                "Remote host fingerprint has changed; confirm it on the Hosts page and retry".into(),
+                Some(ErrorDetail::new("upgrade.hostKeyChanged")),
+            );
         }
         for prefix in [ssh::ERR_AUTH, ssh::ERR_KEY, "NO_YI_AGENTD_BINARY"] {
             if let Some(rest) = raw.strip_prefix(prefix).and_then(|s| s.strip_prefix(':')) {
-                return rest.trim().to_string();
+                return (rest.trim().to_string(), detail);
             }
         }
-        raw.to_string()
+        (raw.to_string(), detail)
     }
 
-    fn set_upgrade_progress(&self, id: &str, gen: u64, phase: &str, message: &str, progress: Option<f64>) -> bool {
+    fn set_upgrade_progress(
+        &self,
+        id: &str,
+        gen: u64,
+        phase: &str,
+        message: &str,
+        detail: Option<ErrorDetail>,
+        progress: Option<f64>,
+    ) -> bool {
         let seq = {
             let mut tracker = self.upgrading.lock().unwrap();
             if !tracker.active.get(id).is_some_and(|u| u.gen == gen) {
@@ -2283,15 +2552,23 @@ impl ClientHub {
                 u.seq = seq;
                 u.phase = phase.to_string();
                 u.message = message.to_string();
+                u.detail = detail.clone();
                 u.progress = progress;
             }
             seq
         };
-        self.upgrade_event(id, phase, message, progress, seq);
+        self.upgrade_event(id, phase, message, detail.as_ref(), progress, seq);
         true
     }
 
-    fn finish_upgrade_gen(&self, id: &str, gen: u64, phase: &str, message: &str) -> bool {
+    fn finish_upgrade_gen(
+        &self,
+        id: &str,
+        gen: u64,
+        phase: &str,
+        message: &str,
+        detail: Option<ErrorDetail>,
+    ) -> bool {
         let ev_seq = {
             let mut tracker = self.upgrading.lock().unwrap();
             if tracker.active.get(id).is_some_and(|u| u.gen == gen) {
@@ -2302,7 +2579,7 @@ impl ClientHub {
             }
         };
         if let Some(seq) = ev_seq {
-            self.upgrade_event(id, phase, message, None, seq);
+            self.upgrade_event(id, phase, message, detail.as_ref(), None, seq);
             true
         } else {
             false
@@ -2321,7 +2598,7 @@ impl ClientHub {
             (u.seq > 0).then(|| tracker.next_seq())
         };
         if let Some(seq) = ev_seq {
-            self.upgrade_event(id, "cancelled", "", None, seq);
+            self.upgrade_event(id, "cancelled", "", None, None, seq);
         }
     }
 
@@ -2343,7 +2620,7 @@ impl ClientHub {
             had_seq.then(|| tracker.next_seq())
         };
         if let Some(seq) = ev_seq {
-            self.upgrade_event(id, "cancelled", "", None, seq);
+            self.upgrade_event(id, "cancelled", "", None, None, seq);
         }
     }
 
@@ -2354,15 +2631,16 @@ impl ClientHub {
             if u.seq == 0 || (u.message.is_empty() && u.phase == "uploading" && u.progress.is_none()) {
                 continue;
             }
-            out.insert(
-                id.clone(),
-                json!({
-                    "phase": u.phase,
-                    "message": u.message,
-                    "progress": u.progress,
-                    "seq": u.seq,
-                }),
-            );
+            let mut item = json!({
+                "phase": u.phase,
+                "message": u.message,
+                "progress": u.progress,
+                "seq": u.seq,
+            });
+            if let Some(ref d) = u.detail {
+                item["detail"] = json!(d);
+            }
+            out.insert(id.clone(), item);
         }
         (out, tracker.next_seq)
     }
@@ -2374,7 +2652,11 @@ impl ClientHub {
                 tracker.active.remove(id);
                 let seq = tracker.next_seq();
                 if mismatch {
-                    ReconnectOutcome::Error("升级后版本仍不一致，可以在主机页手动重试", seq)
+                    ReconnectOutcome::Error(
+                        "Version still does not match after upgrade; retry manually on the Hosts page",
+                        "upgrade.versionStillMismatch",
+                        seq,
+                    )
                 } else {
                     ReconnectOutcome::Done(seq)
                 }
@@ -2403,12 +2685,14 @@ impl ClientHub {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_reconnect_failure_during_upgrade(
         &self,
         id: &str,
         conn_id: u64,
         config_ver: u64,
         msg: &str,
+        detail: Option<ErrorDetail>,
         code: Option<&str>,
         is_ssh: bool,
         ssh_was_opened: bool,
@@ -2433,10 +2717,12 @@ impl ClientHub {
             }
             tracker.active.remove(id);
             let seq = tracker.next_seq();
-            let clean = Self::format_upgrade_error(msg);
-            (format!("升级后重连失败：{clean}"), seq)
+            let (clean, clean_detail) = Self::format_upgrade_error(msg, detail);
+            let full_detail = ErrorDetail::new("upgrade.reconnectFailed")
+                .param_cause("cause", clean_detail, clean.clone());
+            (format!("Reconnect failed after upgrade: {clean}"), full_detail, seq)
         };
-        self.upgrade_event(id, "error", &ev.0, None, ev.1);
+        self.upgrade_event(id, "error", &ev.0, Some(&ev.1), None, ev.2);
     }
 
     /// Local: the binary is the one shipped in the installer, so a version mismatch means restart.
@@ -2472,6 +2758,7 @@ impl ClientHub {
                     seq: 0,
                     phase: "waiting".into(),
                     message: String::new(),
+                    detail: None,
                     progress: None,
                     in_progress: false,
                     restarting: false,
@@ -2527,8 +2814,9 @@ impl ClientHub {
             if busy == 0 {
                 break;
             }
-            let msg = format!("有 {busy} 个会话正在进行，结束后自动升级 yi-agentd");
-            if !self.set_upgrade_progress(&id, wait_gen, "waiting", &msg, None) {
+            let msg = format!("{busy} active session(s) running; will upgrade yi-agentd automatically once finished");
+            let detail = ErrorDetail::new("upgrade.waitingBusy").param("count", busy);
+            if !self.set_upgrade_progress(&id, wait_gen, "waiting", &msg, Some(detail), None) {
                 return;
             }
             tokio::select! {
@@ -2564,7 +2852,11 @@ impl ClientHub {
         }
         let h = self.host(id)?;
         if matches!(h.kind, HostKind::Relay | HostKind::Proxy) {
-            bail!("中继连接的主机没法远程更新程序，请在那台机器上更新 Yi Console");
+            return Err(AppError::unsupported(
+                "upgrade.relayUnsupported",
+                "Relay-connected hosts cannot be upgraded remotely; update Yi Console on that machine",
+            )
+            .into());
         }
         if let Some(bound) = c.bound_rpc().filter(|b| b.config_ver != cur_ver) {
             bound.rpc.close();
@@ -2574,7 +2866,11 @@ impl ClientHub {
             } else {
                 self.clone().ensure_loop(id, None);
             }
-            bail!("主机配置已变更，正在重新连接新主机，请连接就绪后再升级");
+            return Err(AppError::busy(
+                "upgrade.configChangedWaitReconnect",
+                "Host configuration changed and is reconnecting; wait until connected before upgrading",
+            )
+            .into());
         }
         let (gen, mut cancel_rx) = {
             let mut tracker = self.upgrading.lock().unwrap();
@@ -2606,6 +2902,7 @@ impl ClientHub {
                     seq: 0,
                     phase: "uploading".into(),
                     message: String::new(),
+                    detail: None,
                     progress: None,
                     in_progress: true,
                     restarting: false,
@@ -2629,18 +2926,38 @@ impl ClientHub {
         let stage_work = async {
             if h.kind == HostKind::Local {
                 // Already synced on connect; confirm once more here
-                self.set_upgrade_progress(id, gen, "uploading", "正在准备新版 yi-agentd…", Some(1.0));
+                self.set_upgrade_progress(
+                    id,
+                    gen,
+                    "uploading",
+                    "Preparing new yi-agentd...",
+                    Some(ErrorDetail::new("upgrade.preparing")),
+                    Some(1.0),
+                );
                 self.local_yi_agentd_async().await?;
                 return anyhow::Ok(None);
             }
             if h.kind == HostKind::Ssh {
-                self.set_upgrade_progress(id, gen, "uploading", "正在检测远程平台…", Some(0.0));
+                self.set_upgrade_progress(
+                    id,
+                    gen,
+                    "uploading",
+                    "Detecting remote platform...",
+                    Some(ErrorDetail::new("upgrade.detectingPlatform")),
+                    Some(0.0),
+                );
                 // Always open a dedicated SSH session for upgrades so SFTP traffic never contends with live RPC/bulk channels or hangs on a wedged main connection.
                 let s = self.ssh_session(&h).await?;
                 *upgrade_ssh_slot.lock().unwrap() = Some(s.clone());
                 let p = deploy::detect(&s).await?;
-                let bin = deploy::local_binary(self.yi_agentd_dir.as_deref(), &p.os, &p.arch)
-                    .ok_or_else(|| anyhow!("客户端没有附带 yi-agentd-{}-{}", p.os, p.arch))?;
+                let bin = deploy::local_binary(self.yi_agentd_dir.as_deref(), &p.os, &p.arch).ok_or_else(|| {
+                    AppError::unsupported(
+                        "upgrade.missingBundledBinary",
+                        format!("Client does not bundle yi-agentd-{}-{}", p.os, p.arch),
+                    )
+                    .param("os", p.os.clone())
+                    .param("arch", p.arch.clone())
+                })?;
                 let me = self.clone();
                 let hid = id.to_string();
                 let last = std::sync::atomic::AtomicU64::new(0);
@@ -2649,14 +2966,17 @@ impl ClientHub {
                     let pct = sent * 100 / total.max(1);
                     if pct >= last.load(Ordering::Relaxed) + 5 || sent == total {
                         last.store(pct, Ordering::Relaxed);
+                        let sent_mb = format!("{:.1}", sent as f64 / 1048576.0);
+                        let total_mb = format!("{:.1}", total as f64 / 1048576.0);
                         me.set_upgrade_progress(
                             &hid,
                             gen,
                             "uploading",
-                            &format!(
-                                "正在上传新版 yi-agentd（{:.1} / {:.1} MB）",
-                                sent as f64 / 1048576.0,
-                                total as f64 / 1048576.0
+                            &format!("Uploading new yi-agentd ({sent_mb} / {total_mb} MB)"),
+                            Some(
+                                ErrorDetail::new("upgrade.uploading")
+                                    .param("sentMb", sent_mb)
+                                    .param("totalMb", total_mb),
                             ),
                             Some(sent as f64 / total.max(1) as f64),
                         );
@@ -2679,8 +2999,10 @@ impl ClientHub {
         let staged = match step {
             UpgradeStep::Cancelled => return Ok(()),
             UpgradeStep::Err(e) => {
-                let clean = Self::format_upgrade_error(&format!("{e:#}"));
-                self.finish_upgrade_gen(id, gen, "error", &format!("升级失败：{clean}"));
+                let (clean, clean_detail) = Self::format_upgrade_error(&format!("{e:#}"), error_detail(&e));
+                let full_detail = ErrorDetail::new("upgrade.failed")
+                    .param_cause("cause", clean_detail, clean.clone());
+                self.finish_upgrade_gen(id, gen, "error", &format!("Upgrade failed: {clean}"), Some(full_detail));
                 return Err(e);
             }
             UpgradeStep::Ok(v) => v,
@@ -2703,8 +3025,10 @@ impl ClientHub {
         // Keep the dedicated SSH session and Platform alive until after restart so we can fall back to `yi-agentd stop` if the main RPC is missing or stalled.
         let ssh_restart = if let Some((commit_sess, platform, staged)) = staged {
             if let Err(e) = deploy::commit_upload(&commit_sess, staged).await {
-                let clean = Self::format_upgrade_error(&format!("{e:#}"));
-                self.finish_upgrade_gen(id, gen, "error", &format!("升级失败：{clean}"));
+                let (clean, clean_detail) = Self::format_upgrade_error(&format!("{e:#}"), error_detail(&e));
+                let full_detail = ErrorDetail::new("upgrade.failed")
+                    .param_cause("cause", clean_detail, clean.clone());
+                self.finish_upgrade_gen(id, gen, "error", &format!("Upgrade failed: {clean}"), Some(full_detail));
                 return Err(e);
             }
             Some((commit_sess, platform))
@@ -2712,6 +3036,7 @@ impl ClientHub {
             None
         };
 
+        let restart_detail = ErrorDetail::new("upgrade.restarting");
         let restart_seq = {
             let mut tracker = self.upgrading.lock().unwrap();
             if *cancel_rx.borrow_and_update() || c.config_ver.load(Ordering::SeqCst) != cur_ver {
@@ -2725,7 +3050,8 @@ impl ClientHub {
             if let Some(u) = tracker.active.get_mut(id) {
                 u.seq = seq;
                 u.phase = "restarting".into();
-                u.message = "正在重启守护进程…".into();
+                u.message = "Restarting daemon...".into();
+                u.detail = Some(restart_detail.clone());
                 u.progress = None;
                 u.restarting = true;
                 u.restart_fails = 0;
@@ -2733,7 +3059,7 @@ impl ClientHub {
             }
             seq
         };
-        self.upgrade_event(id, "restarting", "正在重启守护进程…", None, restart_seq);
+        self.upgrade_event(id, "restarting", "Restarting daemon...", Some(&restart_detail), None, restart_seq);
 
         self.request_daemon_restart(id, &c, cur_ver, ssh_restart.as_ref())
             .await;
@@ -2745,7 +3071,13 @@ impl ClientHub {
         let hid = id.to_string();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(60)).await;
-            me.finish_upgrade_gen(&hid, gen, "error", "守护进程 1 分钟内没有重新连上，请检查主机状态");
+            me.finish_upgrade_gen(
+                &hid,
+                gen,
+                "error",
+                "Daemon did not reconnect within 1 minute; check the host status",
+                Some(ErrorDetail::new("upgrade.reconnectTimeout")),
+            );
         });
         Ok(())
     }
@@ -2848,7 +3180,10 @@ impl ClientHub {
                         "method":"session.backlog","params":r}));
                 }
                 Err(e) => {
-                    if e.to_string().contains("不存在") {
+                    if error_code(&e) == Some(error_codes::NOT_FOUND)
+                        || error_detail(&e).is_some_and(|d| d.key == "session.notFound")
+                        || e.to_string().contains("Session not found")
+                    {
                         c.subs.lock().unwrap().remove(&sid);
                     }
                 }
@@ -2882,11 +3217,22 @@ impl ClientHub {
                 let cmd = n.params["cmd"].as_str().unwrap_or("").to_string();
                 let r = match me.ext.get().cloned().filter(|e| local && e.handles(&cmd)) {
                     Some(ext) => ext.call(&cmd, n.params["args"].clone()).await,
-                    None => Err(anyhow!("桌面端不能执行这个命令：{cmd}")),
+                    None => Err(AppError::unsupported(
+                        "client.commandUnsupported",
+                        format!("Desktop client cannot execute this command: {cmd}"),
+                    )
+                    .param("cmd", cmd.clone())
+                    .into()),
                 };
                 let reply = match r {
                     Ok(v) => json!({"callId": call_id, "result": v}),
-                    Err(e) => json!({"callId": call_id, "error": format!("{e:#}")}),
+                    Err(e) => {
+                        let mut o = json!({"callId": call_id, "error": format!("{e:#}")});
+                        if let Some(d) = error_detail(&e) {
+                            o["errorDetail"] = json!(d);
+                        }
+                        o
+                    }
                 };
                 let rpc = c.rpc();
                 if let Some(rpc) = rpc {
@@ -2904,11 +3250,21 @@ impl ClientHub {
                 let call_id = n.params["callId"].clone();
                 let r = match me.ext.get().cloned() {
                     Some(ext) => ext.client_mcp(&id, n.params).await,
-                    None => Err(anyhow!("这个客户端没有提供 MCP 工具")),
+                    None => Err(AppError::unsupported(
+                        "clientMcp.unavailable",
+                        "This client does not provide MCP tools",
+                    )
+                    .into()),
                 };
                 let reply = match r {
                     Ok(v) => json!({"callId": call_id, "result": v}),
-                    Err(e) => json!({"callId": call_id, "error": format!("{e:#}")}),
+                    Err(e) => {
+                        let mut o = json!({"callId": call_id, "error": format!("{e:#}")});
+                        if let Some(d) = error_detail(&e) {
+                            o["errorDetail"] = json!(d);
+                        }
+                        o
+                    }
                 };
                 let rpc = c.rpc();
                 if let Some(rpc) = rpc {
@@ -2954,7 +3310,6 @@ impl ClientHub {
             return;
         }
         let lc = self.lifecycle.lock().unwrap().clone();
-        let en = lc.lang.starts_with("en");
         let host_name = self
             .host(host_id)
             .map(|h| h.name)
@@ -2980,32 +3335,25 @@ impl ClientHub {
                 if prefs.when != "always" && viewing {
                     return;
                 }
-                let (title, body) = if prefs.show_preview {
+                let (title, title_detail, body, body_detail) = if prefs.show_preview {
                     if kind == "rate_limit" && p["limit"].is_object() {
                         let name = p["limit"]["name"].as_str().unwrap_or("");
                         let at = p["limit"]["resumeAt"].as_i64();
                         let probing = p["limit"]["probing"].as_bool().unwrap_or(false);
-                        let t = if en {
-                            format!("{name} reached usage limit")
+                        let t = format!("{name} usage limit reached");
+                        let td = Some(ErrorDetail::new("notify.usageLimitReached").param("name", name));
+                        let (b, b_key) = if at.is_some() || probing {
+                            ("Will continue automatically once the limit resets", "notify.usageLimitAutoContinue")
                         } else {
-                            format!("{name} 额度已用完")
+                            ("Will not continue automatically", "notify.usageLimitNoAutoContinue")
                         };
-                        let b = if en {
-                            if at.is_some() || probing {
-                                "Will continue automatically once the limit resets"
-                            } else {
-                                "Won't continue automatically"
-                            }
-                        } else if at.is_some() || probing {
-                            "额度恢复后会自动继续"
-                        } else {
-                            "不会自动继续"
-                        };
-                        (t, b.to_string())
+                        (t, td, b.to_string(), Some(ErrorDetail::new(b_key)))
                     } else {
                         (
                             p["title"].as_str().unwrap_or("Yi Console").to_string(),
+                            p.get("titleDetail").and_then(|v| serde_json::from_value::<ErrorDetail>(v.clone()).ok()),
                             p["body"].as_str().unwrap_or("").to_string(),
+                            p.get("bodyDetail").and_then(|v| serde_json::from_value::<ErrorDetail>(v.clone()).ok()),
                         )
                     }
                 } else {
@@ -3014,15 +3362,12 @@ impl ClientHub {
                     } else {
                         host_name.clone()
                     };
-                    let b = match (kind, en) {
-                        ("permission", true) => "A session is waiting for your approval",
-                        ("permission", false) => "有会话等待你审批",
-                        ("rate_limit", true) => "A session reached its usage limit",
-                        ("rate_limit", false) => "有会话已达额度上限",
-                        (_, true) => "New reply received",
-                        (_, false) => "收到一条新回复",
+                    let (b, b_key) = match kind {
+                        "permission" => ("A session is waiting for your approval", "notify.hiddenPermission"),
+                        "rate_limit" => ("A session reached its usage limit", "notify.hiddenRateLimit"),
+                        _ => ("New reply received", "notify.hiddenReply"),
                     };
-                    (t, b.to_string())
+                    (t, None, b.to_string(), Some(ErrorDetail::new(b_key)))
                 };
                 let parent_id = p["parentId"]
                     .as_str()
@@ -3037,7 +3382,9 @@ impl ClientHub {
                     side_chat,
                     kind: kind.to_string(),
                     title,
+                    title_detail,
                     body,
+                    body_detail,
                     tag: format!("{host_id}::{sid}"),
                 });
             }
@@ -3050,28 +3397,34 @@ impl ClientHub {
                 if prefs.when != "always" && lc.foreground {
                     return;
                 }
-                let (title, body) = if prefs.show_preview {
-                    let t = if ev_type == "bots.notify" {
-                        ev["title"].as_str().unwrap_or("Bot")
-                    } else if en {
-                        "Bot needs your attention"
+                let (title, title_detail, body, body_detail) = if prefs.show_preview {
+                    if ev_type == "bots.notify" {
+                        (
+                            ev["title"].as_str().unwrap_or("Bot").to_string(),
+                            ev.get("titleDetail").and_then(|v| serde_json::from_value::<ErrorDetail>(v.clone()).ok()),
+                            ev["body"].as_str().unwrap_or("").to_string(),
+                            ev.get("bodyDetail").and_then(|v| serde_json::from_value::<ErrorDetail>(v.clone()).ok()),
+                        )
                     } else {
-                        "Bot 需要你处理"
-                    };
-                    let b = if ev_type == "bots.notify" {
-                        ev["body"].as_str().unwrap_or("")
-                    } else {
-                        ev["text"].as_str().unwrap_or("")
-                    };
-                    (t.to_string(), b.to_string())
+                        (
+                            "Bot needs your attention".to_string(),
+                            Some(ErrorDetail::new("notify.botAttention")),
+                            ev["text"].as_str().unwrap_or("").to_string(),
+                            None,
+                        )
+                    }
                 } else {
                     let t = if host_name.trim().is_empty() {
                         "Yi Console".to_string()
                     } else {
                         host_name.clone()
                     };
-                    let b = if en { "New Bot notification" } else { "收到一条 Bot 提醒" };
-                    (t, b.to_string())
+                    (
+                        t,
+                        None,
+                        "New Bot notification".to_string(),
+                        Some(ErrorDetail::new("notify.hiddenBot")),
+                    )
                 };
                 let sid = ev["sessionId"].as_str().unwrap_or("").to_string();
                 let bot_id = ev["botId"].as_str().unwrap_or("");
@@ -3088,7 +3441,9 @@ impl ClientHub {
                     side_chat: false,
                     kind: "bot".into(),
                     title,
+                    title_detail,
                     body,
+                    body_detail,
                     tag,
                 });
             }
@@ -3103,14 +3458,26 @@ impl ClientHub {
     }
 
     async fn ssh_session(&self, h: &HostConfig) -> Result<Arc<SshSession>> {
-        let t = h.ssh.clone().ok_or_else(|| anyhow!("缺少 SSH 配置"))?;
+        let t = h.ssh.clone().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "ssh.missingConfig",
+                "Missing SSH configuration",
+            )
+        })?;
         let jump = if t.jump_host_id.is_empty() {
             None
         } else {
             Some(
                 self.host(&t.jump_host_id)?
                     .ssh
-                    .ok_or_else(|| anyhow!("跳板机不是 SSH 主机"))?,
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "ssh.jumpHostNotSsh",
+                            "Jump host is not an SSH host",
+                        )
+                    })?,
             )
         };
         Ok(Arc::new(ssh::connect(&t, jump.as_ref(), self.known.clone()).await?))
@@ -3123,7 +3490,12 @@ impl ClientHub {
         if self.host(&resolved.host).is_ok_and(|h| h.kind == HostKind::Local) {
             if resolved.is_file_token && resolved.identity.is_none() {
                 self.previews.invalidate_file_token(&resolved.token);
-                bail!("预览地址已失效");
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "preview.expired",
+                    "Preview URL has expired",
+                )
+                .into());
             }
             let path_c = resolved.path.clone();
             let root_c = resolved.root.clone();
@@ -3139,7 +3511,12 @@ impl ClientHub {
                     if resolved.is_file_token {
                         self.previews.invalidate_file_token(&resolved.token);
                     }
-                    bail!("预览地址已失效");
+                    return Err(AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "preview.expired",
+                        "Preview URL has expired",
+                    )
+                    .into());
                 }
                 Err(LocalPreviewErr::Other(e)) => return Err(e),
             };
@@ -3152,7 +3529,9 @@ impl ClientHub {
                 json!({ "path": resolved.path, "raw": true, "root": resolved.root }),
             )
             .await?;
-        let b64 = r["base64"].as_str().ok_or_else(|| anyhow!("读取失败"))?;
+        let b64 = r["base64"].as_str().ok_or_else(|| {
+            AppError::i18n("preview.readFailed", "Failed to read preview file")
+        })?;
         let data = base64::engine::general_purpose::STANDARD.decode(b64)?;
         Ok((data, crate::preview::mime(&resolved.path)))
     }
@@ -3172,7 +3551,14 @@ impl ClientHub {
                 let s = self.conn(id).ssh_session().filter(|s| !s.is_closed());
                 let s = match s {
                     Some(s) => s,
-                    None => bail!("{} 未连接", h.name),
+                    None => {
+                        return Err(AppError::disconnected(
+                            "host.namedNotConnected",
+                            format!("{} is not connected", h.name),
+                        )
+                        .param("name", h.name.clone())
+                        .into());
+                    }
                 };
                 match s.direct_tcpip(port).await {
                     Ok(st) => {
@@ -3211,7 +3597,11 @@ impl ClientHub {
         match h.kind {
             HostKind::Local => {
                 if !self.local_supported {
-                    bail!("当前设备不支持本机会话");
+                    return Err(AppError::unsupported(
+                        "host.localUnsupported",
+                        "Local sessions are not supported on this device",
+                    )
+                    .into());
                 }
                 let exe = self.local_yi_agentd_async().await?;
                 match crate::localipc::connect().await {
@@ -3220,7 +3610,9 @@ impl ClientHub {
                         let (r, w) = tokio::io::split(stream);
                         Ok((Box::new(r), Box::new(w)))
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(anyhow!(e)),
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        Err(AppError::forbidden("host.daemonPrivilegeMismatch", e.to_string()).into())
+                    }
                     Err(_) => {
                         let mut cmd = tokio::process::Command::new(exe);
                         // --local: tells the daemon this is a local client (bridges started remotely over SSH don't pass it, so local-only methods are refused)
@@ -3255,10 +3647,27 @@ impl ClientHub {
                 let mut line = String::new();
                 tokio::time::timeout(Duration::from_secs(60), br.read_line(&mut line))
                     .await
-                    .map_err(|_| anyhow!("{} 连接目标主机超时", via.name))??;
-                let v: Value = serde_json::from_str(line.trim()).map_err(|_| anyhow!("{} 的 yi-agentd 版本太旧，不支持转发", via.name))?;
-                if let Some(m) = v["error"]["message"].as_str() {
-                    bail!("{m}");
+                    .map_err(|_| {
+                        AppError::timeout(
+                            "proxy.connectTargetTimeout",
+                            format!("{} timed out connecting to target host", via.name),
+                        )
+                        .param("name", via.name.clone())
+                    })??;
+                let v: Value = serde_json::from_str(line.trim()).map_err(|_| {
+                    AppError::unsupported(
+                        "proxy.daemonTooOld",
+                        format!("yi-agentd on {} is too old to support forwarding", via.name),
+                    )
+                    .param("name", via.name.clone())
+                })?;
+                if let Some(err_val) = v.get("error").filter(|x| !x.is_null()) {
+                    if let Ok(rpc_err) = serde_json::from_value::<yi_proto::RpcError>(err_val.clone()) {
+                        return Err(AppError::from_rpc(rpc_err).into());
+                    }
+                    if let Some(m) = err_val["message"].as_str() {
+                        bail!("{m}");
+                    }
                 }
                 Ok((Box::new(br), Box::new(w)))
             }
@@ -3276,21 +3685,45 @@ impl ClientHub {
                 if !p.yi_agentd_present {
                     let bin = deploy::local_binary(self.yi_agentd_dir.as_deref(), &p.os, &p.arch)
                         .ok_or_else(|| {
-                            anyhow!(
-                                "NO_YI_AGENTD_BINARY:远程是 {}-{}，但客户端没有附带对应的 yi-agentd，请手动安装到 ~/.yi-console/bin/",
-                                p.os,
-                                p.arch
+                            AppError::unsupported(
+                                "deploy.missingBinary",
+                                format!(
+                                    "NO_YI_AGENTD_BINARY:Remote is {}-{}, but the client does not bundle a matching yi-agentd; install it manually to ~/.yi-console/bin/",
+                                    p.os, p.arch
+                                ),
                             )
+                            .param("os", p.os.clone())
+                            .param("arch", p.arch.clone())
                         })?;
-                    self.emit(json!({"type":"deploy","hostId":h.id,
-                        "message":format!("首次连接，正在上传 yi-agentd（{}-{}）…", p.os, p.arch)}));
+                    self.emit(json!({
+                        "type": "deploy",
+                        "hostId": h.id,
+                        "message": format!("First connection, uploading yi-agentd ({}-{})...", p.os, p.arch),
+                        "detail": ErrorDetail::new("deploy.uploadingFirstConnect")
+                            .param("os", p.os.clone())
+                            .param("arch", p.arch.clone()),
+                    }));
                     deploy::upload(&s, &p, &bin, |_, _| {}).await?;
                     if h.install_service {
-                        self.emit(json!({"type":"deploy","hostId":h.id,"message":"正在注册自启服务…"}));
+                        self.emit(json!({
+                            "type": "deploy",
+                            "hostId": h.id,
+                            "message": "Registering startup service...",
+                            "detail": ErrorDetail::new("deploy.registeringService"),
+                        }));
                         match deploy::install_service(&s, &p).await {
                             Ok(m) => self.emit(json!({"type":"deploy","hostId":h.id,"message":m})),
-                            Err(e) => self.emit(json!({"type":"deploy","hostId":h.id,
-                                "message":format!("注册服务失败（不影响使用，守护进程会按需启动）：{e}")})),
+                            Err(e) => {
+                                let e_detail = error_detail(&e);
+                                let e_msg = format!("{e:#}");
+                                self.emit(json!({
+                                    "type": "deploy",
+                                    "hostId": h.id,
+                                    "message": format!("Failed to register startup service (the daemon will still start on demand): {e_msg}"),
+                                    "detail": ErrorDetail::new("deploy.registerServiceWarn")
+                                        .param_cause("cause", e_detail, e_msg),
+                                }));
+                            }
                         }
                     }
                 }
@@ -3364,13 +3797,35 @@ async fn handshake(r: BoxR, mut w: BoxW, req: &Value, name: &str) -> Result<(Box
     let mut line = String::new();
     tokio::time::timeout(Duration::from_secs(30), br.read_line(&mut line))
         .await
-        .map_err(|_| anyhow!("{name} 端口转发超时"))??;
-    let v: Value = serde_json::from_str(line.trim()).map_err(|_| anyhow!("{name} 上的 yi-agentd 版本太旧，不支持端口转发，请先升级"))?;
-    if let Some(m) = v["error"]["message"].as_str() {
-        bail!("{m}");
+        .map_err(|_| {
+            AppError::timeout(
+                "forward.timeout",
+                format!("Port forwarding timed out on {name}"),
+            )
+            .param("name", name)
+        })??;
+    let v: Value = serde_json::from_str(line.trim()).map_err(|_| {
+        AppError::unsupported(
+            "forward.daemonTooOld",
+            format!("yi-agentd on {name} is too old to support port forwarding; please upgrade first"),
+        )
+        .param("name", name)
+    })?;
+    if let Some(err_val) = v.get("error").filter(|x| !x.is_null()) {
+        if let Ok(rpc_err) = serde_json::from_value::<yi_proto::RpcError>(err_val.clone()) {
+            return Err(AppError::from_rpc(rpc_err).into());
+        }
+        if let Some(m) = err_val["message"].as_str() {
+            bail!("{m}");
+        }
     }
     if v["result"].is_null() {
-        bail!("{name} 上的 yi-agentd 版本太旧，不支持端口转发，请先升级");
+        return Err(AppError::unsupported(
+            "forward.daemonTooOld",
+            format!("yi-agentd on {name} is too old to support port forwarding; please upgrade first"),
+        )
+        .param("name", name)
+        .into());
     }
     Ok((Box::new(br), w))
 }
@@ -3388,7 +3843,12 @@ fn open_url(url: &str) -> Result<()> {
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     std::process::Command::new("xdg-open").arg(url).spawn()?;
     #[cfg(target_os = "android")]
-    bail!("手机上请用前端打开链接: {url}");
+    return Err(AppError::unsupported(
+        "url.openInFrontendOnMobile",
+        format!("Open links via the frontend on mobile: {url}"),
+    )
+    .param("url", url)
+    .into());
     #[allow(unreachable_code)]
     Ok(())
 }
@@ -3414,10 +3874,10 @@ fn redact(h: &HostConfig) -> HostConfig {
 /// This machine's name reported to the computer when pairing, shown in its "Paired devices"
 pub fn device_name() -> String {
     if cfg!(target_os = "android") {
-        return "Android 手机".into();
+        return "Android Phone".into();
     }
     let h = gethostname::gethostname().to_string_lossy().to_string();
-    if h.is_empty() || h == "localhost" { "未命名设备".into() } else { h }
+    if h.is_empty() || h == "localhost" { "Unnamed Device".into() } else { h }
 }
 
 fn local_yi_agentd_sync(yi_agentd_dir: Option<&std::path::Path>) -> Result<PathBuf> {
@@ -3426,7 +3886,7 @@ fn local_yi_agentd_sync(yi_agentd_dir: Option<&std::path::Path>) -> Result<PathB
         crate::localbin::sync_extras(dir);
     }
     crate::localbin::sync(&bundled).or_else(|e| {
-        eprintln!("同步本机 yi-agentd 失败，直接使用安装包里的: {e:#}");
+        eprintln!("failed to sync local yi-agentd, falling back to bundled binary: {e:#}");
         Ok(bundled)
     })
 }
@@ -3452,10 +3912,14 @@ fn bundled_yi_agentd_from(yi_agentd_dir: Option<&std::path::Path>) -> Result<Pat
     if let Some(p) = deploy::local_binary(yi_agentd_dir, os, std::env::consts::ARCH) {
         cands.push(p);
     }
-    cands
-        .into_iter()
-        .find(|p| p.is_file())
-        .ok_or_else(|| anyhow!("找不到本机 yi-agentd（可设置环境变量 YI_CONSOLE_AGENTD）"))
+    cands.into_iter().find(|p| p.is_file()).ok_or_else(|| {
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "deploy.localBinaryNotFound",
+            "Local yi-agentd binary not found (you can set the YI_CONSOLE_AGENTD environment variable)",
+        )
+        .into()
+    })
 }
 
 #[derive(Debug)]
@@ -3497,7 +3961,13 @@ fn local_file_identity(file: &std::fs::File, meta: &std::fs::Metadata) -> Result
         let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
         let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
         if ok == 0 {
-            bail!("获取本地文件标识失败: {}", std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            return Err(AppError::i18n(
+                "preview.fileIdentityFailed",
+                format!("Failed to read local file identity: {err}"),
+            )
+            .param("cause", err.to_string())
+            .into());
         }
         Ok(crate::preview::FileIdentity {
             dev: info.dwVolumeSerialNumber as u64,
@@ -3507,7 +3977,11 @@ fn local_file_identity(file: &std::fs::File, meta: &std::fs::Metadata) -> Result
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (file, meta);
-        bail!("当前平台不支持校验本地预览文件标识")
+        Err(AppError::unsupported(
+            "preview.fileIdentityUnsupported",
+            "Local preview file identity verification is not supported on this platform",
+        )
+        .into())
     }
 }
 
@@ -3523,7 +3997,13 @@ fn read_local_preview(
         let root = std::fs::canonicalize(crate::localipc::expand_path(root)).map_err(|e| LocalPreviewErr::Other(e.into()))?;
         let real = std::fs::canonicalize(&p).map_err(|e| LocalPreviewErr::Other(e.into()))?;
         if !real.starts_with(&root) {
-            return Err(LocalPreviewErr::Other(anyhow!("不能读取预览目录以外的文件")));
+            return Err(LocalPreviewErr::Other(
+                AppError::forbidden(
+                    "preview.outsideRoot",
+                    "Cannot read files outside the preview directory",
+                )
+                .into(),
+            ));
         }
         p = real;
     }
@@ -3539,7 +4019,14 @@ fn read_local_preview(
         return Err(if expected_id.is_some() {
             LocalPreviewErr::IdentityChanged
         } else {
-            LocalPreviewErr::Other(anyhow!("不是有效的文件"))
+            LocalPreviewErr::Other(
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "preview.notAFile",
+                    "Not a valid file",
+                )
+                .into(),
+            )
         });
     }
     if let Some(expected) = expected_id {
@@ -3549,14 +4036,28 @@ fn read_local_preview(
         }
     }
     if meta.len() > max_bytes {
-        return Err(LocalPreviewErr::Other(anyhow!("文件太大，超过限制")));
+        return Err(LocalPreviewErr::Other(
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "preview.fileTooLarge",
+                "File is too large and exceeds the limit",
+            )
+            .into(),
+        ));
     }
     let mut buf = Vec::new();
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| LocalPreviewErr::Other(e.into()))?;
     if buf.len() as u64 > max_bytes {
-        return Err(LocalPreviewErr::Other(anyhow!("文件太大，超过限制")));
+        return Err(LocalPreviewErr::Other(
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "preview.fileTooLarge",
+                "File is too large and exceeds the limit",
+            )
+            .into(),
+        ));
     }
     Ok(buf)
 }
@@ -3694,7 +4195,8 @@ mod tests {
         assert!(up_evs.iter().any(|e| e["phase"] == "uploading"), "{up_evs:?}");
         let last = up_evs.last().unwrap();
         assert_eq!(last["phase"], "error", "{up_evs:?}");
-        assert!(last["message"].as_str().unwrap_or("").starts_with("升级失败："), "{last:?}");
+        assert!(last["message"].as_str().unwrap_or("").starts_with("Upgrade failed: "), "{last:?}");
+        assert_eq!(last["detail"]["key"], "upgrade.failed", "{last:?}");
 
         let list = hub.call("hosts.list", serde_json::json!({})).await.unwrap();
         assert!(list["upgrades"].as_object().unwrap().is_empty(), "{list:?}");
@@ -3715,7 +4217,8 @@ mod tests {
                     gen: 1,
                     seq,
                     phase: "uploading".into(),
-                    message: "正在检测远程平台…".into(),
+                    message: "Detecting remote platform...".into(),
+                    detail: Some(yi_proto::ErrorDetail::new("upgrade.detectingPlatform")),
                     progress: Some(0.0),
                     in_progress: true,
                     restarting: false,
@@ -3729,6 +4232,7 @@ mod tests {
 
         let list_before = hub.call("hosts.list", serde_json::json!({})).await.unwrap();
         assert_eq!(list_before["upgrades"]["ssh-1"]["phase"], "uploading");
+        assert_eq!(list_before["upgrades"]["ssh-1"]["detail"]["key"], "upgrade.detectingPlatform");
         assert_eq!(list_before["upgrades"]["ssh-1"]["seq"], 1);
         assert_eq!(list_before["upgradeSeq"], 1);
 
@@ -3762,7 +4266,8 @@ mod tests {
                     gen: 1,
                     seq: 1,
                     phase: "restarting".into(),
-                    message: "正在重启守护进程…".into(),
+                    message: "Restarting daemon...".into(),
+                    detail: Some(yi_proto::ErrorDetail::new("upgrade.restarting")),
                     progress: None,
                     in_progress: true,
                     restarting: true,
@@ -3774,14 +4279,15 @@ mod tests {
             );
         }
 
-        hub.handle_reconnect_failure_during_upgrade("ssh-1", 6, 0, "SSH 连接失败: connection refused", None, true, false);
+        hub.handle_reconnect_failure_during_upgrade("ssh-1", 6, 0, "SSH connection failed: connection refused", None, None, true, false);
         assert!(hub.upgrading.lock().unwrap().active.is_empty());
         {
             let evs = events.lock().unwrap();
             let last = evs.last().unwrap();
             assert_eq!(last["type"], "upgrade");
             assert_eq!(last["phase"], "error");
-            assert!(last["message"].as_str().unwrap_or("").starts_with("升级后重连失败："), "{last:?}");
+            assert!(last["message"].as_str().unwrap_or("").starts_with("Reconnect failed after upgrade: "), "{last:?}");
+            assert_eq!(last["detail"]["key"], "upgrade.reconnectFailed", "{last:?}");
         }
 
         // Transient post-SSH hello failure tolerates two retries before failing on the third
@@ -3794,7 +4300,8 @@ mod tests {
                     gen: 2,
                     seq: 2,
                     phase: "restarting".into(),
-                    message: "正在重启守护进程…".into(),
+                    message: "Restarting daemon...".into(),
+                    detail: Some(yi_proto::ErrorDetail::new("upgrade.restarting")),
                     progress: None,
                     in_progress: true,
                     restarting: true,
@@ -3805,12 +4312,12 @@ mod tests {
                 },
             );
         }
-        hub.handle_reconnect_failure_during_upgrade("ssh-1", 7, 0, "连接关闭", None, true, true);
-        hub.handle_reconnect_failure_during_upgrade("ssh-1", 7, 0, "连接关闭", None, true, true);
+        hub.handle_reconnect_failure_during_upgrade("ssh-1", 7, 0, "Connection closed", None, None, true, true);
+        hub.handle_reconnect_failure_during_upgrade("ssh-1", 7, 0, "Connection closed", None, None, true, true);
         assert_eq!(hub.upgrading.lock().unwrap().active.get("ssh-1").unwrap().restart_fails, 2);
         assert!(events.lock().unwrap().is_empty());
 
-        hub.handle_reconnect_failure_during_upgrade("ssh-1", 7, 0, "连接关闭", None, true, true);
+        hub.handle_reconnect_failure_during_upgrade("ssh-1", 7, 0, "Connection closed", None, None, true, true);
         assert!(hub.upgrading.lock().unwrap().active.is_empty());
         assert_eq!(events.lock().unwrap().last().unwrap()["phase"], "error");
 
@@ -3824,7 +4331,8 @@ mod tests {
                     gen: 3,
                     seq: 3,
                     phase: "restarting".into(),
-                    message: "正在重启守护进程…".into(),
+                    message: "Restarting daemon...".into(),
+                    detail: Some(yi_proto::ErrorDetail::new("upgrade.restarting")),
                     progress: None,
                     in_progress: true,
                     restarting: true,
@@ -3839,7 +4347,8 @@ mod tests {
             "ssh-1",
             8,
             0,
-            "AUTH_FAILED:认证失败（用户 u，方式 key）",
+            "AUTH_FAILED:Authentication failed (user u, method key)",
+            None,
             Some("AUTH_FAILED"),
             true,
             true,
@@ -3859,7 +4368,8 @@ mod tests {
                     gen: 2,
                     seq: 1,
                     phase: "restarting".into(),
-                    message: "正在重启守护进程…".into(),
+                    message: "Restarting daemon...".into(),
+                    detail: Some(yi_proto::ErrorDetail::new("upgrade.restarting")),
                     progress: None,
                     in_progress: true,
                     restarting: true,
@@ -3871,11 +4381,17 @@ mod tests {
             );
         }
 
-        assert!(!hub.finish_upgrade_gen("ssh-1", 1, "error", "stale"));
+        assert!(!hub.finish_upgrade_gen("ssh-1", 1, "error", "stale", None));
         assert!(hub.upgrading.lock().unwrap().active.contains_key("ssh-1"));
         assert!(events.lock().unwrap().is_empty());
 
-        assert!(hub.finish_upgrade_gen("ssh-1", 2, "done", "升级完成"));
+        assert!(hub.finish_upgrade_gen(
+            "ssh-1",
+            2,
+            "done",
+            "Upgrade complete",
+            Some(yi_proto::ErrorDetail::new("upgrade.done")),
+        ));
         assert!(hub.upgrading.lock().unwrap().active.is_empty());
         assert_eq!(events.lock().unwrap().last().unwrap()["phase"], "done");
     }
@@ -3895,7 +4411,8 @@ mod tests {
                     gen: 1,
                     seq,
                     phase: "uploading".into(),
-                    message: "正在检测远程平台…".into(),
+                    message: "Detecting remote platform...".into(),
+                    detail: Some(yi_proto::ErrorDetail::new("upgrade.detectingPlatform")),
                     progress: Some(0.0),
                     in_progress: true,
                     restarting: false,
@@ -3959,7 +4476,8 @@ mod tests {
                     gen: 1,
                     seq,
                     phase: "uploading".into(),
-                    message: "正在上传…".into(),
+                    message: "Uploading...".into(),
+                    detail: None,
                     progress: Some(0.5),
                     in_progress: true,
                     restarting: false,
@@ -3992,7 +4510,8 @@ mod tests {
                     gen: 2,
                     seq: 2,
                     phase: "restarting".into(),
-                    message: "正在重启守护进程…".into(),
+                    message: "Restarting daemon...".into(),
+                    detail: Some(yi_proto::ErrorDetail::new("upgrade.restarting")),
                     progress: None,
                     in_progress: true,
                     restarting: true,
@@ -4007,7 +4526,7 @@ mod tests {
             hub.evaluate_reconnect_upgrade("ssh-1", 5, 0, true),
             super::ReconnectOutcome::KeepInProgress
         );
-        hub.handle_reconnect_failure_during_upgrade("ssh-1", 5, 0, "SSH 连接失败: old", None, true, false);
+        hub.handle_reconnect_failure_during_upgrade("ssh-1", 5, 0, "SSH connection failed: old", None, None, true, false);
         assert!(hub.upgrading.lock().unwrap().active.contains_key("ssh-1"));
     }
 
@@ -4025,7 +4544,8 @@ mod tests {
                     gen: 1,
                     seq,
                     phase: "restarting".into(),
-                    message: "正在重启守护进程…".into(),
+                    message: "Restarting daemon...".into(),
+                    detail: Some(yi_proto::ErrorDetail::new("upgrade.restarting")),
                     progress: None,
                     in_progress: true,
                     restarting: true,
@@ -4045,14 +4565,14 @@ mod tests {
         assert!(hub.upgrading.lock().unwrap().active.contains_key("ssh-1"));
 
         // Pre-restart connection failure (conn_id <= 5) does not abort restarting
-        hub.handle_reconnect_failure_during_upgrade("ssh-1", 5, 0, "SSH 连接失败: old", None, true, false);
+        hub.handle_reconnect_failure_during_upgrade("ssh-1", 5, 0, "SSH connection failed: old", None, None, true, false);
         assert!(hub.upgrading.lock().unwrap().active.contains_key("ssh-1"));
         assert!(events.lock().unwrap().is_empty());
 
         // Post-restart connection (conn_id > 5) with mismatch fails immediately
         assert!(matches!(
             hub.evaluate_reconnect_upgrade("ssh-1", 6, 0, true),
-            super::ReconnectOutcome::Error(_, 2)
+            super::ReconnectOutcome::Error(_, _, 2)
         ));
         assert!(hub.upgrading.lock().unwrap().active.is_empty());
     }
@@ -4072,7 +4592,8 @@ mod tests {
                     gen: 1,
                     seq,
                     phase: "waiting".into(),
-                    message: "有 1 个会话正在进行，结束后自动升级 yi-agentd".into(),
+                    message: "1 active session(s) running; will upgrade yi-agentd automatically once finished".into(),
+                    detail: Some(yi_proto::ErrorDetail::new("upgrade.waitingBusy").param("count", 1usize)),
                     progress: None,
                     in_progress: false,
                     restarting: false,
@@ -4137,14 +4658,14 @@ mod tests {
             method: "notify".into(),
             params: serde_json::json!({
                 "sessionId": "s1",
-                "title": "Claude 回复完成",
+                "title": "Claude reply finished",
                 "body": "Secret code diff",
                 "kind": "turn_end"
             }),
         };
 
         // Foreground + viewing h1::s1 + when=away -> suppressed
-        hub.set_ui_state(Some(true), Some(Some(("h1".into(), "s1".into()))), Some("zh".into()));
+        hub.set_ui_state(Some(true), Some(Some(("h1".into(), "s1".into()))), Some("en".into()));
         assert_eq!(cancelled.lock().unwrap().as_slice(), &["h1::s1"]);
         hub.on_notify("h1", &conn, n_turn.clone());
         assert!(notes.lock().unwrap().is_empty());
@@ -4155,7 +4676,7 @@ mod tests {
         {
             let g = notes.lock().unwrap();
             assert_eq!(g.len(), 1);
-            assert_eq!(g[0].title, "Claude 回复完成");
+            assert_eq!(g[0].title, "Claude reply finished");
             assert_eq!(g[0].body, "Secret code diff");
             assert_eq!(g[0].tag, "h1::s1");
         }
@@ -4169,7 +4690,7 @@ mod tests {
             method: "notify".into(),
             params: serde_json::json!({
                 "sessionId": "s2",
-                "title": "Bash 等待审批",
+                "title": "Bash awaiting approval",
                 "body": "rm -rf secret",
                 "kind": "permission"
             }),
@@ -4179,9 +4700,66 @@ mod tests {
             let g = notes.lock().unwrap();
             assert_eq!(g.len(), 1);
             assert_eq!(g[0].title, "Test SSH");
-            assert_eq!(g[0].body, "有会话等待你审批");
+            assert_eq!(g[0].body, "A session is waiting for your approval");
+            assert_eq!(g[0].body_detail.as_ref().map(|d| d.key.as_str()), Some("notify.hiddenPermission"));
             assert!(!g[0].body.contains("rm -rf"));
         }
+    }
+
+    #[test]
+    fn fatal_code_recognizes_structured_and_english_pairing_errors() {
+        let coded: anyhow::Error = yi_proto::AppError::coded(
+            yi_proto::error_codes::PAIRING_INVALID,
+            "relay.deviceRevoked",
+            "revoked",
+        )
+        .into();
+        assert_eq!(super::fatal_code(&coded, &format!("{coded:#}")), Some("PAIRING_INVALID"));
+
+        for msg in [
+            "relay rejected: forbidden (4403)",
+            "relay rejected: revoked (4410)",
+            "this computer has removed your device; pair again",
+            "please re-pair this device",
+            "device identity verification failed: peer is not the computer originally paired",
+            "this device has not completed pairing yet",
+            "pairing has not been completed",
+            "outdated relay version?",
+            "outdated pairing link version",
+            "incompatible older version",
+        ] {
+            let e = anyhow::anyhow!("{msg}");
+            assert_eq!(super::fatal_code(&e, msg), Some("PAIRING_INVALID"), "msg={msg}");
+        }
+
+        let hk = anyhow::anyhow!("HOSTKEY_UNKNOWN:SHA256:abc");
+        assert_eq!(super::fatal_code(&hk, &hk.to_string()), Some(crate::ssh::ERR_HOSTKEY_UNKNOWN));
+
+        let transient = anyhow::anyhow!("connection timed out");
+        assert_eq!(super::fatal_code(&transient, &transient.to_string()), None);
+    }
+
+    #[tokio::test]
+    async fn client_settings_returns_structured_detected_proxy_detail() {
+        let manual = super::proxy_source_detail("127.0.0.1:7897".into(), yi_link::proxy::ProxySource::Manual);
+        assert_eq!(manual.key, "proxy.detectedManual");
+        assert_eq!(manual.params["addr"], "127.0.0.1:7897");
+
+        let env = super::proxy_source_detail(
+            "10.0.0.1:3128".into(),
+            yi_link::proxy::ProxySource::Env("HTTPS_PROXY".into()),
+        );
+        assert_eq!(env.key, "proxy.detectedEnv");
+        assert_eq!(env.params["addr"], "10.0.0.1:3128");
+        assert_eq!(env.params["name"], "HTTPS_PROXY");
+
+        let sys = super::proxy_source_detail("127.0.0.1:10809".into(), yi_link::proxy::ProxySource::System);
+        assert_eq!(sys.key, "proxy.detectedSystem");
+        assert_eq!(sys.params["addr"], "127.0.0.1:10809");
+
+        let (_dir, hub, _events) = test_hub();
+        let g = hub.call("client.getSettings", serde_json::json!({})).await.unwrap();
+        assert!(g.as_object().unwrap().contains_key("detectedProxyDetail"));
     }
 
     fn attach_fake_rpc(

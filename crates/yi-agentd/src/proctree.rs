@@ -162,7 +162,7 @@ mod win {
             ) != 0
                 && AssignProcessToJobObject(job, proc as _) != 0;
             if !ok {
-                crate::warn!("进程无法加入作业对象，停止时可能残留子进程: {}", std::io::Error::last_os_error());
+                crate::warn!("failed to assign process to job object; child processes may remain on stop: {}", std::io::Error::last_os_error());
                 CloseHandle(job);
                 return 0;
             }

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getT, useLang } from '../i18n';
+import { getT, trErr, useLang } from '../i18n';
 import {
   buildChartBuckets,
   buildHeatmapGrid,
@@ -41,7 +41,7 @@ export function quotaToolsFor(tools: readonly ToolInfo[] | undefined): ToolKind[
 
 interface ToolQuotaState {
   group?: ToolQuotasGroup;
-  error?: string;
+  error?: unknown;
   loading: boolean;
 }
 
@@ -60,12 +60,12 @@ export function QuotaCard({ hostId }: { hostId: string }) {
     requests.set(tool, request);
     setByTool((prev) => ({ ...prev, [tool]: { group: prev[tool]?.group, loading: true } }));
     let group: ToolQuotasGroup | undefined;
-    let error: string | undefined;
+    let error: unknown;
     try {
       const result = await rpc<ToolsQuotasResponse>(hostId, 'tools.quotas', { tool, refresh, refreshInactive });
       group = result.tools?.find((g) => g.tool === tool);
     } catch (e) {
-      error = String((e as Error)?.message ?? e);
+      error = e;
     }
     if (requests.get(tool) !== request) return;
     requests.delete(tool);
@@ -129,7 +129,12 @@ export function QuotaCard({ hostId }: { hostId: string }) {
 function ToolQuotaCard({ hostId, tool, state }: { hostId: string; tool: ToolKind; state?: ToolQuotaState }) {
   const { group, error, loading = true } = state ?? {};
   const native = group?.nativeQuota;
-  const failure = error ?? group?.error;
+  const failure =
+    error !== undefined
+      ? quotaErrText(error)
+      : group?.error || group?.errorDetail
+        ? trErr(group.error ?? '', group.errorDetail)
+        : null;
   return (
     <div className="quota" aria-busy={loading}>
       <div className="row" style={{ gap: 6 }}>
@@ -141,7 +146,7 @@ function ToolQuotaCard({ hostId, tool, state }: { hostId: string; tool: ToolKind
         </button>
       </div>
       {loading && <QuotaBody q={undefined} />}
-      {failure != null && <QuotaBody q={quotaErrText(failure)} />}
+      {failure != null && <QuotaBody q={failure} />}
       {group?.accounts.length ? (
         <div className="quota-accounts">
           {group.accounts.map((acc) => (
@@ -152,7 +157,13 @@ function ToolQuotaCard({ hostId, tool, state }: { hostId: string; tool: ToolKind
                 {acc.active && <span className="acc-badge acc-badge-accent">{tx('activeAccount')}</span>}
                 {acc.quota?.account?.email && <span className="muted">{acc.quota.account.email}</span>}
               </div>
-              <QuotaBody q={acc.error ? quotaErrText(acc.error) : acc.quota ?? null} />
+              <QuotaBody
+                q={
+                  acc.error || acc.errorDetail
+                    ? trErr(acc.error ?? '', acc.errorDetail)
+                    : acc.quota ?? null
+                }
+              />
             </div>
           ))}
         </div>

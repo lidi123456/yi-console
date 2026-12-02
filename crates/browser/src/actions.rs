@@ -1,6 +1,6 @@
-//! Actions on refs and pages. A click checks first that its target is visible, enabled, in the viewport and not
-//! covered, and fails instead of reporting success otherwise (agent-browser's rule). Coordinates come from the
-//! element's own frame and are shifted by the frame offsets, as Puppeteer's `clickablePoint` does.
+//! Actions on refs and pages. A click checks first that its target is visible, enabled, in the viewport, and not
+//! covered, and fails instead of reporting success otherwise. Coordinates come from the element's own frame and are
+//! shifted by the frame offsets.
 
 use crate::browser::{Browser, Tab};
 use crate::keys;
@@ -33,7 +33,7 @@ let hit=document.elementFromPoint(x,y);
 while(hit&&hit.shadowRoot){ const h=hit.shadowRoot.elementFromPoint(x,y); if(!h||h===hit) break; hit=h; }
 const inside=n=>{ for(let c=n;c;c=c.parentNode||c.host){ if(c===el||c===el0) return true; } return false; };
 // The hit is an ancestor of the target (the target has pointer-events:none, or is text inside a clickable box): a
-// person clicking there reaches the same handler, so it isn't covered (agent-browser's BLOCKER_AT_JS)
+// person clicking there reaches the same handler, so it is not considered covered
 const holds=n=>{ for(let c=el0;c;c=c.parentNode||c.host){ if(c===n) return true; } return false; };
 const viaLabel=hit&&el0.labels&&[...el0.labels].some(l=>l.contains(hit));
 if(mode!=='hover'&&hit&&!inside(hit)&&!holds(hit)&&!viaLabel) return {err:'covered', by:describe(hit)};
@@ -52,7 +52,7 @@ const vis=e=>{ const b=e.getBoundingClientRect(); return b.width>0&&b.height>0; 
 return {el:list.find(vis)||list[0], __n:list.length};
 }"#;
 
-/// Elements matching a locator (agent-browser's `find`): `{els, info}` by reference, visible ones first
+/// Elements matching a locator: `{els, info}` by reference, visible ones first
 pub(crate) const FIND_JS: &str = r#"function(by, v, exact){
 const norm=s=>(s||'').replace(/[\s\u00a0]+/g,' ').trim();
 const want=norm(v).toLowerCase();
@@ -171,12 +171,12 @@ return null;
 
 fn check_error(r: &str, v: &Value) -> anyhow::Error {
     match v["err"].as_str().unwrap_or("") {
-        "detached" => anyhow!("{r} 对应的元素已从页面移除，请重新 browser_snapshot"),
-        "hidden" => anyhow!("{r} 当前不可见，无法操作"),
-        "disabled" => anyhow!("{r} 处于禁用状态"),
-        "offscreen" => anyhow!("{r} 不在视口内，滚动后仍然看不到"),
-        "covered" => anyhow!("{r} 被另一个元素挡住了：{}。先关闭或处理挡住它的元素（例如 Cookie 横幅、弹层），重新 browser_snapshot 后再试", v["by"].as_str().unwrap_or("")),
-        e => anyhow!("{r} 无法操作：{e}"),
+        "detached" => anyhow!("Element for {r} was removed from the page; run browser_snapshot again"),
+        "hidden" => anyhow!("{r} is currently hidden and cannot be interacted with"),
+        "disabled" => anyhow!("{r} is disabled"),
+        "offscreen" => anyhow!("{r} is outside the viewport even after scrolling"),
+        "covered" => anyhow!("{r} is covered by another element: {}. Dismiss or handle the covering element (e.g. cookie banner or modal), run browser_snapshot, and try again", v["by"].as_str().unwrap_or("")),
+        e => anyhow!("Cannot interact with {r}: {e}"),
     }
 }
 
@@ -189,12 +189,12 @@ impl Browser {
             return self.resolve_selector(r).await;
         }
         let tab = self.current()?;
-        let entry = self.state().refs.map.get(r).cloned().ok_or_else(|| anyhow!("没有 ref {r}，请先 browser_snapshot 并使用其中的 ref"))?;
+        let entry = self.state().refs.map.get(r).cloned().ok_or_else(|| anyhow!("Unknown ref {r}; run browser_snapshot first and use a ref from it"))?;
         if entry.tab != tab.target_id {
-            bail!("{r} 属于另一个标签页，请切换过去或在当前标签页重新 browser_snapshot");
+            bail!("{r} belongs to another tab; switch to that tab or run browser_snapshot in the current tab");
         }
         if !entry.valid {
-            bail!("{r} 已失效（页面或所在框架已导航），请重新 browser_snapshot");
+            bail!("Ref {r} {} (page or frame navigated); run browser_snapshot again", crate::browser::ERR_STALE_REF);
         }
         match self.object_for(&entry.session, entry.backend).await {
             Ok(object) => Ok(Target { session: entry.session, object, r: r.into() }),
@@ -203,7 +203,7 @@ impl Browser {
                 let t = self.frame_tree(&entry.session, &entry.frame, own || entry.frame == tab.main_frame).await?;
                 let found: Vec<i64> = t.nodes.values().filter(|n| !n.ignored && n.role == entry.role && n.name == entry.name).filter_map(|n| n.backend).collect();
                 if found.len() != 1 {
-                    bail!("{r} 对应的元素已被替换，且无法唯一确定新元素，请重新 browser_snapshot");
+                    bail!("Element for {r} was replaced and could not be uniquely re-identified; run browser_snapshot again");
                 }
                 let object = self.object_for(&entry.session, found[0]).await?;
                 let mut st = self.state();
@@ -213,7 +213,7 @@ impl Browser {
                 }
                 Ok(Target { session: entry.session, object, r: r.into() })
             }
-            Err(_) => bail!("{r} 对应的元素已被替换，请重新 browser_snapshot"),
+            Err(_) => bail!("Element for {r} was replaced; run browser_snapshot again"),
         }
     }
 
@@ -230,20 +230,20 @@ impl Browser {
         let v = self.cdp().call(Some(&doc.session), "Runtime.evaluate", q).await?;
         if let Some(e) = v.get("exceptionDetails") {
             let msg = e["exception"]["description"].as_str().unwrap_or("");
-            bail!("选择器无效：{}", crate::clip(msg.lines().next().unwrap_or(msg), 200));
+            bail!("Invalid selector: {}", crate::clip(msg.lines().next().unwrap_or(msg), 200));
         }
-        let obj = v["result"]["objectId"].as_str().ok_or_else(|| anyhow!("没有元素匹配{}，先 browser_snapshot 或 browser_find 看看页面", target_label(r)))?.to_string();
+        let obj = v["result"]["objectId"].as_str().ok_or_else(|| anyhow!("No element matches {}; inspect the page with browser_snapshot or browser_find", target_label(r)))?.to_string();
         let n = self.call_on(&doc.session, &obj, "function(){return this.__n}", vec![]).await.ok().and_then(|v| v.as_u64()).unwrap_or(1);
         let el = self.cdp().call(Some(&doc.session), "Runtime.callFunctionOn", json!({"objectId": obj, "functionDeclaration": "function(){return this.el}"})).await?;
-        let object = el["result"]["objectId"].as_str().ok_or_else(|| anyhow!("没有元素匹配{}", target_label(r)))?.to_string();
-        let label = if n > 1 { format!("{}（{n} 个匹配，用了第一个可见的）", target_label(r)) } else { target_label(r) };
+        let object = el["result"]["objectId"].as_str().ok_or_else(|| anyhow!("No element matches {}", target_label(r)))?.to_string();
+        let label = if n > 1 { format!("{} ({n} matches, used first visible)", target_label(r)) } else { target_label(r) };
         Ok(Target { session: doc.session, object, r: label })
     }
 
     /// Viewport point (in tab coordinates) to act on, after the checks
     pub(crate) async fn point(&self, t: &Target, mode: &str) -> Result<(f64, f64)> {
         let _ = self.cdp().call(Some(&t.session), "DOM.scrollIntoViewIfNeeded", json!({"objectId": t.object})).await;
-        // Wait for animations and smooth scrolling to put the element where it stays (agent-browser's CLICK_POINT_JS)
+        // Wait for animations and smooth scrolling to settle the element's position
         let _ = self.call_on(&t.session, &t.object, SETTLE_JS, vec![]).await;
         let v = self.call_on(&t.session, &t.object, CHECK_JS, vec![json!(mode)]).await?;
         if v.get("err").is_some() {
@@ -276,11 +276,11 @@ impl Browser {
             r = rx => match r {
                 Ok(Ok(_)) => Ok(false),
                 Ok(Err(e)) => bail!("{method}: {e}"),
-                Err(_) => bail!("浏览器连接已断开"),
+                Err(_) => bail!("Browser connection closed"),
             },
             r = opened => match r {
                 Ok(()) => Ok(true),
-                Err(_) => bail!("浏览器响应超时（{method}）"),
+                Err(_) => bail!("Browser response timed out ({method})"),
             },
         }
     }
@@ -325,8 +325,8 @@ impl Browser {
     pub(crate) async fn click_target(&self, t: &Target, kind: &str, modifiers: i64) -> Result<String> {
         let tab = self.current()?;
         if kind == "focus" {
-            self.cdp().call(Some(&t.session), "DOM.focus", json!({"objectId": t.object})).await.map_err(|_| anyhow!("{} 不能获得焦点", t.r))?;
-            return Ok(format!("已聚焦 {}", t.r));
+            self.cdp().call(Some(&t.session), "DOM.focus", json!({"objectId": t.object})).await.map_err(|_| anyhow!("{} cannot be focused", t.r))?;
+            return Ok(format!("Focused {}", t.r));
         }
         let (x, y) = self.point(t, if kind == "hover" { "hover" } else { "click" }).await?;
         let before = self.mark();
@@ -347,11 +347,11 @@ impl Browser {
             }
         }
         let verb = match kind {
-            "dblclick" => "双击了",
-            "rightclick" => "右键点击了",
-            "middleclick" => "中键点击了",
-            "hover" => "悬停在",
-            _ => "点击了",
+            "dblclick" => "Double-clicked",
+            "rightclick" => "Right-clicked",
+            "middleclick" => "Middle-clicked",
+            "hover" => "Hovered",
+            _ => "Clicked",
         };
         Ok(format!("{verb} {}{}", t.r, self.after_action(&before).await))
     }
@@ -389,7 +389,7 @@ impl Browser {
         .await;
         let _ = self.cdp().call(Some(&tab.session), "Input.setInterceptDrags", json!({"enabled": false})).await;
         r?;
-        Ok(format!("已把 {} 拖到 {}{}", a.r, b.r, self.after_action(&before).await))
+        Ok(format!("Dragged {} to {}{}", a.r, b.r, self.after_action(&before).await))
     }
 
     /// What changed right after an action: a navigation means the old refs are gone
@@ -401,11 +401,11 @@ impl Browser {
         let now = self.mark();
         if now.navs != before.navs {
             let _ = self.wait_load("load", Duration::from_secs(10)).await;
-            format!("\n页面已跳转到 {}，原来的 ref 已失效，请重新 browser_snapshot", self.current_url())
+            format!("\nPage navigated to {}; previous refs are stale — run browser_snapshot again", self.current_url())
         } else if now.url != before.url {
-            format!("\n页面地址变为 {}（同一页面内）", now.url)
+            format!("\nPage URL changed to {} (same document)", now.url)
         } else if now.tab != before.tab {
-            format!("\n当前标签页变为 {}", now.url)
+            format!("\nCurrent tab changed to {}", now.url)
         } else {
             String::new()
         }
@@ -438,9 +438,9 @@ impl Browser {
         let tab = self.current()?;
         match self.call_on(&t.session, &t.object, FILL_PREP_JS, vec![]).await?.as_str().unwrap_or("") {
             "ok" => {}
-            "disabled" => bail!("{} 处于禁用状态", t.r),
-            "readonly" => bail!("{} 是只读的", t.r),
-            _ => bail!("{} 不是可输入的文本框", t.r),
+            "disabled" => bail!("{} is disabled", t.r),
+            "readonly" => bail!("{} is read-only", t.r),
+            _ => bail!("{} is not an editable text field", t.r),
         }
         if text.is_empty() {
             keys::press(self, &tab, "Delete").await?;
@@ -451,7 +451,7 @@ impl Browser {
         if submit && keys::press(self, &tab, "Enter").await? {
             return Ok(self.dialog_text());
         }
-        Ok(format!("已在 {} 填入 {} 个字符{}{}", t.r, text.chars().count(), if submit { "并按了回车" } else { "" }, self.after_action(&before).await))
+        Ok(format!("Filled {} with {} character(s){}{}", t.r, text.chars().count(), if submit { " and pressed Enter" } else { "" }, self.after_action(&before).await))
     }
 
     pub async fn type_text(&self, r: Option<&str>, text: &str) -> Result<String> {
@@ -466,7 +466,7 @@ impl Browser {
                 return Ok(self.dialog_text());
             }
         }
-        Ok(format!("已输入 {} 个字符", text.chars().count()))
+        Ok(format!("Typed {} character(s)", text.chars().count()))
     }
 
     pub async fn select(&self, r: &str, values: &[String]) -> Result<String> {
@@ -474,16 +474,16 @@ impl Browser {
         let t = self.resolve(r).await?;
         let v = self.call_on(&t.session, &t.object, SELECT_JS, vec![json!(values)]).await?;
         match v["err"].as_str() {
-            None => Ok(format!("已在 {} 选择 {}", t.r, v["ok"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("、")).unwrap_or_default())),
+            None => Ok(format!("Selected {} on {}", v["ok"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default(), t.r)),
             Some("notselect") => self.select_custom(&t, values, v["expanded"].as_str() == Some("true")).await,
-            Some("disabled") => bail!("{} 处于禁用状态", t.r),
-            Some("single") => bail!("{} 只能选一项", t.r),
-            Some(_) => bail!("{} 没有选项 {}，可选：{}", t.r, v["value"].as_str().unwrap_or(""), v["options"]),
+            Some("disabled") => bail!("{} is disabled", t.r),
+            Some("single") => bail!("{} only allows selecting one option", t.r),
+            Some(_) => bail!("{} has no option {}; available: {}", t.r, v["value"].as_str().unwrap_or(""), v["options"]),
         }
     }
 
     /// A combobox / listbox that isn't a <select> (Radix, Headless UI, MUI ...): open it, wait for its options, click
-    /// the matching ones (agent-browser's `select` on custom widgets)
+    /// the matching ones
     async fn select_custom(&self, t: &Target, values: &[String], open: bool) -> Result<String> {
         if !open {
             self.click_target(t, "click", 0).await?;
@@ -499,7 +499,7 @@ impl Browser {
             tokio::time::sleep(Duration::from_millis(150)).await;
         };
         if opts.is_empty() {
-            bail!("{} 不是 <select>，点开后也没有出现选项（role=option）：先 browser_click 打开它，再 browser_snapshot 找到选项点击", t.r);
+            bail!("{} is not a <select> and no role=option items appeared after clicking it; click it with browser_click, then run browser_snapshot to click the option", t.r);
         }
         let mut picked = vec![];
         for v in values {
@@ -509,23 +509,23 @@ impl Browser {
                 [one] => *one,
                 [] => {
                     let names: Vec<&str> = opts.iter().filter_map(|(_, i)| i["text"].as_str()).take(30).collect();
-                    bail!("{} 没有选项 {v}，可选：{}", t.r, names.join("、"));
+                    bail!("{} has no option {v}; available: {}", t.r, names.join(", "));
                 }
-                _ => bail!("{} 有 {} 个选项都叫 {v}，请 browser_snapshot 后直接点击要的那个", t.r, hits.len()),
+                _ => bail!("{} has {} options matching {v}; run browser_snapshot and click the specific one", t.r, hits.len()),
             };
             if hit.1["disabled"].as_bool() == Some(true) {
-                bail!("选项 {v} 处于禁用状态");
+                bail!("Option {v} is disabled");
             }
             // Re-clicking an already selected option of a multi-select would unselect it
             if hit.1["selected"].as_bool() == Some(true) && values.len() > 1 {
                 picked.push(v.clone());
                 continue;
             }
-            let o = Target { session: doc.session.clone(), object: hit.0.clone(), r: format!("选项 {v}") };
+            let o = Target { session: doc.session.clone(), object: hit.0.clone(), r: format!("option {v}") };
             self.click_target(&o, "click", 0).await?;
             picked.push(v.clone());
         }
-        Ok(format!("已在 {} 选择 {}", t.r, picked.join("、")))
+        Ok(format!("Selected {} on {}", picked.join(", "), t.r))
     }
 
     pub async fn check(&self, r: &str, checked: bool) -> Result<String> {
@@ -533,7 +533,7 @@ impl Browser {
         let t = self.resolve(r).await?;
         let now = self.call_on(&t.session, &t.object, CHECKED_JS, vec![]).await?;
         if now.as_bool() == Some(checked) {
-            return Ok(format!("{} 已经是{}状态", t.r, if checked { "勾选" } else { "未勾选" }));
+            return Ok(format!("{} is already {}", t.r, if checked { "checked" } else { "unchecked" }));
         }
         let msg = self.click(r, "click").await?;
         let after = self.resolve(r).await.ok();
@@ -542,7 +542,7 @@ impl Browser {
             None => None,
         };
         match state {
-            Some(s) if s != checked => bail!("点击了 {} 但状态没有变化", t.r),
+            Some(s) if s != checked => bail!("Clicked {} but its state did not change", t.r),
             _ => Ok(msg),
         }
     }
@@ -554,7 +554,7 @@ impl Browser {
         if keys::press(self, &tab, combo).await? {
             return Ok(self.dialog_text());
         }
-        Ok(format!("已按下 {combo}{}", self.after_action(&before).await))
+        Ok(format!("Pressed {combo}{}", self.after_action(&before).await))
     }
 
     /// Without a ref: the page. A ref alone: scroll it into view. A ref and a direction: scroll inside it (a chat
@@ -572,12 +572,12 @@ impl Browser {
             let t = self.resolve(r).await?;
             if direction.is_none() {
                 self.cdp().call(Some(&t.session), "DOM.scrollIntoViewIfNeeded", json!({"objectId": t.object})).await?;
-                return Ok(format!("已把 {} 滚动到可见位置", t.r));
+                return Ok(format!("Scrolled {} into view", t.r));
             }
             let v = self.call_on(&t.session, &t.object, SCROLL_EL_JS, vec![json!(dx), json!(dy)]).await?;
             if v["page"] != json!(true) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                return Ok(format!("已在 {}（{}）里滚动，当前位置 {}，内容高度 {}，可见高度 {}", t.r, v["tag"].as_str().unwrap_or(""), v["top"], v["height"], v["client"]));
+                return Ok(format!("Scrolled inside {} ({}), scrollTop={}, scrollHeight={}, clientHeight={}", t.r, v["tag"].as_str().unwrap_or(""), v["top"], v["height"], v["client"]));
             }
             // Nothing scrolls around it: scroll the page instead
         }
@@ -586,7 +586,7 @@ impl Browser {
         self.input(&tab, "Input.dispatchMouseEvent", json!({"type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy})).await?;
         tokio::time::sleep(Duration::from_millis(100)).await;
         let pos = self.eval(&tab.session, "[Math.round(scrollX), Math.round(scrollY), Math.round(document.documentElement.scrollHeight)]").await.unwrap_or(Value::Null);
-        Ok(format!("已滚动，当前位置 x={} y={}，页面高度 {}", pos[0], pos[1], pos[2]))
+        Ok(format!("Scrolled page to x={} y={} (scrollHeight={})", pos[0], pos[1], pos[2]))
     }
 
     /// Wait for a lifecycle state of the current tab's main frame: load / domcontentloaded / networkidle
@@ -609,7 +609,7 @@ impl Browser {
         self.state().tab_gone = None;
         let r = self.cdp().call(Some(&tab.session), "Page.navigate", json!({"url": u})).await?;
         if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
-            bail!("无法打开 {u}：{e}{}", nav_hint(e, &u));
+            bail!("Failed to open {u}: {e}{}", nav_hint(e, &u));
         }
         self.settle().await
     }
@@ -624,7 +624,7 @@ impl Browser {
         }
         let h = self.cdp().call(Some(&tab.session), "Page.getNavigationHistory", json!({})).await?;
         let i = h["currentIndex"].as_i64().unwrap_or(0) + if action == "back" { -1 } else { 1 };
-        let entry = h["entries"].as_array().and_then(|e| usize::try_from(i).ok().and_then(|i| e.get(i))).ok_or_else(|| anyhow!("没有可以{}的页面", if action == "back" { "后退" } else { "前进" }))?;
+        let entry = h["entries"].as_array().and_then(|e| usize::try_from(i).ok().and_then(|i| e.get(i))).ok_or_else(|| anyhow!("No history entry to go {}", if action == "back" { "back to" } else { "forward to" }))?;
         self.cdp().call(Some(&tab.session), "Page.navigateToHistoryEntry", json!({"entryId": entry["id"]})).await?;
         self.settle().await
     }
@@ -638,14 +638,14 @@ impl Browser {
         }
         let tab = self.current()?;
         let title = self.eval(&tab.session, "document.title").await.ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
-        let mut s = format!("{}：{}\n标题：{}", if loaded { "已打开" } else { "仍在加载" }, tab.url, crate::clip(&title, 200));
+        let mut s = format!("{}: {}\nTitle: {}", if loaded { "Opened" } else { "Still loading" }, tab.url, crate::clip(&title, 200));
         // The page loaded, but maybe as an error page of the server, or with scripts failing
         let (status, errors) = self.state().tab(&tab.target_id).map(|t| (t.doc_status, t.errors)).unwrap_or_default();
         if let Some(code) = status.filter(|c| *c >= 400) {
-            s.push_str(&format!("\n服务器返回 HTTP {code}，这是一个错误页面"));
+            s.push_str(&format!("\nServer returned HTTP {code} (error page)"));
         }
         if errors > 0 {
-            s.push_str(&format!("\n页面加载后有 {errors} 条控制台错误，用 browser_console level=error 查看"));
+            s.push_str(&format!("\n{errors} console error(s) occurred after load; inspect with browser_console level=error"));
         }
         Ok(s)
     }
@@ -670,7 +670,7 @@ impl Browser {
                     st.current = Some(target.clone());
                     st.tab_gone = None;
                     // Opened by the model itself: no "new tab" note
-                    st.notes.retain(|n| !n.contains("新标签页"));
+                    st.notes.retain(|n| !n.starts_with(crate::browser::NEW_TAB_NOTE_PREFIX));
                 }
                 self.inner.bump();
                 if u != "about:blank" {
@@ -678,8 +678,8 @@ impl Browser {
                 }
             }
             "select" | "close" => {
-                let id = id.ok_or_else(|| anyhow!("缺少标签页 id"))?;
-                let target = self.state().tabs.iter().find(|t| t.id == id).map(|t| t.target_id.clone()).ok_or_else(|| anyhow!("没有标签页 {id}"))?;
+                let id = id.ok_or_else(|| anyhow!("Missing tab id"))?;
+                let target = self.state().tabs.iter().find(|t| t.id == id).map(|t| t.target_id.clone()).ok_or_else(|| anyhow!("Tab {id} not found"))?;
                 if action == "select" {
                     {
                         let mut st = self.state();
@@ -693,7 +693,7 @@ impl Browser {
                     }
                 } else {
                     if self.state().tabs.len() == 1 {
-                        bail!("这是最后一个标签页，不能关闭");
+                        bail!("Cannot close the last remaining tab");
                     }
                     self.cdp().call(None, "Target.closeTarget", json!({"targetId": target})).await?;
                     let _ = self.wait_until(Duration::from_secs(5), |st| st.tab(&target).is_none()).await;
@@ -702,13 +702,13 @@ impl Browser {
                 }
             }
             "list" => {}
-            _ => bail!("未知的标签页操作 {action}"),
+            _ => bail!("Unknown tab action: {action}"),
         }
         Ok(self.tab_text())
     }
 
     /// A tab that doesn't answer (discarded by Chrome, renderer hung or crashed) is reloaded once, and the model is
-    /// told the page was reloaded (agent-browser's `ensure_renderer_alive`)
+    /// told the page was reloaded
     async fn revive(&self, target: &str) -> Option<String> {
         let (session, crashed, dialog) = {
             let st = self.state();
@@ -724,7 +724,7 @@ impl Browser {
         }
         self.cdp().call_within(Some(&session), "Page.reload", json!({}), Duration::from_secs(10)).await.ok()?;
         let _ = self.wait_until(Duration::from_secs(15), |st| st.tab(target).is_none_or(|t| t.lifecycle.contains("load"))).await;
-        Some("这个标签页没有响应（可能被浏览器回收或卡住了），已重新加载：原来的 ref 已失效，请重新 browser_snapshot".into())
+        Some("Tab was unresponsive (possibly discarded or hung) and has been reloaded; previous refs are stale — run browser_snapshot again".into())
     }
 
     pub fn tab_text(&self) -> String {
@@ -742,7 +742,7 @@ impl Browser {
         let v = match r {
             Some(r) => {
                 if matches!(kind, "url" | "title") {
-                    bail!("{kind} 只能读取页面，不需要 ref");
+                    bail!("{kind} only applies to the page, not a ref");
                 }
                 let t = self.resolve(r).await?;
                 self.call_on(&t.session, &t.object, GET_JS, vec![json!(kind)]).await?
@@ -753,7 +753,7 @@ impl Browser {
                     "html" => "document.documentElement.outerHTML",
                     "url" => "location.href",
                     "title" => "document.title",
-                    _ => bail!("读取 {kind} 需要 ref"),
+                    _ => bail!("Reading {kind} requires a ref"),
                 };
                 self.eval_doc(expr).await?
             }
@@ -769,22 +769,22 @@ impl Browser {
     pub async fn get_ext(&self, kind: &str, r: Option<&str>, name: Option<&str>) -> Result<String> {
         match kind {
             "count" => {
-                let sel = r.and_then(|r| r.strip_prefix("css=").map(|s| ("css", s)).or_else(|| r.strip_prefix("xpath=").map(|s| ("xpath", s)))).ok_or_else(|| anyhow!("count 需要 selector"))?;
+                let sel = r.and_then(|r| r.strip_prefix("css=").map(|s| ("css", s)).or_else(|| r.strip_prefix("xpath=").map(|s| ("xpath", s)))).ok_or_else(|| anyhow!("count requires a selector"))?;
                 self.no_dialog()?;
                 let expr = format!("(()=>{{const r=({SELECTOR_JS})({},{});return r?r.__n:0}})()", serde_json::to_string(sel.0)?, serde_json::to_string(sel.1)?);
-                let n = self.eval_doc(&expr).await.map_err(|e| anyhow!("选择器无效：{e}"))?;
-                Ok(format!("{} 个元素匹配 {}", n, sel.1))
+                let n = self.eval_doc(&expr).await.map_err(|e| anyhow!("Invalid selector: {e}"))?;
+                Ok(format!("{} element(s) match {}", n, sel.1))
             }
             "attr" | "box" | "styles" => {
                 self.no_dialog()?;
-                let r = r.ok_or_else(|| anyhow!("{kind} 需要 ref 或 selector"))?;
+                let r = r.ok_or_else(|| anyhow!("{kind} requires ref or selector"))?;
                 if kind == "attr" && name.is_none() {
-                    bail!("attr 需要 name（属性名，例如 href）");
+                    bail!("attr requires name (attribute name, e.g. href)");
                 }
                 let t = self.resolve(r).await?;
                 let v = self.call_on(&t.session, &t.object, GET_JS, vec![json!(kind), json!(name)]).await?;
                 Ok(match v {
-                    Value::Null => format!("{} 没有属性 {}", t.r, name.unwrap_or("")),
+                    Value::Null => format!("{} has no attribute {}", t.r, name.unwrap_or("")),
                     Value::String(s) => s,
                     v => serde_json::to_string_pretty(&v)?,
                 })
@@ -798,37 +798,37 @@ impl Browser {
         if let Some(ms) = a.ms {
             let ms = ms.min(30_000);
             tokio::time::sleep(Duration::from_millis(ms)).await;
-            return Ok(format!("已等待 {ms} 毫秒"));
+            return Ok(format!("Waited {ms} ms"));
         }
         if a.download {
             return self.wait_download(Duration::from_millis(a.timeout_ms.clamp(100, 300_000))).await;
         }
         if let Some(state) = &a.load {
-            self.wait_load(state, timeout).await.map_err(|_| anyhow!("等待页面 {state} 超时"))?;
+            self.wait_load(state, timeout).await.map_err(|_| anyhow!("Timed out waiting for page {state}"))?;
             self.no_dialog()?;
-            return Ok(format!("页面已 {state}：{}", self.current_url()));
+            return Ok(format!("Page reached {state}: {}", self.current_url()));
         }
         if let Some(pattern) = &a.url {
             let target = self.current()?.target_id;
             let p = pattern.clone();
-            self.wait_until(timeout, |st| st.dialog.is_some() || st.tab(&target).is_some_and(|t| url_matches(&p, &t.url))).await.map_err(|_| anyhow!("等待地址匹配 {pattern} 超时，当前是 {}", self.current_url()))?;
+            self.wait_until(timeout, |st| st.dialog.is_some() || st.tab(&target).is_some_and(|t| url_matches(&p, &t.url))).await.map_err(|_| anyhow!("Timed out waiting for URL matching {pattern}; current URL is {}", self.current_url()))?;
             self.no_dialog()?;
-            return Ok(format!("地址已是 {}", self.current_url()));
+            return Ok(format!("URL is now {}", self.current_url()));
         }
         // Text, an element or a script condition: poll the page
         let state = a.state.as_deref().unwrap_or("visible");
         if !matches!(state, "visible" | "hidden" | "attached" | "detached") {
-            bail!("state 只能是 visible、hidden、attached 或 detached");
+            bail!("state must be visible, hidden, attached, or detached");
         }
         let gone = matches!(state, "hidden" | "detached");
         let what = if let Some(t) = &a.text {
-            format!("文本「{}」{}", crate::clip(t, 60), if gone { "消失" } else { "出现" })
+            format!("text \"{}\" to {}", crate::clip(t, 60), if gone { "disappear" } else { "appear" })
         } else if let Some(r) = &a.r {
-            format!("{} {}", target_label(r), match state { "hidden" => "隐藏或移除", "detached" => "从页面移除", "attached" => "出现在页面里", _ => "可见" })
+            format!("{} to be {}", target_label(r), match state { "hidden" => "hidden or removed", "detached" => "detached", "attached" => "attached", _ => "visible" })
         } else if let Some(f) = &a.function {
-            format!("脚本条件 {} 成立", crate::clip(f, 80))
+            format!("script condition {} to be truthy", crate::clip(f, 80))
         } else {
-            bail!("browser_wait 需要 ms、load、url、text、ref、selector、fn 或 download 之一");
+            bail!("browser_wait requires one of ms, load, url, text, ref, selector, fn, or download");
         };
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -849,24 +849,24 @@ impl Browser {
                     },
                     // An element that's gone (or a ref of a page that navigated) counts as hidden / detached
                     Err(_) if gone => true,
-                    Err(e) if e.to_string().contains("已失效") => return Err(e),
+                    Err(e) if e.to_string().contains(crate::browser::ERR_STALE_REF) => return Err(e),
                     Err(_) => false,
                 }
             } else if let Some(f) = &a.function {
                 match self.eval_doc(&format!("(async()=>!!({f}))()")).await {
                     Ok(v) => v == json!(true),
-                    Err(e) if e.to_string().contains("页面脚本出错") && tokio::time::Instant::now() + Duration::from_millis(250) >= deadline => return Err(e),
+                    Err(e) if e.to_string().contains(crate::browser::ERR_PAGE_SCRIPT) && tokio::time::Instant::now() + Duration::from_millis(250) >= deadline => return Err(e),
                     Err(_) => false,
                 }
             } else {
                 false
             };
             if done {
-                return Ok(format!("条件已满足：{what}"));
+                return Ok(format!("Condition met: {what}"));
             }
             if tokio::time::Instant::now() >= deadline {
                 bail!(
-                    "等待{what}超时（{} 毫秒）。当前页面 {}；先 browser_snapshot 看看页面实际是什么样，不要盲目加长等待",
+                    "Timed out waiting for {what} ({} ms). Current page: {}; run browser_snapshot to inspect the page instead of blindly waiting longer",
                     timeout.as_millis(),
                     self.current_url()
                 );
@@ -877,8 +877,8 @@ impl Browser {
 
     pub fn console(&self, level: Option<&str>, limit: usize, clear: bool) -> Result<String> {
         let mut st = self.state();
-        let cur = st.current.clone().ok_or_else(|| anyhow!("没有打开的标签页"))?;
-        let tab = st.tabs.iter_mut().find(|t| t.target_id == cur).ok_or_else(|| anyhow!("没有打开的标签页"))?;
+        let cur = st.current.clone().ok_or_else(|| anyhow!("No open tabs"))?;
+        let tab = st.tabs.iter_mut().find(|t| t.target_id == cur).ok_or_else(|| anyhow!("No open tabs"))?;
         let lines: Vec<&String> = tab
             .console
             .iter()
@@ -889,7 +889,7 @@ impl Browser {
             })
             .collect();
         let skip = lines.len().saturating_sub(limit.max(1));
-        let text = if lines.is_empty() { "（没有控制台消息）".to_string() } else { lines[skip..].iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n") };
+        let text = if lines.is_empty() { "(no console messages)".to_string() } else { lines[skip..].iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n") };
         if clear {
             tab.console.clear();
         }
@@ -899,8 +899,8 @@ impl Browser {
     pub async fn dialog(&self, action: &str, text: Option<&str>) -> Result<String> {
         let d = match self.pending_dialog() {
             Some(d) => d,
-            None if action == "status" => return Ok("没有等待处理的对话框".into()),
-            None => bail!("没有等待处理的对话框"),
+            None if action == "status" => return Ok("No pending dialog".into()),
+            None => bail!("No pending dialog"),
         };
         if action == "status" {
             return Ok(dialog_line(&d));
@@ -908,7 +908,7 @@ impl Browser {
         let accept = match action {
             "accept" => true,
             "dismiss" => false,
-            _ => bail!("action 只能是 accept、dismiss 或 status"),
+            _ => bail!("action must be accept, dismiss, or status"),
         };
         let mut p = json!({"accept": accept});
         if let (true, Some(t)) = (accept && d.kind == "prompt", text) {
@@ -917,7 +917,7 @@ impl Browser {
         let before = self.mark();
         self.cdp().call(Some(&d.session), "Page.handleJavaScriptDialog", p).await?;
         let _ = self.wait_until(Duration::from_secs(5), |st| st.dialog.is_none()).await;
-        Ok(format!("已{} {} 对话框{}", if accept { "确认" } else { "取消" }, d.kind, self.after_action(&before).await))
+        Ok(format!("{} {} dialog{}", if accept { "Accepted" } else { "Dismissed" }, d.kind, self.after_action(&before).await))
     }
 
     /// PNG of the viewport or the whole page. With `labels`, numbered boxes are drawn over the refs of the latest
@@ -943,7 +943,7 @@ impl Browser {
                 let _ = self.cdp().call(Some(&t.session), "DOM.scrollIntoViewIfNeeded", json!({"objectId": t.object})).await;
                 let b = self.call_on(&t.session, &t.object, BOX_JS, vec![]).await?;
                 if !b.is_object() {
-                    bail!("{} 没有大小，无法截图", t.r);
+                    bail!("{} has zero size and cannot be captured", t.r);
                 }
                 // The clip is in page coordinates: add the scroll position
                 let m = self.cdp().call(Some(&tab.session), "Page.getLayoutMetrics", json!({})).await?;
@@ -1054,7 +1054,7 @@ pub fn modifier_mask(m: &[String]) -> Result<i64> {
             "control" | "ctrl" => 2,
             "meta" | "cmd" | "command" => 4,
             "shift" => 8,
-            other => bail!("未知的修饰键 {other}，可用 Alt、Control、Meta、Shift"),
+            other => bail!("Unknown modifier key {other}; expected Alt, Control, Meta, or Shift"),
         };
     }
     Ok(v)
@@ -1065,24 +1065,24 @@ pub(crate) fn nav_hint(error: &str, url: &str) -> String {
     let local = ["//localhost", "//127.0.0.1", "//[::1]", "//0.0.0.0"].iter().any(|h| url.contains(h));
     if error.contains("ERR_CONNECTION_REFUSED") {
         if local {
-            "。这个端口上没有服务在监听：开发服务器可能还没启动或换了端口，先启动它（或检查实际端口）再打开".into()
+            ". Nothing is listening on this port: the dev server may not be running or may be on a different port".into()
         } else {
-            "。对方拒绝连接：地址或端口可能不对".into()
+            ". Connection refused: the host or port may be incorrect".into()
         }
     } else if error.contains("ERR_NAME_NOT_RESOLVED") {
-        "。找不到这个域名：检查拼写，或这台主机没有网络".into()
+        ". Domain name could not be resolved: check the spelling or network connectivity".into()
     } else if error.contains("ERR_CERT") || error.contains("ERR_SSL") {
-        "。证书无效：如果是自签名的开发证书，可以改用 http，或请用户在主机设置里打开「忽略证书错误」".into()
+        ". Invalid certificate: for a self-signed dev certificate, try http or enable \"Ignore HTTPS errors\" in host settings".into()
     } else if error.contains("ERR_BLOCKED_BY_CLIENT") {
-        "。这个地址被主机设置的允许域名列表拦下了".into()
+        ". This URL was blocked by the host's allowed domains list".into()
     } else if error.contains("ERR_UNSAFE_PORT") {
-        "。Chrome 不允许访问这个端口（如 6000、6665–6669、10080），请让服务换一个端口".into()
+        ". Chrome blocks this port (such as 6000, 6665-6669, 10080); run the service on another port".into()
     } else if error.contains("ERR_INVALID_AUTH_CREDENTIALS") {
-        "。这个网站要求 HTTP 登录（用户名和密码）：知道的话用 browser_set credentials 设置后再打开，否则请用户提供".into()
+        ". This site requires HTTP authentication (username and password): set them with browser_set credentials and reopen, or ask the user".into()
     } else if error.contains("ERR_INTERNET_DISCONNECTED") {
-        "。浏览器处于离线状态（browser_set offline=false 可恢复）".into()
+        ". Browser is offline (use browser_set offline=false to reconnect)".into()
     } else if error.contains("ERR_TIMED_OUT") || error.contains("ERR_CONNECTION_TIMED_OUT") {
-        "。连接超时：服务可能卡住了或在防火墙后面".into()
+        ". Connection timed out: the server may be hung or behind a firewall".into()
     } else {
         String::new()
     }
@@ -1091,17 +1091,17 @@ pub(crate) fn nav_hint(error: &str, url: &str) -> String {
 /// How a ref or selector argument is named in messages
 pub(crate) fn target_label(r: &str) -> String {
     match r.strip_prefix("css=").or_else(|| r.strip_prefix("xpath=")) {
-        Some(s) => format!("选择器 {}", crate::clip(s, 80)),
+        Some(s) => format!("selector {}", crate::clip(s, 80)),
         None => r.trim_start_matches('@').to_string(),
     }
 }
 
 pub(crate) fn dialog_line(d: &crate::browser::Dialog) -> String {
-    let mut s = format!("页面正在等待 {} 对话框：{}", d.kind, crate::clip(&d.message, 500));
+    let mut s = format!("Page is waiting on a {} dialog: {}", d.kind, crate::clip(&d.message, 500));
     if d.kind == "prompt" && !d.default_prompt.is_empty() {
-        s.push_str(&format!("（默认值：{}）", d.default_prompt));
+        s.push_str(&format!(" (default: {})", d.default_prompt));
     }
-    s.push_str("。请用 browser_dialog 选择 accept 或 dismiss");
+    s.push_str(". Use browser_dialog to accept or dismiss it");
     s
 }
 
@@ -1109,13 +1109,13 @@ pub(crate) fn dialog_line(d: &crate::browser::Dialog) -> String {
 pub fn check_url(input: &str) -> Result<String> {
     let v = input.trim();
     if v.is_empty() {
-        bail!("缺少网址");
+        bail!("Missing URL");
     }
     let lower = v.to_ascii_lowercase();
     let full = if lower.starts_with("http://") || lower.starts_with("https://") {
         v.to_string()
     } else if let Some((scheme, _)) = v.split_once(':').filter(|(s, rest)| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)) && !rest.chars().next().is_some_and(|c| c.is_ascii_digit())) {
-        bail!("只能打开 http 和 https 地址，不能打开 {scheme}: 地址");
+        bail!("Only http and https URLs are allowed (cannot open {scheme}: URL)");
     } else if v.chars().all(|c| c.is_ascii_digit()) {
         format!("http://localhost:{v}")
     } else if ["localhost", "127.0.0.1", "[::1]", "0.0.0.0"].iter().any(|h| lower == *h || lower.starts_with(&format!("{h}:")) || lower.starts_with(&format!("{h}/"))) {
@@ -1124,7 +1124,7 @@ pub fn check_url(input: &str) -> Result<String> {
         format!("https://{v}")
     };
     if full.contains(char::is_whitespace) {
-        bail!("网址里不能有空白字符");
+        bail!("URL cannot contain whitespace");
     }
     Ok(full)
 }

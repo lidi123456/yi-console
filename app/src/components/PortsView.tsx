@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { getLang, getT } from '../i18n';
+import { getLang, getT, trErr } from '../i18n';
+import type { ErrorDetail } from '../rpcError';
 import { errorToast, toast, useStore } from '../store';
 import { isAppDark } from '../theme';
 import { hubCall, isTauri, onHubEvent, rpc } from '../transport';
@@ -19,6 +20,7 @@ export interface ForwardInfo {
   direct: boolean;
   conns: number;
   error: string | null;
+  errorDetail?: ErrorDetail | null;
   label: string | null;
 }
 
@@ -217,9 +219,9 @@ export function PortsView({ hostId }: { hostId: string }) {
                         localhost:{f.localPort}
                       </button>
                       <span className="grow ports-note truncate">
-                        {f.error ? (
-                          <span className="ports-err" title={f.error}>
-                            {f.error}
+                        {f.error || f.errorDetail ? (
+                          <span className="ports-err" title={trErr(f.error ?? '', f.errorDetail)}>
+                            {trErr(f.error ?? '', f.errorDetail)}
                           </span>
                         ) : f.conns > 0 ? (
                           <span className="pill pill-ok">{t('connections', { conns: f.conns })}</span>

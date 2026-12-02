@@ -7,5 +7,6 @@
   "overviewRuler": "差异概览标尺",
   "rulerChunkTitle": "#{{index}}/{{total}} · L{{lines}} ({{stats}})",
   "rulerReviewTitle": "AI 审查 L{{line}}：{{title}}",
-  "rulerReviewTitleSimple": "AI 审查 L{{line}}"
+  "rulerReviewTitleSimple": "AI 审查 L{{line}}",
+  "unchangedLinesPhrase": "$ 行未改动"
 }

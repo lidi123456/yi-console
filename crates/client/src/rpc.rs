@@ -1,6 +1,6 @@
 //! JSON-RPC connection to yi-agentd (line-delimited JSON), independent of the transport (stdio / SSH channel / relay).
 
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use yi_proto::{AppError, Message, Notification, Request, RpcError};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -14,9 +14,14 @@ type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>
 
 fn disconnected_rpc_err() -> RpcError {
     RpcError {
-        code: yi_proto::error_codes::INTERNAL,
-        message: "连接已断开".into(),
+        code: yi_proto::error_codes::DISCONNECTED,
+        message: "Connection closed".into(),
+        data: Some(yi_proto::ErrorDetail::new("common.connectionClosed")),
     }
+}
+
+fn disconnected_app_err() -> anyhow::Error {
+    AppError::disconnected("common.connectionClosed", "Connection closed").into()
 }
 
 async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
@@ -187,21 +192,23 @@ impl RpcConn {
         {
             let mut guard = self.pending.lock().unwrap();
             if self.is_closed() {
-                return Err(anyhow!("连接已断开"));
+                return Err(disconnected_app_err());
             }
             guard.insert(id, tx);
         }
         if self.tx.send(payload).is_err() {
             self.pending.lock().unwrap().remove(&id);
-            return Err(anyhow!("连接已断开"));
+            return Err(disconnected_app_err());
         }
         match tokio::time::timeout(t, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
-            Ok(Ok(Err(e))) => Err(AppError::new(e.code, e.message).into()),
-            Ok(Err(_)) => Err(anyhow!("连接已断开")),
+            Ok(Ok(Err(e))) => Err(AppError::from_rpc(e).into()),
+            Ok(Err(_)) => Err(disconnected_app_err()),
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
-                Err(anyhow!("请求超时: {method}"))
+                Err(AppError::timeout("common.requestTimeout", format!("Request timed out: {method}"))
+                    .param("method", method)
+                    .into())
             }
         }
     }
@@ -255,7 +262,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap_err();
-        assert!(err.to_string().contains("连接已断开"));
+        assert!(err.to_string().contains("Connection closed"));
 
         tokio::time::timeout(Duration::from_secs(2), rpc.wait_closed())
             .await
@@ -293,7 +300,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap_err();
-        assert!(err.to_string().contains("连接已断开"));
+        assert!(err.to_string().contains("Connection closed"));
 
         tokio::time::timeout(Duration::from_secs(2), rpc.wait_closed())
             .await
@@ -333,6 +340,7 @@ mod tests {
                 error: Some(RpcError {
                     code: yi_proto::error_codes::CONFLICT,
                     message: "conflict from peer".into(),
+                    data: Some(yi_proto::ErrorDetail::new("fs.fileModified")),
                 }),
             };
             let mut out = serde_json::to_string(&resp).unwrap();
@@ -343,6 +351,7 @@ mod tests {
 
         let err = rpc.call("fs.write", serde_json::json!({})).await.unwrap_err();
         assert_eq!(crate::error_code(&err), Some(yi_proto::error_codes::CONFLICT));
+        assert_eq!(crate::error_detail(&err).map(|d| d.key), Some("fs.fileModified".into()));
         assert!(err.to_string().contains("conflict from peer"));
         srv.await.unwrap();
     }

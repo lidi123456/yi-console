@@ -2,7 +2,7 @@
 // the API key drawer, import and export. Each tool gets its own options and fields (`TOOL_SPEC`).
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { getT, trErr, useLang } from '../i18n';
-import { isUnknownMethod } from '../rpcError';
+import { isUnknownMethod, rpcErrorDetail, type ErrorDetail } from '../rpcError';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
 import { useBack } from '../back';
@@ -469,7 +469,7 @@ export function LoginDialog({
         <>
           <div className="acc-err-box">
             <b>{tx('loginFailed')}</b>
-            {job.error && <span>{trErr(job.error)}</span>}
+            {(job.error || job.errorDetail) && <span>{trErr(job.error ?? '', job.errorDetail)}</span>}
           </div>
           <CliOutput lines={job.output} />
           <div className="acc-dlg-foot">
@@ -708,7 +708,7 @@ export function AccountDrawer({
   const [revealing, setRevealing] = useState(false);
   const [unredacted, setUnredacted] = useState<ApiKeyConfig | null>(null);
   const [busy, setBusy] = useState(false);
-  const [test, setTest] = useState<{ running?: boolean; ok?: boolean; n?: number; err?: string } | null>(null);
+  const [test, setTest] = useState<{ running?: boolean; ok?: boolean; n?: number; err?: string; errDetail?: ErrorDetail | null } | null>(null);
   const [adv, setAdv] = useState(
     () =>
       !!(
@@ -826,14 +826,14 @@ export function AccountDrawer({
   const runTest = async () => {
     setTest({ running: true });
     try {
-      const r = await rpc<{ ok: boolean; models?: number; error?: string }>(hostId, 'tools.accounts.test', {
+      const r = await rpc<{ ok: boolean; models?: number; error?: string; errorDetail?: ErrorDetail | null }>(hostId, 'tools.accounts.test', {
         tool,
         apiConfig: config(),
         accountId: acc?.id,
       });
-      setTest(r.ok ? { ok: true, n: r.models ?? 0 } : { ok: false, err: r.error });
+      setTest(r.ok ? { ok: true, n: r.models ?? 0 } : { ok: false, err: r.error, errDetail: r.errorDetail });
     } catch (e) {
-      setTest({ ok: false, err: String((e as Error)?.message ?? e) });
+      setTest({ ok: false, err: trErr(e), errDetail: rpcErrorDetail(e) ?? null });
     }
   };
   const pasteKey = async () => {
@@ -952,7 +952,11 @@ export function AccountDrawer({
                 </button>
                 {test && (
                   <span className={`acc-hint ${test.ok === false ? 'err' : test.ok ? 'ok' : ''}`}>
-                    {test.running ? tx('testing') : test.ok ? tx('testOk', { n: test.n ?? 0 }) : tx('testFail', { err: trErr(test.err ?? '') })}
+                    {test.running
+                      ? tx('testing')
+                      : test.ok
+                        ? tx('testOk', { n: test.n ?? 0 })
+                        : tx('testFail', { err: trErr(test.err ?? '', test.errDetail) })}
                   </span>
                 )}
               </div>

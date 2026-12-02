@@ -21,5 +21,11 @@
   "theSessionWasBusyAutomatic": "the session was busy, automatic continue skipped",
   "automaticContinueCancelled2": "automatic continue cancelled",
   "handedOffAutomaticContinueCancelled": "handed off to another tool, no automatic continue",
-  "switchedAccountAutomaticContinueCancelled": "switched accounts, automatic continue dropped"
+  "switchedAccountAutomaticContinueCancelled": "switched accounts, automatic continue dropped",
+  "leftHoursMins": "{{h}}h {{m}}m",
+  "leftMins": "{{m}}m",
+  "leftSecs": "{{s}}s",
+  "extraSep": ", ",
+  "usageLimitReached": "Usage limit reached",
+  "usageLimitReachedWith": "Usage limit reached ({{extra}})"
 }

@@ -8,7 +8,7 @@
 
 use crate::hub::Hub;
 use anyhow::Result;
-use yi_proto::{SessionInfo, ToolKind};
+use yi_proto::{AppError, ErrorDetail, SessionInfo, ToolKind};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -83,7 +83,11 @@ pub async fn query(hub: &Arc<Hub>, sid: &str, want_git: bool) -> Result<Value> {
     if let (Some((cmd, source, bash)), Some(payload)) = (cmd, payload_val) {
         match run(&cmd, &info.cwd, &payload, bash).await {
             Ok(text) => out["command"] = json!({ "text": text, "source": source }),
-            Err(e) => out["error"] = json!(format!("状态栏命令失败：{e}")),
+            Err(e) => {
+                let nested = e.chain().find_map(|c| c.downcast_ref::<AppError>()).and_then(|a| a.detail.clone());
+                out["error"] = json!(format!("Status line command failed: {e}"));
+                out["errorDetail"] = json!(ErrorDetail::new("statusLine.commandFailed").param_cause("cause", nested, e.to_string()));
+            }
         }
     }
     CACHE
@@ -120,19 +124,19 @@ fn parse_git(s: &str) -> Option<Value> {
     let changed = lines.filter(|l| !l.trim().is_empty()).count();
     // "main...origin/main [ahead 1, behind 2]", "No commits yet on main", "HEAD (no branch)"
     let (name, rest) = head.split_once(' ').unwrap_or((head, ""));
-    let branch = if let Some(b) = head.strip_prefix("No commits yet on ") {
-        b.to_string()
+    let (branch, detached) = if let Some(b) = head.strip_prefix("No commits yet on ") {
+        (b.to_string(), false)
     } else if name == "HEAD" {
-        "HEAD（游离）".to_string()
+        ("HEAD (detached)".to_string(), true)
     } else {
-        name.split("...").next().unwrap_or(name).to_string()
+        (name.split("...").next().unwrap_or(name).to_string(), false)
     };
     let num = |k: &str| {
         rest.split(|c| c == '[' || c == ']' || c == ',')
             .find_map(|p| p.trim().strip_prefix(k)?.trim().parse::<u64>().ok())
             .unwrap_or(0)
     };
-    Some(json!({ "branch": branch, "ahead": num("ahead"), "behind": num("behind"), "changed": changed }))
+    Some(json!({ "branch": branch, "detached": detached, "ahead": num("ahead"), "behind": num("behind"), "changed": changed }))
 }
 
 /// Find the statusLine command with Claude Code's precedence: project local > project > user.
@@ -295,12 +299,21 @@ async fn run(cmd: &str, cwd: &str, payload: &Value, bash: bool) -> Result<String
     }
     let o = tokio::time::timeout(CMD_TIMEOUT, child.wait_with_output())
         .await
-        .map_err(|_| anyhow::anyhow!("超过 {} 秒没有输出", CMD_TIMEOUT.as_secs()))??;
+        .map_err(|_| {
+            AppError::timeout(
+                "statusLine.commandTimeout",
+                format!("No output within {} seconds", CMD_TIMEOUT.as_secs()),
+            )
+            .param("secs", CMD_TIMEOUT.as_secs())
+        })??;
     let stdout = String::from_utf8_lossy(&o.stdout);
     let line = stdout.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_end();
     if line.is_empty() && !o.status.success() {
         let err = String::from_utf8_lossy(&o.stderr);
-        anyhow::bail!("{}", crate::util::truncate(err.lines().next().unwrap_or("退出码非 0"), 200));
+        if let Some(first) = err.lines().next().filter(|l| !l.trim().is_empty()) {
+            anyhow::bail!("{}", crate::util::truncate(first, 200));
+        }
+        anyhow::bail!(AppError::i18n("statusLine.nonZeroExit", "Non-zero exit code"));
     }
     Ok(crate::util::truncate(line, 400))
 }

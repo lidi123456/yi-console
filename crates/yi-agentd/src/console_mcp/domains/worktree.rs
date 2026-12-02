@@ -1,13 +1,13 @@
 //! `worktree` domain for `yi_console` (Yi Console managed Git worktrees & session bindings).
 
-use super::{blocking_val, CallCtx};
+use super::{blocking_confirm, blocking_val, CallCtx, ConfirmExecResult};
 use crate::hub::{EnterWorktreeOutcome, Hub};
 use crate::mcp::{tool_error, tool_ok};
 use crate::mcp_domain::{fq_schema_error, ActionAccess, ActionDef, ActionRoles, DomainEntry};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Arc;
-use yi_proto::SessionInfo;
+use yi_proto::{error_codes, ErrorDetail, SessionInfo};
 
 pub const NAME: &str = "worktree";
 pub const SUMMARY: &str = "Manage Yi Console Git worktrees and session bindings (enter, list, add, remove, prune).";
@@ -55,7 +55,7 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
             let (h, sid, a) = (hub.clone(), caller_sid.to_string(), args);
             blocking_val(move || call_worktree_enter(&h, &sid, act, &a)).await
         }
-        _ => tool_error(&format!("未知操作：{NAME}.{}", act.name)),
+        _ => tool_error(&format!("Unknown action: {NAME}.{}", act.name)),
     }
 }
 
@@ -68,12 +68,15 @@ pub fn validate_confirm(hub: &Hub, _caller: &SessionInfo, act: &ActionDef, args:
             };
             // Guard: never remove a worktree that still has an open session attached (canonicalized match)
             if has_bound_open_session(hub, path) {
-                return Err(tool_error("该 Worktree 仍有打开的会话绑定，不能移除"));
+                return Err(tool_error("Cannot remove worktree while an open session is still bound to it"));
             }
             Ok(())
         }
         "prune" => Ok(()),
-        _ => Err(tool_error(&format!("不支持的确认操作：{NAME}.{}", act.name))),
+        _ => Err(tool_error(&format!(
+            "Unsupported confirmation action: {NAME}.{}",
+            act.name
+        ))),
     }
 }
 
@@ -95,8 +98,17 @@ pub fn summarize_confirm(action: &str, args: &Value) -> Option<String> {
     })
 }
 
-pub async fn execute_confirm(hub: &Arc<Hub>, _caller: &SessionInfo, act: &ActionDef, args: &Value) -> Value {
-    let caller = _caller;
+#[allow(dead_code)]
+pub async fn execute_confirm(hub: &Arc<Hub>, caller: &SessionInfo, act: &ActionDef, args: &Value) -> Value {
+    execute_confirm_with_detail(hub, caller, act, args).await.value
+}
+
+pub(crate) async fn execute_confirm_with_detail(
+    hub: &Arc<Hub>,
+    caller: &SessionInfo,
+    act: &ActionDef,
+    args: &Value,
+) -> ConfirmExecResult {
     match act.name {
         "add" => {
             let settings = hub.settings.read().unwrap().clone();
@@ -105,7 +117,7 @@ pub async fn execute_confirm(hub: &Arc<Hub>, _caller: &SessionInfo, act: &Action
             let branch = args["branch"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let branch_slug = args["branchSlug"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let base = args["base"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-            blocking_val(move || {
+            blocking_confirm(move || {
                 let root = crate::gitops::worktree_root(&settings);
                 let prefix = crate::gitops::effective_worktree_branch_prefix(&settings);
                 let res = if let Some(n) = name.as_deref() {
@@ -149,15 +161,18 @@ pub async fn execute_confirm(hub: &Arc<Hub>, _caller: &SessionInfo, act: &Action
                     .map(|(wt_path, wt)| json!({"path": wt_path, "branch": wt.branch, "repo": wt.repo_root}))
                 };
                 match res {
-                    Ok(v) => tool_ok(
-                        &format!(
-                            "Created managed worktree at {} (branch `{}`).",
-                            v["path"].as_str().unwrap_or(""),
-                            v["branch"].as_str().unwrap_or("")
-                        ),
-                        v,
-                    ),
-                    Err(e) => tool_error(&e.to_string()),
+                    Ok(v) => {
+                        let path = v["path"].as_str().unwrap_or("").to_string();
+                        let br = v["branch"].as_str().unwrap_or("").to_string();
+                        ConfirmExecResult::ok(
+                            &format!("Created managed worktree at {path} (branch `{br}`)."),
+                            v,
+                            ErrorDetail::new("console.resultWorktreeAdded")
+                                .param("path", path)
+                                .param("branch", br),
+                        )
+                    }
+                    Err(e) => ConfirmExecResult::from_anyhow(&e),
                 }
             })
             .await
@@ -167,17 +182,22 @@ pub async fn execute_confirm(hub: &Arc<Hub>, _caller: &SessionInfo, act: &Action
             let cwd = caller.cwd.clone();
             let path = args["path"].as_str().map(str::trim).unwrap_or("").to_string();
             let delete_branch = args["deleteBranch"].as_bool().unwrap_or(false);
-            blocking_val(move || {
+            blocking_confirm(move || {
                 // Re-validate active session bindings right before removal to eliminate TOCTOU after user approval
                 if has_bound_open_session(&h, &path) {
-                    return tool_error("该 Worktree 仍有打开的会话绑定，不能移除");
+                    return ConfirmExecResult::err(
+                        "Cannot remove worktree while an open session is still bound to it",
+                        error_codes::CONFLICT,
+                        ErrorDetail::new("console.worktreeBoundToSession"),
+                    );
                 }
                 match crate::gitops::worktree_remove_in_repo(&cwd, &path, false, delete_branch) {
-                    Ok(()) => tool_ok(
+                    Ok(()) => ConfirmExecResult::ok(
                         &format!("Removed clean worktree {path}."),
                         json!({"ok": true, "path": path, "deleteBranch": delete_branch}),
+                        ErrorDetail::new("console.resultWorktreeRemoved").param("path", path.as_str()),
                     ),
-                    Err(e) => tool_error(&e.to_string()),
+                    Err(e) => ConfirmExecResult::from_anyhow(&e),
                 }
             })
             .await
@@ -192,23 +212,33 @@ pub async fn execute_confirm(hub: &Arc<Hub>, _caller: &SessionInfo, act: &Action
                     .map(str::to_string)
                     .collect()
             });
-            blocking_val(move || {
+            blocking_confirm(move || {
                 let occupied = occupied_worktree_keys(&h);
                 match crate::gitops::worktree_prune_excluding(&cwd, paths.as_deref(), delete_branches, &occupied) {
                     Ok(v) => {
                         let removed = v["removed"].as_array().map(Vec::len).unwrap_or(0);
                         let skipped = v["skipped"].as_array().map(Vec::len).unwrap_or(0);
-                        tool_ok(
+                        ConfirmExecResult::ok(
                             &format!("Pruned {removed} clean merged worktree(s) ({skipped} skipped)."),
                             v,
+                            ErrorDetail::new("console.resultWorktreePruned")
+                                .param("removed", removed as u64)
+                                .param("skipped", skipped as u64),
                         )
                     }
-                    Err(e) => tool_error(&e.to_string()),
+                    Err(e) => ConfirmExecResult::from_anyhow(&e),
                 }
             })
             .await
         }
-        _ => tool_error(&format!("不支持的确认操作：{NAME}.{}", act.name)),
+        _ => {
+            let fq = format!("{NAME}.{}", act.name);
+            ConfirmExecResult::err(
+                &format!("Unsupported confirmation action: {fq}"),
+                error_codes::INVALID_PARAMS,
+                ErrorDetail::new("console.unsupportedConfirmAction").param("action", fq),
+            )
+        }
     }
 }
 
@@ -216,7 +246,7 @@ fn call_worktree_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
     let details = args["details"].as_bool().unwrap_or(true);
     let mut res = match crate::gitops::worktrees_with(&caller.cwd, details) {
         Ok(v) => v,
-        Err(e) => return tool_error(&format!("查询 Worktree 列表失败：{e}")),
+        Err(e) => return tool_error(&format!("Failed to list worktrees: {e}")),
     };
     let sessions = hub.list();
     if let Some(arr) = res["worktrees"].as_array_mut() {

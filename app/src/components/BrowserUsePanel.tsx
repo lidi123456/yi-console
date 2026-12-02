@@ -55,7 +55,7 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
       setState(await rpc(hostId, 'session.browserUse', { sessionId: info.id, action }));
       setOpen(false);
     } catch (e) {
-      setError(trErr(e instanceof Error ? e.message : String(e)));
+      setError(trErr(e));
       errorToast(e);
     } finally {
       setBusy(false);

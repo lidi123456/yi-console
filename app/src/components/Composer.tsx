@@ -1,6 +1,6 @@
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useBack } from '../back';
-import { getT, isEn, useLang } from '../i18n';
+import { getT, useLang } from '../i18n';
 import { errorToast, hostSnippets, navigate, openNewSession, sessionInfo, toast, useStore } from '../store';
 import {
   addComposerUpload,
@@ -63,10 +63,11 @@ import { QueueList } from './QueueList';
 import { bringSideChatToMain, deriveSideTitle, sideChatTitle, startSideChat } from '../sideChat';
 import { canReferenceSessions, referenceableSessions, referenceSession, sessionRefIds, settleSessionRefs } from '../sessionRefs';
 import { botCall, noteOwnerMessage, sourceOf } from '../bots';
-import { isUnknownMethod, rpcErrorMessage } from '../rpcError';
+import { isDisconnectedOrTimeout, isUnknownMethod, rpcErrorKey, rpcErrorMessage } from '../rpcError';
 
 const t = getT('composer');
 const tChat = getT('chatView');
+const tUtil = getT('util');
 
 const reeditToastCloser = new Map<string, () => void>();
 function closeReeditToast(key: string) {
@@ -564,7 +565,7 @@ export function Composer({
             ...permModes(info.tool, info.mode).map(([id, label, desc]) => ({
               key: `b-mode-${id}`,
               label: `mode ${id}`,
-              desc: isEn() ? `${label}: ${desc}` : `${label}：${desc}`,
+              desc: `${label}${tUtil('colonSep')}${desc}`,
               group: 'Yi Console',
               icon: 'shield',
               apply: () => (clearSlash(), setPermMode(hostId, info, id)),
@@ -916,7 +917,14 @@ export function Composer({
           await botCall('bots.send', { botId: curInfo.bot.botId, ...sendArgs }, botSrc);
           sentViaBot = true;
         } catch (e) {
-          if (!isUnknownMethod(e) && !/未知命令:\s*bots\.send|桌面端不在线|客户端已断开/.test(rpcErrorMessage(e))) {
+          const key = rpcErrorKey(e);
+          const fallbackable =
+            isUnknownMethod(e) ||
+            isDisconnectedOrTimeout(e) ||
+            key === 'clientMcp.desktopOffline' ||
+            key === 'clientMcp.clientDisconnected' ||
+            /desktop app is offline|client disconnected/i.test(rpcErrorMessage(e));
+          if (!fallbackable) {
             throw e;
           }
         }

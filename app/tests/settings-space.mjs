@@ -184,7 +184,7 @@ try {
     assert.equal(await page.locator('.toast-error').count(), 0, 'desktop flow should have zero error toasts');
     await page.close();
 
-    // 6. Buzz Dark Mode: Snippets & Status Line + HostKey Error
+    // 6. Dark Mode: Snippets & Status Line + HostKey Error
     const darkPage = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1.5, locale: 'zh-CN' });
     darkPage.on('pageerror', (e) => errors.push(`dark pageerror: ${e}`));
     darkPage.on('console', (m) => {

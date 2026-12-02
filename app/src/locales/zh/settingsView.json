@@ -69,5 +69,9 @@
   "consoleMcpAutoApproveHint": "开启后，AI 调用高影响系统操作会立即执行并在时间线记录审计卡片；删除会话、修改全局设置与凭证等红线能力始终禁止由 AI 直接执行。",
   "consoleMcpAutonomousDomains": "或按领域开启自动执行（未开启全局自动批准时生效）",
   "consoleMcpDomainSession": "会话编排（创建会话、发消息、中断、交接、导入历史）",
-  "consoleMcpDomainWorktree": "Worktree 管理（新建、移除、清理托管 Worktree）"
+  "consoleMcpDomainWorktree": "Worktree 管理（新建、移除、清理托管 Worktree）",
+  "sampleStatusLineComment": "stdin 是一段 JSON（和 Claude Code statusLine 的格式一样），输出的第一行显示在状态栏",
+  "exampleSnippetReview": "帮我 review 这次的改动：指出 bug、边界情况和可以简化的地方，先列问题，不要直接改。",
+  "exampleSnippetTest": "给刚才改动的代码补上单元测试，覆盖正常路径和边界情况，然后运行测试。",
+  "exampleSnippetExplain": "解释一下这段代码是怎么工作的，关键的数据流和调用关系是什么。"
 }

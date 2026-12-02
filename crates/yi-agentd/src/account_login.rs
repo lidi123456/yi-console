@@ -7,7 +7,7 @@
 
 use crate::accounts::{ensure_codex_profile_files, AccountManager};
 use crate::keyring::KeyringEntry;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use regex::Regex;
 use std::collections::HashMap;
@@ -16,9 +16,15 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use yi_proto::{
-    AccountAuthKind, AccountIsolation, AccountLoginUpdate, AccountProfileView, DaemonSettings,
-    ToolKind,
+    error_codes, AccountAuthKind, AccountIsolation, AccountLoginUpdate, AccountProfileView,
+    AppError, DaemonSettings, ErrorDetail, ToolKind,
 };
+
+fn err_detail(e: &anyhow::Error) -> Option<ErrorDetail> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<AppError>())
+        .and_then(|a| a.detail.clone())
+}
 
 pub struct StartLoginRequest {
     pub tool: ToolKind,
@@ -82,14 +88,30 @@ impl LoginManager {
         on_changed: AccountsChangedFn,
     ) -> Result<AccountLoginUpdate> {
         if !req.tool.supports_accounts() {
-            bail!("该工具不支持账号登录");
+            bail!(AppError::unsupported(
+                "account.loginUnsupported",
+                "This tool does not support account login",
+            ));
         }
         let cap = AccountManager::capability(req.tool);
         if !cap.supports_interactive_login && !cap.supports_device_auth {
-            bail!("{} 没有独立的登录命令，请在终端里登录后用「抓取当前登录」添加账号", req.tool.as_str());
+            bail!(AppError::unsupported(
+                "account.noStandaloneLoginCommand",
+                format!(
+                    "{} has no standalone login command; sign in via terminal and use Capture Current Login to add the account",
+                    req.tool.as_str()
+                ),
+            )
+            .param("tool", req.tool.as_str()));
         }
-        let program = crate::tools::resolve(req.tool, settings)
-            .ok_or_else(|| anyhow!("未找到 {} 可执行文件", req.tool.as_str()))?;
+        let program = crate::tools::resolve(req.tool, settings).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.executableNotFound",
+                format!("Executable for {} not found", req.tool.as_str()),
+            )
+            .param("tool", req.tool.as_str())
+        })?;
         let isolation = AccountManager::effective_isolation(req.tool, AccountAuthKind::Oauth);
 
         // HostActive tools swap live host credentials, so disallow overlapping logins per tool.
@@ -98,7 +120,14 @@ impl LoginManager {
             if g.values()
                 .any(|j| j.tool == req.tool && j.state.lock().unwrap().running)
             {
-                bail!("{} 已有正在进行的登录任务，请先完成或取消", req.tool.as_str());
+                bail!(AppError::busy(
+                    "account.loginAlreadyRunning",
+                    format!(
+                        "A login flow for {} is already in progress; finish or cancel it first",
+                        req.tool.as_str()
+                    ),
+                )
+                .param("tool", req.tool.as_str()));
             }
         }
 
@@ -142,6 +171,7 @@ impl LoginManager {
             needs_input: false,
             output: Vec::new(),
             error: None,
+            error_detail: None,
             expires_at: None,
         };
 
@@ -181,16 +211,33 @@ impl LoginManager {
             .unwrap()
             .get(job_id)
             .cloned()
-            .ok_or_else(|| anyhow!("登录任务 {job_id} 不存在或已结束"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "account.loginJobNotFoundOrEnded",
+                    format!("Login job {job_id} does not exist or has already ended"),
+                )
+                .param("jobId", job_id)
+            })?;
         let tx = job
             .handles
             .lock()
             .unwrap()
             .stdin_tx
             .clone()
-            .ok_or_else(|| anyhow!("该登录任务不支持文本输入或已关闭"))?;
-        tx.send(input.to_string())
-            .map_err(|_| anyhow!("登录进程已关闭输入通道"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "account.loginInputNotSupported",
+                    "This login job does not accept text input or is already closed",
+                )
+            })?;
+        tx.send(input.to_string()).map_err(|_| {
+            AppError::disconnected(
+                "account.loginInputClosed",
+                "Login process closed its input stream",
+            )
+        })?;
         let updated = {
             let mut st = job.state.lock().unwrap();
             st.needs_input = false;
@@ -207,7 +254,14 @@ impl LoginManager {
             .unwrap()
             .get(job_id)
             .cloned()
-            .ok_or_else(|| anyhow!("登录任务 {job_id} 不存在"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "account.loginJobNotFound",
+                    format!("Login job {job_id} not found"),
+                )
+                .param("jobId", job_id)
+            })?;
         let cancel_fn = job.handles.lock().unwrap().cancel_fn.take();
         if let Some(f) = cancel_fn {
             f();
@@ -219,7 +273,8 @@ impl LoginManager {
                 st.running = false;
                 st.ok = Some(false);
                 st.needs_input = false;
-                st.error = Some("登录已取消".to_string());
+                st.error = Some("Login cancelled".to_string());
+                st.error_detail = Some(ErrorDetail::new("account.loginCancelled"));
             }
             st.clone()
         };
@@ -287,6 +342,8 @@ impl LoginManager {
                             st.running = false;
                             st.ok = Some(true);
                             st.needs_input = false;
+                            st.error = None;
+                            st.error_detail = None;
                             st.account_id = Some(acc_id.clone());
                             st.clone()
                         };
@@ -301,6 +358,7 @@ impl LoginManager {
                             st.ok = Some(false);
                             st.needs_input = false;
                             st.error = Some(err.to_string());
+                            st.error_detail = err_detail(&err);
                             st.clone()
                         };
                         emit(updated);
@@ -316,6 +374,7 @@ impl LoginManager {
                         st.ok = Some(false);
                         st.needs_input = false;
                         st.error = Some(err.to_string());
+                        st.error_detail = err_detail(&err);
                     }
                     st.clone()
                 };
@@ -331,10 +390,12 @@ impl LoginManager {
     ) -> Result<(AccountProfileView, bool)> {
         let isolation = AccountManager::effective_isolation(job.tool, AccountAuthKind::Oauth);
         if isolation == AccountIsolation::Isolated {
-            let dir = job
-                .staging_dir
-                .as_ref()
-                .ok_or_else(|| anyhow!("缺少账号凭据目录"))?;
+            let dir = job.staging_dir.as_ref().ok_or_else(|| {
+                AppError::i18n(
+                    "account.missingCredentialsDir",
+                    "Missing account credentials directory",
+                )
+            })?;
             let has_creds = match job.tool {
                 ToolKind::Codex => dir.join("auth.json").is_file(),
                 ToolKind::Claude => dir.join(".credentials.json").is_file(),
@@ -342,7 +403,10 @@ impl LoginManager {
                 _ => true,
             };
             if !has_creds {
-                bail!("登录进程结束，但未生成凭据文件");
+                bail!(AppError::i18n(
+                    "account.loginNoCredentialsFile",
+                    "Login process exited without creating a credentials file",
+                ));
             }
             let target_id = job
                 .target_account_id
@@ -358,7 +422,9 @@ impl LoginManager {
             )?;
             Ok((view, false))
         } else {
-            let home = job.login_home.as_ref().ok_or_else(|| anyhow!("缺少登录目录"))?;
+            let home = job.login_home.as_ref().ok_or_else(|| {
+                AppError::i18n("account.missingLoginDir", "Missing login staging directory")
+            })?;
             let snap = self.accounts.take_snapshot_in_home(job.tool, home);
             if let Ok(snap) = &snap {
                 // While the login home still exists: Kiro's email comes from `kiro-cli whoami` in it
@@ -370,10 +436,16 @@ impl LoginManager {
             remove_login_home(home, &job.spawned, url.as_deref());
             let snap = snap?;
             if snap.is_empty() {
-                bail!("登录进程结束，但没有找到新的登录凭据");
+                bail!(AppError::i18n(
+                    "account.loginNoNewCredentials",
+                    "Login process exited, but no new login credentials were found",
+                ));
             }
             if job.tool == ToolKind::Cursor && crate::accounts::cursor_snapshot_is_api_key(&snap) {
-                bail!("登录进程未生成网页授权凭据，请重试");
+                bail!(AppError::unauthorized(
+                    "account.loginNoWebOauthCredentials",
+                    "Login process did not produce web OAuth credentials; please try again",
+                ));
             }
             // Signing in again to the host's current account refreshes the host too; any other account is only saved
             let refresh_host = job
@@ -537,12 +609,18 @@ impl LoginManager {
             std::thread::spawn(move || read_stream_chunks(r, &j, &e, None))
         });
 
-        let status = loop {
+        let status: Result<std::process::ExitStatus> = loop {
             let poll = {
                 let mut g = child_arc.lock().unwrap();
                 match g.as_mut() {
                     Some(c) => c.try_wait(),
-                    None => break Err(anyhow!("登录进程已终止")),
+                    None => {
+                        break Err(AppError::i18n(
+                            "account.loginProcessTerminated",
+                            "Login process terminated",
+                        )
+                        .into())
+                    }
                 }
             };
             match poll {
@@ -561,15 +639,15 @@ impl LoginManager {
 
         let st = status?;
         if !st.success() {
-            let hint = job
-                .state
-                .lock()
-                .unwrap()
-                .output
-                .last()
-                .cloned()
-                .unwrap_or_else(|| format!("登录命令退出码 {}", st.code().unwrap_or(-1)));
-            bail!("{hint}");
+            if let Some(hint) = job.state.lock().unwrap().output.last().cloned() {
+                bail!("{hint}");
+            }
+            let code = st.code().unwrap_or(-1);
+            bail!(AppError::i18n(
+                "account.loginCommandFailed",
+                format!("Login command exited with code {code}"),
+            )
+            .param("code", code));
         }
         Ok(())
     }
@@ -648,15 +726,15 @@ impl LoginManager {
         drop(job.handles.lock().unwrap().pty_master.take());
         let _ = t.join();
         if !status.success() {
-            let hint = job
-                .state
-                .lock()
-                .unwrap()
-                .output
-                .last()
-                .cloned()
-                .unwrap_or_else(|| format!("登录命令退出码 {}", status.exit_code()));
-            bail!("{hint}");
+            if let Some(hint) = job.state.lock().unwrap().output.last().cloned() {
+                bail!("{hint}");
+            }
+            let code = status.exit_code();
+            bail!(AppError::i18n(
+                "account.loginCommandFailed",
+                format!("Login command exited with code {code}"),
+            )
+            .param("code", code));
         }
         Ok(())
     }

@@ -26,5 +26,14 @@
   "modelsRefreshedAdded": "Refreshed: {{n}} new models",
   "modelsRefreshedNoChange": "Refreshed: the model list hasn't changed",
   "needsNewerDaemonForModels": "Upgrade yi-agentd on this host to refresh models",
-  "modelsRefreshedChanged": "Refreshed: the model list has changed"
+  "modelsRefreshedChanged": "Refreshed: the model list has changed",
+  "effortNone": "None",
+  "effortExtraHigh": "Extra High",
+  "effortMinimal": "Minimal",
+  "effortLow": "Low",
+  "effortMedium": "Medium",
+  "effortHigh": "High",
+  "effortXhigh": "X-High",
+  "effortMax": "Max",
+  "effortUltra": "Ultra"
 }

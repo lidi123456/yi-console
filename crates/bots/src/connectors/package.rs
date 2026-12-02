@@ -7,9 +7,10 @@
 
 use super::wasm::{check_manifest, read_manifest};
 use super::{Manifest, Permissions};
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::Result;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use yi_proto::{error_codes, AppError};
 
 const MAX_PACKAGE: u64 = 50 << 20;
 const MAX_FILES: usize = 200;
@@ -25,14 +26,40 @@ pub struct Staged {
 impl Staged {
     pub fn main(&self) -> Result<&[u8]> {
         let main = self.manifest.main.clone().unwrap_or_else(|| "connector.wasm".into());
-        self.files.iter().find(|(p, _)| *p == main).map(|(_, b)| b.as_slice()).ok_or_else(|| anyhow!("连接器包里没有 {main}"))
+        self.files.iter().find(|(p, _)| *p == main).map(|(_, b)| b.as_slice()).ok_or_else(|| {
+            anyhow::Error::from(
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "connector.packageMissingFile",
+                    format!("Connector package is missing {main}"),
+                )
+                .param("file", main.as_str()),
+            )
+        })
     }
 }
 
 /// Check connector.json and the component among loose files (relative path → content)
 pub fn finish(files: Vec<(String, Vec<u8>)>) -> Result<Staged> {
-    let raw = files.iter().find(|(p, _)| p == "connector.json").map(|(_, b)| b.clone()).ok_or_else(|| anyhow!("连接器包里没有 connector.json"))?;
-    let mut manifest: Manifest = serde_json::from_slice(&raw).map_err(|e| anyhow!("connector.json 格式不对: {e}"))?;
+    let raw = files
+        .iter()
+        .find(|(p, _)| p == "connector.json")
+        .map(|(_, b)| b.clone())
+        .ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.packageMissingManifest",
+                "Connector package is missing connector.json",
+            )
+        })?;
+    let mut manifest: Manifest = serde_json::from_slice(&raw).map_err(|e| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "connector.manifestInvalidJson",
+            format!("Invalid connector.json: {e}"),
+        )
+        .param("cause", e.to_string())
+    })?;
     check_manifest(&manifest)?;
     if manifest.prompt.is_none() {
         if let Some((_, p)) = files.iter().find(|(p, _)| p == "prompt.md") {
@@ -47,11 +74,28 @@ pub fn finish(files: Vec<(String, Vec<u8>)>) -> Result<Staged> {
 /// Read a `.yiconnector` (zip)
 pub fn from_zip(bytes: &[u8]) -> Result<Staged> {
     if bytes.len() as u64 > MAX_PACKAGE {
-        bail!("连接器包太大");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "connector.packageTooLarge",
+            "Connector package is too large",
+        )
+        .into());
     }
-    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| anyhow!("不是有效的连接器包（zip）: {e}"))?;
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "connector.invalidZip",
+            format!("Invalid connector package (zip): {e}"),
+        )
+        .param("cause", e.to_string())
+    })?;
     if zip.len() > MAX_FILES {
-        bail!("连接器包里的文件太多");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "connector.packageTooManyFiles",
+            "Connector package contains too many files",
+        )
+        .into());
     }
     let mut files = vec![];
     let mut total = 0u64;
@@ -60,11 +104,25 @@ pub fn from_zip(bytes: &[u8]) -> Result<Staged> {
         if f.is_dir() {
             continue;
         }
-        let Some(name) = f.enclosed_name() else { bail!("连接器包里有不安全的路径: {}", f.name()) };
+        let Some(name) = f.enclosed_name() else {
+            let raw_name = f.name().to_string();
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.packageUnsafePath",
+                format!("Connector package contains an unsafe path: {raw_name}"),
+            )
+            .param("path", raw_name)
+            .into());
+        };
         let name = name.to_string_lossy().replace('\\', "/");
         total += f.size();
         if total > MAX_PACKAGE {
-            bail!("连接器包解压后太大");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.packageUnpackedTooLarge",
+                "Connector package is too large after unpacking",
+            )
+            .into());
         }
         let mut buf = vec![];
         f.by_ref().take(MAX_PACKAGE).read_to_end(&mut buf)?;
@@ -85,7 +143,17 @@ pub fn from_dir(dir: &Path) -> Result<Staged> {
     let m = read_manifest(dir)?;
     let main = m.main.clone().unwrap_or_else(|| "connector.wasm".into());
     let mut files = vec![("connector.json".to_string(), std::fs::read(dir.join("connector.json"))?)];
-    files.push((main.clone(), std::fs::read(dir.join(&main)).with_context(|| format!("找不到 {main}"))?));
+    files.push((
+        main.clone(),
+        std::fs::read(dir.join(&main)).map_err(|_| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "connector.packageMissingFile",
+                format!("Connector package is missing {main}"),
+            )
+            .param("file", main.as_str())
+        })?,
+    ));
     for extra in ["prompt.md", "LICENSE", "README.md"] {
         if let Ok(b) = std::fs::read(dir.join(extra)) {
             files.push((extra.to_string(), b));
@@ -99,7 +167,16 @@ pub fn from_path(path: &Path) -> Result<Staged> {
     if path.is_dir() {
         from_dir(path)
     } else {
-        let bytes = std::fs::read(path).with_context(|| format!("读取 {} 失败", path.display()))?;
+        let bytes = std::fs::read(path).map_err(|e| {
+            let p = path.display().to_string();
+            AppError::coded(
+                error_codes::INTERNAL,
+                "connector.readFileFailed",
+                format!("Failed to read {p}: {e}"),
+            )
+            .param("path", p)
+            .param("cause", e.to_string())
+        })?;
         from_zip(&bytes)
     }
 }
@@ -107,10 +184,31 @@ pub fn from_path(path: &Path) -> Result<Staged> {
 /// Download a package. Blocking: call from spawn_blocking
 pub fn download(url: &str) -> Result<Vec<u8>> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        bail!("只支持 http(s) 链接");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "connector.downloadUnsupportedScheme",
+            "Only http(s) URLs are supported",
+        )
+        .into());
     }
-    let mut resp = ureq::get(url).call().map_err(|e| anyhow!("下载失败: {e}"))?;
-    resp.body_mut().with_config().limit(MAX_PACKAGE).read_to_vec().map_err(|e| anyhow!("下载失败: {e}"))
+    let mut resp = ureq::get(url).call().map_err(|e| {
+        AppError::coded(
+            error_codes::INTERNAL,
+            "connector.downloadFailed",
+            format!("Download failed: {e}"),
+        )
+        .param("cause", e.to_string())
+    })?;
+    resp.body_mut().with_config().limit(MAX_PACKAGE).read_to_vec().map_err(|e| {
+        anyhow::Error::from(
+            AppError::coded(
+                error_codes::INTERNAL,
+                "connector.downloadFailed",
+                format!("Download failed: {e}"),
+            )
+            .param("cause", e.to_string()),
+        )
+    })
 }
 
 /// Retry short-lived filesystem operations that hit transient file locks (e.g. Windows Defender/indexer)

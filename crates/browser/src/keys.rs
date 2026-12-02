@@ -1,4 +1,4 @@
-//! Key presses through `Input.dispatchKeyEvent`: names as in Playwright / agent-browser (`Enter`, `Control+a`).
+//! Key presses through `Input.dispatchKeyEvent`, using standard key names (`Enter`, `Control+a`).
 
 use crate::browser::{Browser, Tab};
 use anyhow::{bail, Result};
@@ -71,7 +71,7 @@ fn char_key(c: char) -> Key {
 /// "Control+Shift+a" -> (modifier bits, key). Alt=1, Control=2, Meta=4, Shift=8
 pub(crate) fn parse(combo: &str) -> Result<(u32, Key)> {
     let parts: Vec<&str> = if combo == "+" { vec!["+"] } else { combo.split('+').map(str::trim).collect() };
-    let (last, mods) = parts.split_last().ok_or_else(|| anyhow::anyhow!("缺少按键"))?;
+    let (last, mods) = parts.split_last().ok_or_else(|| anyhow::anyhow!("Missing key"))?;
     let mut bits = 0;
     for m in mods {
         bits |= match m.to_ascii_lowercase().as_str() {
@@ -79,12 +79,12 @@ pub(crate) fn parse(combo: &str) -> Result<(u32, Key)> {
             "control" | "ctrl" => 2,
             "meta" | "cmd" | "command" | "super" => 4,
             "shift" => 8,
-            other => bail!("不认识的修饰键 {other}"),
+            other => bail!("Unknown modifier key: {other}"),
         };
     }
     let k = match key(last) {
         Some(k) => k,
-        None => bail!("不认识的按键 {last}"),
+        None => bail!("Unknown key: {last}"),
     };
     Ok((bits, k))
 }

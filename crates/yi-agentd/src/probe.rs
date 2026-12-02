@@ -4,13 +4,63 @@ use crate::adapters::{self, JsonProc};
 use crate::hub::Hub;
 use crate::util::now_ms;
 use anyhow::{anyhow, bail, Result};
-use yi_proto::*;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::sync::Semaphore;
+use yi_proto::*;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaWindow {
+    label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label_params: Option<serde_json::Map<String, Value>>,
+    used_percent: Value,
+    resets_at: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail_i18n: Option<ErrorDetail>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuotaInfo {
+    account: Value,
+    windows: Vec<QuotaWindow>,
+    note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note_detail: Option<ErrorDetail>,
+}
+
+impl QuotaInfo {
+    fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+}
+
+fn err_detail(e: &anyhow::Error) -> Option<ErrorDetail> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<AppError>())
+        .and_then(|a| a.detail.clone())
+}
+
+fn label_params_map(pairs: &[(&str, Value)]) -> Option<serde_json::Map<String, Value>> {
+    if pairs.is_empty() {
+        return None;
+    }
+    let mut m = serde_json::Map::new();
+    for (k, v) in pairs {
+        m.insert((*k).to_string(), v.clone());
+    }
+    Some(m)
+}
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// A model list on its own (the refresh buttons, the new session page): Cursor's session/new alone can take 30 s,
@@ -24,7 +74,30 @@ const QUOTA_TTL_MS: i64 = 60_000;
 
 static QUOTA_CACHE: Mutex<Option<HashMap<String, (i64, Value)>>> = Mutex::new(None);
 
-type QuotaFlightRx = tokio::sync::watch::Receiver<Option<std::result::Result<Value, String>>>;
+#[derive(Clone)]
+struct QuotaFlightErr {
+    message: String,
+    app: Option<AppError>,
+}
+
+impl QuotaFlightErr {
+    fn from_anyhow(e: anyhow::Error) -> Self {
+        let app = e.chain().find_map(|c| c.downcast_ref::<AppError>()).cloned();
+        Self {
+            message: e.to_string(),
+            app,
+        }
+    }
+
+    fn into_anyhow(self) -> anyhow::Error {
+        match self.app {
+            Some(app) => app.into(),
+            None => anyhow!("{}", self.message),
+        }
+    }
+}
+
+type QuotaFlightRx = tokio::sync::watch::Receiver<Option<std::result::Result<Value, QuotaFlightErr>>>;
 
 #[derive(Default)]
 struct QuotaFlights {
@@ -65,7 +138,7 @@ impl QuotaFlights {
                 let fut = work();
                 tokio::spawn(async move {
                     let guard = guard;
-                    let res = fut.await.map_err(|e| e.to_string());
+                    let res = fut.await.map_err(QuotaFlightErr::from_anyhow);
                     drop(guard);
                     let _ = tx.send(Some(res));
                 });
@@ -74,13 +147,16 @@ impl QuotaFlights {
         };
         loop {
             if let Some(res) = rx.borrow_and_update().clone() {
-                return res.map_err(|msg| anyhow!("{msg}"));
+                return res.map_err(QuotaFlightErr::into_anyhow);
             }
             if rx.changed().await.is_err() {
                 if let Some(res) = rx.borrow_and_update().clone() {
-                    return res.map_err(|msg| anyhow!("{msg}"));
+                    return res.map_err(QuotaFlightErr::into_anyhow);
                 }
-                bail!("查询额度被中断");
+                bail!(AppError::i18n(
+                    "quota.probeInterrupted",
+                    "Quota probe was interrupted",
+                ));
             }
         }
     }
@@ -163,8 +239,14 @@ async fn converse_in_env(
     first: Vec<Value>,
     mut on: impl FnMut(&Value) -> Step,
 ) -> Result<()> {
-    let program = crate::tools::resolve(tool, settings)
-        .ok_or_else(|| anyhow!("这台机器上没有找到 {}", tool.as_str()))?;
+    let program = crate::tools::resolve(tool, settings).ok_or_else(|| {
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "quota.toolNotFound",
+            format!("{} was not found on this machine", tool.as_str()),
+        )
+        .param("tool", tool.as_str())
+    })?;
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let mut p = JsonProc::spawn_with_env(&program, &args, cwd, &penv.env, &penv.env_unset)?;
     for m in first {
@@ -183,13 +265,21 @@ async fn converse_in_env(
                 Step::Done => return Ok(()),
             }
         }
-        bail!("{} 意外退出", tool.as_str())
+        bail!(AppError::i18n(
+            "quota.toolExitedUnexpectedly",
+            format!("{} exited unexpectedly", tool.as_str()),
+        )
+        .param("tool", tool.as_str()))
     })
     .await;
     let _ = p.finish(true).await;
     match r {
         Ok(r) => r,
-        Err(_) => bail!("查询 {} 超时", tool.as_str()),
+        Err(_) => bail!(AppError::timeout(
+            "quota.probeTimeout",
+            format!("Timed out querying {}", tool.as_str()),
+        )
+        .param("tool", tool.as_str())),
     }
 }
 
@@ -239,29 +329,40 @@ async fn claude(settings: &DaemonSettings, penv: &ProbeEnv, want_quota: bool) ->
 
 fn claude_quota(account: &Value, r: &Value) -> Value {
     let labels = [
-        ("five_hour", "5 小时"),
-        ("seven_day", "每周"),
-        ("seven_day_opus", "每周 · Opus"),
-        ("seven_day_sonnet", "每周 · Sonnet"),
+        ("five_hour", "5-hour", "quota.fiveHour"),
+        ("seven_day", "Weekly", "quota.weekly"),
+        ("seven_day_opus", "Weekly · Opus", "quota.weeklyOpus"),
+        ("seven_day_sonnet", "Weekly · Sonnet", "quota.weeklySonnet"),
     ];
     let rl = &r["rate_limits"];
-    let windows: Vec<Value> = labels
+    let windows: Vec<QuotaWindow> = labels
         .iter()
-        .filter(|(k, _)| rl[*k].is_object())
-        .map(|(k, label)| {
-            json!({"label": label, "usedPercent": rl[*k]["utilization"], "resetsAt": rl[*k]["resets_at"]})
+        .filter(|(k, _, _)| rl[*k].is_object())
+        .map(|(k, label, key)| QuotaWindow {
+            label: (*label).to_string(),
+            label_key: Some((*key).to_string()),
+            label_params: None,
+            used_percent: rl[*k]["utilization"].clone(),
+            resets_at: rl[*k]["resets_at"].clone(),
+            detail: None,
+            detail_i18n: None,
         })
         .collect();
-    let note = (!r["rate_limits_available"].as_bool().unwrap_or(false))
-        .then_some("当前账号没有订阅额度信息（例如使用 API Key 计费）");
-    json!({
-        "account": {"email": account["email"], "plan": account["subscriptionType"]},
-        "windows": windows,
-        "note": note,
-    })
+    let unavailable = !r["rate_limits_available"].as_bool().unwrap_or(false);
+    QuotaInfo {
+        account: json!({"email": account["email"], "plan": account["subscriptionType"]}),
+        windows,
+        note: unavailable.then(|| {
+            "No subscription quota information for this account (e.g. API key billing)".to_string()
+        }),
+        note_detail: unavailable.then(|| ErrorDetail::new("quota.noSubscriptionQuota")),
+    }
+    .to_value()
 }
 
-const CODEX_LOGIN_EXPIRED: &str = "ChatGPT 登录已失效（令牌过期且无法刷新），请点击「重新登录」";
+const CODEX_LOGIN_EXPIRED: &str =
+    "ChatGPT login expired (token expired and cannot be refreshed); click Re-login";
+const CODEX_LOGIN_EXPIRED_KEY: &str = "account.chatgptLoginExpired";
 
 async fn codex(settings: &DaemonSettings, penv: &ProbeEnv, want_quota: bool) -> Result<Probe> {
     let mut out = Probe::default();
@@ -313,13 +414,17 @@ async fn codex(settings: &DaemonSettings, penv: &ProbeEnv, want_quota: bool) -> 
     // Codex reports a ChatGPT login whose tokens can't be refreshed as "no account" (and rate limits fail with 401).
     // Say so instead of "no quota (API key billing)". Only for OAuth accounts: API key accounts have no rate limits either.
     if want_quota && penv.auth_kind == Some(AccountAuthKind::Oauth) && account.is_null() && requires_auth {
-        bail!("{CODEX_LOGIN_EXPIRED}");
+        bail!(AppError::unauthorized(CODEX_LOGIN_EXPIRED_KEY, CODEX_LOGIN_EXPIRED));
     }
     if want_quota {
         out.quota = Some(codex_quota(&account, &limits));
     } else if let Some(e) = models_error {
         // Only a model query fails on it; a quota check still has its quota
-        bail!("Codex 读取模型列表失败: {e}");
+        bail!(AppError::i18n(
+            "quota.codexModelsFailed",
+            format!("Codex failed to load model list: {e}"),
+        )
+        .param("cause", e));
     }
     Ok(out)
 }
@@ -334,7 +439,11 @@ fn parse_codex_skills_rpc(v: &Value, cwd_str: &str) -> Result<Vec<adapters::code
             .as_str()
             .map(str::to_string)
             .unwrap_or_else(|| e.to_string());
-        bail!("Codex 读取 Skill 列表失败: {msg}");
+        bail!(AppError::i18n(
+            "quota.codexSkillsFailed",
+            format!("Codex failed to load skill list: {msg}"),
+        )
+        .param("cause", msg));
     }
     Ok(adapters::codex::parse_skills(&v["result"], cwd_str))
 }
@@ -414,41 +523,66 @@ pub async fn codex_skills(
     )
     .await?;
     if init_err {
-        bail!("Codex initialize 失败");
+        bail!(AppError::i18n(
+            "quota.codexInitFailed",
+            "Codex initialization failed",
+        ));
     }
-    skills_res.unwrap_or_else(|| Err(anyhow!("Codex 未返回 Skill 列表")))
+    skills_res.unwrap_or_else(|| {
+        Err(AppError::i18n(
+            "quota.codexSkillsEmpty",
+            "Codex did not return a skill list",
+        )
+        .into())
+    })
 }
 
-fn window_label(mins: u64) -> String {
+fn window_label(mins: u64) -> (String, &'static str, Option<serde_json::Map<String, Value>>) {
     match mins {
-        300 => "5 小时".into(),
-        10080 => "每周".into(),
-        m if m % 1440 == 0 => format!("{} 天", m / 1440),
-        m if m % 60 == 0 => format!("{} 小时", m / 60),
-        m => format!("{m} 分钟"),
+        300 => ("5-hour".into(), "quota.fiveHour", None),
+        10080 => ("Weekly".into(), "quota.weekly", None),
+        m if m % 1440 == 0 => {
+            let count = m / 1440;
+            (format!("{count}-day"), "quota.days", label_params_map(&[("count", json!(count))]))
+        }
+        m if m % 60 == 0 => {
+            let count = m / 60;
+            (format!("{count}-hour"), "quota.hours", label_params_map(&[("count", json!(count))]))
+        }
+        m => (format!("{m}-min"), "quota.minutes", label_params_map(&[("count", json!(m))])),
     }
 }
 
 fn codex_quota(account: &Value, rl: &Value) -> Value {
-    let windows: Vec<Value> = ["primary", "secondary"]
+    let windows: Vec<QuotaWindow> = ["primary", "secondary"]
         .iter()
         .filter(|k| rl[**k].is_object())
         .map(|k| {
             let w = &rl[*k];
-            json!({
-                "label": window_label(w["windowDurationMins"].as_u64().unwrap_or(0)),
-                "usedPercent": w["usedPercent"],
+            let (label, label_key, label_params) =
+                window_label(w["windowDurationMins"].as_u64().unwrap_or(0));
+            QuotaWindow {
+                label,
+                label_key: Some(label_key.to_string()),
+                label_params,
+                used_percent: w["usedPercent"].clone(),
                 // seconds -> milliseconds
-                "resetsAt": w["resetsAt"].as_i64().map(|s| s * 1000),
-            })
+                resets_at: w["resetsAt"].as_i64().map(|s| json!(s * 1000)).unwrap_or(Value::Null),
+                detail: None,
+                detail_i18n: None,
+            }
         })
         .collect();
-    let note = rl.is_null().then_some("当前账号没有额度信息（例如使用 API Key 计费）");
-    json!({
-        "account": {"email": account["email"], "plan": account["planType"].as_str().or(rl["planType"].as_str())},
-        "windows": windows,
-        "note": note,
-    })
+    let missing = rl.is_null();
+    QuotaInfo {
+        account: json!({"email": account["email"], "plan": account["planType"].as_str().or(rl["planType"].as_str())}),
+        windows,
+        note: missing.then(|| {
+            "No quota information for this account (e.g. API key billing)".to_string()
+        }),
+        note_detail: missing.then(|| ErrorDetail::new("quota.noQuotaInfo")),
+    }
+    .to_value()
 }
 
 /// Cursor / Kiro / Qoder / CodeBuddy / Antigravity: create an empty session to get the model list; Kiro then runs /usage
@@ -528,7 +662,11 @@ pub async fn cursor_model_config(
     let set = |id: u64, sid: &str, value: &str| json!({"jsonrpc":"2.0","id":id,"method":"session/set_config_option",
         "params":{"sessionId":sid,"configId":"model","value":value}});
     let (mut sid, mut original) = (String::new(), None::<String>);
-    let mut found: Result<Vec<ModelConfigOption>> = Err(anyhow!("cursor 没有返回模型参数"));
+    let mut found: Result<Vec<ModelConfigOption>> = Err(AppError::i18n(
+        "quota.cursorNoModelConfig",
+        "Cursor did not return model parameters",
+    )
+    .into());
     let cwd_s = cwd.display().to_string();
     converse_in_env(ToolKind::Cursor, settings, &penv, &["acp"], cwd, Duration::from_secs(90), vec![init], |v| {
         let Some(id) = v["id"].as_u64().filter(|_| v.get("method").is_none()) else { return Step::Wait };
@@ -546,7 +684,15 @@ pub async fn cursor_model_config(
             3 if error.is_some() => Step::Send(vec![set(4, &sid, model)]),
             3 | 4 => {
                 if let Some(e) = error { found = Err(anyhow!("{e}")); return Step::Done; }
-                found = adapters::acp::config_params(r).map(|(_, p)| p).ok_or_else(|| anyhow!("cursor 没有返回模型参数"));
+                found = adapters::acp::config_params(r)
+                    .map(|(_, p)| p)
+                    .ok_or_else(|| {
+                        AppError::i18n(
+                            "quota.cursorNoModelConfig",
+                            "Cursor did not return model parameters",
+                        )
+                        .into()
+                    });
                 match original.as_deref().filter(|o| *o != model) {
                     Some(o) => Step::Send(vec![set(5, &sid, o)]),
                     None => Step::Done,
@@ -563,19 +709,36 @@ pub async fn cursor_model_config(
 fn kiro_quota(r: &Value) -> Value {
     let d = &r["data"];
     let reset = d["billingCycleReset"].clone();
-    let windows: Vec<Value> = d["usageBreakdowns"]
+    let windows: Vec<QuotaWindow> = d["usageBreakdowns"]
         .as_array()
         .into_iter()
         .flatten()
         .map(|b| {
-            json!({
-                "label": b["displayName"].as_str().unwrap_or("用量"),
-                "usedPercent": b["percentage"],
-                "resetsAt": reset,
-                "detail": format!("{} / {}",
-                    fmt_num(b["used"].as_f64().unwrap_or(0.0)),
-                    if b["hasLimit"].as_bool().unwrap_or(true) { fmt_num(b["limit"].as_f64().unwrap_or(0.0)) } else { "不限".into() }),
-            })
+            let (label, label_key) = match b["displayName"].as_str().filter(|s| !s.is_empty()) {
+                Some(name) => (name.to_string(), None),
+                None => ("Usage".to_string(), Some("quota.usage".to_string())),
+            };
+            let used = fmt_num(b["used"].as_f64().unwrap_or(0.0));
+            let (detail, detail_i18n) = if b["hasLimit"].as_bool().unwrap_or(true) {
+                (
+                    Some(format!("{used} / {}", fmt_num(b["limit"].as_f64().unwrap_or(0.0)))),
+                    None,
+                )
+            } else {
+                (
+                    Some(format!("{used} / Unlimited")),
+                    Some(ErrorDetail::new("quota.usedOfUnlimited").param("used", used)),
+                )
+            };
+            QuotaWindow {
+                label,
+                label_key,
+                label_params: None,
+                used_percent: b["percentage"].clone(),
+                resets_at: reset.clone(),
+                detail,
+                detail_i18n,
+            }
         })
         .collect();
     let note = if r.is_null() || d.is_null() {
@@ -583,7 +746,13 @@ fn kiro_quota(r: &Value) -> Value {
     } else {
         None
     };
-    json!({ "account": {"plan": d["planName"]}, "windows": windows, "note": note })
+    QuotaInfo {
+        account: json!({"plan": d["planName"]}),
+        windows,
+        note,
+        note_detail: None,
+    }
+    .to_value()
 }
 
 /// The signed-in email from `kiro-cli whoami --format json` (first line `{"accountType", "email", "region", "startUrl"}`,
@@ -664,8 +833,15 @@ pub fn verify_cursor_api_key(
         .send(&b"{}"[..]);
     let mut resp = match resp {
         Ok(r) => r,
-        Err(ureq::Error::StatusCode(401 | 403)) => bail!("CURSOR_API_KEY 无效或没有权限"),
-        Err(ureq::Error::StatusCode(code)) => bail!("CURSOR_API_KEY 校验失败（HTTP {code}）"),
+        Err(ureq::Error::StatusCode(401 | 403)) => bail!(AppError::unauthorized(
+            "account.cursorApiKeyInvalid",
+            "CURSOR_API_KEY is invalid or lacks permission",
+        )),
+        Err(ureq::Error::StatusCode(code)) => bail!(AppError::i18n(
+            "account.cursorApiKeyVerifyHttp",
+            format!("CURSOR_API_KEY verification failed (HTTP {code})"),
+        )
+        .param("status", code)),
         Err(_) => return Ok(None),
     };
     let Ok(body) = resp.body_mut().read_to_string() else {
@@ -675,7 +851,10 @@ pub fn verify_cursor_api_key(
         return Ok(None);
     };
     let Some(token) = v["accessToken"].as_str().filter(|t| !t.is_empty()) else {
-        bail!("CURSOR_API_KEY 交换访问令牌失败");
+        bail!(AppError::unauthorized(
+            "account.cursorApiKeyExchangeFailed",
+            "Failed to exchange CURSOR_API_KEY for an access token",
+        ));
     };
     let Ok(q) = cursor_usage_with_token(&endpoint, token) else {
         return Ok(None);
@@ -721,7 +900,10 @@ fn cursor_token_from_bytes(bytes: &[u8]) -> Result<String> {
         .as_str()
         .filter(|t| !t.is_empty())
         .map(String::from)
-        .ok_or_else(|| anyhow!("cursor-agent 还没有登录"))
+        .ok_or_else(|| {
+            AppError::unauthorized("account.cursorNotLoggedIn", "cursor-agent is not signed in")
+                .into()
+        })
 }
 
 fn cursor_exchange_api_key(endpoint: &str, api_key: &str) -> Result<String> {
@@ -734,7 +916,11 @@ fn cursor_exchange_api_key(endpoint: &str, api_key: &str) -> Result<String> {
         .build()
         .send(&b"{}"[..])
         .map_err(|e| match e {
-            ureq::Error::StatusCode(401 | 403) => anyhow!("CURSOR_API_KEY 无效或没有权限"),
+            ureq::Error::StatusCode(401 | 403) => AppError::unauthorized(
+                "account.cursorApiKeyInvalid",
+                "CURSOR_API_KEY is invalid or lacks permission",
+            )
+            .into(),
             e => anyhow!("{e}"),
         })?;
     let v: Value = serde_json::from_str(&resp.body_mut().read_to_string()?)?;
@@ -742,7 +928,13 @@ fn cursor_exchange_api_key(endpoint: &str, api_key: &str) -> Result<String> {
         .as_str()
         .filter(|t| !t.is_empty())
         .map(String::from)
-        .ok_or_else(|| anyhow!("CURSOR_API_KEY 交换访问令牌失败"))
+        .ok_or_else(|| {
+            AppError::unauthorized(
+                "account.cursorApiKeyExchangeFailed",
+                "Failed to exchange CURSOR_API_KEY for an access token",
+            )
+            .into()
+        })
 }
 
 fn cursor_call_at(endpoint: &str, token: &str, method: &str) -> Result<Value> {
@@ -756,7 +948,11 @@ fn cursor_call_at(endpoint: &str, token: &str, method: &str) -> Result<Value> {
         .build()
         .send(&b"{}"[..])
         .map_err(|e| match e {
-            ureq::Error::StatusCode(401 | 403) => anyhow!("登录已过期，运行一次 cursor-agent 刷新登录"),
+            ureq::Error::StatusCode(401 | 403) => AppError::unauthorized(
+                "account.cursorLoginExpired",
+                "Login expired; run cursor-agent once to refresh authentication",
+            )
+            .into(),
             e => anyhow!("{e}"),
         })?;
     Ok(serde_json::from_str(&resp.body_mut().read_to_string()?)?)
@@ -828,13 +1024,22 @@ async fn cursor_account(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Va
                     }
                     return Ok(q);
                 }
-                bail!("当前 Cursor 授权账号保存的凭据实际为 API Key 而非网页授权登录，请在账号管理中点击「重新登录」完成授权");
+                bail!(AppError::unauthorized(
+                    "account.cursorCredentialsAreApiKey",
+                    "Saved credentials for this Cursor OAuth account are an API key instead of a web OAuth login; click Re-login in Account Manager to authorize",
+                ));
             }
         }
     }
 
-    let program = crate::tools::resolve(ToolKind::Cursor, settings)
-        .ok_or_else(|| anyhow!("这台机器上没有找到 cursor"))?;
+    let program = crate::tools::resolve(ToolKind::Cursor, settings).ok_or_else(|| {
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "quota.toolNotFound",
+            "cursor was not found on this machine",
+        )
+        .param("tool", ToolKind::Cursor.as_str())
+    })?;
     let mut cmd: tokio::process::Command =
         adapters::std_command(&program, &["about".to_string()]).into();
     for k in &penv.env_unset {
@@ -848,7 +1053,10 @@ async fn cursor_account(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Va
     cmd.creation_flags(0x0800_0000);
     let out = tokio::time::timeout(TIMEOUT, cmd.output())
         .await
-        .map_err(|_| anyhow!("查询 cursor 超时"))??;
+        .map_err(|_| {
+            AppError::timeout("quota.probeTimeout", "Timed out querying cursor")
+                .param("tool", ToolKind::Cursor.as_str())
+        })??;
     let text = String::from_utf8_lossy(&out.stdout);
     let field = |name: &str| {
         text.lines()
@@ -871,11 +1079,18 @@ async fn cursor_account(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Va
             }
             Ok(q)
         }
-        Err(e) => Ok(json!({
-            "account": {"email": email, "plan": tier},
-            "windows": [],
-            "note": format!("读取用量失败：{e}。也可以在 cursor-agent 里输入 /usage，或到 cursor.com/dashboard 查看"),
-        })),
+        Err(e) => Ok(QuotaInfo {
+            account: json!({"email": email, "plan": tier}),
+            windows: vec![],
+            note: Some(format!(
+                "Failed to read usage: {e}. You can also run /usage in cursor-agent or check cursor.com/dashboard"
+            )),
+            note_detail: Some(
+                ErrorDetail::new("quota.cursorUsageReadFailed")
+                    .param_cause("cause", err_detail(&e), e.to_string()),
+            ),
+        }
+        .to_value()),
     }
 }
 
@@ -901,7 +1116,12 @@ fn cursor_auth_file() -> std::path::PathBuf {
 
 fn cursor_usage(endpoint: &str) -> Result<Value> {
     let path = cursor_auth_file();
-    let bytes = std::fs::read(&path).map_err(|_| anyhow!("没有找到 cursor-agent 的登录信息"))?;
+    let bytes = std::fs::read(&path).map_err(|_| {
+        AppError::unauthorized(
+            "account.cursorAuthFileNotFound",
+            "cursor-agent login credentials not found",
+        )
+    })?;
     let token = cursor_token_from_bytes(&bytes)?;
     cursor_usage_with_token(endpoint, &token)
 }
@@ -912,17 +1132,37 @@ fn cursor_quota(usage: &Value, plan: &Value, hard: &Value) -> Value {
     let reset = num(&usage["billingCycleEnd"])
         .filter(|v| *v > 0.0)
         .or_else(|| num(&plan["planInfo"]["billingCycleEnd"]))
-        .map(|v| json!(v as i64));
+        .map(|v| json!(v as i64))
+        .unwrap_or(Value::Null);
     let pu = &usage["planUsage"];
-    let mut windows = vec![];
+    let mut windows: Vec<QuotaWindow> = vec![];
     // Same as cursor-agent's /usage: three percentages for total plan usage, Auto, and named models (API)
     if pu.is_object() {
         let used = num(&pu["includedSpend"]).unwrap_or(0.0);
         let limit = num(&pu["limit"]).unwrap_or(0.0);
         let pct = num(&pu["totalPercentUsed"]).or((limit > 0.0).then(|| used / limit * 100.0));
-        windows.push(json!({"label": "套餐内用量", "usedPercent": pct, "resetsAt": reset}));
-        for (k, label) in [("autoPercentUsed", "Auto 模型"), ("apiPercentUsed", "指定模型（API）")] {
-            windows.push(json!({"label": label, "usedPercent": num(&pu[k]).unwrap_or(0.0), "resetsAt": reset}));
+        windows.push(QuotaWindow {
+            label: "Plan Usage".to_string(),
+            label_key: Some("quota.planUsage".to_string()),
+            label_params: None,
+            used_percent: json!(pct),
+            resets_at: reset.clone(),
+            detail: None,
+            detail_i18n: None,
+        });
+        for (k, label, label_key) in [
+            ("autoPercentUsed", "Auto Models", "quota.autoModels"),
+            ("apiPercentUsed", "Named Models (API)", "quota.namedModelsApi"),
+        ] {
+            windows.push(QuotaWindow {
+                label: label.to_string(),
+                label_key: Some(label_key.to_string()),
+                label_params: None,
+                used_percent: json!(num(&pu[k]).unwrap_or(0.0)),
+                resets_at: reset.clone(),
+                detail: None,
+                detail_i18n: None,
+            });
         }
     }
     // Pay-as-you-go, using cursor-agent's rules (fields with 0 values may be omitted in proto3 JSON)
@@ -968,22 +1208,79 @@ fn cursor_quota(usage: &Value, plan: &Value, hard: &Value) -> Value {
         Od::Disabled
     };
     let money = |d: f64| format!("${d:.2}");
-    let (pct, detail) = match od {
-        Od::Fixed(l) => (Some(used / l * 100.0), format!("{} / {}", money(used), money(l))),
-        Od::Unlimited => (None, format!("已用 {}，不限额", money(used))),
-        Od::Disabled if used > 0.0 => (None, format!("已用 {}，已关闭", money(used))),
-        Od::Disabled => (None, "未开启".to_string()),
-        Od::Unknown => (None, if used > 0.0 { format!("已用 {}", money(used)) } else { "查不到".to_string() }),
+    let (pct, detail, detail_i18n) = match od {
+        Od::Fixed(l) => (
+            Some(used / l * 100.0),
+            format!("{} / {}", money(used), money(l)),
+            None,
+        ),
+        Od::Unlimited => {
+            let amt = money(used);
+            (
+                None,
+                format!("Used {amt}, unlimited"),
+                Some(ErrorDetail::new("quota.usedUnlimited").param("used", amt)),
+            )
+        }
+        Od::Disabled if used > 0.0 => {
+            let amt = money(used);
+            (
+                None,
+                format!("Used {amt}, disabled"),
+                Some(ErrorDetail::new("quota.usedDisabled").param("used", amt)),
+            )
+        }
+        Od::Disabled => (
+            None,
+            "Disabled".to_string(),
+            Some(ErrorDetail::new("quota.disabled")),
+        ),
+        Od::Unknown => {
+            if used > 0.0 {
+                let amt = money(used);
+                (
+                    None,
+                    format!("Used {amt}"),
+                    Some(ErrorDetail::new("quota.usedAmount").param("used", amt)),
+                )
+            } else {
+                (
+                    None,
+                    "Unavailable".to_string(),
+                    Some(ErrorDetail::new("quota.unavailable")),
+                )
+            }
+        }
     };
     if sl.is_object() || hard_obj {
-        windows.push(json!({"label": "按量付费", "usedPercent": pct, "resetsAt": reset, "detail": detail}));
+        windows.push(QuotaWindow {
+            label: "Pay-as-you-go".to_string(),
+            label_key: Some("quota.payAsYouGo".to_string()),
+            label_params: None,
+            used_percent: json!(pct),
+            resets_at: reset,
+            detail: Some(detail),
+            detail_i18n,
+        });
     }
-    let note = if pu.is_object() {
-        Value::Null
+    let (note, note_detail) = if pu.is_object() {
+        (None, None)
     } else {
-        json!("这个套餐在命令行里查不到用量明细，请到 cursor.com/dashboard 查看")
+        (
+            Some(
+                "Usage breakdown is unavailable via CLI for this plan; check cursor.com/dashboard"
+                    .to_string(),
+            ),
+            Some(ErrorDetail::new("quota.cursorPlanCliUnavailable")),
+        )
     };
-    json!({ "account": {"plan": plan["planInfo"]["planName"]}, "windows": windows, "note": note })
+    QuotaInfo {
+        account: json!({"plan": plan["planInfo"]["planName"]}),
+        windows,
+        note,
+        note_detail,
+    }
+    .to_value()
 }
 
 /// Qoder: send get_usage_info over the stream-json control protocol to get the credit quota (--no-session-persistence avoids leaving an empty session)
@@ -1023,61 +1320,88 @@ async fn qoder_account(settings: &DaemonSettings, penv: &ProbeEnv) -> Result<Val
 fn qoder_quota(account: &Value, r: &Value) -> Value {
     let u = &r["usage"];
     let reset = u["expiresAt"].as_i64().filter(|v| *v > 0).map(|v| json!(v)).unwrap_or(Value::Null);
-    let mut windows = vec![];
-    let push_pkg = |windows: &mut Vec<Value>, label: &str, q: &Value, total_key: &str, resets_at: &Value| {
+    let mut windows: Vec<QuotaWindow> = vec![];
+    let push_pkg = |windows: &mut Vec<QuotaWindow>,
+                    label: &str,
+                    label_key: Option<&str>,
+                    q: &Value,
+                    total_key: &str,
+                    resets_at: &Value| {
         let total = q[total_key].as_f64().unwrap_or(0.0);
         let used = q["used"].as_f64().unwrap_or(0.0);
         if total <= 0.0 && used <= 0.0 {
             return;
         }
         let pct = q["percentage"].as_f64().or((total > 0.0).then(|| used / total * 100.0));
-        windows.push(json!({
-            "label": label,
-            "usedPercent": pct,
-            "resetsAt": resets_at,
-            "detail": format!("{} / {}", fmt_num(used), fmt_num(total)),
-        }));
+        windows.push(QuotaWindow {
+            label: label.to_string(),
+            label_key: label_key.map(str::to_string),
+            label_params: None,
+            used_percent: json!(pct),
+            resets_at: resets_at.clone(),
+            detail: Some(format!("{} / {}", fmt_num(used), fmt_num(total))),
+            detail_i18n: None,
+        });
     };
     if u["userQuota"].is_object() {
-        push_pkg(&mut windows, "套餐积分", &u["userQuota"], "total", &reset);
+        push_pkg(&mut windows, "Plan Credits", Some("quota.planCredits"), &u["userQuota"], "total", &reset);
     }
     if u["addOnQuota"].is_object() {
-        push_pkg(&mut windows, "增购积分", &u["addOnQuota"], "total", &Value::Null);
+        push_pkg(&mut windows, "Add-on Credits", Some("quota.addOnCredits"), &u["addOnQuota"], "total", &Value::Null);
     }
     if u["orgResourcePackage"].is_object() {
-        push_pkg(&mut windows, "团队资源包", &u["orgResourcePackage"], "cap", &reset);
+        push_pkg(&mut windows, "Team Resource Pack", Some("quota.teamResourcePack"), &u["orgResourcePackage"], "cap", &reset);
     }
     for p in u["dedicatedResourcePackages"].as_array().into_iter().flatten() {
         if p["available"].as_bool() == Some(false) {
             continue;
         }
-        let label = p["displayLabels"]
+        let upstream_label = p["displayLabels"]
             .as_array()
             .into_iter()
             .flatten()
             .find(|l| l["dimension"] == "title")
-            .and_then(|l| l["valueI18n"]["zh-CN"].as_str().or(l["value"].as_str()))
-            .or(p["name"].as_str())
-            .unwrap_or("专属资源包");
+            .and_then(|l| {
+                l["valueI18n"]["en-US"]
+                    .as_str()
+                    .or_else(|| l["valueI18n"]["en"].as_str())
+                    .or_else(|| l["value"].as_str())
+                    .or_else(|| l["valueI18n"]["zh-CN"].as_str())
+            })
+            .or_else(|| p["name"].as_str())
+            .filter(|s| !s.is_empty());
+        let (label, label_key) = match upstream_label {
+            Some(l) => (l, None),
+            None => ("Dedicated Resource Pack", Some("quota.dedicatedResourcePack")),
+        };
         let pkg_reset = p["expiresAt"].as_i64().filter(|v| *v > 0).map(|v| json!(v)).unwrap_or(Value::Null);
-        push_pkg(&mut windows, label, p, "total", &pkg_reset);
+        push_pkg(&mut windows, label, label_key, p, "total", &pkg_reset);
     }
-    let note = if windows.is_empty() {
-        r["usage_error"]
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| Some("当前账号没有返回额度明细，请到 qoder.com/account/usage 查看".to_string()))
+    let (note, note_detail) = if windows.is_empty() {
+        if let Some(raw_err) = r["usage_error"].as_str().filter(|s| !s.is_empty()) {
+            (Some(raw_err.to_string()), None)
+        } else {
+            (
+                Some(
+                    "No quota details returned for this account; check qoder.com/account/usage"
+                        .to_string(),
+                ),
+                Some(ErrorDetail::new("quota.qoderNoDetails")),
+            )
+        }
     } else {
-        None
+        (None, None)
     };
-    json!({
-        "account": {
+    QuotaInfo {
+        account: json!({
             "email": account["email"].as_str().or(account["name"].as_str()),
             "plan": account["subscriptionType"],
-        },
-        "windows": windows,
-        "note": note,
-    })
+        }),
+        windows,
+        note,
+        note_detail,
+    }
+    .to_value()
 }
 
 /// CodeBuddy: get the login token from ACP's `_codebuddy.ai/getUserInfo`, then query the backend for credit and resource pack totals
@@ -1109,11 +1433,16 @@ async fn codebuddy_account(settings: &DaemonSettings) -> Result<Value> {
     let ent_name = user["enterpriseName"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
     match tokio::task::spawn_blocking(move || codebuddy_usage(&user)).await? {
         Ok(q) => Ok(q),
-        Err(e) => Ok(json!({
-            "account": {"email": email, "plan": ent_name},
-            "windows": [],
-            "note": format!("读取用量失败：{e}"),
-        })),
+        Err(e) => Ok(QuotaInfo {
+            account: json!({"email": email, "plan": ent_name}),
+            windows: vec![],
+            note: Some(format!("Failed to read usage: {e}")),
+            note_detail: Some(
+                ErrorDetail::new("quota.usageReadFailed")
+                    .param_cause("cause", err_detail(&e), e.to_string()),
+            ),
+        }
+        .to_value()),
     }
 }
 
@@ -1130,7 +1459,13 @@ async fn antigravity_account(settings: &DaemonSettings, penv: &ProbeEnv) -> Resu
     })
     .await?;
     if data["status"] != "SUCCESS" {
-        bail!("{}", data["error"].as_str().filter(|e| !e.is_empty()).unwrap_or("agy 没有返回额度"));
+        if let Some(err) = data["error"].as_str().filter(|e| !e.is_empty()) {
+            bail!("{err}");
+        }
+        bail!(AppError::i18n(
+            "quota.agyNoQuota",
+            "agy did not return quota data",
+        ));
     }
     let mut q = antigravity_quota(&data["command"]["data"]);
     if let Some(email) = &penv.identity.email {
@@ -1144,15 +1479,42 @@ async fn antigravity_account(settings: &DaemonSettings, penv: &ProbeEnv) -> Resu
 
 /// `/usage` data: groups of models sharing a 5-hour and a weekly bucket, each with remaining_fraction and reset_time
 fn antigravity_quota(usage: &Value) -> Value {
-    let mut windows = vec![];
+    let mut windows: Vec<QuotaWindow> = vec![];
     for g in usage["groups"].as_array().into_iter().flatten() {
         // "Gemini Models" -> "Gemini", "Claude and GPT models" -> "Claude / GPT": the cards are narrow
-        let group = g["name"].as_str().unwrap_or("").trim_end_matches(" Models").trim_end_matches(" models").replace(" and ", " / ");
+        let group = g["name"]
+            .as_str()
+            .unwrap_or("")
+            .trim_end_matches(" Models")
+            .trim_end_matches(" models")
+            .replace(" and ", " / ");
         for b in g["buckets"].as_array().into_iter().flatten() {
-            let window = match b["window"].as_str() {
-                Some("5h") => "5 小时".to_string(),
-                Some("weekly") => "每周".to_string(),
-                _ => b["name"].as_str().unwrap_or("").to_string(),
+            let (label, label_key, label_params) = match b["window"].as_str() {
+                Some("5h") if group.is_empty() => {
+                    ("5-hour".to_string(), Some("quota.fiveHour".to_string()), None)
+                }
+                Some("5h") => (
+                    format!("{group} 5-hour"),
+                    Some("quota.groupFiveHour".to_string()),
+                    label_params_map(&[("group", json!(group))]),
+                ),
+                Some("weekly") if group.is_empty() => {
+                    ("Weekly".to_string(), Some("quota.weekly".to_string()), None)
+                }
+                Some("weekly") => (
+                    format!("{group} Weekly"),
+                    Some("quota.groupWeekly".to_string()),
+                    label_params_map(&[("group", json!(group))]),
+                ),
+                _ => {
+                    let window = b["name"].as_str().unwrap_or("");
+                    let lbl = if group.is_empty() {
+                        window.to_string()
+                    } else {
+                        format!("{group} {window}")
+                    };
+                    (lbl, None, None)
+                }
             };
             let used = b["remaining_fraction"].as_f64().map(|r| ((1.0 - r) * 1000.0).round() / 10.0);
             let resets_at = match &b["reset_time"] {
@@ -1160,14 +1522,24 @@ fn antigravity_quota(usage: &Value) -> Value {
                 Value::Number(n) if n.as_i64().is_some_and(|ms| ms > 0) => Value::Number(n.clone()),
                 _ => Value::Null,
             };
-            windows.push(json!({
-                "label": if group.is_empty() { window } else { format!("{group} {window}") },
-                "usedPercent": used,
-                "resetsAt": resets_at,
-            }));
+            windows.push(QuotaWindow {
+                label,
+                label_key,
+                label_params,
+                used_percent: json!(used),
+                resets_at,
+                detail: None,
+                detail_i18n: None,
+            });
         }
     }
-    json!({ "account": {}, "windows": windows, "note": Value::Null })
+    QuotaInfo {
+        account: json!({}),
+        windows,
+        note: None,
+        note_detail: None,
+    }
+    .to_value()
 }
 
 fn codebuddy_call(base: &str, path: &str, token: &str, ent_id: Option<&str>) -> Result<Value> {
@@ -1175,7 +1547,7 @@ fn codebuddy_call(base: &str, path: &str, token: &str, ent_id: Option<&str>) -> 
     let mut req = ureq::post(&url)
         .header("Content-Type", "application/json")
         .header("Accept", "application/json")
-        // copilot.tencent.com answers `User-Agent: ureq/…` with HTTP 403 / code 10085 (请求不合法) and no quota body.
+        // copilot.tencent.com answers `User-Agent: ureq/...` with HTTP 403 / code 10085 (invalid request) and no quota body.
         .header("User-Agent", "codebuddy-code")
         .header("Authorization", &format!("Bearer {token}"));
     if let Some(eid) = ent_id.filter(|s| !s.is_empty()) {
@@ -1189,13 +1561,26 @@ fn codebuddy_call(base: &str, path: &str, token: &str, ent_id: Option<&str>) -> 
         .build()
         .send(&b"{}"[..])?;
     let status = resp.status().as_u16();
-    let v: Value = serde_json::from_str(&resp.body_mut().read_to_string()?)
-        .map_err(|_| anyhow!("后台返回的不是额度数据"))?;
+    let v: Value = serde_json::from_str(&resp.body_mut().read_to_string()?).map_err(|_| {
+        AppError::i18n(
+            "quota.backendInvalidQuotaData",
+            "Backend did not return valid quota data",
+        )
+    })?;
     if status == 401 || (status == 403 && v["msg"].as_str().unwrap_or("").is_empty()) {
-        bail!("登录已过期，请运行一次 codebuddy 重新登录");
+        bail!(AppError::unauthorized(
+            "account.codebuddyLoginExpired",
+            "Login expired; run codebuddy once to sign in again",
+        ));
     }
     if !(200..300).contains(&status) || v["data"].is_null() {
-        bail!("{}", v["msg"].as_str().unwrap_or("后台没有返回额度数据"));
+        if let Some(msg) = v["msg"].as_str().filter(|s| !s.is_empty()) {
+            bail!("{msg}");
+        }
+        bail!(AppError::i18n(
+            "quota.backendNoQuotaData",
+            "Backend returned no quota data",
+        ));
     }
     Ok(v)
 }
@@ -1205,7 +1590,12 @@ fn codebuddy_usage(user: &Value) -> Result<Value> {
         .as_str()
         .or(user["token"].as_str())
         .filter(|t| !t.is_empty())
-        .ok_or_else(|| anyhow!("codebuddy 还没有登录"))?;
+        .ok_or_else(|| {
+            AppError::unauthorized(
+                "account.codebuddyNotLoggedIn",
+                "codebuddy is not signed in",
+            )
+        })?;
     let base = if user["authType"].as_str() == Some("external") {
         "https://www.codebuddy.ai"
     } else {
@@ -1221,19 +1611,38 @@ fn codebuddy_usage(user: &Value) -> Result<Value> {
 
 fn codebuddy_quota(user: &Value, summary: &Value, ent: &Value) -> Value {
     let num = |v: &Value| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
-    let mut windows = vec![];
+    let mut windows: Vec<QuotaWindow> = vec![];
     let ed = &ent["data"];
     if ed.is_object() {
         let used = num(&ed["credit"]).unwrap_or(0.0);
         let limit = num(&ed["limitNum"]).unwrap_or(0.0);
-        let reset = ed["cycleEndTime"].as_str().or(ed["cycleResetTime"].as_str());
+        let reset = ed["cycleEndTime"]
+            .as_str()
+            .or(ed["cycleResetTime"].as_str())
+            .map(|s| json!(s))
+            .unwrap_or(Value::Null);
         if limit < 0.0 {
-            windows.push(json!({"label": "企业共享额度", "usedPercent": Value::Null, "resetsAt": reset,
-                "detail": format!("已用 {}，不限额", fmt_num(used))}));
+            let used_s = fmt_num(used);
+            windows.push(QuotaWindow {
+                label: "Enterprise Shared Quota".to_string(),
+                label_key: Some("quota.enterpriseSharedQuota".to_string()),
+                label_params: None,
+                used_percent: Value::Null,
+                resets_at: reset,
+                detail: Some(format!("Used {used_s}, unlimited")),
+                detail_i18n: Some(ErrorDetail::new("quota.usedUnlimited").param("used", used_s)),
+            });
         } else if limit > 0.0 || used > 0.0 {
             let pct = (limit > 0.0).then(|| used / limit * 100.0);
-            windows.push(json!({"label": "企业共享额度", "usedPercent": pct, "resetsAt": reset,
-                "detail": format!("{} / {}", fmt_num(used), fmt_num(limit))}));
+            windows.push(QuotaWindow {
+                label: "Enterprise Shared Quota".to_string(),
+                label_key: Some("quota.enterpriseSharedQuota".to_string()),
+                label_params: None,
+                used_percent: json!(pct),
+                resets_at: reset,
+                detail: Some(format!("{} / {}", fmt_num(used), fmt_num(limit))),
+                detail_i18n: None,
+            });
         }
         let gift = &ed["exclusiveGift"];
         if gift["hasGift"].as_bool() == Some(true) {
@@ -1241,8 +1650,15 @@ fn codebuddy_quota(user: &Value, summary: &Value, ent: &Value) -> Value {
             let g_total = num(&gift["totalCredits"]).unwrap_or(0.0);
             if g_total > 0.0 || g_used > 0.0 {
                 let pct = (g_total > 0.0).then(|| g_used / g_total * 100.0);
-                windows.push(json!({"label": "个人专属积分", "usedPercent": pct, "resetsAt": gift["nextResetAt"],
-                    "detail": format!("{} / {}", fmt_num(g_used), fmt_num(g_total))}));
+                windows.push(QuotaWindow {
+                    label: "Personal Bonus Credits".to_string(),
+                    label_key: Some("quota.personalBonusCredits".to_string()),
+                    label_params: None,
+                    used_percent: json!(pct),
+                    resets_at: gift["nextResetAt"].clone(),
+                    detail: Some(format!("{} / {}", fmt_num(g_used), fmt_num(g_total))),
+                    detail_i18n: None,
+                });
             }
         }
     }
@@ -1254,13 +1670,19 @@ fn codebuddy_quota(user: &Value, summary: &Value, ent: &Value) -> Value {
             continue;
         }
         let pct = (total > 0.0).then(|| used / total * 100.0);
-        let label = g["Name"].as_str().unwrap_or("积分");
-        windows.push(json!({
-            "label": label,
-            "usedPercent": pct,
-            "resetsAt": Value::Null,
-            "detail": format!("{} / {}", fmt_num(used), fmt_num(total)),
-        }));
+        let (label, label_key) = match g["Name"].as_str().filter(|s| !s.is_empty()) {
+            Some(name) => (name.to_string(), None),
+            None => ("Credits".to_string(), Some("quota.credits".to_string())),
+        };
+        windows.push(QuotaWindow {
+            label,
+            label_key,
+            label_params: None,
+            used_percent: json!(pct),
+            resets_at: Value::Null,
+            detail: Some(format!("{} / {}", fmt_num(used), fmt_num(total))),
+            detail_i18n: None,
+        });
     }
     let email = user["userNickname"]
         .as_str()
@@ -1270,12 +1692,14 @@ fn codebuddy_quota(user: &Value, summary: &Value, ent: &Value) -> Value {
         .as_str()
         .filter(|s| !s.is_empty())
         .or_else(|| user["enterpriseName"].as_str().filter(|s| !s.is_empty()));
-    let note = windows.is_empty().then_some("当前账号没有可用积分包");
-    json!({
-        "account": {"email": email, "plan": plan},
-        "windows": windows,
-        "note": note,
-    })
+    let empty = windows.is_empty();
+    QuotaInfo {
+        account: json!({"email": email, "plan": plan}),
+        windows,
+        note: empty.then(|| "No available credit packs for this account".to_string()),
+        note_detail: empty.then(|| ErrorDetail::new("quota.noAvailableCreditPacks")),
+    }
+    .to_value()
 }
 
 async fn run_with_env(
@@ -1330,9 +1754,18 @@ async fn run_with_env(
             quota: Some(antigravity_account(settings, penv).await?),
         }),
         ToolKind::Antigravity => acp(tool, settings, penv, false).await,
-        ToolKind::Shell => bail!("终端没有模型和额度"),
-        ToolKind::Files => bail!("文件会话没有模型和额度"),
-        ToolKind::Browser => bail!("浏览器会话没有模型和额度"),
+        ToolKind::Shell => bail!(AppError::unsupported(
+            "quota.shellUnsupported",
+            "Terminal sessions do not have models or quota",
+        )),
+        ToolKind::Files => bail!(AppError::unsupported(
+            "quota.filesUnsupported",
+            "Files sessions do not have models or quota",
+        )),
+        ToolKind::Browser => bail!(AppError::unsupported(
+            "quota.browserUnsupported",
+            "Browser sessions do not have models or quota",
+        )),
     }
 }
 
@@ -1348,7 +1781,8 @@ fn api_key_quota(tool: ToolKind, penv: &ProbeEnv) -> Value {
             "plan": penv.identity.plan,
         },
         "windows": [],
-        "note": "API Key 按量计费（无固定订阅周期额度限制）",
+        "note": "Pay-as-you-go API key billing (no fixed subscription cycle limit)",
+        "noteDetail": ErrorDetail::new("quota.apiKeyBillingNote"),
     })
 }
 
@@ -1447,7 +1881,14 @@ fn enrich_quota(mut v: Value, tool: ToolKind, penv: &ProbeEnv, at: i64) -> Value
 /// so the answer is saved for the account it came from; `None` = the system login
 pub async fn models(hub: &Arc<Hub>, tool: ToolKind, settings: &DaemonSettings, account: Option<&str>) -> Result<Vec<ModelOption>> {
     let resolved = match account {
-        Some(id) => Some(hub.accounts.resolve_exact(tool, id).ok_or_else(|| anyhow!("账号 {id} 不存在"))?),
+        Some(id) => Some(hub.accounts.resolve_exact(tool, id).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.notFound",
+                format!("Account {id} not found"),
+            )
+            .param("id", id)
+        })?),
         None => None,
     };
     let host_active = resolved.as_ref().filter(|r| r.isolation == AccountIsolation::HostActive).map(|r| r.id.clone());
@@ -1455,7 +1896,15 @@ pub async fn models(hub: &Arc<Hub>, tool: ToolKind, settings: &DaemonSettings, a
         // A system-wide account that isn't the active one has no credentials of its own here: the process would
         // read the active account's (and Cursor's cleanup below would put this one's snapshot on the host)
         if host_active.is_some() && hub.accounts.active_account_id(tool).as_deref() != Some(res.id.as_str()) {
-            bail!("{} 是系统级单活账号，切换为当前账号后才能读取它的模型列表", res.label);
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "account.hostActiveModelsRequiresActivation",
+                format!(
+                    "{} is a host-active account; activate it first to read its model list",
+                    res.label
+                ),
+            )
+            .param("label", res.label.as_str()));
         }
         if tool == ToolKind::Cursor && res.auth_kind == AccountAuthKind::Oauth && !hub.has_running_host_session(ToolKind::Cursor) {
             hub.accounts.ensure_cursor_oauth_host_clean(&res.id)?;
@@ -1472,17 +1921,27 @@ pub async fn models(hub: &Arc<Hub>, tool: ToolKind, settings: &DaemonSettings, a
     };
     let epoch = hub.accounts.host_epoch(tool);
     if host_changed(epoch) {
-        bail!("{} 正在切换账号或登录，完成后再读取模型列表", tool.as_str());
+        bail!(AppError::busy(
+            "account.hostBusyDuringModels",
+            format!(
+                "{} is switching accounts or signing in; try reading models again once finished",
+                tool.as_str()
+            ),
+        )
+        .param("tool", tool.as_str()));
     }
     let penv = resolved.as_ref().map(ProbeEnv::from_resolved).unwrap_or_default();
     let models = run_with_env(tool, settings, &penv, false).await?.models;
     if host_changed(epoch) {
-        bail!("读取模型列表期间切换了当前账号，结果已丢弃，请重试");
+        bail!(AppError::busy(
+            "account.hostChangedDuringModels",
+            "Active account changed while loading the model list; result discarded, please retry",
+        ));
     }
     Ok(models)
 }
 
-/// Account quota: {tool, accountId?, accountLabel?, account:{email,plan}, windows:[{label,usedPercent,resetsAt,detail?}], note?, fetchedAt}
+/// Account quota: {tool, accountId?, accountLabel?, account:{email,plan}, windows:[{label,labelKey?,labelParams?,usedPercent,resetsAt,detail?,detailI18n?}], note?, noteDetail?, fetchedAt}
 pub async fn quota(
     hub: &Arc<Hub>,
     tool: ToolKind,
@@ -1491,11 +1950,14 @@ pub async fn quota(
     refresh: bool,
 ) -> Result<Value> {
     let resolved = if let Some(aid) = account_id {
-        Some(
-            hub.accounts
-                .resolve_exact(tool, aid)
-                .ok_or_else(|| anyhow!("账号 {aid} 不存在"))?,
-        )
+        Some(hub.accounts.resolve_exact(tool, aid).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.notFound",
+                format!("Account {aid} not found"),
+            )
+            .param("id", aid)
+        })?)
     } else {
         hub.accounts.resolve(tool, None)
     };
@@ -1518,7 +1980,10 @@ pub async fn quota(
     if tool == ToolKind::Cursor && penv.auth_kind == Some(AccountAuthKind::Oauth) {
         if let Some(aid) = &penv.account_id {
             if !hub.accounts.has_clean_cursor_oauth_snapshot(aid) {
-                bail!("当前 Cursor 授权账号保存的凭据实际为 API Key 而非网页授权登录，请在账号管理中点击「重新登录」完成授权");
+                bail!(AppError::unauthorized(
+                    "account.cursorCredentialsAreApiKey",
+                    "Saved credentials for this Cursor OAuth account are an API key instead of a web OAuth login; click Re-login in Account Manager to authorize",
+                ));
             }
             penv.cursor_fallback_auth = hub.accounts.load_cursor_oauth_auth_bytes(aid);
             if hub.accounts.active_account_id(ToolKind::Cursor).as_deref() == Some(aid.as_str())
@@ -1548,7 +2013,8 @@ pub async fn quota(
                 "account": { "email": res.identity.email, "plan": res.identity.plan },
                 "windows": [],
                 "needsActivationToProbe": true,
-                "note": "系统级单活账号：切换为当前账号后自动检查，或点击「检查全部账号额度」",
+                "note": "Host-active account: checked automatically after activating, or click Check All Account Quotas",
+                "noteDetail": ErrorDetail::new("quota.hostActiveInactiveNote"),
                 "fetchedAt": Value::Null,
             }));
         }
@@ -1570,8 +2036,18 @@ pub async fn quota(
             let p = match run_with_env(tool, &settings, &penv, true).await {
                 Ok(p) => p,
                 Err(e) => {
-                    if let Some(aid) = effective_id.as_deref().filter(|_| e.to_string() == CODEX_LOGIN_EXPIRED) {
-                        hub.accounts.set_runtime_state(tool, aid, AccountState::NeedsLogin, Some(CODEX_LOGIN_EXPIRED.into()));
+                    let is_codex_expired = err_detail(&e)
+                        .as_ref()
+                        .is_some_and(|d| d.key == CODEX_LOGIN_EXPIRED_KEY)
+                        || e.to_string() == CODEX_LOGIN_EXPIRED;
+                    if let Some(aid) = effective_id.as_deref().filter(|_| is_codex_expired) {
+                        hub.accounts.set_runtime_state_i18n(
+                            tool,
+                            aid,
+                            AccountState::NeedsLogin,
+                            Some(CODEX_LOGIN_EXPIRED.into()),
+                            Some(ErrorDetail::new(CODEX_LOGIN_EXPIRED_KEY)),
+                        );
                     }
                     return Err(e);
                 }
@@ -1579,9 +2055,13 @@ pub async fn quota(
             if !p.models.is_empty() {
                 hub.remember_models_for(tool, effective_id.as_deref(), &p.models);
             }
-            let raw_v = p
-                .quota
-                .ok_or_else(|| anyhow!("{} 没有返回额度信息", tool.as_str()))?;
+            let raw_v = p.quota.ok_or_else(|| {
+                AppError::i18n(
+                    "quota.toolNoQuotaReturned",
+                    format!("{} did not return quota information", tool.as_str()),
+                )
+                .param("tool", tool.as_str())
+            })?;
             let now = now_ms();
             let v = enrich_quota(raw_v, tool, &penv, now);
             store_quota_cache(hub.accounts.base_dir(), tool, effective_id.as_deref(), &v, now);
@@ -1599,6 +2079,29 @@ pub async fn quota(
             Ok(v)
         })
         .await
+}
+
+fn quota_account_entry(
+    acc: &crate::accounts::StoredAccount,
+    isolation: AccountIsolation,
+    active: bool,
+    quota: Option<Value>,
+    error: Option<String>,
+    error_detail: Option<ErrorDetail>,
+) -> Value {
+    let mut obj = json!({
+        "accountId": acc.id,
+        "label": acc.label,
+        "authKind": acc.auth_kind,
+        "isolation": isolation,
+        "active": active,
+        "quota": quota,
+        "error": error,
+    });
+    if let Some(d) = error_detail {
+        obj["errorDetail"] = serde_json::to_value(d).unwrap_or(Value::Null);
+    }
+    obj
 }
 
 /// Probe/collect quotas across all configured accounts (and native host defaults where unconfigured).
@@ -1634,19 +2137,23 @@ pub async fn quotas(
             } else {
                 None
             };
-            let (native_quota, error) = match native_res {
-                Some(Ok(q)) => (Some(q), None),
-                Some(Err(e)) => (None, Some(e.to_string())),
-                None => (None, None),
+            let (native_quota, error, error_detail) = match native_res {
+                Some(Ok(q)) => (Some(q), None, None),
+                Some(Err(e)) => (None, Some(e.to_string()), err_detail(&e)),
+                None => (None, None, None),
             };
-            out_tools.push(json!({
+            let mut tool_entry = json!({
                 "tool": tool.as_str(),
                 "oauthIsolation": cap.oauth_isolation,
                 "activeAccountId": Value::Null,
                 "accounts": [],
                 "nativeQuota": native_quota,
                 "error": error,
-            }));
+            });
+            if let Some(d) = error_detail {
+                tool_entry["errorDetail"] = serde_json::to_value(d).unwrap_or(Value::Null);
+            }
+            out_tools.push(tool_entry);
             continue;
         }
 
@@ -1681,19 +2188,15 @@ pub async fn quotas(
                             "account": { "email": acc.identity.email, "plan": acc.identity.plan },
                             "windows": [],
                             "needsActivationToProbe": true,
-                            "note": "系统级单活账号：切换为当前账号后自动检查，或点击「检查全部账号额度」",
+                            "note": "Host-active account: checked automatically after activating, or click Check All Account Quotas",
+                            "noteDetail": ErrorDetail::new("quota.hostActiveInactiveNote"),
                             "fetchedAt": Value::Null,
                         })
                     });
-                    results.insert(acc.id.clone(), json!({
-                        "accountId": acc.id,
-                        "label": acc.label,
-                        "authKind": acc.auth_kind,
-                        "isolation": iso,
-                        "active": false,
-                        "quota": q,
-                        "error": Value::Null,
-                    }));
+                    results.insert(
+                        acc.id.clone(),
+                        quota_account_entry(acc, iso, false, Some(q), None, None),
+                    );
                 } else {
                     inactive_host_ids.push(acc.clone());
                 }
@@ -1713,22 +2216,18 @@ pub async fn quotas(
 
         while let Some(joined) = isolated_tasks.join_next().await {
             if let Ok((acc, iso, is_active, res)) = joined {
-                let (q, err) = match res {
-                    Ok(q) => (Some(q), None),
+                let (q, err, err_det) = match res {
+                    Ok(q) => (Some(q), None, None),
                     Err(e) => (
                         cached_quota(tool, &acc.id, hub.accounts.base_dir()),
                         Some(e.to_string()),
+                        err_detail(&e),
                     ),
                 };
-                results.insert(acc.id.clone(), json!({
-                    "accountId": acc.id,
-                    "label": acc.label,
-                    "authKind": acc.auth_kind,
-                    "isolation": iso,
-                    "active": is_active,
-                    "quota": q,
-                    "error": err,
-                }));
+                results.insert(
+                    acc.id.clone(),
+                    quota_account_entry(&acc, iso, is_active, q, err, err_det),
+                );
             }
         }
 
@@ -1736,15 +2235,17 @@ pub async fn quotas(
         if !inactive_host_ids.is_empty() {
             if hub.has_running_host_session(tool) {
                 for acc in inactive_host_ids {
-                    results.insert(acc.id.clone(), json!({
-                        "accountId": acc.id,
-                        "label": acc.label,
-                        "authKind": acc.auth_kind,
-                        "isolation": AccountIsolation::HostActive,
-                        "active": false,
-                        "quota": cached_quota(tool, &acc.id, hub.accounts.base_dir()),
-                        "error": "当前有活跃会话正在运行，已跳过切换探测",
-                    }));
+                    results.insert(
+                        acc.id.clone(),
+                        quota_account_entry(
+                            &acc,
+                            AccountIsolation::HostActive,
+                            false,
+                            cached_quota(tool, &acc.id, hub.accounts.base_dir()),
+                            Some("Active session is running; skipped switch probe".to_string()),
+                            Some(ErrorDetail::new("quota.activeSessionSkippedProbe")),
+                        ),
+                    );
                 }
             } else {
                 let orig_active = active_id.clone();
@@ -1753,32 +2254,37 @@ pub async fn quotas(
                     if hub.accounts.activate(tool, &acc.id).is_ok() {
                         swapped = true;
                         let res = quota(hub, tool, &settings, Some(&acc.id), true).await;
-                        let (q, err) = match res {
-                            Ok(q) => (Some(q), None),
+                        let (q, err, err_det) = match res {
+                            Ok(q) => (Some(q), None, None),
                             Err(e) => (
                                 cached_quota(tool, &acc.id, hub.accounts.base_dir()),
                                 Some(e.to_string()),
+                                err_detail(&e),
                             ),
                         };
-                        results.insert(acc.id.clone(), json!({
-                            "accountId": acc.id,
-                            "label": acc.label,
-                            "authKind": acc.auth_kind,
-                            "isolation": AccountIsolation::HostActive,
-                            "active": false,
-                            "quota": q,
-                            "error": err,
-                        }));
+                        results.insert(
+                            acc.id.clone(),
+                            quota_account_entry(
+                                &acc,
+                                AccountIsolation::HostActive,
+                                false,
+                                q,
+                                err,
+                                err_det,
+                            ),
+                        );
                     } else {
-                        results.insert(acc.id.clone(), json!({
-                            "accountId": acc.id,
-                            "label": acc.label,
-                            "authKind": acc.auth_kind,
-                            "isolation": AccountIsolation::HostActive,
-                            "active": false,
-                            "quota": cached_quota(tool, &acc.id, hub.accounts.base_dir()),
-                            "error": "无法切换该账号凭据以探测额度",
-                        }));
+                        results.insert(
+                            acc.id.clone(),
+                            quota_account_entry(
+                                &acc,
+                                AccountIsolation::HostActive,
+                                false,
+                                cached_quota(tool, &acc.id, hub.accounts.base_dir()),
+                                Some("Failed to switch account credentials to probe quota".to_string()),
+                                Some(ErrorDetail::new("quota.switchFailedToProbe")),
+                            ),
+                        );
                     }
                 }
                 if swapped {
@@ -1821,13 +2327,16 @@ mod tests {
                 {"id":"3p-weekly","window":"weekly","remaining_fraction":1,"reset_time":"1970-01-01T00:00:00Z"},
                 {"id":"3p-5h","window":"5h","remaining_fraction":0,"reset_time":"2026-11-13T03:16:47Z"}]}]});
         let q = antigravity_quota(&usage);
-        assert_eq!(q["windows"][0]["label"], "Gemini 每周");
+        assert_eq!(q["windows"][0]["label"], "Gemini Weekly");
+        assert_eq!(q["windows"][0]["labelKey"], "quota.groupWeekly");
+        assert_eq!(q["windows"][0]["labelParams"]["group"], "Gemini");
         assert_eq!(q["windows"][0]["usedPercent"], 1.0);
-        assert_eq!(q["windows"][1]["label"], "Gemini 5 小时");
-        assert_eq!(q["windows"][2]["label"], "Claude / GPT 每周");
+        assert_eq!(q["windows"][1]["label"], "Gemini 5-hour");
+        assert_eq!(q["windows"][1]["labelKey"], "quota.groupFiveHour");
+        assert_eq!(q["windows"][2]["label"], "Claude / GPT Weekly");
         assert_eq!(q["windows"][2]["usedPercent"], 0.0);
         assert!(q["windows"][2]["resetsAt"].is_null());
-        assert_eq!(q["windows"][3]["label"], "Claude / GPT 5 小时");
+        assert_eq!(q["windows"][3]["label"], "Claude / GPT 5-hour");
         assert_eq!(q["windows"][3]["usedPercent"], 100.0);
         assert_eq!(q["windows"][3]["resetsAt"], "2026-11-13T03:16:47Z");
         assert!(q["note"].is_null());
@@ -1983,7 +2492,8 @@ mod tests {
         assert_eq!(q["windows"][0]["usedPercent"], 3.228);
         assert_eq!(q["windows"][0]["resetsAt"], 1794881855000i64);
         // Team account with a personal limit of 0: pay-as-you-go not enabled
-        assert_eq!(q["windows"][3]["detail"], "未开启");
+        assert_eq!(q["windows"][3]["detail"], "Disabled");
+        assert_eq!(q["windows"][3]["detailI18n"]["key"], "quota.disabled");
         let q = cursor_quota(&json!({"spendLimitUsage":{"individualUsed":1234}}), &plan, &json!({"hardLimit":50}));
         assert_eq!(q["windows"][0]["detail"], "$12.34 / $50.00");
     }
@@ -1998,7 +2508,8 @@ mod tests {
                 "seven_day_opus":null}}),
         );
         assert_eq!(c["windows"].as_array().unwrap().len(), 2);
-        assert_eq!(c["windows"][0]["label"], "5 小时");
+        assert_eq!(c["windows"][0]["label"], "5-hour");
+        assert_eq!(c["windows"][0]["labelKey"], "quota.fiveHour");
         assert!(c["note"].is_null());
 
         let x = codex_quota(
@@ -2006,7 +2517,8 @@ mod tests {
             &json!({"primary":{"usedPercent":0,"windowDurationMins":300,"resetsAt":1793177589},
                     "secondary":{"usedPercent":63,"windowDurationMins":10080,"resetsAt":1793604850}}),
         );
-        assert_eq!(x["windows"][1]["label"], "每周");
+        assert_eq!(x["windows"][1]["label"], "Weekly");
+        assert_eq!(x["windows"][1]["labelKey"], "quota.weekly");
         assert_eq!(x["windows"][1]["resetsAt"], 1793604850000i64);
 
         let k = kiro_quota(&json!({"success":true,"data":{"planName":"KIRO PRO","billingCycleReset":"2026-11-01",
@@ -2020,26 +2532,28 @@ mod tests {
                 "addOnQuota":{"total":3100,"used":2200,"percentage":71},
                 "dedicatedResourcePackages":[{"name":"act","total":1024,"used":415,"percentage":41,
                     "expiresAt":1793462339000i64,"available":true,
-                    "displayLabels":[{"dimension":"title","valueI18n":{"zh-CN":"SOTA 专属积分"}}]}]}}),
+                    "displayLabels":[{"dimension":"title","valueI18n":{"en-US":"SOTA Dedicated Credits"}}]}]}}),
         );
         assert_eq!(q["account"]["plan"], "Pro");
         assert_eq!(q["windows"].as_array().unwrap().len(), 3);
-        assert_eq!(q["windows"][0]["label"], "套餐积分");
+        assert_eq!(q["windows"][0]["label"], "Plan Credits");
+        assert_eq!(q["windows"][0]["labelKey"], "quota.planCredits");
         assert_eq!(q["windows"][0]["detail"], "1096 / 2000");
-        assert_eq!(q["windows"][1]["label"], "增购积分");
-        assert_eq!(q["windows"][2]["label"], "SOTA 专属积分");
+        assert_eq!(q["windows"][1]["label"], "Add-on Credits");
+        assert_eq!(q["windows"][1]["labelKey"], "quota.addOnCredits");
+        assert_eq!(q["windows"][2]["label"], "SOTA Dedicated Credits");
 
         let cb = codebuddy_quota(
-            &json!({"userNickname":"李迪"}),
-            &json!({"data":{"SubscriptionPackageName":"体验版","CreditGroups":[
-                {"Name":"套餐基础积分","CycleTotalCapacity":"500","CycleUsedCapacity":"500"},
-                {"Name":"购买积分","CycleTotalCapacity":"0","CycleUsedCapacity":"0"},
-                {"Name":"平台奖励积分","CycleTotalCapacity":"4800","CycleUsedCapacity":"2561.73"}
+            &json!({"userNickname":"Alice"}),
+            &json!({"data":{"SubscriptionPackageName":"Trial","CreditGroups":[
+                {"Name":"Plan Base Credits","CycleTotalCapacity":"500","CycleUsedCapacity":"500"},
+                {"Name":"Purchased Credits","CycleTotalCapacity":"0","CycleUsedCapacity":"0"},
+                {"Name":"Platform Bonus Credits","CycleTotalCapacity":"4800","CycleUsedCapacity":"2561.73"}
             ]}}),
             &Value::Null,
         );
-        assert_eq!(cb["account"]["email"], "李迪");
-        assert_eq!(cb["account"]["plan"], "体验版");
+        assert_eq!(cb["account"]["email"], "Alice");
+        assert_eq!(cb["account"]["plan"], "Trial");
         assert_eq!(cb["windows"].as_array().unwrap().len(), 2);
         assert_eq!(cb["windows"][0]["detail"], "500 / 500");
         assert_eq!(cb["windows"][1]["detail"], "2561.73 / 4800");
@@ -2096,7 +2610,11 @@ pub fn test_api_key(tool: ToolKind, cfg: &ApiKeyConfig) -> Result<usize> {
     let key = cfg.api_key.trim();
     let token = cfg.auth_token.trim();
     if key.is_empty() && token.is_empty() {
-        bail!("没有填写 API Key");
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.apiKeyRequired",
+            "API key is required",
+        ));
     }
     let base = cfg.base_url.trim().trim_end_matches('/');
     let with_v1 = |default: &str| {
@@ -2116,18 +2634,48 @@ pub fn test_api_key(tool: ToolKind, cfg: &ApiKeyConfig) -> Result<usize> {
             let b = if base.is_empty() { "https://generativelanguage.googleapis.com" } else { base };
             ureq::get(&format!("{b}/v1beta/models")).header("x-goog-api-key", key)
         }
-        _ => bail!("{} 不支持测试连接", tool.as_str()),
+        _ => bail!(AppError::unsupported(
+            "account.testConnectionUnsupported",
+            format!("Connection testing is not supported for {}", tool.as_str()),
+        )
+        .param("tool", tool.as_str())),
     };
     let resp = req.config().timeout_global(Some(Duration::from_secs(15))).build().call();
     let mut resp = match resp {
         Ok(r) => r,
-        Err(ureq::Error::StatusCode(401 | 403)) => bail!("Key 无效或没有权限（HTTP 401/403）"),
-        Err(ureq::Error::StatusCode(404)) => bail!("接口地址不对：没有找到模型列表（HTTP 404）"),
-        Err(ureq::Error::StatusCode(code)) => bail!("接口返回 HTTP {code}"),
-        Err(e) => bail!("连接失败：{e}"),
+        Err(ureq::Error::StatusCode(401 | 403)) => bail!(AppError::unauthorized(
+            "account.apiKeyInvalidOrForbidden",
+            "Invalid API key or insufficient permissions (HTTP 401/403)",
+        )),
+        Err(ureq::Error::StatusCode(404)) => bail!(AppError::coded(
+            error_codes::NOT_FOUND,
+            "account.apiEndpointNotFound",
+            "Invalid endpoint URL: models endpoint not found (HTTP 404)",
+        )),
+        Err(ureq::Error::StatusCode(code)) => bail!(AppError::i18n(
+            "account.apiHttpError",
+            format!("Endpoint returned HTTP {code}"),
+        )
+        .param("status", code)),
+        Err(e) => bail!(AppError::i18n(
+            "account.apiConnectionFailed",
+            format!("Connection failed: {e}"),
+        )
+        .param("cause", e.to_string())),
     };
     let body = resp.body_mut().read_to_string().unwrap_or_default();
-    let v: Value = serde_json::from_str(&body).map_err(|_| anyhow!("接口返回的不是模型列表"))?;
+    let v: Value = serde_json::from_str(&body).map_err(|_| {
+        AppError::i18n(
+            "account.apiInvalidModelsResponse",
+            "Endpoint did not return a valid model list",
+        )
+    })?;
     let n = v["data"].as_array().or_else(|| v["models"].as_array()).map(|a| a.len());
-    n.ok_or_else(|| anyhow!("接口返回的不是模型列表"))
+    n.ok_or_else(|| {
+        AppError::i18n(
+            "account.apiInvalidModelsResponse",
+            "Endpoint did not return a valid model list",
+        )
+        .into()
+    })
 }

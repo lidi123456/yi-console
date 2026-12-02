@@ -1,10 +1,11 @@
 //! Remote deployment of yi-agentd: detect platform → upload the matching binary over SFTP → optionally register an autostart service.
 
 use crate::ssh::SshSession;
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use yi_proto::AppError;
 
 const DETECT_TIMEOUT: Duration = Duration::from_secs(20);
 const SFTP_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,13 +39,20 @@ fn classify_win_rollback(stdout: &str) -> WinRollback {
 }
 
 async fn sftp_timeout<T, E: std::fmt::Display>(
-    op: &'static str,
+    timeout_key: &'static str,
+    timeout_msg: &'static str,
+    fail_key: &'static str,
+    fail_prefix: &'static str,
     fut: impl std::future::Future<Output = std::result::Result<T, E>>,
 ) -> Result<T> {
     tokio::time::timeout(SFTP_OP_TIMEOUT, fut)
         .await
-        .map_err(|_| anyhow!("{op}超时"))?
-        .map_err(|e| anyhow!("{op}失败: {e}"))
+        .map_err(|_| AppError::timeout(timeout_key, timeout_msg))?
+        .map_err(|e| {
+            AppError::i18n(fail_key, format!("{fail_prefix}: {e}"))
+                .param("cause", e.to_string())
+                .into()
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +132,12 @@ pub async fn detect(s: &SshSession) -> Result<Platform> {
             yi_agentd_present: out.stdout.contains("YI_AGENTD_OK"),
         });
     }
-    bail!("无法识别远程系统（uname 输出：{first}）")
+    Err(AppError::unsupported(
+        "deploy.unknownRemoteOs",
+        format!("Unable to recognize remote OS (uname output: {first})"),
+    )
+    .param("output", first)
+    .into())
 }
 
 /// yi-agentd binaries shipped with the client: <dir>/yi-agentd-<os>-<arch>[.exe]
@@ -155,30 +168,78 @@ pub async fn stage_upload(
     for d in [".yi-console", ".yi-console/bin"] {
         let exists = tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.try_exists(d))
             .await
-            .map_err(|_| anyhow!("检查目录 {d} 超时"))?
+            .map_err(|_| {
+                AppError::timeout(
+                    "deploy.checkDirTimeout",
+                    format!("Timed out checking remote directory {d}"),
+                )
+                .param("dir", d)
+            })?
             .unwrap_or(false);
         if !exists {
-            sftp_timeout("创建远程目录", sftp.create_dir(d)).await?;
+            sftp_timeout(
+                "deploy.createRemoteDirTimeout",
+                "Timed out creating remote directory",
+                "deploy.createRemoteDirFailed",
+                "Failed to create remote directory",
+                sftp.create_dir(d),
+            )
+            .await?;
         }
     }
     let target = p.rel_path().to_string();
     let tmp = format!("{target}.new");
     {
-        let mut f = sftp_timeout("上传", sftp.create(&tmp)).await?;
+        let mut f = sftp_timeout(
+            "deploy.uploadCreateTimeout",
+            "Timed out starting upload",
+            "deploy.uploadCreateFailed",
+            "Failed to start upload",
+            sftp.create(&tmp),
+        )
+        .await?;
         let total = data.len() as u64;
         let mut sent = 0u64;
         for chunk in data.chunks(SFTP_WRITE_CHUNK_SIZE) {
-            sftp_timeout("上传数据", f.write_all(chunk)).await?;
+            sftp_timeout(
+                "deploy.uploadWriteTimeout",
+                "Timed out uploading data",
+                "deploy.uploadWriteFailed",
+                "Failed to upload data",
+                f.write_all(chunk),
+            )
+            .await?;
             sent += chunk.len() as u64;
             progress(sent, total);
         }
-        sftp_timeout("刷新上传文件", f.flush()).await?;
-        sftp_timeout("关闭上传文件", f.shutdown()).await?;
+        sftp_timeout(
+            "deploy.uploadFlushTimeout",
+            "Timed out flushing uploaded file",
+            "deploy.uploadFlushFailed",
+            "Failed to flush uploaded file",
+            f.flush(),
+        )
+        .await?;
+        sftp_timeout(
+            "deploy.uploadCloseTimeout",
+            "Timed out closing uploaded file",
+            "deploy.uploadCloseFailed",
+            "Failed to close uploaded file",
+            f.shutdown(),
+        )
+        .await?;
     }
     if !p.is_windows() {
         let mut attrs = russh_sftp::protocol::FileAttributes::empty();
         attrs.permissions = Some(0o755);
-        sftp_timeout("设置文件权限", sftp.set_metadata(&tmp, attrs)).await?;
+        sftp_timeout(
+            "deploy.chmodTimeout",
+            "Timed out setting file permissions",
+            "deploy.chmodFailed",
+            "Failed to set file permissions",
+            sftp.set_metadata(&tmp, attrs),
+        )
+        .await?;
         let _ = tokio::time::timeout(Duration::from_secs(5), sftp.close()).await;
     }
     Ok(StagedUpload {
@@ -194,7 +255,13 @@ pub async fn commit_upload(s: &SshSession, mut staged: StagedUpload) -> Result<(
     if !staged.platform.is_windows() {
         let out = s.exec_timeout(UNIX_ATOMIC_REPLACE_CMD, DETECT_TIMEOUT).await?;
         if out.code != Some(0) {
-            bail!("替换目标文件失败: {}{}", out.stdout, out.stderr);
+            let detail = format!("{}{}", out.stdout, out.stderr);
+            return Err(AppError::i18n(
+                "deploy.replaceTargetFailed",
+                format!("Failed to replace target binary: {detail}"),
+            )
+            .param("cause", detail)
+            .into());
         }
         return Ok(());
     }
@@ -207,16 +274,31 @@ pub async fn commit_upload(s: &SshSession, mut staged: StagedUpload) -> Result<(
     let old = format!("{target}.old");
     let target_exists = tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.try_exists(target))
         .await
-        .map_err(|_| anyhow!("检查目标文件超时"))?
+        .map_err(|_| AppError::timeout("deploy.checkTargetTimeout", "Timed out checking target binary"))?
         .unwrap_or(false);
     let mut moved_old = false;
     if target_exists {
         // Windows can't overwrite a running exe, but can rename it
         let _ = tokio::time::timeout(SFTP_OP_TIMEOUT, sftp.remove_file(&old)).await;
-        sftp_timeout("备份旧文件", sftp.rename(target, &old)).await?;
+        sftp_timeout(
+            "deploy.backupOldTimeout",
+            "Timed out backing up previous binary",
+            "deploy.backupOldFailed",
+            "Failed to back up previous binary",
+            sftp.rename(target, &old),
+        )
+        .await?;
         moved_old = true;
     }
-    if let Err(err) = sftp_timeout("替换目标文件", sftp.rename(tmp, target)).await {
+    if let Err(err) = sftp_timeout(
+        "deploy.replaceTargetTimeout",
+        "Timed out replacing target binary",
+        "deploy.replaceTargetFailed",
+        "Failed to replace target binary",
+        sftp.rename(tmp, target),
+    )
+    .await
+    {
         if moved_old {
             if let Ok(Ok(true)) = tokio::time::timeout(Duration::from_secs(10), sftp.try_exists(target)).await {
                 let _ = tokio::time::timeout(Duration::from_secs(5), sftp.close()).await;
@@ -237,7 +319,14 @@ pub async fn commit_upload(s: &SshSession, mut staged: StagedUpload) -> Result<(
                     WinRollback::Failed => {}
                 }
             }
-            return Err(anyhow!("{err:#}；恢复旧版 yi-agentd.exe 失败，请检查远端目录"));
+            let err_detail = crate::error_detail(&err);
+            let err_msg = format!("{err:#}");
+            return Err(AppError::i18n(
+                "deploy.rollbackFailed",
+                format!("{err_msg}; failed to restore previous yi-agentd.exe, please check the remote directory"),
+            )
+            .param_cause("cause", err_detail, err_msg)
+            .into());
         }
         let _ = tokio::time::timeout(Duration::from_secs(5), sftp.close()).await;
         return Err(err);
@@ -255,7 +344,13 @@ pub async fn upload(s: &SshSession, p: &Platform, local: &Path, progress: impl F
 pub async fn install_service(s: &SshSession, p: &Platform) -> Result<String> {
     let out = s.exec(&p.command("install")).await?;
     if out.code != Some(0) {
-        bail!("注册服务失败: {}{}", out.stdout, out.stderr);
+        let detail = format!("{}{}", out.stdout, out.stderr);
+        return Err(AppError::i18n(
+            "deploy.installServiceFailed",
+            format!("Failed to register startup service: {detail}"),
+        )
+        .param("cause", detail)
+        .into());
     }
     Ok(out.stdout.trim().to_string())
 }

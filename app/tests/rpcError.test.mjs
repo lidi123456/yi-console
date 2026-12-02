@@ -4,11 +4,14 @@ import {
   isAlreadyExists,
   isBranchNotMerged,
   isConflict,
+  isDisconnectedOrTimeout,
   isUnknownMethod,
   makeRpcError,
   RPC_ERR,
   RpcCallError,
   rpcErrorCode,
+  rpcErrorDetail,
+  rpcErrorKey,
   rpcErrorMessage,
 } from '../src/rpcError.ts';
 
@@ -31,27 +34,52 @@ describe('rpcError', () => {
     assert.equal(isBranchNotMerged(unmerged), true);
     assert.equal(rpcErrorCode(unmerged), RPC_ERR.BRANCH_NOT_MERGED);
     assert.equal(rpcErrorMessage(unmerged), 'localized warning');
+
+    const timedOut = makeRpcError({ message: 'custom', code: RPC_ERR.TIMEOUT });
+    assert.equal(isDisconnectedOrTimeout(timedOut), true);
+    const closed = makeRpcError({ message: 'custom', code: RPC_ERR.DISCONNECTED });
+    assert.equal(isDisconnectedOrTimeout(closed), true);
+  });
+
+  test('extracts structured ErrorDetail payloads from RPC and Hub errors', () => {
+    const err = makeRpcError({
+      message: 'Session not found: s1',
+      code: RPC_ERR.NOT_FOUND,
+      data: { key: 'session.notFound', params: { id: 's1' } },
+    });
+    assert.deepEqual(rpcErrorDetail(err), { key: 'session.notFound', params: { id: 's1' } });
+    assert.equal(rpcErrorKey(err), 'session.notFound');
+
+    const fromDetail = makeRpcError({
+      error: 'Host disconnected',
+      errorDetail: { key: 'host.notConnected' },
+    });
+    assert.deepEqual(rpcErrorDetail(fromDetail), { key: 'host.notConnected' });
+    assert.equal(isDisconnectedOrTimeout(fromDetail), true);
   });
 
   test('does not misclassify specific unrelated error codes based on accidental text', () => {
-    const notFound = new RpcCallError('路径中包含 未知方法 和 已经存在 和 被修改过', RPC_ERR.NOT_FOUND);
+    const notFound = new RpcCallError('path contains unknown method, already exists, and conflict', RPC_ERR.NOT_FOUND);
     assert.equal(isUnknownMethod(notFound), false);
     assert.equal(isConflict(notFound), false);
     assert.equal(isAlreadyExists(notFound), false);
     assert.equal(isBranchNotMerged(notFound), false);
   });
 
-  test('falls back to legacy message patterns only for -32000 or uncoded errors', () => {
-    const legacyUnknown = new RpcCallError('未知方法: review.scope', RPC_ERR.INTERNAL);
-    assert.equal(isUnknownMethod(legacyUnknown), true);
+  test('falls back to English message patterns only for -32000 or uncoded errors', () => {
+    const unknown = new RpcCallError('Unknown method: review.scope', RPC_ERR.INTERNAL);
+    assert.equal(isUnknownMethod(unknown), true);
 
-    const legacyConflict = new Error('文件在打开后被修改过，请重新加载再改');
-    assert.equal(isConflict(legacyConflict), true);
+    const conflict = new Error('File was modified on disk after it was opened; reload before saving');
+    assert.equal(isConflict(conflict), true);
 
-    const legacyExists = new RpcCallError('已经存在同名文件', RPC_ERR.INTERNAL);
-    assert.equal(isAlreadyExists(legacyExists), true);
+    const exists = new RpcCallError('File already exists', RPC_ERR.INTERNAL);
+    assert.equal(isAlreadyExists(exists), true);
 
-    const legacyUnmerged = new Error("error: the branch 'feat' is not fully merged.");
-    assert.equal(isBranchNotMerged(legacyUnmerged), true);
+    const unmerged = new Error("error: the branch 'feat' is not fully merged.");
+    assert.equal(isBranchNotMerged(unmerged), true);
+
+    const disconnected = new Error('Connection closed');
+    assert.equal(isDisconnectedOrTimeout(disconnected), true);
   });
 });

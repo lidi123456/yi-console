@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import { TOOL_LABEL, type ToolKind } from '../types';
 
 // Inline SVG icons (line style, using currentColor)
 
@@ -149,25 +150,8 @@ const CODEBUDDY = 'M18.777 1.647c.28-.02.536.114.972.51 1.018.926 2.437 2.828 3.
 const ANTIGRAVITY =
   'M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z';
 
-const TOOL_NAMES: Record<string, string> = {
-  claude: 'Claude Code',
-  codex: 'Codex',
-  cursor: 'Cursor',
-  kiro: 'Kiro',
-  qoder: 'Qoder',
-  codebuddy: 'CodeBuddy',
-  antigravity: 'Antigravity',
-  shell: '终端',
-  files: '文件',
-  browser: 'Web 浏览器',
-};
-
 function toolTitle(tool: string) {
-  const en = typeof document !== 'undefined' && document.documentElement.lang === 'en';
-  if (tool === 'shell' && en) return 'Terminal';
-  if (tool === 'files' && en) return 'Files';
-  if (tool === 'browser' && en) return 'Web Browser';
-  return TOOL_NAMES[tool] ?? tool;
+  return (TOOL_LABEL as Record<string, string>)[tool as ToolKind] ?? tool;
 }
 
 function toolLogo(tool: string, gid: string) {

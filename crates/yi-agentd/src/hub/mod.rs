@@ -102,14 +102,26 @@ pub fn attach_append(sid: &str, path: &str, data: &str) -> Result<serde_json::Va
     use std::io::Write;
     let p = PathBuf::from(path);
     if p.parent() != Some(uploads_dir(sid).join("files").as_path()) {
-        bail!("只能续传到这个会话的上传目录");
+        return Err(AppError::forbidden(
+            "session.attachWrongDir",
+            "Can only append to this session's upload directory",
+        )
+        .into());
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data.as_bytes())
-        .map_err(|_| anyhow!("文件数据无效"))?;
-    let len = std::fs::metadata(&p).map_err(|_| anyhow!("上传的文件不存在（可能已取消）"))?.len();
+        .map_err(|_| AppError::coded(error_codes::INVALID_PARAMS, "session.invalidFileData", "Invalid file data"))?;
+    let len = std::fs::metadata(&p)
+        .map_err(|_| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "session.uploadFileMissing",
+                "Uploaded file not found (it may have been cancelled)",
+            )
+        })?
+        .len();
     if len + bytes.len() as u64 > crate::fsapi::MAX_RAW {
-        bail!("文件超过 50MB，太大了");
+        return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.fileTooLarge50MB", "File exceeds 50MB limit").into());
     }
     std::fs::OpenOptions::new().append(true).open(&p)?.write_all(&bytes)?;
     Ok(json!({ "path": path, "size": len + bytes.len() as u64 }))
@@ -385,16 +397,20 @@ enum ResetKind {
     ModeSwitch,
 }
 
+pub(super) fn error_detail_of(e: &anyhow::Error) -> Option<ErrorDetail> {
+    e.chain().find_map(|c| c.downcast_ref::<AppError>()).and_then(|a| a.detail.clone())
+}
+
 impl SessionRt {
-    fn busy_transition_error(&self) -> Option<&'static str> {
+    fn busy_transition_error(&self) -> Option<AppError> {
         if self.deleted.load(Ordering::Acquire) {
-            Some("会话已删除")
+            Some(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted"))
         } else if self.clearing.load(Ordering::Acquire) {
-            Some("会话正在清空，请稍候再操作")
+            Some(AppError::busy("session.clearing", "Session is clearing, please wait"))
         } else if self.transitioning.load(Ordering::Acquire) {
-            Some("会话正在切换模式，请稍候再操作")
+            Some(AppError::busy("session.switchingMode", "Session is switching mode, please wait"))
         } else if self.worktree_busy.load(Ordering::Acquire) {
-            Some("会话正在切入 Worktree，请稍候再发送")
+            Some(AppError::busy("session.enteringWorktree", "Session is moving to a worktree, please wait"))
         } else {
             None
         }
@@ -842,7 +858,15 @@ impl Hub {
             .unwrap()
             .get(id)
             .cloned()
-            .ok_or_else(|| anyhow!("会话不存在: {id}"))
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "session.notFound",
+                    format!("Session not found: {id}"),
+                )
+                .param("id", id)
+                .into()
+            })
     }
 
     pub fn list(&self) -> Vec<SessionInfo> {
@@ -896,13 +920,20 @@ impl Hub {
         let info = rt.info.lock().unwrap().clone();
         let is_browser_session = info.tool == ToolKind::Browser;
         if !is_browser_session && (info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool)) {
-            bail!("浏览器仅支持 AI 工具的聊天模式");
+            return Err(AppError::unsupported("browser.chatModeOnly", "AI Browser is only supported in AI chat mode").into());
         }
         let settings = self.settings.read().unwrap().clone();
         if is_browser_session {
-            let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+            let meta = info
+                .browser
+                .as_ref()
+                .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
             if meta.engine != BrowserEngine::Cdp && !matches!(action, "stop" | "disable") {
-                bail!("当前浏览器会话处于原生 WebView 模式，请先切换到主机 Chrome (CDP) 模式");
+                return Err(AppError::unsupported(
+                    "browser.requiresCdpMode",
+                    "Browser session is in native WebView mode; switch to Host Chrome (CDP) mode first",
+                )
+                .into());
             }
             if matches!(action, "start" | "size" | "zoom" | "open" | "back" | "forward" | "reload" | "tab" | "new" | "close" | "select" | "headed" | "headless") {
                 self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
@@ -939,12 +970,21 @@ impl Hub {
             match action {
                 "stop" | "disable" => self.browsers.close_container_slot(sid).await,
                 "pause" | "resume" => self.browsers.change(sid, action)?,
-                _ => bail!("未知的浏览器控制命令"),
+                _ => {
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "browser.unknownCommand",
+                        "Unknown browser control command",
+                    )
+                    .into());
+                }
             }
             return Ok(self.browser_status(Some(sid)));
         }
         if action == "enable" {
-            if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission { bail!("请先停止当前回复，再开启浏览器"); }
+            if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission {
+                return Err(AppError::busy("browser.stopReplyFirst", "Stop the current reply before enabling AI Browser").into());
+            }
             self.browsers.configure(sid, &settings)?;
         } else {
             self.browsers.change(sid, action)?;
@@ -966,7 +1006,7 @@ impl Hub {
         let rt = self.get(sid)?;
         let info = rt.info.lock().unwrap().clone();
         if info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool) {
-            bail!("操作电脑仅支持 AI 工具的聊天模式");
+            return Err(AppError::unsupported("computerUse.chatModeOnly", "Computer Use is only supported in AI chat mode").into());
         }
         if action == "capture" {
             self.desktop.capture(self, sid).await?;
@@ -978,8 +1018,10 @@ impl Hub {
             return Ok(self.desktop.status_checked(Some(sid)).await);
         }
         if action == "enable" {
-            if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission { bail!("请先停止当前回复，再开启操作电脑"); }
-            // The whole desktop, as in OpenBot: the model picks windows itself
+            if info.status == SessionStatus::Running || info.status == SessionStatus::WaitingPermission {
+                return Err(AppError::busy("computerUse.stopReplyFirst", "Stop the current reply before enabling Computer Use").into());
+            }
+            // Scope covers the whole desktop so the model picks windows itself
             self.desktop.configure(sid)?;
         } else { self.desktop.change(sid, action)?; self.desktop.close_if_idle().await; }
         self.persist_info(&rt, |info| {
@@ -1028,7 +1070,7 @@ impl Hub {
         let rt = self.get(id)?;
         let _persist = rt.persist_lock.lock().unwrap();
         if rt.deleted.load(Ordering::Acquire) {
-            bail!("会话已删除");
+            return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
         }
         let (info, relaunch) = {
             let mut info = rt.info.lock().unwrap();
@@ -1047,7 +1089,7 @@ impl Hub {
         crate::clientmcp::validate(&list, &self.settings.read().unwrap())?;
         self.update_launch(id, |info| {
             if !list.is_empty() && (info.mode != SessionMode::Structured || !crate::mcp::supported(info.tool)) {
-                bail!("客户端 MCP 只能用于 AI 工具的聊天模式");
+                return Err(AppError::unsupported("clientMcp.chatModeOnly", "Client MCP can only be used in AI chat mode").into());
             }
             let changed = info.client_mcp != list;
             info.client_mcp = list;
@@ -1138,7 +1180,14 @@ impl Hub {
     }
 
     pub fn create(self: &Arc<Self>, p: CreateParams) -> Result<SessionInfo> {
-        let tool = ToolKind::parse(&p.tool).ok_or_else(|| anyhow!("未知工具: {}", p.tool))?;
+        let tool = ToolKind::parse(&p.tool).ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.unknownTool",
+                format!("Unknown tool: {}", p.tool),
+            )
+            .param("tool", p.tool.clone())
+        })?;
         let mode = if tool == ToolKind::Shell {
             SessionMode::Terminal
         } else if !tool.has_process() {
@@ -1152,19 +1201,25 @@ impl Hub {
             crate::paths::expand(&p.cwd)
         };
         if !cwd.is_dir() {
-            bail!("目录不存在: {}", cwd.display());
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "fs.dirNotFound",
+                format!("Directory not found: {}", cwd.display()),
+            )
+            .param("path", cwd.display().to_string())
+            .into());
         }
         if !p.client_mcp.is_empty() {
             if mode != SessionMode::Structured || !crate::mcp::supported(tool) {
-                bail!("客户端 MCP 只能用于 AI 工具的聊天模式");
+                return Err(AppError::unsupported("clientMcp.chatModeOnly", "Client MCP can only be used in AI chat mode").into());
             }
             crate::clientmcp::validate(&p.client_mcp, &self.settings.read().unwrap())?;
         }
         if p.computer_use && (mode != SessionMode::Structured || !crate::mcp::supported(tool)) {
-            bail!("操作电脑仅支持 AI 工具的聊天模式");
+            return Err(AppError::unsupported("computerUse.chatModeOnly", "Computer Use is only supported in AI chat mode").into());
         }
         if p.browser_use && (mode != SessionMode::Structured || !crate::mcp::supported(tool)) {
-            bail!("浏览器仅支持 AI 工具的聊天模式");
+            return Err(AppError::unsupported("browser.chatModeOnly", "AI Browser is only supported in AI chat mode").into());
         }
         let is_top_resume = !p.side_chat
             && p.review.is_none()
@@ -1192,7 +1247,14 @@ impl Hub {
                     let acc = self
                         .accounts
                         .resolve_exact(tool, req_id)
-                        .ok_or_else(|| anyhow!("所选账号不存在: {req_id}"))?;
+                        .ok_or_else(|| {
+                            AppError::coded(
+                                error_codes::NOT_FOUND,
+                                "account.selectedNotFound",
+                                format!("Selected account not found: {req_id}"),
+                            )
+                            .param("id", req_id)
+                        })?;
                     if acc.isolation == AccountIsolation::HostActive {
                         let outcome = self.accounts.activate(tool, &acc.id)?;
                         if outcome.host_switched {
@@ -1220,29 +1282,42 @@ impl Hub {
                 let src_path = crate::history::find_tool_file_in(tool, rid, None);
                 self.accounts
                     .copy_session_history_from_path(tool, src_path.as_deref(), aid, rid)
-                    .map_err(|e| anyhow!("复制工具 {} 会话到所选账号失败: {e:#}", tool.as_str()))?;
+                    .map_err(|e| {
+                        AppError::i18n(
+                            "account.copySessionFailed",
+                            format!("Failed to copy {} session to selected account: {e:#}", tool.as_str()),
+                        )
+                        .param("tool", tool.as_str())
+                        .param_cause("cause", error_detail_of(&e), format!("{e:#}"))
+                    })?;
             }
         }
         let side_chat = p.side_chat || (p.review.is_some() && p.parent_id.as_deref().is_some_and(|s| !s.trim().is_empty()));
         let mut side_parent: Option<SessionInfo> = None;
         if side_chat {
             if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell {
-                bail!("旁路对话仅支持 AI 工具的聊天模式");
+                return Err(AppError::unsupported("session.sideChatAiOnly", "Side chat is only supported in AI chat mode").into());
             }
             let pid = p
                 .parent_id
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| anyhow!("旁路对话缺少所属主会话"))?;
-            let parent = self.info(pid).map_err(|_| anyhow!("所属主会话不存在"))?;
+                .ok_or_else(|| AppError::coded(error_codes::INVALID_PARAMS, "session.sideChatMissingParent", "Side chat requires a parent session"))?;
+            let parent = self
+                .info(pid)
+                .map_err(|_| AppError::coded(error_codes::NOT_FOUND, "session.parentNotFound", "Parent session not found"))?;
             if parent.side_chat {
-                bail!("不能在旁路对话内嵌套创建旁路对话");
+                return Err(AppError::unsupported("session.sideChatNoNesting", "Cannot create a nested side chat inside another side chat").into());
             }
             side_parent = Some(parent);
         }
         if p.worktree {
             if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell || side_chat || p.review.is_some() || p.parent_id.is_some() {
-                bail!("只有顶层 AI 对话会话支持独立 Worktree");
+                return Err(AppError::unsupported(
+                    "worktree.topLevelChatOnly",
+                    "Only top-level AI chat sessions can use an isolated worktree",
+                )
+                .into());
             }
         }
         let id = uuid::Uuid::new_v4().to_string();
@@ -1309,9 +1384,13 @@ impl Hub {
                 let meta = parent
                     .browser
                     .as_ref()
-                    .ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+                    .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
                 if meta.engine != BrowserEngine::Cdp {
-                    Err(anyhow!("请先将浏览器会话切换到主机 Chrome (CDP) 模式，再开启问问AI"))
+                    Err(AppError::unsupported(
+                        "browser.switchToCdpForAskAi",
+                        "Switch the browser session to Host Chrome (CDP) mode before starting Ask AI",
+                    )
+                    .into())
                 } else {
                     self.browsers
                         .configure_container(&parent.id, &meta.profile_id, &settings)
@@ -1333,11 +1412,18 @@ impl Hub {
             let persist = p.browser_persist.unwrap_or(true);
             let prof = if let Some(req_pid) = p.browser_profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 if !crate::browser::is_safe_profile_id(req_pid) {
-                    bail!("容器 ID 无效");
+                    return Err(AppError::coded(error_codes::INVALID_PARAMS, "browser.invalidProfileId", "Invalid container ID").into());
                 }
                 self.store
                     .get_browser_profile(req_pid)?
-                    .ok_or_else(|| anyhow!("浏览器容器不存在: {req_pid}"))?
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "browser.profileNotFound",
+                            format!("Browser container not found: {req_pid}"),
+                        )
+                        .param("id", req_pid)
+                    })?
             } else {
                 let pid = format!("bp-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
                 let name = p
@@ -1350,7 +1436,7 @@ impl Hub {
                     .or_else(|| p.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
                     .unwrap_or_else(|| {
                         let count = self.store.list_browser_profiles().map(|v| v.len() + 1).unwrap_or(1);
-                        format!("容器 {count}")
+                        format!("Container {count}")
                     });
                 let prof = BrowserProfile {
                     id: pid.clone(),
@@ -1361,7 +1447,13 @@ impl Hub {
                 };
                 if let Some(src) = p.browser_clone_from.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     if !crate::browser::is_safe_profile_id(src) || self.store.get_browser_profile(src)?.is_none() {
-                        bail!("要克隆的源容器不存在: {src}");
+                        return Err(AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "browser.cloneSourceNotFound",
+                            format!("Source container to clone not found: {src}"),
+                        )
+                        .param("id", src)
+                        .into());
                     }
                     crate::browser::clone_container_dir(src, &pid)?;
                 }
@@ -1535,7 +1627,7 @@ impl Hub {
             // The new tool reads the original conversation through yi_session; the hand-off itself is the user's grant.
             // Written before the first message is sent, so the first turn can already call session_read
             if let Err(e) = crate::session_mcp::grant(self, &info.id, fid) {
-                crate::warn!("转交会话读取授权失败 {fid} -> {}: {e}", info.id);
+                crate::warn!("failed to transfer session read access {fid} -> {}: {e}", info.id);
             }
         }
         if info.side_chat && info.review.is_none() {
@@ -1588,8 +1680,14 @@ impl Hub {
             bail!("test forced spec_for failure");
         }
         let settings = self.settings.read().unwrap().clone();
-        let program = crate::tools::resolve(info.tool, &settings)
-            .ok_or_else(|| anyhow!("这台机器上没有找到 {}", info.tool.as_str()))?;
+        let program = crate::tools::resolve(info.tool, &settings).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "session.toolNotFound",
+                format!("{} was not found on this machine", info.tool.as_str()),
+            )
+            .param("tool", info.tool.as_str())
+        })?;
         let resolved = self.accounts.resolve(info.tool, info.account_id.as_deref());
         if info.tool == ToolKind::Cursor {
             if let Some(res) = &resolved {
@@ -1603,10 +1701,14 @@ impl Hub {
                     && crate::history::cursor_session_exists(ext, !to_terminal)
                 {
                     crate::history::cursor_handoff(ext, &info.cwd, to_terminal).map_err(|e| {
-                        anyhow!(
-                            "迁移 Cursor 会话到{}模式失败: {e:#}",
-                            if to_terminal { "终端" } else { "对话" }
+                        AppError::i18n(
+                            if to_terminal { "session.cursorMigrateToTerminalFailed" } else { "session.cursorMigrateToChatFailed" },
+                            format!(
+                                "Failed to migrate Cursor session to {} mode: {e:#}",
+                                if to_terminal { "terminal" } else { "chat" }
+                            ),
                         )
+                        .param_cause("cause", error_detail_of(&e), format!("{e:#}"))
                     })?;
                 }
             }
@@ -1636,7 +1738,7 @@ impl Hub {
                     resolved.as_ref().and_then(|r| r.data_dir.as_deref()),
                     ext_id,
                 ) {
-                    crate::warn!("同步 Codex 会话提供商失败 {ext_id}: {e:#}");
+                    crate::warn!("failed to sync Codex session provider {ext_id}: {e:#}");
                 }
             }
         }
@@ -1834,7 +1936,7 @@ impl Hub {
         only_if_stopped: bool,
     ) -> Result<mpsc::UnboundedSender<AdapterCmd>> {
         if !spec.tool.has_process() {
-            bail!("文件会话没有进程");
+            return Err(AppError::unsupported("session.filesNoProcess", "Files sessions have no process").into());
         }
         if only_if_stopped {
             if let Some(existing) = self.running_tx(rt) {
@@ -1918,7 +2020,7 @@ impl Hub {
     pub fn compact(self: &Arc<Self>, id: &str) -> Result<()> {
         let info = self.get(id)?.info.lock().unwrap().clone();
         if info.mode == SessionMode::Terminal || info.tool == ToolKind::Shell {
-            bail!("终端模式请直接在终端里输入 /compact");
+            return Err(AppError::unsupported("session.terminalCompactHint", "In terminal mode, type /compact directly in the terminal").into());
         }
         self.send(id, "/compact", vec![], true, None)
     }
@@ -1931,29 +2033,29 @@ impl Hub {
         let (old, _clear_guard) = {
             let _delivery = rt.delivery_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             if rt.worktree_busy.load(Ordering::Acquire) {
-                bail!("会话正在切入 Worktree，请稍候再清空");
+                return Err(AppError::busy("session.enteringWorktree", "Session is moving to a worktree, please wait").into());
             }
             if rt.transitioning.load(Ordering::Acquire) {
-                bail!("会话正在切换模式，请稍候再清空");
+                return Err(AppError::busy("session.switchingMode", "Session is switching mode, please wait").into());
             }
             if rt
                 .clearing
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
-                bail!("会话正在清空，请稍候");
+                return Err(AppError::busy("session.clearing", "Session is clearing, please wait").into());
             }
             let guard = FlagGuard(&rt.clearing);
             {
                 let i = rt.info.lock().unwrap();
                 if i.mode == SessionMode::Terminal || i.tool == ToolKind::Shell {
-                    bail!("终端模式请直接在终端里输入 /clear");
+                    return Err(AppError::unsupported("session.terminalClearHint", "In terminal mode, type /clear directly in the terminal").into());
                 }
                 if !i.tool.has_process() {
-                    bail!("文件会话没有对话");
+                    return Err(AppError::unsupported("session.filesNoConversation", "Files sessions have no conversation").into());
                 }
             }
             // Invalidate the generation and bump resume_token first so late events or timers cannot race clear.
@@ -2028,21 +2130,22 @@ impl Hub {
     pub fn stop_task(&self, id: &str, task_id: &str) -> Result<()> {
         let rt = self.get(id)?;
         let Some(task) = rt.info.lock().unwrap().background_tasks.iter().find(|t| t.id == task_id).cloned() else {
-            bail!("后台任务已经结束");
+            return Err(AppError::coded(error_codes::NOT_FOUND, "bgTask.alreadyEnded", "Background task has already ended").into());
         };
         if task.unstoppable {
-            bail!("该后台任务不支持从外部停止");
+            return Err(AppError::unsupported("bgTask.unstoppable", "This background task cannot be stopped externally").into());
         }
-        let tx = self.running_tx(&rt).ok_or_else(|| anyhow!("会话已结束"))?;
-        tx.send(AdapterCmd::StopTask(task_id.to_string())).map_err(|_| anyhow!("会话已结束"))
+        let tx = self.running_tx(&rt).ok_or_else(|| AppError::i18n("session.ended", "Session has ended"))?;
+        tx.send(AdapterCmd::StopTask(task_id.to_string()))
+            .map_err(|_| AppError::i18n("session.ended", "Session has ended").into())
     }
 
     /// Restart an exited session (without sending a message), to view an ACP tool's history or reopen a terminal
     pub fn resume(self: &Arc<Self>, id: &str, cols: u16, rows: u16) -> Result<()> {
         let rt = self.get(id)?;
         let _delivery = rt.delivery_lock.lock().unwrap();
-        if let Some(msg) = rt.busy_transition_error() {
-            bail!("{msg}");
+        if let Some(err) = rt.busy_transition_error() {
+            return Err(err.into());
         }
         if self.running_tx(&rt).is_some() {
             return Ok(());
@@ -2077,28 +2180,28 @@ impl Hub {
         let (info_mode, _mode_guard) = {
             let _delivery = rt.delivery_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             if rt.clearing.load(Ordering::Acquire) {
-                bail!("会话正在清空，请稍候");
+                return Err(AppError::busy("session.clearing", "Session is clearing, please wait").into());
             }
             if rt.worktree_busy.load(Ordering::Acquire) {
-                bail!("会话正在切入 Worktree，请稍候");
+                return Err(AppError::busy("session.enteringWorktree", "Session is moving to a worktree, please wait").into());
             }
             if rt
                 .transitioning
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
-                bail!("会话正在切换模式，请稍候");
+                return Err(AppError::busy("session.switchingMode", "Session is switching mode, please wait").into());
             }
             let guard = FlagGuard(&rt.transitioning);
             let info = rt.info.lock().unwrap().clone();
             if info.tool == ToolKind::Shell || info.parent_id.is_some() {
-                bail!("普通终端没有对话模式");
+                return Err(AppError::unsupported("session.shellNoChatMode", "Plain terminal sessions do not have a chat mode").into());
             }
             if !info.tool.has_process() {
-                bail!("文件会话不能切换模式");
+                return Err(AppError::unsupported("session.filesNoModeSwitch", "Files sessions cannot switch mode").into());
             }
             if info.mode == mode {
                 return Ok(());
@@ -2116,7 +2219,7 @@ impl Hub {
         let old = {
             let _delivery = rt.delivery_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             let old = rt.proc.lock().unwrap().invalidate();
             if let Some(tx) = &old {
@@ -2148,7 +2251,7 @@ impl Hub {
         let rt = self.get(id)?;
         let _delivery = rt.delivery_lock.lock().unwrap();
         if rt.deleted.load(Ordering::Acquire) {
-            bail!("会话已删除");
+            return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
         }
         let cur = rt.info.lock().unwrap().clone();
         let tool = cur.tool;
@@ -2189,13 +2292,13 @@ impl Hub {
         }
         if let (ToolKind::Cursor, Some(ext)) = (tool, &next_external_id) {
             if let Err(e) = crate::history::cursor_handoff(ext, &cur.cwd, mode == SessionMode::Terminal) {
-                crate::warn!("Cursor 会话 {ext} 换到{}失败: {e}", if mode == SessionMode::Terminal { "终端" } else { "对话" });
+                crate::warn!("failed to migrate Cursor session {ext} to {} mode: {e}", if mode == SessionMode::Terminal { "terminal" } else { "chat" });
             }
         }
         let (info, stale_ref) = {
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             let info = {
                 let mut i = rt.info.lock().unwrap();
@@ -2228,8 +2331,12 @@ impl Hub {
         }
         drop(_delivery);
 
-        let label = if mode == SessionMode::Terminal { "终端模式" } else { "对话模式" };
-        self.emit(id, 0, EventBody::System { text: format!("已切换到{label}") });
+        let (key, text) = if mode == SessionMode::Terminal {
+            ("session.switchedToTerminal", "Switched to terminal mode")
+        } else {
+            ("session.switchedToChat", "Switched to chat mode")
+        };
+        self.emit(id, 0, EventBody::system_coded(ErrorDetail::new(key), text));
         for ev in import {
             self.emit(id, 0, ev);
         }
@@ -2267,7 +2374,9 @@ impl Hub {
         // Not from inside the adapter's own call
         tokio::spawn(async move {
             if let Err(e) = hub.relaunch(&rt) {
-                hub.emit(&sid, 0, EventBody::Error { message: format!("重启会话失败: {e}") });
+                let detail = ErrorDetail::new("session.restartFailed")
+                    .param_cause("cause", error_detail_of(&e), e.to_string());
+                hub.emit(&sid, 0, EventBody::error_coded(detail, format!("Failed to restart session: {e}")));
             }
         });
     }
@@ -2311,9 +2420,10 @@ impl Hub {
         let _ = self.desktop.change(id, "pause");
         let _ = self.browsers.change(id, "pause");
         let rt = self.get(id)?;
-        let tx = self.running_tx(&rt).ok_or_else(|| anyhow!("会话未在运行"))?;
+        let tx = self.running_tx(&rt).ok_or_else(|| AppError::i18n("session.notRunning", "Session is not running"))?;
         rt.turn.lock().unwrap().interrupted = true;
-        tx.send(AdapterCmd::Interrupt).map_err(|_| anyhow!("会话已结束"))
+        tx.send(AdapterCmd::Interrupt)
+            .map_err(|_| AppError::i18n("session.ended", "Session has ended").into())
     }
 
     /// Switch permission mode: recorded on the session (kept on resume), and the tool switches right away if running
@@ -2322,18 +2432,28 @@ impl Hub {
         let info = {
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             let info = {
                 let mut i = rt.info.lock().unwrap();
                 if i.mode == SessionMode::Terminal {
-                    bail!("终端模式的审批模式在启动时就定了，要换请新开一个会话");
+                    return Err(AppError::unsupported(
+                        "perm.terminalLockedAtStart",
+                        "Approval mode in terminal mode is fixed at startup; start a new session to change it",
+                    )
+                    .into());
                 }
                 if i.review.is_some() {
-                    bail!("代码审阅会话锁定为只读模式");
+                    return Err(AppError::forbidden("perm.reviewReadOnly", "Code review sessions are locked to read-only mode").into());
                 }
                 if !permission_modes(i.tool, i.mode).contains(&mode) {
-                    bail!("{} 不支持这个审批模式: {mode}", i.tool.as_str());
+                    return Err(AppError::unsupported(
+                        "perm.modeUnsupported",
+                        format!("{} does not support approval mode: {mode}", i.tool.as_str()),
+                    )
+                    .param("tool", i.tool.as_str())
+                    .param("mode", mode)
+                    .into());
                 }
                 i.permission_mode = Some(mode.to_string());
                 i.clone()
@@ -2549,7 +2669,7 @@ impl Hub {
         {
             Ok(cmds) => Ok(cmds),
             Err(e) => {
-                crate::warn!("Codex 冷会话探测 Skill 列表失败: {e}");
+                crate::warn!("failed to probe Codex skill list on cold session: {e}");
                 Ok(crate::adapters::codex::slash_commands())
             }
         }
@@ -2627,7 +2747,7 @@ impl CommandFlights {
                 if let Some(res) = rx.borrow_and_update().clone() {
                     return res.map_err(|msg| anyhow!("{msg}"));
                 }
-                bail!("查询 Skill 列表被中断");
+                return Err(AppError::i18n("session.skillQueryInterrupted", "Skill list query was interrupted").into());
             }
         }
     }
@@ -2659,8 +2779,9 @@ impl Hub {
                 rt.proc.lock().unwrap().term_size = Some((*cols, *rows));
             }
         }
-        let tx = self.running_tx(&rt).ok_or_else(|| anyhow!("会话未在运行"))?;
-        tx.send(cmd).map_err(|_| anyhow!("会话已结束"))
+        let tx = self.running_tx(&rt).ok_or_else(|| AppError::i18n("session.notRunning", "Session is not running"))?;
+        tx.send(cmd)
+            .map_err(|_| AppError::i18n("session.ended", "Session has ended").into())
     }
 
     /// After a daemon restart, reattach terminal sessions still alive in tmux
@@ -2675,9 +2796,9 @@ impl Hub {
             .collect();
         for id in ids {
             if crate::tmux::alive(&crate::tmux::session_name(&id)) {
-                crate::info!("接上 tmux 里的终端会话 {id}");
+                crate::info!("attached to tmux terminal session {id}");
                 if let Err(e) = self.resume(&id, 120, 32) {
-                    crate::warn!("接上终端会话 {id} 失败: {e}");
+                    crate::warn!("failed to attach terminal session {id}: {e}");
                 }
             }
         }
@@ -2732,7 +2853,7 @@ impl Hub {
                 if !Self::releasable(&rt, &info, false) {
                     busy += 1;
                 } else if release {
-                    crate::info!("升级 {} 前结束闲置会话 {} 的进程", tool.as_str(), info.id);
+                    crate::info!("stopping idle {} session {} process before upgrade", tool.as_str(), info.id);
                     let _ = tx.send(AdapterCmd::Kill);
                     released.push(tx);
                 }
@@ -2761,7 +2882,7 @@ impl Hub {
                 continue;
             }
             if let Some(tx) = self.running_tx(&rt) {
-                crate::info!("会话 {} 闲置超过 {minutes} 分钟，结束工具进程", info.id);
+                crate::info!("session {} idle for over {minutes} minutes; stopping tool process", info.id);
                 let _ = tx.send(AdapterCmd::Kill);
             }
         }
@@ -2788,7 +2909,7 @@ impl Hub {
         idle.sort_by_key(|(_, i)| i.updated_at);
         for (rt, info) in idle.into_iter().take(over) {
             if let Some(tx) = self.running_tx(&rt) {
-                crate::info!("工具进程已到上限 {max} 个，结束最久没用的会话 {} 的进程", info.id);
+                crate::info!("tool process limit ({max}) reached; stopping least recently used session {}", info.id);
                 let _ = tx.send(AdapterCmd::Kill);
             }
         }
@@ -3056,6 +3177,7 @@ impl Hub {
                         session_id,
                         already_existed,
                         error: None,
+                        error_detail: None,
                     });
                 }
                 Err(e) => {
@@ -3066,6 +3188,7 @@ impl Hub {
                         session_id: String::new(),
                         already_existed: false,
                         error: Some(format!("{e:#}")),
+                        error_detail: error_detail_of(&e),
                     });
                 }
             }
@@ -3086,11 +3209,11 @@ impl Hub {
     ) -> Result<(String, bool)> {
         let tool = item.tool;
         if !tool.has_process() || tool == ToolKind::Shell {
-            bail!("该工具不支持导入历史");
+            return Err(AppError::unsupported("history.toolUnsupported", "This tool does not support importing history").into());
         }
         let ext_id = item.id.trim().to_string();
         if ext_id.is_empty() {
-            bail!("缺少外部会话 ID");
+            return Err(AppError::coded(error_codes::INVALID_PARAMS, "history.missingExternalId", "Missing external session ID").into());
         }
 
         let _import_guard = self.lock_external_import(tool, &ext_id).await;
@@ -3122,7 +3245,15 @@ impl Hub {
         let (account_id, account_label, target_dir) = match item.account_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(aid) => match self.accounts.resolve_exact(tool, aid) {
                 Some(acc) => (Some(acc.id), Some(acc.label), acc.data_dir),
-                None => bail!("未找到所选账号: {aid}"),
+                None => {
+                    return Err(AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "account.selectedNotFound",
+                        format!("Selected account not found: {aid}"),
+                    )
+                    .param("id", aid)
+                    .into());
+                }
             },
             None => match self.accounts.resolve(tool, None) {
                 Some(acc) => (Some(acc.id), Some(acc.label), acc.data_dir),
@@ -3138,7 +3269,14 @@ impl Hub {
                 let src_path = crate::history::find_tool_file_in(tool, &ext_id, None);
                 self.accounts
                     .copy_session_history_from_path(tool, src_path.as_deref(), aid, &ext_id)
-                    .map_err(|e| anyhow!("复制工具 {} 会话到所选账号失败: {e:#}", tool.as_str()))?;
+                    .map_err(|e| {
+                        AppError::i18n(
+                            "account.copySessionFailed",
+                            format!("Failed to copy {} session to selected account: {e:#}", tool.as_str()),
+                        )
+                        .param("tool", tool.as_str())
+                        .param_cause("cause", error_detail_of(&e), format!("{e:#}"))
+                    })?;
             }
         }
 
@@ -3308,7 +3446,13 @@ impl Hub {
 
     fn set_ui_lang_with(&self, lang: &str, save: impl FnOnce(&DaemonSettings) -> Result<()>) -> Result<()> {
         if !matches!(lang, "zh" | "en") {
-            bail!("未知语言: {lang}");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "settings.unknownLang",
+                format!("Unknown language: {lang}"),
+            )
+            .param("lang", lang)
+            .into());
         }
         let _guard = self.settings_write.lock().unwrap();
         let mut next = self.settings.read().unwrap().clone();
@@ -3373,7 +3517,11 @@ impl Hub {
         let rt = self.get(id)?;
         let info = rt.info.lock().unwrap().clone();
         if !info.restart_interrupted {
-            bail!("这个会话没有被重启打断的回合");
+            return Err(AppError::i18n(
+                "session.noRestartInterruptedTurn",
+                "This session has no turn interrupted by a restart",
+            )
+            .into());
         }
         match action {
             "continue" => self.send(id, &self.restart_continue_text(&info), vec![], false, None),
@@ -3381,23 +3529,32 @@ impl Hub {
                 self.clear_interrupted(&rt);
                 Ok(())
             }
-            _ => bail!("未知操作: {action}"),
+            _ => Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.unknownAction",
+                format!("Unknown action: {action}"),
+            )
+            .param("action", action)
+            .into()),
+        }
+    }
+
+    pub(super) fn prefer_zh_reply(&self, info: &SessionInfo) -> bool {
+        let lang = self.settings.read().unwrap().ui_lang.clone();
+        match lang.as_deref() {
+            Some("zh") => true,
+            Some("en") => false,
+            _ => info.title.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
         }
     }
 
     fn restart_continue_text(&self, info: &SessionInfo) -> String {
-        if self.continue_text(info) == CONTINUE_ZH { RESTART_CONTINUE_ZH } else { RESTART_CONTINUE_EN }.to_string()
+        if self.prefer_zh_reply(info) { RESTART_CONTINUE_ZH } else { RESTART_CONTINUE_EN }.to_string()
     }
 
-    /// The continue message, in the UI language last reported by a client; before any client reported one, guess from the session title
+    /// The continue message, aligned with the UI language last reported by a client; before any client reported one, guess from the session title
     fn continue_text(&self, info: &SessionInfo) -> String {
-        let lang = self.settings.read().unwrap().ui_lang.clone();
-        let zh = match lang.as_deref() {
-            Some("zh") => true,
-            Some("en") => false,
-            _ => info.title.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)),
-        };
-        if zh { CONTINUE_ZH } else { CONTINUE_EN }.to_string()
+        if self.prefer_zh_reply(info) { CONTINUE_ZH } else { CONTINUE_EN }.to_string()
     }
 
     fn alive(&self, sid: &str, gen: u64) -> Option<Arc<SessionRt>> {
@@ -3475,12 +3632,18 @@ impl Hub {
             .map(str::to_string)
             .unwrap_or_else(|| {
                 let count = self.store.list_browser_profiles().map(|v| v.len() + 1).unwrap_or(1);
-                format!("容器 {count}")
+                format!("Container {count}")
             });
         let color = normalize_browser_color(p["color"].as_str());
         if let Some(src) = p["cloneFrom"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             if !crate::browser::is_safe_profile_id(src) || self.store.get_browser_profile(src)?.is_none() {
-                bail!("要克隆的源容器不存在: {src}");
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "browser.cloneSourceNotFound",
+                    format!("Source container to clone not found: {src}"),
+                )
+                .param("id", src)
+                .into());
             }
             crate::browser::clone_container_dir(src, &id)?;
         }
@@ -3492,12 +3655,19 @@ impl Hub {
 
     pub fn update_browser_profile(&self, id: &str, p: &Value) -> Result<BrowserProfileView> {
         if !crate::browser::is_safe_profile_id(id) {
-            bail!("容器 ID 无效");
+            return Err(AppError::coded(error_codes::INVALID_PARAMS, "browser.invalidProfileId", "Invalid container ID").into());
         }
         let mut profile = self
             .store
             .get_browser_profile(id)?
-            .ok_or_else(|| anyhow!("浏览器容器不存在: {id}"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "browser.profileNotFound",
+                    format!("Browser container not found: {id}"),
+                )
+                .param("id", id)
+            })?;
         let old_name = profile.name.clone();
         if let Some(name) = p["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             profile.name = name.to_string();
@@ -3540,7 +3710,7 @@ impl Hub {
 
     pub async fn delete_browser_profile(self: &Arc<Self>, id: &str, force: bool) -> Result<()> {
         if !crate::browser::is_safe_profile_id(id) {
-            bail!("容器 ID 无效");
+            return Err(AppError::coded(error_codes::INVALID_PARAMS, "browser.invalidProfileId", "Invalid container ID").into());
         }
         let refs: Vec<String> = self
             .sessions
@@ -3553,7 +3723,16 @@ impl Hub {
             })
             .collect();
         if !refs.is_empty() && !force {
-            bail!("有 {} 个浏览器会话正在使用该容器，请先删除或切换会话", refs.len());
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "browser.profileInUse",
+                format!(
+                    "{} browser session(s) are using this container; delete or switch them first",
+                    refs.len()
+                ),
+            )
+            .param("count", refs.len())
+            .into());
         }
         self.browsers.close_profile_slots(id).await;
         for sid in refs {
@@ -3569,11 +3748,15 @@ impl Hub {
         let rt = self.get(sid)?;
         let current = rt.info.lock().unwrap().clone();
         if current.tool != ToolKind::Browser {
-            bail!("当前会话不是 Web 浏览器会话");
+            return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
         }
-        let cur_meta = current.browser.clone().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let cur_meta = current
+            .browser
+            .clone()
+            .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
         let target_engine = match p.get("engine") {
-            Some(v) => serde_json::from_value::<BrowserEngine>(v.clone()).map_err(|_| anyhow!("无效的浏览器引擎"))?,
+            Some(v) => serde_json::from_value::<BrowserEngine>(v.clone())
+                .map_err(|_| AppError::coded(error_codes::INVALID_PARAMS, "browser.invalidEngine", "Invalid browser engine"))?,
             None => cur_meta.engine,
         };
         let target_profile_id = p["profileId"]
@@ -3583,13 +3766,20 @@ impl Hub {
             .unwrap_or(&cur_meta.profile_id)
             .to_string();
         if !crate::browser::is_safe_profile_id(&target_profile_id) {
-            bail!("容器 ID 无效");
+            return Err(AppError::coded(error_codes::INVALID_PARAMS, "browser.invalidProfileId", "Invalid container ID").into());
         }
         let prof = if target_profile_id != cur_meta.profile_id {
             Some(
                 self.store
                     .get_browser_profile(&target_profile_id)?
-                    .ok_or_else(|| anyhow!("浏览器容器不存在: {target_profile_id}"))?,
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "browser.profileNotFound",
+                            format!("Browser container not found: {target_profile_id}"),
+                        )
+                        .param("id", target_profile_id.clone())
+                    })?,
             )
         } else {
             None
@@ -3668,15 +3858,18 @@ impl Hub {
                 }
             }
         }
-        updated.ok_or_else(|| anyhow!("当前会话不是 Web 浏览器会话"))
+        updated.ok_or_else(|| AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into())
     }
 
     pub async fn browser_session_tabs(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
         let info = self.info(sid)?;
         if info.tool != ToolKind::Browser {
-            bail!("当前会话不是 Web 浏览器会话");
+            return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
         }
-        let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let meta = info
+            .browser
+            .as_ref()
+            .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
         let settings = self.settings.read().unwrap().clone();
         self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
         let action = p["action"].as_str().unwrap_or("start");
@@ -3695,9 +3888,12 @@ impl Hub {
     pub async fn browser_session_cookies(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
         let info = self.info(sid)?;
         if info.tool != ToolKind::Browser {
-            bail!("当前会话不是 Web 浏览器会话");
+            return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
         }
-        let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let meta = info
+            .browser
+            .as_ref()
+            .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
         let settings = self.settings.read().unwrap().clone();
         self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
         self.browsers.session_cookies(sid, p, &settings).await
@@ -3706,9 +3902,12 @@ impl Hub {
     pub async fn browser_session_clear_data(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
         let info = self.info(sid)?;
         if info.tool != ToolKind::Browser {
-            bail!("当前会话不是 Web 浏览器会话");
+            return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
         }
-        let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let meta = info
+            .browser
+            .as_ref()
+            .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
         let cookies = p["cookies"].as_bool().unwrap_or(false);
         let cache = p["cache"].as_bool().unwrap_or(false);
         self.browsers
@@ -3720,7 +3919,7 @@ impl Hub {
     pub async fn browser_session_downloads(self: &Arc<Self>, sid: &str, p: &Value) -> Result<Value> {
         let info = self.info(sid)?;
         if info.tool != ToolKind::Browser {
-            bail!("当前会话不是 Web 浏览器会话");
+            return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
         }
         let pid = info.browser.as_ref().map(|b| b.profile_id.clone());
         self.browsers.session_downloads(sid, pid.as_deref(), p).await
@@ -3729,9 +3928,12 @@ impl Hub {
     pub async fn browser_session_devtools(self: &Arc<Self>, sid: &str) -> Result<Value> {
         let info = self.info(sid)?;
         if info.tool != ToolKind::Browser {
-            bail!("当前会话不是 Web 浏览器会话");
+            return Err(AppError::unsupported("browser.notBrowserSession", "Current session is not a Web Browser session").into());
         }
-        let meta = info.browser.as_ref().ok_or_else(|| anyhow!("浏览器会话缺少容器配置"))?;
+        let meta = info
+            .browser
+            .as_ref()
+            .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
         let settings = self.settings.read().unwrap().clone();
         self.browsers.configure_container(sid, &meta.profile_id, &settings)?;
         self.browsers.session_devtools(sid, &settings).await
@@ -3753,21 +3955,26 @@ impl Hub {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if kind == "folder" && parent_id.is_some() {
-            bail!("书签栏暂不支持嵌套子文件夹");
+            return Err(AppError::unsupported("browser.bookmarkNoNestedFolders", "Bookmark bar does not support nested folders").into());
         }
         if let Some(ref pid) = parent_id {
             let folder = self
                 .store
                 .get_browser_bookmark(pid)?
-                .ok_or_else(|| anyhow!("目标书签文件夹不存在"))?;
+                .ok_or_else(|| AppError::coded(error_codes::NOT_FOUND, "browser.bookmarkFolderNotFound", "Target bookmark folder not found"))?;
             if folder.kind != "folder" {
-                bail!("目标父项不是书签文件夹");
+                return Err(AppError::coded(error_codes::INVALID_PARAMS, "browser.bookmarkParentNotFolder", "Target parent is not a bookmark folder").into());
             }
         }
         let url = if kind == "bookmark" {
             let u = p["url"].as_str().map(str::trim).unwrap_or("");
             if !(u.starts_with("http://") || u.starts_with("https://")) {
-                bail!("书签网址必须以 http:// 或 https:// 开头");
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "browser.bookmarkInvalidUrl",
+                    "Bookmark URL must start with http:// or https://",
+                )
+                .into());
             }
             u.to_string()
         } else {
@@ -3779,7 +3986,7 @@ impl Hub {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| if kind == "bookmark" { Some(url.clone()) } else { None })
-            .ok_or_else(|| anyhow!("文件夹名称不能为空"))?;
+            .ok_or_else(|| AppError::coded(error_codes::INVALID_PARAMS, "browser.bookmarkFolderNameEmpty", "Folder name cannot be empty"))?;
 
         let existing = self.store.list_browser_bookmarks()?;
         let position = p["position"].as_i64().unwrap_or_else(|| {
@@ -3810,14 +4017,19 @@ impl Hub {
         let mut bm = self
             .store
             .get_browser_bookmark(id)?
-            .ok_or_else(|| anyhow!("书签不存在"))?;
+            .ok_or_else(|| AppError::coded(error_codes::NOT_FOUND, "browser.bookmarkNotFound", "Bookmark not found"))?;
         if let Some(t) = p["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
             bm.title = t.to_string();
         }
         if bm.kind == "bookmark" {
             if let Some(u) = p["url"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
                 if !(u.starts_with("http://") || u.starts_with("https://")) {
-                    bail!("书签网址必须以 http:// 或 https:// 开头");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "browser.bookmarkInvalidUrl",
+                        "Bookmark URL must start with http:// or https://",
+                    )
+                    .into());
                 }
                 bm.url = u.to_string();
             }
@@ -3829,18 +4041,23 @@ impl Hub {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
             if bm.kind == "folder" && next_parent.is_some() {
-                bail!("书签栏暂不支持嵌套子文件夹");
+                return Err(AppError::unsupported("browser.bookmarkNoNestedFolders", "Bookmark bar does not support nested folders").into());
             }
             if let Some(ref pid) = next_parent {
                 if *pid == bm.id {
-                    bail!("不能将书签移动到自身下方");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "browser.bookmarkMoveIntoSelf",
+                        "Cannot move a bookmark under itself",
+                    )
+                    .into());
                 }
                 let folder = self
                     .store
                     .get_browser_bookmark(pid)?
-                    .ok_or_else(|| anyhow!("目标书签文件夹不存在"))?;
+                    .ok_or_else(|| AppError::coded(error_codes::NOT_FOUND, "browser.bookmarkFolderNotFound", "Target bookmark folder not found"))?;
                 if folder.kind != "folder" {
-                    bail!("目标父项不是书签文件夹");
+                    return Err(AppError::coded(error_codes::INVALID_PARAMS, "browser.bookmarkParentNotFolder", "Target parent is not a bookmark folder").into());
                 }
             }
             bm.parent_id = next_parent;
@@ -3930,9 +4147,9 @@ fn display_name(info: &SessionInfo) -> String {
         ToolKind::Qoder => "Qoder",
         ToolKind::Codebuddy => "CodeBuddy",
         ToolKind::Antigravity => "Antigravity",
-        ToolKind::Shell => "终端",
-        ToolKind::Files => "文件",
-        ToolKind::Browser => "Web 浏览器",
+        ToolKind::Shell => "Terminal",
+        ToolKind::Files => "Files",
+        ToolKind::Browser => "Web Browser",
     }
     .to_string()
 }
@@ -3980,15 +4197,18 @@ fn new_rt(info: SessionInfo) -> SessionRt {
 
 /// What the automatic continue sends (wording follows Claude Code's own auto-continue)
 /// What "continue" sends after a daemon restart cut a turn off
-const RESTART_CONTINUE_ZH: &str = "上一轮回复被后台服务重启打断了，进行中的命令也已经停止。请先检查当前状态，接着完成被打断的任务，已经完成的部分不要重复做。";
+const RESTART_CONTINUE_ZH: &str = "Your last turn was cut off by a restart of the background service, and any command it was running has stopped. Check the current state first, then finish the interrupted task; do not repeat work that is already complete. Respond in Simplified Chinese.";
 const RESTART_CONTINUE_EN: &str = "Your last turn was cut off by a restart of the background service, and any command it was running has stopped. Check the current state first, then finish the interrupted task; do not repeat work that is already complete.";
-const CONTINUE_ZH: &str = "额度已恢复。请继续完成额度用完时正在做的任务，已经完成的部分不要重复做。";
+const CONTINUE_ZH: &str =
+    "Your usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete. Respond in Simplified Chinese.";
 const CONTINUE_EN: &str =
     "Your usage limit has reset. Continue the task you were working on when the limit was reached; do not repeat work that is already complete.";
-const FAILOVER_CONTINUE_ZH: &str = "已自动切换到备用账号。请继续完成刚才因额度限制中断的任务，已经完成的部分不要重复做。";
+const FAILOVER_CONTINUE_ZH: &str =
+    "Switched to a backup account due to usage limits. Continue the task that was interrupted; do not repeat work that is already complete. Respond in Simplified Chinese.";
 const FAILOVER_CONTINUE_EN: &str =
     "Switched to a backup account due to usage limits. Continue the task that was interrupted; do not repeat work that is already complete.";
-const SWITCH_CONTINUE_ZH: &str = "已切换到备用账号。请继续完成刚才因额度限制中断的任务，已经完成的部分不要重复做。";
+const SWITCH_CONTINUE_ZH: &str =
+    "Switched to a backup account. Continue the task that was interrupted by the usage limit; do not repeat work that is already complete. Respond in Simplified Chinese.";
 const SWITCH_CONTINUE_EN: &str =
     "Switched to a backup account. Continue the task that was interrupted by the usage limit; do not repeat work that is already complete.";
 

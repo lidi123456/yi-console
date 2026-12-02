@@ -5,7 +5,7 @@ import { canUseBrowser } from '../browserUse';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
-import { getT, isEn, useLang } from '../i18n';
+import { getT, useLang } from '../i18n';
 import { errorToast, getState, hostStatus, loadOlder, loadSession, loadUserMessages, navigate, openBrowserCopilot, replaceView, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
@@ -618,9 +618,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
               className="session-name truncate"
               onDoubleClick={rename}
               title={
-                isEn()
-                  ? `${info.externalId ? `${TOOL_LABEL[info.tool]} Session ID: ${info.externalId}\n` : ''}Yi Console Session ID: ${info.id}\nDouble-click to rename, copy ID from More menu`
-                  : `${info.externalId ? `${TOOL_LABEL[info.tool]} 会话 ID：${info.externalId}\n` : ''}Yi Console 会话 ID：${info.id}\n双击重命名，「更多」菜单里可复制 ID`
+                info.externalId
+                  ? t('sessionTitleTipWithExternal', { tool: TOOL_LABEL[info.tool], externalId: info.externalId, id: info.id })
+                  : t('sessionTitleTip', { id: info.id })
               }
             >
               {info.title || t('newSession')}

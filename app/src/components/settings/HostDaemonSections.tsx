@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { getT, isEn, useLang } from '../../i18n';
+import { getT, useLang } from '../../i18n';
 import { navigate, openSettings, type HostEntry } from '../../store';
 import {
   TOOL_LABEL,
@@ -25,12 +25,14 @@ const tm = getT('memory');
 const tb = getT('browserUse');
 const tmcp = getT('mcpSettings');
 
-const SAMPLE_CMD = `#!/bin/sh
-# stdin 是一段 JSON（和 Claude Code statusLine 的格式一样），输出的第一行显示在状态栏
+function sampleStatusLineCmd() {
+  return `#!/bin/sh
+# ${t('sampleStatusLineComment')}
 input=$(cat)
 model=$(echo "$input" | jq -r '.model.display_name')
 dir=$(echo "$input" | jq -r '.workspace.current_dir')
 printf '\\033[36m%s\\033[0m in %s' "$model" "\${dir##*/}"`;
+}
 
 const DOMAINS_SAMPLE = ['example.com', '*.example.com', 'localhost'].join('\n');
 const DENIABLE = ['eval', 'upload', 'download', 'network', 'storage', 'fill', 'click', 'interact'] as const;
@@ -689,24 +691,9 @@ export function HostSnippetsStatusSection({ host }: { host?: HostEntry }) {
 
   const addExamples = () => {
     const examples: Snippet[] = [
-      {
-        name: 'review',
-        text: isEn()
-          ? 'Review this change: list bugs, edge cases, and simplifications. Do not edit yet.'
-          : '帮我 review 这次的改动：指出 bug、边界情况和可以简化的地方，先列问题，不要直接改。',
-      },
-      {
-        name: 'test',
-        text: isEn()
-          ? 'Add unit tests for the code just changed, covering the happy path and edge cases, then run them.'
-          : '给刚才改动的代码补上单元测试，覆盖正常路径和边界情况，然后运行测试。',
-      },
-      {
-        name: 'explain',
-        text: isEn()
-          ? 'Explain how this code works, including the main data flow and call relationships.'
-          : '解释一下这段代码是怎么工作的，关键的数据流和调用关系是什么。',
-      },
+      { name: 'review', text: t('exampleSnippetReview') },
+      { name: 'test', text: t('exampleSnippetTest') },
+      { name: 'explain', text: t('exampleSnippetExplain') },
     ];
     void saveImmediate((cur) => ({ ...cur, snippets: examples }));
   };
@@ -841,7 +828,7 @@ export function HostSnippetsStatusSection({ host }: { host?: HostEntry }) {
           </SettingRow>
           {showSample && (
             <div style={{ padding: '0 16px 12px' }}>
-              <pre className="ss-tool-log">{SAMPLE_CMD}</pre>
+              <pre className="ss-tool-log">{sampleStatusLineCmd()}</pre>
             </div>
           )}
 

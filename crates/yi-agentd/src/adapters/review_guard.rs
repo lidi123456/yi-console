@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-pub const READONLY_DENY_MSG: &str = "当前为严格只读代码审阅模式，禁止修改文件或改变仓库状态。请改用只读工具（原生读取/搜索、只读 git 命令，或 yi_review 的 review_scope / review_diff）完成审阅。";
+pub const READONLY_DENY_MSG: &str = "Strict read-only code review mode is active: modifying files or repository state is forbidden. Use read-only tools (native read/search, read-only git commands, or yi_review review_scope / review_diff) instead.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReviewGuardDecision {
@@ -376,7 +376,7 @@ fn extract_shell_command(low_name: &str, title: &str, input: &Value) -> Option<S
     }
     if SHELL_TOOLS.contains(&low_name) {
         let mut t = title.trim();
-        for p in ["执行命令: ", "Bash: ", "Shell: ", "Run command: "] {
+        for p in ["Run command: ", "Bash: ", "Shell: "] {
             if let Some(rest) = t.strip_prefix(p) {
                 t = rest.trim();
                 break;

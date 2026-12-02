@@ -6,13 +6,14 @@
 //! then relay bytes as is.
 //! Between the device and the target yi-agentd it's still plain JSON-RPC, so subscriptions, reconnects and catch-ups need no changes.
 
-use anyhow::{anyhow, bail, Result};
-use yi_client::hosts::{HostConfig, HostKind};
-use yi_client::{deploy, ssh};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt};
+use yi_client::hosts::{HostConfig, HostKind};
+use yi_client::{deploy, ssh};
+use yi_proto::{error_codes, AppError, Response, RpcError};
 
 fn hosts_path() -> PathBuf {
     crate::paths::base_dir().join("proxy-hosts.json")
@@ -68,7 +69,7 @@ pub fn list() -> Value {
         .map(|h| {
             let target = match &h.ssh {
                 Some(t) if h.kind == HostKind::Ssh => format!("{}@{}", t.user, t.host),
-                _ => "中继".into(),
+                _ => "relay".into(),
             };
             json!({"id": h.id, "name": h.name, "kind": h.kind, "target": target})
         })
@@ -82,7 +83,13 @@ async fn open(host_id: &str) -> Result<(Option<ssh::SshSession>, Box<dyn Duplex>
     let h = hosts
         .iter()
         .find(|h| h.id == host_id && shared(h))
-        .ok_or_else(|| anyhow!("电脑上没有共享这台主机"))?;
+        .ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "proxy.hostNotShared",
+                "This host is not shared on the computer",
+            )
+        })?;
     if h.kind == HostKind::Relay {
         let c = yi_link::Credential::parse(h.pairing.as_deref().unwrap_or(""))?;
         let d = yi_link::client_connect(&c).await?;
@@ -99,7 +106,16 @@ async fn open(host_id: &str) -> Result<(Option<ssh::SshSession>, Box<dyn Duplex>
     let s = ssh::connect(&t, jump.as_ref(), known).await?;
     let p = deploy::detect(&s).await?;
     if !p.yi_agentd_present {
-        bail!("{} 上还没有部署 yi-agentd，请先在电脑上连接一次这台主机", h.name);
+        bail!(
+            AppError::i18n(
+                "proxy.agentNotDeployed",
+                format!(
+                    "yi-agentd is not deployed on {}; connect to this host from the computer first",
+                    h.name
+                ),
+            )
+            .param("host", h.name.clone())
+        );
     }
     let stream = s.exec_stream(&p.command("bridge")).await?;
     Ok((Some(s), Box::new(stream)))
@@ -116,7 +132,17 @@ where
         Ok(x) => x,
         Err(e) => {
             crate::warn!("proxy {host_id} failed: {e:#}");
-            let line = json!({"id": id, "error": {"code": -32000, "message": format!("{e:#}")}});
+            let app = e.chain().find_map(|c| c.downcast_ref::<AppError>());
+            let resp = Response {
+                id,
+                result: None,
+                error: Some(RpcError {
+                    code: app.map(|a| a.code).unwrap_or(error_codes::INTERNAL),
+                    message: format!("{e:#}"),
+                    data: app.and_then(|a| a.detail.clone()),
+                }),
+            };
+            let line = serde_json::to_string(&resp).unwrap();
             let _ = w.write_all(format!("{line}\n").as_bytes()).await;
             let _ = w.flush().await;
             return;

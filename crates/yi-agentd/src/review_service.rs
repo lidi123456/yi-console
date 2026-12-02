@@ -5,14 +5,14 @@
 //! mobile, and AI callers a single source of truth for cross-tool code reviews.
 
 use crate::hub::{CreateParams, Hub};
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use yi_proto::{
-    methods, Event, EventBody, ReviewFinding, ReviewFindingDisposition, ReviewMeta, SessionInfo,
-    SessionMode, SessionStatus, ToolKind,
+    error_codes, methods, AppError, Event, EventBody, ReviewFinding, ReviewFindingDisposition,
+    ReviewMeta, SessionInfo, SessionMode, SessionStatus, ToolKind,
 };
 
 const PREFED_MAX_FILES: usize = 25;
@@ -509,7 +509,13 @@ fn count_parsed_rounds_after_submission(
 pub fn get_review_snapshot(hub: &Hub, review_sid: &str) -> Result<ReviewSnapshot> {
     let info = hub.info(review_sid)?;
     if info.review.is_none() {
-        bail!("会话 {review_sid} 不是代码审阅侧聊");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "review.notReviewSession",
+            format!("Session {review_sid} is not a code review side chat"),
+        )
+        .param("sessionId", review_sid)
+        .into());
     }
     let known_files = info
         .review
@@ -695,7 +701,11 @@ pub fn submit_findings(
 ) -> Result<Value> {
     let info = hub.info(review_sid)?;
     if info.review.is_none() {
-        bail!("只有代码审阅侧聊才能提交审阅发现");
+        return Err(AppError::forbidden(
+            "review.submitFindingsReviewOnly",
+            "Only code review side chats can submit review findings",
+        )
+        .into());
     }
     let known_files = info
         .review
@@ -746,17 +756,36 @@ pub fn resolve_finding(
 ) -> Result<Value> {
     let info = hub.info(review_sid)?;
     if info.review.is_none() {
-        bail!("会话 {review_sid} 不是代码审阅侧聊");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "review.notReviewSession",
+            format!("Session {review_sid} is not a code review side chat"),
+        )
+        .param("sessionId", review_sid)
+        .into());
     }
     let st = match status.trim() {
         "open" => "open",
         "adopted" => "adopted",
         "dismissed" => "dismissed",
-        other => bail!("无效的审阅发现状态：{other}（可选 open / adopted / dismissed）"),
+        other => {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "review.invalidFindingStatus",
+                format!("Invalid finding status: {other} (expected open, adopted, or dismissed)"),
+            )
+            .param("status", other)
+            .into());
+        }
     };
     let fid = finding_id.trim();
     if fid.is_empty() || fid.len() > 128 {
-        bail!("findingId 无效");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "review.invalidFindingId",
+            "Invalid finding ID",
+        )
+        .into());
     }
     let now = crate::util::now_ms();
     hub.store
@@ -794,14 +823,26 @@ fn pick_reviewer_tool(hub: &Hub, parent_tool: ToolKind, requested: Option<ToolKi
         .collect();
     if let Some(req) = requested {
         if !crate::mcp::supported(req) {
-            bail!("工具 {} 不支持结构化代码审阅", req.as_str());
+            return Err(AppError::unsupported(
+                "review.toolUnsupported",
+                format!("Tool {} does not support structured code review", req.as_str()),
+            )
+            .param("tool", req.as_str())
+            .into());
         }
         if !available.is_empty() && !available.contains(&req) {
-            bail!(
-                "工具 {} 当前未安装或不可用（可用工具：{}）",
-                req.as_str(),
-                available.iter().map(ToolKind::as_str).collect::<Vec<_>>().join(", ")
-            );
+            let avail = available.iter().map(ToolKind::as_str).collect::<Vec<_>>().join(", ");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "review.toolUnavailable",
+                format!(
+                    "Tool {} is not installed or unavailable (available: {avail})",
+                    req.as_str()
+                ),
+            )
+            .param("tool", req.as_str())
+            .param("available", avail)
+            .into());
         }
         return Ok(req);
     }
@@ -811,23 +852,39 @@ fn pick_reviewer_tool(hub: &Hub, parent_tool: ToolKind, requested: Option<ToolKi
     if crate::mcp::supported(parent_tool) {
         return Ok(parent_tool);
     }
-    available
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("当前主机上没有可用的 AI 审阅工具"))
+    available.into_iter().next().ok_or_else(|| {
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "review.noAvailableTool",
+            "No available AI review tool found on this host",
+        )
+        .into()
+    })
 }
 
 /// Start a cross-tool strictly read-only AI code review side chat under `input.parent_session_id`.
 pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionInfo, ReviewMeta)> {
     let parent = hub.info(&input.parent_session_id)?;
     if parent.side_chat || parent.review.is_some() {
-        bail!("侧聊或审阅会话内不允许再嵌套发起代码审阅");
+        return Err(AppError::forbidden(
+            "review.nestedNotAllowed",
+            "Cannot start a nested code review inside a side chat or review session",
+        )
+        .into());
     }
     if parent.bot.is_some() {
-        bail!("Bot 会话不支持发起交互式代码审阅侧聊");
+        return Err(AppError::unsupported(
+            "review.botUnsupported",
+            "Bot sessions do not support starting interactive code review side chats",
+        )
+        .into());
     }
     if !parent.tool.has_process() || parent.tool == ToolKind::Shell {
-        bail!("只有 AI 会话可以发起代码审阅侧聊");
+        return Err(AppError::unsupported(
+            "review.aiSessionOnly",
+            "Only AI tool sessions can start code review side chats",
+        )
+        .into());
     }
     let active_reviews = hub
         .list()
@@ -842,9 +899,15 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         })
         .count();
     if active_reviews >= MAX_ACTIVE_REVIEWS_PER_PARENT {
-        bail!(
-            "当前会话已有 {active_reviews} 个正在运行的代码审阅侧聊（上限 {MAX_ACTIVE_REVIEWS_PER_PARENT}），请等待完成后再发起"
-        );
+        return Err(AppError::busy(
+            "review.maxActiveReached",
+            format!(
+                "This session already has {active_reviews} active code review side chats (limit {MAX_ACTIVE_REVIEWS_PER_PARENT}); wait for one to finish first"
+            ),
+        )
+        .param("active", active_reviews as u64)
+        .param("max", MAX_ACTIVE_REVIEWS_PER_PARENT as u64)
+        .into());
     }
 
     let reviewer_tool = pick_reviewer_tool(hub, parent.tool, input.tool)?;
@@ -853,7 +916,17 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         Some("branch") => "branch",
         Some("commits") => "commits",
         Some("range") => "range",
-        Some(other) => bail!("不支持的审阅范围：{other}（可选 uncommitted / branch / commits / range）"),
+        Some(other) => {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "review.unsupportedScope",
+                format!(
+                    "Unsupported review scope: {other} (expected uncommitted, branch, commits, or range)"
+                ),
+            )
+            .param("scope", other)
+            .into());
+        }
     };
 
     let mut scope_req = serde_json::Map::new();
@@ -884,7 +957,12 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
 
     let scope_res = crate::gitops::review_scope(&parent.cwd, &Value::Object(scope_req.clone()))?;
     if let Some(err) = scope_res["error"].as_str().filter(|s| !s.is_empty()) {
-        bail!("解析代码审阅范围失败：{err}");
+        return Err(AppError::i18n(
+            "review.scopeResolveFailed",
+            format!("Failed to resolve code review scope: {err}"),
+        )
+        .param("cause", err)
+        .into());
     }
     let all_files = scope_res["files"].as_array().cloned().unwrap_or_default();
     let excluded_set: HashSet<String> = input
@@ -903,7 +981,12 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         .cloned()
         .collect();
     if selected_files.is_empty() {
-        bail!("选定的审阅范围内没有发生变更的文件");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "review.noChangedFiles",
+            "No changed files in the selected review scope",
+        )
+        .into());
     }
 
     let selected_paths: Vec<String> = selected_files
@@ -1344,15 +1427,15 @@ mod tests {
             merge_base: None,
             base_rev: None,
             end_rev: None,
-            commits: vec!["标签/发布版本一".into(), "分支名超长测试".into()],
+            commits: vec!["tag/résumé-v1".into(), "branche-très-longue".into()],
             contiguous: Some(false),
             range_expr: None,
-            scope_label: Some("Commit 标签/发布版本".into()),
+            scope_label: Some("Commit tag/rés".into()),
             included_files: vec![],
             excluded_files: vec![],
             total_files_count: Some(1),
         };
         let prompt = build_review_prompt(&meta, 1, None, &[], None, true);
-        assert!(prompt.contains("标签/发布版本"), "prompt should safely truncate multi-byte UTF-8 commit refs: {prompt}");
+        assert!(prompt.contains("tag/rés"), "prompt should safely truncate multi-byte UTF-8 commit refs: {prompt}");
     }
 }

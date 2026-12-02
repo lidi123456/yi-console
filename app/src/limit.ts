@@ -42,21 +42,22 @@ export function fmtAt(ms: number): string {
   return sameDay ? clock(ms) : `${t.getMonth() + 1}/${t.getDate()} ${clock(ms)}`;
 }
 
-/** Time left: "1h 05m" / "12m" / "40s" (Chinese: 1 小时 5 分 / 12 分 / 40 秒) */
+/** Time left: "1h 05m" / "12m" / "40s" (localized via i18n) */
 export function fmtLeft(ms: number): string {
   const s = Math.max(0, Math.ceil(ms / 1000));
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
-  if (isEn()) return h ? `${h}h ${String(m).padStart(2, '0')}m` : m ? `${m}m` : `${s}s`;
-  return h ? `${h} 小时 ${m} 分` : m ? `${m} 分` : `${s} 秒`;
+  if (h) return t('leftHoursMins', { h, m: isEn() ? String(m).padStart(2, '0') : String(m) });
+  if (m) return t('leftMins', { m });
+  return t('leftSecs', { s });
 }
 
 /** First half of the timeline line: "Usage limit reached (5-hour limit, resets 15:04)" */
 export function limitHead(hit: LimitEvent | undefined, resetsAt?: number): string {
   const name = limitName(hit?.limit);
   const at = resetsAt ?? hit?.resetsAt;
-  const extra = [name, at ? t('resets', { v: fmtAt(at) }) : ''].filter(Boolean).join(isEn() ? ', ' : '，');
-  return isEn() ? `Usage limit reached${extra ? ` (${extra})` : ''}` : `额度已用完${extra ? `（${extra}）` : ''}`;
+  const extra = [name, at ? t('resets', { v: fmtAt(at) }) : ''].filter(Boolean).join(t('extraSep'));
+  return extra ? t('usageLimitReachedWith', { extra }) : t('usageLimitReached');
 }
 
 /** Second half: what happens / happened with the automatic continue. `live`: hit without a decision yet (probing) */

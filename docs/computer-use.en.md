@@ -28,7 +28,7 @@ The first time you enable computer use, Cua Driver shows its own permission guid
 4. Give a specific task, such as: “Open Notepad and type a line, don't save.” or “Send someone a message in Feishu.”
 5. Review activity and screenshots in chat. Click an image to enlarge or save it.
 
-Several sessions can have computer use on at once, as in OpenBot. Their desktop requests run one at a time, but their actions can still interfere, for example one session switching the foreground window while another is typing, so avoid having two AIs drive the desktop at the same time. Access covers the whole desktop, as in OpenBot: enable it only for tasks you trust, and stop the AI's reply whenever you need to take over. The AI is told to make sure you asked for hard-to-undo actions such as sending messages, deleting or paying.
+Several sessions can have computer use on at once. Their desktop requests run one at a time, but their actions can still interfere, for example one session switching the foreground window while another is typing, so avoid having two AIs drive the desktop at the same time. Access covers the whole desktop: enable it only for tasks you trust, and stop the AI's reply whenever you need to take over. The AI is told to make sure you asked for hard-to-undo actions such as sending messages, deleting or paying.
 
 With Bots, you can ask a Bot in its session to allow computer use for its tasks (`task.computerUse`; enabling it waits for your confirmation in the session bar). The Bot's own session stays a router and only passes `computer_use: true` to tasks that actually need GUI apps, running at most one desktop task per host at a time. When the target host's desktop is locked or a task stops at a login, QR code or CAPTCHA, the task waits in "Needs you" until you handle it and click "Continue" in the task bar.
 
@@ -36,7 +36,7 @@ Kiro CLI currently cannot pass MCP images directly to its model. Yi Console supp
 
 ## Stopping and turning off
 
-As in OpenBot, there is only an on/off switch, with no separate pause or capture buttons.
+The UI exposes only an on/off switch, with no separate pause or capture buttons.
 
 - Stopping the AI's reply pauses desktop activity: that session's queued requests are interrupted; other sessions are not affected. Your next message resumes it, and the AI has to read the screen again.
 - Clicking the computer icon and choosing Turn off computer use revokes the session's desktop authorization: a desktop request in progress is cancelled and later desktop calls are refused. The AI's reply is not interrupted; stop it yourself if you want. With your next message the tool restarts in the same session without the computer use tools. Ending a session, changing mode and `/clear` also revoke authorization.
@@ -51,9 +51,9 @@ Screenshots are session artifacts; events contain image references. Capture is o
 
 This feature controls operations through the Yi Console desktop gateway. It is not an operating-system sandbox for other processes running as the same user. Start with a test window to check application compatibility.
 
-## Coverage compared with OpenBot
+## Tool coverage
 
-The comparison uses the [pinned OpenBot architecture](https://github.com/nightly-labs/openbot/blob/480dcbb30ba9aca8d5d52082b09c0f230d958d49/docs/architecture/computer-use.md) and cua-driver 0.34.0. OpenBot forwards the driver's 59 tools. Yi Console exposes the 25 that work on the desktop and apps.
+Built on cua-driver 0.34.0, Yi Console exposes the 25 tools that work on the desktop and apps.
 
 | Workflow | Yi Console |
 | --- | --- |
@@ -67,4 +67,4 @@ The comparison uses the [pinned OpenBot architecture](https://github.com/nightly
 
 Cross-application workflows, native file dialogs and pop-ups work. Actual accessibility support must be tested per application.
 
-OpenBot places its switch in Agent settings and does not ask for a window either. Yi Console turns it on per session, so the entry is in the composer toolbar; screenshot, pause, and stop controls appear only while enabled. OpenBot also draws a highlight around the window the AI works in; Yi Console does not yet, and names each action's window in its tool row in chat. External servers use the [generic MCP configuration](mcp.en.md) and share the same provider integration.
+Yi Console turns computer use on per session from the composer toolbar without requiring upfront window selection, and labels each action's target window in its chat tool row. External servers use the [generic MCP configuration](mcp.en.md) and share the same provider integration.

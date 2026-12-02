@@ -276,7 +276,10 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     let args = build_args(&spec);
     let mut p = match JsonProc::spawn_with_env(&spec.program, &args, &spec.cwd, &spec.env, &spec.env_unset) {
         Ok(p) => p,
-        Err(e) => return em.exited(Some(format!("启动 {} 失败: {e}", spec.tool.as_str()))),
+        Err(e) => return em.exited_coded(
+            ErrorDetail::new("process.spawnFailed").param("program", spec.tool.as_str()).param("cause", e.to_string()),
+            format!("Failed to start {}: {e}", spec.tool.as_str()),
+        ),
     };
     let mut st = State {
             perm: spec.permission_mode.clone(),
@@ -309,7 +312,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     let _ = p.send(&init).await;
 
     let mut killed = false;
-    let mut fatal: Option<String> = None;
+    let mut fatal: Option<(String, Option<ErrorDetail>)> = None;
     let mut agy_tick = tokio::time::interval(std::time::Duration::from_millis(250));
     agy_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut agy_idle_tick = tokio::time::interval(std::time::Duration::from_millis(500));
@@ -322,7 +325,10 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     loop {
         tokio::select! {
             _ = &mut startup_timeout, if spec.tool == ToolKind::Cursor && st.session_id.is_none() => {
-                fatal = Some("Cursor 启动超时（60 秒未创建会话），请检查账号登录状态和网络后重试".into());
+                fatal = Some((
+                    "Cursor did not create a session within 60 seconds. Check your account sign-in and network, then try again.".into(),
+                    Some(ErrorDetail::new("account.cursorStartupTimeout")),
+                ));
                 killed = true;
                 break;
             }
@@ -331,7 +337,7 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 match handle(&mut st, &spec, &v, &em) {
                     Ok(outs) => for out in outs { let _ = p.send(&out).await; },
-                    Err(msg) => { fatal = Some(msg); killed = true; break; }
+                    Err(msg) => { fatal = Some((msg, None)); killed = true; break; }
                 }
                 if let Some(m) = next_model(&mut st) { let _ = p.send(&m).await; }
                 if let Some(m) = next_config(&mut st) { let _ = p.send(&m).await; }
@@ -544,7 +550,11 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     drop_agy_watch(&mut st, &em);
     flush(&mut st, &em);
     let msg = p.finish(killed).await;
-    em.exited(fatal.or(msg));
+    match fatal {
+        Some((m, Some(d))) => em.exited_coded(d, m),
+        Some((m, None)) => em.exited(Some(m)),
+        None => em.exited(msg),
+    }
 }
 
 async fn drain_queued_prompt(st: &mut State, em: &Emitter, p: &mut JsonProc) -> bool {
@@ -660,9 +670,10 @@ fn prompt_with_brain_dir(st: &mut State, em: &Emitter, p: &Prompt, brain_dir: Op
                 blocks.push(json!({"type":"image","mimeType":i.mime_type,"data":i.data}));
             }
         } else {
-            em.event(EventBody::Error {
-                message: "这个工具不支持图片输入，图片没有发送".into(),
-            });
+            em.event(EventBody::error_coded(
+                ErrorDetail::new("session.imageUnsupported"),
+                "This tool does not support image input; the image was not sent",
+            ));
         }
     }
     // Slash commands must stay the first block for the tool to recognize them; the notice waits for a real prompt
@@ -1037,11 +1048,11 @@ fn login_hint(spec: &StartSpec, msg: &str) -> String {
             ToolKind::Cursor => "cursor-agent login",
             ToolKind::Kiro => "kiro-cli login",
             ToolKind::Qoder => "qodercli login",
-            ToolKind::Codebuddy => "codebuddy`，在里面输入 `/login",
+            ToolKind::Codebuddy => "codebuddy (then run /login)",
             ToolKind::Antigravity => "agy acp --login",
-            _ => "登录命令",
+            _ => "the CLI login command",
         };
-        format!("{msg}\n请先在这台机器上执行 `{cmd}` 完成登录")
+        format!("{msg}\nRun `{cmd}` on this machine to sign in first")
     } else {
         msg.to_string()
     }

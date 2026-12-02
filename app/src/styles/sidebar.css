@@ -3,7 +3,7 @@
    Two-level structure: host header (icon tile + name + connection status, slightly bolder) → directory subheading (small light-grey text) → sessions.
    Session row: tool icon in its own color, grey title (darker on hover / selection), time on the right; status only shown when running / awaiting approval / errored,
    on hover the time is replaced by pin and "…". Width 244px, row height 32px, font --fs-side 13px, text about 14px from the left.
-   The sidebar is transparent over the window gradient (--shell-gradient on .app, Buzz style): hover 4% / selected 7% tint,
+   The sidebar is transparent over the window gradient (--shell-gradient on .app): hover 4% / selected 7% tint,
    directory headings, times and secondary actions use --shell-muted, hosts are separated by space rather than lines
    ====================================================================== */
 

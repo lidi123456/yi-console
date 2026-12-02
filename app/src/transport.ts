@@ -79,7 +79,14 @@ function connectWeb(): Promise<void> {
       const p = pending.get(d.id);
       if (!p) return;
       pending.delete(d.id);
-      if (d.error) p.rej(makeRpcError(d.error, typeof d.errorCode === 'number' ? d.errorCode : undefined));
+      if (d.error)
+        p.rej(
+          makeRpcError(
+            d.error,
+            typeof d.errorCode === 'number' ? d.errorCode : undefined,
+            d.errorDetail && typeof d.errorDetail === 'object' ? d.errorDetail : undefined,
+          ),
+        );
       else p.res(d.result);
     };
   });

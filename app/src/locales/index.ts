@@ -1,7 +1,7 @@
 // Translation resources, one JSON file per namespace and language.
-// Chinese is the reference: its files define the keys, and the TypeScript types of t() (resources.d.ts).
+// English is the reference: its files define the keys, and the TypeScript types of t() (resources.d.ts).
 // Every other language must have the same keys and {{placeholders}}; `npm run i18n:check` (part of the build) checks this.
-// To add a namespace: create zh/<ns>.json and en/<ns>.json and list them below.
+// To add a namespace: create en/<ns>.json and zh/<ns>.json and list them below.
 
 import zhAccounts from './zh/accounts.json';
 import zhApp from './zh/app.json';
@@ -18,6 +18,7 @@ import zhBrowserUse from './zh/browserUse.json';
 import zhMcpSettings from './zh/mcpSettings.json';
 import zhComposer from './zh/composer.json';
 import zhDiffView from './zh/diffView.json';
+import zhErrors from './zh/errors.json';
 import zhFilePanel from './zh/filePanel.json';
 import zhFilePreview from './zh/filePreview.json';
 import zhFilesView from './zh/filesView.json';
@@ -79,6 +80,7 @@ import enBrowserUse from './en/browserUse.json';
 import enMcpSettings from './en/mcpSettings.json';
 import enComposer from './en/composer.json';
 import enDiffView from './en/diffView.json';
+import enErrors from './en/errors.json';
 import enFilePanel from './en/filePanel.json';
 import enFilePreview from './en/filePreview.json';
 import enFilesView from './en/filesView.json';
@@ -143,6 +145,7 @@ export const resources = {
     mcpSettings: zhMcpSettings,
     composer: zhComposer,
     diffView: zhDiffView,
+    errors: zhErrors,
     filePanel: zhFilePanel,
     filePreview: zhFilePreview,
     filesView: zhFilesView,
@@ -206,6 +209,7 @@ export const resources = {
     mcpSettings: enMcpSettings,
     composer: enComposer,
     diffView: enDiffView,
+    errors: enErrors,
     filePanel: enFilePanel,
     filePreview: enFilePreview,
     filesView: enFilesView,

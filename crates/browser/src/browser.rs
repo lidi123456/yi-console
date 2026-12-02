@@ -1,6 +1,6 @@
 //! One Chrome process: its tabs, out-of-process iframe sessions, dialogs, console buffers and element refs.
 //! Tabs are tracked from `Target.targetCreated` and attached with flattened sessions; iframes in other processes are
-//! auto-attached per tab, as agent-browser does (`Target.setAutoAttach { flatten: true }`).
+//! auto-attached per tab via `Target.setAutoAttach { flatten: true }`.
 
 use crate::cdp::{Cdp, Event};
 use crate::launch::{self, LaunchOptions};
@@ -13,6 +13,12 @@ use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, watch};
 
 const CONSOLE_LIMIT: usize = 200;
+/// Prefix for notes emitted when a page opens a new tab (filtered out when the AI creates a tab itself)
+pub(crate) const NEW_TAB_NOTE_PREFIX: &str = "Page opened new tab ";
+/// Consistent error substring for refs invalidated by navigation or tab changes
+pub(crate) const ERR_STALE_REF: &str = "is stale";
+/// Consistent error prefix for JavaScript exceptions thrown while evaluating page scripts
+pub(crate) const ERR_PAGE_SCRIPT: &str = "Page script error:";
 
 #[derive(Debug, Clone)]
 pub struct Tab {
@@ -201,7 +207,7 @@ pub struct State {
     /// Where the AI's mouse is, for the live view (screencast frames have no cursor)
     pub pointer: Option<crate::view::Pointer>,
     /// The AI's current tab was closed (by the page or the person): the next call that needs it fails with this
-    /// instead of acting on another tab, as agent-browser's `tab_gone`
+    /// instead of silently acting on another tab
     pub tab_gone: Option<String>,
     /// Headers for requests to one origin only (sent through interception, so they don't leak to other hosts)
     pub scoped_headers: Vec<crate::net::ScopedHeaders>,
@@ -288,11 +294,11 @@ impl Inner {
                     if st.current.as_deref() == Some(id.as_str()) {
                         // The live view keeps showing a tab; the AI is told before it acts on one it didn't pick
                         st.current = st.tabs.last().map(|t| t.target_id.clone());
-                        let left = st.tabs.iter().map(|t| format!("{} {}", t.id, crate::clip(&t.url, 80))).collect::<Vec<_>>().join("，");
+                        let left = st.tabs.iter().map(|t| format!("{} {}", t.id, crate::clip(&t.url, 80))).collect::<Vec<_>>().join(", ");
                         st.tab_gone = Some(if left.is_empty() {
-                            format!("当前标签页 {}（{}）已被关闭，没有其他标签页了：用 browser_tabs action=new 新建", t.id, crate::clip(&t.url, 120))
+                            format!("Current tab {} ({}) was closed and no other tabs remain; use browser_tabs action=new to open one", t.id, crate::clip(&t.url, 120))
                         } else {
-                            format!("当前标签页 {}（{}）已被关闭（页面自己关闭或用户关掉的）。还剩：{left}。用 browser_tabs action=select 选一个再继续", t.id, crate::clip(&t.url, 120))
+                            format!("Current tab {} ({}) was closed (by the page or user). Remaining tabs: {left}. Use browser_tabs action=select to choose one before continuing", t.id, crate::clip(&t.url, 120))
                         });
                     }
                     st.requests.remove(&id);
@@ -413,10 +419,10 @@ impl Inner {
                 let kind = s("type");
                 let message = s("message");
                 if kind == "alert" || kind == "beforeunload" {
-                    // As agent-browser's auto_dialog: these only wait for OK
+                    // Auto-accept alert and beforeunload dialogs since they only wait for OK
                     self.cdp.notify(Some(&sid), "Page.handleJavaScriptDialog", json!({"accept": true}));
                     let mut st = self.state.lock().unwrap();
-                    st.notes.push(format!("页面弹出了 {kind} 对话框，已自动确认：{}", crate::clip(&message, 500)));
+                    st.notes.push(format!("Page opened {kind} dialog (auto-accepted): {}", crate::clip(&message, 500)));
                 } else {
                     let mut st = self.state.lock().unwrap();
                     st.dialog = Some(Dialog { kind, message, default_prompt: s("defaultPrompt"), session: sid });
@@ -432,7 +438,7 @@ impl Inner {
                 let mut st = self.state.lock().unwrap();
                 if let Some(t) = st.tabs.iter_mut().find(|t| t.session == sid) {
                     t.crashed = true;
-                    let note = format!("标签页 {} 的页面崩溃了（{}）：用 browser_open action=reload 重新加载", t.id, crate::clip(&t.url, 120));
+                    let note = format!("Tab {} crashed ({}); use browser_open action=reload to reload it", t.id, crate::clip(&t.url, 120));
                     st.notes.push(note);
                 }
                 drop(st);
@@ -547,7 +553,7 @@ impl Inner {
         }
         let r = async {
             let a = self.cdp.call(None, "Target.attachToTarget", json!({"targetId": target, "flatten": true})).await?;
-            let sid = a["sessionId"].as_str().ok_or_else(|| anyhow!("attach 没有返回 sessionId"))?.to_string();
+            let sid = a["sessionId"].as_str().ok_or_else(|| anyhow!("Target.attachToTarget returned no sessionId"))?.to_string();
             self.state.lock().unwrap().session_tab.insert(sid.clone(), target.to_string());
             self.enable_session(&sid).await?;
             // Crash events, and pages that act as focused even when the window isn't (a headed window behind
@@ -588,7 +594,7 @@ impl Inner {
         if st.current.is_none() {
             st.current = Some(target.into());
         } else if opener {
-            st.notes.push(format!("页面打开了新标签页 {id}（{url}），需要时用 browser_tabs 切换过去"));
+            st.notes.push(format!("{NEW_TAB_NOTE_PREFIX}{id} ({url}); use browser_tabs to switch to it if needed"));
         }
         drop(st);
         self.bump();
@@ -695,7 +701,7 @@ impl Browser {
             op: tokio::sync::Mutex::new(()),
         };
         // The first about:blank tab
-        b.wait_until(Duration::from_secs(10), |st| st.current_tab().is_some()).await.map_err(|_| anyhow!("浏览器没有打开标签页"))?;
+        b.wait_until(Duration::from_secs(10), |st| st.current_tab().is_some()).await.map_err(|_| anyhow!("Browser did not open an initial tab"))?;
         Ok(b)
     }
 
@@ -712,7 +718,7 @@ impl Browser {
     }
 
     /// `alive`, plus the process hasn't exited and answers within a few seconds (a hung browser keeps its socket
-    /// open), as agent-browser checks before every command
+    /// open)
     pub async fn healthy(&self) -> bool {
         if !self.alive() {
             return false;
@@ -759,12 +765,12 @@ impl Browser {
                 return Ok(());
             }
             if self.state().disconnected {
-                bail!("浏览器已退出");
+                bail!("Browser exited");
             }
             match tokio::time::timeout_at(deadline, rx.changed()).await {
                 Ok(Ok(())) => {}
-                Ok(Err(_)) => bail!("浏览器已退出"),
-                Err(_) => bail!("等待超时"),
+                Ok(Err(_)) => bail!("Browser exited"),
+                Err(_) => bail!("Timed out"),
             }
         }
     }
@@ -775,16 +781,16 @@ impl Browser {
         if let Some(g) = st.tab_gone.take() {
             bail!("{g}");
         }
-        let t = st.current_tab().cloned().ok_or_else(|| anyhow!("没有打开的标签页，请用 browser_tabs 新建一个"))?;
+        let t = st.current_tab().cloned().ok_or_else(|| anyhow!("No open tabs; use browser_tabs action=new to open one"))?;
         if t.crashed {
-            bail!("标签页 {} 的页面崩溃了：用 browser_open action=reload 重新加载", t.id);
+            bail!("Tab {} crashed; use browser_open action=reload to reload it", t.id);
         }
         Ok(t)
     }
 
     /// The current tab without the closed/crashed checks (reload of a crashed page, tab listing)
     pub(crate) fn current_raw(&self) -> Result<Tab> {
-        self.state().current_tab().cloned().ok_or_else(|| anyhow!("没有打开的标签页，请用 browser_tabs 新建一个"))
+        self.state().current_tab().cloned().ok_or_else(|| anyhow!("No open tabs; use browser_tabs action=new to open one"))
     }
 
     pub(crate) fn take_notes(&self) -> Vec<String> {
@@ -812,7 +818,7 @@ impl Browser {
             .call(Some(session), "Runtime.evaluate", json!({"expression": expr, "returnByValue": true, "awaitPromise": true}))
             .await?;
         if let Some(e) = r.get("exceptionDetails") {
-            bail!("页面脚本出错：{}", e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or(""));
+            bail!("{ERR_PAGE_SCRIPT} {}", e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or(""));
         }
         Ok(r["result"]["value"].clone())
     }
@@ -829,7 +835,7 @@ impl Browser {
             )
             .await?;
         if let Some(e) = r.get("exceptionDetails") {
-            bail!("页面脚本出错：{}", e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or(""));
+            bail!("{ERR_PAGE_SCRIPT} {}", e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or(""));
         }
         Ok(r["result"]["value"].clone())
     }

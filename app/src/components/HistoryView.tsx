@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
-import { getT, isEn, useLang } from '../i18n';
+import { getT, trErr, useLang } from '../i18n';
 import {
   clearHostHistoryCache,
   entryKey,
@@ -305,8 +305,8 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
         launch: true,
       });
       const first = res.results[0];
-      if (first?.error) {
-        errorToast(first.error);
+      if (first?.error || first?.errorDetail) {
+        errorToast(trErr(first.error ?? '', first.errorDetail));
         return;
       }
       if (first?.sessionId) {
@@ -336,7 +336,8 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
         }
         return next;
       });
-      const firstErr = res.results.find((r) => r.error)?.error;
+      const firstErrItem = res.results.find((r) => r.error || r.errorDetail);
+      const firstErr = firstErrItem ? trErr(firstErrItem.error ?? '', firstErrItem.errorDetail) : '';
       if (res.failed > 0) {
         if (res.imported === 0 && res.skipped === 0) {
           errorToast(firstErr || t('batchImportFailed'));
@@ -428,7 +429,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
         </button>
         <ToolBadge tool={h.tool} size={20} />
         <div className="hi-row-main">
-          <div className="hi-row-title truncate">{h.title}</div>
+          <div className="hi-row-title truncate">{h.title || getT('util')('untitledSession')}</div>
           <div className="hi-row-meta truncate">
             {showFolder && (
               <>
@@ -507,13 +508,13 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
             {pending.length > 0 && (
               <span className="hi-status-pill sync">
                 <span className="spinner mini" />
-                {t('reading')} {pending.map((tk) => TOOL_LABEL[tk]).join(isEn() ? ', ' : '、')}…
+                {t('reading')} {pending.map((tk) => TOOL_LABEL[tk]).join(getT('util')('listSep'))}…
               </span>
             )}
             {syncingTools.length > 0 && (
               <span className="hi-status-pill sync">
                 <span className="spinner mini" />
-                {t('bgSyncing', { tools: syncingTools.map((tk) => TOOL_LABEL[tk]).join(isEn() ? ', ' : '、') })}
+                {t('bgSyncing', { tools: syncingTools.map((tk) => TOOL_LABEL[tk]).join(getT('util')('listSep')) })}
               </span>
             )}
             <div className="hi-head-right">
@@ -746,7 +747,7 @@ export function HistoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
                       <Icon name="x" />
                     </button>
                     <ToolBadge tool={sel.tool} size={22} />
-                    <div className="hi-pv-title">{sel.title}</div>
+                    <div className="hi-pv-title">{sel.title || getT('util')('untitledSession')}</div>
                   </div>
                   <div className="hi-pv-chips">
                     {sel.cwd && <span className="hi-pv-chip">{shortPath(sel.cwd, home)}</span>}

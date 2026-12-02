@@ -455,10 +455,7 @@ fn deduplicate_history_entries(
                 if path.is_some() {
                     *existing_path = path;
                 }
-                if existing.title.is_empty()
-                    || existing.title == "(无标题)"
-                    || existing.title == "(Cursor 会话)"
-                {
+                if existing.title.is_empty() {
                     existing.title = fallback_title;
                 }
                 if existing.cwd.is_empty() {
@@ -475,22 +472,33 @@ fn deduplicate_history_entries(
     deduped
 }
 
+fn session_not_found(tool: &str, id: &str) -> anyhow::Error {
+    AppError::coded(
+        error_codes::NOT_FOUND,
+        "history.sessionNotFound",
+        format!("{tool} session not found: {id}"),
+    )
+    .param("tool", tool)
+    .param("id", id)
+    .into()
+}
+
 /// Read conversation events using `data_dir` first when targeting an isolated account profile.
 pub fn read_in(tool: ToolKind, id: &str, data_dir: Option<&Path>) -> Result<Vec<EventBody>> {
     match tool {
         ToolKind::Claude => {
             let p = find_tool_file_in(tool, id, data_dir)
-                .ok_or_else(|| anyhow!("找不到 Claude 会话 {id}"))?;
+                .ok_or_else(|| session_not_found("Claude", id))?;
             read_claude_limited(&p, None).map(|(evs, _)| evs)
         }
         ToolKind::Codex => {
             let p = find_tool_file_in(tool, id, data_dir)
-                .ok_or_else(|| anyhow!("找不到 Codex 会话 {id}"))?;
+                .ok_or_else(|| session_not_found("Codex", id))?;
             read_codex_limited(&p, None).map(|(evs, _)| evs)
         }
         ToolKind::Qoder => {
             let p = find_tool_file_in(tool, id, data_dir)
-                .ok_or_else(|| anyhow!("找不到 Qoder 会话 {id}"))?;
+                .ok_or_else(|| session_not_found("Qoder", id))?;
             read_claude_limited(&p, None).map(|(evs, _)| evs)
         }
         _ => read(tool, id),
@@ -509,24 +517,28 @@ pub fn read_limited(
 ) -> Result<(Vec<EventBody>, bool, Option<u64>)> {
     match tool {
         ToolKind::Claude => {
-            let p = find_claude_file(id).ok_or_else(|| anyhow!("找不到 Claude 会话 {id}"))?;
+            let p = find_claude_file(id).ok_or_else(|| session_not_found("Claude", id))?;
             let size = std::fs::metadata(&p).ok().map(|m| m.len());
             let (evs, truncated) = read_claude_limited(&p, max_events)?;
             Ok((evs, truncated, size))
         }
         ToolKind::Codex => {
-            let p = find_codex_file(id).ok_or_else(|| anyhow!("找不到 Codex 会话 {id}"))?;
+            let p = find_codex_file(id).ok_or_else(|| session_not_found("Codex", id))?;
             let size = std::fs::metadata(&p).ok().map(|m| m.len());
             let (evs, truncated) = read_codex_limited(&p, max_events)?;
             Ok((evs, truncated, size))
         }
         ToolKind::Qoder => {
-            let p = find_qoder_file(id).ok_or_else(|| anyhow!("找不到 Qoder 会话 {id}"))?;
+            let p = find_qoder_file(id).ok_or_else(|| session_not_found("Qoder", id))?;
             let size = std::fs::metadata(&p).ok().map(|m| m.len());
             let (evs, truncated) = read_claude_limited(&p, max_events)?;
             Ok((evs, truncated, size))
         }
-        _ => Err(anyhow!("该工具的历史需要“继续会话”后才能查看")),
+        _ => Err(AppError::unsupported(
+            "history.resumeRequiredToView",
+            "Resume this session to view history for this tool",
+        )
+        .into()),
     }
 }
 
@@ -1482,10 +1494,7 @@ fn scan_claude_fast(p: &Path, mtime: i64, size: u64) -> Option<HistoryEntry> {
         tool: ToolKind::Claude,
         id,
         cwd,
-        title: truncate(
-            &ai_title.or(first_user).unwrap_or_else(|| "(无标题)".into()),
-            100,
-        ),
+        title: truncate(&ai_title.or(first_user).unwrap_or_default(), 100),
         updated_at: if last_ts > 0 { last_ts } else { mtime },
         message_count: small.then_some(count),
         readable: true,
@@ -1744,7 +1753,7 @@ fn scan_codex_fast(p: &Path, mtime: i64, size: u64) -> Option<HistoryEntry> {
         tool: ToolKind::Codex,
         id,
         cwd,
-        title: truncate(&title.unwrap_or_else(|| "(无标题)".into()), 100),
+        title: truncate(&title.unwrap_or_default(), 100),
         updated_at: if last_ts > 0 { last_ts } else { mtime },
         message_count: small.then_some(count),
         readable: true,
@@ -1926,7 +1935,7 @@ fn scan_kiro_json(p: &Path, mtime: i64, _size: u64) -> Option<HistoryEntry> {
         tool: ToolKind::Kiro,
         id,
         cwd,
-        title: truncate(&title_raw.unwrap_or_else(|| "(无标题)".into()), 100),
+        title: truncate(&title_raw.unwrap_or_default(), 100),
         updated_at,
         message_count: None,
         readable: false,
@@ -1978,7 +1987,7 @@ async fn list_kiro(program: &Path) -> Result<Vec<HistoryEntry>> {
                 tool: ToolKind::Kiro,
                 id: s["sessionId"].as_str().unwrap_or("").to_string(),
                 cwd: cwd.clone(),
-                title: truncate(s["title"].as_str().unwrap_or("(无标题)"), 100),
+                title: truncate(s["title"].as_str().unwrap_or(""), 100),
                 updated_at: s["updatedAt"].as_str().and_then(parse_iso).unwrap_or(0),
                 message_count: s["messageCount"].as_u64(),
                 readable: false,
@@ -2024,8 +2033,18 @@ async fn list_acp_singleflight(
         Role::Follower(mut rx) => {
             let waited = tokio::time::timeout(Duration::from_secs(25), rx.wait_for(|v| v.is_some()))
                 .await
-                .map_err(|_| anyhow!("等待并发 ACP 探测超时"))?
-                .map_err(|_| anyhow!("并发 ACP 探测已取消"))?;
+                .map_err(|_| {
+                    AppError::timeout(
+                        "history.acpProbeTimeout",
+                        "Timed out waiting for concurrent ACP probe",
+                    )
+                })?
+                .map_err(|_| {
+                    AppError::i18n(
+                        "history.acpProbeCancelled",
+                        "Concurrent ACP probe was cancelled",
+                    )
+                })?;
             match waited.as_ref().expect("wait_for guarantees Some") {
                 Ok(entries) => Ok(entries.clone()),
                 Err(msg) => Err(anyhow!("{msg}")),
@@ -2094,7 +2113,7 @@ async fn list_acp(
                             tool,
                             id: s["sessionId"].as_str().unwrap_or("").to_string(),
                             cwd: s["cwd"].as_str().unwrap_or("").to_string(),
-                            title: truncate(s["title"].as_str().unwrap_or("(无标题)"), 100),
+                            title: truncate(s["title"].as_str().unwrap_or(""), 100),
                             updated_at: s["updatedAt"].as_str().and_then(parse_iso).unwrap_or(0),
                             message_count: None,
                             readable: false,
@@ -2168,7 +2187,13 @@ pub fn cursor_session_exists(id: &str, terminal: bool) -> bool {
 /// Cursor keeps separate session copies for chat mode (ACP) and the terminal UI.
 pub fn cursor_handoff(id: &str, cwd: &str, to_terminal: bool) -> Result<()> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        anyhow::bail!("Cursor 会话 id 无效: {id}");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "history.invalidCursorSessionId",
+            format!("Invalid Cursor session ID: {id}"),
+        )
+        .param("id", id)
+        .into());
     }
     let root = crate::paths::home().join(".cursor");
     let acp = root.join("acp-sessions").join(id);
@@ -2267,7 +2292,7 @@ fn read_cursor_session_dir(dir: &Path, id: String) -> Option<HistoryEntry> {
         .and_then(|m| m.title.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("(Cursor 会话)");
+        .unwrap_or("");
     let file_size = std::fs::metadata(&db_path).ok().map(|m| m.len());
     Some(HistoryEntry {
         tool: ToolKind::Cursor,
@@ -2294,14 +2319,14 @@ fn list_cursor_local() -> Vec<HistoryEntry> {
                 let old_title = prev.title.clone();
                 let old_cwd = prev.cwd.clone();
                 *prev = e;
-                if prev.title == "(Cursor 会话)" {
+                if prev.title.is_empty() {
                     prev.title = old_title;
                 }
                 if prev.cwd.is_empty() {
                     prev.cwd = old_cwd;
                 }
             } else {
-                if prev.title == "(Cursor 会话)" && e.title != "(Cursor 会话)" {
+                if prev.title.is_empty() && !e.title.is_empty() {
                     prev.title = e.title;
                 }
                 if prev.cwd.is_empty() && !e.cwd.is_empty() {
@@ -2353,9 +2378,7 @@ fn merge_cursor_acp_metadata(local: &mut Vec<HistoryEntry>, acp: &[HistoryEntry]
     for a in acp {
         if let Some(&i) = idx.get(&a.id) {
             let e = &mut local[i];
-            if (e.title == "(Cursor 会话)" || e.title == "(无标题)" || e.title.is_empty())
-                && !a.title.is_empty()
-            {
+            if e.title.is_empty() && !a.title.is_empty() {
                 e.title = a.title.clone();
             }
             if e.cwd.is_empty() && !a.cwd.is_empty() {
@@ -2390,17 +2413,17 @@ mod tests {
         let p = dir.path().join("abc.jsonl");
         let mut f = File::create(&p).unwrap();
         writeln!(f, r#"{{"type":"user","isMeta":true,"message":{{"role":"user","content":"<x>"}},"cwd":"/w","timestamp":"2026-01-01T00:00:00Z"}}"#).unwrap();
-        writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":"修个 bug"}},"cwd":"/w","timestamp":"2026-01-01T00:00:01Z"}}"#).unwrap();
-        writeln!(f, r#"{{"type":"assistant","message":{{"id":"m1","content":[{{"type":"text","text":"好"}},{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"ls"}}}}]}},"cwd":"/w","timestamp":"2026-01-01T00:00:02Z"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":"fix a bug"}},"cwd":"/w","timestamp":"2026-01-01T00:00:01Z"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"assistant","message":{{"id":"m1","content":[{{"type":"text","text":"ok"}},{{"type":"tool_use","id":"t1","name":"Bash","input":{{"command":"ls"}}}}]}},"cwd":"/w","timestamp":"2026-01-01T00:00:02Z"}}"#).unwrap();
         writeln!(f, r#"{{"type":"user","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t1","content":"a.txt"}}]}},"cwd":"/w","timestamp":"2026-01-01T00:00:03Z"}}"#).unwrap();
-        writeln!(f, r#"{{"type":"ai-title","aiTitle":"修复问题"}}"#).unwrap();
+        writeln!(f, r#"{{"type":"ai-title","aiTitle":"Fix issue"}}"#).unwrap();
         drop(f);
         let e = scan_claude(&p, 0).unwrap();
-        assert_eq!(e.title, "修复问题");
+        assert_eq!(e.title, "Fix issue");
         assert_eq!(e.cwd, "/w");
         let (evs, truncated) = read_claude_limited(&p, None).unwrap();
         assert!(!truncated);
-        assert!(matches!(&evs[0], EventBody::UserMessage { text, .. } if text == "修个 bug"));
+        assert!(matches!(&evs[0], EventBody::UserMessage { text, .. } if text == "fix a bug"));
         assert!(matches!(&evs[1], EventBody::AssistantText { .. }));
         assert!(matches!(&evs[2], EventBody::ToolCall { name, .. } if name == "Bash"));
         assert!(matches!(&evs[3], EventBody::ToolResult { output, .. } if output == "a.txt"));
@@ -2431,7 +2454,7 @@ mod tests {
         }
         writeln!(
             f,
-            r#"{{"timestamp":"2026-05-01T00:01:00Z","type":"event_msg","payload":{{"type":"user_message","message":"优化历史导入速度"}}}}"#
+            r#"{{"timestamp":"2026-05-01T00:01:00Z","type":"event_msg","payload":{{"type":"user_message","message":"Optimize history import speed"}}}}"#
         )
         .unwrap();
         // Pad another >400 KiB of tool outputs
@@ -2453,7 +2476,7 @@ mod tests {
         let e = scan_codex_fast(&p, 0, sz).unwrap();
         assert_eq!(e.id, "codex-big-1");
         assert_eq!(e.cwd, "/repo/app");
-        assert_eq!(e.title, "优化历史导入速度");
+        assert_eq!(e.title, "Optimize history import speed");
         assert_eq!(e.updated_at, parse_iso("2026-05-02T12:30:00Z").unwrap());
         assert_eq!(e.message_count, None);
         assert_eq!(e.file_size, Some(sz));
@@ -2466,14 +2489,14 @@ mod tests {
         let valid_log = dir.path().join("kiro-1.jsonl");
         std::fs::write(
             &valid_json,
-            r#"{"session_id":"kiro-1","cwd":"\\\\?\\D:\\code\\proj","title":"排查问题","updated_at":"2026-11-01T10:00:00Z","session_state":{"huge":[1,2,3]}}"#,
+            r#"{"session_id":"kiro-1","cwd":"\\\\?\\D:\\code\\proj","title":"Investigate issue","updated_at":"2026-11-01T10:00:00Z","session_state":{"huge":[1,2,3]}}"#,
         )
         .unwrap();
         std::fs::write(&valid_log, "line\n").unwrap();
         let e = scan_kiro_json(&valid_json, 0, 0).unwrap();
         assert_eq!(e.id, "kiro-1");
         assert_eq!(e.cwd, r"D:\code\proj");
-        assert_eq!(e.title, "排查问题");
+        assert_eq!(e.title, "Investigate issue");
         assert_eq!(e.file_size, Some(5));
 
         let empty_json = dir.path().join("kiro-empty.json");
@@ -2677,11 +2700,11 @@ mod codebuddy_tests {
         let p = d.join("s1.jsonl");
         std::fs::write(&p, concat!(
             r#"{"id":"a","timestamp":1,"type":"message","role":"user","content":[{"type":"input_text","text":"<command-name>/clear</command-name>"}],"providerData":{"skipRun":true},"sessionId":"s1","cwd":"d:\\x"}"#, "\n",
-            r#"{"id":"b","timestamp":5,"type":"message","role":"user","content":[{"type":"input_text","text":"帮我写个命令"}],"sessionId":"s1","cwd":"d:\\x"}"#, "\n",
-            r#"{"id":"c","timestamp":9,"type":"message","role":"assistant","content":[{"type":"output_text","text":"好的"}],"sessionId":"s1","cwd":"d:\\x"}"#, "\n",
+            r#"{"id":"b","timestamp":5,"type":"message","role":"user","content":[{"type":"input_text","text":"Write a command for me"}],"sessionId":"s1","cwd":"d:\\x"}"#, "\n",
+            r#"{"id":"c","timestamp":9,"type":"message","role":"assistant","content":[{"type":"output_text","text":"Sure"}],"sessionId":"s1","cwd":"d:\\x"}"#, "\n",
         )).unwrap();
         let e = super::scan_codebuddy(&p, 0).unwrap();
-        assert_eq!((e.id.as_str(), e.cwd.as_str(), e.title.as_str(), e.message_count, e.updated_at), ("s1", "d:\\x", "帮我写个命令", Some(2), 9));
+        assert_eq!((e.id.as_str(), e.cwd.as_str(), e.title.as_str(), e.message_count, e.updated_at), ("s1", "d:\\x", "Write a command for me", Some(2), 9));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

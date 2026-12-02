@@ -1,7 +1,7 @@
 import DOMPurify from 'dompurify';
 import { Marked, marked, type MarkedExtension, type Tokens } from 'marked';
 import { formatLineRange, parseContextMessage } from './contextRefs';
-import { getT, isEn } from './i18n';
+import { getT } from './i18n';
 import { createMathMarkdownExtensions, isClosedMathFence, type MathItem } from './mathMarkdown';
 import { fmtTokens } from './statsCore';
 import type { HubEvent, SessionInfo, SessionStatus, Usage } from './types';
@@ -229,9 +229,9 @@ export function timeAgo(ms: number): string {
   if (!ms) return '';
   const d = (Date.now() - ms) / 1000;
   if (d < 60) return tx('justNow');
-  if (d < 3600) return isEn() ? `${Math.floor(d / 60)}m ago` : `${Math.floor(d / 60)} 分钟前`;
-  if (d < 86400) return isEn() ? `${Math.floor(d / 3600)}h ago` : `${Math.floor(d / 3600)} 小时前`;
-  if (d < 86400 * 7) return isEn() ? `${Math.floor(d / 86400)}d ago` : `${Math.floor(d / 86400)} 天前`;
+  if (d < 3600) return tx('minutesAgo', { n: Math.floor(d / 60) });
+  if (d < 86400) return tx('hoursAgo', { n: Math.floor(d / 3600) });
+  if (d < 86400 * 7) return tx('daysAgo', { n: Math.floor(d / 86400) });
   const t = new Date(ms);
   return `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
 }
@@ -252,30 +252,31 @@ export function fmtUsage(u?: Usage): string {
   return parts.join(' · ');
 }
 
-const STATUS_LABEL_ZH: Record<SessionStatus, string> = {
-  starting: '启动中',
-  idle: '空闲',
-  running: '运行中',
-  'waiting-permission': '等你确认',
-  exited: '已退出',
-  error: '出错',
+const STATUS_LABEL_KEYS: Record<SessionStatus, 'statusStarting' | 'statusIdle' | 'statusRunning' | 'statusWaitingPermission' | 'statusExited' | 'statusError'> = {
+  starting: 'statusStarting',
+  idle: 'statusIdle',
+  running: 'statusRunning',
+  'waiting-permission': 'statusWaitingPermission',
+  exited: 'statusExited',
+  error: 'statusError',
 };
 
-const STATUS_LABEL_EN: Record<SessionStatus, string> = {
-  starting: 'Starting',
-  idle: 'Idle',
-  running: 'Running',
-  'waiting-permission': 'Waiting approval',
-  exited: 'Exited',
-  error: 'Error',
-};
-
-export const STATUS_LABEL: Record<SessionStatus, string> = new Proxy(STATUS_LABEL_ZH, {
-  get(target, prop: string) {
-    if (isEn() && prop in STATUS_LABEL_EN) return STATUS_LABEL_EN[prop as SessionStatus];
-    return target[prop as SessionStatus];
+export const STATUS_LABEL: Record<SessionStatus, string> = new Proxy(
+  {
+    starting: 'Starting',
+    idle: 'Idle',
+    running: 'Running',
+    'waiting-permission': 'Waiting approval',
+    exited: 'Exited',
+    error: 'Error',
   },
-});
+  {
+    get(target, prop: string) {
+      if (prop in STATUS_LABEL_KEYS) return tx(STATUS_LABEL_KEYS[prop as SessionStatus]);
+      return target[prop as SessionStatus];
+    },
+  },
+);
 
 export function fmtSize(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -321,11 +322,11 @@ function fullTime(ms: number): string {
 /** Export a session as Markdown: user messages, reply text and tool call summaries; thinking and tool output are not exported */
 export function sessionMarkdown(info: SessionInfo, events: HubEvent[], toolLabel: string): string {
   const out: string[] = [`# ${info.title || tx('untitledSession')}`, ''];
-  out.push(isEn() ? `- Tool: ${toolLabel}${info.model ? ` (${info.model})` : ''}` : `- 工具：${toolLabel}${info.model ? `（${info.model}）` : ''}`);
-  out.push(isEn() ? `- Directory: \`${info.cwd}\`` : `- 目录：\`${info.cwd}\``);
-  out.push(isEn() ? `- Time: ${fullTime(info.createdAt)} – ${fullTime(info.updatedAt)}` : `- 时间：${fullTime(info.createdAt)} ～ ${fullTime(info.updatedAt)}`);
+  out.push(info.model ? tx('mdToolWithModel', { tool: toolLabel, model: info.model }) : tx('mdTool', { tool: toolLabel }));
+  out.push(tx('mdDir', { cwd: info.cwd }));
+  out.push(tx('mdTime', { from: fullTime(info.createdAt), to: fullTime(info.updatedAt) }));
   const usage = fmtUsage(info.usage);
-  if (usage) out.push(isEn() ? `- Usage: ${usage}` : `- 用量：${usage}`);
+  if (usage) out.push(tx('mdUsage', { usage }));
   out.push('');
   let lastRole = '';
   const tools = new Set<string>();
@@ -346,7 +347,7 @@ export function sessionMarkdown(info: SessionInfo, events: HubEvent[], toolLabel
         out.push(`> 📎 ${chips.join(' · ')}`, '');
       }
       if (parsed.text) out.push(parsed.text, '');
-      if (e.images?.length) out.push(isEn() ? `*(${e.images.length} image(s) attached)*` : `*（附 ${e.images.length} 张图片）*`, '');
+      if (e.images?.length) out.push(tx('mdImagesAttached', { count: e.images.length }), '');
       lastRole = 'user';
     } else if (e.kind === 'assistant_text') {
       if (lastRole !== 'assistant') out.push(`### 🤖 ${toolLabel}`, '');
@@ -355,7 +356,7 @@ export function sessionMarkdown(info: SessionInfo, events: HubEvent[], toolLabel
     } else if (e.kind === 'tool_call' && !tools.has(e.id)) {
       tools.add(e.id);
       if (lastRole !== 'assistant') out.push(`### 🤖 ${toolLabel}`, '');
-      out.push(`> 🔧 ${e.name}${e.title ? `${isEn() ? ': ' : '：'}${e.title.replace(/\n/g, ' ')}` : ''}`, '');
+      out.push(e.title ? tx('mdToolCall', { name: e.name, title: e.title.replace(/\n/g, ' ') }) : `> 🔧 ${e.name}`, '');
       lastRole = 'assistant';
     } else if (e.kind === 'error') {
       out.push(`> ⚠️ ${e.message}`, '');

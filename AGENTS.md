@@ -43,7 +43,7 @@ Protocol and backend
 - Host configs sent to the frontend go through `redact()`; a save that comes back with `********` keeps the original value.
 - `DAEMON_VERSION` includes the commit hash; don't change it back to just the package version.
 - The local daemon always runs from `~/.yi-console/bin/yi-agentd`; never run or autostart the sidecar from the install directory.
-- The daemon's error messages are in Chinese (translated for the English UI by `app/src/i18n.ts`).
+- All runtime logs, CLI output, code comments, and backend fallback messages are in English (zero Chinese in source files). User-facing backend errors and system notices carry structured `key` + `params` (`ErrorDetail` on `RpcError.data` and optional `key`/`params` on `EventBody`) mapped to bilingual UI copy via `app/src/locales/{en,zh}/errors.json`.
 
 Frontend
 - The backend handles requests on one connection concurrently: input that must stay ordered (e.g. terminal keystrokes) is queued in the frontend.
@@ -53,7 +53,7 @@ Frontend
 - The main window has a CSP (`app.security.csp` in `tauri.conf.json`, reused by yi-web): no inline `<script>`, `on*=` handlers, `eval` / `new Function`, workers or wasm. Loading a new kind of source means extending the policy; details in [frontend-ui.md](docs/internals/frontend-ui.md).
 - Dark-theme CSS variables are written twice (the `prefers-color-scheme` block and `:root[data-theme='dark']`); in JS use `isAppDark()`. `app/tests/styles-layers.test.mjs` enforces dark parity, balanced braces, and clean layer imports across `app/src/styles/`.
 - Text in chat / editor areas uses the font-size variables (`--fs-chat`, `--fs-editor`, …), not fixed px. The only bundled web font is Inter (`@fontsource-variable/inter`); CJK falls back to system fonts.
-- `app/src/styles.css` is an ordered `@import` manifest over `app/src/styles/*.css`; keep `@import` order intact. Tokens/dark-mode pairs live in `app/src/styles/tokens.css`, shell background rules in `app/src/styles/buzz-look.css`, sidebar overrides in `app/src/styles/sidebar.css`, and refreshed chat/composer overrides in `app/src/styles/chat-refresh.css`. Host-related entries go into the host row's menu, not new buttons.
+- `app/src/styles.css` is an ordered `@import` manifest over `app/src/styles/*.css`; keep `@import` order intact. Tokens/dark-mode pairs live in `app/src/styles/tokens.css`, shell background rules in `app/src/styles/shell-look.css`, sidebar overrides in `app/src/styles/sidebar.css`, and refreshed chat/composer overrides in `app/src/styles/chat-refresh.css`. Host-related entries go into the host row's menu, not new buttons.
 - Panel toggles (terminal, file panel) are per session; don't make them global.
 - UI text is bilingual via i18next: add every new key to both `app/src/locales/zh/` and `en/`, one key per whole sentence with placeholders (no concatenation), and include `useLang()`'s lang in `useMemo` deps for translated text. `npm run i18n:check` enforces keys and placeholders. Details in [frontend-ui.md](docs/internals/frontend-ui.md).
 

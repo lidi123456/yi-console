@@ -58,7 +58,7 @@ fn args() -> Result<Args> {
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
-        let mut v = || it.next().ok_or_else(|| anyhow!("{k} 缺少取值"));
+        let mut v = || it.next().ok_or_else(|| anyhow!("missing value for {k}"));
         match k.as_str() {
             "--listen" => a.listen = v()?,
             "--dist" => a.dist = PathBuf::from(v()?),
@@ -67,7 +67,7 @@ fn args() -> Result<Args> {
             "--token" => a.token = v()?,
             "--bots" if cfg!(feature = "bots") => a.bots = true,
             "--bundled-connectors" | "--bundled-plugins" if cfg!(feature = "bots") => a.bundled_connectors = Some(PathBuf::from(v()?)),
-            _ => return Err(anyhow!("未知参数 {k}")),
+            _ => return Err(anyhow!("unknown argument {k}")),
         }
     }
     Ok(a)
@@ -238,6 +238,9 @@ async fn ws(s: TcpStream, hub: Arc<ClientHub>, tx: broadcast::Sender<Value>) -> 
                     let mut obj = json!({ "id": id, "error": format!("{e:#}") });
                     if let Some(code) = yi_client::error_code(&e) {
                         obj["errorCode"] = json!(code);
+                    }
+                    if let Some(detail) = yi_client::error_detail(&e) {
+                        obj["errorDetail"] = json!(detail);
                     }
                     obj
                 }

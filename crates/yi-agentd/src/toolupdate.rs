@@ -5,14 +5,14 @@
 //! published version is only known for tools on npm; the others show an upgrade button without a version to compare.
 
 use crate::hub::Hub;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
-use yi_proto::{methods, ToolKind};
+use yi_proto::{error_codes, methods, AppError, ErrorDetail, ToolKind};
 
 /// An update command still running after this long is ended
 const MAX_RUN: Duration = Duration::from_secs(600);
@@ -48,6 +48,8 @@ pub struct ToolJob {
     /// Set when finished: whether the update command succeeded
     pub ok: Option<bool>,
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<ErrorDetail>,
     /// Versions reported by `--version` before and after
     pub from: Option<String>,
     pub to: Option<String>,
@@ -61,7 +63,7 @@ fn jobs() -> &'static Mutex<HashMap<ToolKind, ToolJob>> {
     J.get_or_init(Default::default)
 }
 
-type Latest = (i64, Result<String, String>);
+type Latest = (i64, Result<String, (String, ErrorDetail)>);
 fn latest_cache() -> &'static Mutex<HashMap<ToolKind, Latest>> {
     static C: OnceLock<Mutex<HashMap<ToolKind, Latest>>> = OnceLock::new();
     C.get_or_init(Default::default)
@@ -80,21 +82,35 @@ fn install_via(path: &Path) -> &'static str {
     }
 }
 
-fn npm_latest(pkg: &str) -> Result<String, String> {
+fn npm_latest(pkg: &str) -> Result<String, (String, ErrorDetail)> {
     let reg = std::env::var("npm_config_registry")
         .or_else(|_| std::env::var("NPM_CONFIG_REGISTRY"))
         .unwrap_or_else(|_| "https://registry.npmjs.org".into());
     let url = format!("{}/{pkg}/latest", reg.trim_end_matches('/'));
+    let map_err = |cause: String| {
+        (
+            format!("Failed to check latest version: {cause}"),
+            ErrorDetail::new("toolUpdate.checkLatestFailed").param("cause", cause),
+        )
+    };
     let mut resp = ureq::get(&url)
         .header("Accept", "application/json")
         .config()
         .timeout_global(Some(Duration::from_secs(15)))
         .build()
         .call()
-        .map_err(|e| format!("查询最新版本失败：{e}"))?;
-    let v: Value = serde_json::from_str(&resp.body_mut().read_to_string().map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    v["version"].as_str().map(str::to_string).ok_or_else(|| "查询最新版本失败：返回内容里没有版本号".into())
+        .map_err(|e| map_err(e.to_string()))?;
+    let body = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| map_err(e.to_string()))?;
+    let v: Value = serde_json::from_str(&body).map_err(|e| map_err(e.to_string()))?;
+    v["version"].as_str().map(str::to_string).ok_or_else(|| {
+        (
+            "Failed to check latest version: response is missing version field".into(),
+            ErrorDetail::new("toolUpdate.checkLatestMissingVersion"),
+        )
+    })
 }
 
 /// `tools.latest`
@@ -112,7 +128,12 @@ pub fn latest(hub: &Hub, refresh: bool) -> Value {
         .map(|(k, p)| (k, std::thread::spawn(move || npm_latest(p))))
         .collect();
     for (k, h) in lookups {
-        let r = h.join().unwrap_or_else(|_| Err("查询最新版本失败".into()));
+        let r = h.join().unwrap_or_else(|_| {
+            Err((
+                "Failed to check latest version".into(),
+                ErrorDetail::new("toolUpdate.checkLatestPanicked"),
+            ))
+        });
         latest_cache().lock().unwrap().insert(k, (now, r));
     }
     let cache = latest_cache().lock().unwrap();
@@ -127,7 +148,10 @@ pub fn latest(hub: &Hub, refresh: bool) -> Value {
         }
         match cache.get(&t.kind).filter(|_| t.available) {
             Some((_, Ok(l))) => v["latest"] = json!(l),
-            Some((_, Err(e))) => v["error"] = json!(e),
+            Some((_, Err((e, d)))) => {
+                v["error"] = json!(e);
+                v["errorDetail"] = json!(d);
+            }
             None => {}
         }
         out.insert(t.kind.as_str().into(), v);
@@ -144,19 +168,41 @@ pub fn latest(hub: &Hub, refresh: bool) -> Value {
 
 /// `tools.update`: checks, then runs the update in the background and returns at once
 pub async fn start(hub: &Arc<Hub>, kind: ToolKind) -> Result<Value> {
-    let args = update_args(kind).ok_or_else(|| anyhow!("这个工具不能升级"))?;
+    let args = update_args(kind).ok_or_else(|| {
+        AppError::unsupported("toolUpdate.notUpgradable", "This tool cannot be upgraded")
+    })?;
     let info = crate::server::tools(hub, false).into_iter().find(|t| t.kind == kind);
     let Some(path) = info.as_ref().and_then(|t| t.path.clone()).filter(|_| info.as_ref().is_some_and(|t| t.available)) else {
-        bail!("这台机器上没有安装 {}", kind.as_str());
+        bail!(
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "toolUpdate.notInstalled",
+                format!("{} is not installed on this machine", kind.as_str()),
+            )
+            .param("tool", kind.as_str())
+        );
     };
     if jobs().lock().unwrap().values().any(|j| j.running) {
-        bail!("另一个工具正在升级，等它完成后再试");
+        bail!(AppError::busy(
+            "toolUpdate.anotherRunning",
+            "Another tool upgrade is in progress; try again after it finishes",
+        ));
     }
     // Windows won't replace a running .exe, so idle sessions' processes are ended first (they restart on the next
     // message, like the idle release); sessions in a turn block the upgrade on every system
     let (busy, released) = hub.tool_in_use(kind, cfg!(windows));
     if busy > 0 {
-        bail!("有 {busy} 个 {} 会话正在使用，等它们结束后再升级", kind.as_str());
+        bail!(
+            AppError::busy(
+                "toolUpdate.sessionsInUse",
+                format!(
+                    "{busy} {} session(s) are currently in use; try again after they finish",
+                    kind.as_str()
+                ),
+            )
+            .param("count", busy)
+            .param("tool", kind.as_str())
+        );
     }
     for _ in 0..50 {
         if released.iter().all(|tx| tx.is_closed()) {
@@ -167,7 +213,10 @@ pub async fn start(hub: &Arc<Hub>, kind: ToolKind) -> Result<Value> {
     {
         let mut g = jobs().lock().unwrap();
         if g.values().any(|j| j.running) {
-            bail!("另一个工具正在升级，等它完成后再试");
+            bail!(AppError::busy(
+                "toolUpdate.anotherRunning",
+                "Another tool upgrade is in progress; try again after it finishes",
+            ));
         }
         g.insert(
             kind,
@@ -182,10 +231,16 @@ pub async fn start(hub: &Arc<Hub>, kind: ToolKind) -> Result<Value> {
     publish(hub, kind, None, None);
     let hub2 = hub.clone();
     tokio::spawn(async move {
-        let (ok, error) = match run(&hub2, kind, Path::new(&path), args).await {
-            Ok(true) => (true, None),
-            Ok(false) => (false, None),
-            Err(e) => (false, Some(e.to_string())),
+        let (ok, error, error_detail) = match run(&hub2, kind, Path::new(&path), args).await {
+            Ok(true) => (true, None, None),
+            Ok(false) => (false, None, None),
+            Err(e) => {
+                let detail = e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<AppError>())
+                    .and_then(|a| a.detail.clone());
+                (false, Some(e.to_string()), detail)
+            }
         };
         let hub3 = hub2.clone();
         // Re-detect: the update may have moved the executable or changed its version
@@ -202,6 +257,7 @@ pub async fn start(hub: &Arc<Hub>, kind: ToolKind) -> Result<Value> {
                 j.running = false;
                 j.ok = Some(ok);
                 j.error = error;
+                j.error_detail = error_detail;
                 j.to = tools.iter().find(|t| t.kind == kind).and_then(|t| t.version.clone());
                 j.finished_at = Some(crate::util::now_ms());
             }
@@ -271,7 +327,13 @@ async fn run(hub: &Arc<Hub>, kind: ToolKind, path: &Path, args: &[&str]) -> Resu
         publish(hub, kind, Some(&l), None);
     };
     line(&format!("$ {} {}", path.display(), args.join(" ")));
-    let mut child = cmd.spawn().map_err(|e| anyhow!("启动升级命令失败：{e}"))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        AppError::i18n(
+            "toolUpdate.spawnFailed",
+            format!("Failed to start update command: {e}"),
+        )
+        .param("cause", e.to_string())
+    })?;
     let tree = crate::proctree::Tree::attach(&child);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     for r in [
@@ -316,7 +378,14 @@ async fn run(hub: &Arc<Hub>, kind: ToolKind, path: &Path, args: &[&str]) -> Resu
             _ = tokio::time::sleep_until(deadline) => {
                 tree.kill();
                 let _ = child.wait().await;
-                bail!("升级命令超过 {} 分钟没有结束，已停止", MAX_RUN.as_secs() / 60);
+                let minutes = MAX_RUN.as_secs() / 60;
+                bail!(
+                    AppError::timeout(
+                        "toolUpdate.timeout",
+                        format!("Update command did not finish within {minutes} minutes and was stopped"),
+                    )
+                    .param("minutes", minutes)
+                );
             }
         }
     };

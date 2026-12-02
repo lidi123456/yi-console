@@ -35,7 +35,7 @@ pub(super) enum ElicitPropKind {
 }
 
 
-pub(super) fn elicit_title(tool: ToolKind, msg: Option<&str>) -> String {
+pub(super) fn elicit_title(tool: ToolKind, msg: Option<&str>) -> (String, Option<ErrorDetail>) {
     let m = msg.map(str::trim).unwrap_or("");
     let generic = m.is_empty()
         || m == "The agent has a question."
@@ -49,9 +49,12 @@ pub(super) fn elicit_title(tool: ToolKind, msg: Option<&str>) -> String {
             ToolKind::Codebuddy => "CodeBuddy",
             _ => tool.as_str(),
         };
-        format!("{name} 有问题想问你")
+        (
+            format!("{name} has a question for you"),
+            Some(ErrorDetail::new("question.promptTitle").param("name", name)),
+        )
     } else {
-        m.to_string()
+        (m.to_string(), None)
     }
 }
 
@@ -69,7 +72,7 @@ pub(super) fn elicit_options(prop: &Value) -> Vec<QuestionOption> {
                 };
                 let label = o["title"].as_str().filter(|s| !s.is_empty()).unwrap_or(&id).to_string();
                 let description = o["description"].as_str().unwrap_or("").to_string();
-                Some(QuestionOption { id, label, description })
+                Some(QuestionOption { id, label, description, label_key: None })
             })
             .collect();
     }
@@ -91,7 +94,7 @@ pub(super) fn elicit_options(prop: &Value) -> Vec<QuestionOption> {
                     .filter(|s| !s.is_empty())
                     .unwrap_or(&id)
                     .to_string();
-                Some(QuestionOption { id, label, description: String::new() })
+                Some(QuestionOption { id, label, description: String::new(), label_key: None })
             })
             .collect();
     }
@@ -201,8 +204,8 @@ pub(super) fn parse_elicitation(params: &Value, fallback_input: Option<&Value>) 
             let (options, multi_select, allow_other, kind) = if ptype == "boolean" {
                 (
                     vec![
-                        QuestionOption { id: "true".into(), label: "是".into(), description: String::new() },
-                        QuestionOption { id: "false".into(), label: "否".into(), description: String::new() },
+                        QuestionOption { id: "true".into(), label: "Yes".into(), description: String::new(), label_key: Some("common.yes".into()) },
+                        QuestionOption { id: "false".into(), label: "No".into(), description: String::new(), label_key: Some("common.no".into()) },
                     ],
                     false,
                     false,
@@ -249,12 +252,12 @@ pub(super) fn parse_elicitation(params: &Value, fallback_input: Option<&Value>) 
                     .enumerate()
                     .filter_map(|(oi, o)| {
                         if let Some(s) = o.as_str().filter(|s| !s.is_empty()) {
-                            Some(QuestionOption { id: (oi + 1).to_string(), label: s.to_string(), description: String::new() })
+                            Some(QuestionOption { id: (oi + 1).to_string(), label: s.to_string(), description: String::new(), label_key: None })
                         } else {
                             let label = o["label"].as_str().or_else(|| o["text"].as_str())?.to_string();
                             let id = o["id"].as_str().map(str::to_string).unwrap_or_else(|| (oi + 1).to_string());
                             let description = o["description"].as_str().unwrap_or("").to_string();
-                            Some(QuestionOption { id, label, description })
+                            Some(QuestionOption { id, label, description, label_key: None })
                         }
                     })
                     .collect();

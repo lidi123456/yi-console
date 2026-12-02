@@ -35,5 +35,7 @@
   "replacedInFiles": "已在 {{files}}中替换 {{occurrences}}",
   "replaceConfirm": "在 {{files}}中把 {{occurrences}}替换为“{{rep}}”。",
   "occurrenceCount_other": "{{count}} 处",
-  "fileCount_other": "{{count}} 个文件"
+  "fileCount_other": "{{count}} 个文件",
+  "skippedItem": "{{name}}（{{reason}}）",
+  "skippedToast": "{{name}}：{{reason}}"
 }

@@ -2,7 +2,7 @@
 // - Files on the host: the local host reads and shows them directly; remote hosts (SSH / relay / forwarded) show a placeholder first, and on click ask for the size, then download
 // - Public URLs: always show a placeholder first; the current device only loads them on click (opening a chat never requests third parties automatically)
 // Images that were opened / confirmed are remembered for this run and shown directly when they reappear (streaming redraws, switching away and back).
-import { getT } from './i18n';
+import { getT, trErr } from './i18n';
 import { rpc } from './transport';
 import { askConfirm } from './components/Overlay';
 import { resolvePath } from './components/FilePreview';
@@ -46,8 +46,7 @@ function loadFile(hostId: string, path: string) {
 }
 
 function errText(e: unknown) {
-  const m = e instanceof Error ? e.message : String(e ?? '');
-  return m.replace(/^Error:\s*/, '');
+  return trErr(e).replace(/^Error:\s*/, '');
 }
 
 function showImg(el: HTMLElement, src: string, alt: string, onError?: () => void) {

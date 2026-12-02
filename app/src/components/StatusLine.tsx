@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import { getT, isEn } from '../i18n';
+import { getT, trErr, trKey, useLang } from '../i18n';
 import { hostStatus } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type DaemonSettings, type HubEvent, type Quota, type SessionInfo, type StatusLineSettings } from '../types';
+import { TOOL_LABEL, type DaemonSettings, type ErrorDetail, type HubEvent, type Quota, type SessionInfo, type StatusLineSettings } from '../types';
 import { basename, fmtTokens, shortPath, STATUS_LABEL } from '../util';
 
 const t = getT('statusLine');
@@ -14,42 +14,23 @@ export const DEFAULT_STATUS_LINE: StatusLineSettings = {
   useClaude: true,
 };
 
-const STATUS_FIELDS_ZH: [string, string, string][] = [
-  ['model', '模型', '当前模型'],
-  ['context', '上下文', '上下文窗口已用百分比'],
-  ['tokens', 'Token', '本会话累计 token'],
-  ['cost', '费用', '本会话累计费用 / credits'],
-  ['lastTurn', '上一轮耗时', '最近一轮从发出到回复完的时间'],
-  ['branch', 'Git 分支', '分支名、未提交改动数、领先/落后'],
-  ['dir', '目录名', '工作目录的最后一级'],
-  ['cwd', '完整目录', '工作目录（~ 开头）'],
-  ['status', '状态', '运行中 / 空闲 / 等待审批…'],
-  ['tool', '工具', 'Claude Code / Codex …'],
-  ['account', '账号', '当前会话使用的账号配置'],
-  ['quota', '账号额度', '最紧的额度窗口已用百分比（Cursor 没有）'],
-];
-
-const STATUS_FIELDS_EN: [string, string, string][] = [
-  ['model', 'Model', 'Current model'],
-  ['context', 'Context', 'Context window usage %'],
-  ['tokens', 'Tokens', 'Total tokens in session'],
-  ['cost', 'Cost', 'Total cost / credits in session'],
-  ['lastTurn', 'Last Turn', 'Duration of the last turn'],
-  ['branch', 'Git Branch', 'Branch name, uncommitted changes, ahead/behind'],
-  ['dir', 'Folder Name', 'Last segment of working directory'],
-  ['cwd', 'Full Path', 'Working directory (~ prefix)'],
-  ['status', 'Status', 'Running / Idle / Waiting approval…'],
-  ['tool', 'Tool', 'Claude Code / Codex …'],
-  ['account', 'Account', 'Active account label for the session'],
-  ['quota', 'Account Quota', 'Tightest quota window usage % (not available for Cursor)'],
-];
-
 /** Built-in fields: id, name shown in settings, description */
 export function getStatusFields(): [string, string, string][] {
-  return isEn() ? STATUS_FIELDS_EN : STATUS_FIELDS_ZH;
+  return [
+    ['model', t('fieldModelName'), t('fieldModelDesc')],
+    ['context', t('fieldContextName'), t('fieldContextDesc')],
+    ['tokens', t('fieldTokensName'), t('fieldTokensDesc')],
+    ['cost', t('fieldCostName'), t('fieldCostDesc')],
+    ['lastTurn', t('fieldLastTurnName'), t('fieldLastTurnDesc')],
+    ['branch', t('fieldBranchName'), t('fieldBranchDesc')],
+    ['dir', t('fieldDirName'), t('fieldDirDesc')],
+    ['cwd', t('fieldCwdName'), t('fieldCwdDesc')],
+    ['status', t('fieldStatusName'), t('fieldStatusDesc')],
+    ['tool', t('fieldToolName'), t('fieldToolDesc')],
+    ['account', t('fieldAccountName'), t('fieldAccountDesc')],
+    ['quota', t('fieldQuotaName'), t('fieldQuotaDesc')],
+  ];
 }
-
-export const STATUS_FIELDS = STATUS_FIELDS_ZH;
 
 /** Variables usable in the template */
 export const TEMPLATE_VARS = ['model', 'context', 'tokens', 'cost', 'lastTurn', 'branch', 'dirty', 'changed', 'ahead', 'behind', 'dir', 'cwd', 'status', 'tool', 'account', 'title', 'quota', 'command'];
@@ -171,6 +152,7 @@ function Ansi({ text }: { text: string }) {
 
 interface Git {
   branch: string;
+  detached?: boolean;
   ahead: number;
   behind: number;
   changed: number;
@@ -194,16 +176,18 @@ function values(info: SessionInfo, events: HubEvent[], git: Git | null, quota: Q
   const tokens = u.inputTokens + u.outputTokens + u.cacheReadTokens + u.cacheWriteTokens;
   const turn = lastTurnMs(events);
   const q = quota?.windows.filter((w) => w.usedPercent != null).sort((a, b) => (b.usedPercent ?? 0) - (a.usedPercent ?? 0))[0];
+  const qLabel = q ? (q.labelKey ? trKey(q.labelKey, q.label, q.labelParams ?? undefined) : q.label) : '';
   const cost = [u.costUsd ? `$${u.costUsd.toFixed(u.costUsd < 1 ? 3 : 2)}` : '', u.credits ? `${u.credits.toFixed(2)} credits` : '']
     .filter(Boolean)
     .join(' ');
+  const branchLabel = git ? (git.detached ? t('detachedHead') : git.branch) : '';
   const v: Record<string, string> = {
     model: info.model ?? '',
     context: info.contextPercent != null ? `${t('context')} ${Math.round(info.contextPercent)}%` : '',
     tokens: tokens ? `${fmtTokens(tokens)} tokens` : '',
     cost,
     lastTurn: turn != null ? `${t('last')} ${fmtMs(turn)}` : '',
-    branch: git?.branch ?? '',
+    branch: branchLabel,
     dirty: git && git.changed > 0 ? '*' : '',
     changed: git ? String(git.changed) : '',
     ahead: git?.ahead ? `↑${git.ahead}` : '',
@@ -214,7 +198,7 @@ function values(info: SessionInfo, events: HubEvent[], git: Git | null, quota: Q
     tool: TOOL_LABEL[info.tool] ?? info.tool,
     account: info.accountLabel ?? '',
     title: info.title,
-    quota: q ? `${q.label} ${Math.round(q.usedPercent ?? 0)}%` : '',
+    quota: q ? `${qLabel} ${Math.round(q.usedPercent ?? 0)}%` : '',
     command: cmd,
   };
   return v;
@@ -224,7 +208,7 @@ function values(info: SessionInfo, events: HubEvent[], git: Git | null, quota: Q
 function itemText(id: string, v: Record<string, string>, git: Git | null) {
   if (id === 'branch') {
     if (!git) return '';
-    return [`⎇ ${git.branch}`, git.changed ? `±${git.changed}` : '', v.ahead, v.behind].filter(Boolean).join(' ');
+    return [`⎇ ${v.branch}`, git.changed ? `±${git.changed}` : '', v.ahead, v.behind].filter(Boolean).join(' ');
   }
   return v[id] ?? '';
 }
@@ -242,10 +226,11 @@ export function StatusLine({
   compact?: boolean;
   reserveSpace?: boolean;
 }) {
+  useLang();
   const [cfg, setCfg] = useState<StatusLineSettings | null>(null);
   const [git, setGit] = useState<Git | null>(null);
   const [cmd, setCmd] = useState<{ text: string; source: string } | null>(null);
-  const [err, setErr] = useState('');
+  const [errState, setErrState] = useState<{ message: string; detail?: ErrorDetail | null } | null>(null);
   const [quota, setQuota] = useState<Quota | null>(null);
   const [tick, setTick] = useState(0);
   const home = hostStatus(hostId).hello?.home;
@@ -293,7 +278,7 @@ export function StatusLine({
       setGit((g) => (g && g.branch !== wb ? { ...g, branch: wb } : g));
     }
     let alive = true;
-    rpc<{ git?: Git; command?: { text: string; source: string }; error?: string }>(hostId, 'session.statusLine', {
+    rpc<{ git?: Git; command?: { text: string; source: string }; error?: string; errorDetail?: ErrorDetail | null }>(hostId, 'session.statusLine', {
       sessionId: info.id,
       git: wantGit,
     })
@@ -301,7 +286,7 @@ export function StatusLine({
         if (!alive) return;
         setGit(r.git ?? null);
         setCmd(r.command ?? null);
-        setErr(r.error ?? '');
+        setErrState(r.error || r.errorDetail ? { message: r.error ?? '', detail: r.errorDetail } : null);
       })
       .catch(() => {});
     return () => {
@@ -347,6 +332,7 @@ export function StatusLine({
       .join('  ·  ');
   }
   // If the template references {command}, don't show the command output separately
+  const err = errState ? trErr(errState.message, errState.detail) : '';
   const showCmd = !compact && !!cmd?.text && !cfg.template.includes('{command}');
   const showErr = !compact && !!err && !showCmd;
   if (!builtin.trim() && !showCmd && !showErr) {

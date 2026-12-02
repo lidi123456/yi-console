@@ -1,6 +1,6 @@
 //! The live view people watch: a JPEG screencast of the current tab, the person's own input, and a summary of
-//! where the browser is. Modeled on agent-browser's streaming (`Page.startScreencast`, every frame acked at once,
-//! only the latest frame kept); transport and rate limits belong to the host.
+//! where the browser is. Uses `Page.startScreencast` (every frame acked immediately, only the latest frame kept);
+//! transport and rate limits belong to the host.
 
 use crate::browser::{Browser, Dialog, Inner};
 use anyhow::{anyhow, bail, Result};
@@ -212,7 +212,7 @@ impl Browser {
     pub fn human_input(&self, ev: &Value) -> Result<()> {
         let kind = ev["type"].as_str().unwrap_or("");
         if kind == "dialog" {
-            let d = self.pending_dialog().ok_or_else(|| anyhow!("没有等待处理的对话框"))?;
+            let d = self.pending_dialog().ok_or_else(|| anyhow!("No pending dialog"))?;
             let mut p = json!({"accept": ev["accept"].as_bool().unwrap_or(false)});
             if let Some(t) = ev["text"].as_str() {
                 p["promptText"] = json!(t);
@@ -231,7 +231,7 @@ impl Browser {
                     "up" => "mouseReleased",
                     "move" => "mouseMoved",
                     "wheel" => "mouseWheel",
-                    e => bail!("未知的鼠标事件 {e}"),
+                    e => bail!("Unknown mouse event: {e}"),
                 };
                 let button = match ev["button"].as_str().unwrap_or("none") {
                     b @ ("left" | "middle" | "right" | "back" | "forward") => b,
@@ -252,7 +252,7 @@ impl Browser {
             "key" => {
                 let text = ev["text"].as_str().unwrap_or("");
                 if text.chars().count() > 4 {
-                    bail!("按键文字过长");
+                    bail!("Key text is too long");
                 }
                 let up = ev["event"] == "up";
                 let t = if up { "keyUp" } else if text.is_empty() { "rawKeyDown" } else { "keyDown" };
@@ -273,7 +273,7 @@ impl Browser {
             "text" => {
                 let text = ev["text"].as_str().unwrap_or("");
                 if text.chars().count() > 10_000 {
-                    bail!("输入的文字过长");
+                    bail!("Input text is too long");
                 }
                 if !text.is_empty() {
                     self.cdp().notify(session, "Input.insertText", json!({"text": text}));
@@ -285,12 +285,12 @@ impl Browser {
                     "move" => "touchMove",
                     "end" => "touchEnd",
                     "cancel" => "touchCancel",
-                    e => bail!("未知的触摸事件 {e}"),
+                    e => bail!("Unknown touch event: {e}"),
                 };
                 let points: Vec<Value> = ev["points"].as_array().into_iter().flatten().take(5).map(|p| json!({"x": num(p, "x"), "y": num(p, "y")})).collect();
                 self.cdp().notify(session, "Input.dispatchTouchEvent", json!({"type": t, "touchPoints": points, "modifiers": modifiers}));
             }
-            k => bail!("未知的输入类型 {k}"),
+            k => bail!("Unknown input type: {k}"),
         }
         self.state().human = true;
         Ok(())

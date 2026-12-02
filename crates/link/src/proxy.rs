@@ -45,7 +45,7 @@ pub fn target_of(url: &str) -> Result<(String, u16)> {
     } else if let Some(r) = url.strip_prefix("ws://") {
         (false, r)
     } else {
-        bail!("中继地址要以 ws:// 或 wss:// 开头");
+        bail!("relay URL must start with ws:// or wss://");
     };
     let authority = rest.split(['/', '?']).next().unwrap_or("");
     let default = if secure { 443 } else { 80 };
@@ -55,15 +55,15 @@ pub fn target_of(url: &str) -> Result<(String, u16)> {
 fn split_host_port(s: &str, default: u16) -> Result<(String, u16)> {
     if let Some(r) = s.strip_prefix('[') {
         // IPv6 literal
-        let (h, after) = r.split_once(']').ok_or_else(|| anyhow!("地址格式错误: {s}"))?;
+        let (h, after) = r.split_once(']').ok_or_else(|| anyhow!("invalid address format: {s}"))?;
         let port = match after.strip_prefix(':') {
-            Some(p) => p.parse().context("端口格式错误")?,
+            Some(p) => p.parse().context("invalid port")?,
             None => default,
         };
         return Ok((h.to_string(), port));
     }
     match s.rsplit_once(':') {
-        Some((h, p)) => Ok((h.to_string(), p.parse().context("端口格式错误")?)),
+        Some((h, p)) => Ok((h.to_string(), p.parse().context("invalid port")?)),
         None => Ok((s.to_string(), default)),
     }
 }
@@ -141,14 +141,32 @@ fn is_private(host: &str) -> bool {
     }
 }
 
-/// Returns the proxy and a description of where it came from (for the UI)
-fn lookup(host: &str, secure: bool) -> Option<(Proxy, String)> {
+/// Source of the active proxy configuration (for UI localization).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProxySource {
+    Manual,
+    Env(String),
+    System,
+}
+
+impl ProxySource {
+    fn label(&self) -> String {
+        match self {
+            ProxySource::Manual => "manual".to_string(),
+            ProxySource::Env(name) => format!("env {name}"),
+            ProxySource::System => "system proxy".to_string(),
+        }
+    }
+}
+
+/// Returns the proxy and where it came from (for the UI)
+fn lookup(host: &str, secure: bool) -> Option<(Proxy, ProxySource)> {
     if is_local(host) {
         return None;
     }
     match mode() {
         Mode::Off => None,
-        Mode::Manual(v) => parse_proxy(&v).map(|p| (p, "手动设置".to_string())),
+        Mode::Manual(v) => parse_proxy(&v).map(|p| (p, ProxySource::Manual)),
         Mode::Auto => {
             if is_private(host) {
                 return None;
@@ -167,17 +185,22 @@ fn lookup(host: &str, secure: bool) -> Option<(Proxy, String)> {
                 .iter()
                 .find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()).map(|v| (*n, v)))
             {
-                return parse_proxy(&v).map(|p| (p, format!("环境变量 {name}")));
+                return parse_proxy(&v).map(|p| (p, ProxySource::Env(name.to_string())));
             }
-            system_proxy(secure).map(|p| (p, "系统代理设置".to_string()))
+            system_proxy(secure).map(|p| (p, ProxySource::System))
         }
     }
 }
 
-/// Current proxy status for the UI: e.g. "127.0.0.1:7897（环境变量 HTTPS_PROXY）"; None when direct
+/// Current proxy status for the UI: e.g. addr + source ("manual" or env var name); None when direct
 pub fn describe() -> Option<String> {
     // Probe with a public address that isn't in NO_PROXY
-    lookup("example.com", true).map(|(p, src)| format!("{}:{}（{src}）", p.host, p.port))
+    lookup("example.com", true).map(|(p, src)| format!("{}:{} ({})", p.host, p.port, src.label()))
+}
+
+/// Structured proxy status `(addr, source)` for localized UI rendering; None when direct.
+pub fn describe_structured() -> Option<(String, ProxySource)> {
+    lookup("example.com", true).map(|(p, src)| (format!("{}:{}", p.host, p.port), src))
 }
 
 /// Windows' "system proxy" (tools like Clash often only change this, without setting environment variables)
@@ -224,7 +247,7 @@ fn system_proxy(_secure: bool) -> Option<Proxy> {
 pub async fn connect(p: &Proxy, host: &str, port: u16) -> Result<TcpStream> {
     let mut s = TcpStream::connect((p.host.as_str(), p.port))
         .await
-        .with_context(|| format!("连接代理 {}:{} 失败", p.host, p.port))?;
+        .with_context(|| format!("failed to connect to proxy {}:{}", p.host, p.port))?;
     let target = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
@@ -241,17 +264,17 @@ pub async fn connect(p: &Proxy, host: &str, port: u16) -> Result<TcpStream> {
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
         if head.len() > 8192 {
-            bail!("代理响应头过长");
+            bail!("proxy response header too large");
         }
         if s.read(&mut b).await? == 0 {
-            bail!("代理关闭了连接");
+            bail!("proxy closed the connection");
         }
         head.push(b[0]);
     }
     let head = String::from_utf8_lossy(&head);
     let status = head.lines().next().unwrap_or("");
     if status.split_whitespace().nth(1) != Some("200") {
-        bail!("代理拒绝建立隧道：{status}");
+        bail!("proxy rejected tunnel: {status}");
     }
     Ok(s)
 }

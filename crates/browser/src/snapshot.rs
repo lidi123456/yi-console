@@ -48,8 +48,8 @@ pub(crate) struct Extra {
     pub checked: Option<bool>,
 }
 
-/// Elements that act as controls without a role (agent-browser's `find_cursor_interactive_elements` and
-/// `promote_hidden_inputs`). Returns `{els, info}` by reference; nothing is written to the DOM
+/// Elements that act as interactive controls without an ARIA role, plus visible labels for hidden
+/// checkboxes/radios. Returns `{els, info}` by reference; nothing is written to the DOM
 const CURSOR_JS: &str = r#"(()=>{
 const out=[],info=[],max=150;
 const native=new Set(['A','BUTTON','INPUT','SELECT','TEXTAREA','SUMMARY','OPTION','LABEL','IFRAME','VIDEO','AUDIO','DETAILS','OPTGROUP']);
@@ -381,25 +381,25 @@ impl Browser {
                 q["contextId"] = json!(c);
             }
             let r = self.cdp().call(Some(&doc_session), "Runtime.evaluate", q).await?;
-            let obj = r["result"]["objectId"].as_str().ok_or_else(|| anyhow!("没有找到匹配 {sel} 的元素"))?;
+            let obj = r["result"]["objectId"].as_str().ok_or_else(|| anyhow!("No element matches {sel}"))?;
             let d = self.cdp().call(Some(&doc_session), "DOM.describeNode", json!({"objectId": obj})).await?;
             let b = d["node"]["backendNodeId"].as_i64();
             root = main.nodes.iter().find(|(_, n)| n.backend == b).map(|(k, _)| k.clone());
             if root.is_none() {
-                anyhow::bail!("{sel} 没有可访问的内容");
+                anyhow::bail!("{sel} has no accessible content");
             }
         }
         if let Some(r) = o.scope.as_deref().map(|r| r.trim().trim_start_matches('@')).filter(|r| !r.is_empty()) {
-            let e = self.state().refs.map.get(r).cloned().ok_or_else(|| anyhow!("没有 ref {r}，请先 browser_snapshot"))?;
+            let e = self.state().refs.map.get(r).cloned().ok_or_else(|| anyhow!("Unknown ref {r}; run browser_snapshot first"))?;
             if !e.valid || e.tab != tab.target_id {
-                anyhow::bail!("{r} 已失效，请重新 browser_snapshot");
+                anyhow::bail!("Ref {r} {}; run browser_snapshot again", crate::browser::ERR_STALE_REF);
             }
             if e.session != doc_session {
-                anyhow::bail!("{r} 在另一个框架里：先 browser_frame 进入那个框架再按 ref 截取");
+                anyhow::bail!("Ref {r} is in another frame; switch into that frame with browser_frame before scoping by ref");
             }
             root = main.nodes.iter().find(|(_, n)| n.backend == Some(e.backend)).map(|(k, _)| k.clone());
             if root.is_none() {
-                anyhow::bail!("{r} 没有可访问的内容");
+                anyhow::bail!("{r} has no accessible content");
             }
         }
         let extra = self.cursor_elements(&doc_session, doc.context).await.unwrap_or_default();
@@ -472,7 +472,7 @@ impl Browser {
             }
         }
         let text = format_lines(&lines, &refs, &hints);
-        Ok(if text.is_empty() { "（页面没有可显示的内容）\n".into() } else { text })
+        Ok(if text.is_empty() { "(no visible content)\n".into() } else { text })
     }
 
     /// Run an expression returning `{els, info}` and get each element's object id with its info entry. `group`:
@@ -487,7 +487,7 @@ impl Browser {
         }
         let v = self.cdp().call(Some(session), "Runtime.evaluate", q).await?;
         if let Some(e) = v.get("exceptionDetails") {
-            anyhow::bail!("页面脚本出错：{}", e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or(""));
+            anyhow::bail!("{} {}", crate::browser::ERR_PAGE_SCRIPT, e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or(""));
         }
         let obj = v["result"]["objectId"].as_str().ok_or_else(|| anyhow!("no result"))?.to_string();
         let info = self
@@ -559,10 +559,10 @@ impl Browser {
             found.truncate(30);
         } else {
             if !matches!(by, "text" | "label" | "placeholder" | "alt" | "title" | "testid" | "css") {
-                anyhow::bail!("by 只能是 role、text、label、placeholder、alt、title、testid 或 css");
+                anyhow::bail!("by must be one of role, text, label, placeholder, alt, title, testid, or css");
             }
             let expr = format!("({})({},{},{})", crate::actions::FIND_JS, quote(by), quote(value), exact);
-            for (o, i) in self.collect_elements(&doc.session, doc.context, &expr).await.map_err(|e| anyhow!("查找失败：{e}"))? {
+            for (o, i) in self.collect_elements(&doc.session, doc.context, &expr).await.map_err(|e| anyhow!("Find failed: {e}"))? {
                 let d = self.cdp().call(Some(&doc.session), "DOM.describeNode", json!({"objectId": o})).await?;
                 let Some(b) = d["node"]["backendNodeId"].as_i64() else { continue };
                 let (role, nm) = by_backend.get(&b).map(|n| (n.role.clone(), n.name.clone())).unwrap_or_else(|| (i["tag"].as_str().unwrap_or("").to_string(), String::new()));
@@ -572,7 +572,7 @@ impl Browser {
             }
         }
         if found.is_empty() {
-            return Ok(format!("没有找到 {by}={value} 的元素"));
+            return Ok(format!("No elements found matching {by}={value}"));
         }
         let mut st = self.state();
         let lines: Vec<String> = found
@@ -587,7 +587,7 @@ impl Browser {
 
     pub(crate) async fn object_for(&self, session: &str, backend: i64) -> Result<String> {
         let r = self.cdp().call(Some(session), "DOM.resolveNode", json!({"backendNodeId": backend})).await?;
-        r["object"]["objectId"].as_str().map(String::from).ok_or_else(|| anyhow!("元素已不存在"))
+        r["object"]["objectId"].as_str().map(String::from).ok_or_else(|| anyhow!("Element no longer exists"))
     }
 }
 

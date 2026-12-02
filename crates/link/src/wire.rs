@@ -36,7 +36,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedCert {
             Ok(rustls::client::danger::ServerCertVerified::assertion())
         } else {
             Err(rustls::Error::General(format!(
-                "中继证书指纹不匹配（期望 {}，实际 {got}），可能被中间人攻击，或中继换了证书",
+                "relay certificate fingerprint mismatch (expected {}, got {got}); possible MITM attack or rotated certificate",
                 self.fp
             )))
         }
@@ -93,21 +93,21 @@ pub async fn ws_connect(u: &str, fp: &str) -> Result<Ws> {
     let (ws, _) = tokio::time::timeout(Duration::from_secs(20), fut)
         .await
         .map_err(|_| match &via {
-            Some(p) => anyhow!("经代理 {}:{} 连接中继超时", p.host, p.port),
-            None => anyhow!("连接中继超时"),
+            Some(p) => anyhow!("timed out connecting to relay via proxy {}:{}", p.host, p.port),
+            None => anyhow!("timed out connecting to relay"),
         })?
         .map_err(|e: anyhow::Error| e)?
         .map_err(|e| match e {
             tokio_tungstenite::tungstenite::Error::Http(resp) => {
                 let body = resp.body().as_ref().map(|b| String::from_utf8_lossy(b).to_string()).unwrap_or_default();
-                anyhow!("中继拒绝连接（HTTP {}）{}", resp.status(), body)
+                anyhow!("relay rejected connection (HTTP {}){}", resp.status(), body)
             }
             e => {
                 let m = e.to_string();
                 if m.contains("UnknownIssuer") || m.contains("invalid peer certificate") {
-                    anyhow!("中继用的是自签名证书，需要提供证书指纹（yi-relay 启动日志里有）：{m}")
+                    anyhow!("relay uses a self-signed certificate; provide its certificate fingerprint (from yi-relay startup logs): {m}")
                 } else {
-                    anyhow!("连接中继失败: {m}")
+                    anyhow!("failed to connect to relay: {m}")
                 }
             }
         })?;
@@ -119,9 +119,9 @@ fn close_error(f: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>) 
     match f {
         Some(f) => {
             let code: u16 = f.code.into();
-            anyhow!("中继拒绝：{}（{code}）", f.reason)
+            anyhow!("relay rejected: {} ({code})", f.reason)
         }
-        None => anyhow!("中继关闭了连接"),
+        None => anyhow!("relay closed the connection"),
     }
 }
 
@@ -130,10 +130,10 @@ pub(crate) async fn login(relay: &str, path: &str, fp: &str, me: &Identity, role
     let mut ws = ws_connect(&url(relay, path), fp).await?;
     let challenge = tokio::time::timeout(Duration::from_secs(10), next_text(&mut ws))
         .await
-        .map_err(|_| anyhow!("等待中继鉴权超时（中继版本太旧？）"))??;
-    let v: Value = serde_json::from_str(&challenge).map_err(|_| anyhow!("中继的鉴权消息格式错误（中继版本太旧？）"))?;
+        .map_err(|_| anyhow!("timed out waiting for relay auth challenge (outdated relay version?)"))??;
+    let v: Value = serde_json::from_str(&challenge).map_err(|_| anyhow!("invalid relay auth message format (outdated relay version?)"))?;
     if v["type"] != "challenge" {
-        bail!("中继的鉴权消息格式错误（中继版本太旧？）");
+        bail!("invalid relay auth message format (outdated relay version?)");
     }
     let nonce = unb64_32(v["nonce"].as_str().unwrap_or(""))?;
     let stream = extra["stream"].as_str().unwrap_or("");
@@ -147,10 +147,10 @@ pub(crate) async fn login(relay: &str, path: &str, fp: &str, me: &Identity, role
     ws.send(Message::Text(msg.to_string().into())).await?;
     let reply = tokio::time::timeout(Duration::from_secs(15), next_text(&mut ws))
         .await
-        .map_err(|_| anyhow!("等待中继鉴权结果超时"))??;
+        .map_err(|_| anyhow!("timed out waiting for relay auth response"))??;
     let v: Value = serde_json::from_str(&reply).unwrap_or_default();
     if v["type"] != "ok" {
-        bail!("中继鉴权失败：{reply}");
+        bail!("relay auth failed: {reply}");
     }
     Ok(ws)
 }
@@ -163,7 +163,7 @@ async fn next_text(ws: &mut Ws) -> Result<String> {
             Some(Ok(Message::Close(f))) => return Err(close_error(f)),
             Some(Ok(_)) => continue,
             Some(Err(e)) => return Err(e.into()),
-            None => bail!("中继连接已断开"),
+            None => bail!("relay connection closed"),
         }
     }
 }
@@ -226,7 +226,7 @@ pub async fn next_control(ws: &mut Ws) -> Result<Control> {
                 }
                 Some("invite") => Ok(Control::Invite(match v["code"].as_str() {
                     Some(c) => Ok(c.to_string()),
-                    None => Err(v["error"].as_str().unwrap_or("中继没有返回邀请码").to_string()),
+                    None => Err(v["error"].as_str().unwrap_or("relay returned no invite code").to_string()),
                 })),
                 _ => Ok(Control::Other),
             }
@@ -239,7 +239,7 @@ pub async fn next_control(ws: &mut Ws) -> Result<Control> {
         Some(Ok(Message::Close(f))) => Err(close_error(f)),
         Some(Ok(_)) => Ok(Control::Other),
         Some(Err(e)) => Err(e.into()),
-        None => bail!("中继控制连接断开"),
+        None => bail!("relay control connection closed"),
     }
 }
 

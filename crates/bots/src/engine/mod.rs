@@ -24,12 +24,13 @@ use crate::connectors::{package, ConnectorHost, ConnectorInstance, ConnectorRunt
 use crate::prompt;
 use crate::store::{Instance, SessionRef, Store};
 use crate::tools::BOT_SERVER;
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 use yi_client::{ClientHub, Identity};
+use yi_proto::{error_codes, AppError};
 
 /// kv namespace of the app's own connector settings
 pub(super) const APP_KV: &str = "_app";
@@ -352,7 +353,13 @@ impl Engine {
     }
 
     pub(super) fn hub(&self) -> Result<Arc<ClientHub>> {
-        self.hub.upgrade().ok_or_else(|| anyhow!("App 正在退出"))
+        self.hub.upgrade().ok_or_else(|| {
+            anyhow::Error::from(AppError::coded(
+                error_codes::DISCONNECTED,
+                "bots.appExiting",
+                "App is shutting down",
+            ))
+        })
     }
 
     pub fn identity(&self) -> Identity {
@@ -463,7 +470,7 @@ impl Engine {
             return;
         }
         let Some(m) = self.manifest(&i.connector_id) else {
-            self.health.lock().unwrap().insert(i.id.clone(), json!({"state": "error", "detail": "连接器不存在"}));
+            self.health.lock().unwrap().insert(i.id.clone(), json!({"state": "error", "detail": "Connector not found"}));
             return;
         };
         let Some(rt) = self.runtimes.iter().find(|r| r.kind() == m.runtime).cloned() else { return };
@@ -559,7 +566,12 @@ impl Engine {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
             if rt.starting {
-                bail!("Bot 会话正在启动");
+                return Err(AppError::coded(
+                    error_codes::BUSY,
+                    "bots.sessionStarting",
+                    "Bot session is already starting",
+                )
+                .into());
             }
             rt.starting = true;
         }
@@ -614,7 +626,7 @@ impl Engine {
                     }
                     return Ok(s.clone());
                 }
-                Err(e) if format!("{e:#}").contains("会话不存在") => {}
+                Err(e) if helpers::is_session_not_found(&e) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -642,7 +654,16 @@ impl Engine {
                 }),
             )
             .await?;
-        let sid = info["id"].as_str().ok_or_else(|| anyhow!("创建 Bot 会话失败"))?.to_string();
+        let sid = info["id"]
+            .as_str()
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INTERNAL,
+                    "bots.sessionCreateFailed",
+                    "Failed to create Bot session",
+                )
+            })?
+            .to_string();
         let s = SessionRef { host: c.bot.host.clone(), session_id: sid };
         self.store.set_bot_session(bot_id, Some(&s))?;
         self.clear_sops_synced(bot_id);

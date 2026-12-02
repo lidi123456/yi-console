@@ -8,6 +8,7 @@ use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt};
+use yi_proto::{error_codes, AppError, Response, RpcError};
 
 /// A listening port
 #[derive(Debug, Clone, PartialEq)]
@@ -216,13 +217,24 @@ fn listening() -> Result<Vec<Listen>> {
 /// Connect to a local port: try IPv4 loopback first, then IPv6 (some dev servers only listen on ::1)
 pub async fn dial(port: u16) -> Result<tokio::net::TcpStream> {
     if port == 0 {
-        bail!("端口无效");
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "ports.invalidPort",
+            "Invalid port",
+        ));
     }
     match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
         Ok(s) => Ok(s),
         Err(e4) => match tokio::net::TcpStream::connect(("::1", port)).await {
             Ok(s) => Ok(s),
-            Err(_) => bail!("主机上的 {port} 端口连不上（没有程序在监听？）：{e4}"),
+            Err(_) => bail!(
+                AppError::i18n(
+                    "ports.connectFailed",
+                    format!("Cannot connect to port {port} on host (is anything listening?): {e4}"),
+                )
+                .param("port", port)
+                .param("cause", e4.to_string())
+            ),
         },
     }
 }
@@ -236,7 +248,17 @@ where
     let tcp = match dial(port).await {
         Ok(s) => s,
         Err(e) => {
-            let line = json!({"id": id, "error": {"code": -32000, "message": format!("{e:#}")}});
+            let app = e.chain().find_map(|c| c.downcast_ref::<AppError>());
+            let resp = Response {
+                id,
+                result: None,
+                error: Some(RpcError {
+                    code: app.map(|a| a.code).unwrap_or(error_codes::INTERNAL),
+                    message: format!("{e:#}"),
+                    data: app.and_then(|a| a.detail.clone()),
+                }),
+            };
+            let line = serde_json::to_string(&resp).unwrap();
             let _ = w.write_all(format!("{line}\n").as_bytes()).await;
             let _ = w.flush().await;
             return;

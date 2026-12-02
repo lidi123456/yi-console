@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use yi_proto::{ReviewMeta, SessionInfo};
+use yi_proto::{error_codes, AppError, ReviewMeta, SessionInfo};
 
 pub const SERVER: &str = "yi_review";
 pub const TOOLS: &[&str] = &["review_scope", "review_diff"];
@@ -71,7 +71,12 @@ impl ReviewMcp {
     #[allow(dead_code)]
     pub fn ensure_session(&self, sid: &str) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
-            bail!("会话 ID 无效");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.invalidId",
+                "Invalid session ID",
+            )
+            .into());
         }
         let path = self.ticket_path(sid);
         let mut grants = self.grants.lock().unwrap();
@@ -127,19 +132,35 @@ impl ReviewMcp {
         packet: Value,
         pid: Option<u32>,
     ) -> Result<Value> {
-        let pid = pid.ok_or_else(|| anyhow!("无法确认代码审阅代理进程"))?;
+        let pid = pid.ok_or_else(|| {
+            AppError::unauthorized(
+                "review.proxyPidUnknown",
+                "Unable to verify code review proxy process",
+            )
+        })?;
         {
             let mut grants = self.grants.lock().unwrap();
-            let g = grants
-                .get_mut(sid)
-                .ok_or_else(|| anyhow!("当前会话未启用只读审阅工具"))?;
+            let g = grants.get_mut(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "review.mcpNotEnabled",
+                    "Read-only code review tools are not enabled for this session",
+                )
+            })?;
             if g.ticket != ticket {
-                bail!("代码审阅代理凭据已失效，请重新启动审阅");
+                return Err(AppError::unauthorized(
+                    "review.ticketInvalid",
+                    "Code review proxy ticket is no longer valid; restart the review",
+                )
+                .into());
             }
             let parent = process::parent(pid);
             match proxy_access(g.proxy, pid, parent, process::alive) {
                 ProxyAccess::Deny => {
-                    bail!("yi_review 只接受 AI 工具自己启动的代理，请直接调用 yi_review 工具")
+                    return Err(AppError::forbidden(
+                        "review.proxyDenied",
+                        "yi_review only accepts the proxy started by the AI tool itself; call yi_review tools directly",
+                    )
+                    .into());
                 }
                 ProxyAccess::Bind => g.proxy = Some((pid, parent)),
                 ProxyAccess::Allow => {}
@@ -159,11 +180,18 @@ impl ReviewMcp {
     ) -> Result<Value> {
         {
             let grants = self.grants.lock().unwrap();
-            let g = grants
-                .get(sid)
-                .ok_or_else(|| anyhow!("当前会话未启用只读审阅工具"))?;
+            let g = grants.get(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "review.mcpNotEnabled",
+                    "Read-only code review tools are not enabled for this session",
+                )
+            })?;
             if g.ticket != ticket {
-                bail!("代码审阅代理凭据已失效，请重新启动审阅");
+                return Err(AppError::unauthorized(
+                    "review.ticketInvalid",
+                    "Code review proxy ticket is no longer valid; restart the review",
+                )
+                .into());
             }
         }
         let params = &packet["params"];
@@ -180,16 +208,16 @@ impl ReviewMcp {
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "prompts/list" => Ok(json!({"prompts": []})),
             "tools/call" => self.tool_call(hub, sid, params),
-            m => bail!("不支持的 yi_review MCP 请求：{m}"),
+            m => bail!("Unsupported yi_review MCP request: {m}"),
         }
     }
 
     fn tool_call(&self, hub: &crate::hub::Hub, caller_sid: &str, params: &Value) -> Result<Value> {
         let tool = params["name"]
             .as_str()
-            .ok_or_else(|| anyhow!("缺少工具名称"))?;
+            .ok_or_else(|| anyhow!("Missing tool name"))?;
         if !tool_names().any(|t| t == tool) {
-            bail!("未知的代码审阅工具：{tool}");
+            bail!("Unknown code review tool: {tool}");
         }
         let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
         args.remove("__tool_use_purpose");
@@ -197,7 +225,7 @@ impl ReviewMcp {
         let args = Value::Object(args);
 
         let Ok(caller) = hub.info(caller_sid) else {
-            return Ok(tool_error("当前会话不存在"));
+            return Ok(tool_error("Current session does not exist"));
         };
         Ok(call_with_session(&caller, tool, &args))
     }
@@ -207,7 +235,7 @@ pub(crate) fn call_with_session(caller: &SessionInfo, tool: &str, args: &Value) 
     match tool {
         "review_scope" => call_scope(caller, args),
         "review_diff" => call_diff(caller, args),
-        _ => tool_error(&format!("未知的代码审阅工具：{tool}")),
+        _ => tool_error(&format!("Unknown code review tool: {tool}")),
     }
 }
 
@@ -222,13 +250,30 @@ fn norm_rel(p: &str) -> String {
 fn validate_rel_path(raw: &str) -> Result<String> {
     let clean = norm_rel(raw);
     if clean.is_empty() || clean.contains('\0') {
-        bail!("文件路径不能为空");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "review.emptyFilePath",
+            "File path cannot be empty",
+        )
+        .into());
     }
     if clean.starts_with('-') || Path::new(&clean).is_absolute() || Path::new(raw.trim()).is_absolute() {
-        bail!("只允许仓库相对路径: {raw}");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "review.repoRelativePathOnly",
+            format!("Only repository-relative paths are allowed: {raw}"),
+        )
+        .param("path", raw)
+        .into());
     }
     if clean.split('/').any(|c| c == ".." || c == ".") {
-        bail!("路径不能包含 .. 或 .: {raw}");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "review.invalidPathComponent",
+            format!("Path cannot contain '..' or '.': {raw}"),
+        )
+        .param("path", raw)
+        .into());
     }
     crate::gitops::check_paths(&[clean.clone()])?;
     Ok(clean)
@@ -316,7 +361,7 @@ fn call_scope(caller: &SessionInfo, args: &Value) -> Value {
     let params = scope_params_from_meta(meta, false, None);
     let res = match crate::gitops::review_scope(&caller.cwd, &params) {
         Ok(r) => r,
-        Err(e) => return tool_error(&format!("获取审阅范围失败: {e}")),
+        Err(e) => return tool_error(&format!("Failed to get review scope: {e}")),
     };
     if let Some(err) = res["error"].as_str() {
         return tool_error(err);
@@ -451,7 +496,7 @@ fn call_diff(caller: &SessionInfo, args: &Value) -> Value {
     if let Some(arr) = args["paths"].as_array() {
         for item in arr {
             let Some(raw) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-                return tool_error("paths 数组只能包含非空相对路径字符串");
+                return tool_error("`paths` array must only contain non-empty relative path strings");
             };
             let p = match validate_rel_path(raw) {
                 Ok(p) => p,
@@ -461,13 +506,13 @@ fn call_diff(caller: &SessionInfo, args: &Value) -> Value {
                 explicit_paths.push(p);
                 if explicit_paths.len() > MAX_DIFF_FILES {
                     return tool_error(&format!(
-                        "单次最多查询 {MAX_DIFF_FILES} 个文件的 diff，请分批或使用 fileOffset/fileLimit"
+                        "At most {MAX_DIFF_FILES} file diffs can be queried at once; split into batches or use fileOffset/fileLimit"
                     ));
                 }
             }
         }
     } else if has_paths_array {
-        return tool_error("paths 参数必须为路径字符串数组");
+        return tool_error("`paths` must be an array of path strings");
     }
 
     if let Some(m) = meta {
@@ -475,10 +520,10 @@ fn call_diff(caller: &SessionInfo, args: &Value) -> Value {
         let included: HashSet<&str> = m.included_files.iter().map(String::as_str).collect();
         for p in &explicit_paths {
             if excluded.contains(p.as_str()) {
-                return tool_error(&format!("文件 {p} 已被用户从本次审阅范围中排除"));
+                return tool_error(&format!("File {p} was excluded from this review scope by the user"));
             }
             if !included.is_empty() && !included.contains(p.as_str()) {
-                return tool_error(&format!("文件 {p} 不在本次审阅范围内"));
+                return tool_error(&format!("File {p} is outside this review scope"));
             }
         }
     }
@@ -515,7 +560,7 @@ fn call_diff(caller: &SessionInfo, args: &Value) -> Value {
         let list_params = scope_params_from_meta(meta, false, None);
         let list_res = match crate::gitops::review_scope(&caller.cwd, &list_params) {
             Ok(r) => r,
-            Err(e) => return tool_error(&format!("读取代码 diff 失败: {e}")),
+            Err(e) => return tool_error(&format!("Failed to read code diff: {e}")),
         };
         if let Some(err) = list_res["error"].as_str() {
             return tool_error(err);
@@ -547,7 +592,7 @@ fn call_diff(caller: &SessionInfo, args: &Value) -> Value {
     let params = scope_params_from_meta(meta, true, Some(&target_paths));
     let res = match crate::gitops::review_scope(&caller.cwd, &params) {
         Ok(r) => r,
-        Err(e) => return tool_error(&format!("读取代码 diff 失败: {e}")),
+        Err(e) => return tool_error(&format!("Failed to read code diff: {e}")),
     };
     if let Some(err) = res["error"].as_str() {
         return tool_error(err);
@@ -730,8 +775,8 @@ pub fn proxy_main(args: &[String]) -> Result<()> {
         StdioProxyConfig {
             method: yi_proto::methods::REVIEW_MCP,
             timeout_secs: 30,
-            missing_ticket_err: "缺少代码审阅连接凭据",
-            invalid_ticket_err: "代码审阅连接凭据无效",
+            missing_ticket_err: "Missing code review connection ticket",
+            invalid_ticket_err: "Invalid code review connection ticket",
             require_server: false,
         },
     )
@@ -839,7 +884,7 @@ mod tests {
                 scope: "uncommitted".into(),
                 included_files: vec!["src/a.rs".into()],
                 excluded_files: vec!["src/skip.lock".into()],
-                scope_label: Some("未提交".into()),
+                scope_label: Some("Uncommitted".into()),
                 ..Default::default()
             }),
         );

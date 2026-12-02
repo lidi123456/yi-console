@@ -26,7 +26,7 @@
   --focus: rgba(9, 105, 218, 0.12);
   --link: #0969da;
   --unread: #0969da;
-  /* Window background (sidebar, title bar): Buzz's vertical gradient, painted once on .app; sidebar and title bar are
+  /* Window background (sidebar, title bar): vertical gradient painted once on .app; sidebar and title bar are
      transparent over it. --shell-bg is the gradient's midpoint, for rings and chips that sit on the gradient */
   --shell-top: #e6e6b6;
   --shell-bottom: #c4d0da;
@@ -86,7 +86,7 @@
   --sb-thumb: rgba(0, 0, 0, 0.18);
   --sb-thumb-hover: rgba(0, 0, 0, 0.3);
   --sb-thumb-active: rgba(0, 0, 0, 0.4);
-  /* UI font: bundled Inter (@fontsource-variable/inter, imported in main.tsx) for Latin text, as in Buzz; Inter has no CJK
+  /* UI font: bundled Inter (@fontsource-variable/inter, imported in main.tsx) for Latin text; Inter has no CJK
      glyphs, so Chinese falls through to Microsoft YaHei UI on Windows, PingFang on macOS, Noto on Linux / Android */
   --font: 'Inter Variable', Inter, 'Microsoft YaHei UI', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Noto Sans SC',
     system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
@@ -102,7 +102,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
-    /* Buzz Dark: olive-to-navy window gradient, warm neutral #1a1a1a content card, GitHub Dark text and state colors */
+    /* Dark theme: olive-to-navy window gradient, warm neutral #1a1a1a content card, GitHub Dark text and state colors */
     --bg: #1a1a1a;
     --bg-2: #202020;
     --bg-3: #2a2a2a;
@@ -182,7 +182,7 @@
 
 /* Dark chosen manually (also applies when the system is light) */
 :root[data-theme='dark'] {
-  /* Buzz Dark: olive-to-navy window gradient, warm neutral #1a1a1a content card, GitHub Dark text and state colors */
+  /* Dark theme: olive-to-navy window gradient, warm neutral #1a1a1a content card, GitHub Dark text and state colors */
   --bg: #1a1a1a;
   --bg-2: #202020;
   --bg-3: #2a2a2a;

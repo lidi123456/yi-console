@@ -145,7 +145,12 @@ export function HostTools({ hostId, tools }: { hostId: string; tools: ToolInfo[]
               <span className="spinner" /> {tx('updating')}
             </span>
           );
-        else if (job?.ok === false) status = <span className="error-text">{job.error ? trErr(job.error) : tx('updateFailed')}</span>;
+        else if (job?.ok === false)
+          status = (
+            <span className="error-text">
+              {job.error || job.errorDetail ? trErr(job.error ?? '', job.errorDetail) : tx('updateFailed')}
+            </span>
+          );
         else if (job?.ok && job.finishedAt && Date.now() - job.finishedAt < 10 * 60_000) {
           const [from, to] = [semver(job.from), semver(job.to)];
           status =
@@ -156,7 +161,12 @@ export function HostTools({ hostId, tools }: { hostId: string; tools: ToolInfo[]
             );
         } else if (newer) status = <span className="attn-text">{tx('newVersion', { v: info!.latest! })}</span>;
         else if (info?.latest && cur) status = <span className="muted">{tx('upToDate')}</span>;
-        else if (info?.error) status = <span className="muted" title={trErr(info.error)}>{tx('couldNotCheck')}</span>;
+        else if (info?.error || info?.errorDetail)
+          status = (
+            <span className="muted" title={trErr(info.error ?? '', info.errorDetail)}>
+              {tx('couldNotCheck')}
+            </span>
+          );
         const showLog = open === t.kind && !!job?.output?.length;
         return (
           <div key={t.kind} className="host-tool">

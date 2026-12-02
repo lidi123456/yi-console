@@ -1,6 +1,7 @@
 import { useState } from 'react';
-import { getT, isEn, useLang } from '../i18n';
-import type { Question, QuestionAnswer } from '../types';
+import { getLocaleResource, getT, trErr, trKey, useLang } from '../i18n';
+import type { ErrorDetail } from '../rpcError';
+import type { Question, QuestionAnswer, QuestionOption } from '../types';
 import { Icon } from './Icon';
 
 const t = getT('questionCard');
@@ -8,21 +9,38 @@ const t = getT('questionCard');
 // Card for questions from the AI: one or more questions, each answered by clicking options (single / multiple choice), with free text if allowed; submit or skip.
 // Used for question requests from Claude, Codex, Cursor and Antigravity, and Codex's async questions
 
-function displayTitle(title: string) {
-  const m = /^(.+) 有问题想问你$/.exec(title);
+function displayTitle(title: string, titleDetail?: ErrorDetail | null) {
+  if (titleDetail) return trErr(title, titleDetail);
+  const m = /^(.+) has a question for you$/i.exec(title);
   return m ? t('hasAQuestion', { name: m[1] }) : title;
 }
 
 function stripLeadingIndex(text: string, idx: number, total: number) {
   if (total <= 1) return text;
-  const re = new RegExp(`^${idx + 1}[.、)]\\s*`);
+  const re = new RegExp(`^${idx + 1}[.\\u3001)]\\s*`);
   return text.replace(re, '') || text;
+}
+
+function optionText(o: QuestionOption): string {
+  return o.labelKey ? trKey(o.labelKey, o.label) : o.label;
+}
+
+function questionMentionsMultiSelect(text: string): boolean {
+  const lower = text.toLowerCase();
+  const hints = [
+    ...getLocaleResource('en', 'questionCard', 'multiSelectHints').split(','),
+    ...getLocaleResource('zh', 'questionCard', 'multiSelectHints').split(','),
+  ]
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  return hints.some((h) => lower.includes(h));
 }
 
 type Draft = Record<string, { selected: string[]; text: string }>;
 
 export function QuestionCard({
   title,
+  titleDetail,
   questions,
   resolved,
   onSubmit,
@@ -31,6 +49,7 @@ export function QuestionCard({
   submitLabel,
 }: {
   title: string;
+  titleDetail?: ErrorDetail | null;
   questions: Question[];
   /** Answered: optionId is answer / skip / cancelled */
   resolved?: { optionId: string; answers: QuestionAnswer[] };
@@ -43,7 +62,7 @@ export function QuestionCard({
   const [draft, setDraft] = useState<Draft>({});
   const [busy, setBusy] = useState(false);
   const [folded, setFolded] = useState(false);
-  const shownTitle = displayTitle(title);
+  const shownTitle = displayTitle(title, titleDetail);
 
   if (resolved) return <Resolved title={shownTitle} questions={questions} resolved={resolved} />;
 
@@ -101,7 +120,7 @@ export function QuestionCard({
                 {questions.length > 1 && <span className="q-num">{qi + 1}</span>}
                 {q.header && <span className="q-header">{q.header}</span>}
                 <span>{stripLeadingIndex(q.question, qi, questions.length)}</span>
-                {q.multiSelect && !/多选|multi/i.test(q.question) && <span className="muted small">{t('multiSelect')}</span>}
+                {q.multiSelect && !questionMentionsMultiSelect(q.question) && <span className="muted small">{t('multiSelect')}</span>}
               </div>
               {q.options.length > 0 && (
                 <div className="q-options" role={q.multiSelect ? 'group' : 'radiogroup'}>
@@ -118,7 +137,7 @@ export function QuestionCard({
                       >
                         <span className={`q-mark ${q.multiSelect ? 'box' : 'dot'}`}>{on && <Icon name="check" size={11} />}</span>
                         <span className="q-opt-body">
-                          <span className="q-opt-label">{o.label}</span>
+                          <span className="q-opt-label">{optionText(o)}</span>
                           {o.description && <span className="q-opt-desc">{o.description}</span>}
                         </span>
                       </button>
@@ -166,9 +185,15 @@ export function QuestionCard({
 /** Write one question's answer as text */
 export function answerLabel(q: Question, a?: QuestionAnswer) {
   if (!a) return '';
-  return [...a.selected.map((id) => q.options.find((o) => o.id === id)?.label ?? id), a.text?.trim() ?? '']
+  return [
+    ...a.selected.map((id) => {
+      const opt = q.options.find((o) => o.id === id);
+      return opt ? optionText(opt) : id;
+    }),
+    a.text?.trim() ?? '',
+  ]
     .filter(Boolean)
-    .join(isEn() ? ', ' : '、');
+    .join(t('listSep'));
 }
 
 function Resolved({ title, questions, resolved }: { title: string; questions: Question[]; resolved: { optionId: string; answers: QuestionAnswer[] } }) {

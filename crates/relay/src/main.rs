@@ -40,24 +40,24 @@ struct Args {
     max_per_ip: usize,
 }
 
-const HELP: &str = "yi-relay [--listen 0.0.0.0:7878] [--data 数据目录]
+const HELP: &str = "yi-relay [--listen 0.0.0.0:7878] [--data DIR]
           [--tls-cert cert.pem --tls-key key.pem | --self-signed]
           [--public-url wss://relay.example.com] [--trusted-proxy 127.0.0.1]...
           [--device-invites] [--open] [--max-conns 1000] [--max-per-ip 32]
 
-yi-relay invite  [--data 目录] [--ttl 24h] [--uses 1] [--note 备注]   生成邀请链接，给一台电脑登记
-yi-relay invites [--data 目录] [--revoke <邀请 id>]                  列出 / 作废邀请
-yi-relay devices [--data 目录]                                       列出已登记的电脑
-yi-relay revoke  <设备 id> [--cascade] [--data 目录]                 移除电脑（在线的立刻断开）
+yi-relay invite  [--data DIR] [--ttl 24h] [--uses 1] [--note TEXT]    Generate an invite link to register a computer
+yi-relay invites [--data DIR] [--revoke <invite-id>]                  List or revoke invites
+yi-relay devices [--data DIR]                                         List registered computers
+yi-relay revoke  <device-id> [--cascade] [--data DIR]                 Revoke a computer (disconnects online sessions immediately)
 
---data            数据目录（登记的设备、邀请、自签名证书），默认当前目录
---self-signed     没有域名时用，首次启动在数据目录生成证书，日志里打印指纹；指纹会写进邀请链接
-                  （同时配了 --trusted-proxy 时不写，客户端看到的是代理的证书）
---public-url      对外地址，生成邀请链接时用（放在反向代理后面时填代理的 wss:// 地址）
---trusted-proxy   反向代理的 IP 或网段（可写多次）。只有来自这些地址的连接才读 X-Forwarded-For
---device-invites  允许已登记的电脑代发一次性邀请（App 里的「一键复用中继」），默认关闭
---open            任何人都能直接登记，不需要邀请（公共中继用），默认关闭
-也可以不配 TLS，放在 Caddy/Nginx 等反向代理后面对外提供 wss://";
+--data            Data directory (registered devices, invites, self-signed cert); defaults to current directory
+--self-signed     Generate a self-signed certificate on first start, print its fingerprint, and embed it in invite links
+                  (omitted when --trusted-proxy is also set, since clients see the proxy's certificate)
+--public-url      External URL embedded in invite links (set to the reverse proxy's wss:// URL when behind a proxy)
+--trusted-proxy   Reverse proxy IP or CIDR (repeatable). Only connections from these addresses trust X-Forwarded-For
+--device-invites  Allow registered computers to issue one-time invites (reuse relay from the app); off by default
+--open            Allow any computer to register without an invite (public relays); off by default
+TLS can also be omitted when terminating wss:// behind a reverse proxy such as Caddy or Nginx.";
 
 fn parse_args(argv: &[String]) -> Result<Args> {
     let mut a = Args {
@@ -75,7 +75,7 @@ fn parse_args(argv: &[String]) -> Result<Args> {
     };
     let mut it = argv.iter();
     while let Some(k) = it.next() {
-        let mut v = || it.next().cloned().ok_or_else(|| anyhow!("{k} 缺少取值"));
+        let mut v = || it.next().cloned().ok_or_else(|| anyhow!("missing value for {k}"));
         match k.as_str() {
             "--listen" => a.listen = v()?,
             "--data" => a.data = PathBuf::from(v()?),
@@ -87,11 +87,11 @@ fn parse_args(argv: &[String]) -> Result<Args> {
             "--device-invites" => a.device_invites = true,
             "--trusted-proxy" => {
                 let s = v()?;
-                a.trusted.push(limits::Cidr::parse(&s).ok_or_else(|| anyhow!("--trusted-proxy 格式错误：{s}"))?);
+                a.trusted.push(limits::Cidr::parse(&s).ok_or_else(|| anyhow!("invalid --trusted-proxy CIDR: {s}"))?);
             }
-            "--max-conns" => a.max_conns = v()?.parse().context("--max-conns 要是数字")?,
-            "--max-per-ip" => a.max_per_ip = v()?.parse().context("--max-per-ip 要是数字")?,
-            "--token" => return Err(anyhow!("--token 已经去掉：电脑改用一次性邀请登记（yi-relay invite），手机不需要令牌")),
+            "--max-conns" => a.max_conns = v()?.parse().context("--max-conns must be a number")?,
+            "--max-per-ip" => a.max_per_ip = v()?.parse().context("--max-per-ip must be a number")?,
+            "--token" => return Err(anyhow!("--token has been removed: computers register with a one-time invite (`yi-relay invite`), and mobile clients do not need a token")),
             "-h" | "--help" => {
                 println!("{HELP}");
                 std::process::exit(0);
@@ -100,7 +100,7 @@ fn parse_args(argv: &[String]) -> Result<Args> {
                 println!("yi-relay {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            _ => return Err(anyhow!("未知参数 {k}（yi-relay --help 查看用法）")),
+            _ => return Err(anyhow!("unknown argument {k} (run `yi-relay --help` for usage)")),
         }
     }
     if a.public_url.is_empty() {
@@ -131,17 +131,17 @@ fn ensure_self_signed(dir: &Path) -> Result<(PathBuf, PathBuf)> {
         std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600))?;
     }
     std::fs::write(&cert, c.pem())?;
-    eprintln!("已生成自签名证书：{}", cert.display());
+    eprintln!("generated self-signed certificate: {}", cert.display());
     Ok((cert, key))
 }
 
 fn tls_acceptor(cert: &PathBuf, key: &PathBuf) -> Result<(tokio_rustls::TlsAcceptor, String)> {
     use tokio_rustls::rustls;
-    let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(cert).context("读取证书失败")?))
+    let certs = rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(cert).context("failed to read certificate")?))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(key).context("读取私钥失败")?))?
-        .ok_or_else(|| anyhow!("私钥文件里没有私钥"))?;
-    let fp = yi_link::cert_fp(certs.first().ok_or_else(|| anyhow!("证书文件里没有证书"))?.as_ref());
+    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(key).context("failed to read private key")?))?
+        .ok_or_else(|| anyhow!("no private key found in key file"))?;
+    let fp = yi_link::cert_fp(certs.first().ok_or_else(|| anyhow!("no certificate found in cert file"))?.as_ref());
     let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -155,19 +155,19 @@ fn fmt_time(t: u64) -> String {
     }
     let ago = store::now().saturating_sub(t);
     match ago {
-        0..=59 => "刚刚".into(),
-        60..=3599 => format!("{} 分钟前", ago / 60),
-        3600..=86399 => format!("{} 小时前", ago / 3600),
-        _ => format!("{} 天前", ago / 86400),
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{}m ago", ago / 60),
+        3600..=86399 => format!("{}h ago", ago / 3600),
+        _ => format!("{}d ago", ago / 86400),
     }
 }
 
 fn fmt_left(t: u64) -> String {
     let left = t.saturating_sub(store::now());
     if left >= 3600 {
-        format!("{} 小时后过期", left / 3600)
+        format!("expires in {}h", left / 3600)
     } else {
-        format!("{} 分钟后过期", left.div_ceil(60))
+        format!("expires in {}m", left.div_ceil(60))
     }
 }
 
@@ -181,16 +181,16 @@ fn invite_link(store: &Store, code: &str) -> Option<String> {
 }
 
 fn print_invite(store: &Store, rec: &store::InviteRec, code: &str) {
-    println!("邀请 {}（可用 {} 次，{}）", rec.id, rec.uses_left, fmt_left(rec.expires_at));
+    println!("Invite {} ({} uses left, {})", rec.id, rec.uses_left, fmt_left(rec.expires_at));
     match invite_link(store, code) {
         Some(link) => {
-            println!("\n把这条接入链接粘贴到电脑上 Yi Console「让其他设备连接这台电脑」第 1 步，");
-            println!("或在电脑上运行 yi-agentd relay setup '<链接>'：\n\n{link}\n");
+            println!("\nPaste this access link into step 1 of \"Let other devices connect to this computer\" in Yi Console,");
+            println!("or run `yi-agentd relay setup '<link>'` on the computer:\n\n{link}\n");
         }
         None => {
-            println!("\n邀请码：{code}");
-            println!("（中继没有配置 --public-url，生成不了完整链接。在电脑上运行：");
-            println!("  yi-agentd relay setup wss://<中继地址> --invite {code} [--fp <证书指纹>]）\n");
+            println!("\nInvite code: {code}");
+            println!("(This relay has no --public-url configured, so a full link cannot be generated. Run on the computer:");
+            println!("  yi-agentd relay setup wss://<relay-address> --invite {code} [--fp <fingerprint>])\n");
         }
     }
 }
@@ -209,7 +209,7 @@ fn admin(cmd: &str, argv: &[String]) -> Result<()> {
     match cmd {
         "invite" => {
             let ttl = parse_ttl(&opt(argv, "--ttl").unwrap_or_else(|| ADMIN_INVITE_TTL.into()))?;
-            let uses: u32 = opt(argv, "--uses").map(|s| s.parse()).transpose().context("--uses 要是数字")?.unwrap_or(1);
+            let uses: u32 = opt(argv, "--uses").map(|s| s.parse()).transpose().context("--uses must be a number")?.unwrap_or(1);
             let note = opt(argv, "--note").unwrap_or_default();
             let (rec, code) = store.create_invite(ttl, uses, &note, "admin")?;
             print_invite(&store, &rec, &code);
@@ -217,36 +217,36 @@ fn admin(cmd: &str, argv: &[String]) -> Result<()> {
         "invites" => {
             if let Some(id) = opt(argv, "--revoke") {
                 if store.revoke_invite(&id)? {
-                    println!("已作废邀请 {id}");
+                    println!("Revoked invite {id}");
                 } else {
-                    println!("没有这个邀请：{id}");
+                    println!("Invite not found: {id}");
                 }
                 return Ok(());
             }
             let list = store.invites()?;
             if list.is_empty() {
-                println!("没有有效的邀请");
+                println!("No active invites");
             }
             for r in list {
-                let by = if r.by == "admin" { "服务器".to_string() } else { format!("设备 {}", r.by) };
-                println!("{}  剩 {} 次  {}  来自{}  {}", r.id, r.uses_left, fmt_left(r.expires_at), by, r.note);
+                let by = if r.by == "admin" { "server".to_string() } else { format!("device {}", r.by) };
+                println!("{}  {} left  {}  from {}  {}", r.id, r.uses_left, fmt_left(r.expires_at), by, r.note);
             }
         }
         "devices" => {
             let list = store.devices()?;
             if list.is_empty() {
-                println!("还没有登记的电脑");
+                println!("No registered computers yet");
             }
             for (id, d) in list {
-                let by = if d.invited_by.is_empty() { String::new() } else { format!("  由 {} 邀请", d.invited_by) };
-                println!("{id}  登记于 {}  最近在线 {}  {}{by}  {}", fmt_time(d.admitted_at), fmt_time(d.last_seen), d.via, d.note);
+                let by = if d.invited_by.is_empty() { String::new() } else { format!("  invited by {}", d.invited_by) };
+                println!("{id}  admitted {}  last seen {}  {}{by}  {}", fmt_time(d.admitted_at), fmt_time(d.last_seen), d.via, d.note);
             }
         }
         "revoke" => {
             let id = argv.iter().find(|a| !a.starts_with("--") && Some(*a) != opt(argv, "--data").as_ref())
-                .ok_or_else(|| anyhow!("用法：yi-relay revoke <设备 id> [--cascade]"))?;
+                .ok_or_else(|| anyhow!("Usage: yi-relay revoke <device-id> [--cascade]"))?;
             let gone = store.revoke(id, argv.iter().any(|a| a == "--cascade"))?;
-            println!("已移除：{}（在线的会在 5 秒内断开）", gone.join(", "));
+            println!("Revoked: {} (online connections will close within 5 seconds)", gone.join(", "));
         }
         _ => unreachable!(),
     }
@@ -262,9 +262,9 @@ fn link_pin(args: &Args, fp: String) -> String {
     }
     if !args.trusted.is_empty() {
         eprintln!(
-            "警告：同时用了 --self-signed 和 --trusted-proxy。客户端连的是反向代理，看到的是代理的证书，\n\
-             中继自己的证书指纹不会写进邀请链接，客户端改按系统 CA 校验，代理需要配正规证书（如 Let's Encrypt）。\n\
-             代理只做四层透传（TCP 转发、不解 TLS）时不要配 --trusted-proxy，指纹才会写进链接。"
+            "warning: --self-signed and --trusted-proxy are both set. Clients connect to the reverse proxy and see its certificate,\n\
+             so this relay's certificate fingerprint will not be embedded in invite links; clients will verify against system CAs, requiring a valid proxy certificate (e.g. Let's Encrypt).\n\
+             For L4 TCP passthrough (without TLS termination), omit --trusted-proxy so the fingerprint is included."
         );
         return String::new();
     }
@@ -283,13 +283,13 @@ async fn main() -> Result<()> {
         (Some(c), Some(k), false) => Some((c.clone(), k.clone())),
         (None, None, true) => Some(ensure_self_signed(&args.data)?),
         (None, None, false) => None,
-        (_, _, true) => return Err(anyhow!("--self-signed 不能和 --tls-cert/--tls-key 同时用")),
-        _ => return Err(anyhow!("--tls-cert 和 --tls-key 要一起给")),
+        (_, _, true) => return Err(anyhow!("--self-signed cannot be combined with --tls-cert/--tls-key")),
+        _ => return Err(anyhow!("--tls-cert and --tls-key must be provided together")),
     };
     let (tls, fp) = match &files {
         Some((c, k)) => {
             let (acc, fp) = tls_acceptor(c, k)?;
-            eprintln!("证书指纹（SHA-256）：{fp}");
+            eprintln!("certificate fingerprint (SHA-256): {fp}");
             (Some(acc), fp)
         }
         None => (None, String::new()),
@@ -304,8 +304,8 @@ async fn main() -> Result<()> {
 
     // First start: with no computers and no invites yet, generate one so there's a way in
     if !args.open && store.devices()?.is_empty() && store.invites()?.is_empty() {
-        let (rec, code) = store.create_invite(parse_ttl(ADMIN_INVITE_TTL)?, 1, "首次启动自动生成", "admin")?;
-        eprintln!("还没有登记的电脑，已生成一个邀请：");
+        let (rec, code) = store.create_invite(parse_ttl(ADMIN_INVITE_TTL)?, 1, "auto-generated on first start", "admin")?;
+        eprintln!("no registered computers yet; generated an invite:");
         print_invite(&store, &rec, &code);
     }
 
@@ -321,8 +321,8 @@ async fn main() -> Result<()> {
         env!("CARGO_PKG_VERSION"),
         if tls.is_some() { "wss://" } else { "ws://" },
         args.listen,
-        if args.open { "（开放模式：任何人都能登记电脑）" } else { "" },
-        if args.device_invites { "（允许电脑代发邀请）" } else { "" },
+        if args.open { " (open mode: any computer can register)" } else { "" },
+        if args.device_invites { " (device invites enabled)" } else { "" },
     );
     loop {
         let (tcp, peer) = match listener.accept().await {

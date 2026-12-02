@@ -19,7 +19,7 @@ impl Browser {
             Some(f) => {
                 let context = st.contexts.get(&(f.session.clone(), f.frame.clone())).copied();
                 if context.is_none() && !f.own {
-                    bail!("所选框架 {} 已不存在，请用 browser_frame 回到主文档", f.label);
+                    bail!("Selected frame {} no longer exists; call browser_frame with no ref to return to the main document", f.label);
                 }
                 Ok(Doc { session: f.session.clone(), context })
             }
@@ -36,7 +36,7 @@ impl Browser {
         }
         let r = self.cdp().call(Some(&d.session), "Runtime.evaluate", p).await?;
         if let Some(e) = r.get("exceptionDetails") {
-            bail!("页面脚本出错：{}", e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or(""));
+            bail!("{} {}", crate::browser::ERR_PAGE_SCRIPT, e["exception"]["description"].as_str().or(e["text"].as_str()).unwrap_or(""));
         }
         Ok(r["result"]["value"].clone())
     }
@@ -50,47 +50,47 @@ impl Browser {
                 t.frame = None;
             }
             self.inner.version.send_modify(|v| *v += 1);
-            return Ok("已回到主文档".into());
+            return Ok("Returned to main document".into());
         };
         let r = r.trim().trim_start_matches('@');
-        let entry = self.state().refs.map.get(r).cloned().ok_or_else(|| anyhow!("没有 ref {r}，请先 browser_snapshot"))?;
+        let entry = self.state().refs.map.get(r).cloned().ok_or_else(|| anyhow!("Unknown ref {r}; run browser_snapshot first"))?;
         if entry.role != "Iframe" {
-            bail!("{r} 不是 iframe（是 {}）", entry.role);
+            bail!("{r} is not an iframe (role is {})", entry.role);
         }
         if !entry.valid || entry.tab != tab.target_id {
-            bail!("{r} 已失效，请重新 browser_snapshot");
+            bail!("Ref {r} {}; run browser_snapshot again", crate::browser::ERR_STALE_REF);
         }
-        let (session, frame, own) = self.child_frame(&entry.session, entry.backend).await.ok_or_else(|| anyhow!("读不到 {r} 里的文档"))?;
+        let (session, frame, own) = self.child_frame(&entry.session, entry.backend).await.ok_or_else(|| anyhow!("Could not access document inside {r}"))?;
         let label = if entry.name.is_empty() { r.to_string() } else { format!("{r} \"{}\"", crate::clip(&entry.name, 60)) };
         if let Some(t) = self.state().tabs.iter_mut().find(|t| t.target_id == tab.target_id) {
             t.frame = Some(FrameSel { session, frame, own, label: label.clone() });
         }
         self.inner.version.send_modify(|v| *v += 1);
         let url = self.eval_doc("location.href").await.ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
-        Ok(format!("已进入框架 {label}：{url}\nbrowser_snapshot、browser_get、browser_eval 现在作用于这个框架；不带 ref 调用 browser_frame 回到主文档"))
+        Ok(format!("Switched to frame {label}: {url}\nbrowser_snapshot, browser_get, and browser_eval now target this frame; call browser_frame with no ref to return to the main document"))
     }
 
     /// browser_upload: set files on an `<input type=file>`. Paths are checked by the host
     pub async fn upload(&self, r: &str, files: &[PathBuf]) -> Result<String> {
         self.no_dialog()?;
         if files.is_empty() {
-            bail!("缺少要上传的文件");
+            bail!("No files specified for upload");
         }
         for f in files {
             if !f.is_file() {
-                bail!("文件不存在：{}", f.display());
+                bail!("File not found: {}", f.display());
             }
         }
         let t = self.resolve(r).await?;
         let kind = self.call_on(&t.session, &t.object, "function(){return this.tagName==='INPUT'&&this.type==='file'?(this.multiple?'multi':'one'):'no'}", vec![]).await?;
         match kind.as_str() {
-            Some("no") | None => bail!("{} 不是文件选择框（input type=file）", t.r),
-            Some("one") if files.len() > 1 => bail!("{} 只能选一个文件", t.r),
+            Some("no") | None => bail!("{} is not a file input (<input type=file>)", t.r),
+            Some("one") if files.len() > 1 => bail!("{} accepts only a single file", t.r),
             _ => {}
         }
         let list: Vec<String> = files.iter().map(|f| f.to_string_lossy().into_owned()).collect();
         self.cdp().call(Some(&t.session), "DOM.setFileInputFiles", json!({"files": list, "objectId": t.object})).await?;
-        Ok(format!("已在 {} 选择 {} 个文件", t.r, files.len()))
+        Ok(format!("Selected {} file(s) on {}", files.len(), t.r))
     }
 
     /// browser_set: viewport and device, media features, network, locale, timezone, geolocation, permissions,
@@ -109,10 +109,10 @@ impl Browser {
             }
             let _ = self.cdp().call(None, "Browser.resetPermissions", json!({})).await;
             self.inner.sync_fetch().await?;
-            done.push("已恢复默认设置（视口、设备、媒体、网络、语言、时区、定位、权限、请求头、登录信息）".to_string());
+            done.push("reset to defaults (viewport, device, media, network, locale, timezone, geolocation, permissions, headers, credentials)".to_string());
         }
         if let Some(d) = a["device"].as_str().filter(|d| !d.is_empty()) {
-            let (w, h, scale, ua) = device(d).ok_or_else(|| anyhow!("未知的设备 {d}，可用：{}", DEVICES.iter().map(|d| d.0).collect::<Vec<_>>().join("、")))?;
+            let (w, h, scale, ua) = device(d).ok_or_else(|| anyhow!("Unknown device {d}; available: {}", DEVICES.iter().map(|d| d.0).collect::<Vec<_>>().join(", ")))?;
             e.viewport = Some((w, h));
             e.scale = Some(scale);
             let phone = !ua.is_empty();
@@ -120,33 +120,33 @@ impl Browser {
             e.touch = phone;
             e.user_agent = if phone { Some(ua.to_string()) } else { None };
             e.device = Some(device_name(d).to_string());
-            done.push(format!("设备 {d}（{w}×{h}，缩放 {scale}；已打开的页面重新加载后才完全按这个设备显示）"));
+            done.push(format!("device {d} ({w}×{h}, scale {scale}; reload open pages for full device emulation)"));
         }
         match (a["width"].as_u64(), a["height"].as_u64()) {
             (Some(w), Some(h)) => {
                 if !(200..=3840).contains(&w) || !(200..=2160).contains(&h) {
-                    bail!("视口宽度要在 200 到 3840 之间，高度在 200 到 2160 之间");
+                    bail!("Viewport width must be between 200 and 3840 and height between 200 and 2160");
                 }
                 e.viewport = Some((w as u32, h as u32));
                 if a["device"].as_str().is_none_or(|d| d.is_empty()) {
                     e.device = None;
                 }
-                done.push(format!("视口 {w}×{h}"));
+                done.push(format!("viewport {w}×{h}"));
             }
             (None, None) => {}
-            _ => bail!("width 和 height 要一起设置"),
+            _ => bail!("width and height must be set together"),
         }
         if let Some(f) = a["scale"].as_f64() {
             if !(0.5..=4.0).contains(&f) {
-                bail!("scale 要在 0.5 到 4 之间");
+                bail!("scale must be between 0.5 and 4");
             }
             e.scale = Some(f);
-            done.push(format!("缩放 {f}"));
+            done.push(format!("scale {f}"));
         }
         if let Some(m) = a["mobile"].as_bool() {
             e.mobile = m;
             e.touch = m;
-            done.push(if m { "手机布局和触摸".into() } else { "桌面布局".into() });
+            done.push(if m { "mobile layout and touch".into() } else { "desktop layout".into() });
         }
         if (e.scale.is_some() || e.mobile) && e.viewport.is_none() {
             e.viewport = Some(crate::launch::DEFAULT_VIEWPORT);
@@ -157,21 +157,21 @@ impl Browser {
         }
         if let Some(c) = a["colorScheme"].as_str() {
             if !matches!(c, "light" | "dark" | "no-preference") {
-                bail!("colorScheme 只能是 light、dark 或 no-preference");
+                bail!("colorScheme must be light, dark, or no-preference");
             }
             e.color = Some(c.to_string());
-            done.push(format!("颜色方案 {c}"));
+            done.push(format!("colorScheme {c}"));
         }
         if let Some(m) = a["reducedMotion"].as_str() {
             if !matches!(m, "reduce" | "no-preference") {
-                bail!("reducedMotion 只能是 reduce 或 no-preference");
+                bail!("reducedMotion must be reduce or no-preference");
             }
             e.reduced_motion = Some(m.to_string());
-            done.push(format!("减少动画 {m}"));
+            done.push(format!("reducedMotion {m}"));
         }
         if let Some(o) = a["offline"].as_bool() {
             e.offline = o;
-            done.push(if o { "离线".to_string() } else { "在线".to_string() });
+            done.push(if o { "offline".to_string() } else { "online".to_string() });
         }
         match &a["throttle"] {
             Value::Null => {}
@@ -181,48 +181,48 @@ impl Browser {
                     "fast3g" => Some((150.0, 1600.0, 750.0)),
                     "4g" => Some((40.0, 9000.0, 9000.0)),
                     "off" | "none" => None,
-                    other => bail!("throttle 预设只能是 slow3g、fast3g、4g 或 off，不能是 {other}"),
+                    other => bail!("throttle preset must be slow3g, fast3g, 4g, or off (got {other})"),
                 };
-                done.push(format!("网络限速 {p}"));
+                done.push(format!("throttle {p}"));
             }
             v => {
                 let n = |k: &str| v[k].as_f64();
                 e.throttle = Some((n("latency").unwrap_or(0.0).clamp(0.0, 10_000.0), n("downloadKbps").unwrap_or(-1.0), n("uploadKbps").unwrap_or(-1.0)));
-                done.push("网络限速".into());
+                done.push("custom throttle".into());
             }
         }
         if let Some(l) = a["locale"].as_str() {
             if !l.is_empty() && !l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-                bail!("locale 格式应该像 zh-CN、en-US");
+                bail!("locale should be formatted like en-US or zh-CN");
             }
             e.locale = Some(l.to_string()).filter(|l| !l.is_empty());
-            done.push(format!("语言 {l}"));
+            done.push(format!("locale {l}"));
         }
         if let Some(t) = a["timezone"].as_str() {
             e.timezone = Some(t.to_string()).filter(|t| !t.is_empty());
-            done.push(format!("时区 {t}"));
+            done.push(format!("timezone {t}"));
         }
         if let Some(g) = a["geolocation"].as_object() {
-            let lat = g.get("latitude").and_then(Value::as_f64).ok_or_else(|| anyhow!("geolocation 需要 latitude"))?;
-            let lon = g.get("longitude").and_then(Value::as_f64).ok_or_else(|| anyhow!("geolocation 需要 longitude"))?;
+            let lat = g.get("latitude").and_then(Value::as_f64).ok_or_else(|| anyhow!("geolocation requires latitude"))?;
+            let lon = g.get("longitude").and_then(Value::as_f64).ok_or_else(|| anyhow!("geolocation requires longitude"))?;
             if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
-                bail!("经纬度超出范围");
+                bail!("Latitude or longitude out of range");
             }
             e.geolocation = Some((lat, lon, g.get("accuracy").and_then(Value::as_f64).unwrap_or(50.0)));
             // Reading it needs the permission too
             let _ = self.cdp().call(None, "Browser.grantPermissions", json!({"permissions": ["geolocation"]})).await;
-            done.push(format!("定位 {lat},{lon}"));
+            done.push(format!("geolocation {lat},{lon}"));
         }
         if let Some(list) = a["permissions"].as_array() {
             let p: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
             let r = self.cdp().call(None, "Browser.grantPermissions", json!({"permissions": p})).await;
-            r.map_err(|e| anyhow!("授予权限失败（名称如 geolocation、notifications、clipboardReadWrite、camera、microphone）：{e}"))?;
-            done.push(format!("权限 {}", p.join("、")));
+            r.map_err(|e| anyhow!("Failed to grant permissions (e.g. geolocation, notifications, clipboardReadWrite, camera, microphone): {e}"))?;
+            done.push(format!("permissions {}", p.join(", ")));
         }
         if let Some(h) = a["headers"].as_object() {
             let headers: Vec<(String, String)> = h.iter().map(|(k, v)| (k.clone(), v.as_str().map(String::from).unwrap_or_else(|| v.to_string()))).collect();
             if headers.iter().any(|(k, v)| k.is_empty() || k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n'])) {
-                bail!("headers 里有无效的名称或值");
+                bail!("headers contain an invalid name or value");
             }
             match a["headersOrigin"].as_str().filter(|o| !o.is_empty()) {
                 Some(o) => {
@@ -235,11 +235,11 @@ impl Browser {
                         }
                     }
                     self.inner.sync_fetch().await?;
-                    done.push(format!("只发往 {origin} 的请求头 {}", headers.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join("、")));
+                    done.push(format!("headers for {origin}: {}", headers.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join(", ")));
                 }
                 None => {
                     e.headers = headers.clone();
-                    done.push(format!("所有请求的请求头 {}", headers.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join("、")));
+                    done.push(format!("headers for all requests: {}", headers.iter().map(|h| h.0.as_str()).collect::<Vec<_>>().join(", ")));
                 }
             }
         }
@@ -254,16 +254,16 @@ impl Browser {
                 }
             }
             self.inner.sync_fetch().await?;
-            done.push(format!("HTTP 登录信息（{}）", origin.as_deref().unwrap_or("所有网站")));
+            done.push(format!("HTTP credentials ({})", origin.as_deref().unwrap_or("all origins")));
         }
         if done.is_empty() {
-            bail!("browser_set 没有要设置的内容");
+            bail!("browser_set received no settings to apply");
         }
         if had_ua && e.user_agent.is_none() {
             e.reset_ua = true;
         }
         self.commit_emulation(e).await?;
-        Ok(format!("已设置：{}", done.join("，")))
+        Ok(format!("Updated: {}", done.join(", ")))
     }
 
     async fn commit_emulation(&self, e: Emulation) -> Result<()> {
@@ -287,7 +287,7 @@ impl Browser {
         let mut e = self.state().emulation.clone();
         let had_ua = e.user_agent.is_some();
         let what = if let Some(d) = device {
-            let (w, h, scale, ua) = self::device(d).ok_or_else(|| anyhow!("未知的设备 {d}"))?;
+            let (w, h, scale, ua) = self::device(d).ok_or_else(|| anyhow!("Unknown device: {d}"))?;
             let phone = !ua.is_empty();
             e.viewport = Some((w, h));
             e.scale = Some(scale);
@@ -295,7 +295,7 @@ impl Browser {
             e.touch = phone;
             e.user_agent = phone.then(|| ua.to_string());
             e.device = Some(device_name(d).to_string());
-            format!("设备 {}（{w}×{h}）", device_name(d))
+            format!("device {} ({w}×{h})", device_name(d))
         } else {
             e.scale = None;
             e.mobile = false;
@@ -311,7 +311,7 @@ impl Browser {
                 }
                 None => {
                     e.viewport = None;
-                    "默认大小".to_string()
+                    "default size".to_string()
                 }
             }
         };
@@ -320,7 +320,7 @@ impl Browser {
         }
         self.commit_emulation(e).await?;
         self.inner.bump();
-        Ok(format!("用户把 AI 浏览器的网页尺寸改成了{what}，排版和元素位置可能已经变化：先 browser_snapshot 再继续"))
+        Ok(format!("User resized the AI browser viewport to {what}; layout and element positions may have changed — run browser_snapshot before continuing"))
     }
 
     /// A person's zoom level from the live view (`0.25..=3.0`); adjusts CSS viewport and DPR together.
@@ -334,7 +334,7 @@ impl Browser {
         self.commit_emulation(e).await?;
         self.inner.bump();
         let pct = (effective * 100.0).round() as u32;
-        Ok(format!("用户把 AI 浏览器的网页缩放改成了 {pct}%"))
+        Ok(format!("User changed the AI browser page zoom to {pct}%"))
     }
 
     /// browser_cookies: get / set / delete / clear (httpOnly ones too, which page scripts can't see)
@@ -374,11 +374,11 @@ impl Browser {
                         f.join("; ")
                     })
                     .collect();
-                Ok((if list.is_empty() { "（没有 Cookie）".into() } else { list.join("\n") }, true))
+                Ok((if list.is_empty() { "(no cookies)".into() } else { list.join("\n") }, true))
             }
             "set" => {
                 if name.is_empty() {
-                    bail!("set 需要 name");
+                    bail!("set requires name");
                 }
                 let mut p = json!({"name": name, "value": a["value"].as_str().unwrap_or("")});
                 match a["domain"].as_str().filter(|d| !d.is_empty()) {
@@ -388,7 +388,7 @@ impl Browser {
                     }
                     None => {
                         if !url.starts_with("http") {
-                            bail!("当前页面不是网页：用 url 或 domain 指定 Cookie 属于哪个网站");
+                            bail!("Current page is not http(s); specify url or domain for the cookie");
                         }
                         p["url"] = json!(url);
                         if let Some(path) = a["path"].as_str() {
@@ -409,13 +409,13 @@ impl Browser {
                 }
                 let r = self.cdp().call(Some(&tab.session), "Network.setCookie", p).await?;
                 if r["success"] == json!(false) {
-                    bail!("浏览器拒绝了这个 Cookie（检查 domain、secure 和 sameSite=None 需要 secure）");
+                    bail!("Browser rejected this cookie (check domain, secure, and note sameSite=None requires secure)");
                 }
-                Ok((format!("已设置 Cookie {name}"), false))
+                Ok((format!("Set cookie {name}"), false))
             }
             "delete" => {
                 if name.is_empty() {
-                    bail!("delete 需要 name");
+                    bail!("delete requires name");
                 }
                 let mut p = json!({"name": name});
                 match a["domain"].as_str().filter(|d| !d.is_empty()) {
@@ -426,13 +426,13 @@ impl Browser {
                     p["path"] = json!(path);
                 }
                 self.cdp().call(Some(&tab.session), "Network.deleteCookies", p).await?;
-                Ok((format!("已删除 Cookie {name}"), false))
+                Ok((format!("Deleted cookie {name}"), false))
             }
             "clear" => {
                 self.cdp().call(Some(&tab.session), "Network.clearBrowserCookies", json!({})).await?;
-                Ok(("已清除这个浏览器的所有 Cookie".into(), false))
+                Ok(("Cleared all browser cookies".into(), false))
             }
-            other => bail!("未知的 action {other}"),
+            other => bail!("Unknown action: {other}"),
         }
     }
 
@@ -442,7 +442,7 @@ impl Browser {
         let area = match a["kind"].as_str().unwrap_or("local") {
             "local" => "localStorage",
             "session" => "sessionStorage",
-            other => bail!("kind 只能是 local 或 session，不能是 {other}"),
+            other => bail!("kind must be local or session (got {other})"),
         };
         let key = serde_json::to_string(a["key"].as_str().unwrap_or(""))?;
         let value = serde_json::to_string(a["value"].as_str().unwrap_or(""))?;
@@ -453,23 +453,23 @@ impl Browser {
             "set" if a["key"].as_str().is_some_and(|k| !k.is_empty()) => format!("({area}.setItem({key},{value}),true)"),
             "remove" if a["key"].as_str().is_some_and(|k| !k.is_empty()) => format!("({area}.removeItem({key}),true)"),
             "clear" => format!("({area}.clear(),true)"),
-            "set" | "remove" => bail!("{action} 需要 key"),
-            other => bail!("未知的 action {other}"),
+            "set" | "remove" => bail!("{action} requires key"),
+            other => bail!("Unknown action: {other}"),
         };
-        let v = self.eval_doc(&expr).await.map_err(|e| anyhow!("读写 {area} 失败（about:blank 和部分沙箱页面没有存储）：{e}"))?;
+        let v = self.eval_doc(&expr).await.map_err(|e| anyhow!("Failed to access {area} (about:blank and some sandboxed pages have no storage): {e}"))?;
         Ok(match action {
             "get" => (
                 match v {
-                    Value::Null => "（没有这个键）".into(),
+                    Value::Null => "(key not found)".into(),
                     Value::String(s) => s,
-                    Value::Object(m) if m.is_empty() => format!("（{area} 是空的）"),
+                    Value::Object(m) if m.is_empty() => format!("({area} is empty)"),
                     v => serde_json::to_string_pretty(&v)?,
                 },
                 true,
             ),
-            "set" => (format!("已写入 {area} {}", a["key"].as_str().unwrap_or("")), false),
-            "remove" => (format!("已删除 {area} {}", a["key"].as_str().unwrap_or("")), false),
-            _ => (format!("已清空 {area}"), false),
+            "set" => (format!("Set {area} key {}", a["key"].as_str().unwrap_or("")), false),
+            "remove" => (format!("Removed {area} key {}", a["key"].as_str().unwrap_or("")), false),
+            _ => (format!("Cleared {area}"), false),
         })
     }
 
@@ -481,7 +481,7 @@ impl Browser {
     pub async fn eval_tool(&self, expr: &str) -> Result<String> {
         self.no_dialog()?;
         if expr.len() > 100_000 {
-            bail!("脚本过长");
+            bail!("Script expression is too long");
         }
         let v = self.eval_doc(expr).await?;
         Ok(match v {
@@ -598,7 +598,7 @@ pub(crate) async fn apply_emulation(cdp: &crate::cdp::Cdp, session: &str, e: &Em
         let _ = cdp.call(s, "Emulation.setLocaleOverride", match &e.locale { Some(l) => json!({"locale": l}), None => json!({}) }).await;
     }
     if let Some(t) = &e.timezone {
-        cdp.call(s, "Emulation.setTimezoneOverride", json!({"timezoneId": t})).await.map_err(|_| anyhow!("无效的时区 {t}（应该像 Asia/Shanghai、America/New_York）"))?;
+        cdp.call(s, "Emulation.setTimezoneOverride", json!({"timezoneId": t})).await.map_err(|_| anyhow!("Invalid timezone {t} (expected e.g. Asia/Shanghai, America/New_York)"))?;
     } else if e.reset {
         let _ = cdp.call(s, "Emulation.setTimezoneOverride", json!({"timezoneId": ""})).await;
     }
@@ -666,7 +666,7 @@ fn raw_cookie_from_cdp(c: &Value) -> Option<RawCookie> {
 
 fn cdp_cookie_param(c: &RawCookie, fallback_url: Option<&str>) -> Result<Value> {
     if c.name.trim().is_empty() {
-        bail!("Cookie 名称不能为空");
+        bail!("Cookie name cannot be empty");
     }
     let same_site = normalize_same_site(c.same_site.as_deref());
     // Both CDP and WebView2 reject SameSite=None unless Secure is set
@@ -683,7 +683,7 @@ fn cdp_cookie_param(c: &RawCookie, fallback_url: Option<&str>) -> Result<Value> 
     } else if let Some(u) = fallback_url.filter(|u| u.starts_with("http://") || u.starts_with("https://")) {
         p["url"] = json!(u);
     } else {
-        bail!("Cookie {} 缺少 domain 或有效网址", c.name);
+        bail!("Cookie {} is missing a domain or valid URL", c.name);
     }
     if let Some(s) = same_site {
         p["sameSite"] = json!(s);
@@ -727,7 +727,7 @@ impl Browser {
         if let Some(tab) = tab_info {
             let r = self.cdp().call(Some(&tab.session), "Network.setCookie", p).await?;
             if r["success"] == json!(false) {
-                bail!("浏览器拒绝了这个 Cookie（检查 domain、secure 和 sameSite 设置）");
+                bail!("Browser rejected this cookie (check domain, secure, and sameSite settings)");
             }
         } else {
             self.cdp().call(None, "Storage.setCookies", json!({"cookies": [p]})).await?;
@@ -767,7 +767,7 @@ impl Browser {
         partition_key: Option<&Value>,
     ) -> Result<()> {
         if name.trim().is_empty() {
-            bail!("缺少 Cookie 名称");
+            bail!("Missing cookie name");
         }
         let tab = self.current_raw()?;
         let mut p = json!({"name": name});

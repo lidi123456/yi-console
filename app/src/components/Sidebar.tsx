@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { getT, isEn } from '../i18n';
+import { getT, trErr } from '../i18n';
 import { hubCall, rpc } from '../transport';
 import { errorToast, isSettingsView, navigate, openCliImportModal, openNewSession, openSettings, setState, toast, useStore, type HostEntry } from '../store';
 import { isHostSession, isSideChatSession, sessionProjectDir, type SessionInfo } from '../types';
@@ -73,10 +73,10 @@ function shortAgo(ms: number): string {
   if (!ms) return '';
   const d = (Date.now() - ms) / 1000;
   if (d < 60) return tx('now');
-  if (d < 3600) return isEn() ? `${Math.floor(d / 60)}m` : `${Math.floor(d / 60)} 分钟`;
-  if (d < 86400) return isEn() ? `${Math.floor(d / 3600)}h` : `${Math.floor(d / 3600)} 小时`;
+  if (d < 3600) return tx('shortMinutes', { n: Math.floor(d / 60) });
+  if (d < 86400) return tx('shortHours', { n: Math.floor(d / 3600) });
   if (d < 2 * 86400) return tx('yesterday');
-  if (d < 7 * 86400) return isEn() ? `${Math.floor(d / 86400)}d` : `${Math.floor(d / 86400)} 天`;
+  if (d < 7 * 86400) return tx('shortDays', { n: Math.floor(d / 86400) });
   const t = new Date(ms);
   return `${t.getMonth() + 1}/${t.getDate()}`;
 }
@@ -535,9 +535,9 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
           className="host-name"
           onClick={toggle}
           title={
-            isEn()
-              ? `${h.config.name}\n${hostStatusLabel(h.status.status)}\nClick to ${collapsed ? 'expand' : 'collapse'}, right-click for more`
-              : `${h.config.name}\n${hostStatusLabel(h.status.status)}\n点击${collapsed ? '展开' : '收起'}，右键更多操作`
+            collapsed
+              ? tx('hostTooltipExpand', { name: h.config.name, status: hostStatusLabel(h.status.status) })
+              : tx('hostTooltipCollapse', { name: h.config.name, status: hostStatusLabel(h.status.status) })
           }
         >
           <span className="host-icon">
@@ -597,7 +597,7 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
         <div className="host-body">
           {!connected && h.status.status === 'error' && (
             <div className="host-error" onClick={() => navigate({ kind: 'hosts', editId: id })}>
-              {h.status.error?.replace(/^[A-Z_]+:/, '')}
+              {trErr(h.status.error?.replace(/^[A-Z_]+:/, '') ?? '', h.status.errorDetail)}
             </div>
           )}
           {pinned.length > 0 && (
@@ -676,11 +676,7 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
                     </button>
                     <button
                       className="project-name project-toggle"
-                      title={
-                        isEn()
-                          ? `${cwd}\nClick to ${isFolded ? 'expand' : 'collapse'}, right-click for more`
-                          : `${cwd}\n点击${isFolded ? '展开' : '折叠'}，右键更多操作`
-                      }
+                      title={isFolded ? tx('dirTooltipExpand', { cwd }) : tx('dirTooltipCollapse', { cwd })}
                       onClick={() => fold(cwd)}
                       onContextMenu={(e) => openMenu(e, dirMenu(id, cwd, connected))}
                     >

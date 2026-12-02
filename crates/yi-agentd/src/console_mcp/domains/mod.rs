@@ -10,12 +10,50 @@ pub mod session;
 pub mod worktree;
 
 use crate::hub::Hub;
-use crate::mcp::tool_error;
+use crate::mcp::{tool_error, tool_ok};
 use crate::mcp_domain::{ActionDef, DomainEntry};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
-use yi_proto::{DaemonSettings, SessionInfo};
+use yi_proto::{error_codes, AppError, DaemonSettings, ErrorDetail, SessionInfo};
+
+pub(crate) struct ConfirmExecResult {
+    pub value: Value,
+    pub detail: Option<ErrorDetail>,
+    pub error_code: Option<i32>,
+}
+
+impl ConfirmExecResult {
+    pub fn ok(msg: &str, structured: Value, detail: ErrorDetail) -> Self {
+        Self {
+            value: tool_ok(msg, structured),
+            detail: Some(detail),
+            error_code: None,
+        }
+    }
+
+    pub fn err(msg: &str, code: i32, detail: ErrorDetail) -> Self {
+        Self {
+            value: tool_error(msg),
+            detail: Some(detail),
+            error_code: Some(code),
+        }
+    }
+
+    pub fn from_anyhow(e: &anyhow::Error) -> Self {
+        let msg = e.to_string();
+        let app = e.chain().find_map(|c| c.downcast_ref::<AppError>());
+        let error_code = app.map(|a| a.code);
+        let detail = app
+            .and_then(|a| a.detail.clone())
+            .unwrap_or_else(|| ErrorDetail::new("console.actionFailed").param("cause", msg.as_str()));
+        Self {
+            value: tool_error(&msg),
+            detail: Some(detail),
+            error_code,
+        }
+    }
+}
 
 pub(crate) const MAX_ACTIVE_SIDE_CHATS_PER_PARENT: usize = 3;
 
@@ -41,7 +79,7 @@ pub async fn call_immediate(ctx: &CallCtx<'_>, domain: &str, act: &'static Actio
         session::NAME => session::call(ctx, act, args).await,
         review::NAME => review::call(ctx, act, args).await,
         worktree::NAME => worktree::call(ctx, act, args).await,
-        _ => tool_error(&format!("未知操作：{domain}.{}", act.name)),
+        _ => tool_error(&format!("Unknown action: {domain}.{}", act.name)),
     }
 }
 
@@ -55,7 +93,10 @@ pub fn validate_confirm(
     match domain {
         session::NAME => session::validate_confirm(hub, caller, act, args),
         worktree::NAME => worktree::validate_confirm(hub, caller, act, args),
-        _ => Err(tool_error(&format!("不支持的确认操作：{domain}.{}", act.name))),
+        _ => Err(tool_error(&format!(
+            "Unsupported confirmation action: {domain}.{}",
+            act.name
+        ))),
     }
 }
 
@@ -67,6 +108,7 @@ pub fn summarize_confirm(domain: &str, action: &str, args: &Value) -> Option<Str
     }
 }
 
+#[allow(dead_code)]
 pub async fn execute_confirm(
     hub: &Arc<Hub>,
     caller: &SessionInfo,
@@ -74,10 +116,27 @@ pub async fn execute_confirm(
     act: &ActionDef,
     args: &Value,
 ) -> Value {
+    execute_confirm_with_detail(hub, caller, domain, act, args).await.value
+}
+
+pub(crate) async fn execute_confirm_with_detail(
+    hub: &Arc<Hub>,
+    caller: &SessionInfo,
+    domain: &str,
+    act: &ActionDef,
+    args: &Value,
+) -> ConfirmExecResult {
     match domain {
-        session::NAME => session::execute_confirm(hub, caller, act, args).await,
-        worktree::NAME => worktree::execute_confirm(hub, caller, act, args).await,
-        _ => tool_error(&format!("不支持的确认操作：{domain}.{}", act.name)),
+        session::NAME => session::execute_confirm_with_detail(hub, caller, act, args).await,
+        worktree::NAME => worktree::execute_confirm_with_detail(hub, caller, act, args).await,
+        _ => {
+            let fq = format!("{domain}.{}", act.name);
+            ConfirmExecResult::err(
+                &format!("Unsupported confirmation action: {fq}"),
+                error_codes::INVALID_PARAMS,
+                ErrorDetail::new("console.unsupportedConfirmAction").param("action", fq),
+            )
+        }
     }
 }
 
@@ -87,7 +146,24 @@ where
 {
     match tokio::task::spawn_blocking(f).await {
         Ok(v) => v,
-        Err(e) => tool_error(&format!("执行失败：{e}")),
+        Err(e) => tool_error(&format!("Execution failed: {e}")),
+    }
+}
+
+pub(crate) async fn blocking_confirm<F>(f: F) -> ConfirmExecResult
+where
+    F: FnOnce() -> ConfirmExecResult + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(r) => r,
+        Err(e) => {
+            let cause = e.to_string();
+            ConfirmExecResult::err(
+                &format!("Execution failed: {cause}"),
+                error_codes::INTERNAL,
+                ErrorDetail::new("console.actionFailed").param("cause", cause),
+            )
+        }
     }
 }
 

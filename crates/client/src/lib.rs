@@ -15,5 +15,6 @@ pub mod settings;
 pub mod ssh;
 pub mod sshconfig;
 
-pub use api::{error_code, ClientHub, Sink};
+pub use api::{error_code, error_detail, ClientHub, Sink};
 pub use ext::{Extension, Identity};
+pub use yi_proto::{AppError, ErrorDetail};

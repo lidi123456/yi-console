@@ -210,7 +210,9 @@ impl Hub {
                 }
             }
             if let Err(e) = hub.fire_resume(&sid, Some(token), "auto") {
-                hub.emit(&sid, 0, EventBody::Error { message: format!("自动继续失败: {e}") });
+                let detail = ErrorDetail::new("limit.autoContinueFailed")
+                    .param_cause("cause", error_detail_of(&e), e.to_string());
+                hub.emit(&sid, 0, EventBody::error_coded(detail, format!("Auto-continue failed: {e}")));
             }
         });
     }
@@ -242,7 +244,7 @@ impl Hub {
         let (info, trigger) = {
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             {
                 let mut turn_rt = rt.turn.lock().unwrap();
@@ -273,7 +275,7 @@ impl Hub {
                 if token.is_some() {
                     return Ok(());
                 }
-                bail!("这个会话没有在等待额度恢复");
+                return Err(AppError::i18n("limit.notWaitingReset", "This session is not waiting for a quota reset").into());
             };
             let _ = self.store.save_session(&info);
             self.broadcast_updated(&info);
@@ -330,11 +332,15 @@ impl Hub {
     /// Restore automatic continue after a repeated-limit pause or manual user cancellation.
     fn restore_resume(self: &Arc<Self>, sid: &str) -> Result<()> {
         let rt = self.get(sid)?;
-        if let Some(msg) = rt.busy_transition_error() {
-            bail!("{msg}");
+        if let Some(err) = rt.busy_transition_error() {
+            return Err(err.into());
         }
         if !self.settings.read().unwrap().auto_resume.unwrap_or(true) {
-            bail!("自动继续已在设置中关闭，请先在主机设置中开启");
+            return Err(AppError::unsupported(
+                "limit.autoContinueDisabled",
+                "Auto-continue is disabled in settings; enable it in host settings first",
+            )
+            .into());
         }
         enum RestoreOutcome {
             AlreadyScheduled,
@@ -355,17 +361,17 @@ impl Hub {
         let outcome = {
             let _persist = rt.persist_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
-                bail!("会话已删除");
+                return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
             }
             let cur = rt.info.lock().unwrap().clone();
             if !cur.tool.has_process() || cur.mode != SessionMode::Structured {
-                bail!("自动续跑仅支持对话模式");
+                return Err(AppError::unsupported("limit.chatModeOnly", "Auto-resume is only supported in chat mode").into());
             }
             if matches!(
                 cur.status,
                 SessionStatus::Running | SessionStatus::WaitingPermission | SessionStatus::Starting
             ) {
-                bail!("会话正在运行中");
+                return Err(AppError::busy("session.running", "Session is currently running").into());
             }
             if cur.auto_resume.is_some() {
                 RestoreOutcome::AlreadyScheduled
@@ -375,12 +381,21 @@ impl Hub {
                 } else if let Some((r, l, _)) = self.store.last_recoverable_rate_limit(sid)? {
                     (r, l)
                 } else {
-                    bail!("这个会话没有可恢复的自动续跑");
+                    return Err(AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "limit.noRecoverableResume",
+                        "No recoverable auto-resume found for this session",
+                    )
+                    .into());
                 };
                 let now = now_ms();
                 if let Some(r) = resets_at {
                     if r - now > AUTO_RESUME_HORIZON_MS {
-                        bail!("额度恢复时间超过一天，无法开启自动继续");
+                        return Err(AppError::unsupported(
+                            "limit.resetTooFar",
+                            "Quota reset time is more than a day away; cannot enable auto-continue",
+                        )
+                        .into());
                     }
                     let at = r.max(now) + AUTO_RESUME_DELAY_MS;
                     if now >= r + AUTO_RESUME_DELAY_MS {
@@ -476,14 +491,20 @@ impl Hub {
         match action {
             "cancel" => {
                 if !self.cancel_resume(sid, "user") {
-                    bail!("这个会话没有在等待额度恢复");
+                    return Err(AppError::i18n("limit.notWaitingReset", "This session is not waiting for a quota reset").into());
                 }
                 Ok(())
             }
             "now" => self.fire_resume(sid, None, "now"),
             "restore" => self.restore_resume(sid),
             "dismiss" => self.dismiss_paused_resume(sid),
-            _ => bail!("未知操作: {action}"),
+            _ => Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.unknownAction",
+                format!("Unknown action: {action}"),
+            )
+            .param("action", action)
+            .into()),
         }
     }
 
@@ -718,17 +739,30 @@ impl Hub {
             (i.tool, i.mode, i.account_id.clone())
         };
         if !tool.supports_accounts() {
-            bail!("{} 不支持多账号切换", tool.as_str());
+            return Err(AppError::unsupported(
+                "account.multiAccountUnsupported",
+                format!("{} does not support multi-account switching", tool.as_str()),
+            )
+            .param("tool", tool.as_str())
+            .into());
         }
-        let target = self
-            .accounts
-            .get_stored(tool, account_id)
-            .ok_or_else(|| anyhow!("目标账号不存在: {account_id}"))?;
+        let target = self.accounts.get_stored(tool, account_id).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.targetNotFound",
+                format!("Target account not found: {account_id}"),
+            )
+            .param("id", account_id)
+        })?;
         if target.tool == ToolKind::Cursor
             && target.auth_kind == AccountAuthKind::Oauth
             && !self.accounts.has_clean_cursor_oauth_snapshot(&target.id)
         {
-            bail!("当前 Cursor 授权账号保存的凭据实际为 API Key 而非网页授权登录，请在账号管理中点击「重新登录」完成授权");
+            return Err(AppError::unauthorized(
+                "account.cursorOauthHasApiKey",
+                "Saved credentials for this Cursor OAuth account are actually an API key rather than web OAuth login; click Re-login in Account Management to re-authorize",
+            )
+            .into());
         }
 
         let switched = cur_account_id.as_deref() != Some(account_id);
@@ -785,18 +819,27 @@ impl Hub {
         let rt = self.get(sid)?;
         let info = rt.info.lock().unwrap().clone();
         if !info.tool.supports_accounts() {
-            bail!("{} 不支持多账号切换", info.tool.as_str());
+            return Err(AppError::unsupported(
+                "account.multiAccountUnsupported",
+                format!("{} does not support multi-account switching", info.tool.as_str()),
+            )
+            .param("tool", info.tool.as_str())
+            .into());
         }
         if info.mode == SessionMode::Structured
             && !is_failover
             && matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
         {
-            bail!("请先停止当前回复，再切换账号");
+            return Err(AppError::busy("account.stopReplyBeforeSwitch", "Stop the current reply before switching accounts").into());
         }
-        let to_acc = self
-            .accounts
-            .get_stored(info.tool, account_id)
-            .ok_or_else(|| anyhow!("目标账号不存在: {account_id}"))?;
+        let to_acc = self.accounts.get_stored(info.tool, account_id).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.targetNotFound",
+                format!("Target account not found: {account_id}"),
+            )
+            .param("id", account_id)
+        })?;
         let iso = crate::accounts::AccountManager::effective_isolation(info.tool, to_acc.auth_kind);
 
         if info.account_id.as_deref() == Some(account_id) {
@@ -861,7 +904,7 @@ impl Hub {
                 {
                     Ok(v) => v,
                     Err(e) => {
-                        crate::warn!("切换账号时复制会话 {} 历史失败: {e:#}", cur.id);
+                        crate::warn!("failed to copy history for session {} during account switch: {e:#}", cur.id);
                         false
                     }
                 }
@@ -1004,7 +1047,7 @@ impl Hub {
     }
 
     pub(super) fn failover_continue_text(&self, info: &SessionInfo) -> String {
-        if self.continue_text(info) == CONTINUE_ZH {
+        if self.prefer_zh_reply(info) {
             FAILOVER_CONTINUE_ZH
         } else {
             FAILOVER_CONTINUE_EN
@@ -1013,7 +1056,7 @@ impl Hub {
     }
 
     pub(super) fn manual_switch_continue_text(&self, info: &SessionInfo) -> String {
-        if self.continue_text(info) == CONTINUE_ZH {
+        if self.prefer_zh_reply(info) {
             SWITCH_CONTINUE_ZH
         } else {
             SWITCH_CONTINUE_EN
@@ -1024,12 +1067,12 @@ impl Hub {
     fn continue_after_manual_switch(self: &Arc<Self>, sid: &str, info: &SessionInfo) {
         let text = self.manual_switch_continue_text(info);
         if let Err(e) = self.send(sid, &text, vec![], false, None) {
+            let detail = ErrorDetail::new("account.failoverContinueFailed")
+                .param_cause("cause", error_detail_of(&e), e.to_string());
             self.emit(
                 sid,
                 0,
-                EventBody::Error {
-                    message: format!("切换备用账号后自动继续失败: {e}"),
-                },
+                EventBody::error_coded(detail, format!("Auto-continue after switching to backup account failed: {e}")),
             );
         }
     }

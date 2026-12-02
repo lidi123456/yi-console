@@ -1,5 +1,5 @@
 //! A minimal CDP client over one browser-level WebSocket, using flattened target sessions (`sessionId` on every
-//! message), as agent-browser's `cdp/client.rs` and Puppeteer do.
+//! message).
 
 use anyhow::{anyhow, bail, Result};
 use futures_util::{SinkExt, StreamExt};
@@ -38,7 +38,7 @@ pub struct Cdp {
 
 /// JSON text with unpaired UTF-16 surrogate escapes (`\ud800` without its pair) replaced by U+FFFD. Pages can put
 /// such strings in the DOM, titles or console messages; serde_json rejects them, which would drop the whole message
-/// (and leave its command waiting until the timeout), as agent-browser's `sanitize_lone_surrogates` notes
+/// (and leave its command waiting until the timeout)
 pub fn sanitize_surrogates(text: &str) -> std::borrow::Cow<'_, str> {
     if !text.contains("\\u") && !text.contains("\\U") {
         return std::borrow::Cow::Borrowed(text);
@@ -126,7 +126,7 @@ impl Cdp {
                     Ok(v) => v,
                     Err(e) => {
                         if let Some((_, reply)) = leading_id(&text).and_then(|id| p.lock().unwrap().remove(&id)) {
-                            let _ = reply.send(Err(format!("浏览器返回的数据无法解析：{e}")));
+                            let _ = reply.send(Err(format!("Failed to parse browser response: {e}")));
                         }
                         continue;
                     }
@@ -169,11 +169,11 @@ impl Cdp {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => bail!("{method}: {e}"),
-            Ok(Err(_)) => bail!("浏览器连接已断开"),
+            Ok(Err(_)) => bail!("Browser connection closed"),
             Err(_) => {
                 // Nobody waits for it any more
                 self.pending.lock().unwrap().remove(&id);
-                bail!("浏览器响应超时（{method}）")
+                bail!("Browser response timed out ({method})")
             }
         }
     }
@@ -191,7 +191,7 @@ impl Cdp {
         let ids: Vec<u64> = p.iter().filter(|(_, (s, _))| s.as_deref() == Some(session)).map(|(id, _)| *id).collect();
         for id in ids {
             if let Some((_, reply)) = p.remove(&id) {
-                let _ = reply.send(Err("页面或框架已关闭".into()));
+                let _ = reply.send(Err("Page or frame closed".into()));
             }
         }
     }
@@ -210,11 +210,11 @@ impl Cdp {
 
     fn send_id(&self, session: Option<&str>, method: &str, params: Value) -> Result<(u64, oneshot::Receiver<Result<Value, String>>)> {
         if self.is_closed() {
-            bail!("浏览器连接已断开");
+            bail!("Browser connection closed");
         }
         if let Some(s) = session {
             if self.detached.lock().unwrap().iter().any(|d| d == s) {
-                bail!("{method}: 页面或框架已关闭");
+                bail!("{method}: page or frame closed");
             }
         }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
@@ -226,7 +226,7 @@ impl Cdp {
         self.pending.lock().unwrap().insert(id, (session.map(String::from), tx));
         if self.tx.send(msg.to_string()).is_err() {
             self.pending.lock().unwrap().remove(&id);
-            return Err(anyhow!("浏览器连接已断开"));
+            return Err(anyhow!("Browser connection closed"));
         }
         Ok((id, rx))
     }

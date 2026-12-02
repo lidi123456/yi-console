@@ -14,6 +14,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -224,14 +225,20 @@ class BackgroundService : Service() {
     super.onDestroy()
   }
 
+  private fun localizedCtx(): Context {
+    val cfg = Configuration(resources.configuration)
+    cfg.setLocale(if (isEn()) Locale.ENGLISH else Locale.SIMPLIFIED_CHINESE)
+    return createConfigurationContext(cfg)
+  }
+
   private fun ensureChannels() {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
     val nm = getSystemService(NotificationManager::class.java) ?: return
-    val en = isEn()
+    val lctx = localizedCtx()
 
     val svc = NotificationChannel(
       CHANNEL_SERVICE,
-      if (en) "Background Connection" else "后台连接服务",
+      lctx.getString(R.string.yi_bg_channel_service),
       NotificationManager.IMPORTANCE_MIN,
     ).apply {
       setShowBadge(false)
@@ -242,7 +249,7 @@ class BackgroundService : Service() {
 
     val msg = NotificationChannel(
       CHANNEL_MESSAGES,
-      if (en) "Chat Messages" else "对话消息通知",
+      lctx.getString(R.string.yi_bg_channel_messages),
       NotificationManager.IMPORTANCE_HIGH,
     ).apply {
       enableVibration(true)
@@ -250,7 +257,7 @@ class BackgroundService : Service() {
 
     val apr = NotificationChannel(
       CHANNEL_APPROVALS,
-      if (en) "Approvals & Questions" else "审批与提问提醒",
+      lctx.getString(R.string.yi_bg_channel_approvals),
       NotificationManager.IMPORTANCE_HIGH,
     ).apply {
       enableVibration(true)
@@ -267,11 +274,10 @@ class BackgroundService : Service() {
   }
 
   private fun buildServiceNotification(): Notification {
-    val en = isEn()
+    val lctx = localizedCtx()
     val text = when {
-      totalHosts <= 0 -> if (en) "Running in background" else "后台运行中"
-      else -> if (en) "Running in background · $connectedHosts/$totalHosts hosts connected"
-      else "后台运行中 · 已连接 $connectedHosts/$totalHosts 台主机"
+      totalHosts <= 0 -> lctx.getString(R.string.yi_bg_running)
+      else -> lctx.getString(R.string.yi_bg_running_hosts, connectedHosts, totalHosts)
     }
     val openIntent = Intent(this, MainActivity::class.java).apply {
       flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -299,7 +305,7 @@ class BackgroundService : Service() {
       .setPriority(NotificationCompat.PRIORITY_MIN)
       .setCategory(NotificationCompat.CATEGORY_SERVICE)
       .setContentIntent(openPi)
-      .addAction(0, if (en) "Stop" else "退出后台", stopPi)
+      .addAction(0, lctx.getString(R.string.yi_bg_stop), stopPi)
       .build()
   }
 

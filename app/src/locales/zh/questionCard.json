@@ -11,5 +11,7 @@
   "submit": "提交",
   "cancelled": "已取消",
   "skipped": "已跳过",
-  "unanswered": "（未回答）"
+  "unanswered": "（未回答）",
+  "listSep": "、",
+  "multiSelectHints": "多选,可多选,多项,multi"
 }

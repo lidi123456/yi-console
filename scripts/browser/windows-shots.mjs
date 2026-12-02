@@ -31,7 +31,7 @@ for (const m of report.models.filter((m) => m.sessionId && m.order)) {
   page.on('pageerror', (e) => errors.push(e.message));
   await page.goto(`${web}/?token=${token}`);
   try {
-    // Tool calls of a turn are folded under "执行工具 N 次": open the folds first
+    // Tool calls of a turn are folded under the tool-call group header: open the folds first
     await page.getByText(/执行工具 \d+ 次/).first().waitFor({ timeout: 30000 });
     for (const fold of await page.getByText(/执行工具 \d+ 次/).all()) await fold.click().catch(() => {});
     await page.getByText('browser_screenshot').first().waitFor({ timeout: 10000 });

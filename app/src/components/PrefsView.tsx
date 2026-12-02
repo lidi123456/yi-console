@@ -20,7 +20,7 @@ import { setSidePrefs, STALE_OPTIONS, useSidePrefs, type SideLayout } from './Si
 import { Icon } from './Icon';
 import { setTheme, useTheme, type Theme } from '../theme';
 import { canZoom, CHAT_SIZES, EDITOR_SIZES, setFontPrefs, useFontPrefs, zoomFactor, ZOOM_MAX, ZOOM_MIN } from '../fontPrefs';
-import { getT, setLangPref, type LangPref, useLang } from '../i18n';
+import { getLocaleResource, getT, setLangPref, trErr, type LangPref, useLang } from '../i18n';
 import { useBots } from '../bots';
 import { navigate } from '../store';
 
@@ -144,7 +144,7 @@ function ThemeCard() {
           {(
             [
               ['auto', tx('system')],
-              ['zh', '简体中文'],
+              ['zh', getLocaleResource('zh', 'util', 'langNameZh')],
               ['en', 'English'],
             ] as [LangPref, string][]
           ).map(([k, l]) => (
@@ -599,6 +599,7 @@ function BackgroundCard() {
 function ProxyCard() {
   const client = useStore((s) => s.client);
   const detected = useStore((s) => s.detectedProxy);
+  const detectedDetail = useStore((s) => s.detectedProxyDetail);
   const [mode, setMode] = useState('auto');
   const [url, setUrl] = useState('');
   useEffect(() => {
@@ -643,7 +644,9 @@ function ProxyCard() {
       )}
       <p className="muted small">
         {tx('current')}
-        {detected ? tx('viaProxy', { detected }) : tx('directConnection')}
+        {detected || detectedDetail
+          ? tx('viaProxy', { detected: trErr(detected ?? '', detectedDetail) })
+          : tx('directConnection')}
       </p>
     </div>
   );

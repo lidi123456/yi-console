@@ -1,7 +1,7 @@
 //! File browsing: list directories, read files, plus writing, creating, renaming and deleting from the session's file panel.
 
-use anyhow::{bail, Result};
-use yi_proto::DirEntry;
+use anyhow::Result;
+use yi_proto::{error_codes, AppError, DirEntry, ErrorDetail};
 use serde_json::{json, Value};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -12,12 +12,37 @@ const MAX_READ: u64 = 1024 * 1024;
 /// Size limit for image previews in the file panel
 const MAX_IMAGE: u64 = 10 * 1024 * 1024;
 
-fn map_not_found(e: std::io::Error) -> anyhow::Error {
+fn map_not_found(path: &Path, e: std::io::Error) -> anyhow::Error {
     if e.kind() == std::io::ErrorKind::NotFound {
-        yi_proto::AppError::not_found(e.to_string()).into()
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "fs.notFound",
+            format!("Path not found: {}", path.display()),
+        )
+        .param("path", path.display().to_string())
+        .into()
     } else {
         e.into()
     }
+}
+
+fn dir_not_found(dir: &Path) -> anyhow::Error {
+    AppError::coded(
+        error_codes::NOT_FOUND,
+        "fs.dirNotFound",
+        format!("Directory not found: {}", dir.display()),
+    )
+    .param("path", dir.display().to_string())
+    .into()
+}
+
+fn is_directory_err() -> anyhow::Error {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "fs.isDirectory",
+        "Path is a directory",
+    )
+    .into()
 }
 
 pub fn list(path: &str, show_hidden: bool) -> Result<Value> {
@@ -25,7 +50,7 @@ pub fn list(path: &str, show_hidden: bool) -> Result<Value> {
     // Strip the \\?\ prefix canonicalize adds before listing, otherwise every child path carries it and the frontend can't match it against the root and git paths
     let dir = dir.canonicalize().map(|p| std::path::PathBuf::from(strip_verbatim(&p.display().to_string()))).unwrap_or(dir);
     let mut entries = vec![];
-    for e in std::fs::read_dir(&dir).map_err(map_not_found)?.flatten() {
+    for e in std::fs::read_dir(&dir).map_err(|e| map_not_found(&dir, e))?.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
         if !show_hidden && name.starts_with('.') {
             continue;
@@ -71,9 +96,9 @@ pub fn read(path: &str, tail: bool) -> Result<Value> {
 /// Conditional variant of `read`: returns `{"unchanged": true, ...}` when `(modified, size)` still matches disk.
 pub fn read_if_changed(path: &str, tail: bool, if_unchanged: Option<(i64, u64)>) -> Result<Value> {
     let p = crate::paths::expand(path);
-    let meta = std::fs::metadata(&p).map_err(map_not_found)?;
+    let meta = std::fs::metadata(&p).map_err(|e| map_not_found(&p, e))?;
     if meta.is_dir() {
-        bail!("这是一个目录");
+        return Err(is_directory_err());
     }
     let mod_ms = mtime(&meta);
     if if_unchanged == Some((mod_ms, meta.len())) {
@@ -122,16 +147,23 @@ pub fn read_image(path: &str, strict: bool, probe: bool) -> Result<Value> {
 pub fn read_image_if_changed(path: &str, strict: bool, probe: bool, if_unchanged: Option<(i64, u64)>) -> Result<Value> {
     use base64::Engine;
     let p = crate::paths::expand(path);
-    let meta = std::fs::metadata(&p).map_err(map_not_found)?;
+    let meta = std::fs::metadata(&p).map_err(|e| map_not_found(&p, e))?;
     if meta.is_dir() {
-        bail!("这是一个目录");
+        return Err(is_directory_err());
     }
     let mime = if strict || probe {
         let mut head = vec![];
         std::fs::File::open(&p)?.take(512).read_to_end(&mut head)?;
         match sniff_image(&head) {
             Some(m) => m,
-            None if strict => bail!("不是图片文件"),
+            None if strict => {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "fs.notImage",
+                    "File is not an image",
+                )
+                .into());
+            }
             None => "",
         }
     } else {
@@ -147,7 +179,12 @@ pub fn read_image_if_changed(path: &str, strict: bool, probe: bool, if_unchanged
         }));
     }
     if too_big {
-        bail!("图片超过 10MB，无法预览");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.imageTooLarge",
+            "Image exceeds 10MB preview limit",
+        )
+        .into());
     }
     let mod_ms = mtime(&meta);
     if if_unchanged == Some((mod_ms, meta.len())) {
@@ -212,20 +249,32 @@ pub fn read_raw_if_changed(path: &str, root: Option<&str>, if_unchanged: Option<
     use base64::Engine;
     let mut p = crate::paths::expand(path);
     if let Some(root) = root {
-        let root = std::fs::canonicalize(crate::paths::expand(root))?;
-        let real = std::fs::canonicalize(&p)?;
+        let root_path = crate::paths::expand(root);
+        let root = std::fs::canonicalize(&root_path).map_err(|e| map_not_found(&root_path, e))?;
+        let real = std::fs::canonicalize(&p).map_err(|e| map_not_found(&p, e))?;
         if !real.starts_with(&root) {
-            bail!("不能读取预览目录以外的文件");
+            return Err(AppError::forbidden(
+                "fs.outsidePreviewRoot",
+                "Cannot read files outside the preview root",
+            )
+            .into());
         }
         // Read the resolved path, so swapping the link after the check doesn't help
         p = real;
     }
-    let meta = std::fs::metadata(&p).map_err(map_not_found)?;
+    let meta = std::fs::metadata(&p).map_err(|e| map_not_found(&p, e))?;
     if meta.is_dir() {
-        bail!("这是一个目录");
+        return Err(is_directory_err());
     }
     if meta.len() > MAX_RAW {
-        bail!("文件超过 50MB（{:.1}MB），太大了", meta.len() as f64 / 1048576.0);
+        let size_mb = format!("{:.1}", meta.len() as f64 / 1048576.0);
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.fileTooLargeWithSize",
+            format!("File exceeds 50MB ({size_mb}MB)"),
+        )
+        .param("sizeMb", size_mb)
+        .into());
     }
     let mod_ms = mtime(&meta);
     if if_unchanged == Some((mod_ms, meta.len())) {
@@ -251,17 +300,38 @@ pub fn upload(path: &str, data: &str, overwrite: bool) -> Result<Value> {
     let p = crate::paths::expand(path);
     if let Ok(m) = std::fs::metadata(&p) {
         if m.is_dir() {
-            bail!("已经有同名文件夹");
+            return Err(AppError::coded(
+                error_codes::ALREADY_EXISTS,
+                "fs.dirAlreadyExists",
+                "A folder with the same name already exists",
+            )
+            .into());
         }
         if !overwrite {
-            return Err(yi_proto::AppError::already_exists("已经存在同名文件").into());
+            return Err(AppError::coded(
+                error_codes::ALREADY_EXISTS,
+                "fs.alreadyExists",
+                "A file with the same name already exists",
+            )
+            .into());
         }
     }
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data.as_bytes())
-        .map_err(|_| anyhow::anyhow!("文件数据无效"))?;
+        .map_err(|_| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "fs.invalidFileData",
+                "Invalid file data",
+            )
+        })?;
     if bytes.len() as u64 > MAX_RAW {
-        bail!("文件超过 50MB，太大了");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.tooLarge",
+            "File exceeds the 50MB size limit",
+        )
+        .into());
     }
     if let Some(dir) = p.parent() {
         std::fs::create_dir_all(dir)?;
@@ -295,19 +365,41 @@ fn open_native_windows(path: &Path, reveal: bool) -> Result<()> {
     unsafe {
         let hr = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32);
         if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
-            bail!("COM 初始化失败: 0x{:08x}", hr as u32);
+            let cause = format!("COM initialization failed: 0x{:08x}", hr as u32);
+            return Err(AppError::i18n(
+                if reveal { "fs.revealFailed" } else { "fs.openFailed" },
+                if reveal {
+                    format!("Failed to reveal in file manager: {cause}")
+                } else {
+                    format!("Failed to open path: {cause}")
+                },
+            )
+            .param("cause", cause)
+            .into());
         }
         let _com = ComGuard(hr == S_OK || hr == S_FALSE);
 
         if reveal {
             let pidl = ILCreateFromPathW(wide.as_ptr());
             if pidl.is_null() {
-                bail!("无法定位路径: {clean}");
+                let cause = format!("unable to locate {clean}");
+                return Err(AppError::i18n(
+                    "fs.revealFailed",
+                    format!("Failed to reveal in file manager: {cause}"),
+                )
+                .param("cause", cause)
+                .into());
             }
             let hr_sel = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
             ILFree(pidl);
             if hr_sel < 0 {
-                bail!("在文件管理器中定位失败: 0x{:08x}", hr_sel as u32);
+                let cause = format!("0x{:08x}", hr_sel as u32);
+                return Err(AppError::i18n(
+                    "fs.revealFailed",
+                    format!("Failed to reveal in file manager: {cause}"),
+                )
+                .param("cause", cause)
+                .into());
             }
             return Ok(());
         }
@@ -322,7 +414,13 @@ fn open_native_windows(path: &Path, reveal: bool) -> Result<()> {
             SW_SHOWNORMAL,
         ) as isize;
         if rc <= 32 {
-            bail!("打开失败 (Win32 ShellExecuteW code {rc})");
+            let cause = format!("Win32 ShellExecuteW code {rc}");
+            return Err(AppError::i18n(
+                "fs.openFailed",
+                format!("Failed to open path: {cause}"),
+            )
+            .param("cause", cause)
+            .into());
         }
     }
     Ok(())
@@ -332,7 +430,13 @@ fn open_native_windows(path: &Path, reveal: bool) -> Result<()> {
 pub fn open_native(path: &str, reveal: bool) -> Result<Value> {
     let p = crate::paths::expand(path);
     if !p.exists() {
-        return Err(yi_proto::AppError::not_found(format!("文件不存在: {}", p.display())).into());
+        return Err(AppError::coded(
+            error_codes::NOT_FOUND,
+            "fs.notFound",
+            format!("Path not found: {}", p.display()),
+        )
+        .param("path", p.display().to_string())
+        .into());
     }
     #[cfg(windows)]
     {
@@ -358,7 +462,15 @@ pub fn open_native(path: &str, reveal: bool) -> Result<Value> {
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        cmd.spawn().map_err(|e| anyhow::anyhow!("打开失败: {e}"))?;
+        cmd.spawn().map_err(|e| {
+            let key = if reveal { "fs.revealFailed" } else { "fs.openFailed" };
+            let msg = if reveal {
+                format!("Failed to reveal in file manager: {e}")
+            } else {
+                format!("Failed to open path: {e}")
+            };
+            AppError::i18n(key, msg).param("cause", e.to_string())
+        })?;
         Ok(Value::Null)
     }
 }
@@ -445,7 +557,14 @@ pub(crate) fn glob_set(list: &str) -> Result<Option<regex::Regex>> {
     let re = regex::RegexBuilder::new(&src)
         .case_insensitive(cfg!(windows))
         .build()
-        .map_err(|e| anyhow::anyhow!("文件范围写法有误: {e}"))?;
+        .map_err(|e| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "fs.invalidGlob",
+                format!("Invalid file pattern: {e}"),
+            )
+            .param("cause", e.to_string())
+        })?;
     Ok(Some(re))
 }
 
@@ -484,7 +603,14 @@ impl Matcher {
             .case_insensitive(!o.case_sensitive)
             .size_limit(1 << 22)
             .build()
-            .map_err(|e| anyhow::anyhow!("正则表达式有误: {e}"))?;
+            .map_err(|e| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "fs.invalidRegex",
+                    format!("Invalid regular expression: {e}"),
+                )
+                .param("cause", e.to_string())
+            })?;
         let replace = o.replace.as_deref().map(|r| if o.regex { parse_replace(r) } else { vec![Piece::Text(r.to_string())] });
         Ok(Self { re, whole_word: o.whole_word, replace, preserve_case: o.preserve_case })
     }
@@ -694,7 +820,7 @@ fn files_in(dir: &Path, o: &GrepOpts) -> Result<Vec<String>> {
 pub fn grep(root: &str, query: &str, o: &GrepOpts, limit: usize) -> Result<Value> {
     let dir = crate::paths::expand(root);
     if !dir.is_dir() {
-        return Err(yi_proto::AppError::not_found(format!("目录不存在: {}", dir.display())).into());
+        return Err(dir_not_found(&dir));
     }
     if query.is_empty() {
         return Ok(json!({ "hits": [], "truncated": false, "files": 0 }));
@@ -859,17 +985,28 @@ pub struct ReplaceFile {
 pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry_run: bool) -> Result<Value> {
     let dir = crate::paths::expand(root);
     if !dir.is_dir() {
-        return Err(yi_proto::AppError::not_found(format!("目录不存在: {}", dir.display())).into());
+        return Err(dir_not_found(&dir));
     }
     if query.is_empty() || o.replace.is_none() {
-        bail!("缺少搜索词或替换内容");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "fs.missingQueryOrReplace",
+            "Search query or replacement text is required",
+        )
+        .into());
     }
     let m = Matcher::new(query, o)?;
     let (mut done, mut skipped) = (vec![], vec![]);
-    let mut skip = |path: &str, reason: &str| skipped.push(json!({ "path": path, "reason": reason }));
+    let mut skip = |path: &str, reason: &str, detail: Option<ErrorDetail>| {
+        let mut obj = json!({ "path": path, "reason": reason });
+        if let Some(d) = detail {
+            obj["reasonDetail"] = json!(d);
+        }
+        skipped.push(obj);
+    };
     for f in files {
         if f.path.is_empty() || f.path.split(['/', '\\']).any(|c| c == "..") || Path::new(&f.path).is_absolute() {
-            skip(&f.path, "路径无效");
+            skip(&f.path, "Invalid path", Some(ErrorDetail::new("fs.invalidPath")));
             continue;
         }
         let full = dir.join(&f.path);
@@ -877,25 +1014,33 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
             Some(t) => t.clone(),
             None => {
                 let Ok(meta) = std::fs::metadata(&full) else {
-                    skip(&f.path, "文件不存在");
+                    skip(&f.path, "File not found", Some(ErrorDetail::new("fs.replaceNotFound")));
                     continue;
                 };
                 if f.stat.is_some_and(|(t, n)| t != mtime(&meta) || n != meta.len()) {
-                    skip(&f.path, "搜索之后文件被修改过");
+                    skip(
+                        &f.path,
+                        "File was modified after search",
+                        Some(ErrorDetail::new("fs.modifiedAfterSearch")),
+                    );
                     continue;
                 }
                 if meta.len() > 2 * 1024 * 1024 {
-                    skip(&f.path, "文件超过 2MB");
+                    skip(&f.path, "File exceeds 2MB", Some(ErrorDetail::new("fs.fileExceeds2Mb")));
                     continue;
                 }
                 let Ok(buf) = std::fs::read(&full) else {
-                    skip(&f.path, "读取失败");
+                    skip(&f.path, "Failed to read file", Some(ErrorDetail::new("fs.readFailed")));
                     continue;
                 };
                 match String::from_utf8(buf) {
                     Ok(t) if !t.as_bytes().iter().take(8000).any(|&b| b == 0) => t,
                     _ => {
-                        skip(&f.path, "不是 UTF-8 文本");
+                        skip(
+                            &f.path,
+                            "Not valid UTF-8 text",
+                            Some(ErrorDetail::new("fs.notUtf8Text")),
+                        );
                         continue;
                     }
                 }
@@ -927,7 +1072,11 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
         out.push_str(&text[last..]);
         // Asked-for matches that are no longer there: the file or draft changed since search
         if only_set.as_ref().is_some_and(|o| o.len() != count) {
-            skip(&f.path, "搜索之后文件被修改过");
+            skip(
+                &f.path,
+                "File was modified after search",
+                Some(ErrorDetail::new("fs.modifiedAfterSearch")),
+            );
             continue;
         }
         let abs = full.display().to_string();
@@ -951,7 +1100,10 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
                 "modified": r["modified"],
                 "size": r["size"],
             })),
-            Err(e) => skip(&f.path, &e.to_string()),
+            Err(e) => {
+                let detail = e.downcast_ref::<AppError>().and_then(|ae| ae.detail.clone());
+                skip(&f.path, &e.to_string(), detail);
+            }
         }
     }
     Ok(json!({ "files": done, "skipped": skipped }))
@@ -977,7 +1129,7 @@ pub fn write(
     let p = crate::paths::expand(path);
     if create_only {
         if std::fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
-            bail!("这是一个目录");
+            return Err(is_directory_err());
         }
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
             Ok(mut f) => {
@@ -986,22 +1138,32 @@ pub fn write(
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 if std::fs::metadata(&p).is_ok_and(|m| m.is_dir()) {
-                    bail!("这是一个目录");
+                    return Err(is_directory_err());
                 }
-                return Err(yi_proto::AppError::already_exists("已经存在同名文件").into());
+                return Err(AppError::coded(
+                    error_codes::ALREADY_EXISTS,
+                    "fs.alreadyExists",
+                    "A file with the same name already exists",
+                )
+                .into());
             }
             Err(e) => return Err(e.into()),
         }
     } else {
         match std::fs::metadata(&p) {
-            Ok(m) if m.is_dir() => bail!("这是一个目录"),
+            Ok(m) if m.is_dir() => return Err(is_directory_err()),
             Ok(_) => {
                 let mut f = std::fs::OpenOptions::new().write(true).open(&p)?;
                 let m = f.metadata()?;
                 let changed = expect_modified.is_some_and(|t| mtime(&m) != t)
                     || expect_size.is_some_and(|n| m.len() != n);
                 if changed {
-                    return Err(yi_proto::AppError::conflict("文件在打开后被修改过，请重新加载再改").into());
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "fs.modifiedConflict",
+                        "File was modified on disk after it was opened; reload before saving",
+                    )
+                    .into());
                 }
                 f.set_len(0)?;
                 f.write_all(content.as_bytes())?;
@@ -1009,7 +1171,12 @@ pub fn write(
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if expect_modified.is_some() || expect_size.is_some() {
-                    return Err(yi_proto::AppError::conflict("文件在打开后被修改过，请重新加载再改").into());
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "fs.modifiedConflict",
+                        "File was modified on disk after it was opened; reload before saving",
+                    )
+                    .into());
                 }
                 let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&p)?;
                 f.write_all(content.as_bytes())?;
@@ -1044,7 +1211,12 @@ fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 pub fn mkdir(path: &str) -> Result<Value> {
     let p = crate::paths::expand(path);
     if p.exists() {
-        return Err(yi_proto::AppError::already_exists("已经存在同名文件或文件夹").into());
+        return Err(AppError::coded(
+            error_codes::ALREADY_EXISTS,
+            "fs.alreadyExists",
+            "A file or folder with the same name already exists",
+        )
+        .into());
     }
     std::fs::create_dir_all(&p)?;
     Ok(json!({ "path": p.display().to_string() }))
@@ -1054,7 +1226,13 @@ pub fn rename(from: &str, to: &str) -> Result<Value> {
     let (a, b) = (crate::paths::expand(from), crate::paths::expand(to));
     // On case-insensitive file systems (Windows, macOS) readme.md -> README.md finds "itself" at the target
     if b.exists() && !same_file(&a, &b) {
-        bail!("目标已存在：{}", b.display());
+        return Err(AppError::coded(
+            error_codes::ALREADY_EXISTS,
+            "fs.targetAlreadyExists",
+            format!("Target already exists: {}", b.display()),
+        )
+        .param("path", b.display().to_string())
+        .into());
     }
     std::fs::rename(&a, &b)?;
     Ok(json!({ "path": b.display().to_string() }))
@@ -1086,20 +1264,36 @@ fn clear_readonly(p: &Path, m: &std::fs::Metadata) {
 fn refuse_protected_dir(p: &Path) -> Result<()> {
     let canon = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     if p.parent().is_none() || canon.parent().is_none() {
-        bail!("不能删除系统根目录或主目录");
+        return Err(AppError::forbidden(
+            "fs.cannotDeleteRootOrHome",
+            "Cannot delete system root or home directory",
+        )
+        .into());
     }
     if let Some(home) = dirs::home_dir() {
         if home.canonicalize().unwrap_or(home) == canon {
-            bail!("不能删除系统根目录或主目录");
+            return Err(AppError::forbidden(
+                "fs.cannotDeleteRootOrHome",
+                "Cannot delete system root or home directory",
+            )
+            .into());
         }
     }
     let paths_home = crate::paths::home();
     if paths_home.canonicalize().unwrap_or(paths_home) == canon {
-        bail!("不能删除系统根目录或主目录");
+        return Err(AppError::forbidden(
+            "fs.cannotDeleteRootOrHome",
+            "Cannot delete system root or home directory",
+        )
+        .into());
     }
     let yi_dir = crate::paths::base_dir();
     if yi_dir.canonicalize().unwrap_or(yi_dir) == canon {
-        bail!("不能删除 Yi Console 数据目录");
+        return Err(AppError::forbidden(
+            "fs.cannotDeleteDataDir",
+            "Cannot delete the Yi Console data directory",
+        )
+        .into());
     }
     Ok(())
 }
@@ -1141,7 +1335,7 @@ fn remove_dir_all_safe(dir: &Path) -> std::io::Result<()> {
 /// Delete a file, symlink, empty folder, or (when `recursive` is true) a folder and all of its contents
 pub fn delete(path: &str, recursive: bool) -> Result<Value> {
     let p = crate::paths::expand(path);
-    let m = std::fs::symlink_metadata(&p)?;
+    let m = std::fs::symlink_metadata(&p).map_err(|e| map_not_found(&p, e))?;
     if is_symlink_or_reparse(&m) {
         std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p))?;
         return Ok(Value::Null);
@@ -1152,7 +1346,12 @@ pub fn delete(path: &str, recursive: bool) -> Result<Value> {
             remove_dir_all_safe(&p)?;
         } else {
             if std::fs::read_dir(&p)?.next().is_some() {
-                bail!("文件夹不是空的，请先删除里面的内容");
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "fs.dirNotEmpty",
+                    "Directory is not empty; delete its contents first",
+                )
+                .into());
             }
             std::fs::remove_dir(&p)?;
         }
@@ -1405,7 +1604,7 @@ fn score(path: &str, q: &str) -> Option<i64> {
 pub fn search(root: &str, query: &str, limit: usize) -> Result<Value> {
     let dir = crate::paths::expand(root);
     if !dir.is_dir() {
-        return Err(yi_proto::AppError::not_found(format!("目录不存在: {}", dir.display())).into());
+        return Err(dir_not_found(&dir));
     }
     let files = file_list(&dir);
     let q = query.trim().to_lowercase().replace('\\', "/");
@@ -1563,7 +1762,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "\u{feff}bar x\r\nfoo bar\r\nend");
         // A stat that doesn't match the file on disk: skipped, file untouched
         let out = replace(&root, "foo", &o, &[file(None, Some((st.0, st.1 + 1)))], false).unwrap();
-        assert_eq!(out["skipped"][0]["reason"], "搜索之后文件被修改过");
+        assert_eq!(out["skipped"][0]["reason"], "File was modified after search");
+        assert_eq!(out["skipped"][0]["reasonDetail"]["key"], "fs.modifiedAfterSearch");
         // Dry run on a draft
         let draft = ReplaceFile { path: "a.txt".into(), stat: None, only: None, content: Some("foo\n".into()) };
         let out = replace(&root, "foo", &o, &[draft], true).unwrap();
@@ -1579,7 +1779,7 @@ mod tests {
     fn read_flags_non_utf8() {
         let d = tempfile::tempdir().unwrap();
         let (gbk, utf) = (d.path().join("gbk.txt"), d.path().join("utf.txt"));
-        std::fs::write(&gbk, b"\xc4\xe3\xba\xc3\n").unwrap(); // "你好" in GBK
+        std::fs::write(&gbk, b"\xc4\xe3\xba\xc3\n").unwrap(); // GBK-encoded CJK bytes
         std::fs::write(&utf, "你好\r\n").unwrap();
         assert_eq!(read(&gbk.display().to_string(), false).unwrap()["notUtf8"], true);
         let r = read(&utf.display().to_string(), false).unwrap();
@@ -1692,7 +1892,7 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(nested.join("a.txt"), "a").unwrap();
         let err = delete(&d.path().join("nested").display().to_string(), false).unwrap_err();
-        assert!(err.to_string().contains("文件夹不是空的"), "{err}");
+        assert!(err.to_string().contains("not empty"), "{err}");
         assert!(nested.join("a.txt").exists());
 
         delete(&d.path().join("nested").display().to_string(), true).unwrap();
@@ -1846,7 +2046,7 @@ mod tests {
         // External deletion must reject expected conflict write, but allow unconditional overwrite
         std::fs::remove_file(&f).unwrap();
         let err = write(p, "resurrect", Some(m1), Some(s1), false).unwrap_err();
-        assert!(err.to_string().contains("被修改过"), "{err}");
+        assert!(err.to_string().contains("modified on disk"), "{err}");
         assert!(!f.exists());
 
         write(p, "overwrite", None, None, false).unwrap();
@@ -1905,7 +2105,8 @@ mod tests {
         };
         let stale_out = replace(&root, "foo", &GrepOpts { replace: Some("BAR".into()), ..Default::default() }, &[stale], true).unwrap();
         assert_eq!(stale_out["files"].as_array().unwrap().len(), 0);
-        assert_eq!(stale_out["skipped"][0]["reason"], "搜索之后文件被修改过");
+        assert_eq!(stale_out["skipped"][0]["reason"], "File was modified after search");
+        assert_eq!(stale_out["skipped"][0]["reasonDetail"]["key"], "fs.modifiedAfterSearch");
     }
 }
 

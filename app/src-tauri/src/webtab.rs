@@ -18,11 +18,23 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
+use crate::HubCallError;
 use serde::{Deserialize, Serialize};
 use tauri::webview::cookie::{time::OffsetDateTime, Cookie, Expiration, SameSite};
 use tauri::webview::NewWindowResponse;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Url, WebviewBuilder, WebviewUrl};
 use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2DownloadOperation;
+use yi_client::ErrorDetail;
+
+type WtResult<T> = Result<T, HubCallError>;
+
+fn wt_err(key: &str, msg: impl Into<String>) -> HubCallError {
+    HubCallError::coded(key, msg)
+}
+
+fn wt_err_detail(detail: ErrorDetail, msg: impl Into<String>) -> HubCallError {
+    HubCallError::with_detail(detail, msg)
+}
 
 const PREFIX: &str = "webtab-";
 
@@ -433,20 +445,23 @@ pub fn is_safe_profile_id(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn default_webtab_dir(app: &AppHandle) -> Result<PathBuf, String> {
+fn default_webtab_dir(app: &AppHandle) -> WtResult<PathBuf> {
     Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("web-tabs-profile"))
 }
 
-fn can_clear_webtab_label(isolated: bool) -> Result<(), String> {
+fn can_clear_webtab_label(isolated: bool) -> WtResult<()> {
     if !isolated {
-        return Err("拒绝清理与应用主窗口共享的默认配置".into());
+        return Err(wt_err(
+            "webtab.cannotClearDefaultProfile",
+            "Refusing to clear the default profile shared with the main app window",
+        ));
     }
     Ok(())
 }
 
-fn profile_dir(app: &AppHandle, profile_id: &str) -> Result<PathBuf, String> {
+fn profile_dir(app: &AppHandle, profile_id: &str) -> WtResult<PathBuf> {
     if !is_safe_profile_id(profile_id) {
-        return Err("容器 ID 无效".into());
+        return Err(wt_err("browser.invalidProfileId", "Invalid container ID"));
     }
     Ok(app
         .path()
@@ -570,12 +585,15 @@ fn to_native_cookie(c: Cookie<'static>) -> NativeCookie {
     }
 }
 
-fn from_native_cookie(c: &NativeCookie, fallback_url: Option<&str>) -> Result<Cookie<'static>, String> {
+fn from_native_cookie(c: &NativeCookie, fallback_url: Option<&str>) -> WtResult<Cookie<'static>> {
     if c.partition_key.is_some() {
-        return Err("WebView2 暂不支持写入分区 Cookie".into());
+        return Err(wt_err(
+            "webtab.partitionedCookieUnsupported",
+            "WebView2 does not yet support writing partitioned cookies",
+        ));
     }
     if c.name.trim().is_empty() {
-        return Err("Cookie 名称不能为空".into());
+        return Err(wt_err("webtab.cookieNameEmpty", "Cookie name cannot be empty"));
     }
     let domain = {
         let d = c.domain.trim();
@@ -587,7 +605,10 @@ fn from_native_cookie(c: &NativeCookie, fallback_url: Option<&str>) -> Result<Co
         {
             host
         } else {
-            return Err(format!("Cookie {} 缺少 domain 或有效网址", c.name));
+            return Err(wt_err_detail(
+                ErrorDetail::new("webtab.cookieMissingDomain").param("name", c.name.clone()),
+                format!("Cookie {} is missing a domain or valid URL", c.name),
+            ));
         }
     };
     let path = if c.path.trim().is_empty() { "/".to_string() } else { c.path.trim().to_string() };
@@ -758,10 +779,10 @@ fn emit_download(
     });
 }
 
-fn check_label(l: &str) -> Result<(), String> {
-    let id = l.strip_prefix(PREFIX).ok_or("标签页名称无效")?;
+fn check_label(l: &str) -> WtResult<()> {
+    let id = l.strip_prefix(PREFIX).ok_or_else(|| wt_err("webtab.invalidLabel", "Invalid tab label"))?;
     if id.is_empty() || id.len() > 40 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        return Err("标签页名称无效".into());
+        return Err(wt_err("webtab.invalidLabel", "Invalid tab label"));
     }
     Ok(())
 }
@@ -788,10 +809,10 @@ fn allowed(app_origin: Option<&str>, u: &Url) -> bool {
     app_origin != Some(u.origin().ascii_serialization().as_str())
 }
 
-fn parse(app: &AppHandle, url: &str) -> Result<Url, String> {
-    let u = Url::parse(url).map_err(|_| "地址无效".to_string())?;
+fn parse(app: &AppHandle, url: &str) -> WtResult<Url> {
+    let u = Url::parse(url).map_err(|_| wt_err("webtab.invalidUrl", "Invalid URL"))?;
     if !matches!(u.scheme(), "http" | "https") || !allowed(app_origin(app).as_deref(), &u) {
-        return Err("这个地址不能在这里打开".into());
+        return Err(wt_err("webtab.urlNotAllowed", "This URL cannot be opened here"));
     }
     Ok(u)
 }
@@ -817,7 +838,7 @@ pub async fn webtab_open(
     profile_id: Option<String>,
     nav_seq: Option<u64>,
     cookies: Option<Vec<NativeCookie>>,
-) -> Result<serde_json::Value, String> {
+) -> WtResult<serde_json::Value> {
     check_label(&label)?;
     let u = parse(&app, &url)?;
     let seq_opt = nav_seq.filter(|&s| s > 0);
@@ -845,19 +866,24 @@ pub async fn webtab_open(
             if let Some(seq) = seq_opt {
                 nav_abort_explicit(&label, seq);
             }
-            return Err(e.to_string());
+            return Err(e.to_string().into());
         }
         w.set_bounds(rect(&bounds)).map_err(|e| e.to_string())?;
         return Ok(serde_json::json!({ "imported": imported, "skipped": skipped }));
     }
-    let window = app.get_window("main").ok_or("找不到主窗口")?;
+    let window = app.get_window("main").ok_or_else(|| wt_err("webtab.mainWindowNotFound", "Main window not found"))?;
     let origin = app_origin(&app);
     let (a2, l2) = (app.clone(), label.clone());
     let data_dir = match clean_pid.as_deref() {
         Some(pid) => profile_dir(&app, pid)?,
         None => default_webtab_dir(&app)?,
     };
-    std::fs::create_dir_all(&data_dir).map_err(|e| format!("创建网页数据目录失败: {e}"))?;
+    std::fs::create_dir_all(&data_dir).map_err(|e| {
+        wt_err_detail(
+            ErrorDetail::new("webtab.createDataDirFailed").param("cause", e.to_string()),
+            format!("Failed to create web data directory: {e}"),
+        )
+    })?;
     let blank = Url::parse("about:blank").map_err(|e| e.to_string())?;
     let builder = WebviewBuilder::new(&label, WebviewUrl::External(blank))
         .zoom_hotkeys_enabled(true)
@@ -869,7 +895,12 @@ pub async fn webtab_open(
         });
     let webview = window
         .add_child(builder, LogicalPosition::new(bounds.x, bounds.y), LogicalSize::new(bounds.w.max(1.0), bounds.h.max(1.0)))
-        .map_err(|e| format!("打开网页失败: {e}"))?;
+        .map_err(|e| {
+            wt_err_detail(
+                ErrorDetail::new("webtab.openFailed").param("cause", e.to_string()),
+                format!("Failed to open web page: {e}"),
+            )
+        })?;
     ISOLATED_LABELS.lock().unwrap().insert(label.clone());
     if let Some(pid) = clean_pid {
         PROFILES.lock().unwrap().insert(label.clone(), pid);
@@ -877,7 +908,7 @@ pub async fn webtab_open(
     NAV_TRACKERS.lock().unwrap().entry(label.clone()).or_default();
     let app_z = app.clone();
     let label_z = label.clone();
-    let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<WtResult<()>>();
     let reg_slot = std::sync::Arc::new(Mutex::new(Some(reg_tx)));
     let reg_done = reg_slot.clone();
     let hook_res = webview.with_webview(move |pw| unsafe {
@@ -892,7 +923,7 @@ pub async fn webtab_open(
         };
         use windows::core::{Interface, PWSTR};
 
-        let mut nav_reg_res: Result<(), String> = Ok(());
+        let mut nav_reg_res: WtResult<()> = Ok(());
         match pw.controller().CoreWebView2() {
             Ok(core) => {
                 if let Ok(settings) = core.Settings() {
@@ -933,7 +964,10 @@ pub async fn webtab_open(
                     })),
                     &mut start_token,
                 ) {
-                    nav_reg_res = Err(format!("注册原生导航拦截失败: {e}"));
+                    nav_reg_res = Err(wt_err_detail(
+                        ErrorDetail::new("webtab.navHookFailed").param("cause", e.to_string()),
+                        format!("Failed to register native navigation handler: {e}"),
+                    ));
                 }
 
                 let label_commit = label_z.clone();
@@ -1214,7 +1248,10 @@ pub async fn webtab_open(
             }
             }
             Err(e) => {
-                nav_reg_res = Err(format!("获取原生网页控制器失败: {e}"));
+                nav_reg_res = Err(wt_err_detail(
+                    ErrorDetail::new("webtab.controllerFailed").param("cause", e.to_string()),
+                    format!("Failed to obtain native webview controller: {e}"),
+                ));
             }
         }
         let mut token = 0i64;
@@ -1232,20 +1269,26 @@ pub async fn webtab_open(
             let _ = tx.send(nav_reg_res);
         }
     });
-    let cleanup_open_err = |msg: String| -> String {
+    let cleanup_open_err = |err: HubCallError| -> HubCallError {
         PROFILES.lock().unwrap().remove(&label);
         ISOLATED_LABELS.lock().unwrap().remove(&label);
         NAV_TRACKERS.lock().unwrap().remove(&label);
         let _ = webview.clone().close();
-        msg
+        err
     };
     if let Err(e) = hook_res {
-        return Err(cleanup_open_err(format!("初始化原生网页事件失败: {e}")));
+        return Err(cleanup_open_err(wt_err_detail(
+            ErrorDetail::new("webtab.initEventsFailed").param("cause", e.to_string()),
+            format!("Failed to initialize native web events: {e}"),
+        )));
     }
     match tokio::time::timeout(std::time::Duration::from_secs(3), reg_rx).await {
         Ok(Ok(Ok(()))) => {}
         Ok(Ok(Err(e))) => return Err(cleanup_open_err(e)),
-        Ok(Err(_)) | Err(_) => return Err(cleanup_open_err("初始化原生网页事件超时".into())),
+        Ok(Err(_)) | Err(_) => return Err(cleanup_open_err(wt_err(
+            "webtab.initEventsTimeout",
+            "Timed out initializing native web events",
+        ))),
     }
     let (mut imported, mut skipped) = (0usize, 0usize);
     if let Some(list) = cookies.filter(|c| !c.is_empty()) {
@@ -1254,7 +1297,7 @@ pub async fn webtab_open(
                 imported = counts.0;
                 skipped = counts.1;
             }
-            Err(e) => return Err(cleanup_open_err(e)),
+            Err(e) => return Err(cleanup_open_err(e.into())),
         }
     }
     if let Some(seq) = seq_opt {
@@ -1266,15 +1309,18 @@ pub async fn webtab_open(
         if let Some(seq) = seq_opt {
             nav_abort_explicit(&label, seq);
         }
-        return Err(cleanup_open_err(format!("打开网页失败: {e}")));
+        return Err(cleanup_open_err(wt_err_detail(
+            ErrorDetail::new("webtab.openFailed").param("cause", e.to_string()),
+            format!("Failed to open web page: {e}"),
+        )));
     }
     Ok(serde_json::json!({ "imported": imported, "skipped": skipped }))
 }
 
 #[tauri::command]
-pub async fn webtab_open_devtools(app: AppHandle, label: String) -> Result<(), String> {
+pub async fn webtab_open_devtools(app: AppHandle, label: String) -> WtResult<()> {
     check_label(&label)?;
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     w.with_webview(|pw| unsafe {
         if let Ok(core) = pw.controller().CoreWebView2() {
             if let Ok(settings) = core.Settings() {
@@ -1283,21 +1329,21 @@ pub async fn webtab_open_devtools(app: AppHandle, label: String) -> Result<(), S
             let _ = core.OpenDevToolsWindow();
         }
     })
-    .map_err(|e| e.to_string())
+    .map_err(|e| HubCallError::from(e.to_string()))
 }
 
 /// Move / resize, show or hide, and cut `holes` (logical px, relative to the view) out of it
 #[tauri::command]
-pub async fn webtab_bounds(app: AppHandle, label: String, bounds: Bounds, visible: bool, holes: Option<Vec<Bounds>>) -> Result<(), String> {
+pub async fn webtab_bounds(app: AppHandle, label: String, bounds: Bounds, visible: bool, holes: Option<Vec<Bounds>>) -> WtResult<()> {
     check_label(&label)?;
     let Some(w) = app.get_webview(&label) else { return Ok(()) };
     if visible {
         w.set_bounds(rect(&bounds)).map_err(|e| e.to_string())?;
         let scale = w.window().scale_factor().unwrap_or(1.0);
         set_holes(&w, &bounds, holes.unwrap_or_default(), scale);
-        w.show().map_err(|e| e.to_string())
+        w.show().map_err(|e| HubCallError::from(e.to_string()))
     } else {
-        w.hide().map_err(|e| e.to_string())
+        w.hide().map_err(|e| HubCallError::from(e.to_string()))
     }
 }
 
@@ -1341,7 +1387,7 @@ fn set_holes(w: &tauri::Webview, b: &Bounds, holes: Vec<Bounds>, scale: f64) {
 
 /// JPEG of the page as a data URL, shown in place of the view while a modal covers it
 #[tauri::command]
-pub async fn webtab_capture(app: AppHandle, label: String) -> Result<String, String> {
+pub async fn webtab_capture(app: AppHandle, label: String) -> WtResult<String> {
     use base64::Engine;
     use webview2_com::CapturePreviewCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG;
@@ -1349,7 +1395,7 @@ pub async fn webtab_capture(app: AppHandle, label: String) -> Result<String, Str
     use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
 
     check_label(&label)?;
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
     w.with_webview(move |pw| unsafe {
         let start = || -> windows::core::Result<()> {
@@ -1380,8 +1426,8 @@ pub async fn webtab_capture(app: AppHandle, label: String) -> Result<String, Str
     .map_err(|e| e.to_string())?;
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(3), rx)
         .await
-        .map_err(|_| "截图超时".to_string())?
-        .map_err(|_| "截图失败".to_string())??;
+        .map_err(|_| wt_err("webtab.captureTimeout", "Screenshot timed out"))?
+        .map_err(|_| wt_err("webtab.captureFailed", "Screenshot failed"))??;
     Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
 }
 
@@ -1393,32 +1439,32 @@ pub async fn webtab_nav(
     action: String,
     url: Option<String>,
     nav_seq: Option<u64>,
-) -> Result<(), String> {
+) -> WtResult<()> {
     check_label(&label)?;
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     let seq_opt = nav_seq.filter(|&s| s > 0);
     match action.as_str() {
         "back" => {
             nav_clear_explicit(&label);
-            w.eval("history.back()").map_err(|e| e.to_string())
+            w.eval("history.back()").map_err(|e| HubCallError::from(e.to_string()))
         }
         "forward" => {
             nav_clear_explicit(&label);
-            w.eval("history.forward()").map_err(|e| e.to_string())
+            w.eval("history.forward()").map_err(|e| HubCallError::from(e.to_string()))
         }
         "reload" => {
             nav_clear_explicit(&label);
             let cur = w.url().ok();
             if should_reload_current_url(cur.as_ref()) {
-                w.reload().map_err(|e| e.to_string())
+                w.reload().map_err(|e| HubCallError::from(e.to_string()))
             } else if let Some(raw) = url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let u = parse(&app, raw)?;
-                w.navigate(u).map_err(|e| e.to_string())
+                w.navigate(u).map_err(|e| HubCallError::from(e.to_string()))
             } else {
-                w.reload().map_err(|e| e.to_string())
+                w.reload().map_err(|e| HubCallError::from(e.to_string()))
             }
         }
-        "focus" => w.set_focus().map_err(|e| e.to_string()),
+        "focus" => w.set_focus().map_err(|e| HubCallError::from(e.to_string())),
         "go" => {
             let u = parse(&app, url.as_deref().unwrap_or(""))?;
             if let Some(seq) = seq_opt {
@@ -1435,28 +1481,31 @@ pub async fn webtab_nav(
                 if let Some(seq) = seq_opt {
                     nav_abort_explicit(&label, seq);
                 }
-                return Err(e.to_string());
+                return Err(e.to_string().into());
             }
             Ok(())
         }
-        _ => Err("未知操作".into()),
+        _ => Err(wt_err_detail(
+            ErrorDetail::new("common.unknownAction").param("action", action.clone()),
+            format!("Unknown action: {action}"),
+        )),
     }
 }
 
 #[tauri::command]
-pub async fn webtab_set_zoom(app: AppHandle, label: String, zoom: f64) -> Result<(), String> {
+pub async fn webtab_set_zoom(app: AppHandle, label: String, zoom: f64) -> WtResult<()> {
     check_label(&label)?;
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     let clamped = if zoom.is_finite() { zoom.clamp(0.25, 3.0) } else { 1.0 };
-    w.set_zoom(clamped).map_err(|e| e.to_string())
+    w.set_zoom(clamped).map_err(|e| HubCallError::from(e.to_string()))
 }
 
 #[tauri::command]
-pub async fn webtab_downloads_dir(app: AppHandle) -> Result<String, String> {
+pub async fn webtab_downloads_dir(app: AppHandle) -> WtResult<String> {
     app.path()
         .download_dir()
         .map(|p| p.to_string_lossy().into_owned())
-        .map_err(|e| e.to_string())
+        .map_err(|e| HubCallError::from(e.to_string()))
 }
 
 fn strip_windows_verbatim(s: &str) -> String {
@@ -1468,16 +1517,19 @@ fn strip_windows_verbatim(s: &str) -> String {
 }
 
 #[tauri::command]
-pub async fn webtab_open_path(path: String, reveal: bool) -> Result<(), String> {
+pub async fn webtab_open_path(path: String, reveal: bool) -> WtResult<()> {
     let raw = path.trim();
     if raw.is_empty() {
-        return Err("路径不能为空".into());
+        return Err(wt_err("fs.pathRequired", "Path cannot be empty"));
     }
     let p = PathBuf::from(raw);
     if !p.exists() {
-        return Err(format!("文件不存在: {}", p.display()));
+        return Err(wt_err_detail(
+            ErrorDetail::new("fs.fileNotFound").param("path", p.display().to_string()),
+            format!("File not found: {}", p.display()),
+        ));
     }
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> WtResult<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::{w, PCWSTR};
         use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
@@ -1500,17 +1552,28 @@ pub async fn webtab_open_path(path: String, reveal: bool) -> Result<(), String> 
         unsafe {
             let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             if hr != S_OK && hr != S_FALSE && hr != RPC_E_CHANGED_MODE {
-                return Err(format!("COM 初始化失败: {hr:?}"));
+                return Err(wt_err_detail(
+                    ErrorDetail::new("webtab.comInitFailed").param("cause", format!("{hr:?}")),
+                    format!("COM initialization failed: {hr:?}"),
+                ));
             }
             let _com = ComGuard(hr == S_OK || hr == S_FALSE);
             if reveal {
                 let pidl = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
                 if pidl.is_null() {
-                    return Err(format!("无法定位路径: {clean}"));
+                    return Err(wt_err_detail(
+                        ErrorDetail::new("webtab.locatePathFailed").param("path", clean.clone()),
+                        format!("Unable to locate path: {clean}"),
+                    ));
                 }
                 let res = SHOpenFolderAndSelectItems(pidl, None, 0);
                 ILFree(Some(pidl));
-                res.map_err(|e| format!("打开所在文件夹失败: {e}"))?;
+                res.map_err(|e| {
+                    wt_err_detail(
+                        ErrorDetail::new("webtab.openFolderFailed").param("cause", e.to_string()),
+                        format!("Failed to open containing folder: {e}"),
+                    )
+                })?;
                 return Ok(());
             }
             let rc = ShellExecuteW(
@@ -1522,7 +1585,10 @@ pub async fn webtab_open_path(path: String, reveal: bool) -> Result<(), String> 
                 SW_SHOWNORMAL,
             );
             if (rc.0 as isize) <= 32 {
-                return Err(format!("打开文件失败 (code {})", rc.0 as isize));
+                return Err(wt_err_detail(
+                    ErrorDetail::new("webtab.openFileFailed").param("code", rc.0 as isize),
+                    format!("Failed to open file (code {})", rc.0 as isize),
+                ));
             }
         }
         Ok(())
@@ -1532,17 +1598,17 @@ pub async fn webtab_open_path(path: String, reveal: bool) -> Result<(), String> 
 }
 
 #[tauri::command]
-pub async fn webtab_cancel_download(app: AppHandle, label: String, download_id: String) -> Result<(), String> {
+pub async fn webtab_cancel_download(app: AppHandle, label: String, download_id: String) -> WtResult<()> {
     if !label.trim().is_empty() {
         check_label(&label)?;
     }
     if download_id.trim().is_empty() {
-        return Err("缺少下载 ID".into());
+        return Err(wt_err("webtab.missingDownloadId", "Missing download ID"));
     }
     let w = app
         .get_webview(&label)
         .or_else(|| app.get_webview("main"))
-        .ok_or("找不到窗口")?;
+        .ok_or_else(|| wt_err("webtab.windowNotFound", "Window not found"))?;
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
     let tx_slot = std::sync::Arc::new(Mutex::new(Some(tx)));
     let dl_id = download_id;
@@ -1561,12 +1627,13 @@ pub async fn webtab_cancel_download(app: AppHandle, label: String, download_id: 
     .map_err(|e| e.to_string())?;
     tokio::time::timeout(std::time::Duration::from_secs(3), rx)
         .await
-        .map_err(|_| "取消下载超时".to_string())?
-        .map_err(|_| "取消下载失败".to_string())?
+        .map_err(|_| wt_err("webtab.cancelDownloadTimeout", "Timed out canceling download"))?
+        .map_err(|_| wt_err("webtab.cancelDownloadFailed", "Failed to cancel download"))?
+        .map_err(HubCallError::from)
 }
 
 #[tauri::command]
-pub async fn webtab_close(app: AppHandle, label: String) -> Result<(), String> {
+pub async fn webtab_close(app: AppHandle, label: String) -> WtResult<()> {
     check_label(&label)?;
     PROFILES.lock().unwrap().remove(&label);
     ISOLATED_LABELS.lock().unwrap().remove(&label);
@@ -1608,15 +1675,15 @@ pub async fn webtab_cookies_list(
     label: String,
     url: Option<String>,
     all: bool,
-) -> Result<Vec<NativeCookie>, String> {
+) -> WtResult<Vec<NativeCookie>> {
     check_label(&label)?;
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     let target_url = if all {
         None
     } else {
         let raw = url.as_deref().map(str::trim).filter(|s| !s.is_empty());
         match raw {
-            Some(s) => Some(Url::parse(s).map_err(|_| "地址无效".to_string())?),
+            Some(s) => Some(Url::parse(s).map_err(|_| wt_err("webtab.invalidUrl", "Invalid URL"))?),
             None => w.url().ok().filter(|u| matches!(u.scheme(), "http" | "https")),
         }
     };
@@ -1638,9 +1705,9 @@ pub async fn webtab_cookies_set(
     label: String,
     cookie: NativeCookie,
     url: Option<String>,
-) -> Result<(), String> {
+) -> WtResult<()> {
     check_label(&label)?;
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     let fallback = url
         .as_deref()
         .map(str::trim)
@@ -1651,6 +1718,7 @@ pub async fn webtab_cookies_set(
     tauri::async_runtime::spawn_blocking(move || w.set_cookie(c).map_err(|e| e.to_string()))
         .await
         .map_err(|e| e.to_string())?
+        .map_err(HubCallError::from)
 }
 
 async fn import_cookies_into_webview(w: tauri::Webview, cookies: Vec<NativeCookie>) -> Result<(usize, usize), String> {
@@ -1688,9 +1756,9 @@ pub async fn webtab_cookies_import(
     app: AppHandle,
     label: String,
     cookies: Vec<NativeCookie>,
-) -> Result<serde_json::Value, String> {
+) -> WtResult<serde_json::Value> {
     check_label(&label)?;
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     let (imported, skipped) = import_cookies_into_webview(w, cookies).await?;
     Ok(serde_json::json!({ "imported": imported, "skipped": skipped }))
 }
@@ -1702,15 +1770,15 @@ pub async fn webtab_cookies_delete(
     name: String,
     domain: String,
     path: String,
-) -> Result<(), String> {
+) -> WtResult<()> {
     check_label(&label)?;
     if name.trim().is_empty() {
-        return Err("缺少 Cookie 名称".into());
+        return Err(wt_err("webtab.missingCookieName", "Missing cookie name"));
     }
     if domain.trim().is_empty() {
-        return Err("缺少 Cookie domain".into());
+        return Err(wt_err("webtab.missingCookieDomain", "Missing cookie domain"));
     }
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     let p = if path.trim().is_empty() { "/".to_string() } else { path.trim().to_string() };
     let c = Cookie::build((name, String::new()))
         .domain(domain.trim().to_string())
@@ -1719,9 +1787,10 @@ pub async fn webtab_cookies_delete(
     tauri::async_runtime::spawn_blocking(move || w.delete_cookie(c).map_err(|e| e.to_string()))
         .await
         .map_err(|e| e.to_string())?
+        .map_err(HubCallError::from)
 }
 
-async fn clear_data_on_webview(w: tauri::Webview, scope: &str) -> Result<(), String> {
+async fn clear_data_on_webview(w: tauri::Webview, scope: &str) -> WtResult<()> {
     use webview2_com::ClearBrowsingDataCompletedHandler;
     use webview2_com::Microsoft::Web::WebView2::Win32::{
         ICoreWebView2Profile2, ICoreWebView2_13, COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE,
@@ -1731,7 +1800,8 @@ async fn clear_data_on_webview(w: tauri::Webview, scope: &str) -> Result<(), Str
     match scope {
         "all" => tauri::async_runtime::spawn_blocking(move || w.clear_all_browsing_data().map_err(|e| e.to_string()))
             .await
-            .map_err(|e| e.to_string())?,
+            .map_err(|e| e.to_string())?
+            .map_err(HubCallError::from),
         "cookies" => tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
             let list = w.cookies().map_err(|e| e.to_string())?;
             for c in list {
@@ -1740,7 +1810,8 @@ async fn clear_data_on_webview(w: tauri::Webview, scope: &str) -> Result<(), Str
             Ok(())
         })
         .await
-        .map_err(|e| e.to_string())?,
+        .map_err(|e| e.to_string())?
+        .map_err(HubCallError::from),
         "cache" => {
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
             let tx_err = std::sync::Arc::new(Mutex::new(Some(tx)));
@@ -1766,26 +1837,27 @@ async fn clear_data_on_webview(w: tauri::Webview, scope: &str) -> Result<(), Str
             .map_err(|e| e.to_string())?;
             tokio::time::timeout(std::time::Duration::from_secs(3), rx)
                 .await
-                .map_err(|_| "清理缓存超时".to_string())?
-                .map_err(|_| "清理缓存失败".to_string())?
+                .map_err(|_| wt_err("webtab.clearCacheTimeout", "Timed out clearing cache"))?
+                .map_err(|_| wt_err("webtab.clearCacheFailed", "Failed to clear cache"))?
+                .map_err(HubCallError::from)
         }
-        _ => Err("未知的清理范围".into()),
+        _ => Err(wt_err("webtab.unknownClearScope", "Unknown clear scope")),
     }
 }
 
 #[tauri::command]
-pub async fn webtab_clear_data(app: AppHandle, label: String, scope: String) -> Result<(), String> {
+pub async fn webtab_clear_data(app: AppHandle, label: String, scope: String) -> WtResult<()> {
     check_label(&label)?;
     let isolated = ISOLATED_LABELS.lock().unwrap().contains(&label);
     can_clear_webtab_label(isolated)?;
-    let w = app.get_webview(&label).ok_or("网页已关闭")?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     clear_data_on_webview(w, &scope).await
 }
 
 #[tauri::command]
-pub async fn webtab_clear_profile_data(app: AppHandle, profile_id: String, scope: String) -> Result<(), String> {
+pub async fn webtab_clear_profile_data(app: AppHandle, profile_id: String, scope: String) -> WtResult<()> {
     if !matches!(scope.as_str(), "all" | "cookies" | "cache") {
-        return Err("未知的清理范围".into());
+        return Err(wt_err("webtab.unknownClearScope", "Unknown clear scope"));
     }
     let dir = profile_dir(&app, &profile_id)?;
     let live_label = PROFILES
@@ -1799,7 +1871,7 @@ pub async fn webtab_clear_profile_data(app: AppHandle, profile_id: String, scope
     if !dir.exists() {
         return Ok(());
     }
-    let window = app.get_window("main").ok_or("找不到主窗口")?;
+    let window = app.get_window("main").ok_or_else(|| wt_err("webtab.mainWindowNotFound", "Main window not found"))?;
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -1809,7 +1881,12 @@ pub async fn webtab_clear_profile_data(app: AppHandle, profile_id: String, scope
     let builder = WebviewBuilder::new(&tmp_label, WebviewUrl::External(blank)).data_directory(dir);
     let w = window
         .add_child(builder, LogicalPosition::new(-10000.0, -10000.0), LogicalSize::new(1.0, 1.0))
-        .map_err(|e| format!("打开清理视图失败: {e}"))?;
+        .map_err(|e| {
+            wt_err_detail(
+                ErrorDetail::new("webtab.openCleanupViewFailed").param("cause", e.to_string()),
+                format!("Failed to open cleanup view: {e}"),
+            )
+        })?;
     let _ = w.hide();
     let res = clear_data_on_webview(w.clone(), &scope).await;
     let _ = w.close();
@@ -1817,24 +1894,25 @@ pub async fn webtab_clear_profile_data(app: AppHandle, profile_id: String, scope
 }
 
 #[tauri::command]
-pub async fn webtab_profile_size(app: AppHandle, profile_id: String) -> Result<u64, String> {
+pub async fn webtab_profile_size(app: AppHandle, profile_id: String) -> WtResult<u64> {
     let dir = profile_dir(&app, &profile_id)?;
     tauri::async_runtime::spawn_blocking(move || dir_size_bytes(&dir))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| HubCallError::from(e.to_string()))
 }
 
 #[tauri::command]
-pub async fn webtab_profile_clone(app: AppHandle, src_id: String, dst_id: String) -> Result<(), String> {
+pub async fn webtab_profile_clone(app: AppHandle, src_id: String, dst_id: String) -> WtResult<()> {
     let src = profile_dir(&app, &src_id)?;
     let dst = profile_dir(&app, &dst_id)?;
     tauri::async_runtime::spawn_blocking(move || copy_dir_filtered(&src, &dst))
         .await
         .map_err(|e| e.to_string())?
+        .map_err(HubCallError::from)
 }
 
 #[tauri::command]
-pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> Result<(), String> {
+pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> WtResult<()> {
     let dir = profile_dir(&app, &profile_id)?;
     let labels: Vec<String> = {
         let mut map = PROFILES.lock().unwrap();
@@ -1875,7 +1953,7 @@ pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> Result
             let _ = w.close();
         }
     }
-    tauri::async_runtime::spawn_blocking(move || -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || -> WtResult<()> {
         let mut last_err = None;
         for _ in 0..10 {
             if !dir.exists() {
@@ -1889,8 +1967,16 @@ pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> Result
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         if dir.exists() {
-            let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
-            return Err(format!("删除原生容器目录失败{detail}"));
+            return match last_err {
+                Some(e) => Err(wt_err_detail(
+                    ErrorDetail::new("webtab.deleteProfileDirFailedCause").param("cause", e.to_string()),
+                    format!("Failed to delete native container directory: {e}"),
+                )),
+                None => Err(wt_err(
+                    "webtab.deleteProfileDirFailed",
+                    "Failed to delete native container directory",
+                )),
+            };
         }
         Ok(())
     })

@@ -1,13 +1,14 @@
 //! SSH: connecting (optionally via jump hosts), host key verification, authentication, exec, SFTP.
 
 use crate::hosts::SshTarget;
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use russh::client::{self, Handle};
 use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg};
 use russh::ChannelMsg;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use yi_proto::AppError;
 
 /// Host key problems: the UI shows a dialog asking the user to confirm
 #[derive(Debug, Clone)]
@@ -205,11 +206,26 @@ pub async fn connect(
                     .handle
                     .channel_open_direct_tcpip(t.host.clone(), t.port as u32, "127.0.0.1", 0)
                     .await
-                    .map_err(|e| anyhow!("跳板机无法连到 {}:{}: {e}", t.host, t.port))?;
+                    .map_err(|e| {
+                        AppError::i18n(
+                            "ssh.jumpConnectFailed",
+                            format!("Jump host failed to reach {}:{}: {e}", t.host, t.port),
+                        )
+                        .param("host", t.host.clone())
+                        .param("port", t.port)
+                        .param("cause", e.to_string())
+                    })?;
                 Ok::<_, anyhow::Error>(client::connect_stream(config(), ch.into_stream(), handler).await)
             })
             .await
-            .map_err(|_| anyhow!("经跳板机连接 {}:{} 超时", t.host, t.port))??;
+            .map_err(|_| {
+                AppError::timeout(
+                    "ssh.jumpConnectTimeout",
+                    format!("Timed out connecting to {}:{} via jump host", t.host, t.port),
+                )
+                .param("host", t.host.clone())
+                .param("port", t.port)
+            })??;
             (r, Some(Box::new(js)))
         }
         None => {
@@ -222,7 +238,16 @@ pub async fn connect(
                             Ok(s) => s,
                             Err(pe) => tokio::net::TcpStream::connect((t.host.as_str(), t.port))
                                 .await
-                                .map_err(|e| anyhow!("{pe:#}；直连也失败: {e}"))?,
+                                .map_err(|e| {
+                                    let pe_detail = crate::error_detail(&pe);
+                                    let pe_msg = format!("{pe:#}");
+                                    AppError::i18n(
+                                        "ssh.proxyAndDirectFailed",
+                                        format!("{pe_msg}; direct connection also failed: {e}"),
+                                    )
+                                    .param_cause("proxyCause", pe_detail, pe_msg)
+                                    .param("cause", e.to_string())
+                                })?,
                         };
                         // connect_stream doesn't set nodelay for us
                         let _ = tcp.set_nodelay(true);
@@ -234,7 +259,14 @@ pub async fn connect(
                 }
             })
             .await
-            .map_err(|_| anyhow!("连接 {}:{} 超时", t.host, t.port))??;
+            .map_err(|_| {
+                AppError::timeout(
+                    "ssh.connectTimeout",
+                    format!("Timed out connecting to {}:{}", t.host, t.port),
+                )
+                .param("host", t.host.clone())
+                .param("port", t.port)
+            })??;
             (r, None)
         }
     };
@@ -243,20 +275,35 @@ pub async fn connect(
         Err(e) => {
             if let Some(i) = issue.lock().unwrap().clone() {
                 return Err(match i {
-                    HostKeyIssue::Unknown { fingerprint } => {
-                        anyhow!("{ERR_HOSTKEY_UNKNOWN}:{fingerprint}")
-                    }
-                    HostKeyIssue::Changed { fingerprint } => {
-                        anyhow!("{ERR_HOSTKEY_CHANGED}:{fingerprint}")
-                    }
+                    HostKeyIssue::Unknown { fingerprint } => AppError::unauthorized(
+                        "ssh.hostKeyUnknown",
+                        format!("{ERR_HOSTKEY_UNKNOWN}:{fingerprint}"),
+                    )
+                    .param("fingerprint", fingerprint)
+                    .into(),
+                    HostKeyIssue::Changed { fingerprint } => AppError::unauthorized(
+                        "ssh.hostKeyChanged",
+                        format!("{ERR_HOSTKEY_CHANGED}:{fingerprint}"),
+                    )
+                    .param("fingerprint", fingerprint)
+                    .into(),
                 });
             }
-            return Err(anyhow!("SSH 连接失败: {e}"));
+            return Err(AppError::i18n("ssh.connectFailed", format!("SSH connection failed: {e}"))
+                .param("cause", e.to_string())
+                .into());
         }
     };
     tokio::time::timeout(CONNECT_TIMEOUT, authenticate(&mut handle, t))
         .await
-        .map_err(|_| anyhow!("SSH 认证 {}:{} 超时", t.host, t.port))??;
+        .map_err(|_| {
+            AppError::timeout(
+                "ssh.authTimeout",
+                format!("SSH authentication timed out for {}:{}", t.host, t.port),
+            )
+            .param("host", t.host.clone())
+            .param("port", t.port)
+        })??;
     Ok(SshSession {
         handle,
         _jump: jump_sess,
@@ -273,10 +320,22 @@ async fn authenticate(h: &mut Handle<H>, t: &SshTarget) -> Result<()> {
                 t.key_text.clone()
             } else {
                 let p = expand(&t.key_path);
-                std::fs::read_to_string(&p)
-                    .map_err(|e| anyhow!("{ERR_KEY}:读取私钥失败: {}: {e}", p.display()))?
+                std::fs::read_to_string(&p).map_err(|e| {
+                    AppError::unauthorized(
+                        "ssh.keyReadPathFailed",
+                        format!("{ERR_KEY}:Failed to read private key {}: {e}", p.display()),
+                    )
+                    .param("path", p.display().to_string())
+                    .param("cause", e.to_string())
+                })?
             };
-            let key = decode_key(&text, pass).map_err(|e| anyhow!("{ERR_KEY}:读取私钥失败: {e}"))?;
+            let key = decode_key(&text, pass).map_err(|e| {
+                AppError::unauthorized(
+                    "ssh.keyReadFailed",
+                    format!("{ERR_KEY}:Failed to read private key: {e}"),
+                )
+                .param("cause", e.to_string())
+            })?;
             let hash = h.best_supported_rsa_hash().await?.flatten();
             h.authenticate_publickey(&user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
                 .await?
@@ -285,7 +344,13 @@ async fn authenticate(h: &mut Handle<H>, t: &SshTarget) -> Result<()> {
         _ => auth_agent(h, &user).await? || auth_default_keys(h, &user).await?,
     };
     if !ok {
-        bail!("{ERR_AUTH}:认证失败（用户 {user}，方式 {}）", t.auth);
+        return Err(AppError::unauthorized(
+            "ssh.authFailed",
+            format!("{ERR_AUTH}:Authentication failed (user {user}, method {})", t.auth),
+        )
+        .param("user", user)
+        .param("method", t.auth.clone())
+        .into());
     }
     Ok(())
 }
@@ -475,7 +540,10 @@ impl SshSession {
         let deadline = tokio::time::Instant::now() + timeout;
         let ch = tokio::time::timeout_at(deadline, self.handle.channel_open_session())
             .await
-            .map_err(|_| anyhow!("远程命令超时: {cmd}"))??;
+            .map_err(|_| {
+                AppError::timeout("ssh.execTimeout", format!("Remote command timed out: {cmd}"))
+                    .param("cmd", cmd)
+            })??;
         let (mut rx, tx) = ch.split();
         let mut guard = CloseChannelOnDrop { tx: Some(tx) };
         let res = tokio::time::timeout_at(deadline, async {
@@ -491,7 +559,14 @@ impl SshSession {
                     ChannelMsg::Data { data } => out.extend_from_slice(&data),
                     ChannelMsg::ExtendedData { data, .. } => err.extend_from_slice(&data),
                     ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
-                    ChannelMsg::Failure => bail!("远程命令被拒绝: {cmd}"),
+                    ChannelMsg::Failure => {
+                        return Err(AppError::forbidden(
+                            "ssh.execRejected",
+                            format!("Remote command rejected: {cmd}"),
+                        )
+                        .param("cmd", cmd)
+                        .into());
+                    }
                     ChannelMsg::Close => {
                         guard.disarm();
                         break;
@@ -515,7 +590,9 @@ impl SshSession {
             }
             Err(_) => {
                 guard.close_now().await;
-                Err(anyhow!("远程命令超时: {cmd}"))
+                Err(AppError::timeout("ssh.execTimeout", format!("Remote command timed out: {cmd}"))
+                    .param("cmd", cmd)
+                    .into())
             }
         }
     }
@@ -537,7 +614,7 @@ impl SshSession {
         let deadline = tokio::time::Instant::now() + timeout;
         let ch = tokio::time::timeout_at(deadline, self.handle.channel_open_session())
             .await
-            .map_err(|_| anyhow!("启动远程命令超时"))??;
+            .map_err(|_| AppError::timeout("ssh.execStartTimeout", "Timed out starting remote command"))??;
         let mut guard = CloseOwnedChannelOnDrop::new(ch);
         match tokio::time::timeout_at(deadline, guard.get_mut().exec(true, cmd)).await {
             Ok(Ok(())) => Ok(guard.into_inner().into_stream()),
@@ -547,7 +624,7 @@ impl SshSession {
             }
             Err(_) => {
                 guard.close_now().await;
-                Err(anyhow!("启动远程命令超时"))
+                Err(AppError::timeout("ssh.execStartTimeout", "Timed out starting remote command").into())
             }
         }
     }
@@ -558,7 +635,13 @@ impl SshSession {
             .handle
             .channel_open_direct_tcpip("127.0.0.1", port as u32, "127.0.0.1", 0)
             .await
-            .map_err(|e| anyhow!("SSH 端口转发被拒绝: {e}"))?;
+            .map_err(|e| {
+                AppError::forbidden(
+                    "ssh.portForwardRejected",
+                    format!("SSH port forwarding rejected: {e}"),
+                )
+                .param("cause", e.to_string())
+            })?;
         Ok(ch.into_stream())
     }
 
@@ -573,23 +656,31 @@ impl SshSession {
         let deadline = tokio::time::Instant::now() + timeout;
         let ch = tokio::time::timeout_at(deadline, self.handle.channel_open_session())
             .await
-            .map_err(|_| anyhow!("打开 SFTP 会话超时"))??;
+            .map_err(|_| AppError::timeout("ssh.sftpTimeout", "Timed out opening SFTP session"))??;
         let mut guard = CloseOwnedChannelOnDrop::new(ch);
         let subsystem_res = tokio::time::timeout_at(deadline, async {
             guard.get_mut().request_subsystem(true, "sftp").await?;
             while let Some(msg) = guard.get_mut().wait().await {
                 match msg {
                     ChannelMsg::Success => return Ok::<_, anyhow::Error>(()),
-                    ChannelMsg::Failure => bail!("远程主机拒绝启动 SFTP 子系统"),
+                    ChannelMsg::Failure => {
+                        return Err(AppError::forbidden(
+                            "ssh.sftpRejected",
+                            "Remote host rejected starting the SFTP subsystem",
+                        )
+                        .into());
+                    }
                     ChannelMsg::Close => {
                         guard.disarm();
-                        bail!("SFTP 通道已关闭");
+                        return Err(AppError::disconnected("ssh.sftpClosed", "SFTP channel closed").into());
                     }
-                    ChannelMsg::Eof => bail!("SFTP 通道已关闭"),
+                    ChannelMsg::Eof => {
+                        return Err(AppError::disconnected("ssh.sftpClosed", "SFTP channel closed").into());
+                    }
                     _ => {}
                 }
             }
-            bail!("SFTP 通道已关闭")
+            Err(AppError::disconnected("ssh.sftpClosed", "SFTP channel closed").into())
         })
         .await;
         match subsystem_res {
@@ -600,7 +691,7 @@ impl SshSession {
             }
             Err(_) => {
                 guard.close_now().await;
-                bail!("打开 SFTP 会话超时");
+                return Err(AppError::timeout("ssh.sftpTimeout", "Timed out opening SFTP session").into());
             }
         }
         let cfg = russh_sftp::client::Config {
@@ -612,7 +703,7 @@ impl SshSession {
             russh_sftp::client::SftpSession::new_with_config(guard.into_inner().into_stream(), cfg),
         )
         .await
-        .map_err(|_| anyhow!("打开 SFTP 会话超时"))?
+        .map_err(|_| AppError::timeout("ssh.sftpTimeout", "Timed out opening SFTP session"))?
         .map_err(Into::into)
     }
 
@@ -824,7 +915,8 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         .await
         .expect("exec_timeout did not fail fast")
         .unwrap_err();
-        assert!(err.to_string().contains("远程命令被拒绝"), "{err:#}");
+        assert!(err.to_string().contains("Remote command rejected"), "{err:#}");
+        assert_eq!(crate::error_detail(&err).map(|d| d.key), Some("ssh.execRejected".into()));
         wait_for_channel_close(&closed_count, &closed_notify).await;
         sess.close().await;
         server_task.abort();
@@ -838,7 +930,8 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
             .exec_timeout("hang", Duration::from_millis(150))
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("远程命令超时"), "{err:#}");
+        assert!(err.to_string().contains("Remote command timed out"), "{err:#}");
+        assert_eq!(crate::error_detail(&err).map(|d| d.key), Some("ssh.execTimeout".into()));
         wait_for_channel_close(&closed_count, &closed_notify).await;
         sess.close().await;
         server_task.abort();
@@ -854,9 +947,10 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
             Err(_) => panic!("sftp did not fail fast on subsystem rejection"),
         };
         assert!(
-            err.to_string().contains("远程主机拒绝启动 SFTP 子系统"),
+            err.to_string().contains("Remote host rejected starting the SFTP subsystem"),
             "{err:#}"
         );
+        assert_eq!(crate::error_detail(&err).map(|d| d.key), Some("ssh.sftpRejected".into()));
         wait_for_channel_close(&closed_count, &closed_notify).await;
         sess.close().await;
         server_task.abort();
@@ -870,7 +964,8 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
             Ok(_) => panic!("expected sftp handshake timeout"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("打开 SFTP 会话超时"), "{err:#}");
+        assert!(err.to_string().contains("Timed out opening SFTP session"), "{err:#}");
+        assert_eq!(crate::error_detail(&err).map(|d| d.key), Some("ssh.sftpTimeout".into()));
         wait_for_channel_close(&closed_count, &closed_notify).await;
         sess.close().await;
         server_task.abort();

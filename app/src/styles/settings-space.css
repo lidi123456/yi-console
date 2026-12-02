@@ -1,6 +1,6 @@
 /* ======================================================================
    Unified Settings Space (SettingsSidebar + Device & Host sections):
-   Buzz-gradient sidebar swap + serene tonal cards + hairline dividers.
+   Shell-gradient sidebar swap + serene tonal cards + hairline dividers.
    Dark-mode variables are written twice for prefers-color-scheme and data-theme="dark" parity.
    ====================================================================== */
 
@@ -60,7 +60,7 @@
   --ss-switch-off: rgba(255, 255, 255, 0.2);
 }
 
-/* ---- Settings Sidebar (sits natively on .app's Buzz gradient) ---- */
+/* ---- Settings Sidebar (sits natively on .app's shell gradient) ---- */
 
 .ss-sidebar {
   padding: calc(6px + env(safe-area-inset-top)) 10px calc(10px + env(safe-area-inset-bottom));

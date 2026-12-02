@@ -1,12 +1,50 @@
 use super::{Inbox, TurnTrust, REPORT_CHARS};
 use crate::config::{Accept, BotConfig};
 use crate::store::{EventRow, Store, TaskRow};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
+use yi_proto::{error_codes, AppError};
 
 /// Run a connector call off the async threads: WASM instances answer through a channel and may do HTTP meanwhile
 pub(super) async fn blocking<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> Result<R> {
-    tokio::task::spawn_blocking(f).await.map_err(|e| anyhow!("连接器调用失败: {e}"))
+    tokio::task::spawn_blocking(f).await.map_err(|e| {
+        anyhow::Error::from(
+            AppError::coded(
+                error_codes::INTERNAL,
+                "connector.callFailed",
+                format!("Connector call failed: {e}"),
+            )
+            .param("cause", e.to_string()),
+        )
+    })
+}
+
+pub(super) fn is_session_not_found(e: &anyhow::Error) -> bool {
+    yi_client::error_code(e) == Some(error_codes::NOT_FOUND)
+        || yi_client::error_detail(e).is_some_and(|d| d.key == "session.notFound")
+        || format!("{e:#}").to_ascii_lowercase().contains("session not found")
+}
+
+pub(super) fn is_already_exists(e: &anyhow::Error) -> bool {
+    yi_client::error_code(e) == Some(error_codes::ALREADY_EXISTS)
+        || yi_client::error_detail(e).is_some_and(|d| d.key == "fs.alreadyExists" || d.key == "git.branchAlreadyExists")
+        || format!("{e:#}").to_ascii_lowercase().contains("already exists")
+}
+
+pub(super) fn is_not_git_repo(e: &anyhow::Error) -> bool {
+    yi_client::error_detail(e).is_some_and(|d| d.key == "git.notRepo")
+        || format!("{e:#}").to_ascii_lowercase().contains("not a git repository")
+}
+
+pub(super) fn is_desktop_unavailable(e: &anyhow::Error) -> bool {
+    yi_client::error_detail(e).is_some_and(|d| d.key.starts_with("computerUse.desktopUnavailable"))
+        || format!("{e:#}").to_ascii_lowercase().contains("desktop unavailable")
+}
+
+pub(super) fn is_worktree_not_found(e: &anyhow::Error) -> bool {
+    yi_client::error_code(e) == Some(error_codes::NOT_FOUND)
+        || yi_client::error_detail(e).is_some_and(|d| d.key == "git.worktreeNotFound")
+        || format!("{e:#}").to_ascii_lowercase().contains("worktree not found")
 }
 
 pub fn now_ms() -> i64 {
@@ -353,7 +391,12 @@ pub(super) fn items_are_owner(items: &[Inbox]) -> bool {
 pub(super) fn default_name(role: &str) -> String {
     let first = role.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("Bot");
     let name: String = first.chars().take(16).collect();
-    let name = name.trim_end_matches(|c: char| c.is_ascii_punctuation() || "，。；：！？、".contains(c)).to_string();
+    let name = name
+        .trim_end_matches(|c: char| {
+            c.is_ascii_punctuation()
+                || matches!(c, '\u{FF0C}' | '\u{3002}' | '\u{FF1B}' | '\u{FF1A}' | '\u{FF01}' | '\u{FF1F}' | '\u{3001}')
+        })
+        .to_string();
     if first.chars().count() > 16 { format!("{name}…") } else { name }
 }
 

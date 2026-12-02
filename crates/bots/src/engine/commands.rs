@@ -5,16 +5,28 @@ use crate::connectors::builtin::{self, APP_INSTANCE};
 use crate::connectors::{self, package};
 use crate::prompt;
 use crate::store::{ApprovalState, EventDisposition, Instance, TaskState};
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::Path;
+use yi_proto::{error_codes, AppError};
 
 impl Engine {
     // ---------- frontend commands ----------
 
     pub async fn command(&self, cmd: &str, a: Value) -> Result<Value> {
-        let s = |k: &str| a[k].as_str().map(str::to_string).ok_or_else(|| anyhow!("缺少参数 {k}"));
+        let s = |k: &str| -> Result<String> {
+            a[k].as_str().map(str::to_string).ok_or_else(|| {
+                anyhow::Error::from(
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        format!("Missing parameter: {k}"),
+                    )
+                    .param("param", k),
+                )
+            })
+        };
         let r = match cmd {
             "bots.list" => self.list()?,
             // The hosts of this app, for editing Bots from a phone or yi-web (their own host ids differ)
@@ -65,7 +77,14 @@ impl Engine {
                 })
             }
             "bots.save" => {
-                let c: BotConfig = serde_json::from_value(a["bot"].clone()).map_err(|e| anyhow!("Bot 配置无效: {e}"))?;
+                let c: BotConfig = serde_json::from_value(a["bot"].clone()).map_err(|e| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "bots.invalidConfig",
+                        format!("Invalid Bot configuration: {e}"),
+                    )
+                    .param("cause", e.to_string())
+                })?;
                 let origin = a["origin"].as_str().unwrap_or("form").to_string();
                 serde_json::to_value(self.save(c, &origin).await?)?
             }
@@ -92,8 +111,22 @@ impl Engine {
             }
             "bots.promptRestore" => {
                 let id = s("id")?;
-                let rev = a["revision"].as_u64().ok_or_else(|| anyhow!("缺少参数 revision"))? as u32;
-                let r = self.store.prompts(&id)?.into_iter().find(|p| p.revision == rev).ok_or_else(|| anyhow!("没有第 {rev} 版提示词"))?;
+                let rev = a["revision"].as_u64().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "common.missingParam",
+                        "Missing parameter: revision",
+                    )
+                    .param("param", "revision")
+                })? as u32;
+                let r = self.store.prompts(&id)?.into_iter().find(|p| p.revision == rev).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "bots.promptRevisionNotFound",
+                        format!("Prompt revision {rev} not found"),
+                    )
+                    .param("revision", rev)
+                })?;
                 serde_json::to_value(
                     self.save_mut_with(&id, "restore", true, move |c| {
                         c.prompt = r.sections;
@@ -116,8 +149,20 @@ impl Engine {
                 // Everything else starts at the defaults; the Bot offers the setup in its first reply
                 let host = s("host")?;
                 let tool = s("tool")?;
-                let role = a["role"].as_str().map(str::trim).filter(|r| !r.is_empty()).ok_or_else(|| anyhow!("先说说这个 Bot 负责什么"))?.to_string();
-                let cwd = a["cwd"].as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(|| anyhow!("请选择目录"))?.to_string();
+                let role = a["role"].as_str().map(str::trim).filter(|r| !r.is_empty()).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "bots.roleRequired",
+                        "Describe what this Bot is responsible for first",
+                    )
+                })?.to_string();
+                let cwd = a["cwd"].as_str().map(str::trim).filter(|c| !c.is_empty()).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "bots.cwdRequired",
+                        "Select a working directory",
+                    )
+                })?.to_string();
                 let opt = |k: &str| a[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
                 let c: BotConfig = serde_json::from_value(json!({
                     "name": default_name(&role),
@@ -148,7 +193,12 @@ impl Engine {
                     let mut bots = self.bots.lock().unwrap();
                     let rt = bots.entry(bot_id.clone()).or_default();
                     if rt.pending.as_ref().map(|p| p.id.as_str()) != Some(id.as_str()) {
-                        bail!("这个修改已经处理过了");
+                        return Err(AppError::coded(
+                            error_codes::CONFLICT,
+                            "bots.changeAlreadyHandled",
+                            "This configuration change has already been handled",
+                        )
+                        .into());
                     }
                     rt.pending.take().unwrap()
                 };
@@ -163,16 +213,33 @@ impl Engine {
             "connectors.staged" => {
                 let token = s("token")?;
                 let staged = self.staged.lock().unwrap();
-                let st = staged.get(&token).ok_or_else(|| anyhow!("安装已过期，请重新选择连接器包"))?;
+                let st = staged.get(&token).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "connector.installExpired",
+                        "Installation session expired; please select the connector package again",
+                    )
+                })?;
                 self.describe_staged(&token, st)
             }
             "bots.runRoutine" => {
                 let b = self.store.bot(&s("botId")?)?;
                 if !b.config.enabled {
-                    bail!("Bot 已暂停，先启用再运行");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "bots.pausedEnableFirst",
+                        "Bot is paused; enable it first before running",
+                    )
+                    .into());
                 }
                 let rid = s("routineId")?;
-                let r = b.config.routines.iter().find(|r| r.id == rid).ok_or_else(|| anyhow!("找不到这个例行任务"))?;
+                let r = b.config.routines.iter().find(|r| r.id == rid).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "bots.routineNotFound",
+                        "Routine not found",
+                    )
+                })?;
                 json!(self.start_routine(&b.config, r, true)?)
             }
             "bots.routineRuns" => {
@@ -184,10 +251,29 @@ impl Engine {
                 let iid = s("instanceId")?;
                 let b = self.store.bot(&bot_id)?;
                 let cards = self.secret_cards(&b.config);
-                let card = cards.iter().find(|c| c["instanceId"] == iid.as_str()).ok_or_else(|| anyhow!("这份连接器配置不需要填写密钥了"))?;
+                let card = cards.iter().find(|c| c["instanceId"] == iid.as_str()).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::CONFLICT,
+                        "connector.noSecretsNeeded",
+                        "This connector instance no longer needs any secrets",
+                    )
+                })?;
                 let allowed: Vec<&str> = card["fields"].as_array().into_iter().flatten().filter_map(|f| f["key"].as_str()).collect();
-                let mut inst = self.store.instances()?.into_iter().find(|i| i.id == iid).ok_or_else(|| anyhow!("连接器配置不存在"))?;
-                let m = self.manifest(&inst.connector_id).ok_or_else(|| anyhow!("连接器不存在: {}", inst.connector_id))?;
+                let mut inst = self.store.instances()?.into_iter().find(|i| i.id == iid).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "connector.instanceNotFound",
+                        "Connector instance not found",
+                    )
+                })?;
+                let m = self.manifest(&inst.connector_id).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "connector.notFound",
+                        format!("Connector not found: {}", inst.connector_id),
+                    )
+                    .param("id", inst.connector_id.as_str())
+                })?;
                 let mut filled = vec![];
                 for (k, v) in a["values"].as_object().into_iter().flatten() {
                     let v = v.as_str().unwrap_or("").trim();
@@ -195,13 +281,24 @@ impl Engine {
                         continue;
                     }
                     if !allowed.contains(&k.as_str()) {
-                        bail!("不能在这里填写 {k}");
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "connector.secretFieldNotAllowed",
+                            format!("Field {k} cannot be filled here"),
+                        )
+                        .param("field", k.as_str())
+                        .into());
                     }
                     inst.config[k] = json!(v);
                     filled.push(k.clone());
                 }
                 if filled.is_empty() {
-                    bail!("请填写密钥");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.secretRequired",
+                        "Please enter a secret value",
+                    )
+                    .into());
                 }
                 // Filled in from the card: the configuration is meant to run once it is complete
                 let complete = connectors::validate_config(&m.config, &inst.config, true).is_ok();
@@ -336,7 +433,14 @@ impl Engine {
                         fresh.ended_at.get_or_insert(now_ms());
                         Ok(Some(fresh.clone()))
                     })?
-                    .ok_or_else(|| anyhow!("任务不存在: {id}"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "bots.taskNotFound",
+                            format!("Task not found: {id}"),
+                        )
+                        .param("id", id.as_str())
+                    })?;
                 self.store.resolve_attention(None, Some(&t.id), now_ms())?;
                 self.release_task_desktop(&t).await;
                 self.start_queued_for_host(&t.bot_id, &t.host).await;
@@ -348,12 +452,24 @@ impl Engine {
                     .store
                     .update_task(&id, |fresh| {
                         if fresh.state != TaskState::NeedsYou {
-                            bail!("只有等待你处理的任务才能继续");
+                            return Err(AppError::coded(
+                                error_codes::CONFLICT,
+                                "bots.taskNotWaiting",
+                                "Only a task waiting for your attention can be continued",
+                            )
+                            .into());
                         }
                         fresh.manual = false;
                         Ok(Some(fresh.clone()))
                     })?
-                    .ok_or_else(|| anyhow!("任务不存在: {id}"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "bots.taskNotFound",
+                            format!("Task not found: {id}"),
+                        )
+                        .param("id", id.as_str())
+                    })?;
                 let pending_brief = t.spec["pendingBrief"].as_bool().unwrap_or(false);
                 let msg = if pending_brief {
                     String::new()
@@ -371,10 +487,20 @@ impl Engine {
             "tasks.answer" => {
                 let mut t = self.store.task(&s("id")?)?;
                 if t.state != TaskState::NeedsYou {
-                    bail!("只有等待你拍板的任务才能提交回答");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "bots.taskNotWaitingDecision",
+                        "Only a task waiting for your decision can be answered",
+                    )
+                    .into());
                 }
                 if t.manual {
-                    bail!("你已手动接管这个任务，直接在任务会话里回复即可");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "bots.taskTakenOverManually",
+                        "You have taken over this task manually; reply directly in the task session",
+                    )
+                    .into());
                 }
                 let pending_brief = t.spec["pendingBrief"].as_bool().unwrap_or(false);
                 if pending_brief {
@@ -389,10 +515,20 @@ impl Engine {
                 }
                 let answer = a["answer"].as_str().map(str::trim).unwrap_or("").to_string();
                 if answer.is_empty() {
-                    bail!("请先选择方案或输入回答");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "bots.answerRequired",
+                        "Please choose an option or enter an answer first",
+                    )
+                    .into());
                 }
                 if t.last_report.as_ref().and_then(|r| r["answered"].as_str()).is_some_and(|x| !x.is_empty()) {
-                    bail!("这条提问已经提交过回答，正在处理中");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "bots.questionAlreadyAnswered",
+                        "An answer has already been submitted and is being processed",
+                    )
+                    .into());
                 }
                 let summary_attr = attr(&truncate(&answer, 120));
                 if t.mode() == "repo" {
@@ -400,7 +536,12 @@ impl Engine {
                     // continue read-only inspection, or close the task
                     let bot = self.store.bot(&t.bot_id)?;
                     if !bot.config.enabled {
-                        bail!("Bot 已暂停，请先启用 Bot 再提交拍板决策");
+                        return Err(AppError::coded(
+                            error_codes::CONFLICT,
+                            "bots.pausedBeforeDecision",
+                            "Bot is paused; enable it before submitting your decision",
+                        )
+                        .into());
                     }
                     // Mark answered atomically so the UI hides the decision card and rejects duplicate clicks
                     let answer_saved = answer.clone();
@@ -408,13 +549,28 @@ impl Engine {
                         .store
                         .update_task(&t.id, move |fresh| {
                             if fresh.state != TaskState::NeedsYou {
-                                bail!("只有等待你拍板的任务才能提交回答");
+                                return Err(AppError::coded(
+                                    error_codes::CONFLICT,
+                                    "bots.taskNotWaitingDecision",
+                                    "Only a task waiting for your decision can be answered",
+                                )
+                                .into());
                             }
                             if fresh.manual {
-                                bail!("你已手动接管这个任务，直接在任务会话里回复即可");
+                                return Err(AppError::coded(
+                                    error_codes::CONFLICT,
+                                    "bots.taskTakenOverManually",
+                                    "You have taken over this task manually; reply directly in the task session",
+                                )
+                                .into());
                             }
                             if fresh.last_report.as_ref().and_then(|r| r["answered"].as_str()).is_some_and(|x| !x.is_empty()) {
-                                bail!("这条提问已经提交过回答，正在处理中");
+                                return Err(AppError::coded(
+                                    error_codes::CONFLICT,
+                                    "bots.questionAlreadyAnswered",
+                                    "An answer has already been submitted and is being processed",
+                                )
+                                .into());
                             }
                             if let Some(r) = fresh.last_report.as_mut().and_then(Value::as_object_mut) {
                                 r.insert("answered".into(), json!(answer_saved));
@@ -423,7 +579,14 @@ impl Engine {
                             }
                             Ok(Some(fresh.clone()))
                         })?
-                        .ok_or_else(|| anyhow!("任务不存在: {}", t.id))?;
+                        .ok_or_else(|| {
+                            AppError::coded(
+                                error_codes::NOT_FOUND,
+                                "bots.taskNotFound",
+                                format!("Task not found: {}", t.id),
+                            )
+                            .param("id", t.id.as_str())
+                        })?;
                     self.store.resolve_attention(None, Some(&t.id), now_ms())?;
                     self.push_trusted(
                         &t.bot_id,
@@ -464,7 +627,14 @@ impl Engine {
                         fresh.manual = manual;
                         Ok(Some(fresh.clone()))
                     })?
-                    .ok_or_else(|| anyhow!("任务不存在: {id}"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "bots.taskNotFound",
+                            format!("Task not found: {id}"),
+                        )
+                        .param("id", id.as_str())
+                    })?;
                 if cmd == "tasks.handBack" {
                     self.push(&t.bot_id, format!("<handback task=\"{}\">The owner handed this task back to you.</handback>", t.id), true);
                 }
@@ -474,7 +644,12 @@ impl Engine {
                 let id = s("id")?;
                 self.store.update_task(&id, |fresh| {
                     if fresh.active() {
-                        bail!("任务还在进行中");
+                        return Err(AppError::coded(
+                            error_codes::CONFLICT,
+                            "bots.taskStillActive",
+                            "Task is still in progress",
+                        )
+                        .into());
                     }
                     fresh.state = TaskState::Queued;
                     fresh.hold = false;
@@ -490,7 +665,12 @@ impl Engine {
             "tasks.cleanup" => {
                 let mut t = self.store.task(&s("id")?)?;
                 if !t.state.is_terminal() {
-                    bail!("只能清理已结束的任务");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "bots.taskCleanupEndedOnly",
+                        "Only ended tasks can be cleaned up",
+                    )
+                    .into());
                 }
                 let kept = !self.drop_worktree(&mut t).await;
                 self.clean_task(&mut t).await;
@@ -499,9 +679,20 @@ impl Engine {
             }
             "tasks.removeWorktree" => {
                 let t = self.store.task(&s("id")?)?;
-                let path = t.worktree.as_ref().and_then(|w| w["path"].as_str()).map(str::to_string).ok_or_else(|| anyhow!("这个任务没有 worktree"))?;
+                let path = t.worktree.as_ref().and_then(|w| w["path"].as_str()).map(str::to_string).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "bots.taskNoWorktree",
+                        "This task does not have a worktree",
+                    )
+                })?;
                 if t.active() {
-                    bail!("任务还在进行中，先停止它");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "bots.taskStopBeforeRemoveWorktree",
+                        "Task is still in progress; stop it first",
+                    )
+                    .into());
                 }
                 // The task's tool process runs inside the worktree; on Windows its directory can't be deleted while it lives
                 if let Some(sid) = &t.session_id {
@@ -526,18 +717,40 @@ impl Engine {
             "connectors.inspect" => self.inspect(&a).await?,
             "connectors.install" => {
                 let token = s("token")?;
-                let staged = self.staged.lock().unwrap().remove(&token).ok_or_else(|| anyhow!("安装已过期，请重新选择连接器包"))?;
+                let staged = self.staged.lock().unwrap().remove(&token).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "connector.installExpired",
+                        "Installation session expired; please select the connector package again",
+                    )
+                })?;
                 json!(self.install(staged).await?)
             }
             "connectors.uninstall" => {
                 let id = s("id")?;
                 let _connector_guard = self.lock_connector(&id).await;
-                let wasm = self.wasm.clone().ok_or_else(|| anyhow!("连接器运行时没有启动"))?;
+                let wasm = self.wasm.clone().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::UNSUPPORTED,
+                        "connector.runtimeNotStarted",
+                        "Connector runtime is not running",
+                    )
+                })?;
                 if wasm.installed(&id).is_none() {
-                    bail!("只能卸载安装的连接器");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.uninstallInstalledOnly",
+                        "Only installed connectors can be uninstalled",
+                    )
+                    .into());
                 }
                 if wasm.is_bundled(&id) {
-                    bail!("这是 App 自带的连接器，不能卸载；不用时可以停用");
+                    return Err(AppError::coded(
+                        error_codes::FORBIDDEN,
+                        "connector.bundledCannotUninstall",
+                        "Built-in app connectors cannot be uninstalled; disable it instead if unused",
+                    )
+                    .into());
                 }
                 let instances: Vec<Instance> = self.store.instances()?.into_iter().filter(|i| i.connector_id == id).collect();
                 for i in &instances {
@@ -575,7 +788,13 @@ impl Engine {
                 Value::Null
             }
             "connectors.tools" | "connectors.callTool" => {
-                let inst = self.instance(&s("instanceId")?).ok_or_else(|| anyhow!("这份连接器配置没有在运行"))?;
+                let inst = self.instance(&s("instanceId")?).ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::DISCONNECTED,
+                        "connector.notRunning",
+                        "This connector instance is not running",
+                    )
+                })?;
                 if cmd == "connectors.tools" {
                     json!(blocking(move || inst.tools()).await?)
                 } else {
@@ -591,7 +810,14 @@ impl Engine {
             )?),
             "connectors.instances" => self.instances_view()?,
             "connectors.saveInstance" => {
-                let i: Instance = serde_json::from_value(a["instance"].clone()).map_err(|e| anyhow!("连接器配置无效: {e}"))?;
+                let i: Instance = serde_json::from_value(a["instance"].clone()).map_err(|e| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.invalidInstance",
+                        format!("Invalid connector instance configuration: {e}"),
+                    )
+                    .param("cause", e.to_string())
+                })?;
                 json!(self.save_instance(i).await?)
             }
             "connectors.deleteInstance" => {
@@ -602,7 +828,7 @@ impl Engine {
                 self.refresh_prompts().await;
                 Value::Null
             }
-            _ => bail!("未知命令: {cmd}"),
+            _ => return Err(AppError::method_not_found(cmd).into()),
         };
         // Reads must not announce a change: the frontend refetches `bots.list` on `bots.changed`
         const READS: &[&str] = &[
@@ -686,15 +912,32 @@ impl Engine {
     /// Save a connector configuration and start or stop it; returns its id. A disabled one may still miss required
     /// settings (one a Bot created, waiting for the owner's secrets)
     pub(super) async fn save_instance(&self, mut i: Instance) -> Result<String> {
-        let m = self.manifest(&i.connector_id).ok_or_else(|| anyhow!("连接器不存在: {}", i.connector_id))?;
+        let m = self.manifest(&i.connector_id).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "connector.notFound",
+                format!("Connector not found: {}", i.connector_id),
+            )
+            .param("id", i.connector_id.as_str())
+        })?;
         if m.singleton {
-            bail!("这个连接器只能有一份配置");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "connector.singletonOnlyOne",
+                "This connector supports only a single instance",
+            )
+            .into());
         }
         if i.id.is_empty() {
             i.id = short_id(&i.connector_id.replace('-', ""));
         }
         if i.id == APP_INSTANCE {
-            bail!("配置 id 已被占用");
+            return Err(AppError::coded(
+                error_codes::ALREADY_EXISTS,
+                "connector.instanceIdReserved",
+                "Connector instance id is already reserved",
+            )
+            .into());
         }
         let old = self.store.instances()?.into_iter().find(|x| x.id == i.id).map(|x| x.config).unwrap_or(json!({}));
         connectors::keep_secrets(&m.config, &mut i.config, &old)?;
@@ -704,7 +947,7 @@ impl Engine {
         }
         i.name = i.name.trim().to_string();
         if i.name.is_empty() {
-            i.name = m.name.zh.clone();
+            i.name = if !m.name.en.is_empty() { m.name.en.clone() } else { m.name.zh.clone() };
         }
         self.store.save_instance(&i, now_ms())?;
         if i.enabled {
@@ -799,7 +1042,13 @@ impl Engine {
 
     /// Read a package (`path` on this machine, `url`, or base64 `data`), check it, and keep it until confirmed
     async fn inspect(&self, a: &Value) -> Result<Value> {
-        let wasm = self.wasm.clone().ok_or_else(|| anyhow!("连接器运行时没有启动"))?;
+        let wasm = self.wasm.clone().ok_or_else(|| {
+            AppError::coded(
+                error_codes::UNSUPPORTED,
+                "connector.runtimeNotStarted",
+                "Connector runtime is not running",
+            )
+        })?;
         let path = a["path"].as_str().map(str::to_string);
         let url = a["url"].as_str().map(str::to_string);
         let data = a["data"].as_str().map(str::to_string);
@@ -810,10 +1059,21 @@ impl Engine {
                 package::from_zip(&package::download(&u)?)?
             } else if let Some(d) = data {
                 use base64::Engine as _;
-                let bytes = base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|_| anyhow!("连接器包数据不对"))?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(d.trim()).map_err(|_| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.invalidPackageData",
+                        "Invalid connector package data",
+                    )
+                })?;
                 package::from_zip(&bytes)?
             } else {
-                bail!("缺少参数 path / url / data");
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "connector.missingPackageSource",
+                    "Missing package source parameter (path, url, or data)",
+                )
+                .into());
             };
             wasm.check(s.main()?)?;
             Ok(s)
@@ -825,7 +1085,13 @@ impl Engine {
     /// Keep a checked package until the owner confirms it; what the review shows
     pub(super) fn stage(&self, staged: package::Staged) -> Result<Value> {
         if self.wasm.as_ref().is_some_and(|w| w.is_bundled(&staged.manifest.id)) {
-            bail!("「{}」是 App 自带的连接器，随 App 一起更新，不能另外安装", staged.manifest.id);
+            return Err(AppError::coded(
+                error_codes::FORBIDDEN,
+                "connector.bundledCannotInstall",
+                format!("\"{}\" is bundled with the app and updated alongside it, so it cannot be installed separately", staged.manifest.id),
+            )
+            .param("id", staged.manifest.id.as_str())
+            .into());
         }
         let token = short_id("pkg");
         let v = self.describe_staged(&token, &staged);
@@ -841,11 +1107,23 @@ impl Engine {
 
     /// Install a confirmed package cleanly; rolls back the previous version and restarts old instances if loading fails
     pub(super) async fn install(&self, staged: package::Staged) -> Result<String> {
-        let wasm = self.wasm.clone().ok_or_else(|| anyhow!("连接器运行时没有启动"))?;
+        let wasm = self.wasm.clone().ok_or_else(|| {
+            AppError::coded(
+                error_codes::UNSUPPORTED,
+                "connector.runtimeNotStarted",
+                "Connector runtime is not running",
+            )
+        })?;
         let id = staged.manifest.id.clone();
         let _connector_guard = self.lock_connector(&id).await;
         if wasm.is_bundled(&id) {
-            bail!("「{id}」是 App 自带的连接器，随 App 一起更新，不能另外安装");
+            return Err(AppError::coded(
+                error_codes::FORBIDDEN,
+                "connector.bundledCannotInstall",
+                format!("\"{id}\" is bundled with the app and updated alongside it, so it cannot be installed separately"),
+            )
+            .param("id", id.as_str())
+            .into());
         }
         let stage_dir = {
             let w = wasm.clone();
@@ -868,7 +1146,14 @@ impl Engine {
                     }
                     Err(e) => {
                         if let Err(re) = pending.rollback() {
-                            return Err(anyhow!("加载新连接器失败: {e:#}；回滚旧版本也失败: {re:#}"));
+                            return Err(AppError::coded(
+                                error_codes::INTERNAL,
+                                "connector.installAndRollbackFailed",
+                                format!("Failed to load new connector ({e:#}); rolling back the previous version also failed ({re:#})"),
+                            )
+                            .param_cause("cause", yi_client::error_detail(&e), format!("{e:#}"))
+                            .param_cause("rollbackCause", yi_client::error_detail(&re), format!("{re:#}"))
+                            .into());
                         }
                         Err(e)
                     }

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
-import { getT, useLang } from '../i18n';
+import { getT, trErr, useLang } from '../i18n';
 import {
   entryKey,
   fetchHostHistory,
@@ -189,8 +189,8 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
         launch: true,
       });
       const first = res.results[0];
-      if (first?.error) {
-        errorToast(first.error);
+      if (first?.error || first?.errorDetail) {
+        errorToast(trErr(first.error ?? '', first.errorDetail));
         return;
       }
       if (first?.sessionId) {
@@ -237,7 +237,8 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
         for (const k of succeeded) next.delete(k);
         return next;
       });
-      const firstErr = res.results.find((r) => r.error)?.error;
+      const firstErrItem = res.results.find((r) => r.error || r.errorDetail);
+      const firstErr = firstErrItem ? trErr(firstErrItem.error ?? '', firstErrItem.errorDetail) : '';
       if (res.failed > 0) {
         if (res.imported === 0 && res.skipped === 0) {
           errorToast(firstErr || t('batchImportFailed'));
@@ -402,7 +403,7 @@ function ContinueCliModal({ hostId, initialCwd }: { hostId: string; initialCwd?:
                 </button>
                 <ToolBadge tool={h.tool} size={20} />
                 <div className="qm-info">
-                  <div className="qm-title truncate">{h.title}</div>
+                  <div className="qm-title truncate">{h.title || getT('util')('untitledSession')}</div>
                   <div className="qm-meta truncate">
                     <span>{TOOL_LABEL[h.tool]}</span>
                     {!dir && h.cwd && (

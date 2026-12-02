@@ -67,7 +67,7 @@ impl Hub {
             true
         })? else {
             if rt.info.lock().unwrap().mode == SessionMode::Terminal {
-                bail!("终端模式不支持切换模型");
+                return Err(AppError::unsupported("model.terminalNoSwitch", "Switching models is not supported in terminal mode").into());
             }
             return Ok(());
         };
@@ -194,23 +194,33 @@ impl Hub {
         let models = self.models_for(&rt);
         let _persist = rt.persist_lock.lock().unwrap();
         if rt.deleted.load(Ordering::Acquire) {
-            bail!("会话已删除");
+            return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
         }
         let info = {
             let mut i = rt.info.lock().unwrap();
             if i.mode == SessionMode::Terminal {
-                bail!("终端模式不支持切换思考等级");
+                return Err(AppError::unsupported("model.terminalNoEffort", "Changing thinking effort is not supported in terminal mode").into());
             }
             if !matches!(i.tool, ToolKind::Claude | ToolKind::Codex | ToolKind::Antigravity) {
-                bail!("{} 不支持调整思考等级", i.tool.as_str());
+                return Err(AppError::unsupported(
+                    "model.toolNoEffort",
+                    format!("{} does not support adjusting thinking effort", i.tool.as_str()),
+                )
+                .param("tool", i.tool.as_str())
+                .into());
             }
             if !effort.is_empty() {
                 if let Some(opt) = find_model_option(i.model.as_deref(), &models) {
                     if opt.efforts.is_empty() {
-                        bail!("当前模型不支持调整思考等级");
+                        return Err(AppError::unsupported("model.currentNoEffort", "Current model does not support adjusting thinking effort").into());
                     }
                     if !opt.efforts.iter().any(|e| e == effort) {
-                        bail!("当前模型不支持这个思考等级");
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "model.effortUnsupported",
+                            "Current model does not support this thinking effort level",
+                        )
+                        .into());
                     }
                 }
             }
@@ -231,17 +241,20 @@ impl Hub {
         let rt = self.get(id)?;
         let _persist = rt.persist_lock.lock().unwrap();
         if rt.deleted.load(Ordering::Acquire) {
-            bail!("会话已删除");
+            return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
         }
         let info = {
             let mut i = rt.info.lock().unwrap();
             if i.mode != SessionMode::Structured || i.tool != ToolKind::Cursor {
-                bail!("这个会话不支持调整模型参数");
+                return Err(AppError::unsupported("model.sessionNoParams", "This session does not support adjusting model parameters").into());
             }
-            let option = i.model_config_options.iter_mut().find(|o| o.id == config_id)
-                .ok_or_else(|| anyhow!("当前模型不支持这个参数"))?;
+            let option = i
+                .model_config_options
+                .iter_mut()
+                .find(|o| o.id == config_id)
+                .ok_or_else(|| AppError::unsupported("model.paramUnsupported", "Current model does not support this parameter"))?;
             if !option.options.iter().any(|o| o.value == value) {
-                bail!("模型参数值无效");
+                return Err(AppError::coded(error_codes::INVALID_PARAMS, "model.paramValueInvalid", "Invalid model parameter value").into());
             }
             option.current_value = value.to_string();
             i.clone()
@@ -350,7 +363,7 @@ impl Hub {
     /// before anything else (`model_account`): the active account may change while the probe runs
     pub async fn refresh_models(self: &Arc<Self>, tool: ToolKind, probed_account: Option<String>) -> Result<Vec<ModelOption>> {
         if !tool.has_process() {
-            bail!("这个工具没有模型可选");
+            return Err(AppError::unsupported("model.toolHasNoModels", "This tool has no selectable models").into());
         }
         let settings = self.settings.read().unwrap().clone();
         let started = std::time::Instant::now();
@@ -363,14 +376,31 @@ impl Hub {
         let left = crate::probe::MODELS_BUDGET.saturating_sub(started.elapsed());
         if tool == ToolKind::Cursor && incomplete(&models) && left >= std::time::Duration::from_secs(20) {
             let again = crate::probe::models(self, tool, &settings, probed_account.as_deref());
-            models = tokio::time::timeout(left, again).await.map_err(|_| anyhow!("查询 cursor 超时"))??;
+            models = tokio::time::timeout(left, again)
+                .await
+                .map_err(|_| AppError::timeout("model.cursorQueryTimeout", "Timed out querying Cursor models"))??;
         }
         if models.is_empty() {
-            bail!("{} 没有返回模型列表", tool.as_str());
+            return Err(AppError::i18n(
+                "model.emptyList",
+                format!("{} returned no models", tool.as_str()),
+            )
+            .param("tool", tool.as_str())
+            .into());
         }
         // Reported as a failure, not as "no change": the saved list is kept
         if incomplete(&models) {
-            bail!("Cursor 返回的模型列表不完整（{} 个，原来有 {} 个），已保留原来的列表，请稍后再试", models.len(), saved.len());
+            return Err(AppError::i18n(
+                "model.cursorIncompleteList",
+                format!(
+                    "Cursor returned an incomplete model list ({} vs {} previously); kept previous list, please try again later",
+                    models.len(),
+                    saved.len()
+                ),
+            )
+            .param("count", models.len())
+            .param("prev", saved.len())
+            .into());
         }
         Ok(self.apply_refreshed_models(tool, probed_account.as_deref(), &models))
     }

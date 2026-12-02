@@ -11,7 +11,7 @@
 //! `host` interface and are checked against the manifest's `permissions`.
 
 use super::{ContextPage, ContextMessage, Manifest, Permissions, ConnectorHost, ConnectorInstance, ConnectorRuntime, SendResult, Sender, TriggerEvent};
-use anyhow::{anyhow, bail, Context as _, Result};
+use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use wasmtime::component::{Component, HasSelf, Linker, ResourceTable};
 use wasmtime::{Config, Engine, Store, StoreLimits, StoreLimitsBuilder, UpdateDeadline};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+use yi_proto::{error_codes, AppError};
 
 wasmtime::component::bindgen!({
     path: "../../connectors/wit",
@@ -126,10 +127,42 @@ impl Wasm {
         let mut m = read_manifest(dir)?;
         m.bundled = false;
         let main = m.main.clone().unwrap_or_else(|| "connector.wasm".into());
-        let bytes = std::fs::read(dir.join(&main)).with_context(|| format!("读取 {main} 失败"))?;
-        let c = Component::new(&self.engine, &bytes).map_err(|e| anyhow!("连接器不是有效的 WASM 组件: {e:?}"))?;
-        let pre = linker(&self.engine)?.instantiate_pre(&c).map_err(|e| anyhow!("连接器需要 App 不提供的接口: {e:?}"))?;
-        YiConnectorPre::new(pre).map_err(|e| anyhow!("连接器没有实现 yi:connector 接口: {e:?}"))?;
+        let bytes = std::fs::read(dir.join(&main)).map_err(|e| {
+            AppError::coded(
+                error_codes::INTERNAL,
+                "connector.readFileFailed",
+                format!("Failed to read {main}: {e}"),
+            )
+            .param("path", main.as_str())
+            .param("cause", e.to_string())
+        })?;
+        let c = Component::new(&self.engine, &bytes).map_err(|e| {
+            let cause = format!("{e:?}");
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.invalidWasm",
+                format!("Connector is not a valid WASM component: {cause}"),
+            )
+            .param("cause", cause)
+        })?;
+        let pre = linker(&self.engine)?.instantiate_pre(&c).map_err(|e| {
+            let cause = format!("{e:?}");
+            AppError::coded(
+                error_codes::UNSUPPORTED,
+                "connector.unsupportedImports",
+                format!("Connector requires interfaces not provided by the app: {cause}"),
+            )
+            .param("cause", cause)
+        })?;
+        YiConnectorPre::new(pre).map_err(|e| {
+            let cause = format!("{e:?}");
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.missingInterface",
+                format!("Connector does not implement the yi:connector interface: {cause}"),
+            )
+            .param("cause", cause)
+        })?;
         self.connectors.lock().unwrap().insert(m.id.clone(), Installed { manifest: m.clone(), dir: dir.to_path_buf(), component: Some(c) });
         Ok(m)
     }
@@ -145,24 +178,71 @@ impl Wasm {
     /// Whether `bytes` is a component this app can run: it compiles, its imports are satisfied and it exports the
     /// `yi:connector` world. Blocking (compiles)
     pub fn check(&self, bytes: &[u8]) -> Result<()> {
-        let c = Component::new(&self.engine, bytes).map_err(|e| anyhow!("连接器不是有效的 WASM 组件: {e:?}"))?;
-        let pre = linker(&self.engine)?.instantiate_pre(&c).map_err(|e| anyhow!("连接器需要 App 不提供的接口: {e:?}"))?;
-        YiConnectorPre::new(pre).map_err(|e| anyhow!("连接器没有实现 yi:connector 接口: {e:?}"))?;
+        let c = Component::new(&self.engine, bytes).map_err(|e| {
+            let cause = format!("{e:?}");
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.invalidWasm",
+                format!("Connector is not a valid WASM component: {cause}"),
+            )
+            .param("cause", cause)
+        })?;
+        let pre = linker(&self.engine)?.instantiate_pre(&c).map_err(|e| {
+            let cause = format!("{e:?}");
+            AppError::coded(
+                error_codes::UNSUPPORTED,
+                "connector.unsupportedImports",
+                format!("Connector requires interfaces not provided by the app: {cause}"),
+            )
+            .param("cause", cause)
+        })?;
+        YiConnectorPre::new(pre).map_err(|e| {
+            let cause = format!("{e:?}");
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.missingInterface",
+                format!("Connector does not implement the yi:connector interface: {cause}"),
+            )
+            .param("cause", cause)
+        })?;
         Ok(())
     }
 
     fn component(&self, id: &str) -> Result<(Component, Manifest)> {
         let (dir, m, cached) = {
             let p = self.connectors.lock().unwrap();
-            let p = p.get(id).ok_or_else(|| anyhow!("连接器不存在: {id}"))?;
+            let p = p.get(id).ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "connector.notFound",
+                    format!("Connector not found: {id}"),
+                )
+                .param("id", id)
+            })?;
             (p.dir.clone(), p.manifest.clone(), p.component.clone())
         };
         if let Some(c) = cached {
             return Ok((c, m));
         }
         let main = m.main.clone().unwrap_or_else(|| "connector.wasm".into());
-        let bytes = std::fs::read(dir.join(&main)).with_context(|| format!("读取 {main} 失败"))?;
-        let c = Component::new(&self.engine, &bytes).map_err(|e| anyhow!("连接器不是有效的 WASM 组件: {e:?}"))?;
+        let bytes = std::fs::read(dir.join(&main)).map_err(|e| {
+            AppError::coded(
+                error_codes::INTERNAL,
+                "connector.readFileFailed",
+                format!("Failed to read {main}: {e}"),
+            )
+            .param("path", main.as_str())
+            .param("cause", e.to_string())
+        })?;
+        let c = Component::new(&self.engine, &bytes).map_err(|e| {
+            let cause = format!("{e:?}");
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.invalidWasm",
+                format!("Connector is not a valid WASM component: {cause}"),
+            )
+            .param("cause", cause)
+        })?;
         if let Some(p) = self.connectors.lock().unwrap().get_mut(id) {
             p.component = Some(c.clone());
         }
@@ -172,8 +252,21 @@ impl Wasm {
 
 /// Read and check `connector.json` (plus prompt.md) in an unpacked connector directory
 pub fn read_manifest(dir: &Path) -> Result<Manifest> {
-    let raw = std::fs::read_to_string(dir.join("connector.json")).context("缺少 connector.json")?;
-    let mut m: Manifest = serde_json::from_str(&raw).map_err(|e| anyhow!("connector.json 格式不对: {e}"))?;
+    let raw = std::fs::read_to_string(dir.join("connector.json")).map_err(|_| {
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "connector.packageMissingManifest",
+            "Connector package is missing connector.json",
+        )
+    })?;
+    let mut m: Manifest = serde_json::from_str(&raw).map_err(|e| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "connector.manifestInvalidJson",
+            format!("Invalid connector.json: {e}"),
+        )
+        .param("cause", e.to_string())
+    })?;
     check_manifest(&m)?;
     if m.prompt.is_none() {
         if let Ok(p) = std::fs::read_to_string(dir.join("prompt.md")) {
@@ -186,27 +279,72 @@ pub fn read_manifest(dir: &Path) -> Result<Manifest> {
 /// The rules every installable connector follows
 pub fn check_manifest(m: &Manifest) -> Result<()> {
     if m.id.is_empty() || m.id.len() > 40 || !m.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') {
-        bail!("连接器 id 只能用小写字母、数字和 -：{}", m.id);
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "connector.invalidId",
+            format!("Connector id may only contain lowercase letters, digits, and '-': {}", m.id),
+        )
+        .param("id", m.id.as_str())
+        .into());
     }
     if super::builtin::RESERVED.contains(&m.id.as_str()) {
-        bail!("连接器 id 和内置连接器重名：{}", m.id);
+        return Err(AppError::coded(
+            error_codes::CONFLICT,
+            "connector.reservedId",
+            format!("Connector id conflicts with a built-in connector: {}", m.id),
+        )
+        .param("id", m.id.as_str())
+        .into());
     }
     match m.runtime.as_str() {
         "wasm" => {}
-        "node" => bail!("当前版本不支持 Node 连接器"),
-        r => bail!("不认识的连接器运行时：{r}"),
+        "node" => {
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "connector.nodeUnsupported",
+                "Node connectors are not supported in this version",
+            )
+            .into());
+        }
+        r => {
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "connector.unknownRuntime",
+                format!("Unknown connector runtime: {r}"),
+            )
+            .param("runtime", r)
+            .into());
+        }
     }
     if !super::SUPPORTED_APIS.contains(&m.api.as_str()) {
-        bail!("连接器接口版本 {} 不受支持，请升级 App", m.api);
+        return Err(AppError::coded(
+            error_codes::UNSUPPORTED,
+            "connector.unsupportedApi",
+            format!("Connector API version {} is not supported; please update the app", m.api),
+        )
+        .param("api", m.api.as_str())
+        .into());
     }
     if let Some(main) = &m.main {
         if main.contains("..") || main.starts_with('/') || main.contains(':') || main.contains('\\') {
-            bail!("main 路径不合法：{main}");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.invalidMainPath",
+                format!("Invalid connector main path: {main}"),
+            )
+            .param("path", main.as_str())
+            .into());
         }
     }
     for c in &m.capabilities {
         if !["trigger", "reply", "context", "notify", "tools"].contains(&c.as_str()) {
-            bail!("不认识的能力：{c}");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.unknownCapability",
+                format!("Unknown connector capability: {c}"),
+            )
+            .param("capability", c.as_str())
+            .into());
         }
     }
     Ok(())
@@ -347,7 +485,15 @@ impl Live {
             let guest = d.call_start.elapsed().saturating_sub(d.host_time);
             Ok(if guest > CALL_LIMIT { UpdateDeadline::Interrupt } else { UpdateDeadline::Continue(1) })
         });
-        let bindings = YiConnector::instantiate(&mut store, &ctx.component, &linker).map_err(|e| anyhow!("实例化失败: {e:?}"))?;
+        let bindings = YiConnector::instantiate(&mut store, &ctx.component, &linker).map_err(|e| {
+            let cause = format!("{e:?}");
+            AppError::coded(
+                error_codes::INTERNAL,
+                "connector.instantiateFailed",
+                format!("Failed to instantiate connector: {cause}"),
+            )
+            .param("cause", cause)
+        })?;
         Ok(Live { store, bindings })
     }
 
@@ -472,7 +618,7 @@ fn run(ctx: Ctx, rx: mpsc::Receiver<Msg>) {
             Ok(mut live) => {
                 ctx.host.health("starting", "");
                 match live.start() {
-                    Err(trap) => format!("启动时崩溃: {trap:#}"),
+                    Err(trap) => format!("Crashed on startup: {trap:#}"),
                     Ok(Err(e)) => {
                         // The connector refused (bad config, auth failed): keep serving, it may recover on its own timers
                         ctx.host.health("error", &e);
@@ -491,7 +637,7 @@ fn run(ctx: Ctx, rx: mpsc::Receiver<Msg>) {
                 }
             }
         };
-        ctx.host.health("error", &format!("{failure}（{}s 后重启）", backoff.as_secs()));
+        ctx.host.health("error", &format!("{failure} (restarting in {}s)", backoff.as_secs()));
         ctx.host.log("error", &failure);
         // A long healthy run resets the backoff
         if started.elapsed() > Duration::from_secs(120) {
@@ -506,7 +652,12 @@ fn run(ctx: Ctx, rx: mpsc::Receiver<Msg>) {
             match rx.recv_timeout(left) {
                 Ok(Msg::Stop) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 Ok(Msg::Call(_, reply)) => {
-                    let _ = reply.send(Err(anyhow!("连接器正在重启")));
+                    let _ = reply.send(Err(AppError::coded(
+                        error_codes::BUSY,
+                        "connector.restarting",
+                        "Connector is restarting",
+                    )
+                    .into()));
                 }
                 Ok(Msg::Ws(..)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
@@ -539,13 +690,20 @@ fn serve(live: &mut Live, rx: &mpsc::Receiver<Msg>) -> Option<String> {
                     Ok(())
                 }
                 Err(trap) => {
-                    let _ = reply.send(Err(anyhow!("连接器崩溃: {trap:#}")));
+                    let cause = format!("{trap:#}");
+                    let _ = reply.send(Err(AppError::coded(
+                        error_codes::INTERNAL,
+                        "connector.crashed",
+                        format!("Connector crashed: {cause}"),
+                    )
+                    .param("cause", cause)
+                    .into()));
                     Err(trap)
                 }
             },
         };
         if let Err(trap) = r {
-            return Some(format!("连接器崩溃: {trap:#}"));
+            return Some(format!("Connector crashed: {trap:#}"));
         }
     }
 }
@@ -559,8 +717,20 @@ impl WasmInstance {
     /// Blocks until the instance answers: call from a blocking context (the engine uses spawn_blocking)
     fn ask(&self, c: Call) -> Result<Out> {
         let (tx, rx) = mpsc::channel();
-        self.tx.lock().unwrap().send(Msg::Call(c, tx)).map_err(|_| anyhow!("连接器已停止"))?;
-        rx.recv().map_err(|_| anyhow!("连接器已停止"))?
+        self.tx.lock().unwrap().send(Msg::Call(c, tx)).map_err(|_| {
+            AppError::coded(
+                error_codes::DISCONNECTED,
+                "connector.stopped",
+                "Connector is stopped",
+            )
+        })?;
+        rx.recv().map_err(|_| {
+            AppError::coded(
+                error_codes::DISCONNECTED,
+                "connector.stopped",
+                "Connector is stopped",
+            )
+        })?
     }
 }
 
@@ -572,21 +742,36 @@ impl ConnectorInstance for WasmInstance {
     fn reply(&self, thread: &str, reply_to: Option<&str>, key: &str, text: &str) -> Result<SendResult> {
         match self.ask(Call::Reply { thread: thread.into(), reply_to: reply_to.map(str::to_string), key: key.into(), text: text.into() })? {
             Out::Send(r) => Ok(r),
-            _ => bail!("连接器返回值不对"),
+            _ => Err(AppError::coded(
+                error_codes::INTERNAL,
+                "connector.invalidReturn",
+                "Connector returned an unexpected value",
+            )
+            .into()),
         }
     }
 
     fn notify(&self, text: &str, key: &str) -> Result<SendResult> {
         match self.ask(Call::Notify { text: text.into(), key: key.into() })? {
             Out::Send(r) => Ok(r),
-            _ => bail!("连接器返回值不对"),
+            _ => Err(AppError::coded(
+                error_codes::INTERNAL,
+                "connector.invalidReturn",
+                "Connector returned an unexpected value",
+            )
+            .into()),
         }
     }
 
     fn read_context(&self, thread: &str, cursor: Option<&str>) -> Result<ContextPage> {
         match self.ask(Call::ReadContext { thread: thread.into(), cursor: cursor.map(str::to_string) })? {
             Out::Page(p) => Ok(p),
-            _ => bail!("连接器返回值不对"),
+            _ => Err(AppError::coded(
+                error_codes::INTERNAL,
+                "connector.invalidReturn",
+                "Connector returned an unexpected value",
+            )
+            .into()),
         }
     }
 
@@ -600,7 +785,12 @@ impl ConnectorInstance for WasmInstance {
     fn call_tool(&self, name: &str, input: &Value) -> Result<String> {
         match self.ask(Call::CallTool { name: name.into(), input: input.to_string() })? {
             Out::Text(t) => Ok(t),
-            _ => bail!("连接器返回值不对"),
+            _ => Err(AppError::coded(
+                error_codes::INTERNAL,
+                "connector.invalidReturn",
+                "Connector returned an unexpected value",
+            )
+            .into()),
         }
     }
 }
@@ -620,9 +810,9 @@ pub fn net_allowed(perms: &Permissions, host: &str) -> bool {
 }
 
 fn url_host(url: &str, schemes: &[&str]) -> Result<String, String> {
-    let (scheme, rest) = url.split_once("://").ok_or("URL 不完整")?;
+    let (scheme, rest) = url.split_once("://").ok_or("Incomplete URL")?;
     if !schemes.contains(&scheme.to_ascii_lowercase().as_str()) {
-        return Err(format!("不支持的协议：{scheme}"));
+        return Err(format!("Unsupported protocol: {scheme}"));
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let authority = authority.rsplit('@').next().unwrap_or("");
@@ -632,7 +822,7 @@ fn url_host(url: &str, schemes: &[&str]) -> Result<String, String> {
         authority.split(':').next().unwrap_or("").to_string()
     };
     if host.is_empty() {
-        return Err("URL 里没有主机名".into());
+        return Err("URL has no hostname".into());
     }
     Ok(host)
 }
@@ -649,14 +839,14 @@ impl State {
     fn check_net(&self, url: &str, schemes: &[&str]) -> Result<(), String> {
         let host = url_host(url, schemes)?;
         if !net_allowed(&self.perms, &host) {
-            return Err(format!("连接器没有访问 {host} 的权限"));
+            return Err(format!("Connector does not have permission to access {host}"));
         }
         Ok(())
     }
 
     fn fetch(&mut self, request: &str) -> Result<String, String> {
-        let r: Value = serde_json::from_str(request).map_err(|e| format!("请求不是 JSON: {e}"))?;
-        let url = r["url"].as_str().ok_or("缺少 url")?.to_string();
+        let r: Value = serde_json::from_str(request).map_err(|e| format!("Request is not valid JSON: {e}"))?;
+        let url = r["url"].as_str().ok_or("Missing url")?.to_string();
         self.check_net(&url, &["http", "https"])?;
         let method = r["method"].as_str().unwrap_or("GET").to_ascii_uppercase();
         let mut b = ureq::http::Request::builder().method(method.as_str()).uri(&url);
@@ -673,12 +863,12 @@ impl State {
         } else {
             vec![]
         };
-        let req = b.body(body).map_err(|e| format!("请求不合法: {e}"))?;
-        let mut resp = self.http.run(req).map_err(|e| format!("请求失败: {e}"))?;
+        let req = b.body(body).map_err(|e| format!("Invalid request: {e}"))?;
+        let mut resp = self.http.run(req).map_err(|e| format!("Request failed: {e}"))?;
         let status = resp.status().as_u16();
         let headers: serde_json::Map<String, Value> =
             resp.headers().iter().map(|(k, v)| (k.as_str().to_string(), json!(v.to_str().unwrap_or("")))).collect();
-        let bytes = resp.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| format!("读取响应失败: {e}"))?;
+        let bytes = resp.body_mut().with_config().limit(16 << 20).read_to_vec().map_err(|e| format!("Failed to read response: {e}"))?;
         Ok(json!({"status": status, "headers": headers, "body": String::from_utf8_lossy(&bytes)}).to_string())
     }
 
@@ -686,7 +876,7 @@ impl State {
         self.check_net(url, &["ws", "wss"])?;
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
-        let mut req = url.into_client_request().map_err(|e| format!("URL 不合法: {e}"))?;
+        let mut req = url.into_client_request().map_err(|e| format!("Invalid URL: {e}"))?;
         if let Ok(Value::Object(h)) = serde_json::from_str::<Value>(headers) {
             for (k, v) in h {
                 if let (Ok(n), Ok(v)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v.as_str().unwrap_or(""))) {
@@ -743,7 +933,7 @@ impl State {
 
     fn exec(&mut self, cmd: &str, args: &[String], stdin: Option<&str>) -> Result<String, String> {
         if !self.perms.exec.iter().any(|c| c == cmd) {
-            return Err(format!("连接器没有执行 {cmd} 的权限"));
+            return Err(format!("Connector does not have permission to execute {cmd}"));
         }
         let mut c = std::process::Command::new(cmd);
         c.args(args)
@@ -756,7 +946,7 @@ impl State {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             c.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = c.spawn().map_err(|e| format!("无法运行 {cmd}: {e}"))?;
+        let mut child = c.spawn().map_err(|e| format!("Failed to run {cmd}: {e}"))?;
         if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
             let input = input.to_string();
             std::thread::spawn(move || {
@@ -781,7 +971,7 @@ impl State {
                 Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
                 Ok(None) => {
                     let _ = child.kill();
-                    return Err(format!("{cmd} 超过 {} 秒没有结束", EXEC_LIMIT.as_secs()));
+                    return Err(format!("{cmd} timed out after {} seconds", EXEC_LIMIT.as_secs()));
                 }
                 Err(e) => return Err(e.to_string()),
             }
@@ -791,7 +981,7 @@ impl State {
         if status.success() {
             Ok(out)
         } else {
-            Err(format!("{cmd} 退出码 {}: {}", status.code().unwrap_or(-1), err.trim()))
+            Err(format!("{cmd} exited with code {}: {}", status.code().unwrap_or(-1), err.trim()))
         }
     }
 }
@@ -846,8 +1036,8 @@ impl yi::connector::host::Host for State {
     }
 
     fn ws_send(&mut self, id: u32, data: Vec<u8>, binary: bool) -> Result<(), String> {
-        let w = self.ws.get(&id).ok_or("连接已关闭")?;
-        w.send(WsOut::Send(data, binary)).map_err(|_| "连接已关闭".to_string())
+        let w = self.ws.get(&id).ok_or("Connection closed")?;
+        w.send(WsOut::Send(data, binary)).map_err(|_| "Connection closed".to_string())
     }
 
     fn ws_close(&mut self, id: u32) {
@@ -1092,11 +1282,13 @@ mod tests {
 
         // A runaway call is cut off by the time limit, then the instance comes back
         let t = Instant::now();
-        let e = inst.call_tool("spin", &json!({})).unwrap_err().to_string();
-        assert!(e.contains("崩溃"), "{e}");
+        let e = inst.call_tool("spin", &json!({})).unwrap_err();
+        assert_eq!(yi_client::error_detail(&e).map(|d| d.key), Some("connector.crashed".into()));
+        let e = e.to_string();
+        assert!(e.contains("crashed"), "{e}");
         assert!(t.elapsed() < CALL_LIMIT + Duration::from_secs(5));
         wait("the restart", || inst.call_tool("echo", &json!({"text": "back"})).is_ok_and(|r| r == "back"));
-        assert!(host.health.lock().unwrap().iter().any(|(s, d)| s == "error" && d.contains("崩溃")));
+        assert!(host.health.lock().unwrap().iter().any(|(s, d)| s == "error" && d.contains("crashed")));
         inst.stop();
     }
 }

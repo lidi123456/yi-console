@@ -15,6 +15,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -83,6 +84,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
+import java.util.Locale
 import org.json.JSONObject
 
 // Self-update: the release job writes latest-android.json next to the APK (scripts/release-manifest.mjs).
@@ -502,7 +504,7 @@ class MainActivity : TauriActivity() {
     val trimmed = url.trim()
     if (!isAllowedBrowserUrl(trimmed)) return
     val uri = Uri.parse(trimmed)
-    val title = if (en) "Open with another browser" else "用其他浏览器打开"
+    val title = localizedContext(this, en).getString(R.string.yi_open_other_browser)
     runOnUiThread {
       val view = Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE)
       val chooser = Intent.createChooser(view, title).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -557,7 +559,32 @@ class MainActivity : TauriActivity() {
     runOnUiThread { webView?.evaluateJavascript(js, null) }
   }
 
-  private fun emitError(message: String) = emitUpdate(JSONObject().put("type", "error").put("message", message))
+  private class UpdateError(
+    val key: String,
+    val params: Map<String, Any?> = emptyMap(),
+    message: String,
+  ) : RuntimeException(message)
+
+  private fun errorDetailJson(key: String, params: Map<String, Any?> = emptyMap()): JSONObject {
+    val d = JSONObject().put("key", key)
+    if (params.isNotEmpty()) {
+      val p = JSONObject()
+      for ((k, v) in params) p.put(k, v)
+      d.put("params", p)
+    }
+    return d
+  }
+
+  private fun emitError(
+    key: String,
+    message: String,
+    params: Map<String, Any?> = emptyMap(),
+  ) = emitUpdate(
+    JSONObject()
+      .put("type", "error")
+      .put("message", message)
+      .put("errorDetail", errorDetailJson(key, params))
+  )
 
   private fun open(url: String): HttpURLConnection {
     val conn = URL(url).openConnection() as HttpURLConnection
@@ -568,7 +595,10 @@ class MainActivity : TauriActivity() {
     val code = conn.responseCode
     if (code != 200) {
       conn.disconnect()
-      throw RuntimeException(if (code == 404) "没有找到发布的版本" else "HTTP $code")
+      if (code == 404) {
+        throw UpdateError("updater.releaseNotFound", emptyMap(), "No published release found")
+      }
+      throw RuntimeException("HTTP $code")
     }
     return conn
   }
@@ -581,7 +611,9 @@ class MainActivity : TauriActivity() {
       conn.disconnect()
       val j = JSONObject(text)
       val url = j.getString("url")
-      if (!url.startsWith(UPDATE_URL_PREFIX)) throw RuntimeException("更新地址不对: $url")
+      if (!url.startsWith(UPDATE_URL_PREFIX)) {
+        throw UpdateError("updater.invalidUrl", mapOf("url" to url), "Invalid update URL: $url")
+      }
       val code = j.getLong("versionCode")
       updateUrl = url
       updateSha256 = j.getString("sha256").lowercase()
@@ -597,15 +629,23 @@ class MainActivity : TauriActivity() {
           .put("size", j.optLong("size"))
       )
     } catch (e: Exception) {
-      emitUpdate(JSONObject().put("type", "check").put("ok", false).put("current", current).put("message", e.message ?: e.toString()))
+      val ev = JSONObject()
+        .put("type", "check")
+        .put("ok", false)
+        .put("current", current)
+        .put("message", e.message ?: e.toString())
+      if (e is UpdateError) {
+        ev.put("errorDetail", errorDetailJson(e.key, e.params))
+      }
+      emitUpdate(ev)
     }
   }
 
   private fun downloadUpdate() {
     val url = updateUrl
     val sha = updateSha256
-    if (url == null || sha == null) return emitError("请先检查更新")
-    if (updateVersionCode <= currentVersion().second) return emitError("已经是最新版本")
+    if (url == null || sha == null) return emitError("updater.checkFirst", "Check for updates first")
+    if (updateVersionCode <= currentVersion().second) return emitError("updater.alreadyLatest", "Already on the latest version")
     // cache/update is covered by <cache-path> in the FileProvider paths Tauri generates (res/xml/file_paths.xml)
     val dir = File(cacheDir, "update").apply { mkdirs() }
     val file = File(dir, "yi-console.apk")
@@ -635,13 +675,14 @@ class MainActivity : TauriActivity() {
       val hex = digest.digest().joinToString("") { "%02x".format(it) }
       if (hex != sha) {
         file.delete()
-        return emitError("下载的安装包校验失败，请重试")
+        return emitError("updater.checksumMismatch", "Downloaded installer checksum verification failed; please retry")
       }
       emitUpdate(JSONObject().put("type", "downloaded"))
       runOnUiThread { installApk(file) }
     } catch (e: Exception) {
       file.delete()
-      emitError("下载失败: ${e.message ?: e}")
+      val cause: Any = if (e is UpdateError) errorDetailJson(e.key, e.params) else (e.message ?: e.toString())
+      emitError("updater.downloadFailed", "Download failed: ${e.message ?: e}", mapOf("cause" to cause))
     }
   }
 
@@ -666,9 +707,15 @@ class MainActivity : TauriActivity() {
       startActivity(intent)
       emitUpdate(JSONObject().put("type", "installing"))
     } catch (e: Exception) {
-      emitError("无法打开安装程序: ${e.message ?: e}")
+      emitError("updater.openInstallerFailed", "Unable to open installer: ${e.message ?: e}", mapOf("cause" to (e.message ?: e.toString())))
     }
   }
+}
+
+private fun localizedContext(ctx: Context, en: Boolean): Context {
+  val cfg = Configuration(ctx.resources.configuration)
+  cfg.setLocale(if (en) Locale.ENGLISH else Locale.SIMPLIFIED_CHINESE)
+  return ctx.createConfigurationContext(cfg)
 }
 
 // ---------- Native In-App WebView Browser ----------
@@ -686,29 +733,30 @@ private class BrowserPalette(dark: Boolean) {
   val ripple = if (dark) 0x22FFFFFF else 0x18000000
 }
 
-private class BrowserStrings(val en: Boolean) {
-  val loading = if (en) "Loading…" else "加载中…"
-  val close = if (en) "Close" else "关闭"
-  val more = if (en) "More" else "更多"
-  val back = if (en) "Back" else "后退"
-  val forward = if (en) "Forward" else "前进"
-  val reload = if (en) "Reload page" else "刷新页面"
-  val stop = if (en) "Stop loading" else "停止加载"
-  val copyLink = if (en) "Copy link" else "复制链接"
-  val linkCopied = if (en) "Link copied" else "已复制链接"
-  val shareLink = if (en) "Share link" else "分享链接"
-  val openExternal = if (en) "Open in external browser" else "用外部浏览器打开"
-  val desktopSite = if (en) "Desktop site" else "桌面版网页"
-  val errorTitle = if (en) "Cannot open this page" else "无法打开此网页"
-  val errorBadge = if (en) "Failed to load" else "无法加载页面"
-  val retry = if (en) "Retry" else "重试"
-  val downloadTitle = if (en) "Download file" else "下载文件"
-  val downloadOpen = if (en) "Open in browser" else "用外部浏览器打开"
-  val cancel = if (en) "Cancel" else "取消"
-  val blockedScheme = if (en) "Blocked non-web navigation" else "已阻止非网页跳转"
-  val sslError = if (en) "SSL certificate verification failed" else "SSL 证书校验失败"
-  val renderGone = if (en) "The page process exited unexpectedly" else "网页进程意外退出"
-  fun downloadBody(name: String): String = if (en) "Open in an external browser to download \"$name\"?" else "是否使用外部浏览器打开并下载“$name”？"
+private class BrowserStrings(ctx: Context, val en: Boolean) {
+  private val lctx = localizedContext(ctx, en)
+  val loading = lctx.getString(R.string.yi_browser_loading)
+  val close = lctx.getString(R.string.yi_browser_close)
+  val more = lctx.getString(R.string.yi_browser_more)
+  val back = lctx.getString(R.string.yi_browser_back)
+  val forward = lctx.getString(R.string.yi_browser_forward)
+  val reload = lctx.getString(R.string.yi_browser_reload)
+  val stop = lctx.getString(R.string.yi_browser_stop)
+  val copyLink = lctx.getString(R.string.yi_browser_copy_link)
+  val linkCopied = lctx.getString(R.string.yi_browser_link_copied)
+  val shareLink = lctx.getString(R.string.yi_browser_share_link)
+  val openExternal = lctx.getString(R.string.yi_browser_open_external)
+  val desktopSite = lctx.getString(R.string.yi_browser_desktop_site)
+  val errorTitle = lctx.getString(R.string.yi_browser_error_title)
+  val errorBadge = lctx.getString(R.string.yi_browser_error_badge)
+  val retry = lctx.getString(R.string.yi_browser_retry)
+  val downloadTitle = lctx.getString(R.string.yi_browser_download_title)
+  val downloadOpen = lctx.getString(R.string.yi_browser_download_open)
+  val cancel = lctx.getString(R.string.yi_browser_cancel)
+  val blockedScheme = lctx.getString(R.string.yi_browser_blocked_scheme)
+  val sslError = lctx.getString(R.string.yi_browser_ssl_error)
+  val renderGone = lctx.getString(R.string.yi_browser_render_gone)
+  fun downloadBody(name: String): String = lctx.getString(R.string.yi_browser_download_body, name)
 }
 
 private enum class BrowserIcon {
@@ -895,7 +943,7 @@ private class InAppBrowserDialog(
 ) : ComponentDialog(activity, android.R.style.Theme_NoTitleBar) {
 
   private val palette = BrowserPalette(dark)
-  private val str = BrowserStrings(en)
+  private val str = BrowserStrings(activity, en)
   private val density = activity.resources.displayMetrics.density
 
   private var currentUrl = initialUrl

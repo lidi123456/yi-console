@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, Read, Write};
 use std::path::Path;
-use yi_proto::{DaemonSettings, McpServerConfig, McpTransport, ToolKind};
+use yi_proto::{error_codes, AppError, DaemonSettings, McpServerConfig, McpTransport, ToolKind};
 
 pub const MAX_PROXY_LINE_BYTES: usize = 1024 * 1024;
 
@@ -20,6 +20,7 @@ const MASK: &str = "********";
 /// Shared by config validation (`mcp::validate`, `clientmcp::validate`) and ACP permission matching.
 pub struct BuiltinServer {
     pub name: &'static str,
+    pub reserved_key: &'static str,
     pub reserved_err: &'static str,
     pub is_known_tool: fn(&str) -> bool,
 }
@@ -40,32 +41,38 @@ fn is_review_tool(t: &str) -> bool {
 pub const BUILTIN_SERVERS: &[BuiltinServer] = &[
     BuiltinServer {
         name: CONSOLE_SERVER,
-        reserved_err: "MCP 名称 yi_console 为内置系统控制面保留",
+        reserved_key: "mcp.reservedConsole",
+        reserved_err: "MCP name yi_console is reserved for the built-in system control plane",
         is_known_tool: crate::console_mcp::is_known_tool,
     },
     BuiltinServer {
         name: BROWSER_SERVER,
-        reserved_err: "MCP 名称 yi_browser 为内置浏览器保留",
+        reserved_key: "mcp.reservedBrowser",
+        reserved_err: "MCP name yi_browser is reserved for the built-in browser",
         is_known_tool: is_browser_tool,
     },
     BuiltinServer {
         name: DESKTOP_SERVER,
-        reserved_err: "MCP 名称 yi_computer_use 为内置操作电脑保留",
+        reserved_key: "mcp.reservedDesktop",
+        reserved_err: "MCP name yi_computer_use is reserved for built-in Computer Use",
         is_known_tool: is_desktop_guide_tool,
     },
     BuiltinServer {
         name: MEMORY_SERVER,
-        reserved_err: "MCP 名称 yi_memory 为内置长期记忆保留",
+        reserved_key: "mcp.reservedMemory",
+        reserved_err: "MCP name yi_memory is reserved for built-in long-term memory",
         is_known_tool: is_memory_tool,
     },
     BuiltinServer {
         name: SESSION_SERVER,
-        reserved_err: "MCP 名称 yi_session 为内置会话读取保留",
+        reserved_key: "mcp.reservedSession",
+        reserved_err: "MCP name yi_session is reserved for built-in session reader",
         is_known_tool: crate::session_mcp::is_known_tool,
     },
     BuiltinServer {
         name: REVIEW_SERVER,
-        reserved_err: "MCP 名称 yi_review 为内置代码审阅保留",
+        reserved_key: "mcp.reservedReview",
+        reserved_err: "MCP name yi_review is reserved for built-in code review",
         is_known_tool: is_review_tool,
     },
 ];
@@ -75,6 +82,10 @@ pub fn reserved_server_error(name: &str) -> Option<&'static str> {
         .iter()
         .find(|s| s.name == name)
         .map(|s| s.reserved_err)
+}
+
+fn reserved_server(name: &str) -> Option<&'static BuiltinServer> {
+    BUILTIN_SERVERS.iter().find(|s| s.name == name)
 }
 
 pub fn is_builtin_server(name: &str) -> bool {
@@ -104,27 +115,60 @@ pub fn validate(settings: &DaemonSettings) -> Result<()> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
-            bail!("MCP 名称只能包含字母、数字、下划线和短横线，长度为 1–64");
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "mcp.invalidName",
+                "MCP name may only contain letters, digits, underscores, and hyphens (length 1-64)",
+            ));
         }
-        if let Some(err) = reserved_server_error(&server.name) {
-            bail!("{err}");
+        if let Some(srv) = reserved_server(&server.name) {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                srv.reserved_key,
+                srv.reserved_err,
+            ));
         }
         if !names.insert(&server.name) {
-            bail!("MCP 名称重复：{}", server.name);
+            bail!(
+                AppError::coded(
+                    error_codes::ALREADY_EXISTS,
+                    "mcp.duplicateName",
+                    format!("Duplicate MCP name: {}", server.name),
+                )
+                .param("name", server.name.clone())
+            );
         }
         if server.tools.iter().any(|&tool| !supported(tool)) {
-            bail!("MCP 只能分配给 AI 工具");
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "mcp.aiToolsOnly",
+                "MCP servers can only be assigned to AI tools",
+            ));
         }
         match server.transport {
             McpTransport::Stdio if server.command.trim().is_empty() => {
-                bail!("MCP stdio 服务缺少启动命令：{}", server.name)
+                bail!(
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "mcp.missingCommand",
+                        format!("MCP stdio server is missing a command: {}", server.name),
+                    )
+                    .param("name", server.name.clone())
+                )
             }
             McpTransport::Http
                 if !(server.url.starts_with("https://") || server.url.starts_with("http://")) =>
             {
                 bail!(
-                    "MCP HTTP 地址必须以 http:// 或 https:// 开头：{}",
-                    server.name
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "mcp.invalidHttpUrl",
+                        format!(
+                            "MCP HTTP URL must start with http:// or https://: {}",
+                            server.name
+                        ),
+                    )
+                    .param("name", server.name.clone())
                 )
             }
             _ => {}
@@ -133,17 +177,38 @@ pub fn validate(settings: &DaemonSettings) -> Result<()> {
             || server.args.iter().any(|v| v.contains('\0'))
             || server.url.contains('\0')
         {
-            bail!("MCP 配置包含无效字符：{}", server.name);
+            bail!(
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "mcp.invalidConfigChars",
+                    format!("MCP configuration contains invalid characters: {}", server.name),
+                )
+                .param("name", server.name.clone())
+            );
         }
         for (key, value) in server.env.iter().chain(server.headers.iter()) {
             if key.trim().is_empty() || key.contains(['\0', '\r', '\n']) || value.contains('\0') {
-                bail!("MCP 环境变量或请求头无效：{}", server.name);
+                bail!(
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "mcp.invalidEnvOrHeader",
+                        format!("Invalid MCP environment variable or header: {}", server.name),
+                    )
+                    .param("name", server.name.clone())
+                );
             }
         }
         if server.env.keys().any(|key| key.contains('='))
             || server.headers.values().any(|v| v.contains(['\r', '\n']))
         {
-            bail!("MCP 环境变量或请求头无效：{}", server.name);
+            bail!(
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "mcp.invalidEnvOrHeader",
+                    format!("Invalid MCP environment variable or header: {}", server.name),
+                )
+                .param("name", server.name.clone())
+            );
         }
     }
     Ok(())
@@ -168,7 +233,15 @@ pub fn keep_secrets(settings: &mut DaemonSettings, old: &DaemonSettings) -> Resu
             for (key, value) in values {
                 if value == MASK {
                     *value = previous.and_then(|p| p.get(key)).cloned().ok_or_else(|| {
-                        anyhow::anyhow!("MCP 密钥占位符没有原值，请重新填写：{}", server.name)
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "mcp.secretMissingOriginal",
+                            format!(
+                                "MCP secret placeholder has no saved original value; please re-enter it: {}",
+                                server.name
+                            ),
+                        )
+                        .param("name", server.name.clone())
                     })?;
                 }
             }
@@ -303,9 +376,21 @@ pub fn run_stdio_proxy(args: &[String], cfg: StdioProxyConfig<'_>) -> Result<()>
             .and_then(|i| args.get(i + 1))
             .cloned()
     };
-    let sid = arg("--session").ok_or_else(|| anyhow!("缺少会话标识"))?;
+    let sid = arg("--session").ok_or_else(|| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "mcp.missingSessionId",
+            "Missing session ID",
+        )
+    })?;
     let server = if cfg.require_server {
-        Some(arg("--server").ok_or_else(|| anyhow!("缺少 MCP 名称"))?)
+        Some(arg("--server").ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "mcp.missingServerName",
+                "Missing MCP server name",
+            )
+        })?)
     } else {
         None
     };
@@ -344,7 +429,11 @@ where
         }
         let trimmed_len = line.trim_end_matches(['\r', '\n']).len();
         if trimmed_len > MAX_PROXY_LINE_BYTES {
-            bail!("MCP 请求过大");
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "mcp.requestTooLarge",
+                "MCP request is too large",
+            ));
         }
         let Ok(packet) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -566,6 +655,6 @@ mod tests {
         let mut huge_out = Vec::new();
         let err = run_stdio_proxy_io(std::io::Cursor::new(huge.as_bytes()), &mut huge_out, |_| Ok(json!({})))
             .unwrap_err();
-        assert!(err.to_string().contains("MCP 请求过大"));
+        assert!(err.to_string().contains("MCP request is too large"));
     }
 }

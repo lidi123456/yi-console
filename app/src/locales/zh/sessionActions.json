@@ -82,5 +82,8 @@
   "deleteBrowserWithContainer": "将同时清除容器「{{name}}」保存的 Cookie 与缓存数据。",
   "deleteBrowserKeepContainer": "只移除此会话记录，容器「{{name}}」的 Cookie 与登录态会保留供后续复用。",
   "manageBrowserContainers": "管理浏览器容器…",
-  "deleteSessionAndContainer": "删除会话并清除容器数据…"
+  "deleteSessionAndContainer": "删除会话并清除容器数据…",
+  "clearToolGeneric": "工具",
+  "clearConversationMessage": "聊天记录会被删除且无法恢复，token 和费用清零，下次发消息时 {{tool}} 会从头开始，不记得之前的内容。",
+  "clearConversationMessageBusy": "聊天记录会被删除且无法恢复，token 和费用清零，下次发消息时 {{tool}} 会从头开始，不记得之前的内容。\nAI 正在回复，这一轮会被中断。"
 }

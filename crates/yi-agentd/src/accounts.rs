@@ -8,7 +8,7 @@
 //!   capture and atomically swap host credential files + OS keyring snapshots with rollback.
 
 use crate::keyring::{self, KeyringEntry};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,9 +16,32 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use yi_proto::{
-    AccountAuthKind, AccountIdentity, AccountIsolation, AccountProfileView, AccountState,
-    ActualAuth, ApiKeyConfig, ToolAccountsSummary, ToolKind, ToolNativeStatus,
+    error_codes, AccountAuthKind, AccountIdentity, AccountIsolation, AccountProfileView,
+    AccountState, ActualAuth, ApiKeyConfig, AppError, ErrorDetail, ToolAccountsSummary, ToolKind,
+    ToolNativeStatus,
 };
+
+fn err_account_not_found(id: &str) -> AppError {
+    AppError::coded(
+        error_codes::NOT_FOUND,
+        "account.notFound",
+        format!("Account {id} not found"),
+    )
+    .param("id", id)
+}
+
+fn err_tool_unsupported() -> AppError {
+    AppError::unsupported(
+        "account.toolUnsupported",
+        "This tool does not support account management",
+    )
+}
+
+fn err_detail(e: &anyhow::Error) -> Option<ErrorDetail> {
+    e.chain()
+        .find_map(|c| c.downcast_ref::<AppError>())
+        .and_then(|a| a.detail.clone())
+}
 
 const REDACTED: &str = "********";
 const FILE_VERSION: u32 = 1;
@@ -354,7 +377,7 @@ pub struct AccountManager {
     base_dir: PathBuf,
     home_dir: PathBuf,
     data: Mutex<AccountsFile>,
-    runtime: Mutex<HashMap<(ToolKind, String), (AccountState, Option<String>)>>,
+    runtime: Mutex<HashMap<(ToolKind, String), (AccountState, Option<String>, Option<ErrorDetail>)>>,
     host_lock: Mutex<()>,
     /// Per tool, bumped before and after every write of the host's live credentials: a reader that saw the same
     /// value before and after knows they weren't replaced meanwhile
@@ -418,20 +441,47 @@ impl AccountManager {
         let mut g = self.data.lock().unwrap();
         let td = g.tools.entry(ToolKind::Codex.as_str().to_string()).or_default();
         let labels: Vec<String> = td.accounts.iter().filter(|a| a.id != account_id).map(|a| a.label.clone()).collect();
-        let acc = td.accounts.iter_mut().find(|a| a.id == account_id).ok_or_else(|| anyhow!("账号 {account_id} 不存在"))?;
+        let acc = td
+            .accounts
+            .iter_mut()
+            .find(|a| a.id == account_id)
+            .ok_or_else(|| err_account_not_found(account_id))?;
         match to {
             AccountAuthKind::ApiKey => {
                 if acc.auth_kind == AccountAuthKind::ApiKey {
-                    bail!("这个账号已经是 API Key 账号");
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.alreadyApiKey",
+                        "This account is already an API key account",
+                    ));
                 }
                 let Some(actual) = self.codex_actual(&home, None) else {
-                    bail!("这个账号的 config.toml 没有选择自定义 provider，它使用的就是 ChatGPT 授权");
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.codexNoCustomProvider",
+                        "This account's config.toml does not select a custom provider; it already uses ChatGPT authentication",
+                    ));
                 };
                 let Some(env_key) = actual.env_key.clone() else {
-                    bail!("provider {} 没有配置 env_key，无法转为 API Key 账号", actual.provider);
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.codexProviderMissingEnvKey",
+                        format!(
+                            "Provider {} has no env_key configured and cannot be converted to an API key account",
+                            actual.provider
+                        ),
+                    )
+                    .param("provider", actual.provider.as_str()));
                 };
                 let Some(key) = self.host_env(&env_key) else {
-                    bail!("环境变量 {env_key} 未设置，无法转为 API Key 账号");
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.codexEnvKeyNotSetConvert",
+                        format!(
+                            "Environment variable {env_key} is not set; cannot convert to an API key account"
+                        ),
+                    )
+                    .param("envKey", env_key.as_str()));
                 };
                 let auth = home.join("auth.json");
                 if auth.is_file() && !backup.exists() {
@@ -456,7 +506,13 @@ impl AccountManager {
             }
             AccountAuthKind::Oauth => {
                 if acc.auth_kind == AccountAuthKind::ApiKey {
-                    let raw = std::fs::read(&backup).map_err(|_| anyhow!("这个 API Key 账号没有保存过 ChatGPT 授权，请用「重新登录」或抓取当前登录"))?;
+                    let raw = std::fs::read(&backup).map_err(|_| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "account.codexNoSavedChatgptAuth",
+                            "This API key account has no saved ChatGPT login; use Re-login or capture the current login instead",
+                        )
+                    })?;
                     let auth = home.join("auth.json");
                     std::fs::write(&auth, &raw)?;
                     crate::util::restrict_file(&auth);
@@ -465,7 +521,11 @@ impl AccountManager {
                     acc.auth_kind = AccountAuthKind::Oauth;
                     acc.api_config = None;
                 } else if self.codex_actual(&home, None).is_none() {
-                    bail!("这个账号已经在使用 ChatGPT 授权");
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.alreadyChatgptAuth",
+                        "This account is already using ChatGPT authentication",
+                    ));
                 }
                 let cfg_path = home.join("config.toml");
                 let raw = std::fs::read_to_string(&cfg_path).unwrap_or_default();
@@ -654,10 +714,16 @@ impl AccountManager {
     pub fn ensure_cursor_oauth_host_clean(&self, account_id: &str) -> Result<()> {
         let _guard = self.host_lock.lock().unwrap();
         let Some(clean) = self.load_snapshot(ToolKind::Cursor, account_id) else {
-            bail!("当前 Cursor 授权账号缺少登录快照，请在账号管理中点击「重新登录」完成网页授权");
+            bail!(AppError::unauthorized(
+                "account.cursorMissingSnapshot",
+                "This Cursor OAuth account is missing its login snapshot; click Re-login in Account Manager to authorize via browser",
+            ));
         };
         if clean.is_empty() || cursor_snapshot_is_api_key(&clean) {
-            bail!("当前 Cursor 授权账号保存的凭据实际为 API Key 而非网页授权登录，请在账号管理中点击「重新登录」完成授权");
+            bail!(AppError::unauthorized(
+                "account.cursorCredentialsAreApiKey",
+                "Saved credentials for this Cursor OAuth account are an API key instead of a web OAuth login; click Re-login in Account Manager to authorize",
+            ));
         }
         let Ok(cur) = self.take_host_snapshot_unlocked(ToolKind::Cursor) else {
             return Ok(());
@@ -767,7 +833,7 @@ impl AccountManager {
     pub fn reveal_api_config(&self, tool: ToolKind, account_id: &str) -> Result<ApiKeyConfig> {
         let acc = self
             .get_stored(tool, account_id)
-            .ok_or_else(|| anyhow!("账号 {account_id} 不存在"))?;
+            .ok_or_else(|| err_account_not_found(account_id))?;
         Ok(acc.api_config.unwrap_or_default())
     }
 
@@ -786,29 +852,44 @@ impl AccountManager {
         state: AccountState,
         detail: Option<String>,
     ) {
+        self.set_runtime_state_i18n(tool, account_id, state, detail, None);
+    }
+
+    pub fn set_runtime_state_i18n(
+        &self,
+        tool: ToolKind,
+        account_id: &str,
+        state: AccountState,
+        detail: Option<String>,
+        detail_i18n: Option<ErrorDetail>,
+    ) {
         self.runtime
             .lock()
             .unwrap()
-            .insert((tool, account_id.to_string()), (state, detail));
+            .insert((tool, account_id.to_string()), (state, detail, detail_i18n));
     }
 
     pub fn clear_limited_state(&self, tool: ToolKind, account_id: &str) -> bool {
         let mut g = self.runtime.lock().unwrap();
-        if matches!(g.get(&(tool, account_id.to_string())), Some((AccountState::Limited, _))) {
-            g.insert((tool, account_id.to_string()), (AccountState::Ready, None));
+        if matches!(g.get(&(tool, account_id.to_string())), Some((AccountState::Limited, _, _))) {
+            g.insert((tool, account_id.to_string()), (AccountState::Ready, None, None));
             true
         } else {
             false
         }
     }
 
-    fn runtime_state(&self, tool: ToolKind, account_id: &str) -> (AccountState, Option<String>) {
+    fn runtime_state(
+        &self,
+        tool: ToolKind,
+        account_id: &str,
+    ) -> (AccountState, Option<String>, Option<ErrorDetail>) {
         self.runtime
             .lock()
             .unwrap()
             .get(&(tool, account_id.to_string()))
             .cloned()
-            .unwrap_or((AccountState::Ready, None))
+            .unwrap_or((AccountState::Ready, None, None))
     }
 
     fn to_view(
@@ -818,7 +899,7 @@ impl AccountManager {
         in_use_sessions: usize,
         quota: Option<serde_json::Value>,
     ) -> AccountProfileView {
-        let (mut state, mut state_detail) = self.runtime_state(acc.tool, &acc.id);
+        let (mut state, mut state_detail, mut state_i18n) = self.runtime_state(acc.tool, &acc.id);
         if acc.tool == ToolKind::Cursor
             && acc.auth_kind == AccountAuthKind::Oauth
             && state == AccountState::Ready
@@ -826,8 +907,9 @@ impl AccountManager {
         {
             state = AccountState::NeedsLogin;
             state_detail = Some(
-                "已保存凭据实际为 CURSOR_API_KEY 而非网页授权登录，请点击「重新登录」完成授权".into(),
+                "Saved credentials are a CURSOR_API_KEY instead of a web OAuth login; click Re-login to authorize".into(),
             );
+            state_i18n = Some(ErrorDetail::new("account.cursorSavedApiKeyInsteadOfOauth"));
         }
         AccountProfileView {
             id: acc.id.clone(),
@@ -843,6 +925,7 @@ impl AccountManager {
             api_config: acc.api_config.as_ref().map(redact_api_config),
             state,
             state_detail,
+            state_i18n,
             quota,
             updated_at: acc.updated_at,
             actual: (acc.tool == ToolKind::Codex)
@@ -1283,7 +1366,7 @@ impl AccountManager {
         cursor_env_key: Option<&str>,
     ) -> Result<AccountProfileView> {
         if !tool.supports_accounts() {
-            bail!("该工具不支持账号管理");
+            bail!(err_tool_unsupported());
         }
         let _guard = self.host_lock.lock().unwrap();
         let id = Self::new_account_id();
@@ -1301,10 +1384,23 @@ impl AccountManager {
                 };
                 if want_key {
                     let Some((p, env_key)) = provider.and_then(|p| p.env_key.clone().map(|k| (p, k))) else {
-                        bail!("~/.codex/config.toml 没有选择带 env_key 的自定义 provider，无法按 API Key 抓取");
+                        bail!(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "account.codexCaptureNoProviderEnvKey",
+                            "~/.codex/config.toml does not select a custom provider with env_key; cannot capture as an API key account",
+                        ));
                     };
                     let Some(key) = self.host_env(&env_key) else {
-                        bail!("环境变量 {env_key} 未设置，无法抓取 provider {} 的 API Key", p.id);
+                        bail!(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "account.codexEnvKeyNotSetCapture",
+                            format!(
+                                "Environment variable {env_key} is not set; cannot capture the API key for provider {}",
+                                p.id
+                            ),
+                        )
+                        .param("envKey", env_key.as_str())
+                        .param("provider", p.id.as_str()));
                     };
                     let dst = self.profile_home(ToolKind::Codex, &id);
                     std::fs::create_dir_all(&dst)?;
@@ -1330,7 +1426,10 @@ impl AccountManager {
                         }
                     }
                     let Some(bytes) = auth_bytes else {
-                        bail!("当前系统 Codex 未登录或未找到凭据，请先在系统登录或使用应用内登录");
+                        bail!(AppError::unauthorized(
+                            "account.codexNotLoggedIn",
+                            "Codex is not signed in or no credentials were found on this host; sign in locally or use in-app login",
+                        ));
                     };
                     let dst = self.profile_home(ToolKind::Codex, &id);
                     std::fs::create_dir_all(&dst)?;
@@ -1361,7 +1460,10 @@ impl AccountManager {
                     }
                 }
                 let Some(bytes) = cred_bytes else {
-                    bail!("当前系统 Claude 未登录或未找到凭据");
+                    bail!(AppError::unauthorized(
+                        "account.claudeNotLoggedIn",
+                        "Claude is not signed in or no credentials were found on this host",
+                    ));
                 };
                 let dst = self.profile_home(ToolKind::Claude, &id);
                 std::fs::create_dir_all(&dst)?;
@@ -1382,7 +1484,10 @@ impl AccountManager {
             ToolKind::Qoder => {
                 let src = self.home_dir.join(".qoder").join(".auth");
                 if !src.join("user").is_file() {
-                    bail!("当前系统 Qoder 未登录（没有找到 ~/.qoder/.auth/user），请先运行 qodercli login 或使用应用内登录");
+                    bail!(AppError::unauthorized(
+                        "account.qoderNotLoggedIn",
+                        "Qoder is not signed in (~/.qoder/.auth/user not found); run qodercli login or use in-app login",
+                    ));
                 }
                 copy_qoder_login(&src, &self.profile_home(ToolKind::Qoder, &id).join(".auth"))?;
                 (AccountAuthKind::Oauth, AccountIdentity::default(), None, None, false)
@@ -1398,14 +1503,20 @@ impl AccountManager {
                 match source {
                     Some("oauth") => {
                         if snap.is_empty() || is_polluted {
-                            bail!("当前系统未检测到网页授权登录凭据（本地保存的是 CURSOR_API_KEY 凭据），请点击「OAuth / CLI 登录」完成授权登录");
+                            bail!(AppError::unauthorized(
+                                "account.cursorNoWebOauthFound",
+                                "No Cursor web OAuth credentials found on this host (local credentials are CURSOR_API_KEY); click OAuth / CLI Login to authorize",
+                            ));
                         }
                         let ident = self.parse_host_identity(ToolKind::Cursor, &snap);
                         (AccountAuthKind::Oauth, ident, None, Some(snap), true)
                     }
                     Some("apiKey") => {
                         let Some(key) = env_key.or_else(|| file_api_key.clone()) else {
-                            bail!("当前系统未检测到 CURSOR_API_KEY 环境变量或 API Key 凭据");
+                            bail!(AppError::unauthorized(
+                                "account.cursorNoApiKeyFound",
+                                "No CURSOR_API_KEY environment variable or API key credentials found on this host",
+                            ));
                         };
                         let ident = if file_api_key.as_deref() == Some(key.as_str()) {
                             self.parse_host_identity(ToolKind::Cursor, &snap)
@@ -1431,9 +1542,16 @@ impl AccountManager {
                             };
                             (AccountAuthKind::ApiKey, ident, Some(api_cfg), None, false)
                         } else if snap.is_empty() {
-                            bail!("当前系统 cursor 未检测到已保存的 OAuth 登录凭据");
+                            bail!(AppError::unauthorized(
+                                "account.noSavedOauthCredentials",
+                                "No saved OAuth login credentials found for cursor on this host",
+                            )
+                            .param("tool", tool.as_str()));
                         } else if is_polluted {
-                            bail!("当前系统未检测到网页授权登录凭据（本地保存的是 CURSOR_API_KEY 凭据），请点击「OAuth / CLI 登录」完成授权登录");
+                            bail!(AppError::unauthorized(
+                                "account.cursorNoWebOauthFound",
+                                "No Cursor web OAuth credentials found on this host (local credentials are CURSOR_API_KEY); click OAuth / CLI Login to authorize",
+                            ));
                         } else {
                             let ident = self.parse_host_identity(ToolKind::Cursor, &snap);
                             (AccountAuthKind::Oauth, ident, None, Some(snap), true)
@@ -1444,7 +1562,11 @@ impl AccountManager {
             _ => {
                 let snap = self.take_host_snapshot_unlocked(tool)?;
                 if snap.is_empty() {
-                    bail!("当前系统 {} 未检测到已保存的 OAuth 登录凭据", tool.as_str());
+                    bail!(AppError::unauthorized(
+                        "account.noSavedOauthCredentials",
+                        format!("No saved OAuth login credentials found for {} on this host", tool.as_str()),
+                    )
+                    .param("tool", tool.as_str()));
                 }
                 self.learn_kiro_email(tool, &snap, None);
                 let ident = self.parse_host_identity(tool, &snap);
@@ -1595,7 +1717,7 @@ impl AccountManager {
     /// Create or update an API Key profile (or update metadata/failover policy on an existing account).
     pub fn save(&self, req: SaveAccountRequest) -> Result<AccountProfileView> {
         if !req.tool.supports_accounts() {
-            bail!("该工具不支持账号管理");
+            bail!(err_tool_unsupported());
         }
         let now = crate::util::now_ms();
         let mut g = self.data.lock().unwrap();
@@ -1606,7 +1728,7 @@ impl AccountManager {
                 .accounts
                 .iter_mut()
                 .find(|a| a.id == existing_id)
-                .ok_or_else(|| anyhow!("账号 {existing_id} 不存在"))?;
+                .ok_or_else(|| err_account_not_found(&existing_id))?;
             if let Some(lbl) = req.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 existing.label = lbl.to_string();
             }
@@ -1643,14 +1765,26 @@ impl AccountManager {
         } else {
             let auth_kind = req.auth_kind.unwrap_or(AccountAuthKind::ApiKey);
             if auth_kind != AccountAuthKind::ApiKey {
-                bail!("新增 OAuth 账号请使用抓取当前登录或应用内登录");
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "account.oauthAddRequiresLoginOrCapture",
+                    "To add an OAuth account, capture the current login or use in-app login",
+                ));
             }
-            let api_cfg = req
-                .api_config
-                .ok_or_else(|| anyhow!("缺少 API Key 配置"))?;
+            let api_cfg = req.api_config.ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "account.missingApiConfig",
+                    "Missing API key configuration",
+                )
+            })?;
             let merged = merge_api_config(&api_cfg, None);
             if merged.api_key.is_empty() && merged.auth_token.is_empty() && merged.extra_env.is_empty() {
-                bail!("请填写 API Key 或 Auth Token");
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "account.missingApiKeyOrToken",
+                    "Please enter an API Key or Auth Token",
+                ));
             }
             let new_id = Self::new_account_id();
             let mut ident = req.verified_identity.unwrap_or_default();
@@ -1705,12 +1839,12 @@ impl AccountManager {
         {
             let mut g = self.data.lock().unwrap();
             let Some(td) = g.tools.get_mut(tool.as_str()) else {
-                bail!("账号 {account_id} 不存在");
+                bail!(err_account_not_found(account_id));
             };
             let before = td.accounts.len();
             td.accounts.retain(|a| a.id != account_id);
             if td.accounts.len() == before {
-                bail!("账号 {account_id} 不存在");
+                bail!(err_account_not_found(account_id));
             }
             if td.active_account_id.as_deref() == Some(account_id) {
                 td.active_account_id = td.accounts.first().map(|a| a.id.clone());
@@ -1736,7 +1870,14 @@ impl AccountManager {
     /// priorities, so automatic failover follows the list order
     pub fn reorder(&self, tool: ToolKind, ids: &[String]) -> Result<()> {
         let mut g = self.data.lock().unwrap();
-        let td = g.tools.get_mut(tool.as_str()).ok_or_else(|| anyhow!("没有 {} 账号", tool.as_str()))?;
+        let td = g.tools.get_mut(tool.as_str()).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.noAccountsForTool",
+                format!("No accounts found for {}", tool.as_str()),
+            )
+            .param("tool", tool.as_str())
+        })?;
         let rank = |id: &str| ids.iter().position(|x| x == id).unwrap_or(usize::MAX);
         td.accounts.sort_by_key(|a| rank(&a.id));
         for a in td.accounts.iter_mut() {
@@ -1748,7 +1889,7 @@ impl AccountManager {
 
     pub fn set_policy(&self, tool: ToolKind, auto_failover: bool) -> Result<()> {
         if !tool.supports_accounts() {
-            bail!("该工具不支持账号管理");
+            bail!(err_tool_unsupported());
         }
         let mut g = self.data.lock().unwrap();
         let td = g.tools.entry(tool.as_str().to_string()).or_default();
@@ -1764,13 +1905,13 @@ impl AccountManager {
             let td = g
                 .tools
                 .get(tool.as_str())
-                .ok_or_else(|| anyhow!("账号 {account_id} 不存在"))?;
+                .ok_or_else(|| err_account_not_found(account_id))?;
             let acc = td
                 .accounts
                 .iter()
                 .find(|a| a.id == account_id)
                 .cloned()
-                .ok_or_else(|| anyhow!("账号 {account_id} 不存在"))?;
+                .ok_or_else(|| err_account_not_found(account_id))?;
             (acc, td.active_account_id.clone())
         };
 
@@ -1778,11 +1919,22 @@ impl AccountManager {
         let mut host_switched = false;
 
         if isolation == AccountIsolation::HostActive {
-            let target_snap = self
-                .load_snapshot(tool, account_id)
-                .ok_or_else(|| anyhow!("账号 {} 缺少系统凭据快照，请重新登录或重新抓取", target.label))?;
+            let target_snap = self.load_snapshot(tool, account_id).ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "account.missingHostSnapshot",
+                    format!(
+                        "Account {} is missing its host credential snapshot; please re-login or re-capture",
+                        target.label
+                    ),
+                )
+                .param("label", target.label.as_str())
+            })?;
             if tool == ToolKind::Cursor && cursor_snapshot_is_api_key(&target_snap) {
-                bail!("当前 Cursor 授权账号保存的凭据实际为 API Key 而非网页授权登录，请在账号管理中点击「重新登录」完成授权");
+                bail!(AppError::unauthorized(
+                    "account.cursorCredentialsAreApiKey",
+                    "Saved credentials for this Cursor OAuth account are an API key instead of a web OAuth login; click Re-login in Account Manager to authorize",
+                ));
             }
             let backup = self.take_host_snapshot_unlocked(tool)?;
 
@@ -1803,7 +1955,12 @@ impl AccountManager {
 
             if let Err(err) = self.restore_host_snapshot_unlocked(tool, &target_snap) {
                 let _ = self.restore_host_snapshot_unlocked(tool, &backup);
-                return Err(anyhow!("切换系统登录凭据失败，已自动回滚: {err}"));
+                return Err(AppError::i18n(
+                    "account.switchRollback",
+                    format!("Failed to switch host credentials (rolled back): {err}"),
+                )
+                .param_cause("cause", err_detail(&err), err.to_string())
+                .into());
             }
             host_switched = true;
         }
@@ -1852,7 +2009,7 @@ impl AccountManager {
                 }
                 let st = runtime
                     .get(&(tool, a.id.clone()))
-                    .map(|(s, _)| *s)
+                    .map(|(s, _, _)| *s)
                     .unwrap_or(AccountState::Ready);
                 st == AccountState::Ready
             })
@@ -1875,9 +2032,13 @@ impl AccountManager {
         let Some(src) = src_file.filter(|p| p.is_file()) else {
             return self.copy_session_history_for_switch(tool, None, to_id, external_id);
         };
-        let to_acc = self
-            .get_stored(tool, to_id)
-            .ok_or_else(|| anyhow!("目标账号不存在"))?;
+        let to_acc = self.get_stored(tool, to_id).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.targetNotFound",
+                "Target account not found",
+            )
+        })?;
         if Self::effective_isolation(tool, to_acc.auth_kind) != AccountIsolation::Isolated {
             return Ok(false);
         }
@@ -1928,7 +2089,7 @@ impl AccountManager {
                     atomic_copy_restricted(src_file, &dst_file)?;
                 }
                 if let Err(e) = self.sync_codex_rollout_provider(Some(&dst_home), external_id) {
-                    crate::warn!("同步 Codex 会话提供商失败 {external_id}: {e:#}");
+                    crate::warn!("failed to sync Codex session provider {external_id}: {e:#}");
                 }
                 Ok(true)
             }
@@ -1971,9 +2132,13 @@ impl AccountManager {
         to_id: &str,
         external_id: &str,
     ) -> Result<bool> {
-        let to_acc = self
-            .get_stored(tool, to_id)
-            .ok_or_else(|| anyhow!("目标账号不存在"))?;
+        let to_acc = self.get_stored(tool, to_id).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.targetNotFound",
+                "Target account not found",
+            )
+        })?;
         if Self::effective_isolation(tool, to_acc.auth_kind) != AccountIsolation::Isolated {
             return Ok(false);
         }
@@ -2140,7 +2305,7 @@ impl AccountManager {
     pub fn export_bundle(&self, tool: ToolKind, account_id: &str) -> Result<serde_json::Value> {
         let acc = self
             .get_stored(tool, account_id)
-            .ok_or_else(|| anyhow!("账号 {account_id} 不存在"))?;
+            .ok_or_else(|| err_account_not_found(account_id))?;
         let mut snap = self.load_snapshot(tool, account_id).unwrap_or_default();
         if Self::effective_isolation(tool, acc.auth_kind) == AccountIsolation::Isolated
             && (acc.auth_kind == AccountAuthKind::Oauth || tool == ToolKind::Codex)
@@ -2182,12 +2347,20 @@ impl AccountManager {
     /// Import an exported credential bundle as a new account profile on this host.
     pub fn import_bundle(&self, bundle: serde_json::Value) -> Result<AccountProfileView> {
         if bundle["version"].as_u64() != Some(1) {
-            bail!("不支持的凭据包版本");
+            bail!(AppError::unsupported(
+                "account.bundleUnsupportedVersion",
+                "Unsupported credential bundle version",
+            ));
         }
-        let tool: ToolKind = serde_json::from_value(bundle["tool"].clone())
-            .map_err(|_| anyhow!("凭据包缺少或包含无效的工具类型"))?;
+        let tool: ToolKind = serde_json::from_value(bundle["tool"].clone()).map_err(|_| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "account.bundleInvalidTool",
+                "Credential bundle is missing or has an invalid tool type",
+            )
+        })?;
         if !tool.supports_accounts() {
-            bail!("该工具不支持账号管理");
+            bail!(err_tool_unsupported());
         }
         let meta = &bundle["account"];
         let auth_kind: AccountAuthKind = serde_json::from_value(meta["authKind"].clone())?;
@@ -2209,11 +2382,23 @@ impl AccountManager {
 
         for (rel, b64) in &snap.profile_files {
             if !is_safe_rel(rel) {
-                bail!("凭据包包含非法路径: {rel}");
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "account.bundleInvalidPath",
+                    format!("Credential bundle contains an invalid path: {rel}"),
+                )
+                .param("path", rel.as_str()));
             }
             let raw = base64::engine::general_purpose::STANDARD
                 .decode(b64)
-                .map_err(|e| anyhow!("凭据包解码失败: {e}"))?;
+                .map_err(|e| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.bundleDecodeFailed",
+                        format!("Failed to decode credential bundle: {e}"),
+                    )
+                    .param("cause", e.to_string())
+                })?;
             let dst = home.join(rel);
             if let Some(p) = dst.parent() {
                 std::fs::create_dir_all(p)?;
@@ -2361,7 +2546,13 @@ impl AccountManager {
             return Ok(vec![]);
         }
         let conn = rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .map_err(|e| anyhow!("打开 Kiro 数据库失败: {e}"))?;
+            .map_err(|e| {
+                AppError::i18n(
+                    "account.kiroDbOpenFailed",
+                    format!("Failed to open Kiro database: {e}"),
+                )
+                .param("cause", e.to_string())
+            })?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let read = |table: &str, filter: &str, params: &[&str]| -> Result<Vec<DbRow>> {
             let sql = format!("SELECT key, value FROM {table} WHERE {filter}");
@@ -2402,9 +2593,21 @@ impl AccountManager {
             if rows.is_empty() {
                 return Ok(());
             }
-            bail!("没有找到 Kiro 数据库 {}，请先在这台机器上运行一次 kiro-cli", path.display());
+            let path_str = path.display().to_string();
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "account.kiroDbNotFound",
+                format!("Kiro database not found at {path_str}; run kiro-cli once on this machine first"),
+            )
+            .param("path", path_str));
         }
-        let mut conn = rusqlite::Connection::open(&path).map_err(|e| anyhow!("打开 Kiro 数据库失败: {e}"))?;
+        let mut conn = rusqlite::Connection::open(&path).map_err(|e| {
+            AppError::i18n(
+                "account.kiroDbOpenFailed",
+                format!("Failed to open Kiro database: {e}"),
+            )
+            .param("cause", e.to_string())
+        })?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM auth_kv WHERE key LIKE 'kirocli:%'", [])?;
@@ -2413,12 +2616,29 @@ impl AccountManager {
             let table = match r.table.as_str() {
                 "auth_kv" if r.key.starts_with("kirocli:") => "auth_kv",
                 "state" if KIRO_STATE_KEYS.contains(&r.key.as_str()) => "state",
-                _ => bail!("非法的 Kiro 凭据记录: {}.{}", r.table, r.key),
+                _ => {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.kiroInvalidRecord",
+                        format!("Invalid Kiro credential record: {}.{}", r.table, r.key),
+                    )
+                    .param("table", r.table.as_str())
+                    .param("key", r.key.as_str()));
+                }
             };
             let sql = format!("INSERT OR REPLACE INTO {table} (key, value) VALUES (?1, ?2)");
             match (&r.text, &r.blob) {
                 (_, Some(b64)) => {
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| anyhow!("快照解码失败: {e}"))?;
+                    let bytes = base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| {
+                            AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "account.snapshotDecodeFailed",
+                                format!("Failed to decode credential snapshot: {e}"),
+                            )
+                            .param("cause", e.to_string())
+                        })?;
                     tx.execute(&sql, rusqlite::params![r.key, bytes])?;
                 }
                 (Some(t), None) => {
@@ -2459,11 +2679,23 @@ impl AccountManager {
         }
         for (rel, b64) in &snap.files {
             if !is_safe_rel(rel) {
-                bail!("非法凭据文件路径: {rel}");
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "account.snapshotInvalidPath",
+                    format!("Invalid credential file path: {rel}"),
+                )
+                .param("path", rel.as_str()));
             }
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(b64)
-                .map_err(|e| anyhow!("快照解码失败: {e}"))?;
+                .map_err(|e| {
+                    AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "account.snapshotDecodeFailed",
+                        format!("Failed to decode credential snapshot: {e}"),
+                    )
+                    .param("cause", e.to_string())
+                })?;
             let abs = self.resolve_rel_path(rel);
             if let Some(parent) = abs.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -2857,12 +3089,21 @@ impl AccountManager {
                         env_api_key_matched_id: None,
                         has_local_oauth: has_oauth,
                         detail: None,
+                        detail_i18n: None,
                         actual: Some(actual),
                     };
                 }
                 if let Some(bytes) = bytes {
                     let (ak, ident, key_opt) = parse_codex_auth_bytes(&bytes);
                     let matched = find_matching_account(accounts, &ident, ak);
+                    let (detail, detail_i18n) = if key_opt.is_some() {
+                        (
+                            Some("Signed in with OPENAI_API_KEY".to_string()),
+                            Some(ErrorDetail::new("account.nativeCodexApiKey")),
+                        )
+                    } else {
+                        (None, None)
+                    };
                     ToolNativeStatus {
                         logged_in: true,
                         actual: None,
@@ -2876,10 +3117,22 @@ impl AccountManager {
                         matched_account_id: matched,
                         env_api_key_matched_id: None,
                         has_local_oauth: ak == AccountAuthKind::Oauth,
-                        detail: key_opt.map(|_| "使用 OPENAI_API_KEY 登录".to_string()),
+                        detail,
+                        detail_i18n,
                     }
                 } else {
                     let has_env_key = std::env::var_os("OPENAI_API_KEY").is_some_and(|v| !v.is_empty());
+                    let (detail, detail_i18n) = if has_env_key {
+                        (
+                            Some("Using host environment variable OPENAI_API_KEY".into()),
+                            Some(ErrorDetail::new("account.nativeEnvOpenaiApiKey")),
+                        )
+                    } else {
+                        (
+                            Some("No system ~/.codex login credentials detected".into()),
+                            Some(ErrorDetail::new("account.nativeNoCodexCredentials")),
+                        )
+                    };
                     ToolNativeStatus {
                         logged_in: has_env_key,
                         actual: None,
@@ -2890,11 +3143,8 @@ impl AccountManager {
                         matched_account_id: None,
                         env_api_key_matched_id: None,
                         has_local_oauth: false,
-                        detail: if has_env_key {
-                            Some("使用宿主环境变量 OPENAI_API_KEY".into())
-                        } else {
-                            Some("未检测到系统 ~/.codex 登录凭据".into())
-                        },
+                        detail,
+                        detail_i18n,
                     }
                 }
             }
@@ -2920,10 +3170,22 @@ impl AccountManager {
                         env_api_key_matched_id: None,
                         has_local_oauth: true,
                         detail: None,
+                        detail_i18n: None,
                     }
                 } else {
                     let has_env = std::env::var_os("ANTHROPIC_API_KEY").is_some_and(|v| !v.is_empty())
                         || std::env::var_os("ANTHROPIC_AUTH_TOKEN").is_some_and(|v| !v.is_empty());
+                    let (detail, detail_i18n) = if has_env {
+                        (
+                            Some("Using host environment variable ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN".into()),
+                            Some(ErrorDetail::new("account.nativeEnvAnthropicKey")),
+                        )
+                    } else {
+                        (
+                            Some("No system ~/.claude login credentials detected".into()),
+                            Some(ErrorDetail::new("account.nativeNoClaudeCredentials")),
+                        )
+                    };
                     ToolNativeStatus {
                         logged_in: has_env,
                         actual: None,
@@ -2934,11 +3196,8 @@ impl AccountManager {
                         matched_account_id: None,
                         env_api_key_matched_id: None,
                         has_local_oauth: false,
-                        detail: if has_env {
-                            Some("使用宿主环境变量 ANTHROPIC_API_KEY / AUTH_TOKEN".into())
-                        } else {
-                            Some("未检测到系统 ~/.claude 登录凭据".into())
-                        },
+                        detail,
+                        detail_i18n,
                     }
                 }
             }
@@ -2958,10 +3217,16 @@ impl AccountManager {
                     };
                     let email = matched_acc.and_then(|a| a.identity.email.clone()).or(file_ident.email);
                     let plan = matched_acc.and_then(|a| a.identity.plan.clone()).or(file_ident.plan);
-                    let detail = if has_local_oauth {
-                        Some("宿主环境变量 CURSOR_API_KEY 优先级高于本地 OAuth 登录；切换到授权登录账号时会自动屏蔽该变量".into())
+                    let (detail, detail_i18n) = if has_local_oauth {
+                        (
+                            Some("Host environment variable CURSOR_API_KEY overrides local OAuth login; it is automatically masked when switching to an OAuth account".into()),
+                            Some(ErrorDetail::new("account.nativeCursorEnvOverridesOauth")),
+                        )
                     } else {
-                        Some("使用宿主环境变量 CURSOR_API_KEY；切换到授权登录账号时会自动屏蔽该变量".into())
+                        (
+                            Some("Using host environment variable CURSOR_API_KEY; it is automatically masked when switching to an OAuth account".into()),
+                            Some(ErrorDetail::new("account.nativeCursorEnvApiKey")),
+                        )
                     };
                     ToolNativeStatus {
                         logged_in: true,
@@ -2974,6 +3239,7 @@ impl AccountManager {
                         env_api_key_matched_id: matched,
                         has_local_oauth,
                         detail,
+                        detail_i18n,
                     }
                 } else if is_api_key_snap {
                     let ident = self.parse_host_identity(ToolKind::Cursor, &snap);
@@ -2991,7 +3257,8 @@ impl AccountManager {
                         matched_account_id: matched,
                         env_api_key_matched_id: None,
                         has_local_oauth: false,
-                        detail: Some("auth.json 中保存的是 CURSOR_API_KEY 凭据".into()),
+                        detail: Some("auth.json stores CURSOR_API_KEY credentials".into()),
+                        detail_i18n: Some(ErrorDetail::new("account.nativeCursorAuthFileApiKey")),
                     }
                 } else if !snap.is_empty() {
                     let ident = self.parse_host_identity(ToolKind::Cursor, &snap);
@@ -3012,6 +3279,7 @@ impl AccountManager {
                         env_api_key_matched_id: None,
                         has_local_oauth: true,
                         detail: None,
+                        detail_i18n: None,
                     }
                 } else {
                     ToolNativeStatus {
@@ -3024,7 +3292,8 @@ impl AccountManager {
                         matched_account_id: None,
                         env_api_key_matched_id: None,
                         has_local_oauth: false,
-                        detail: Some("未检测到系统 Cursor 登录凭据或 CURSOR_API_KEY".into()),
+                        detail: Some("No system Cursor login credentials or CURSOR_API_KEY detected".into()),
+                        detail_i18n: Some(ErrorDetail::new("account.nativeNoCursorCredentials")),
                     }
                 }
             }
@@ -3052,12 +3321,18 @@ impl AccountManager {
                 } else {
                     None
                 };
-                let detail = if tool == ToolKind::Antigravity && env_override.is_some() {
-                    Some("宿主环境变量可能覆盖 OAuth，已在托管账号中自动隔离".into())
+                let (detail, detail_i18n) = if tool == ToolKind::Antigravity && env_override.is_some() {
+                    (
+                        Some("Host environment variables may override OAuth and are automatically isolated for managed accounts".into()),
+                        Some(ErrorDetail::new("account.nativeEnvOverrideIsolated")),
+                    )
                 } else if !logged_in {
-                    Some("未检测到系统登录凭据".into())
+                    (
+                        Some("No system login credentials detected".into()),
+                        Some(ErrorDetail::new("account.nativeNoCredentials")),
+                    )
                 } else {
-                    None
+                    (None, None)
                 };
                 ToolNativeStatus {
                     logged_in,
@@ -3070,6 +3345,7 @@ impl AccountManager {
                     env_api_key_matched_id: None,
                     has_local_oauth: logged_in,
                     detail,
+                    detail_i18n,
                 }
             }
         }
@@ -3381,10 +3657,15 @@ fn is_safe_rel(rel: &str) -> bool {
 }
 
 fn temp_sibling_path(path: &Path) -> Result<PathBuf> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow!("无效的文件路径: {}", path.display()))?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        let p = path.display().to_string();
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "account.invalidFilePath",
+            format!("Invalid file path: {p}"),
+        )
+        .param("path", p)
+    })?;
     Ok(path.with_file_name(format!(".{name}.tmp.{}", uuid::Uuid::new_v4().simple())))
 }
 

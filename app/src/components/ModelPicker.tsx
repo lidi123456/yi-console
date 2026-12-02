@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
-import { getT, isEn } from '../i18n';
+import { getT } from '../i18n';
 import { errorToast } from '../store';
 import { rpc } from '../transport';
 import type { ModelConfigOption, ModelOption, SessionInfo, ToolKind } from '../types';
@@ -27,34 +27,25 @@ function modelLabel(current: string | null | undefined, models: ModelOption[]) {
   return findModel(current, models)?.name || current;
 }
 
-const EFFORT_LABEL_ZH: Record<string, string> = {
-  none: '无',
-  'extra-high': '很高',
-  minimal: '最少',
-  low: '低',
-  medium: '中',
-  high: '高',
-  xhigh: '很高',
-  max: '最高',
-  ultra: '极限',
-};
+const EFFORT_KEYS = {
+  none: 'effortNone',
+  'extra-high': 'effortExtraHigh',
+  minimal: 'effortMinimal',
+  low: 'effortLow',
+  medium: 'effortMedium',
+  high: 'effortHigh',
+  xhigh: 'effortXhigh',
+  max: 'effortMax',
+  ultra: 'effortUltra',
+} as const;
 
-const EFFORT_LABEL_EN: Record<string, string> = {
-  none: 'None',
-  'extra-high': 'Extra High',
-  minimal: 'Minimal',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'X-High',
-  max: 'Max',
-  ultra: 'Ultra',
-};
-
-export const EFFORT_LABEL: Record<string, string> = new Proxy(EFFORT_LABEL_ZH, {
-  get(target, prop: string) {
-    if (isEn() && prop in EFFORT_LABEL_EN) return EFFORT_LABEL_EN[prop];
-    return target[prop];
+export const EFFORT_LABEL: Record<string, string> = new Proxy({} as Record<string, string>, {
+  get(_target, prop: string) {
+    if (prop in EFFORT_KEYS) return t(EFFORT_KEYS[prop as keyof typeof EFFORT_KEYS]);
+    return undefined;
+  },
+  has(_target, prop: string) {
+    return prop in EFFORT_KEYS;
   },
 });
 

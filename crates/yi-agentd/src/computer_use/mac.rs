@@ -6,10 +6,11 @@
 //! ourselves from our own copy with an explicit path and socket, then talk to it through `cua-driver mcp --socket`.
 //! CUA_DRIVER_EMBEDDED must stay unset: in embedded mode the proxy refuses a daemon it did not start.
 use super::{DRIVER_ENV, VERSION};
-use anyhow::{bail, Context, Result};
+use anyhow::Result;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use yi_proto::{error_codes, AppError};
 
 /// SHA-256 of CuaDriver.app/Contents/MacOS/cua-driver in the pinned darwin-universal release
 const APP_BINARY_SHA: &str = "54e5d48128fb62323366c49b6be480ccef83cdee23bd7fc1f19431347a5df86b";
@@ -38,7 +39,12 @@ pub fn app_path() -> Result<PathBuf> {
     }
     let archive = bin.join(ARCHIVE);
     if !archive.is_file() {
-        bail!("未找到 macOS 桌面驱动，请用 macOS 安装包重新安装 Yi Console");
+        return Err(AppError::coded(
+            error_codes::NOT_FOUND,
+            "computerUse.macDriverNotFound",
+            "macOS desktop driver not found; reinstall Yi Console using the macOS installer",
+        )
+        .into());
     }
     let temp = bin.join(format!("computer-use-{VERSION}.tmp"));
     let _ = std::fs::remove_dir_all(&temp);
@@ -49,10 +55,20 @@ pub fn app_path() -> Result<PathBuf> {
         .arg("-C")
         .arg(&temp)
         .status()
-        .context("解压 macOS 桌面驱动失败")?;
+        .map_err(|e| {
+            AppError::i18n(
+                "computerUse.macDriverExtractFailed",
+                format!("Failed to extract macOS desktop driver: {e}"),
+            )
+            .param("cause", e.to_string())
+        })?;
     if !status.success() || sha(&temp.join("CuaDriver.app/Contents/MacOS/cua-driver")).as_deref() != Some(APP_BINARY_SHA) {
         let _ = std::fs::remove_dir_all(&temp);
-        bail!("内置桌面驱动校验失败");
+        return Err(AppError::i18n(
+            "computerUse.driverChecksumFailed",
+            "Bundled desktop driver checksum verification failed",
+        )
+        .into());
     }
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&temp, &dir)?;
@@ -81,7 +97,12 @@ pub fn socket_path() -> Result<PathBuf> {
     let tag = format!("{:x}", Sha256::digest(crate::paths::base_dir().to_string_lossy().as_bytes()));
     let path = user_temp_dir().join(format!("yi-cu-{}.sock", &tag[..12]));
     if path.as_os_str().len() > MAX_SOCKET {
-        bail!("桌面驱动 socket 路径过长：{}", path.display());
+        return Err(AppError::i18n(
+            "computerUse.socketPathTooLong",
+            format!("Desktop driver socket path is too long: {}", path.display()),
+        )
+        .param("path", path.display().to_string())
+        .into());
     }
     Ok(path)
 }
@@ -108,9 +129,18 @@ pub async fn start(app: &Path, socket: &Path) -> Result<()> {
         .stderr(std::process::Stdio::null())
         .status()
         .await
-        .context("无法启动 macOS 桌面驱动")?;
+        .map_err(|_| {
+            AppError::i18n(
+                "computerUse.macDriverStartFailed",
+                "Failed to start macOS desktop driver",
+            )
+        })?;
     if !status.success() {
-        bail!("无法启动 macOS 桌面驱动");
+        return Err(AppError::i18n(
+            "computerUse.macDriverStartFailed",
+            "Failed to start macOS desktop driver",
+        )
+        .into());
     }
     for _ in 0..100 {
         if listening(socket).await {
@@ -118,7 +148,11 @@ pub async fn start(app: &Path, socket: &Path) -> Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    bail!("桌面驱动启动超时")
+    Err(AppError::timeout(
+        "computerUse.driverStartTimeout",
+        "Desktop driver startup timed out",
+    )
+    .into())
 }
 
 /// Stop the daemon once no session uses the desktop (it is not our child, so dropping the proxy leaves it running)
@@ -148,11 +182,22 @@ pub fn open_settings(kind: &str) -> Result<()> {
     let url = match kind {
         "accessibility" => "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility",
         "screenRecording" => "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture",
-        _ => bail!("未知的系统设置页面"),
+        _ => {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "computerUse.unknownSettingsPane",
+                "Unknown System Settings pane",
+            )
+            .into());
+        }
     };
     let status = std::process::Command::new("/usr/bin/open").arg(url).status()?;
     if !status.success() {
-        bail!("无法打开系统设置");
+        return Err(AppError::i18n(
+            "computerUse.openSettingsFailed",
+            "Failed to open System Settings",
+        )
+        .into());
     }
     Ok(())
 }

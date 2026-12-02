@@ -150,7 +150,7 @@ fn turn_info_tracks_start_files_and_end() {
     assert_eq!(t.files_changed, 1);
 
     // A process exit ends the turn, so the next message doesn't continue it
-    em.event(EventBody::Status { status: SessionStatus::Exited, message: None });
+    em.event(EventBody::Status { status: SessionStatus::Exited, message: None, detail: None });
     assert!(hub.info("s").unwrap().turn.unwrap().ended_at.is_some());
 }
 
@@ -158,13 +158,14 @@ fn turn_info_tracks_start_files_and_end() {
 fn process_exit_does_not_update_session_time() {
     for (message, expected_status) in [
         (None, SessionStatus::Exited),
-        (Some("进程退出".into()), SessionStatus::Error),
+        (Some("process exited".into()), SessionStatus::Error),
     ] {
         let (hub, em, _rx) = test_emitter();
         em.event(EventBody::PermissionRequest {
             request_id: "request".into(),
             tool_name: "Bash".into(),
             title: "cargo test".into(),
+            title_detail: None,
             input: Value::Null,
             options: vec![],
             questions: vec![],
@@ -233,8 +234,9 @@ fn pending_brief_follows_the_oldest_request() {
         request_id: id.into(),
         tool_name: "Bash".into(),
         title: "Bash: run tests".into(),
+        title_detail: None,
         input,
-        options: vec![PermissionOption { id: "allow_once".into(), label: "允许".into(), kind: "allow_once".into() }],
+        options: vec![PermissionOption { id: "allow_once".into(), label: "Allow".into(), kind: "allow_once".into(), label_key: None }],
         questions,
     };
     em.event(req("r1", json!({ "command": ["bash", "-lc", "cargo test -p relay"] }), vec![]));
@@ -254,7 +256,7 @@ fn pending_brief_follows_the_oldest_request() {
     say(&hub, "go");
     let mut r4 = req("r4", json!({ "command": "rm -rf build" }), vec![]);
     if let EventBody::PermissionRequest { options, .. } = &mut r4 {
-        options.push(PermissionOption { id: "reject_once".into(), label: "拒绝".into(), kind: "reject_once".into() });
+        options.push(PermissionOption { id: "reject_once".into(), label: "Deny".into(), kind: "reject_once".into(), label_key: None });
     }
     em.event(r4);
     em.event(EventBody::PermissionResolved { request_id: "r4".into(), option_id: "reject_once".into(), answers: vec![] });
@@ -568,7 +570,7 @@ async fn an_inactive_system_wide_account_is_not_probed_for_models() {
     let _a = accounts.save_oauth_from_dir(ToolKind::Antigravity, None, Some("Google A"), None, Some(snap("eyJ0b2tlbiI6ImEifQ==")), true).unwrap();
     let b = accounts.save_oauth_from_dir(ToolKind::Antigravity, None, Some("Google B"), None, Some(snap("eyJ0b2tlbiI6ImIifQ==")), false).unwrap();
     let err = crate::probe::models(&hub, ToolKind::Antigravity, &Default::default(), Some(&b.id)).await.unwrap_err();
-    assert!(err.to_string().contains("系统级单活账号"), "{err}");
+    assert!(err.to_string().contains("host-active account"), "{err}");
 }
 
 #[test]
@@ -1106,7 +1108,7 @@ fn create_rejects_computer_use_for_non_chat_tools() {
                 ..Default::default()
             })
             .unwrap_err();
-        assert!(err.to_string().contains("操作电脑仅支持 AI 工具的聊天模式"), "{err}");
+        assert!(err.to_string().contains("Computer Use is only supported in AI chat mode"), "{err}");
     }
 }
 
@@ -2182,6 +2184,7 @@ async fn side_chat_excluded_from_search_and_notify_carries_parent_hints() {
             request_id: "req-1".into(),
             tool_name: "Bash".into(),
             title: "git grep -n openCanvas".into(),
+            title_detail: None,
             input: json!({ "command": "git grep -n openCanvas" }),
             options: vec![],
             questions: vec![],
@@ -2462,7 +2465,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
     store
         .append_event(
             "s-polluted",
-            &Event { seq: 2, ts: 2500, body: EventBody::Status { status: SessionStatus::Exited, message: None } },
+            &Event { seq: 2, ts: 2500, body: EventBody::Status { status: SessionStatus::Exited, message: None, detail: None } },
         )
         .unwrap();
     store.append_event("s-polluted", &Event { seq: 3, ts: 9000, body: switch.clone() }).unwrap();
@@ -3587,7 +3590,7 @@ fn deleted_session_ignores_delayed_activity_and_persist_updates() {
         })
         .is_none()
     );
-    hub.emit(sid, 0, EventBody::System { text: "zombie".into() });
+    hub.emit(sid, 0, EventBody::system("zombie"));
 
     while let Ok(msg) = bus.try_recv() {
         assert_ne!(msg.method, methods::EV_SESSION_UPDATED);
@@ -3851,6 +3854,7 @@ fn process_and_turn_rt_reset_clears_all_transient_fields_on_clear_and_mode_switc
             request_id: "req-1".into(),
             tool_name: "Bash".into(),
             title: "Run".into(),
+            title_detail: None,
             detail_kind: None,
             detail: None,
             at: 1,
@@ -4471,7 +4475,7 @@ async fn browser_session_container_lifecycle_and_copilot_sharing() {
             ..Default::default()
         })
         .unwrap_err();
-    assert!(err.to_string().contains("主机 Chrome (CDP)"), "{err}");
+    assert!(err.to_string().contains("Host Chrome (CDP)"), "{err}");
 
     // 3. Switch to CDP mode, create Copilot side chat sharing the container Slot
     let s1_cdp = hub
@@ -5667,7 +5671,7 @@ async fn console_mcp_session_create_auto_perm_rank_and_tool_validation() {
         .await
         .unwrap();
     assert_eq!(bad_cursor_auto["isError"], true, "{bad_cursor_auto}");
-    assert!(bad_cursor_auto["content"][0]["text"].as_str().unwrap().contains("不支持"));
+    assert!(bad_cursor_auto["content"][0]["text"].as_str().unwrap().contains("does not support"));
 
     // Caller in `default` CANNOT escalate to `auto`
     let esc_auto = cmcp
@@ -6116,6 +6120,6 @@ async fn console_mcp_session_search_guards_and_confirm_persistence() {
     assert_eq!(restored[0].confirm_id, cid);
     let rej = hub2.console_mcp.resolve_confirm(&hub2, &cid, false).await.unwrap();
     assert_eq!(rej["status"], "rejected");
-    assert_eq!(rej["resultSummary"], "用户已拒绝");
+    assert_eq!(rej["resultSummary"], "Rejected by user");
     assert!(hub2.store.load_console_pending_confirms().unwrap().is_empty());
 }

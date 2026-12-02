@@ -51,7 +51,7 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
             blocking_val(move || call_review_resolve(&h, &c, act, &a)).await
         }
         "rerun" => call_review_rerun(hub, caller, act, &args).await,
-        _ => tool_error(&format!("未知操作：{NAME}.{}", act.name)),
+        _ => tool_error(&format!("Unknown action: {NAME}.{}", act.name)),
     }
 }
 
@@ -140,7 +140,7 @@ fn find_child_review_id(hub: &Hub, caller: &SessionInfo, explicit: Option<&str>)
     if let Some(sid) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
         let info = hub.info(sid)?;
         if info.review.is_none() || info.parent_id.as_deref() != Some(caller.id.as_str()) {
-            bail!("会话 {sid} 不是当前会话关联的代码审阅侧聊");
+            bail!("Session {sid} is not a code review side chat belonging to the current session");
         }
         return Ok(info.id);
     }
@@ -154,7 +154,7 @@ fn find_child_review_id(hub: &Hub, caller: &SessionInfo, explicit: Option<&str>)
         .into_iter()
         .next()
         .map(|s| s.id)
-        .ok_or_else(|| anyhow!("当前会话还没有代码审阅侧聊，请先调用 review.start"))
+        .ok_or_else(|| anyhow!("This session has no code review side chats yet; call review.start first"))
 }
 
 fn call_review_findings(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
@@ -247,7 +247,7 @@ async fn call_review_start(
     let started = match tokio::task::spawn_blocking(move || review_service::start_review(&h_clone, input)).await {
         Ok(Ok(res)) => res,
         Ok(Err(e)) => return tool_error(&e.to_string()),
-        Err(e) => return tool_error(&format!("启动审阅失败：{e}")),
+        Err(e) => return tool_error(&format!("Failed to start review: {e}")),
     };
     let (info, meta) = started;
     let wait = args["wait"].as_bool().unwrap_or(false);

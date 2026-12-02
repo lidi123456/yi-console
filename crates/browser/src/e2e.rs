@@ -84,7 +84,7 @@ async fn e2e_real_browser() {
     };
 
     let o = call("browser_open", json!({"url": url})).await.unwrap();
-    assert!(o.summary.contains("已打开") && o.summary.contains("Fixture"), "{}", o.summary);
+    assert!(o.summary.contains("Opened") && o.summary.contains("Fixture"), "{}", o.summary);
 
     let snap = call("browser_snapshot", json!({})).await.unwrap().page.unwrap();
     let user = find_ref(&snap, "textbox \"User\"");
@@ -99,19 +99,19 @@ async fn e2e_real_browser() {
     let again = call("browser_snapshot", json!({})).await.unwrap().page.unwrap();
     assert_eq!(find_ref(&again, "button \"Login\""), login);
 
-    call("browser_fill", json!({"ref": user, "text": "张三 ann"})).await.unwrap();
-    assert_eq!(call("browser_get", json!({"what": "value", "ref": user})).await.unwrap().page.unwrap(), "张三 ann");
+    call("browser_fill", json!({"ref": user, "text": "José ann"})).await.unwrap();
+    assert_eq!(call("browser_get", json!({"what": "value", "ref": user})).await.unwrap().page.unwrap(), "José ann");
 
     call("browser_check", json!({"ref": remember})).await.unwrap();
     assert_eq!(call("browser_get", json!({"what": "checked", "ref": remember})).await.unwrap().summary, "true");
     let o = call("browser_check", json!({"ref": remember, "checked": true})).await.unwrap();
-    assert!(o.summary.contains("已经是"), "{}", o.summary);
+    assert!(o.summary.contains("already"), "{}", o.summary);
 
     call("browser_select", json!({"ref": color, "values": ["Green"]})).await.unwrap();
     assert_eq!(call("browser_get", json!({"what": "value", "ref": color})).await.unwrap().page.unwrap(), "g");
 
     let e = call("browser_click", json!({"ref": hidden})).await.unwrap_err().to_string();
-    assert!(e.contains("挡住") && e.contains("banner"), "{e}");
+    assert!(e.contains("covered") && e.contains("banner"), "{e}");
 
     // confirm: the click returns with the dialog pending; everything else waits for it
     let o = call("browser_click", json!({"ref": login})).await.unwrap();
@@ -119,7 +119,7 @@ async fn e2e_real_browser() {
     assert!(call("browser_snapshot", json!({})).await.is_err());
     call("browser_dialog", json!({"action": "accept"})).await.unwrap();
     let text = call("browser_get", json!({"what": "text"})).await.unwrap().page.unwrap();
-    assert!(text.contains("confirmed 张三 ann"), "{text}");
+    assert!(text.contains("confirmed José ann"), "{text}");
 
     // alert: accepted automatically and reported
     let snap = call("browser_snapshot", json!({})).await.unwrap().page.unwrap();
@@ -144,14 +144,14 @@ async fn e2e_real_browser() {
     assert!(o.image.is_none(), "unchanged page returns no image");
 
     let o = call("browser_click", json!({"ref": next})).await.unwrap();
-    assert!(o.summary.contains("/next") && o.summary.contains("失效"), "{}", o.summary);
+    assert!(o.summary.contains("/next") && o.summary.contains("stale"), "{}", o.summary);
     let e = call("browser_click", json!({"ref": login})).await.unwrap_err().to_string();
-    assert!(e.contains("已失效"), "{e}");
+    assert!(e.contains("is stale"), "{e}");
     let snap = call("browser_snapshot", json!({"interactive": false})).await.unwrap().page.unwrap();
     assert!(snap.contains("heading \"Second\""), "{snap}");
 
     let o = call("browser_open", json!({"action": "back"})).await.unwrap();
-    assert!(o.summary.starts_with("已打开"), "back/forward cache restores count as loaded: {}", o.summary);
+    assert!(o.summary.starts_with("Opened"), "back/forward cache restores count as loaded: {}", o.summary);
     assert_eq!(b.current_url(), url);
 
     let o = call("browser_tabs", json!({"action": "new", "url": format!("http://127.0.0.1:{port}/next")})).await.unwrap();
@@ -161,7 +161,7 @@ async fn e2e_real_browser() {
 
     assert!(call("browser_open", json!({"url": "file:///etc/passwd"})).await.is_err());
     let w = call("browser_wait", json!({"text": "never there", "timeoutMs": 300})).await.unwrap_err().to_string();
-    assert!(w.contains("超时"), "{w}");
+    assert!(w.contains("Timed out"), "{w}");
 
     b.close().await;
     assert!(b.call("browser_snapshot", &json!({})).await.is_err());
@@ -267,22 +267,22 @@ async fn e2e_p1b_real_browser() {
     let st = b.view_state();
     assert!(st.url.ends_with(&format!("{port}/")) && st.title == "Live" && st.tabs.len() == 1, "{st:?}");
 
-    // A person clicks the button and types Chinese into the field, without the tool lock
+    // A person clicks the button and types non-ASCII text into the field, without the tool lock
     for ev in ["down", "up"] {
         b.human_input(&json!({"type": "mouse", "event": ev, "x": 100, "y": 40, "button": "left", "buttons": if ev == "down" { 1 } else { 0 }, "clickCount": 1})).unwrap();
     }
     for ev in ["down", "up"] {
         b.human_input(&json!({"type": "mouse", "event": ev, "x": 100, "y": 90, "button": "left", "clickCount": 1})).unwrap();
     }
-    b.human_input(&json!({"type": "text", "text": "你好"})).unwrap();
+    b.human_input(&json!({"type": "text", "text": "café"})).unwrap();
     b.human_input(&json!({"type": "key", "event": "down", "key": "a", "code": "KeyA", "keyCode": 65, "text": "a"})).unwrap();
     b.human_input(&json!({"type": "key", "event": "up", "key": "a", "code": "KeyA", "keyCode": 65})).unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     // A new frame shows the change
     assert!(tokio::time::timeout(std::time::Duration::from_secs(5), frames.changed()).await.is_ok());
     let o = call("browser_eval", json!({"expression": "[document.getElementById('count').textContent, document.getElementById('typed').value]"})).await.unwrap();
-    assert!(o.page.as_deref().unwrap().contains("Count 1") && o.page.as_deref().unwrap().contains("你好a"), "{:?}", o.page);
-    assert!(o.notes.iter().any(|n| n.contains("用户在实时画面里操作过")), "{:?}", o.notes);
+    assert!(o.page.as_deref().unwrap().contains("Count 1") && o.page.as_deref().unwrap().contains("caféa"), "{:?}", o.page);
+    assert!(o.notes.iter().any(|n| n.contains("interacted with this browser in live view")), "{:?}", o.notes);
     let o = call("browser_get", json!({"what": "title"})).await.unwrap();
     assert!(o.notes.is_empty(), "the note comes once");
     b.set_screencast(None);
@@ -322,7 +322,7 @@ async fn e2e_p1b_real_browser() {
     let o = call("browser_diff", json!({})).await.unwrap();
     let d = o.page.unwrap_or_default();
     assert!(d.contains("- - button \"Count 1\"") && d.contains("+ - button \"Count 2\""), "{d}");
-    assert!(call("browser_diff", json!({})).await.unwrap().summary.contains("没有变化"));
+    assert!(call("browser_diff", json!({})).await.unwrap().summary.contains("No changes"));
 
     // Emulation
     call("browser_set", json!({"colorScheme": "dark", "width": 800, "height": 600})).await.unwrap();
@@ -355,7 +355,7 @@ async fn e2e_p1b_real_browser() {
     let mut opts = LaunchOptions::new(exe, profile2.path().to_path_buf(), true);
     opts.allowed_domains = vec!["127.0.0.1".into()];
     let g = Browser::launch(opts, Hooks { prepare: &none, attach: &attach }).await.expect("launch");
-    assert!(g.call("browser_open", &json!({"url": format!("http://localhost:{port}/")})).await.unwrap_err().to_string().contains("允许"));
+    assert!(g.call("browser_open", &json!({"url": format!("http://localhost:{port}/")})).await.unwrap_err().to_string().contains("allowed domains"));
     let mut notes = g.call("browser_open", &json!({"url": format!("{base}/guard")})).await.unwrap().notes;
     notes.extend(g.call("browser_wait", &json!({"text": "rtc:", "timeoutMs": 20000})).await.unwrap().notes);
     let o = g.call("browser_get", &json!({"what": "text"})).await.unwrap();
@@ -436,7 +436,7 @@ async fn serve_borrow() -> u16 {
     port
 }
 
-/// What came from agent-browser: found controls, selectors, find, custom select, drag, modifiers, container scroll,
+/// End-to-end coverage: found controls, selectors, find, custom select, drag, modifiers, container scroll,
 /// waits, request detail, route CORS, cookies, storage, headers, basic auth, devices, element JPEG, hints, tab gone
 #[tokio::test]
 async fn e2e_borrowed_real_browser() {
@@ -483,7 +483,7 @@ async fn e2e_borrowed_real_browser() {
     let f = call("browser_find", json!({"by": "role", "value": "button", "name": "mods"})).await.unwrap().page.unwrap();
     let mods = find_ref(&f, "Mods");
     let e = call("browser_click", json!({"selector": "#nothing-here"})).await.unwrap_err().to_string();
-    assert!(e.contains("没有元素匹配"), "{e}");
+    assert!(e.contains("No element matches"), "{e}");
     assert!(call("browser_get", json!({"what": "count", "selector": "label.plan"})).await.unwrap().summary.starts_with("2 "));
     assert_eq!(call("browser_get", json!({"what": "attr", "selector": "#cb", "name": "role"})).await.unwrap().page.unwrap(), "combobox");
     assert!(call("browser_get", json!({"what": "box", "ref": card})).await.unwrap().summary.contains("\"width\": 2"));
@@ -504,13 +504,13 @@ async fn e2e_borrowed_real_browser() {
 
     // Scrolling inside a pane
     let o = call("browser_scroll", json!({"selector": "#pane", "direction": "down", "amount": 300})).await.unwrap();
-    assert!(o.summary.contains("当前位置 300"), "{}", o.summary);
+    assert!(o.summary.contains("scrollTop=300"), "{}", o.summary);
 
     // Waits for something to go away and for a script condition
     call("browser_wait", json!({"selector": "#spin", "state": "hidden", "timeoutMs": 5000})).await.unwrap();
     call("browser_wait", json!({"fn": "window.ready === true"})).await.unwrap();
     let e = call("browser_wait", json!({"text": "never", "timeoutMs": 300})).await.unwrap_err().to_string();
-    assert!(e.contains("文本「never」出现") && e.contains("browser_snapshot"), "{e}");
+    assert!(e.contains("text \"never\" to appear") && e.contains("browser_snapshot"), "{e}");
 
     // Element screenshot as JPEG; snapshot of one ref; diff with other options
     let o = call("browser_screenshot", json!({"ref": card, "format": "jpeg", "quality": 60})).await.unwrap();
@@ -518,7 +518,7 @@ async fn e2e_borrowed_real_browser() {
     assert_eq!(&o.image.unwrap()[..2], b"\xff\xd8");
     let part = call("browser_snapshot", json!({"ref": card, "interactive": false})).await.unwrap().page.unwrap();
     assert!(part.contains("card opened") && !part.contains("Save"), "{part}");
-    assert!(call("browser_diff", json!({})).await.unwrap().summary.contains("选项不同"));
+    assert!(call("browser_diff", json!({})).await.unwrap().summary.contains("different options"));
 
     // Cookies: the httpOnly one the server set is visible; one set here reaches the page
     let c = call("browser_cookies", json!({})).await.unwrap().page.unwrap();
@@ -542,7 +542,7 @@ async fn e2e_borrowed_real_browser() {
     let list = call("browser_network", json!({"method": "POST", "code": "2xx"})).await.unwrap().page.unwrap();
     let id = list.lines().find(|l| l.contains("/api/echo")).and_then(|l| l.split_whitespace().next()).unwrap().trim_start_matches('#').to_string();
     let d = call("browser_network", json!({"action": "detail", "id": id})).await.unwrap().page.unwrap();
-    assert!(d.contains("{\"name\":\"ann\"}") && d.contains("<已隐藏") && !d.contains("topsecret") && d.contains("\"echo\""), "{d}");
+    assert!(d.contains("{\"name\":\"ann\"}") && d.contains("<redacted") && !d.contains("topsecret") && d.contains("\"echo\""), "{d}");
 
     // A mocked cross-origin POST with credentials and a custom header: preflight answered, CORS passes
     call("browser_network", json!({"action": "route", "url": "*/api/cors", "body": "{\"v\":\"mock\"}", "headers": {"X-From": "route"}})).await.unwrap();
@@ -559,8 +559,8 @@ async fn e2e_borrowed_real_browser() {
 
     // HTTP basic auth: the model is told, then answers with credentials
     let told = match call("browser_open", json!({"url": format!("{base}/secret")})).await {
-        Ok(o) => o.notes.iter().any(|n| n.contains("HTTP 登录")),
-        Err(e) => e.to_string().contains("HTTP 登录"),
+        Ok(o) => o.notes.iter().any(|n| n.contains("HTTP authentication")),
+        Err(e) => e.to_string().contains("HTTP authentication"),
     };
     assert!(told);
     call("browser_set", json!({"credentials": {"username": "u", "password": "p"}})).await.unwrap();
@@ -578,11 +578,11 @@ async fn e2e_borrowed_real_browser() {
     // Navigation hints: nothing listening, an error page, console errors
     let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let e = call("browser_open", json!({"url": format!("http://127.0.0.1:{free}/")})).await.unwrap_err().to_string();
-    assert!(e.contains("没有服务在监听"), "{e}");
+    assert!(e.contains("Nothing is listening"), "{e}");
     let o = call("browser_open", json!({"url": format!("{base}/missing")})).await.unwrap();
     assert!(o.summary.contains("HTTP 404"), "{}", o.summary);
     let o = call("browser_open", json!({"url": format!("{base}/errors")})).await.unwrap();
-    assert!(o.summary.contains("控制台错误"), "{}", o.summary);
+    assert!(o.summary.contains("console error"), "{}", o.summary);
 
     // The current tab closed by someone else: the next call says so instead of acting on another tab
     call("browser_tabs", json!({"action": "new", "url": format!("{base}/missing")})).await.unwrap();
@@ -590,7 +590,7 @@ async fn e2e_borrowed_real_browser() {
     b.cdp().call(None, "Target.closeTarget", json!({"targetId": t2})).await.unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let e = call("browser_snapshot", json!({})).await.unwrap_err().to_string();
-    assert!(e.contains("已被关闭") && e.contains("t1"), "{e}");
+    assert!(e.contains("was closed") && e.contains("t1"), "{e}");
     call("browser_tabs", json!({"action": "select", "tab": "t1"})).await.unwrap();
     call("browser_snapshot", json!({})).await.unwrap();
 
@@ -609,7 +609,7 @@ async fn e2e_borrowed_real_browser() {
     assert!(v[0].as_u64().unwrap() > 1000 && v[3] == false, "{v}");
     assert_eq!(b.view_state().device, None);
 
-    // Default 1x like agent-browser: the frame is the viewport size
+    // Default 1x DPR: the screencast frame matches the viewport size
     let (fw, vw, pw) = frame_and_shot(&b).await;
     assert_eq!((fw, pw), (vw, vw));
 

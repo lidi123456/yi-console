@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { buildGrepReplaceOpts, dirtyDraftSignature, isGrepStale, isGrepStaleWithLiveDirty, type GrepParams } from '../grepState';
-import { getT } from '../i18n';
-import { isUnknownMethod, rpcErrorMessage } from '../rpcError';
+import { getT, trErr } from '../i18n';
+import { isUnknownMethod, rpcErrorMessage, type ErrorDetail } from '../rpcError';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
 import { lsGet, lsSet } from '../util';
@@ -10,6 +10,7 @@ import { Icon } from './Icon';
 import { askConfirm } from './Overlay';
 
 const tx = getT('grepPanel');
+const tUtil = getT('util');
 
 // The file panel's "Search", modelled on VS Code's search view: searches file contents in the working directory
 // (yi-agentd's fs.grep; git repos respect .gitignore), results grouped by file, one row per match. Clicking a match
@@ -70,7 +71,7 @@ interface Undo {
 
 interface ReplaceOut {
   files: { path: string; abs: string; count: number; before?: string | null; after?: string; modified?: number; size?: number }[];
-  skipped: { path: string; reason: string }[];
+  skipped: { path: string; reason: string; reasonDetail?: ErrorDetail | null }[];
 }
 
 const base = (p: string) => p.slice(p.lastIndexOf('/') + 1);
@@ -496,7 +497,10 @@ export function GrepPanel({
         );
       }
       if (skipped.length) {
-        const names = skipped.slice(0, 3).map((s) => `${base(s.path)}（${s.reason}）`).join('、');
+        const names = skipped
+          .slice(0, 3)
+          .map((s) => tx('skippedItem', { name: base(s.path), reason: trErr(s.reason, s.reasonDetail) }))
+          .join(tUtil('listSep'));
         toast(tx('filesNotReplaced', { length: skipped.length, names }), 'error');
       }
       setNonce((n) => n + 1);
@@ -576,7 +580,12 @@ export function GrepPanel({
       .then((r) => {
         const f = r.files[0];
         if (f?.after != null) onPreview(it.path, it.line, it.col, it.len, f.after);
-        else if (r.skipped[0]) toast(`${base(it.path)}：${r.skipped[0].reason}`, 'error');
+        else if (r.skipped[0]) {
+          toast(
+            tx('skippedToast', { name: base(it.path), reason: trErr(r.skipped[0].reason, r.skipped[0].reasonDetail) }),
+            'error',
+          );
+        }
       })
       .catch(errorToast);
   };

@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { getT, isEn, useLang } from '../i18n';
+import { getT, useLang } from '../i18n';
 import { fmtAt, fmtLeft, limitName, limitResumeAt } from '../limit';
 import { errorToast, toast } from '../store';
 import { rpc } from '../transport';
@@ -10,6 +10,7 @@ import { openMenu } from './Overlay';
 import { handoffSession } from './SessionActions';
 
 const t = getT('limitDock');
+const tLimit = getT('limit');
 
 /** Above the input box while an automatic continue is pending or paused after repeated limit hits */
 export function LimitDock({ hostId, info, connected }: { hostId: string; info: SessionInfo; connected: boolean }) {
@@ -106,7 +107,7 @@ export function LimitDock({ hostId, info, connected }: { hostId: string; info: S
         <div className="limit-dock" role="status">
           <Icon name="clock" size={14} />
           <span className="limit-dock-text">
-            <span>{isEn() ? `Usage limit reached${name ? ` (${name})` : ''}` : `额度已用完${name ? `（${name}）` : ''}`}</span>
+            <span>{name ? tLimit('usageLimitReachedWith', { extra: name }) : tLimit('usageLimitReached')}</span>
             <span className="limit-dock-when">
               {left > 0 ? (
                 <>

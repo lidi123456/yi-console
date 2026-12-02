@@ -111,7 +111,7 @@ impl Limits {
         e.1 += 1;
         if e.1 >= MAX_FAILS && e.2.is_none() {
             e.2 = Some(now + BAN_TIME);
-            eprintln!("{ip}: 鉴权失败 {} 次，拉黑 {} 分钟", e.1, BAN_TIME.as_secs() / 60);
+            eprintln!("{ip}: {} auth failures, banned for {} minutes", e.1, BAN_TIME.as_secs() / 60);
         }
     }
 }

@@ -296,7 +296,9 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
             {!isShell && !curJob?.running && curJob?.ok === false && (
               <div className="ss-banner err">
                 <Icon name="alert" size={14} />
-                <span className="grow">{curJob.error ? trErr(curJob.error) : tx('updateFailed')}</span>
+                <span className="grow">
+                  {curJob.error || curJob.errorDetail ? trErr(curJob.error ?? '', curJob.errorDetail) : tx('updateFailed')}
+                </span>
               </div>
             )}
             {!isShell && !curJob?.running && curNewer && curLatest?.latest && (
@@ -371,7 +373,16 @@ export function HostToolsSection({ host }: { host?: HostEntry }) {
                   />
                 </SettingRow>
                 {!isShell && curInfo?.available && latest !== null && !curNewer && (
-                  <SettingRow title={tx('update')} desc={curLatest?.latest ? tx('upToDate') : curLatest?.error ? trErr(curLatest.error) : undefined}>
+                  <SettingRow
+                    title={tx('update')}
+                    desc={
+                      curLatest?.latest
+                        ? tx('upToDate')
+                        : curLatest?.error || curLatest?.errorDetail
+                          ? trErr(curLatest.error ?? '', curLatest.errorDetail)
+                          : undefined
+                    }
+                  >
                     <button
                       type="button"
                       className="btn small"

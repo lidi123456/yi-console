@@ -1,4 +1,4 @@
-import { getT, isEn } from '../i18n';
+import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { errorToast, getState, handleSessionsRemoved, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
@@ -316,11 +316,10 @@ export async function deleteSession(hostId: string, info: SessionInfo, deletePro
 /** /clear: delete this session's chat history and reset usage; the next message starts a new tool session; the Yi Console session stays the same */
 export async function clearSession(hostId: string, info: SessionInfo) {
   const busy = info.status === 'running' || info.status === 'waiting-permission' || info.status === 'starting';
+  const tool = info.tool === 'claude' ? 'Claude Code' : tx('clearToolGeneric');
   const ok = await askConfirm({
     title: tx('clearThisConversation'),
-    message: isEn()
-      ? `Chat history will be permanently deleted, token usage and cost reset to zero, and ${info.tool === 'claude' ? 'Claude Code' : 'the tool'} will start fresh on the next message.${busy ? '\nThe current turn in progress will be interrupted.' : ''}`
-      : `聊天记录会被删除且无法恢复，token 和费用清零，下次发消息时 ${info.tool === 'claude' ? 'Claude Code' : '工具'}会从头开始，不记得之前的内容。${busy ? '\nAI 正在回复，这一轮会被中断。' : ''}`,
+    message: busy ? tx('clearConversationMessageBusy', { tool }) : tx('clearConversationMessage', { tool }),
     okText: tx('clear'),
     danger: true,
   });

@@ -7,5 +7,6 @@
   "overviewRuler": "Diff overview ruler",
   "rulerChunkTitle": "#{{index}}/{{total}} · L{{lines}} ({{stats}})",
   "rulerReviewTitle": "AI Review L{{line}}: {{title}}",
-  "rulerReviewTitleSimple": "AI Review L{{line}}"
+  "rulerReviewTitleSimple": "AI Review L{{line}}",
+  "unchangedLinesPhrase": "$ unchanged lines"
 }

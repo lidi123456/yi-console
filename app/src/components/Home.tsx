@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from 'react';
-import { getT, useLang } from '../i18n';
+import { getT, trErr, useLang } from '../i18n';
 import { fmtAt, fmtLeft, limitName, limitResumeAt } from '../limit';
 import { findSideChatParent, markSeen, needsAttention, projKey, relPath, unseenTurn, useNow, useSeenVersion } from '../overview';
 import { permLabel } from '../perm';
@@ -221,7 +221,7 @@ const AttnCard = memo(function AttnCard({ x, multi }: { x: Item; multi: boolean 
           </span>
           {p && (
             <code className={p.question ? 'ov-ask-q' : ''}>
-              {p.detailKind === 'file' && p.detail ? relPath(p.detail, s.cwd) : p.detail || p.title}
+              {p.detailKind === 'file' && p.detail ? relPath(p.detail, s.cwd) : p.detail || trErr(p.title, p.titleDetail)}
             </code>
           )}
         </div>

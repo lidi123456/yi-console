@@ -4,8 +4,9 @@
 //! on macOS, running from a DMG or Downloads gives a randomized path, so a registered autostart service wouldn't find it next time.
 //! So before each connection the yi-agentd shipped in the installer is synced here, and the daemon, bridge and autostart service all use this copy.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::{Path, PathBuf};
+use yi_proto::{error_codes, AppError};
 
 fn exe_name() -> &'static str {
     if cfg!(windows) {
@@ -49,7 +50,7 @@ pub fn sync_extras(bundled_dir: &Path) {
         let src = bundled_dir.join(name);
         if src.is_file() {
             if let Err(e) = sync_to(&src, &base_dir().join("bin").join(name)) {
-                eprintln!("同步 {name} 失败: {e:#}");
+                eprintln!("failed to sync {name}: {e:#}");
             }
         }
     }
@@ -62,10 +63,30 @@ fn sync_to(bundled: &Path, target: &Path) -> Result<PathBuf> {
     if same_content(bundled, target) {
         return Ok(target.to_path_buf());
     }
-    let dir = target.parent().context("yi-agentd 安装路径无效")?;
-    std::fs::create_dir_all(dir).with_context(|| format!("创建 {} 失败", dir.display()))?;
+    let dir = target.parent().ok_or_else(|| {
+        AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "deploy.invalidInstallPath",
+            "Invalid yi-agentd install path",
+        )
+    })?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        AppError::i18n(
+            "deploy.createDirFailed",
+            format!("Failed to create directory {}: {e}", dir.display()),
+        )
+        .param("path", dir.display().to_string())
+        .param("cause", e.to_string())
+    })?;
     let tmp = target.with_extension("new");
-    std::fs::copy(bundled, &tmp).with_context(|| format!("复制 yi-agentd 到 {} 失败", tmp.display()))?;
+    std::fs::copy(bundled, &tmp).map_err(|e| {
+        AppError::i18n(
+            "deploy.copyBinaryFailed",
+            format!("Failed to copy yi-agentd to {}: {e}", tmp.display()),
+        )
+        .param("path", tmp.display().to_string())
+        .param("cause", e.to_string())
+    })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -73,7 +94,13 @@ fn sync_to(bundled: &Path, target: &Path) -> Result<PathBuf> {
     }
     if std::fs::rename(&tmp, target).is_err() {
         // Windows: the target is running, move it aside first
-        std::fs::rename(target, &old).context("替换 yi-agentd 失败：旧文件被占用")?;
+        std::fs::rename(target, &old).map_err(|e| {
+            AppError::busy(
+                "deploy.replaceBusy",
+                format!("Failed to replace yi-agentd: existing binary is in use ({e})"),
+            )
+            .param("cause", e.to_string())
+        })?;
         std::fs::rename(&tmp, target)?;
     }
     Ok(target.to_path_buf())

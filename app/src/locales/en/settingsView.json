@@ -69,5 +69,9 @@
   "consoleMcpAutoApproveHint": "When enabled, high-impact system actions run immediately and leave an audit card in the timeline. Red-line actions (deleting sessions, changing host settings, credentials) remain strictly forbidden.",
   "consoleMcpAutonomousDomains": "Or allow autonomous execution per domain (when global auto-approve is off)",
   "consoleMcpDomainSession": "Session orchestration (create, send, interrupt, handoff, history import)",
-  "consoleMcpDomainWorktree": "Worktree management (add, remove, prune managed worktrees)"
+  "consoleMcpDomainWorktree": "Worktree management (add, remove, prune managed worktrees)",
+  "sampleStatusLineComment": "stdin is JSON (same format as Claude Code statusLine); the first output line is shown in the status bar",
+  "exampleSnippetReview": "Review this change: list bugs, edge cases, and simplifications. Do not edit yet.",
+  "exampleSnippetTest": "Add unit tests for the code just changed, covering the happy path and edge cases, then run them.",
+  "exampleSnippetExplain": "Explain how this code works, including the main data flow and call relationships."
 }

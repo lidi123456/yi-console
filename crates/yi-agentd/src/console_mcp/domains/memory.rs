@@ -80,7 +80,7 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
             );
             blocking_val(move || call_memory_undo(&h, &sid, &p, readonly_memory, &s, act, &a)).await
         }
-        _ => tool_error(&format!("未知操作：{NAME}.{}", act.name)),
+        _ => tool_error(&format!("Unknown action: {NAME}.{}", act.name)),
     }
 }
 
@@ -121,7 +121,7 @@ fn call_memory_move(
         Err(e) => return e,
     };
     if policy == "confirm" {
-        return tool_error("当前主机记忆写入策略为 confirm，暂不支持 AI 直接跨作用域移动记忆");
+        return tool_error("Host memory write policy is 'confirm'; AI cannot directly move memories across scopes");
     }
     let Some(id) = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return fq_schema_error("memory", act, "Missing required `id`.");
@@ -137,7 +137,7 @@ fn call_memory_move(
     let from_key = if from_scope == MemoryScope::Project {
         match resolved_proj.as_ref() {
             Some(p) => Some(p.key.as_str()),
-            None => return tool_error("当前目录未识别到项目，无法从 project 作用域移动记忆"),
+            None => return tool_error("Current directory is not recognized as a project; cannot move memory from project scope"),
         }
     } else {
         None
@@ -145,7 +145,7 @@ fn call_memory_move(
     let to_key = if to_scope == MemoryScope::Project {
         match resolved_proj.as_ref() {
             Some(p) => Some(p.key.as_str()),
-            None => return tool_error("当前目录未识别到项目，无法移动到 project 作用域"),
+            None => return tool_error("Current directory is not recognized as a project; cannot move memory to project scope"),
         }
     } else {
         None
@@ -202,7 +202,7 @@ fn call_memory_undo(
         Err(e) => return e,
     };
     if policy == "confirm" {
-        return tool_error("当前主机记忆写入策略为 confirm，暂不支持 AI 直接撤销记忆");
+        return tool_error("Host memory write policy is 'confirm'; AI cannot directly undo memory changes");
     }
     let Some(undo_id) = args["undoId"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return fq_schema_error("memory", act, "Missing required `undoId`.");

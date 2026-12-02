@@ -4,7 +4,7 @@ import { useBack } from '../back';
 import { getT, trErr } from '../i18n';
 import { errorToast } from '../store';
 import { rpc } from '../transport';
-import type { SessionInfo } from '../types';
+import type { ErrorDetail, SessionInfo } from '../types';
 import { Icon } from './Icon';
 
 const t = getT('computerUse');
@@ -23,6 +23,7 @@ interface DesktopState {
   /** macOS: the driver's grants, read while computer use is on */
   permissions?: { accessibility: boolean; screenRecording: boolean };
   driverError?: string;
+  driverErrorDetail?: ErrorDetail | null;
 }
 
 export function ComputerUsePanel({
@@ -80,7 +81,7 @@ export function ComputerUsePanel({
       setState(await rpc(hostId, 'session.computerUse', { sessionId: info.id, action }));
       setOpen(false);
     } catch (e) {
-      setError(trErr(e instanceof Error ? e.message : String(e)));
+      setError(trErr(e));
       errorToast(e);
     } finally {
       setBusy(false);
@@ -91,7 +92,7 @@ export function ComputerUsePanel({
     try {
       setState(await rpc(hostId, 'session.computerUse', { sessionId: info.id, action: `settings:${kind}` }));
     } catch (e) {
-      setError(trErr(e instanceof Error ? e.message : String(e)));
+      setError(trErr(e));
     }
   };
   const statusLabel =
@@ -175,9 +176,9 @@ export function ComputerUsePanel({
                     <p className="muted small">{t('permissionsRetry')}</p>
                   </div>
                 )}
-                {state.enabled && state.driverError && (
+                {state.enabled && (state.driverError || state.driverErrorDetail) && (
                   <p className="error-text" role="alert">
-                    {t('driverError', { message: trErr(state.driverError) })}
+                    {t('driverError', { message: trErr(state.driverError ?? '', state.driverErrorDetail) })}
                   </p>
                 )}
                 {error && (

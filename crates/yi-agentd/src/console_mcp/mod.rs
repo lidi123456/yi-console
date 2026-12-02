@@ -24,7 +24,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use yi_proto::{methods, EventBody, PendingConsoleConfirm};
+use yi_proto::{error_codes, methods, AppError, ErrorDetail, EventBody, PendingConsoleConfirm};
 
 pub const SERVER: &str = "yi_console";
 pub const TOOLS: &[&str] = &["yi_guide", "yi_call"];
@@ -109,7 +109,12 @@ impl ConsoleMcp {
     /// Ensure a structured AI session has a ticket file and grant so it can talk to `console.mcp`.
     pub fn ensure_session(&self, sid: &str, cwd: &Path, readonly_memory: bool) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
-            bail!("会话 ID 无效");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.invalidId",
+                "Invalid session ID",
+            )
+            .into());
         }
         let path = self.ticket_path(sid);
         let mut grants = self.grants.lock().unwrap();
@@ -223,7 +228,14 @@ impl ConsoleMcp {
             let mut map = self.pending_confirms.lock().unwrap();
             let count = map.values().filter(|p| p.session_id == sid).count();
             if count >= MAX_PENDING_CONFIRMS_PER_SESSION {
-                bail!("当前会话待确认操作过多（上限 {MAX_PENDING_CONFIRMS_PER_SESSION}），请先处理已有确认卡片");
+                return Err(AppError::busy(
+                    "console.tooManyPendingConfirms",
+                    format!(
+                        "Too many pending confirmation requests in this session (limit {MAX_PENDING_CONFIRMS_PER_SESSION}); resolve existing confirmation cards first"
+                    ),
+                )
+                .param("max", MAX_PENDING_CONFIRMS_PER_SESSION as u64)
+                .into());
             }
             hub.store.save_console_pending_confirm(&item)?;
             map.insert(confirm_id.clone(), item.clone());
@@ -238,6 +250,7 @@ impl ConsoleMcp {
                 summary,
                 args,
                 result_summary: None,
+                result_detail: None,
             },
         );
         hub.publish(
@@ -264,10 +277,17 @@ impl ConsoleMcp {
             .lock()
             .unwrap()
             .remove(confirm_id)
-            .ok_or_else(|| anyhow!("确认请求不存在或已处理：{confirm_id}"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "console.confirmNotFound",
+                    "Confirmation request not found or expired",
+                )
+            })?;
         let _ = hub.store.delete_console_pending_confirm(confirm_id);
 
         if !approve {
+            let detail = ErrorDetail::new("console.rejectedByUser");
             hub.desktop_event(
                 &item.session_id,
                 EventBody::ConsoleAction {
@@ -277,7 +297,8 @@ impl ConsoleMcp {
                     action: item.action.clone(),
                     summary: item.summary.clone(),
                     args: item.args.clone(),
-                    result_summary: Some("用户已拒绝".into()),
+                    result_summary: Some("Rejected by user".into()),
+                    result_detail: Some(detail.clone()),
                 },
             );
             hub.publish(
@@ -293,15 +314,24 @@ impl ConsoleMcp {
                 "ok": true,
                 "confirmId": item.confirm_id,
                 "status": "rejected",
-                "resultSummary": "用户已拒绝",
+                "resultSummary": "Rejected by user",
+                "resultDetail": detail,
             }));
         }
 
         let caller = hub.info(&item.session_id)?;
         let Some((dom, act)) = CONSOLE_SPEC.find_action(Some(&item.domain), &item.action) else {
-            bail!("未知操作：{}.{}", item.domain, item.action);
+            let fq = format!("{}.{}", item.domain, item.action);
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "console.unknownAction",
+                format!("Unknown action: {fq}"),
+            )
+            .param("action", fq)
+            .into());
         };
-        let res = domains::execute_confirm(hub, &caller, dom.name, act, &item.args).await;
+        let exec = domains::execute_confirm_with_detail(hub, &caller, dom.name, act, &item.args).await;
+        let res = exec.value;
         let is_err = res["isError"].as_bool().unwrap_or(false);
         let result_text = res["content"][0]["text"]
             .as_str()
@@ -309,6 +339,13 @@ impl ConsoleMcp {
             .chars()
             .take(400)
             .collect::<String>();
+        let result_detail = exec.detail.or_else(|| {
+            if is_err {
+                Some(ErrorDetail::new("console.actionFailed").param("cause", result_text.as_str()))
+            } else {
+                Some(ErrorDetail::new("console.actionExecuted"))
+            }
+        });
         let final_status = if is_err { "failed" } else { "approved" };
         hub.desktop_event(
             &item.session_id,
@@ -320,6 +357,7 @@ impl ConsoleMcp {
                 summary: item.summary.clone(),
                 args: item.args.clone(),
                 result_summary: Some(result_text.clone()),
+                result_detail: result_detail.clone(),
             },
         );
         hub.publish(
@@ -332,13 +370,19 @@ impl ConsoleMcp {
             }),
         );
         if is_err {
-            bail!("{result_text}");
+            return Err(AppError {
+                code: exec.error_code.unwrap_or(error_codes::INTERNAL),
+                message: result_text,
+                detail: result_detail,
+            }
+            .into());
         }
         Ok(json!({
             "ok": true,
             "confirmId": item.confirm_id,
             "status": final_status,
             "resultSummary": result_text,
+            "resultDetail": result_detail,
             "result": res["structuredContent"].clone(),
         }))
     }
@@ -351,19 +395,35 @@ impl ConsoleMcp {
         packet: Value,
         pid: Option<u32>,
     ) -> Result<Value> {
-        let pid = pid.ok_or_else(|| anyhow!("无法确认 yi_console 代理进程"))?;
+        let pid = pid.ok_or_else(|| {
+            AppError::unauthorized(
+                "console.proxyPidUnknown",
+                "Unable to verify yi_console proxy process",
+            )
+        })?;
         {
             let mut grants = self.grants.lock().unwrap();
-            let g = grants
-                .get_mut(sid)
-                .ok_or_else(|| anyhow!("当前会话未启用 yi_console 网关"))?;
+            let g = grants.get_mut(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "console.mcpNotEnabled",
+                    "yi_console gateway is not enabled for this session",
+                )
+            })?;
             if g.ticket != ticket {
-                bail!("yi_console 代理凭据已失效，请重新打开会话");
+                return Err(AppError::unauthorized(
+                    "console.ticketInvalid",
+                    "yi_console proxy ticket is no longer valid; reopen the session",
+                )
+                .into());
             }
             let parent = process::parent(pid);
             match proxy_access(g.proxy, pid, parent, process::alive) {
                 ProxyAccess::Deny => {
-                    bail!("yi_console 只接受 AI 工具自己启动的代理，请直接调用 yi_guide / yi_call 工具")
+                    return Err(AppError::forbidden(
+                        "console.proxyDenied",
+                        "yi_console only accepts the proxy started by the AI tool itself; call yi_guide / yi_call tools directly",
+                    )
+                    .into());
                 }
                 ProxyAccess::Bind => g.proxy = Some((pid, parent)),
                 ProxyAccess::Allow => {}
@@ -381,11 +441,18 @@ impl ConsoleMcp {
     ) -> Result<Value> {
         let (cwd, readonly_memory) = {
             let grants = self.grants.lock().unwrap();
-            let g = grants
-                .get(sid)
-                .ok_or_else(|| anyhow!("当前会话未启用 yi_console 网关"))?;
+            let g = grants.get(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "console.mcpNotEnabled",
+                    "yi_console gateway is not enabled for this session",
+                )
+            })?;
             if g.ticket != ticket {
-                bail!("yi_console 代理凭据已失效，请重新打开会话");
+                return Err(AppError::unauthorized(
+                    "console.ticketInvalid",
+                    "yi_console proxy ticket is no longer valid; reopen the session",
+                )
+                .into());
             }
             (g.cwd.clone(), g.readonly_memory)
         };
@@ -403,7 +470,7 @@ impl ConsoleMcp {
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "prompts/list" => Ok(json!({"prompts": []})),
             "tools/call" => self.tool_call(hub, sid, &cwd, readonly_memory, params).await,
-            m => bail!("不支持的 yi_console MCP 请求：{m}"),
+            m => bail!("Unsupported yi_console MCP request: {m}"),
         }
     }
 
@@ -417,16 +484,16 @@ impl ConsoleMcp {
     ) -> Result<Value> {
         let tool = params["name"]
             .as_str()
-            .ok_or_else(|| anyhow!("缺少工具名称"))?;
+            .ok_or_else(|| anyhow!("Missing tool name"))?;
         if !is_known_tool(tool) {
-            bail!("未知的 yi_console 工具：{tool}");
+            bail!("Unknown yi_console tool: {tool}");
         }
         let mut args_map = params["arguments"].as_object().cloned().unwrap_or_default();
         args_map.remove("__tool_use_purpose");
         args_map.remove("toolSummary");
         let args = Value::Object(args_map);
         if serde_json::to_vec(&args)?.len() > 256 * 1024 {
-            return Ok(tool_error("工具参数过大"));
+            return Ok(tool_error("Tool arguments are too large"));
         }
 
         // Handle legacy flat tool names transparently for resumed pre-upgrade sessions
@@ -525,7 +592,7 @@ impl ConsoleMcp {
                     &json!({"action": "review.diff", "args": args}),
                 )
                 .await),
-            _ => bail!("未知的 yi_console 工具：{tool}"),
+            _ => bail!("Unknown yi_console tool: {tool}"),
         }
     }
 
@@ -539,7 +606,7 @@ impl ConsoleMcp {
         raw_args: &Value,
     ) -> Value {
         let Ok(caller) = hub.info(caller_sid) else {
-            return tool_error("当前会话不存在");
+            return tool_error("Current session does not exist");
         };
         let settings = hub.settings.read().unwrap().clone();
         let (dom, act, inner) =
@@ -574,7 +641,8 @@ impl ConsoleMcp {
                 };
             }
             // Autonomous execution: execute immediately and emit an audit ConsoleAction event
-            let res = domains::execute_confirm(hub, &caller, dom.name, act, &inner).await;
+            let exec = domains::execute_confirm_with_detail(hub, &caller, dom.name, act, &inner).await;
+            let res = exec.value;
             let is_err = res["isError"].as_bool().unwrap_or(false);
             let result_text = res["content"][0]["text"]
                 .as_str()
@@ -582,6 +650,13 @@ impl ConsoleMcp {
                 .chars()
                 .take(400)
                 .collect::<String>();
+            let result_detail = exec.detail.or_else(|| {
+                if is_err {
+                    Some(ErrorDetail::new("console.actionFailed").param("cause", result_text.as_str()))
+                } else {
+                    Some(ErrorDetail::new("console.actionExecuted"))
+                }
+            });
             hub.desktop_event(
                 caller_sid,
                 EventBody::ConsoleAction {
@@ -592,6 +667,7 @@ impl ConsoleMcp {
                     summary,
                     args: inner,
                     result_summary: Some(result_text),
+                    result_detail,
                 },
             );
             return res;
@@ -610,7 +686,7 @@ impl ConsoleMcp {
 
 fn call_guide(hub: &Hub, caller_sid: &str, args: &Value) -> Value {
     let Ok(caller) = hub.info(caller_sid) else {
-        return tool_error("当前会话不存在");
+        return tool_error("Current session does not exist");
     };
     let settings = hub.settings.read().unwrap().clone();
     let wt_ctx = caller.worktree.as_ref().map(|w| {
@@ -660,8 +736,8 @@ pub fn proxy_main(args: &[String]) -> Result<()> {
         StdioProxyConfig {
             method: methods::CONSOLE_MCP,
             timeout_secs: 330,
-            missing_ticket_err: "缺少 yi_console 连接凭据",
-            invalid_ticket_err: "yi_console 连接凭据无效",
+            missing_ticket_err: "Missing yi_console connection ticket",
+            invalid_ticket_err: "Invalid yi_console connection ticket",
             require_server: false,
         },
     )

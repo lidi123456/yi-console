@@ -1,6 +1,6 @@
 use super::helpers::{
-    attr, batch_trust_of, card, clip, final_text, fmt_tokens, follow_up, in_active_hours, local_day, local_midnight, now_ms, session_tokens,
-    short_id, truncate,
+    attr, batch_trust_of, card, clip, final_text, fmt_tokens, follow_up, in_active_hours, is_session_not_found, local_day, local_midnight,
+    now_ms, session_tokens, short_id, truncate,
 };
 use super::{Engine, Inbox, TurnTrust, ENGINE_ORIGIN};
 use crate::config::{Accept, Ambient, BotConfig};
@@ -12,6 +12,7 @@ use crate::tools::{self, OFFLINE_MARK, TASK_SERVER};
 use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use yi_proto::{error_codes, AppError};
 
 impl Engine {
     pub(super) fn push(&self, bot_id: &str, text: String, wake: bool) {
@@ -132,7 +133,13 @@ impl Engine {
             .as_ref()
             .filter(|sr| sr.session_id == sid)
             .cloned()
-            .ok_or_else(|| anyhow::anyhow!("Bot 会话不存在或不匹配"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.sessionNotFound",
+                    "Bot session not found or does not match",
+                )
+            })?;
         let slash = Self::bypass_bot_sync(&row.config.bot.tool, &text);
         if slash || !row.config.enabled {
             let mut msg = json!({"sessionId": sid, "text": text, "queue": queue});
@@ -317,11 +324,10 @@ impl Engine {
                     rt.memories_due |= memories_due;
                     rt.sops_due |= rt_sops_due;
                     rt.turn_trust = TurnTrust::Owner;
-                    let msg = format!("{e:#}");
-                    if msg.contains("会话不存在") {
+                    if is_session_not_found(&e) {
                         (vec![], vec![], true, false)
                     } else {
-                        rt.error = Some(msg);
+                        rt.error = Some(format!("{e:#}"));
                         (vec![], vec![], false, false)
                     }
                 }

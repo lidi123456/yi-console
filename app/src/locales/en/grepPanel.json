@@ -37,5 +37,7 @@
   "occurrenceCount_one": "{{count}} occurrence",
   "occurrenceCount_other": "{{count}} occurrences",
   "fileCount_one": "{{count}} file",
-  "fileCount_other": "{{count}} files"
+  "fileCount_other": "{{count}} files",
+  "skippedItem": "{{name}} ({{reason}})",
+  "skippedToast": "{{name}}: {{reason}}"
 }

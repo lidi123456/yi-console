@@ -1,7 +1,7 @@
 import QRCode from 'qrcode';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { readClipboard, writeClipboard } from '../../clipboard';
-import { getT, useLang } from '../../i18n';
+import { getT, trErr, useLang } from '../../i18n';
 import {
   errorToast,
   getState,
@@ -14,7 +14,7 @@ import {
   type HostEntry,
 } from '../../store';
 import { hubCall, rpc } from '../../transport';
-import type { HostConfig, SshTarget } from '../../types';
+import type { ErrorDetail, HostConfig, SshTarget } from '../../types';
 import { Icon } from '../Icon';
 import { askConfirm, askText } from '../Overlay';
 import { canScanQr, QrScanner } from '../QrScanner';
@@ -61,6 +61,7 @@ interface RelayInfo {
   deviceId?: string;
   name?: string;
   error?: string;
+  errorDetail?: ErrorDetail | null;
   clients?: number;
 }
 
@@ -332,9 +333,9 @@ function LocalRelaySection({ hostId }: { hostId: string }) {
         ) : null}
       </SettingRow>
 
-      {info.error && !changing && (
+      {(info.error || info.errorDetail) && !changing && (
         <div style={{ padding: '0 16px 10px' }}>
-          <div className="error-text small">{info.error}</div>
+          <div className="error-text small">{trErr(info.error ?? '', info.errorDetail)}</div>
         </div>
       )}
 
@@ -1073,7 +1074,9 @@ export function HostConnectSection({
             host.status.status === 'error' && (
               <div className="ss-banner err">
                 <Icon name="alert" size={14} />
-                <span className="grow">{host.status.error?.replace(/^[A-Z_]+:/, '')}</span>
+                <span className="grow">
+                  {trErr(host.status.error?.replace(/^[A-Z_]+:/, '') ?? '', host.status.errorDetail)}
+                </span>
               </div>
             )
           )}

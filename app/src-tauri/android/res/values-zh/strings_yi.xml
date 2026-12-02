@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="yi_open_other_browser">用其他浏览器打开</string>
+  <string name="yi_browser_loading">加载中…</string>
+  <string name="yi_browser_close">关闭</string>
+  <string name="yi_browser_more">更多</string>
+  <string name="yi_browser_back">后退</string>
+  <string name="yi_browser_forward">前进</string>
+  <string name="yi_browser_reload">刷新页面</string>
+  <string name="yi_browser_stop">停止加载</string>
+  <string name="yi_browser_copy_link">复制链接</string>
+  <string name="yi_browser_link_copied">已复制链接</string>
+  <string name="yi_browser_share_link">分享链接</string>
+  <string name="yi_browser_open_external">用外部浏览器打开</string>
+  <string name="yi_browser_desktop_site">桌面版网页</string>
+  <string name="yi_browser_error_title">无法打开此网页</string>
+  <string name="yi_browser_error_badge">无法加载页面</string>
+  <string name="yi_browser_retry">重试</string>
+  <string name="yi_browser_download_title">下载文件</string>
+  <string name="yi_browser_download_open">用外部浏览器打开</string>
+  <string name="yi_browser_cancel">取消</string>
+  <string name="yi_browser_blocked_scheme">已阻止非网页跳转</string>
+  <string name="yi_browser_ssl_error">SSL 证书校验失败</string>
+  <string name="yi_browser_render_gone">网页进程意外退出</string>
+  <string name="yi_browser_download_body">是否使用外部浏览器打开并下载“%1$s”？</string>
+  <string name="yi_bg_channel_service">后台连接服务</string>
+  <string name="yi_bg_channel_messages">对话消息通知</string>
+  <string name="yi_bg_channel_approvals">审批与提问提醒</string>
+  <string name="yi_bg_running">后台运行中</string>
+  <string name="yi_bg_running_hosts">后台运行中 · 已连接 %1$d/%2$d 台主机</string>
+  <string name="yi_bg_stop">退出后台</string>
+</resources>

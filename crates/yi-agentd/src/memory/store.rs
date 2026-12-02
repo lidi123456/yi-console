@@ -7,7 +7,7 @@
 //! - `.history/<undo_id>.json` (pre-write/delete backups for 1-click undo)
 //! - `pending.json` (AI-proposed saves/deletes awaiting confirmation when `writePolicy == "confirm"`)
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use yi_proto::{
-    MemoryEntry, MemoryImportCandidate, MemoryMeta, MemoryMode, MemoryProjectInfo, MemoryScope,
-    MemorySettings, PendingMemory,
+    error_codes, AppError, MemoryEntry, MemoryImportCandidate, MemoryMeta, MemoryMode,
+    MemoryProjectInfo, MemoryScope, MemorySettings, PendingMemory,
 };
 
 pub const MAX_CONTENT_BYTES: usize = 24 * 1024;
@@ -204,7 +204,13 @@ impl MemoryStore {
             MemoryScope::Project => {
                 let key = project_key
                     .filter(|k| valid_project_key(k))
-                    .ok_or_else(|| anyhow!("缺少有效的项目标识"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "memory.missingProjectKey",
+                            "Missing a valid project key",
+                        )
+                    })?;
                 Ok(self.project_dir(key).join(format!("{id}.md")))
             }
         }
@@ -299,12 +305,22 @@ impl MemoryStore {
     pub fn rebind_project(&self, project_key: &str, cwd: &Path) -> Result<MemoryProjectInfo> {
         let _g = self.io_lock.lock().unwrap();
         if !valid_project_key(project_key) {
-            bail!("项目标识无效");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "memory.invalidProjectKey",
+                "Invalid project key",
+            )
+            .into());
         }
         let dir = self.project_dir(project_key);
         let manifest = dir.join("project.json");
         if !dir.is_dir() {
-            bail!("找不到对应的项目记忆目录");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "memory.projectDirNotFound",
+                "Project memory directory not found",
+            )
+            .into());
         }
         let expanded = expand_cwd(cwd);
         let (git_common, root_path) = detect_git_repo(&expanded);
@@ -491,7 +507,13 @@ impl MemoryStore {
         let pkey = self.resolve_effective_project_key(scope, project_key, cwd)?;
         let path = self.entry_path(scope, pkey.as_deref(), id)?;
         if !path.is_file() {
-            bail!("找不到记忆：{id}");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "memory.notFound",
+                format!("Memory not found: {id}"),
+            )
+            .param("id", id)
+            .into());
         }
         read_entry_file(&path, scope, pkey.as_deref(), id)
     }
@@ -507,17 +529,31 @@ impl MemoryStore {
             MemoryScope::Project => {
                 if let Some(k) = project_key.filter(|k| !k.trim().is_empty()) {
                     if !valid_project_key(k) {
-                        bail!("项目标识无效");
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "memory.invalidProjectKey",
+                            "Invalid project key",
+                        )
+                        .into());
                     }
                     return Ok(Some(k.to_string()));
                 }
                 if let Some(c) = cwd {
-                    let info = self
-                        .resolve_project(c)
-                        .ok_or_else(|| anyhow!("当前目录不是项目目录，无法保存项目记忆"))?;
+                    let info = self.resolve_project(c).ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "memory.notProjectDir",
+                            "Current directory is not a project directory",
+                        )
+                    })?;
                     return Ok(Some(info.key));
                 }
-                bail!("项目记忆需要指定项目标识或工作目录")
+                Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "memory.projectRequired",
+                    "Project memory requires a project key or working directory",
+                )
+                .into())
             }
         }
     }
@@ -531,17 +567,34 @@ impl MemoryStore {
         validate_id(&input.id)?;
         let content = normalize_newlines(&input.content).trim_end().to_string();
         if content.trim().is_empty() {
-            bail!("记忆正文不能为空");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "memory.emptyContent",
+                "Memory content cannot be empty",
+            )
+            .into());
         }
         if content.len() > MAX_CONTENT_BYTES {
-            bail!("记忆正文超过上限（最多 {} KB）", MAX_CONTENT_BYTES / 1024);
+            let max_kb = (MAX_CONTENT_BYTES / 1024) as u64;
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "memory.contentTooLarge",
+                format!("Memory content exceeds the limit (max {max_kb} KB)"),
+            )
+            .param("maxKb", max_kb)
+            .into());
         }
         let (project_key, project_name) = match input.scope {
             MemoryScope::Global => (None, None),
             MemoryScope::Project => {
                 if let Some(k) = input.project_key.as_deref().filter(|s| !s.trim().is_empty()) {
                     if !valid_project_key(k) {
-                        bail!("项目标识无效");
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "memory.invalidProjectKey",
+                            "Invalid project key",
+                        )
+                        .into());
                     }
                     let info = self.project_info(k).or_else(|| {
                         input.cwd.as_deref().and_then(|c| self.resolve_project(c)).filter(|p| p.key == k)
@@ -551,13 +604,22 @@ impl MemoryStore {
                     }
                     (Some(k.to_string()), info.map(|p| p.display_name))
                 } else if let Some(c) = input.cwd.as_deref() {
-                    let info = self
-                        .resolve_project(c)
-                        .ok_or_else(|| anyhow!("当前目录不是项目目录，请改存为全局记忆"))?;
+                    let info = self.resolve_project(c).ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "memory.notProjectDirSaveGlobal",
+                            "Current directory is not a project directory; save as a global memory instead",
+                        )
+                    })?;
                     self.ensure_project_manifest(&info)?;
                     (Some(info.key), Some(info.display_name))
                 } else {
-                    bail!("项目记忆需要指定项目标识或工作目录");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "memory.projectRequired",
+                        "Project memory requires a project key or working directory",
+                    )
+                    .into());
                 }
             }
         };
@@ -570,7 +632,13 @@ impl MemoryStore {
         if let Some(old_id) = prev_id_renamed {
             validate_id(old_id)?;
             if path.is_file() {
-                bail!("目标记忆标识已存在：{}", input.id);
+                return Err(AppError::coded(
+                    error_codes::ALREADY_EXISTS,
+                    "memory.idAlreadyExists",
+                    format!("Memory ID already exists: {}", input.id),
+                )
+                .param("id", input.id.as_str())
+                .into());
             }
         }
 
@@ -590,7 +658,13 @@ impl MemoryStore {
         if existing.is_none() {
             let current_count = self.list_dir_metas(input.scope, project_key.as_deref()).len();
             if current_count >= MAX_ITEMS_PER_SCOPE {
-                bail!("当前作用域的记忆已达上限（最多 {MAX_ITEMS_PER_SCOPE} 条），请先合并或删除旧记忆");
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "memory.scopeLimitReached",
+                    format!("Memory limit reached for this scope (max {MAX_ITEMS_PER_SCOPE}); merge or delete older memories first"),
+                )
+                .param("max", MAX_ITEMS_PER_SCOPE as u64)
+                .into());
             }
         }
 
@@ -726,7 +800,13 @@ impl MemoryStore {
         let pkey = self.resolve_effective_project_key(scope, project_key, cwd)?;
         let path = self.entry_path(scope, pkey.as_deref(), id)?;
         if !path.is_file() {
-            bail!("找不到记忆：{id}");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "memory.notFound",
+                format!("Memory not found: {id}"),
+            )
+            .param("id", id)
+            .into());
         }
         let existing = read_entry_file(&path, scope, pkey.as_deref(), id)?;
         let raw = std::fs::read_to_string(&path)?;
@@ -775,7 +855,13 @@ impl MemoryStore {
 
         let src_path = self.entry_path(from_scope, from_project_key, id)?;
         if !src_path.is_file() {
-            bail!("找不到要移动的记忆：{id}");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "memory.moveSourceNotFound",
+                format!("Memory to move not found: {id}"),
+            )
+            .param("id", id)
+            .into());
         }
         let src_raw = std::fs::read_to_string(&src_path)?;
         let mut entry = read_entry_file(&src_path, from_scope, from_project_key, id)?;
@@ -785,7 +871,12 @@ impl MemoryStore {
             MemoryScope::Project => {
                 if let Some(k) = to_project_key.filter(|s| !s.trim().is_empty()) {
                     if !valid_project_key(k) {
-                        bail!("目标项目标识无效");
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "memory.invalidTargetProjectKey",
+                            "Invalid target project key",
+                        )
+                        .into());
                     }
                     let info = self.project_info(k);
                     if let Some(ref p) = info {
@@ -793,13 +884,22 @@ impl MemoryStore {
                     }
                     (Some(k.to_string()), info.map(|p| p.display_name))
                 } else if let Some(c) = cwd {
-                    let info = self
-                        .resolve_project(c)
-                        .ok_or_else(|| anyhow!("当前目录不是项目目录"))?;
+                    let info = self.resolve_project(c).ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "memory.notProjectDir",
+                            "Current directory is not a project directory",
+                        )
+                    })?;
                     self.ensure_project_manifest(&info)?;
                     (Some(info.key), Some(info.display_name))
                 } else {
-                    bail!("移动到项目记忆需要指定目标项目");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "memory.moveTargetProjectRequired",
+                        "Moving to project scope requires specifying a target project",
+                    )
+                    .into());
                 }
             }
         };
@@ -813,12 +913,24 @@ impl MemoryStore {
             });
         }
         if dst_path.is_file() {
-            bail!("目标位置已存在同名记忆：{target_id}");
+            return Err(AppError::coded(
+                error_codes::ALREADY_EXISTS,
+                "memory.targetAlreadyExists",
+                format!("A memory with this ID already exists at the destination: {target_id}"),
+            )
+            .param("id", target_id)
+            .into());
         }
 
         let current_count = self.list_dir_metas(to_scope, dst_key.as_deref()).len();
         if current_count >= MAX_ITEMS_PER_SCOPE {
-            bail!("目标作用域的记忆已达上限（最多 {MAX_ITEMS_PER_SCOPE} 条）");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "memory.targetScopeLimitReached",
+                format!("Destination scope has reached the memory limit (max {MAX_ITEMS_PER_SCOPE})"),
+            )
+            .param("max", MAX_ITEMS_PER_SCOPE as u64)
+            .into());
         }
 
         entry.meta.id = target_id.to_string();
@@ -874,51 +986,93 @@ impl MemoryStore {
     ) -> Result<UndoOutcome> {
         let _g = self.io_lock.lock().unwrap();
         if !valid_simple_token(undo_id) {
-            bail!("撤销标识无效");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "memory.invalidUndoId",
+                "Invalid undo ID",
+            )
+            .into());
         }
         let hpath = self.history_dir().join(format!("{undo_id}.json"));
         if !hpath.is_file() {
-            bail!("没有找到对应的历史记录，可能已经撤销或过期");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "memory.undoHistoryNotFound",
+                "History record not found; it may have already been undone or expired",
+            )
+            .into());
         }
         let rec: HistoryRecord = serde_json::from_slice(&std::fs::read(&hpath)?)?;
         if let Some(allowed_project_key) = scope_guard {
             if rec.scope == MemoryScope::Project
                 && (allowed_project_key.is_none() || rec.project_key.as_deref() != allowed_project_key)
             {
-                bail!("不允许撤销其他项目的记忆变更");
+                return Err(AppError::forbidden(
+                    "memory.undoOtherProjectForbidden",
+                    "Cannot undo memory changes belonging to another project",
+                )
+                .into());
             }
             if rec.from_scope == Some(MemoryScope::Project)
                 && (allowed_project_key.is_none()
                     || rec.from_project_key.as_deref() != allowed_project_key)
             {
-                bail!("不允许撤销其他项目的记忆变更");
+                return Err(AppError::forbidden(
+                    "memory.undoOtherProjectForbidden",
+                    "Cannot undo memory changes belonging to another project",
+                )
+                .into());
             }
         }
         let target_path = self.entry_path(rec.scope, rec.project_key.as_deref(), &rec.id)?;
         match rec.kind.as_str() {
             "create" => {
                 if !target_path.is_file() {
-                    bail!("目标记忆已不存在，无法撤销创建");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "memory.undoCreateMissing",
+                        "Target memory no longer exists; cannot undo creation",
+                    )
+                    .into());
                 }
                 if let Some(expected) = &rec.after_raw {
                     let actual = std::fs::read_to_string(&target_path)?;
                     if actual != *expected {
-                        bail!("目标记忆在创建后已被修改，为防数据丢失已取消撤销");
+                        return Err(AppError::coded(
+                            error_codes::CONFLICT,
+                            "memory.undoCreateModified",
+                            "Target memory was modified after creation; undo cancelled to prevent data loss",
+                        )
+                        .into());
                     }
                 }
                 std::fs::remove_file(&target_path)?;
             }
             "overwrite" => {
                 let Some(prev_raw) = &rec.previous_raw else {
-                    bail!("缺少覆写前的历史内容，无法撤销");
+                    return Err(AppError::i18n(
+                        "memory.undoOverwriteMissingPrev",
+                        "Missing previous content snapshot; cannot undo overwrite",
+                    )
+                    .into());
                 };
                 if !target_path.is_file() {
-                    bail!("目标记忆已不存在，无法撤销覆写");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "memory.undoOverwriteMissing",
+                        "Target memory no longer exists; cannot undo overwrite",
+                    )
+                    .into());
                 }
                 if let Some(expected) = &rec.after_raw {
                     let actual = std::fs::read_to_string(&target_path)?;
                     if actual != *expected {
-                        bail!("目标记忆在修改后又有新改动，为防覆盖已取消撤销");
+                        return Err(AppError::coded(
+                            error_codes::CONFLICT,
+                            "memory.undoOverwriteModified",
+                            "Target memory has newer changes; undo cancelled to avoid overwriting them",
+                        )
+                        .into());
                     }
                 }
                 if let Some(parent) = target_path.parent() {
@@ -928,10 +1082,19 @@ impl MemoryStore {
             }
             "delete" => {
                 let Some(prev_raw) = &rec.previous_raw else {
-                    bail!("缺少删除前的历史内容，无法撤销");
+                    return Err(AppError::i18n(
+                        "memory.undoDeleteMissingPrev",
+                        "Missing pre-delete content snapshot; cannot undo deletion",
+                    )
+                    .into());
                 };
                 if target_path.exists() {
-                    bail!("目标位置已重新创建同名记忆，为防覆盖已取消撤销");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "memory.undoDeleteConflict",
+                        "A memory with the same ID was recreated at the destination; undo cancelled to avoid overwriting it",
+                    )
+                    .into());
                 }
                 if let Some(parent) = target_path.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -942,20 +1105,39 @@ impl MemoryStore {
                 let (Some(fs), Some(fid), Some(raw)) =
                     (rec.from_scope, rec.from_id.as_deref(), rec.from_raw.as_deref())
                 else {
-                    bail!("移动历史记录不完整，无法撤销");
+                    return Err(AppError::i18n(
+                        "memory.undoMoveIncomplete",
+                        "Move history record is incomplete; cannot undo",
+                    )
+                    .into());
                 };
                 if !target_path.is_file() {
-                    bail!("移动后的记忆已不存在，无法撤销");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "memory.undoMoveMissing",
+                        "Moved memory no longer exists; cannot undo",
+                    )
+                    .into());
                 }
                 if let Some(expected) = &rec.after_raw {
                     let actual = std::fs::read_to_string(&target_path)?;
                     if actual != *expected {
-                        bail!("移动后的记忆已被修改，为防覆盖已取消撤销");
+                        return Err(AppError::coded(
+                            error_codes::CONFLICT,
+                            "memory.undoMoveModified",
+                            "Moved memory was modified; undo cancelled to avoid overwriting changes",
+                        )
+                        .into());
                     }
                 }
                 let orig = self.entry_path(fs, rec.from_project_key.as_deref(), fid)?;
                 if orig.exists() {
-                    bail!("原位置已重新创建同名记忆，为防覆盖已取消撤销");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "memory.undoMoveOriginConflict",
+                        "A memory with the same ID was recreated at the original location; undo cancelled to avoid overwriting it",
+                    )
+                    .into());
                 }
                 if let Some(parent) = orig.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -964,7 +1146,13 @@ impl MemoryStore {
                 atomic_write(&orig, raw.as_bytes())?;
                 std::fs::remove_file(&target_path)?;
             }
-            _ => bail!("不支持的历史记录类型"),
+            _ => {
+                return Err(AppError::unsupported(
+                    "memory.undoUnsupportedType",
+                    "Unsupported history record type",
+                )
+                .into());
+            }
         }
         let _ = std::fs::remove_file(&hpath);
         Ok(UndoOutcome {
@@ -1060,7 +1248,12 @@ impl MemoryStore {
         let _g = self.io_lock.lock().unwrap();
         let mut list = self.list_pending();
         let Some(pos) = list.iter().position(|x| x.pending_id == pending_id) else {
-            bail!("这条待确认记忆已不存在或已处理");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "memory.pendingNotFound",
+                "Pending memory proposal not found or already resolved",
+            )
+            .into());
         };
         let item = list.remove(pos);
         let result = if approve {
@@ -1565,12 +1758,12 @@ impl MemoryStore {
 
 // ---------- Secret detection (applied to AI MCP writes) ----------
 
-/// Returns a short Chinese category label if the text appears to contain an actual secret / credential.
+/// Returns a short category label if the text appears to contain an actual secret / credential.
 pub fn detect_secret(text: &str) -> Option<&'static str> {
     static RULES: OnceLock<Vec<(&'static str, Regex)>> = OnceLock::new();
     let rules = RULES.get_or_init(|| {
         vec![
-            ("私钥内容", Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap()),
+            ("Private key content", Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----").unwrap()),
             ("OpenAI / Anthropic API Key", Regex::new(r"\bsk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{16,}").unwrap()),
             ("API Key", Regex::new(r"\bsk-[A-Za-z0-9]{32,}\b").unwrap()),
             ("GitHub Token", Regex::new(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b").unwrap()),
@@ -1579,7 +1772,7 @@ pub fn detect_secret(text: &str) -> Option<&'static str> {
             ("Slack Token", Regex::new(r"\bxox[baprs]-[0-9A-Za-z-]{16,}\b").unwrap()),
             ("JWT Token", Regex::new(r"\beyJ[A-Za-z0-9_-]{16,}\.eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b").unwrap()),
             (
-                "明文密码或密钥赋值",
+                "Plaintext password or secret assignment",
                 Regex::new(r#"(?i)\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*["']?([^\s"']{8,})["']?"#).unwrap(),
             ),
         ]
@@ -1619,7 +1812,12 @@ pub fn validate_id(id: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     {
-        bail!("记忆标识只能包含字母、数字、下划线和短横线，长度为 1–64（不能为 project）");
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "memory.invalidId",
+            "Memory ID must be 1-64 ASCII letters, digits, underscores, or hyphens (and cannot be 'project')",
+        )
+        .into());
     }
     Ok(())
 }
@@ -2152,28 +2350,28 @@ mod tests {
                 cwd: None,
                 id: "win-env".into(),
                 prev_id: None,
-                title: Some("Windows 构建环境: ssh win".into()),
-                description: Some("在 Windows 上执行编译和测试时查阅".into()),
+                title: Some("Windows Build Environment: ssh win".into()),
+                description: Some("Read before building and testing on Windows".into()),
                 mode: Some(MemoryMode::Always),
                 tags: Some(vec!["windows".into(), "build".into()]),
-                content: "所有编译都在 ssh win 的 D:\\agent-build 上跑。".into(),
+                content: "All builds run on ssh win under D:\\agent-build.".into(),
             })
             .unwrap();
         assert_eq!(saved.entry.meta.mode, MemoryMode::Always);
         assert_eq!(saved.entry.meta.tags, vec!["windows", "build"]);
 
         let loaded = store.get(MemoryScope::Global, None, None, "win-env").unwrap();
-        assert_eq!(loaded.meta.title, "Windows 构建环境: ssh win");
-        assert_eq!(loaded.meta.description, "在 Windows 上执行编译和测试时查阅");
+        assert_eq!(loaded.meta.title, "Windows Build Environment: ssh win");
+        assert_eq!(loaded.meta.description, "Read before building and testing on Windows");
         assert_eq!(loaded.meta.mode, MemoryMode::Always);
-        assert_eq!(loaded.content, "所有编译都在 ssh win 的 D:\\agent-build 上跑。");
+        assert_eq!(loaded.content, "All builds run on ssh win under D:\\agent-build.");
 
         // Plain markdown file dropped manually without frontmatter
         let plain_path = tmp.path().join("global").join("manual-note.md");
-        std::fs::write(&plain_path, "# 手写备忘\n\n中继日志用 journalctl 查看。\n").unwrap();
+        std::fs::write(&plain_path, "# Manual Note\n\nCheck relay logs with journalctl.\n").unwrap();
         let loaded_plain = store.get(MemoryScope::Global, None, None, "manual-note").unwrap();
-        assert_eq!(loaded_plain.meta.title, "手写备忘");
-        assert_eq!(loaded_plain.meta.description, "中继日志用 journalctl 查看。");
+        assert_eq!(loaded_plain.meta.title, "Manual Note");
+        assert_eq!(loaded_plain.meta.description, "Check relay logs with journalctl.");
         assert_eq!(loaded_plain.meta.mode, MemoryMode::OnDemand);
     }
 
@@ -2336,8 +2534,8 @@ mod tests {
         assert!(detect_secret("password=SuperSecretValue123!").is_some());
 
         // Safe docs mentioning placeholders or SHA-256 fingerprints must pass
-        let safe_doc = "证书指纹 b702c615008bedfe9a3fd4d231347ebb07bf1712bfe4de8de362643c60481d63\n\
-                        密码不写在这里：见用户的密码管理器 / GitHub Secret ANDROID_KEYSTORE_PASSWORD。\n\
+        let safe_doc = "Certificate fingerprint b702c615008bedfe9a3fd4d231347ebb07bf1712bfe4de8de362643c60481d63\n\
+                        Passwords are not stored here: see password manager / GitHub Secret ANDROID_KEYSTORE_PASSWORD.\n\
                         password=********\n\
                         api_key=<your_key>";
         assert!(detect_secret(safe_doc).is_none());

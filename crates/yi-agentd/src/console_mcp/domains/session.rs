@@ -1,13 +1,18 @@
 //! `session` domain for `yi_console` (conversation family, checkpoints, side chats, orchestration).
 
-use super::{blocking_val, latest_assistant_reply, latest_assistant_reply_after, CallCtx, MAX_ACTIVE_SIDE_CHATS_PER_PARENT};
+use super::{
+    blocking_val, latest_assistant_reply, latest_assistant_reply_after, CallCtx, ConfirmExecResult,
+    MAX_ACTIVE_SIDE_CHATS_PER_PARENT,
+};
 use crate::hub::{CreateParams, Hub};
 use crate::mcp::{tool_error, tool_ok};
 use crate::mcp_domain::{fq_schema_error, ActionAccess, ActionDef, ActionRoles, DomainEntry};
 use crate::review_service;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use yi_proto::{HistoryImportItem, SessionInfo, SessionMode, SessionStatus, ToolKind};
+use yi_proto::{
+    error_codes, ErrorDetail, HistoryImportItem, SessionInfo, SessionMode, SessionStatus, ToolKind,
+};
 
 pub const NAME: &str = "session";
 pub const SUMMARY: &str = "Inspect session family, hidden per-turn checkpoints, external CLI history, side chats, and cross-session orchestration.";
@@ -57,7 +62,7 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
             Err(e) => tool_error(&e.to_string()),
         },
         "queue" => call_session_queue(hub, caller, act, &args),
-        _ => tool_error(&format!("未知操作：{NAME}.{}", act.name)),
+        _ => tool_error(&format!("Unknown action: {NAME}.{}", act.name)),
     }
 }
 
@@ -83,6 +88,15 @@ pub(crate) fn resolve_create_permission_mode(
     target_tool: ToolKind,
     args: &Value,
 ) -> Result<String, Value> {
+    resolve_create_permission_mode_checked(hub, caller, target_tool, args).map_err(|r| r.value)
+}
+
+fn resolve_create_permission_mode_checked(
+    hub: &Hub,
+    caller: &SessionInfo,
+    target_tool: ToolKind,
+    args: &Value,
+) -> Result<String, ConfirmExecResult> {
     let caller_mode = caller.permission_mode.as_deref().unwrap_or("default");
     let caller_rank = perm_rank(caller_mode).unwrap_or(1);
     let supported = crate::hub::permission_modes(target_tool, SessionMode::Structured);
@@ -99,25 +113,44 @@ pub(crate) fn resolve_create_permission_mode(
     let effective = match requested {
         Some(mode) => {
             let Some(req_rank) = perm_rank(mode) else {
-                return Err(tool_error(&format!(
-                    "不支持的 permissionMode `{mode}`（可选：plan / default / acceptEdits / auto / bypass）"
-                )));
+                return Err(ConfirmExecResult::err(
+                    &format!(
+                        "Unsupported permissionMode `{mode}` (expected: plan / default / acceptEdits / auto / bypass)"
+                    ),
+                    error_codes::INVALID_PARAMS,
+                    ErrorDetail::new("console.unsupportedPermissionMode").param("mode", mode),
+                ));
             };
             if !supported.contains(&mode) {
-                return Err(tool_error(&format!(
-                    "目标工具 {} 不支持 permissionMode `{mode}`（支持：{}）",
-                    target_tool.as_str(),
-                    supported.join(" / ")
-                )));
+                let supported_str = supported.join(" / ");
+                return Err(ConfirmExecResult::err(
+                    &format!(
+                        "Target tool {} does not support permissionMode `{mode}` (supported: {supported_str})",
+                        target_tool.as_str()
+                    ),
+                    error_codes::INVALID_PARAMS,
+                    ErrorDetail::new("console.toolUnsupportedPermissionMode")
+                        .param("tool", target_tool.as_str())
+                        .param("mode", mode)
+                        .param("supported", supported_str),
+                ));
             }
             if req_rank > caller_rank {
-                return Err(tool_error(&format!(
-                    "不允许创建高于当前会话权限（{caller_mode}）的新会话（请求：{mode}）"
-                )));
+                return Err(ConfirmExecResult::err(
+                    &format!(
+                        "Cannot create a new session with higher permissions than the current session ({caller_mode}); requested: {mode}"
+                    ),
+                    error_codes::FORBIDDEN,
+                    ErrorDetail::new("console.permissionElevationDenied")
+                        .param("current", caller_mode)
+                        .param("requested", mode),
+                ));
             }
             if autonomous && mode == "bypass" {
-                return Err(tool_error(
-                    "session 域处于自主执行模式时禁止静默创建 bypass 权限会话，请降低 permissionMode 或关闭自主模式",
+                return Err(ConfirmExecResult::err(
+                    "Cannot silently create a bypass-permission session while the session domain is in autonomous mode; lower permissionMode or disable autonomous mode",
+                    error_codes::FORBIDDEN,
+                    ErrorDetail::new("console.autonomousBypassDenied"),
                 ));
             }
             mode.to_string()
@@ -161,14 +194,14 @@ pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: 
                 return Err(fq_schema_error("session", act, "Missing required `text`."));
             }
             let Ok(target) = hub.info(sid) else {
-                return Err(tool_error(&format!("找不到目标会话：{sid}")));
+                return Err(tool_error(&format!("Target session not found: {sid}")));
             };
             if target.bot.is_some() {
-                return Err(tool_error("不允许通过 session.send 向 Bot 会话注入消息"));
+                return Err(tool_error("Cannot inject messages into a Bot session via session.send"));
             }
             if target.parent_id.is_some() || target.review.is_some() {
                 return Err(tool_error(
-                    "session.send 仅面向顶层会话；侧聊请使用 session.send_side_chat，代码审阅请使用 review.follow_up 或 review.rerun",
+                    "session.send only targets top-level sessions; use session.send_side_chat for side chats, or review.follow_up / review.rerun for code reviews",
                 ));
             }
             Ok(())
@@ -178,10 +211,10 @@ pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: 
                 return Err(fq_schema_error("session", act, "Missing required `sessionId`."));
             };
             let Ok(target) = hub.info(sid) else {
-                return Err(tool_error(&format!("找不到目标会话：{sid}")));
+                return Err(tool_error(&format!("Target session not found: {sid}")));
             };
             if target.bot.is_some() {
-                return Err(tool_error("不允许通过 session.interrupt 中断 Bot 会话"));
+                return Err(tool_error("Cannot interrupt a Bot session via session.interrupt"));
             }
             Ok(())
         }
@@ -213,7 +246,10 @@ pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: 
             }
             Ok(())
         }
-        _ => Err(tool_error(&format!("不支持的确认操作：{NAME}.{}", act.name))),
+        _ => Err(tool_error(&format!(
+            "Unsupported confirmation action: {NAME}.{}",
+            act.name
+        ))),
     }
 }
 
@@ -279,7 +315,17 @@ pub fn summarize_confirm(action: &str, args: &Value) -> Option<String> {
     })
 }
 
+#[allow(dead_code)]
 pub async fn execute_confirm(hub: &Arc<Hub>, caller: &SessionInfo, act: &ActionDef, args: &Value) -> Value {
+    execute_confirm_with_detail(hub, caller, act, args).await.value
+}
+
+pub(crate) async fn execute_confirm_with_detail(
+    hub: &Arc<Hub>,
+    caller: &SessionInfo,
+    act: &ActionDef,
+    args: &Value,
+) -> ConfirmExecResult {
     match act.name {
         "create" => {
             let Some(target_tool) = args["tool"]
@@ -288,9 +334,13 @@ pub async fn execute_confirm(hub: &Arc<Hub>, caller: &SessionInfo, act: &ActionD
                 .and_then(ToolKind::parse)
                 .filter(|k| crate::mcp::supported(*k))
             else {
-                return tool_error("不支持的 AI 工具类型");
+                return ConfirmExecResult::err(
+                    "Unsupported AI tool kind",
+                    error_codes::INVALID_PARAMS,
+                    ErrorDetail::new("console.unsupportedTool"),
+                );
             };
-            let effective_perm = match resolve_create_permission_mode(hub, caller, target_tool, args) {
+            let effective_perm = match resolve_create_permission_mode_checked(hub, caller, target_tool, args) {
                 Ok(m) => m,
                 Err(e) => return e,
             };
@@ -309,11 +359,15 @@ pub async fn execute_confirm(hub: &Arc<Hub>, caller: &SessionInfo, act: &ActionD
                 ..Default::default()
             };
             match hub.create(p) {
-                Ok(info) => tool_ok(
+                Ok(info) => ConfirmExecResult::ok(
                     &format!("Created session {} (tool={}, cwd={}).", info.id, info.tool.as_str(), info.cwd),
                     json!({"sessionId": info.id, "tool": info.tool.as_str(), "cwd": info.cwd, "worktree": info.worktree}),
+                    ErrorDetail::new("console.resultSessionCreated")
+                        .param("sessionId", info.id.as_str())
+                        .param("tool", info.tool.as_str())
+                        .param("cwd", info.cwd.as_str()),
                 ),
-                Err(e) => tool_error(&e.to_string()),
+                Err(e) => ConfirmExecResult::from_anyhow(&e),
             }
         }
         "send" => {
@@ -321,38 +375,58 @@ pub async fn execute_confirm(hub: &Arc<Hub>, caller: &SessionInfo, act: &ActionD
             let text = args["text"].as_str().unwrap_or("");
             let queue = args["queue"].as_bool().unwrap_or(true);
             let Ok(target) = hub.info(sid) else {
-                return tool_error(&format!("找不到目标会话：{sid}"));
+                return ConfirmExecResult::err(
+                    &format!("Target session not found: {sid}"),
+                    error_codes::NOT_FOUND,
+                    ErrorDetail::new("console.targetSessionNotFound").param("sessionId", sid),
+                );
             };
             if target.bot.is_some() {
-                return tool_error("不允许通过 session.send 向 Bot 会话注入消息");
+                return ConfirmExecResult::err(
+                    "Cannot inject messages into a Bot session via session.send",
+                    error_codes::FORBIDDEN,
+                    ErrorDetail::new("console.sendToBotForbidden"),
+                );
             }
             if target.parent_id.is_some() || target.review.is_some() {
-                return tool_error(
-                    "session.send 仅面向顶层会话；侧聊请使用 session.send_side_chat，代码审阅请使用 review.follow_up 或 review.rerun",
+                return ConfirmExecResult::err(
+                    "session.send only targets top-level sessions; use session.send_side_chat for side chats, or review.follow_up / review.rerun for code reviews",
+                    error_codes::INVALID_PARAMS,
+                    ErrorDetail::new("console.sendTopLevelOnly"),
                 );
             }
             match hub.send(sid, text, vec![], queue, None) {
-                Ok(()) => tool_ok(
+                Ok(()) => ConfirmExecResult::ok(
                     &format!("Sent message to session {sid}."),
                     json!({"sessionId": sid, "sent": true}),
+                    ErrorDetail::new("console.resultMessageSent").param("sessionId", sid),
                 ),
-                Err(e) => tool_error(&e.to_string()),
+                Err(e) => ConfirmExecResult::from_anyhow(&e),
             }
         }
         "interrupt" => {
             let sid = args["sessionId"].as_str().unwrap_or("");
             let Ok(target) = hub.info(sid) else {
-                return tool_error(&format!("找不到目标会话：{sid}"));
+                return ConfirmExecResult::err(
+                    &format!("Target session not found: {sid}"),
+                    error_codes::NOT_FOUND,
+                    ErrorDetail::new("console.targetSessionNotFound").param("sessionId", sid),
+                );
             };
             if target.bot.is_some() {
-                return tool_error("不允许通过 session.interrupt 中断 Bot 会话");
+                return ConfirmExecResult::err(
+                    "Cannot interrupt a Bot session via session.interrupt",
+                    error_codes::FORBIDDEN,
+                    ErrorDetail::new("console.interruptBotForbidden"),
+                );
             }
             match hub.interrupt(sid) {
-                Ok(()) => tool_ok(
+                Ok(()) => ConfirmExecResult::ok(
                     &format!("Interrupted session {sid}."),
                     json!({"sessionId": sid, "interrupted": true}),
+                    ErrorDetail::new("console.resultSessionInterrupted").param("sessionId", sid),
                 ),
-                Err(e) => tool_error(&e.to_string()),
+                Err(e) => ConfirmExecResult::from_anyhow(&e),
             }
         }
         "handoff" => {
@@ -383,16 +457,24 @@ pub async fn execute_confirm(hub: &Arc<Hub>, caller: &SessionInfo, act: &ActionD
                 ..Default::default()
             };
             match hub.create(p) {
-                Ok(info) => tool_ok(
+                Ok(info) => ConfirmExecResult::ok(
                     &format!("Handed off session {} to new {} session {}.", caller.id, info.tool.as_str(), info.id),
                     json!({"newSessionId": info.id, "fromSessionId": caller.id, "tool": info.tool.as_str()}),
+                    ErrorDetail::new("console.resultSessionHandedOff")
+                        .param("fromSessionId", caller.id.as_str())
+                        .param("tool", info.tool.as_str())
+                        .param("newSessionId", info.id.as_str()),
                 ),
-                Err(e) => tool_error(&e.to_string()),
+                Err(e) => ConfirmExecResult::from_anyhow(&e),
             }
         }
         "history_import" => {
             let Some(tool) = args["tool"].as_str().and_then(ToolKind::parse) else {
-                return tool_error("工具类型无效");
+                return ConfirmExecResult::err(
+                    "Invalid tool kind",
+                    error_codes::INVALID_PARAMS,
+                    ErrorDetail::new("console.invalidTool"),
+                );
             };
             let id = args["id"].as_str().unwrap_or("").to_string();
             let launch = args["launch"].as_bool().unwrap_or(false);
@@ -421,22 +503,42 @@ pub async fn execute_confirm(hub: &Arc<Hub>, caller: &SessionInfo, act: &ActionD
                     .iter()
                     .filter_map(|r| r.error.as_deref().map(str::trim).filter(|s| !s.is_empty()))
                     .collect();
-                let msg = if reasons.is_empty() {
-                    format!("外部历史会话导入失败（failed={}）", resp.failed)
+                if reasons.is_empty() {
+                    return ConfirmExecResult::err(
+                        &format!("External history session import failed (failed={})", resp.failed),
+                        error_codes::INTERNAL,
+                        ErrorDetail::new("console.historyImportFailed")
+                            .param("failed", resp.failed as u64),
+                    );
                 } else {
-                    format!("外部历史会话导入失败：{}", reasons.join("; "))
-                };
-                return tool_error(&msg);
+                    let cause = reasons.join("; ");
+                    return ConfirmExecResult::err(
+                        &format!("External history session import failed: {cause}"),
+                        error_codes::INTERNAL,
+                        ErrorDetail::new("console.historyImportFailedCause").param("cause", cause),
+                    );
+                }
             }
-            tool_ok(
+            ConfirmExecResult::ok(
                 &format!(
                     "History import finished: imported={}, skipped={}, failed={}.",
                     resp.imported, resp.skipped, resp.failed
                 ),
-                serde_json::to_value(resp).unwrap_or_else(|_| json!({})),
+                serde_json::to_value(&resp).unwrap_or_else(|_| json!({})),
+                ErrorDetail::new("console.resultHistoryImported")
+                    .param("imported", resp.imported as u64)
+                    .param("skipped", resp.skipped as u64)
+                    .param("failed", resp.failed as u64),
             )
         }
-        _ => tool_error(&format!("不支持的确认操作：{NAME}.{}", act.name)),
+        _ => {
+            let fq = format!("{NAME}.{}", act.name);
+            ConfirmExecResult::err(
+                &format!("Unsupported confirmation action: {fq}"),
+                error_codes::INVALID_PARAMS,
+                ErrorDetail::new("console.unsupportedConfirmAction").param("action", fq),
+            )
+        }
     }
 }
 
@@ -521,14 +623,14 @@ fn call_session_checkpoints(caller: &SessionInfo) -> Value {
 
 fn call_session_checkpoint_diff(caller: &SessionInfo, act: &ActionDef, args: &Value) -> Value {
     if caller.checkpoints.is_empty() {
-        return tool_error("当前会话还没有记录任何回合检查点（Turn Checkpoint）");
+        return tool_error("No turn checkpoints have been recorded for this session yet");
     }
     let (base_ref, end_ref, label, filter_paths) = if let Some(turn) = args["turn"].as_u64() {
         let Some(cp) = caller.checkpoints.iter().find(|c| c.turn == turn as u32) else {
             return fq_schema_error("session", act, &format!("Turn checkpoint #{turn} not found."));
         };
         let Some(end) = cp.end_ref.as_deref() else {
-            return tool_error(&format!("回合 #{turn} 尚在进行中，没有结束检查点"));
+            return tool_error(&format!("Turn #{turn} is still in progress and has no end checkpoint yet"));
         };
         (
             cp.base_ref.clone(),
@@ -544,7 +646,7 @@ fn call_session_checkpoint_diff(caller: &SessionInfo, act: &ActionDef, args: &Va
             return fq_schema_error("session", act, &format!("End turn #{to_t} not found."));
         };
         let Some(end) = end_cp.end_ref.as_deref() else {
-            return tool_error(&format!("回合 #{to_t} 尚在进行中"));
+            return tool_error(&format!("Turn #{to_t} is still in progress"));
         };
         (
             start_cp.base_ref.clone(),
@@ -555,7 +657,7 @@ fn call_session_checkpoint_diff(caller: &SessionInfo, act: &ActionDef, args: &Va
     } else {
         // Default to the latest completed checkpoint
         let Some(cp) = caller.checkpoints.iter().rev().find(|c| c.end_ref.is_some()) else {
-            return tool_error("当前没有已完成的回合检查点");
+            return tool_error("No completed turn checkpoints found");
         };
         (
             cp.base_ref.clone(),
@@ -586,7 +688,7 @@ fn call_session_checkpoint_diff(caller: &SessionInfo, act: &ActionDef, args: &Va
     let with_diff = args["diff"].as_bool().unwrap_or(true);
     let res = match crate::gitops::ref_diff(&caller.cwd, &base_ref, &end_ref, with_diff, only_paths.as_deref()) {
         Ok(v) => v,
-        Err(e) => return tool_error(&format!("读取回合检查点差异失败：{e}")),
+        Err(e) => return tool_error(&format!("Failed to read turn checkpoint diff: {e}")),
     };
     let files = res["files"].as_array().cloned().unwrap_or_default();
     let mut combined = format!("Checkpoint diff ({label}, {} file(s)):\n", files.len());
@@ -825,7 +927,7 @@ async fn call_session_spawn_side_chat(
         .count();
     if active_sides >= MAX_ACTIVE_SIDE_CHATS_PER_PARENT {
         return tool_error(&format!(
-            "当前会话已有 {active_sides} 个运行中的侧聊（上限 {MAX_ACTIVE_SIDE_CHATS_PER_PARENT}），请等待完成后再创建"
+            "This session already has {active_sides} running side chats (limit {MAX_ACTIVE_SIDE_CHATS_PER_PARENT}); wait for one to finish first"
         ));
     }
     let tool_kind = match args["tool"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -940,13 +1042,13 @@ async fn call_session_send_side_chat(
         return fq_schema_error("session", act, "Missing required `text`.");
     };
     let Ok(target) = hub.info(sid) else {
-        return tool_error(&format!("找不到侧聊会话：{sid}"));
+        return tool_error(&format!("Side chat session not found: {sid}"));
     };
     if !target.side_chat || target.parent_id.as_deref() != Some(caller.id.as_str()) {
-        return tool_error("session.send_side_chat 只能向当前主会话自己的普通侧聊发送消息");
+        return tool_error("session.send_side_chat can only send messages to regular side chats owned by the current main session");
     }
     if target.review.is_some() {
-        return tool_error("代码审阅侧聊请使用 review.follow_up 或 review.rerun");
+        return tool_error("Use review.follow_up or review.rerun for code review side chats");
     }
     let prev_seq = hub.info(sid).map(|i| i.last_seq).unwrap_or(target.last_seq);
     if let Err(e) = hub.send(sid, text, vec![], true, None) {

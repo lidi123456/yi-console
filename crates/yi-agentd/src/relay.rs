@@ -5,8 +5,7 @@
 //! - when a client is revoked, push the new allow list and drop its connections on this machine.
 
 use crate::hub::Hub;
-use anyhow::{anyhow, bail, Result};
-use yi_link::{auth, b64, client_id_of, AgentLink, Control, Identity, OpenReq, PairOffer};
+use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -14,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
+use yi_link::{auth, b64, client_id_of, AgentLink, Control, Identity, OpenReq, PairOffer};
+use yi_proto::{error_codes, AppError, ErrorDetail};
 
 /// Pairing code lifetime
 const PAIR_TTL: u64 = 600;
@@ -53,7 +54,9 @@ pub struct RelayConfig {
 
 impl RelayConfig {
     fn identity(&self) -> Result<Identity> {
-        Identity::decode(&self.identity).map_err(|_| anyhow!("relay.json 里的身份密钥损坏"))
+        Identity::decode(&self.identity).map_err(|_| {
+            AppError::i18n("relay.corruptIdentity", "Identity key in relay.json is corrupted").into()
+        })
     }
 
     pub fn device_id(&self) -> String {
@@ -74,7 +77,7 @@ static CFG_LOCK: Mutex<()> = Mutex::new(());
 static KICK: tokio::sync::Notify = tokio::sync::Notify::const_new();
 static ONLINE: AtomicBool = AtomicBool::new(false);
 /// Reason for the last failed relay connection, shown in the UI
-static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+static LAST_ERROR: Mutex<(String, Option<ErrorDetail>)> = Mutex::new((String::new(), None));
 /// Pending pairing codes and their expiry (memory only, voided on restart)
 static PENDING: Mutex<Vec<([u8; 32], u64)>> = Mutex::new(Vec::new());
 /// Sender of the current control connection (pushing allow lists, requesting invites)
@@ -116,7 +119,13 @@ fn save_config(c: &RelayConfig) -> Result<()> {
 /// Read-modify-write; returns the updated config
 fn update<F: FnOnce(&mut RelayConfig) -> Result<()>>(f: F) -> Result<RelayConfig> {
     let _g = CFG_LOCK.lock().unwrap();
-    let mut c = load_config().ok_or_else(|| anyhow!("还没设置中继"))?;
+    let mut c = load_config().ok_or_else(|| {
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "relay.notConfigured",
+            "Relay is not configured",
+        )
+    })?;
     f(&mut c)?;
     save_config(&c)?;
     Ok(c)
@@ -131,7 +140,11 @@ fn hostname() -> String {
 pub fn setup(url: &str, fp: Option<&str>, invite: &str) -> Result<RelayConfig> {
     let url = url.trim().trim_end_matches('/').to_string();
     if !(url.starts_with("ws://") || url.starts_with("wss://")) {
-        bail!("中继地址要以 ws:// 或 wss:// 开头");
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "relay.invalidUrl",
+            "Relay URL must start with ws:// or wss://",
+        ));
     }
     let c = {
         let _g = CFG_LOCK.lock().unwrap();
@@ -155,7 +168,7 @@ pub fn setup(url: &str, fp: Option<&str>, invite: &str) -> Result<RelayConfig> {
         save_config(&c)?;
         c
     };
-    LAST_ERROR.lock().unwrap().clear();
+    *LAST_ERROR.lock().unwrap() = (String::new(), None);
     KICK.notify_waiters();
     Ok(c)
 }
@@ -217,8 +230,12 @@ pub fn pairing_info() -> Result<Value> {
     };
     let device = c.link()?.device();
     let online = ONLINE.load(Ordering::Relaxed);
-    let error = if online { String::new() } else { LAST_ERROR.lock().unwrap().clone() };
-    Ok(json!({
+    let (error, error_detail) = if online {
+        (String::new(), None)
+    } else {
+        LAST_ERROR.lock().unwrap().clone()
+    };
+    let mut res = json!({
         "configured": true,
         "enabled": c.enabled,
         "url": c.url,
@@ -228,7 +245,11 @@ pub fn pairing_info() -> Result<Value> {
         "online": online,
         "error": error,
         "clients": c.clients.len(),
-    }))
+    });
+    if let Some(d) = error_detail {
+        res["errorDetail"] = json!(d);
+    }
+    Ok(res)
 }
 
 /// RPC relay.configure: set the relay address or toggle it. `link` is an access link (may include an invite code); when given it takes precedence
@@ -246,7 +267,9 @@ pub fn configure(url: &str, fp: Option<&str>, invite: Option<&str>, enabled: boo
 
 /// RPC relay.pairStart: generate a one-time pairing code; returns the pairing link (QR code content) and expiry
 pub fn pair_start() -> Result<Value> {
-    let c = load_config().filter(|c| c.enabled).ok_or_else(|| anyhow!("还没开启中继"))?;
+    let c = load_config()
+        .filter(|c| c.enabled)
+        .ok_or_else(|| AppError::i18n("relay.notEnabled", "Relay is not enabled"))?;
     let me = c.identity()?;
     let code = yi_link::random_bytes::<32>();
     let exp = now() + PAIR_TTL;
@@ -284,21 +307,39 @@ pub fn revoke(id: &str) -> Result<Value> {
         Ok(())
     })?;
     if !found {
-        bail!("没有这台设备：{id}");
+        bail!(
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "relay.deviceNotFound",
+                format!("Device not found: {id}"),
+            )
+            .param("id", id)
+        );
     }
     push_acl();
     kill_client(id);
-    crate::info!("已移除配对设备 {id}");
+    crate::info!("revoked paired device {id}");
     clients()
 }
 
 pub fn rename_client(id: &str, name: &str) -> Result<Value> {
     let name = name.trim();
     if name.is_empty() {
-        bail!("名称不能为空");
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "relay.emptyName",
+            "Name cannot be empty",
+        ));
     }
     update(|c| {
-        let x = c.clients.iter_mut().find(|x| x.id == id).ok_or_else(|| anyhow!("没有这台设备：{id}"))?;
+        let x = c.clients.iter_mut().find(|x| x.id == id).ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "relay.deviceNotFound",
+                format!("Device not found: {id}"),
+            )
+            .param("id", id)
+        })?;
         x.name = name.to_string();
         Ok(())
     })?;
@@ -321,25 +362,48 @@ pub fn reset() -> Result<Value> {
     for id in &old {
         kill_client(id);
     }
-    crate::info!("已重置中继配对");
+    crate::info!("reset relay pairing");
     pairing_info()
 }
 
 /// RPC relay.invite: ask the relay for a one-time invite (the relay must have --device-invites); returns an access link
 pub async fn invite() -> Result<Value> {
-    let c = load_config().filter(|c| c.enabled).ok_or_else(|| anyhow!("这台电脑没有开启中继"))?;
+    let c = load_config()
+        .filter(|c| c.enabled)
+        .ok_or_else(|| AppError::i18n("relay.notEnabled", "Relay is not enabled"))?;
     let (tx, rx) = oneshot::channel();
     *INVITE_WAIT.lock().unwrap() = Some(tx);
     {
         let g = CTRL.lock().unwrap();
-        let ctrl = g.as_ref().ok_or_else(|| anyhow!("这台电脑还没连上中继"))?;
-        ctrl.send(json!({"type": "invite"})).map_err(|_| anyhow!("这台电脑还没连上中继"))?;
+        let ctrl = g.as_ref().ok_or_else(|| {
+            AppError::disconnected(
+                "relay.notConnected",
+                "This computer is not connected to the relay yet",
+            )
+        })?;
+        ctrl.send(json!({"type": "invite"})).map_err(|_| {
+            AppError::disconnected(
+                "relay.notConnected",
+                "This computer is not connected to the relay yet",
+            )
+        })?;
     }
     let code = tokio::time::timeout(Duration::from_secs(10), rx)
         .await
-        .map_err(|_| anyhow!("中继没有响应（中继版本太旧？）"))?
-        .map_err(|_| anyhow!("中继连接断开"))?
-        .map_err(|e| anyhow!("{e}"))?;
+        .map_err(|_| {
+            AppError::timeout(
+                "relay.noResponse",
+                "Relay did not respond (outdated relay version?)",
+            )
+        })?
+        .map_err(|_| AppError::disconnected("relay.disconnected", "Relay connection closed"))?
+        .map_err(|e| {
+            if e.to_ascii_lowercase().contains("device-issued invites are disabled") {
+                AppError::forbidden("relay.deviceInvitesDisabled", e)
+            } else {
+                AppError::i18n("relay.inviteFailed", e.clone()).param("cause", e)
+            }
+        })?;
     let link = yi_link::RelayAccess { url: c.url, fp: c.relay_fp, invite: code }.to_uri();
     Ok(json!({ "link": link }))
 }
@@ -347,23 +411,45 @@ pub async fn invite() -> Result<Value> {
 // ---------------- Connections ----------------
 
 /// Turn connection errors into hints users can understand; the raw error is appended
-fn explain(e: &anyhow::Error) -> String {
+fn explain(e: &anyhow::Error) -> (String, Option<ErrorDetail>) {
     let raw = format!("{e:#}");
     let l = raw.to_lowercase();
-    let hint = if l.contains("未登记") || l.contains("邀请码") {
-        "这台电脑还没在中继上登记，需要中继的邀请链接（在中继服务器上运行 yi-relay invite 生成）"
-    } else if l.contains("4410") || l.contains("移除") {
-        "这台电脑已被中继运营者移除，需要新的邀请链接"
-    } else if l.contains("指纹") || l.contains("certificate") || l.contains("fingerprint") {
-        "中继证书和指纹对不上，检查证书指纹"
-    } else if l.contains("refused") || l.contains("timed out") || l.contains("timeout") || l.contains("超时") || l.contains("dns") || l.contains("resolve") {
-        "连不上中继服务器，检查地址、端口和网络（公司网络需要代理时看「网络代理」）"
-    } else if l.contains("版本太旧") {
-        "中继服务器版本太旧，需要升级 yi-relay"
+    let (key, hint) = if l.contains("4410") || l.contains("revoked") {
+        (
+            "relay.explainRevoked",
+            "This computer was revoked by the relay operator; a new invite link is required",
+        )
+    } else if l.contains("4403") || l.contains("not registered") || l.contains("invite") {
+        (
+            "relay.explainNotRegistered",
+            "This computer is not registered on the relay; an invite link is required (run `yi-relay invite` on the relay server)",
+        )
+    } else if l.contains("fingerprint") || l.contains("certificate") {
+        (
+            "relay.explainCertMismatch",
+            "Relay certificate does not match the configured fingerprint; check the certificate fingerprint",
+        )
+    } else if l.contains("outdated relay") {
+        (
+            "relay.explainOutdated",
+            "Relay server version is too old; upgrade yi-relay",
+        )
+    } else if l.contains("refused")
+        || l.contains("timed out")
+        || l.contains("timeout")
+        || l.contains("dns")
+        || l.contains("resolve")
+        || l.contains("unreachable")
+    {
+        (
+            "relay.explainUnreachable",
+            "Cannot reach the relay server; check the address, port, and network (configure Network Proxy if behind a corporate proxy)",
+        )
     } else {
-        "连接中继失败"
+        ("relay.explainConnectFailed", "Failed to connect to relay")
     };
-    format!("{hint}（{raw}）")
+    let detail = ErrorDetail::new(key).param("raw", raw.clone());
+    (format!("{hint} ({raw})"), Some(detail))
 }
 
 /// Handle one open: pairing or normal connection
@@ -377,7 +463,10 @@ async fn accept(hub: Arc<Hub>, link: AgentLink, req: OpenReq) {
     let mut client_id = String::new();
     let res = yi_link::agent_accept(&link, &req, code.as_ref().map(auth::psk_of), Some(stop_rx), |h| {
         if h.sign_pub != req.client {
-            bail!("身份与中继报告的不一致");
+            bail!(AppError::unauthorized(
+                "relay.identityMismatch",
+                "Client identity does not match what the relay reported",
+            ));
         }
         let sign = b64(&h.sign_pub);
         let noise = b64(&h.noise_pub);
@@ -390,10 +479,18 @@ async fn accept(hub: Arc<Hub>, link: AgentLink, req: OpenReq) {
                     let n = p.len();
                     p.retain(|(x, _)| *x != c);
                     if p.len() == n {
-                        bail!("配对二维码已用过，请重新生成");
+                        bail!(AppError::coded(
+                            error_codes::PAIRING_INVALID,
+                            "relay.pairingCodeUsed",
+                            "Pairing QR code has already been used; generate a new one",
+                        ));
                     }
                 }
-                let name = if h.name.trim().is_empty() { "未命名设备".to_string() } else { h.name.trim().to_string() };
+                let name = if h.name.trim().is_empty() {
+                    "Unnamed Device".to_string()
+                } else {
+                    h.name.trim().to_string()
+                };
                 let id = client_id.clone();
                 update(|cfg| {
                     cfg.clients.retain(|x| x.id != id);
@@ -405,11 +502,21 @@ async fn accept(hub: Arc<Hub>, link: AgentLink, req: OpenReq) {
                 Ok(())
             }
             None => {
-                let c = load_config().ok_or_else(|| anyhow!("中继未配置"))?;
+                let c = load_config().ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "relay.notConfigured",
+                        "Relay is not configured",
+                    )
+                })?;
                 if c.clients.iter().any(|x| x.sign_pub == sign && x.noise_pub == noise) {
                     Ok(())
                 } else {
-                    bail!("这台电脑已经移除了你的设备，请重新配对")
+                    bail!(AppError::coded(
+                        error_codes::PAIRING_INVALID,
+                        "relay.deviceRevoked",
+                        "This computer has removed your device; pair again",
+                    ))
                 }
             }
         }
@@ -418,7 +525,7 @@ async fn accept(hub: Arc<Hub>, link: AgentLink, req: OpenReq) {
     match res {
         Ok((duplex, hello)) => {
             if pairing {
-                crate::info!("已配对新设备 {client_id}（{}）", hello.name);
+                crate::info!("paired new device {client_id} ({})", hello.name);
                 drop(duplex);
                 return;
             }
@@ -433,7 +540,7 @@ async fn accept(hub: Arc<Hub>, link: AgentLink, req: OpenReq) {
             let (r, w) = tokio::io::split(duplex);
             crate::server::serve_conn(hub, r, w, "relay").await;
         }
-        Err(e) => crate::warn!("中继数据流失败: {e:#}"),
+        Err(e) => crate::warn!("relay stream failed: {e:#}"),
     }
 }
 
@@ -447,15 +554,19 @@ pub async fn run(hub: Arc<Hub>) {
         let link = match cfg.link() {
             Ok(l) => l,
             Err(e) => {
-                crate::warn!("中继配置无效: {e}");
-                *LAST_ERROR.lock().unwrap() = e.to_string();
+                crate::warn!("invalid relay config: {e}");
+                let detail = e
+                    .chain()
+                    .find_map(|c| c.downcast_ref::<AppError>())
+                    .and_then(|a| a.detail.clone());
+                *LAST_ERROR.lock().unwrap() = (e.to_string(), detail);
                 KICK.notified().await;
                 continue;
             }
         };
         match yi_link::agent_control(&link, &cfg.invite).await {
             Ok(mut ws) => {
-                crate::info!("中继已连接 {}（设备 {}）", cfg.url, link.device());
+                crate::info!("connected to relay {} (device {})", cfg.url, link.device());
                 if !cfg.invite.is_empty() {
                     let _ = update(|c| {
                         c.invite.clear();
@@ -463,7 +574,7 @@ pub async fn run(hub: Arc<Hub>) {
                     });
                 }
                 ONLINE.store(true, Ordering::Relaxed);
-                LAST_ERROR.lock().unwrap().clear();
+                *LAST_ERROR.lock().unwrap() = (String::new(), None);
                 backoff = 2;
                 let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
                 let _ = tx.send(acl_msg(&cfg));
@@ -474,7 +585,7 @@ pub async fn run(hub: Arc<Hub>) {
                         m = rx.recv() => {
                             let Some(m) = m else { break };
                             if let Err(e) = yi_link::send_control(&mut ws, &m).await {
-                                crate::warn!("中继连接中断: {e}");
+                                crate::warn!("relay connection lost: {e}");
                                 break;
                             }
                         }
@@ -490,11 +601,11 @@ pub async fn run(hub: Arc<Hub>) {
                                 }
                                 Ok(Ok(Control::Other)) => {}
                                 Ok(Err(e)) => {
-                                    crate::warn!("中继连接中断: {e}");
+                                    crate::warn!("relay connection lost: {e}");
                                     *LAST_ERROR.lock().unwrap() = explain(&e);
                                     break;
                                 }
-                                Err(_) => { crate::warn!("中继心跳超时"); break; }
+                                Err(_) => { crate::warn!("relay heartbeat timed out"); break; }
                             }
                         }
                     }
@@ -503,7 +614,7 @@ pub async fn run(hub: Arc<Hub>) {
                 ONLINE.store(false, Ordering::Relaxed);
             }
             Err(e) => {
-                crate::warn!("连接中继失败: {e:#}");
+                crate::warn!("failed to connect to relay: {e:#}");
                 *LAST_ERROR.lock().unwrap() = explain(&e);
             }
         }
@@ -522,6 +633,6 @@ pub fn print_qr(text: &str) {
             let s = code.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build();
             println!("{s}");
         }
-        Err(e) => println!("（二维码生成失败：{e}）"),
+        Err(e) => println!("(failed to generate QR code: {e})"),
     }
 }

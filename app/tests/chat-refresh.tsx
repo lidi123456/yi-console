@@ -462,7 +462,7 @@ const SCENARIOS: Record<
         ts: 1732067806000,
         kind: 'assistant_text',
         id: 'ma-1',
-        text: '已定位完毕：聊天区默认紧凑样式位于 `styles.css` 第 7090 行附近，暗色变量分别定义在系统跟随块与 `:root[data-theme="dark"]` 中，Buzz 外壳覆盖在末尾。',
+        text: '已定位完毕：聊天区默认紧凑样式位于 `styles.css` 第 7090 行附近，暗色变量分别定义在系统跟随块与 `:root[data-theme="dark"]` 中，外壳覆盖在末尾。',
       },
       {
         seq: 7,

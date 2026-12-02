@@ -29,5 +29,8 @@
   "barChart": "Bar chart",
   "heatmap": "Heatmap",
   "summaryLine": "{{sessions}} sessions · {{messages}} messages · {{days}} active days · {{cache}} cache hit",
-  "summaryLineBasic": "{{days}} active days · {{cache}} cache hit"
+  "summaryLineBasic": "{{days}} active days · {{cache}} cache hit",
+  "resetsInHoursMins": "resets in {{h}}h {{mins}}m",
+  "resetsInMins": "resets in {{mins}}m",
+  "resetsAt": "resets {{clock}}"
 }

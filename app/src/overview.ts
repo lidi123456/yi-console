@@ -2,6 +2,7 @@
 // seen and the recent activity feed. Kept out of store.ts, which only feeds it
 // (`markSeen` on navigation, `recordChange` on session.updated).
 import { useEffect, useState, useSyncExternalStore } from 'react';
+import { trErr } from './i18n';
 import { isHostSession, isSideChatSession, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
 
@@ -211,7 +212,7 @@ export function recordChange(hostId: string, prev: SessionInfo | undefined, next
   const base = { hostId, sessionId: next.id };
   if (next.pending && next.pending.requestId !== prev.pending?.requestId) {
     const p = next.pending;
-    push({ ...base, kind: p.question ? 'question' : 'permission', text: (p.detailKind === 'file' && p.detail ? relPath(p.detail, next.cwd) : p.detail) || p.title });
+    push({ ...base, kind: p.question ? 'question' : 'permission', text: (p.detailKind === 'file' && p.detail ? relPath(p.detail, next.cwd) : p.detail) || trErr(p.title, p.titleDetail) });
   }
   if (next.status === 'error' && prev.status !== 'error') push({ ...base, kind: 'error' });
   if (next.autoResume && !prev.autoResume) push({ ...base, kind: 'limit', resumeAt: next.autoResume.at });

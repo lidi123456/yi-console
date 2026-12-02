@@ -11,5 +11,7 @@
   "submit": "Submit",
   "cancelled": "Cancelled",
   "skipped": "Skipped",
-  "unanswered": "(Unanswered)"
+  "unanswered": "(Unanswered)",
+  "listSep": ", ",
+  "multiSelectHints": "multi,select all,choose all,multiple"
 }

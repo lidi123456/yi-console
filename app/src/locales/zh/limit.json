@@ -21,5 +21,11 @@
   "theSessionWasBusyAutomatic": "会话正在运行，跳过了自动继续",
   "automaticContinueCancelled2": "自动继续已取消",
   "handedOffAutomaticContinueCancelled": "已交给另一个工具，不再自动继续",
-  "switchedAccountAutomaticContinueCancelled": "已切换账号，不再自动继续"
+  "switchedAccountAutomaticContinueCancelled": "已切换账号，不再自动继续",
+  "leftHoursMins": "{{h}} 小时 {{m}} 分",
+  "leftMins": "{{m}} 分",
+  "leftSecs": "{{s}} 秒",
+  "extraSep": "，",
+  "usageLimitReached": "额度已用完",
+  "usageLimitReachedWith": "额度已用完（{{extra}}）"
 }

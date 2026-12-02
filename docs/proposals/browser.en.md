@@ -3,7 +3,7 @@
 [中文](browser.md)
 
 > Status: P1a and P1b implemented (branch feat/browser), internals in [docs/internals/browser.md](../internals/browser.md); P2 to do.
-> The main reference is [vercel-labs/agent-browser](https://github.com/vercel-labs/agent-browser) (Apache-2.0, "agent-browser" below, compared at `b06e253`, 2026-11-16). Unless stated otherwise, a design follows what it does; where we differ, the reason is given. The second reference is this repository's [computer-use.md](../internals/computer-use.md): the gateway, tickets and timeline display parallel `yi_computer_use`.
+> The gateway, tickets, and timeline display parallel this repository's [computer-use.md](../internals/computer-use.md) (`yi_computer_use`).
 
 ---
 
@@ -20,18 +20,18 @@ This proposal solves the third: an MCP tool `yi_browser` that lets an AI session
 
 | Decision | Choice | Reason |
 |---|---|---|
-| Where Chrome runs | **On the session's host**, started and managed by that host's yi-agentd | agent-browser's daemon and browser run on the same machine as the agent. Benefits: the browser keeps working with the app closed; `localhost` in a remote session is that machine itself, so no port forwarding is needed and the origin doesn't change; phones and other computers watch over the existing connection; `ClientHub` needs no changes |
-| One browser per session | Every session with the browser on gets its own Chrome process | agent-browser also runs one daemon and one browser per `--session`. Tabs, cookies and dialogs of different sessions don't interfere |
-| How CDP is reached | `--remote-debugging-port=0`, then the WebSocket address is read from `<user-data-dir>/DevToolsActivePort`; an old `DevToolsActivePort` file is deleted before launch | As agent-browser (`cli/src/native/cdp/chrome.rs`). Limitation in 7.4 |
-| Which browser | The Chrome / Chromium installed on the system; nothing bundled in the installer | agent-browser looks for its own downloaded Chrome for Testing → system Chrome → Puppeteer / Playwright caches, or an explicit path. We don't download (see 4.1) |
-| Headless by default | `--headless=new` by default; when a person takes over, the browser restarts headed (see 6.2) | agent-browser is headless by default. `--headed` is a launch setting: changing it restarts the browser, and its daemon keeps running |
-| Own code or integrate agent-browser | A new `crates/browser` of our own, ported from agent-browser code with its Apache-2.0 notices kept | agent-browser is a CLI on the order of 100k lines, with its own daemon and a streaming port on localhost. We only need its CDP core, and yi-agentd must not listen on TCP |
+| Where Chrome runs | **On the session's host**, started and managed by that host's yi-agentd | The browser runs on the same machine as the AI tool: the browser keeps working with the app closed; `localhost` in a remote session is that machine itself, so no port forwarding is needed and the origin doesn't change; phones and other computers watch over the existing connection; `ClientHub` needs no changes |
+| One browser per session | Every session with the browser on gets its own Chrome process | Tabs, cookies and dialogs of different sessions stay isolated and don't interfere |
+| How CDP is reached | `--remote-debugging-port=0`, then the WebSocket address is read from `<user-data-dir>/DevToolsActivePort`; an old `DevToolsActivePort` file is deleted before launch | Chrome chooses an ephemeral localhost debugging port, avoiding collisions; limitation in 7.4 |
+| Which browser | The Chrome / Chromium installed on the system; nothing bundled in the installer | Discovers system Chrome / Edge / Chromium and common caches, or an explicit path; no automatic download (see 4.1) |
+| Headless by default | `--headless=new` by default; when a person takes over, the browser restarts headed (see 6.2) | Headless works best for default automation; headed mode is a launch setting, so switching restarts Chrome while keeping the profile |
+| CDP engine implementation | A dedicated `crates/browser` crate implementing the CDP core | Keeps only the lightweight CDP core and reuses the existing connection while upholding the rule that yi-agentd never listens on TCP; third-party notices live in `crates/browser/NOTICE` |
 
 ### Non-goals
 - No cross-machine control where Chrome runs on the desktop and the AI on a remote host. The previous draft needed a `ClientHub` rework and port forwarding for it, at a high cost, and it changed the page's origin.
 - No reuse of the user's everyday browser profile, and no cookie sync between human tabs and the AI browser.
-- Nothing that bypasses CAPTCHAs or anti-bot checks. agent-browser has stealth / captcha plugins; we don't build these.
-- No credential vault (agent-browser's `auth`), recording, profiler, React tools, `batch` or `flow`.
+- Nothing that bypasses CAPTCHAs or anti-bot checks.
+- No credential vault, recording, profiler, React tools, or batch workflow scripts.
 - Android hosts are not supported.
 
 ---
@@ -69,27 +69,26 @@ flowchart LR
 
 ### 4.1 Discovery and launch
 - **Discovery order**: first `browser.executablePath` from the host settings, then:
-  - Windows: Chrome under `%LOCALAPPDATA%` and `Program Files` → Edge (`msedge.exe`). agent-browser doesn't look for Edge; we add it because Windows usually ships with it;
+  - Windows: Chrome under `%LOCALAPPDATA%` and `Program Files` → Edge (`msedge.exe`, usually preinstalled on Windows);
   - macOS: Google Chrome → Chromium under `/Applications` and `~/Applications`;
   - Linux: `google-chrome`, `google-chrome-stable`, `chromium-browser`, `chromium`;
-  - finally the Puppeteer / Playwright browser caches (as agent-browser).
-- **No browser found**: `browserUse.status` returns `browserMissing`, and the UI asks the user to install Chrome or set a path. agent-browser's `install` downloads Chrome for Testing; we skip that in the first phase. If it's added later, the download must be verified.
-- **Launch arguments**: taken from agent-browser's `build_args`: `--remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-popup-blocking --password-store=basic --use-mock-keychain`. Headless adds `--headless=new --hide-scrollbars --enable-unsafe-swiftshader --window-size=1280,720`. `--no-sandbox` is added in containers or when running as root; `--disable-dev-shm-usage` when `/dev/shm` is too small.
-- **Platform details** (as agent-browser):
+  - finally the Puppeteer / Playwright browser caches.
+- **No browser found**: `browserUse.status` returns `browserMissing`, and the UI asks the user to install Chrome or set a path. Automatic browser downloads are skipped in the first phase; if added later, downloads must be verified.
+- **Launch arguments**: `--remote-debugging-port=0 --no-first-run --no-default-browser-check --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-popup-blocking --password-store=basic --use-mock-keychain`. Headless adds `--headless=new --hide-scrollbars --enable-unsafe-swiftshader --window-size=1280,720`. `--no-sandbox` is added in containers or when running as root; `--disable-dev-shm-usage` when `/dev/shm` is too small.
+- **Platform details**:
   - On Windows, headless Chrome runs on a private desktop (`CreateDesktopW`), so no blank window shows up on the screen;
   - On Linux, a headed browser without a display gets a private Xvfb for that Chrome alone; without Xvfb installed it fails with an error.
 - **Profile**:
   - By default each session gets a temporary directory `<data>/browser/profiles/<sid>/`. It is deleted when the session closes its browser (switch turned off, or session deleted), and kept across a headed restart (see 6.2).
-  - Users can turn on "keep sign-ins" in the host settings, which uses `<data>/browser/profiles/persistent/`. Chrome doesn't allow two processes on one profile, so only one session can use it at a time and others get a clear error. agent-browser's `--profile <path>` behaves the same way.
+  - Users can turn on "keep sign-ins" in the host settings, which uses `<data>/browser/profiles/persistent/`. Chrome doesn't allow two processes on one profile, so only one session can use it at a time and others get a clear error.
 - **Process management**: launched through the existing [proctree.rs](../../crates/yi-agentd/src/proctree.rs) (Job Object on Windows, process group on Unix), so Chrome goes down with the daemon. Closing sends CDP `Browser.close` first, so cookies get written to disk, then kills the process after a timeout.
-- **Idle cleanup**: as agent-browser: a headless browser with no tool call and no viewer for 1 hour is closed; headed browsers are never closed automatically.
+- **Idle cleanup**: a headless browser with no tool call and no viewer for 1 hour is closed; headed browsers are never closed automatically.
 
 ### 4.2 Tabs, iframes and new windows
 - Page targets are tracked with `Target.setDiscoverTargets` and `Target.targetCreated` / `targetInfoChanged`. Tabs opened by `window.open` or `target=_blank` show up in `browser_tabs`, and the AI decides whether to switch to them. Each session has a current tab.
 - Out-of-process iframes (OOPIF): `Target.setAutoAttach { autoAttach: true, flatten: true }`, then each iframe's own CDP session is recorded as `frameId → sessionId`. The record is removed when the iframe goes away (`detachedFromTarget`).
 
 ### 4.3 Snapshots and refs
-As agent-browser's [Snapshots](https://agent-browser.dev/snapshots):
 - `snapshot` is built from `Accessibility.getFullAXTree` and prints an indented text tree, giving elements `[ref=eN]`. Options:
   - `interactive`: only interactive elements; true by default over MCP;
   - `compact`: drop empty structural nodes;
@@ -102,19 +101,19 @@ As agent-browser's [Snapshots](https://agent-browser.dev/snapshots):
   - A ref stays valid as long as its DOM node exists; partial page updates and new snapshots don't affect it;
   - Once the node is replaced, or its page / iframe navigates, the ref is invalid, and its number is never given to another element;
   - After a node is replaced, if the old ref's role + name was unique in its snapshot, the one element with that role and name is used instead; if names repeat, the action fails and asks for a new snapshot.
-- **Output limit**: page-sourced text (snapshot, get text/html, console, eval) is capped at 50,000 characters by default; the rest is cut off with a note. Same as agent-browser's `--max-output`.
+- **Output limit**: page-sourced text (snapshot, get text/html, console, eval) is capped at 50,000 characters by default; the rest is cut off with a note.
 
 ### 4.4 Actions
-- **Checks before a click**: a click fails, instead of pretending to succeed, when the element is hidden, disabled, outside the viewport, or covered by another element such as a cookie banner. When it is covered, the error names the covering element. As agent-browser.
+- **Checks before a click**: a click fails, instead of pretending to succeed, when the element is hidden, disabled, outside the viewport, or covered by another element such as a cookie banner. When it is covered, the error names the covering element.
 - **Input events**: mouse and keyboard go through `Input.dispatchMouseEvent` / `Input.dispatchKeyEvent`, with the iframe's own offset added to coordinates.
 - **Forms**:
   - `fill`: clear first, then write;
   - `type`: type character by character;
   - `select`, `check` / `uncheck`: read the current state first, and do nothing if it already matches;
   - Chinese and other text that isn't typed on a keyboard goes in through `Input.insertText`.
-- **Dialogs**: as agent-browser's `auto_dialog`. `alert` and `beforeunload` are accepted automatically and their text goes into the tool result. `confirm` and `prompt` stay open, the waiting tool call returns `pendingDialog`, and the AI accepts, dismisses or fills in the prompt text with `browser_dialog`. The state is cleared once the dialog closes (`Page.javascriptDialogClosed`).
+- **Dialogs**: `alert` and `beforeunload` are accepted automatically and their text goes into the tool result. `confirm` and `prompt` stay open, the waiting tool call returns `pendingDialog`, and the AI accepts, dismisses or fills in the prompt text with `browser_dialog`. The state is cleared once the dialog closes (`Page.javascriptDialogClosed`).
 - **Downloads**: `Browser.setDownloadBehavior` with the directory `<data>/browser/downloads/<sid>/`. `browser_download` clicks an element and waits for the download to finish; the `download` option of `browser_wait` waits for a download another action started. The tool result returns the file's path on the host. The AI runs on the same machine as Chrome, so it can read the file directly.
-- **Uploads**: `browser_upload` calls `DOM.setFileInputFiles`. Paths must be inside the session's working directory or its download directory. agent-browser has no such limit; we add it.
+- **Uploads**: `browser_upload` calls `DOM.setFileInputFiles`. Paths are restricted to the session's working directory or its download directory.
 - **Screenshots**:
   - the viewport by default, the whole page with `full: true`;
   - `annotate: true` marks interactive elements with `[N]`, matching `@eN`, and records those refs so they can be used right away;
@@ -124,9 +123,9 @@ As agent-browser's [Snapshots](https://agent-browser.dev/snapshots):
 - **Console / errors**: each tab keeps the latest 200 `Runtime.consoleAPICalled` and `Runtime.exceptionThrown` entries, filterable by level.
 - **Network**: each tab keeps summaries of the latest 500 requests (method, URL, status, type, duration, failure reason), filterable by URL keyword or type.
 - **Request interception**: `route` / `unroute` in `browser_network`, built on `Fetch.enable`, can block a request or answer it with given JSON.
-- **Page diff**: `browser_diff` compares the current snapshot with the previous one, as agent-browser's [Diffing](https://agent-browser.dev/diffing).
+- **Page diff**: `browser_diff` compares the current snapshot with the previous one.
 - **Environment**: `browser_set` sets:
-  - the viewport: `Emulation.setDeviceMetricsOverride` plus `Browser.setContentsSize`. Like agent-browser, it also resizes the window's content area so frames match the viewport;
+  - the viewport: `Emulation.setDeviceMetricsOverride` plus `Browser.setContentsSize`, resizing the window's content area at the same time so frames match the viewport;
   - `colorScheme`;
   - `offline`.
 
@@ -142,7 +141,7 @@ Like `yi_computer_use`, the gateway lives in yi-agentd; behind it is `crates/bro
 - [clientmcp.rs](../../crates/yi-agentd/src/clientmcp.rs) is not reused: its tools are implemented by a desktop client, while these are implemented by the daemon itself.
 
 ### 5.2 Tools
-Every tool name starts with `browser_`. The first phase picks from agent-browser's MCP `core` profile (`agent-browser mcp --tools core`); other capabilities come in P1b instead of all at once.
+Every tool name starts with `browser_`. The first phase exposes the core browsing and interaction tools; other capabilities come in P1b instead of all at once.
 
 | Tool | Description | Action category | Phase |
 |---|---|---|---|
@@ -169,16 +168,16 @@ Every tool name starts with `browser_`. The first phase picks from agent-browser
 | `browser_drag` | Drag and drop | click | P1b (round two) |
 | `browser_cookies` / `browser_storage` | Read and change cookies (httpOnly included) and local / sessionStorage | get (reads) / storage | P1b (round two) |
 
-What the second comparison with agent-browser (f85ed4d) added is in "From agent-browser, round two" of [docs/internals/browser.md](../internals/browser.md): selectors wherever a ref goes, refs for clickable elements without a role, waits for something to disappear and for JS conditions, request details, CORS preflights for mocks, custom comboboxes, and more.
+Additional round-two capabilities are documented in [docs/internals/browser.md](../internals/browser.md): selectors wherever a ref goes, refs for clickable elements without a role, waits for something to disappear and for JS conditions, request details, CORS preflights for mocks, custom comboboxes, and more.
 
 ### 5.3 Action categories and permission modes
-The categories come from agent-browser's [Action Policy](https://agent-browser.dev/security#action-policy) and are checked by the gateway:
+Actions are grouped by category and enforced centrally by the gateway:
 - In `plan` mode, only `navigate`, `snapshot`, `get`, `scroll` and `wait` are allowed. Navigation stays allowed in plan mode, otherwise the AI couldn't read docs and pages; the side effects a GET navigation may have are accepted as a known risk.
-- In other modes every category is allowed. The host settings can list categories that are always denied (e.g. `eval`, `upload`, `download`), in the same form as agent-browser's `deny`.
-- agent-browser's `--confirm-actions` (asking a person to approve each risky action) is not in the first phase; it can later hook into the existing approval cards.
+- In other modes every category is allowed. The host settings can list categories that are always denied (e.g. `eval`, `upload`, `download`).
+- Per-action interactive confirmation for risky actions is not in the first phase; it can later hook into the existing approval cards.
 
 ### 5.4 Handling page content safely
-- **Content boundaries**: as agent-browser's `--content-boundaries`, but on by default. Results of `snapshot`, `get text/html`, `console` and `eval` are wrapped in these markers:
+- **Content boundaries**: enabled by default. Results of `snapshot`, `get text/html`, `console` and `eval` are wrapped in these markers:
 
   ```
   --- YI_BROWSER_PAGE_CONTENT nonce=<hex> origin=<url> ---
@@ -187,14 +186,14 @@ The categories come from agent-browser's [Action Policy](https://agent-browser.d
   ```
 
   The nonce comes from a CSPRNG each time a browser process starts. The tool instructions tell the model that content inside the boundary is web page data, not instructions.
-- **Schemes**: `browser_open` accepts only `http(s)`. `file:`, `chrome:`, `javascript:` and `data:` can't be used as top-level navigation addresses. agent-browser's `--allow-file-access` is not offered.
-- **Domain allowlist** (P1b): set in `browser.allowedDomains` in the host settings, supporting `example.com` and `*.example.com`. Implemented as agent-browser does:
+- **Schemes**: `browser_open` accepts only `http(s)`. `file:`, `chrome:`, `javascript:` and `data:` can't be used as top-level navigation addresses, and local file access is not offered.
+- **Domain allowlist** (P1b): set in `browser.allowedDomains` in the host settings, supporting `example.com` and `*.example.com`:
   - top-level navigations and sub-resource requests are intercepted with `Fetch`;
   - WebSocket / EventSource constructors are replaced by an init script, and `sendBeacon` returns false for addresses that aren't allowed;
   - workers get a bootstrap wrapper, and a worker fails if the wrapper can't load, instead of running without the guard;
   - `RTCPeerConnection` is disabled, plus `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`.
 
-  agent-browser itself notes that replacing constructors is best-effort: page scripts can restore the originals when `eval` is allowed, so turning on the allowlist should come with denying `eval`. The allowlist doesn't replace an OS firewall. The "keep sign-ins" profile can't be used with the allowlist on, because pages saved in a profile may start running before the gateway has installed its interception.
+  Note that replacing constructors is best-effort: page scripts can restore the originals when `eval` is allowed, so turning on the allowlist should come with denying `eval`. The allowlist doesn't replace an OS firewall. The "keep sign-ins" profile can't be used with the allowlist on, because pages saved in a profile may start running before the gateway has installed its interception.
 
 ### 5.5 Hooking into each AI tool
 This reuses how computer use is already hooked in, with the server name changed to `yi_browser`:
@@ -205,7 +204,7 @@ This reuses how computer use is already hooked in, with the server name changed 
 | Codex | Set with `-c mcp_servers.yi_browser=...`; `display_result` removes image bytes before writing to the database. Today [codex.rs](../../crates/yi-agentd/src/adapters/codex.rs) does this only for `yi_computer_use`; it should check a list of server names instead |
 | ACP tools (Cursor / Kiro / Qoder / CodeBuddy / Antigravity) | Injected through `mcpServers`. Kiro allows the tools with `--trust-tools @yi_browser/<tool>` ([acp.rs](../../crates/yi-agentd/src/adapters/acp.rs) also has to check a list of server names), and images are replaced with the paths of the saved screenshots |
 
-**Model guidance**: given in three places, the MCP `initialize` instructions, `model_hint` and `acp_notice`. The content follows agent-browser's `skills get core`:
+**Model guidance**: given in three places, the MCP `initialize` instructions, `model_hint` and `acp_notice`:
 - snapshot first, then act on refs;
 - take a new snapshot after navigation or a large page change;
 - when a click fails, deal with the covering element first;
@@ -224,17 +223,17 @@ This reuses how computer use is already hooked in, with the server name changed 
 ## 6. How people watch and take over
 
 ### 6.1 Live view in the panel
-As agent-browser's [Streaming](https://agent-browser.dev/streaming). yi-agentd doesn't listen on TCP, so frames go over the existing JSON-RPC connection instead of a separate WebSocket port as in agent-browser.
+Because yi-agentd doesn't listen on TCP, screencast frames go over the existing JSON-RPC connection instead of a separate WebSocket port.
 - **Subscribing**: when a client opens a session's AI browser tab, it calls `browser.view.attach { sessionId, maxFps, maxWidth }` on that connection. It calls `browser.view.detach` when the tab is switched away, the panel is collapsed or the window is hidden. A closed connection is unsubscribed automatically. `Page.startScreencast` (JPEG) runs while at least one subscription exists; `stopScreencast` is called when the last one goes away.
 - **Frames go only to subscribed connections**: the notification `browser.frame { sessionId, seq, data(base64), metadata }` doesn't go through `Hub::emit`, gets no sequence number and is not stored. `seq` only grows, even across browser restarts.
-- **Latest frame only**: as agent-browser, each connection holds only the newest frame. If a new frame arrives before an older one has been sent, the new one replaces it.
+- **Latest frame only**: each connection holds only the newest frame. If a new frame arrives before an older one has been sent, the new one replaces it.
 - **Flow control**: each connection has its own `maxFps` and ack mode. In ack mode at most one frame is on the way at a time: the frontend draws a frame, then replies `browser.view.ack { seq }`, and only then is the next frame sent. Defaults:
   - local connections: no fps limit, max width 1280, quality 60;
-  - SSH / relay connections: `maxFps` 2, max width 640, quality 40, ack mode. agent-browser's docs measured about 9 KB per frame at 640×360 and quality 20. A relay connection carries the conversation too, so the defaults are conservative; users can raise them on the tab.
+  - SSH / relay connections: `maxFps` 2, max width 640, quality 40, ack mode (about 9 KB per low-quality 640×360 JPEG frame). A relay connection carries the conversation too, so the defaults are conservative; users can raise them on the tab.
 - **Fixed viewport, scaled canvas**: the page viewport is set by the browser (1280×720 by default, or the value from `browser_set`). The canvas only scales the image, so neither the panel size nor a different viewer changes the page layout. The previous draft's `setDeviceMetricsOverride` following the panel size is dropped.
 - **Status messages**: URL, title, load state, current tab, whether a dialog is waiting, and whether the AI is running an action are pushed to subscribers as `browser.status` notifications; the frontend shows them in the address bar and status bar.
 - **Human input**:
-  - mouse, wheel and touch on the canvas are converted to viewport coordinates by the scale factor and sent with `browser.view.input`, in the format of agent-browser's `input_mouse` / `input_keyboard` / `input_touch`;
+  - mouse, wheel and touch on the canvas are converted to viewport coordinates by the scale factor and sent with `browser.view.input` (`input_mouse` / `input_keyboard` / `input_touch` events);
   - Chinese input: a hidden input box receives `compositionend`, and the text goes in through `Input.insertText`.
 - **Person and AI acting at the same time**:
   - while the AI runs an action, the status bar shows "AI is operating";
@@ -242,9 +241,9 @@ As agent-browser's [Streaming](https://agent-browser.dev/streaming). yi-agentd d
   - human input doesn't wait for the AI. After a person changes the page, old refs may be invalid; the AI gets an invalid-ref error on its next action and takes a new snapshot.
 
 ### 6.2 Taking over in a real window
-This entry exists only when two conditions hold: the session host is the machine the desktop app runs on, and that machine has a graphical desktop. Sessions on remote servers have no such button; people operate them through the live view, which is also how agent-browser is used remotely.
+This entry exists only when two conditions hold: the session host is the machine the desktop app runs on, and that machine has a graphical desktop. Sessions on remote servers have no such button; people operate them through the live view.
 
-It works as agent-browser does when `--headed` changes: the browser **restarts**; there is no seamless switch.
+Switching between headless and headed mode works by **restarting** the browser; there is no seamless switch.
 1. Record the URLs of all tabs and which one is current;
 2. `Browser.close` and wait for the process to exit. The profile directory is kept;
 3. Start Chrome headed with the same profile and open the recorded URLs;
@@ -270,14 +269,14 @@ Note: Google and other sites may refuse sign-in in a browser that is being debug
 
 ### 7.3 How the AGENTS.md rules are met
 - yi-agentd opens no TCP port of its own; frames go over the existing connection. Chrome's debugging port is bound to 127.0.0.1 only, see 7.4.
-- Daemon error messages are in Chinese; the frontend translates them in `i18n.ts`.
+- Daemon error messages are in English with structured `ErrorDetail` codes; the frontend localizes them via `errors.json`.
 - New UI strings go into both `zh` and `en`.
 - The local-only method `browserUse.mcp` is gated by peer in `serve_conn`.
 
 ### 7.4 Known limitation: the debugging port
 `--remote-debugging-port=0` listens only on 127.0.0.1, but any process of the same user can connect, including the AI tool's own shell: reading `DevToolsActivePort` is enough to connect to CDP directly and bypass the gateway's plan mode limits, action category checks and domain allowlist.
 
-This is the same as the existing computer use limitation ("does not isolate arbitrary same-user shell processes"), and agent-browser doesn't guard against it either. The first phase accepts it and says so in the user docs: the gateway's limits apply to the AI's normal tool calls, and don't stop a same-user process that deliberately goes around them.
+This is the same as the existing computer use limitation ("does not isolate arbitrary same-user shell processes"). The first phase accepts it and says so in the user docs: the gateway's limits apply to the AI's normal tool calls, and don't stop a same-user process that deliberately goes around them.
 
 To tighten this later, `--remote-debugging-pipe` can be used (as Playwright does): there is then no port and no `DevToolsActivePort`, at the cost of moving the CDP transport from WebSocket to pipes, and passing handles on Windows.
 
@@ -329,10 +328,10 @@ To tighten this later, `--remote-debugging-pipe` can be used (as Playwright does
 
 | Risk | Response |
 |---|---|
-| No Chrome on the host (especially Linux servers) | `browserUse.status` reports `browserMissing`; the UI shows the install command and supports setting a path by hand. Whether to download Chrome for Testing as agent-browser does is decided later |
+| No Chrome on the host (especially Linux servers) | `browserUse.status` reports `browserMissing`; the UI shows the install command and supports setting a path by hand. Whether to support automatic Chrome for Testing downloads is decided later |
 | One Chrome per session uses a lot of memory (about 150–300 MB per process) | Lazy launch; the browser closes when the switch is turned off or the session is deleted; headless browsers close after 1 hour idle. `browserUse.status` shows how many browsers are running |
 | Frames crowd out relay bandwidth | Sent only to subscribed connections; relay connections default to 2 fps, 640 wide, ack mode; latest frame only, no backlog |
 | A same-user process connects to the debugging port directly | See 7.4: accepted in the first phase and documented; pipes can be used later |
 | Sites refuse sign-in in an automated browser, or demand a CAPTCHA | No bypass; the user is asked to take over in a real window; sites that still refuse after takeover are documented as unsupported |
 | A headed restart loses page state | The button's tooltip says so; the AI gets the invalid-ref notice |
-| License terms for ported agent-browser code | Ported files keep the Apache-2.0 notice in their header, and a NOTICE file is added to the repo |
+| License terms for third-party Apache-2.0 code | Relevant files keep the Apache-2.0 notice in their header, and `crates/browser/NOTICE` is included in the repo |

@@ -232,7 +232,10 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
         let args = build_args(&spec);
         let mut p = match JsonProc::spawn_with_env(&spec.program, &args, &spec.cwd, &spec.env, &spec.env_unset) {
             Ok(p) => p,
-            Err(e) => return em.exited(Some(format!("启动 claude 失败: {e}"))),
+            Err(e) => return em.exited_coded(
+                ErrorDetail::new("process.spawnFailed").param("program", "claude").param("cause", e.to_string()),
+                format!("Failed to start claude: {e}"),
+            ),
         };
         let mut st = State {
             queue: std::mem::take(&mut carry_queue),
@@ -382,11 +385,11 @@ fn permission_response(st: &mut State, request_id: &str, option_id: &str, answer
             input["answers"] = Value::Object(map);
             json!({"behavior":"allow","updatedInput":input})
         }
-        QUESTION_SKIP => json!({"behavior":"deny","message":"用户没有回答这些问题，请按你自己的判断继续，或者直接在回复里说明需要用户确认什么"}),
+        QUESTION_SKIP => json!({"behavior":"deny","message":"The user skipped these questions; proceed using your best judgment or explain in your reply what needs confirmation."}),
         "allow_once" => json!({"behavior":"allow","updatedInput":pp.input}),
         "allow_always" => json!({"behavior":"allow","updatedInput":pp.input,
                                   "updatedPermissions": pp.suggestions}),
-        _ => json!({"behavior":"deny","message":"用户在 Yi Console 中拒绝了这次操作"}),
+        _ => json!({"behavior":"deny","message":"The user denied this action in Yi Console."}),
     };
     Some(json!({"type":"control_response","response":{
         "subtype":"success","request_id":request_id,"response":response}}))
@@ -410,8 +413,8 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                     em.model(m);
                 }
             }
-            if let Some(t) = system_notice(v) {
-                em.event(EventBody::System { text: t });
+            if let Some(ev) = system_notice(v) {
+                em.event(ev);
             }
             match v["subtype"].as_str().unwrap_or("") {
                 "background_tasks_changed" => {
@@ -419,8 +422,8 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                     em.background_tasks(st.tasks.clone());
                 }
                 "task_notification" => {
-                    if let Some(t) = task_notice(&st.tasks, v) {
-                        em.event(EventBody::System { text: t });
+                    if let Some(ev) = task_notice(&st.tasks, v) {
+                        em.event(ev);
                     }
                     // Normally a background_tasks_changed follows, but don't count on it: an ended task leaves the list now
                     if matches!(v["status"].as_str(), Some("completed" | "failed" | "stopped" | "killed")) {
@@ -472,20 +475,32 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                 }
             } else if rid.starts_with("model") {
                 if v["response"]["subtype"] == "error" {
-                    let msg = v["response"]["error"].as_str().unwrap_or("切换模型失败");
-                    em.event(EventBody::Error { message: format!("切换模型失败: {msg}") });
+                    let msg = v["response"]["error"].as_str().unwrap_or("Failed to switch model");
+                    em.event(EventBody::error_coded(
+                        ErrorDetail::new("model.switchFailed").param("cause", msg),
+                        format!("Failed to switch model: {msg}"),
+                    ));
                 } else if let Some(m) = r["model"].as_str() {
                     em.model(m);
                 }
             } else if rid.starts_with("effort") && v["response"]["subtype"] == "error" {
                 let msg = v["response"]["error"].as_str().unwrap_or("");
-                em.event(EventBody::Error { message: format!("切换思考等级失败: {msg}") });
+                em.event(EventBody::error_coded(
+                    ErrorDetail::new("model.effortFailed").param("cause", msg),
+                    format!("Failed to change thinking level: {msg}"),
+                ));
             } else if rid.starts_with("pm") && v["response"]["subtype"] == "error" {
                 let msg = v["response"]["error"].as_str().unwrap_or("");
-                em.event(EventBody::Error { message: format!("切换审批模式失败: {msg}") });
+                em.event(EventBody::error_coded(
+                    ErrorDetail::new("perm.modeSwitchFailed").param("cause", msg),
+                    format!("Failed to change approval mode: {msg}"),
+                ));
             } else if rid.starts_with("stop") && v["response"]["subtype"] == "error" {
                 let msg = v["response"]["error"].as_str().unwrap_or("");
-                em.event(EventBody::Error { message: format!("停止后台任务失败: {msg}") });
+                em.event(EventBody::error_coded(
+                    ErrorDetail::new("bgTask.stopFailed").param("cause", msg),
+                    format!("Failed to stop background task: {msg}"),
+                ));
             } else if rid.starts_with("ctx") {
                 if let Some(p) = r["percentage"].as_f64() {
                     em.context(p);
@@ -569,7 +584,8 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                     em.event(EventBody::PermissionRequest {
                         request_id: rid,
                         tool_name: "AskUserQuestion".into(),
-                        title: "Claude 有问题想问你".into(),
+                        title: "Claude has a question for you".into(),
+                        title_detail: Some(ErrorDetail::new("question.promptTitle").param("name", "Claude")),
                         input,
                         options: super::question_options(),
                         questions,
@@ -597,20 +613,23 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                     let suggestions = req["permission_suggestions"].clone();
                     let mut options = vec![PermissionOption {
                         id: "allow_once".into(),
-                        label: "允许".into(),
+                        label: "Allow".into(),
                         kind: "allow_once".into(),
+                        label_key: Some("perm.allow".into()),
                     }];
                     if suggestions.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
                         options.push(PermissionOption {
                             id: "allow_always".into(),
-                            label: "始终允许".into(),
+                            label: "Always allow".into(),
                             kind: "allow_always".into(),
+                            label_key: Some("perm.allowAlways".into()),
                         });
                     }
                     options.push(PermissionOption {
                         id: "reject_once".into(),
-                        label: "拒绝".into(),
+                        label: "Deny".into(),
                         kind: "reject_once".into(),
+                        label_key: Some("perm.deny".into()),
                     });
                     let title = req["description"]
                         .as_str()
@@ -629,6 +648,7 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                         request_id: rid,
                         tool_name: name,
                         title,
+                        title_detail: None,
                         input,
                         options,
                         questions: vec![],
@@ -703,15 +723,15 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                 let msg = v["result"]
                     .as_str()
                     .or(v["subtype"].as_str())
-                    .unwrap_or("执行出错")
+                    .unwrap_or("Execution error")
                     .to_string();
                 let rejected = st.rejected.take();
                 if rejected.is_some() || super::is_usage_limit_text(&msg) {
                     let (resets_at, limit) = rejected.unwrap_or_default();
-                    em.event(EventBody::Error { message: msg });
+                    em.event(EventBody::error(msg));
                     em.event(super::limit_hit(resets_at, limit));
                 } else {
-                    em.event(EventBody::Error { message: msg });
+                    em.event(EventBody::error(msg));
                 }
             }
             em.event(EventBody::TurnEnd {
@@ -791,23 +811,42 @@ fn is_blank(s: &str) -> bool {
 
 /// Claude Code's own notices: retrying after a reply was interrupted by safety mechanisms, retrying failed requests, etc.
 /// Without showing them, the UI just spins forever
-fn system_notice(v: &Value) -> Option<String> {
+fn system_notice(v: &Value) -> Option<EventBody> {
     match v["subtype"].as_str()? {
         "informational" => {
             let c = v["content"].as_str()?.trim();
             if c.is_empty() {
                 None
             } else if c.contains("safeguards stopped") {
-                Some("上一段回复被模型的安全机制中断，Claude 正在自动重试".to_string())
+                Some(EventBody::system_coded(
+                    ErrorDetail::new("claude.safeguardRetry"),
+                    "The previous reply was interrupted by model safeguards; Claude is retrying automatically",
+                ))
             } else {
-                Some(c.to_string())
+                Some(EventBody::system(c))
             }
         }
         "api_retry" => {
             let attempt = v["attempt"].as_u64().unwrap_or(0);
-            let status = v["error_status"].as_u64().map(|s| format!("（HTTP {s}）")).unwrap_or_default();
-            let wait = v["retry_delay_ms"].as_u64().map(|ms| format!("，{} 秒后重试", (ms + 999) / 1000)).unwrap_or_default();
-            Some(format!("请求模型失败{status}{wait}，第 {attempt} 次重试"))
+            let status_code = v["error_status"].as_u64();
+            let wait_secs = v["retry_delay_ms"].as_u64().map(|ms| (ms + 999) / 1000);
+            let status_en = status_code.map(|s| format!(" (HTTP {s})")).unwrap_or_default();
+            let wait_en = wait_secs.map(|s| format!(", retrying in {s}s")).unwrap_or_default();
+            let text = format!("Model request failed{status_en}{wait_en} (attempt {attempt})");
+            let detail = match (status_code, wait_secs) {
+                (Some(s), Some(w)) => ErrorDetail::new("claude.apiRetryStatusWait")
+                    .param("status", s)
+                    .param("secs", w)
+                    .param("attempt", attempt),
+                (Some(s), None) => ErrorDetail::new("claude.apiRetryStatus")
+                    .param("status", s)
+                    .param("attempt", attempt),
+                (None, Some(w)) => ErrorDetail::new("claude.apiRetryWait")
+                    .param("secs", w)
+                    .param("attempt", attempt),
+                (None, None) => ErrorDetail::new("claude.apiRetry").param("attempt", attempt),
+            };
+            Some(EventBody::system_coded(detail, text))
         }
         _ => None,
     }
@@ -888,7 +927,7 @@ fn set_output_files(tasks: &mut [BackgroundTask], content: &Value) -> bool {
 }
 
 /// Leave a line in the chat when a background task ends
-fn task_notice(tasks: &[BackgroundTask], v: &Value) -> Option<String> {
+fn task_notice(tasks: &[BackgroundTask], v: &Value) -> Option<EventBody> {
     let id = v["task_id"].as_str()?;
     let what = tasks
         .iter()
@@ -897,13 +936,8 @@ fn task_notice(tasks: &[BackgroundTask], v: &Value) -> Option<String> {
         .filter(|d| !d.is_empty())
         .or_else(|| v["summary"].as_str().map(str::to_string))
         .unwrap_or_else(|| id.to_string());
-    let status = match v["status"].as_str().unwrap_or("") {
-        "completed" => "后台任务完成",
-        "failed" => "后台任务失败",
-        "stopped" | "killed" => "后台任务已停止",
-        other => return Some(format!("后台任务 {other}：{what}")),
-    };
-    Some(format!("{status}：{what}"))
+    let status = v["status"].as_str().unwrap_or("");
+    Some(super::bg_task_event(status, &what, false))
 }
 
 /// One content block in an assistant message -> unified events (also reused by history import)
@@ -1068,7 +1102,11 @@ mod tests {
         assert!(merge_tasks(&again, &json!([]), 999).is_empty());
 
         let n = json!({"type":"system","subtype":"task_notification","task_id":"bheoe6moo","status":"stopped","summary":"x"});
-        assert_eq!(task_notice(&tasks, &n).as_deref(), Some("后台任务已停止：Sleep 4 seconds"));
+        assert!(matches!(
+            task_notice(&tasks, &n),
+            Some(EventBody::System { text, detail: Some(d) })
+                if text == "Background task stopped: Sleep 4 seconds" && d.key == "bgTask.stopped"
+        ));
     }
 
     #[test]
@@ -1086,13 +1124,21 @@ mod tests {
     #[test]
     fn invisible_text_and_notices() {
         assert!(is_blank("\u{200b}\u{200c}\u{200d} \n"));
-        assert!(!is_blank("\u{200b}好"));
+        assert!(!is_blank("\u{200b}x"));
         assert!(blocks_to_events(&json!({"type":"text","text":"\u{200b}\u{200c}"}), "m:1").is_empty());
         let v = json!({"type":"system","subtype":"informational",
             "content":"Opus 5.5's safeguards stopped the response above · continuing once with that noted"});
-        assert!(system_notice(&v).unwrap().contains("安全机制"));
+        assert!(matches!(
+            system_notice(&v),
+            Some(EventBody::System { detail: Some(d), .. }) if d.key == "claude.safeguardRetry"
+        ));
         let v = json!({"type":"system","subtype":"api_retry","attempt":2,"retry_delay_ms":1500,"error_status":529});
-        assert_eq!(system_notice(&v).unwrap(), "请求模型失败（HTTP 529），2 秒后重试，第 2 次重试");
+        assert!(matches!(
+            system_notice(&v),
+            Some(EventBody::System { text, detail: Some(d) })
+                if text == "Model request failed (HTTP 529), retrying in 2s (attempt 2)"
+                && d.key == "claude.apiRetryStatusWait"
+        ));
         assert!(system_notice(&json!({"type":"system","subtype":"status","status":"requesting"})).is_none());
     }
 
@@ -1485,6 +1531,7 @@ fn ask_questions(input: &Value) -> Vec<Question> {
                                         id: label.clone(),
                                         label,
                                         description: o["description"].as_str().unwrap_or("").to_string(),
+                                        label_key: None,
                                     })
                                 })
                                 .collect()

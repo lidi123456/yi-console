@@ -1,7 +1,8 @@
 //! The client's own settings (not yi-agentd's), stored in `client-settings.json` in the data directory.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use yi_link::proxy::{self, Mode};
+use yi_proto::{error_codes, AppError};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -121,11 +122,24 @@ impl ClientSettings {
             "off" => Mode::Off,
             "manual" => {
                 if proxy::parse_proxy(&self.proxy.url).is_none() {
-                    bail!("代理地址格式不对，应为 http://主机:端口（不支持 socks）");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "proxy.invalidFormat",
+                        "Invalid proxy address format; expected http://host:port (SOCKS is not supported)",
+                    )
+                    .into());
                 }
                 Mode::Manual(self.proxy.url.trim().to_string())
             }
-            m => bail!("未知的代理模式: {m}"),
+            m => {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "proxy.unknownMode",
+                    format!("Unknown proxy mode: {m}"),
+                )
+                .param("mode", m)
+                .into());
+            }
         };
         proxy::set_mode(m);
         Ok(())

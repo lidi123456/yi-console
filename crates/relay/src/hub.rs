@@ -114,7 +114,7 @@ impl State {
         let fresh = match self.store.device_keys() {
             Ok(f) => f,
             Err(e) => {
-                eprintln!("重载设备列表失败（保持现有已登记设备）：{e:#}");
+                eprintln!("failed to reload device list (keeping existing admitted devices): {e:#}");
                 return false;
             }
         };
@@ -192,7 +192,7 @@ pub async fn handle(state: Arc<State>, limits: Arc<Limits>, mut slot: ConnSlot, 
     };
     // Behind a proxy: only now do we know the real IP
     if limits::trusted(&state.cfg.trusted, peer) && !slot.bind(ip) {
-        close(&mut ws, auth::CLOSE_BUSY, "连接过多或已被暂时封禁").await;
+        close(&mut ws, auth::CLOSE_BUSY, "too many connections or temporarily banned").await;
         return;
     }
     let authed = match tokio::time::timeout(HANDSHAKE_TIMEOUT, authenticate(&state, &mut ws)).await {
@@ -203,13 +203,13 @@ pub async fn handle(state: Arc<State>, limits: Arc<Limits>, mut slot: ConnSlot, 
             if guess {
                 limits.record_fail(ip);
             }
-            eprintln!("{ip}: 鉴权失败 {code} {reason}");
+            eprintln!("{ip}: auth failed {code} {reason}");
             close(&mut ws, code, &reason).await;
             return;
         }
         Err(_) => {
             limits.record_fail(ip);
-            close(&mut ws, auth::CLOSE_UNAUTHORIZED, "鉴权超时").await;
+            close(&mut ws, auth::CLOSE_UNAUTHORIZED, "auth timed out").await;
             return;
         }
     };
@@ -223,7 +223,7 @@ pub async fn handle(state: Arc<State>, limits: Arc<Limits>, mut slot: ConnSlot, 
                 Some(w) => {
                     let _ = w.tx.send(ws);
                 }
-                None => close(&mut ws, auth::CLOSE_NO_RESPONSE, "数据流已过期").await,
+                None => close(&mut ws, auth::CLOSE_NO_RESPONSE, "stream expired").await,
             }
         }
         _ => client(state, device, authed.req.pub_key, authed.ticket, ws).await,
@@ -253,24 +253,24 @@ async fn authenticate(state: &Arc<State>, ws: &mut WsIo) -> std::result::Result<
     let nonce = yi_link::random_bytes::<32>();
     ws.send(Message::Text(auth::challenge_msg(&nonce).into()))
         .await
-        .map_err(|_| deny(auth::CLOSE_UNAUTHORIZED, "连接断开"))?;
+        .map_err(|_| deny(auth::CLOSE_UNAUTHORIZED, "connection closed"))?;
     let text = loop {
         match ws.next().await {
             Some(Ok(Message::Text(t))) => break t.to_string(),
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-            _ => return Err(deny(auth::CLOSE_UNAUTHORIZED, "第一条消息应为 auth")),
+            _ => return Err(deny(auth::CLOSE_UNAUTHORIZED, "first message must be auth")),
         }
     };
-    let v: Value = serde_json::from_str(&text).map_err(|_| deny(auth::CLOSE_UNAUTHORIZED, "auth 消息格式错误"))?;
-    let req = AuthRequest::parse(&v).map_err(|e| deny(auth::CLOSE_UNAUTHORIZED, &format!("auth 消息格式错误：{e}")))?;
+    let v: Value = serde_json::from_str(&text).map_err(|_| deny(auth::CLOSE_UNAUTHORIZED, "invalid auth message format"))?;
+    let req = AuthRequest::parse(&v).map_err(|e| deny(auth::CLOSE_UNAUTHORIZED, &format!("invalid auth message format: {e}")))?;
     if !req.verify(&nonce) {
-        return Err(deny(auth::CLOSE_UNAUTHORIZED, "签名无效"));
+        return Err(deny(auth::CLOSE_UNAUTHORIZED, "invalid signature"));
     }
     let mut ticket = None;
     match req.role.as_str() {
         auth::ROLE_AGENT => {
             if req.device != device_id_of(&req.pub_key) {
-                return Err(deny(auth::CLOSE_UNAUTHORIZED, "设备 id 与公钥不符"));
+                return Err(deny(auth::CLOSE_UNAUTHORIZED, "device id does not match public key"));
             }
             if !state.is_registered(&req.device, &req.pub_key) {
                 admit(state, &req)?;
@@ -278,35 +278,35 @@ async fn authenticate(state: &Arc<State>, ws: &mut WsIo) -> std::result::Result<
         }
         auth::ROLE_STREAM => {
             if req.device != device_id_of(&req.pub_key) || !state.is_registered(&req.device, &req.pub_key) {
-                return Err(refuse(auth::CLOSE_FORBIDDEN, "设备未登记"));
+                return Err(refuse(auth::CLOSE_FORBIDDEN, "device not registered"));
             }
         }
         auth::ROLE_CLIENT => {
             let devs = state.devices.lock().unwrap();
             let d = match devs.get(&req.device) {
                 Some(d) if d.control.is_some() => d,
-                _ => return Err(refuse(auth::CLOSE_OFFLINE, "设备不在线")),
+                _ => return Err(refuse(auth::CLOSE_OFFLINE, "device offline")),
             };
             // With a pairing ticket, treat it as pairing (paired devices re-pairing with their existing identity send one too); the ticket is passed on to the computer,
             // which uses it to find the pairing code and handshake with the key derived from it
             if let Some(tk) = req.ticket {
                 let t = now();
                 if !d.tickets.iter().any(|(h, exp)| *exp > t && yi_link::ct_eq(h, &tk)) {
-                    return Err(deny(auth::CLOSE_FORBIDDEN, "配对二维码已失效"));
+                    return Err(deny(auth::CLOSE_FORBIDDEN, "pairing QR code expired"));
                 }
                 if d.streams.values().filter(|a| a.pairing).count() >= MAX_PAIRING {
-                    return Err(refuse(auth::CLOSE_BUSY, "配对请求过多，请稍后再试"));
+                    return Err(refuse(auth::CLOSE_BUSY, "too many pairing requests; try again later"));
                 }
                 ticket = Some(tk);
             } else if !d.acl.contains(&req.pub_key) {
-                return Err(refuse(auth::CLOSE_FORBIDDEN, "这台电脑没有授权你连接（可能已被移除），请重新配对"));
+                return Err(refuse(auth::CLOSE_FORBIDDEN, "this computer has not authorized this client (it may have been revoked); pair again"));
             }
         }
-        _ => return Err(deny(auth::CLOSE_UNAUTHORIZED, "未知角色")),
+        _ => return Err(deny(auth::CLOSE_UNAUTHORIZED, "unknown role")),
     }
     ws.send(Message::Text(json!({"type": "ok"}).to_string().into()))
         .await
-        .map_err(|_| deny(auth::CLOSE_UNAUTHORIZED, "连接断开"))?;
+        .map_err(|_| deny(auth::CLOSE_UNAUTHORIZED, "connection closed"))?;
     Ok(Authed { req, ticket })
 }
 
@@ -316,7 +316,7 @@ fn admit(state: &Arc<State>, req: &AuthRequest) -> std::result::Result<(), AuthE
     if req.invite.is_empty() && !state.cfg.open {
         return Err(refuse(
             auth::CLOSE_FORBIDDEN,
-            "这台电脑还没在中继上登记：需要中继的邀请链接（在中继服务器上运行 yi-relay invite 生成）",
+            "this computer is not registered on this relay: an invite link is required (run `yi-relay invite` on the relay server)",
         ));
     }
     let invite = (!req.invite.is_empty()).then_some(req.invite.as_str());
@@ -325,8 +325,8 @@ fn admit(state: &Arc<State>, req: &AuthRequest) -> std::result::Result<(), AuthE
         .admit_with_invite(&req.device, &req.pub_key, invite, state.cfg.open, "")
     {
         Ok(Some(v)) => v,
-        Ok(None) => return Err(deny(auth::CLOSE_FORBIDDEN, "邀请码无效、已用过或已过期，请向中继运营者要一个新的")),
-        Err(e) => return Err(refuse(auth::CLOSE_FORBIDDEN, &format!("登记失败：{e}"))),
+        Ok(None) => return Err(deny(auth::CLOSE_FORBIDDEN, "invite code is invalid, already used, or expired; request a new one from the relay operator")),
+        Err(e) => return Err(refuse(auth::CLOSE_FORBIDDEN, &format!("registration failed: {e}"))),
     };
     state.registered.write().unwrap().insert(req.device.clone(), req.pub_key);
     eprintln!("device admitted: {} ({via})", req.device);
@@ -347,7 +347,7 @@ async fn agent(state: Arc<State>, device: String, ws: WsIo) {
     {
         let _g = state.store_lock.lock().unwrap();
         if let Err(e) = state.store.touch(&device) {
-            eprintln!("更新设备 {device} 最近在线时间失败: {e:#}");
+            eprintln!("failed to update last_seen for device {device}: {e:#}");
         }
     }
     eprintln!("device online: {device}");
@@ -375,7 +375,7 @@ async fn agent(state: Arc<State>, device: String, ws: WsIo) {
                 if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
             }
             _ = kill.changed() => {
-                let _ = sink.send(Message::Close(Some(CloseFrame { code: CloseCode::from(auth::CLOSE_REVOKED), reason: "这台电脑已被中继运营者移除".into() }))).await;
+                let _ = sink.send(Message::Close(Some(CloseFrame { code: CloseCode::from(auth::CLOSE_REVOKED), reason: "this computer was revoked by the relay operator".into() }))).await;
                 break;
             }
         }
@@ -423,7 +423,7 @@ fn on_control(state: &Arc<State>, device: &str, text: &str) -> Option<Value> {
             None
         }
         "invite" => Some(if !state.cfg.device_invites {
-            json!({"type": "invite", "error": "这个中继没有开启电脑代发邀请，请在中继服务器上运行 yi-relay invite 生成邀请链接"})
+            json!({"type": "invite", "error": "device-issued invites are disabled on this relay; run `yi-relay invite` on the relay server to generate an invite link"})
         } else {
             let _g = state.store_lock.lock().unwrap();
             match state.store.create_invite(DEVICE_INVITE_TTL, 1, "", device) {
@@ -442,11 +442,11 @@ fn on_control(state: &Arc<State>, device: &str, text: &str) -> Option<Value> {
 async fn client(state: Arc<State>, device: String, client_key: [u8; 32], ticket: Option<[u8; 32]>, mut ws: WsIo) {
     let sid = yi_link::random_id();
     let (tx, rx) = oneshot::channel();
-    let sent: Result<()> = (|| {
+    let sent: std::result::Result<(), (u16, &'static str)> = (|| {
         let mut devs = state.devices.lock().unwrap();
-        let d = devs.get_mut(&device).filter(|d| d.control.is_some()).ok_or_else(|| anyhow!("设备不在线"))?;
+        let d = devs.get_mut(&device).filter(|d| d.control.is_some()).ok_or((auth::CLOSE_OFFLINE, "device offline"))?;
         if d.streams.len() + d.waiting.len() >= MAX_STREAMS_PER_DEVICE || d.count(&client_key) >= MAX_STREAMS_PER_CLIENT {
-            return Err(anyhow!("连接数超过上限"));
+            return Err((auth::CLOSE_BUSY, "connection limit exceeded"));
         }
         d.waiting.insert(sid.clone(), Waiting { tx });
         let mut msg = json!({"type": "open", "stream": sid, "client": b64(&client_key)});
@@ -454,11 +454,10 @@ async fn client(state: Arc<State>, device: String, client_key: [u8; 32], ticket:
             msg["ticket"] = json!(b64(&t));
         }
         let (_, c) = d.control.as_ref().unwrap();
-        c.send(Message::Text(msg.to_string().into())).map_err(|_| anyhow!("设备不在线"))
+        c.send(Message::Text(msg.to_string().into())).map_err(|_| (auth::CLOSE_OFFLINE, "device offline"))
     })();
-    if let Err(e) = sent {
-        let code = if e.to_string().contains("上限") { auth::CLOSE_BUSY } else { auth::CLOSE_OFFLINE };
-        close(&mut ws, code, &e.to_string()).await;
+    if let Err((code, reason)) = sent {
+        close(&mut ws, code, reason).await;
         return;
     }
     let agent_ws = match tokio::time::timeout(Duration::from_secs(15), rx).await {
@@ -467,7 +466,7 @@ async fn client(state: Arc<State>, device: String, client_key: [u8; 32], ticket:
             if let Some(d) = state.devices.lock().unwrap().get_mut(&device) {
                 d.waiting.remove(&sid);
             }
-            close(&mut ws, auth::CLOSE_NO_RESPONSE, "设备没有响应").await;
+            close(&mut ws, auth::CLOSE_NO_RESPONSE, "device did not respond").await;
             return;
         }
     };
@@ -563,7 +562,7 @@ async fn splice(a: WsIo, b: WsIo, stop: impl std::future::Future<Output = ()>) {
         _ = write_b => false,
         _ = stop => true,
     };
-    let frame = revoked.then(|| CloseFrame { code: CloseCode::from(auth::CLOSE_REVOKED), reason: "连接已被移除".into() });
+    let frame = revoked.then(|| CloseFrame { code: CloseCode::from(auth::CLOSE_REVOKED), reason: "connection revoked".into() });
     let _ = a_tx.send(Message::Close(frame.clone())).await;
     let _ = b_tx.send(Message::Close(frame)).await;
 }
@@ -638,7 +637,7 @@ mod tests {
                                 let psk = code.map(|c| psk_of(&c));
                                 let sh2 = sh.clone();
                                 let r = agent_accept(&l3, &req, psk, None, |h| {
-                                    if h.sign_pub != req.client { return Err(anyhow!("身份不一致")) }
+                                    if h.sign_pub != req.client { return Err(anyhow!("identity mismatch")) }
                                     let mut g = sh2.lock().unwrap();
                                     if let Some(c) = code {
                                         g.1.retain(|x| *x != c);
@@ -646,7 +645,7 @@ mod tests {
                                         drop(g);
                                         let _ = out3.send(acl(&sh2));
                                         Ok(())
-                                    } else if g.0.contains(&h.sign_pub) { Ok(()) } else { Err(anyhow!("未授权")) }
+                                    } else if g.0.contains(&h.sign_pub) { Ok(()) } else { Err(anyhow!("unauthorized")) }
                                 }).await;
                                 if let Ok((mut d, _)) = r {
                                     // echo

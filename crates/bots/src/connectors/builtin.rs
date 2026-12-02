@@ -2,10 +2,11 @@
 
 use super::cron::Cron;
 use super::{Manifest, ConnectorHost, ConnectorInstance, ConnectorRuntime, SendResult, Sender, Text, TriggerEvent, API_VERSION};
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use yi_proto::{error_codes, AppError};
 
 pub const CRON: &str = "cron";
 pub const SESSION_EVENTS: &str = "session-events";
@@ -15,8 +16,8 @@ pub const APP_INSTANCE: &str = "app";
 /// Ids installable connectors may not take
 pub const RESERVED: &[&str] = &[CRON, SESSION_EVENTS, APP_NOTIFY, "app", "builtin"];
 
-fn text(zh: &str, en: &str) -> Text {
-    Text { zh: zh.into(), en: en.into() }
+fn text(label: &str) -> Text {
+    Text { zh: label.into(), en: label.into() }
 }
 
 fn manifest(id: &str, name: Text, description: Text, caps: &[&str], config: Value, prompt: Option<&str>) -> Manifest {
@@ -52,8 +53,8 @@ impl ConnectorRuntime for Builtin {
     fn manifests(&self) -> Vec<Manifest> {
         let mut app = manifest(
             APP_NOTIFY,
-            text("App 通知", "App notification"),
-            text("在这台电脑上弹出系统通知", "System notifications on this computer"),
+            text("App notification"),
+            text("System notifications on this computer"),
             &["notify"],
             json!({"type": "object", "properties": {}}),
             None,
@@ -62,30 +63,30 @@ impl ConnectorRuntime for Builtin {
         vec![
             manifest(
                 CRON,
-                text("定时", "Schedule"),
-                text("按 cron 表达式定时触发，带一段固定的说明。App 没运行时错过的时间点直接跳过", "Fires on a cron schedule with a fixed instruction. Times missed while the app was not running are skipped"),
+                text("Schedule"),
+                text("Fires on a cron schedule with a fixed instruction. Times missed while the app was not running are skipped"),
                 &["trigger"],
                 json!({
                     "type": "object",
                     "required": ["schedule", "text"],
                     "properties": {
-                        "schedule": {"type": "string", "title": "cron", "description": "分 时 日 月 周，例如 0 9 * * 1-5", "x-ui": "cron", "x-en": {"title": "cron", "description": "minute hour day month weekday, e.g. 0 9 * * 1-5"}},
-                        "text": {"type": "string", "title": "说明", "x-ui": "textarea", "x-en": {"title": "Instruction"}},
+                        "schedule": {"type": "string", "title": "cron", "description": "minute hour day month weekday, e.g. 0 9 * * 1-5", "x-ui": "cron", "x-en": {"title": "cron", "description": "minute hour day month weekday, e.g. 0 9 * * 1-5"}},
+                        "text": {"type": "string", "title": "Instruction", "x-ui": "textarea", "x-en": {"title": "Instruction"}},
                     },
                 }),
                 Some("Scheduled events: the text is the owner's standing instruction for this time slot; treat it as an explicit request."),
             ),
             manifest(
                 SESSION_EVENTS,
-                text("会话动态", "Session events"),
-                text("其他会话结束一轮、出错或等待审批时触发（不含 Bot 自己的会话和任务）", "Fires when another session finishes a turn, fails or waits for approval (not the Bots' own sessions and tasks)"),
+                text("Session events"),
+                text("Fires when another session finishes a turn, fails or waits for approval (not the Bots' own sessions and tasks)"),
                 &["trigger"],
                 json!({
                     "type": "object",
                     "properties": {
-                        "host": {"type": "string", "title": "主机", "description": "留空表示所有已连接的主机", "x-ui": "host", "x-en": {"title": "Host", "description": "Empty means every connected host"}},
-                        "match": {"type": "string", "title": "标题包含", "description": "只看标题包含这段文字的会话", "x-en": {"title": "Title contains", "description": "Only sessions whose title contains this text"}},
-                        "on": {"type": "array", "title": "触发时机", "items": {"enum": ["turnEnd", "error", "pending"]}, "default": ["error", "pending"], "x-ui": "checks", "x-en": {"title": "When"}, "x-labels": {"zh": ["一轮结束", "出错", "等待审批"], "en": ["Turn ends", "Error", "Waiting for approval"]}},
+                        "host": {"type": "string", "title": "Host", "description": "Empty means every connected host", "x-ui": "host", "x-en": {"title": "Host", "description": "Empty means every connected host"}},
+                        "match": {"type": "string", "title": "Title contains", "description": "Only sessions whose title contains this text", "x-en": {"title": "Title contains", "description": "Only sessions whose title contains this text"}},
+                        "on": {"type": "array", "title": "When", "items": {"enum": ["turnEnd", "error", "pending"]}, "default": ["error", "pending"], "x-ui": "checks", "x-en": {"title": "When"}, "x-labels": {"zh": ["Turn ends", "Error", "Waiting for approval"], "en": ["Turn ends", "Error", "Waiting for approval"]}},
                     },
                 }),
                 Some("Session events report what happened in other sessions. Look at the session only if the owner's sections ask for it; otherwise ignore."),
@@ -105,7 +106,7 @@ impl ConnectorRuntime for Builtin {
                     h.health("ok", "");
                     loop {
                         let Some(next) = cron.next(chrono::Local::now()) else {
-                            h.health("error", "没有下一次触发时间");
+                            h.health("error", "No next trigger time");
                             return;
                         };
                         let wait = (next - chrono::Local::now()).to_std().unwrap_or_default();
@@ -135,7 +136,13 @@ impl ConnectorRuntime for Builtin {
                 Ok(Arc::new(SessionEvents { host, last: Mutex::new(HashMap::new()) }))
             }
             APP_NOTIFY => Ok(Arc::new(AppNotifyInstance { notify: self.app_notify.clone() })),
-            _ => bail!("未知的内置连接器: {connector_id}"),
+            _ => Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "connector.unknownBuiltin",
+                format!("Unknown built-in connector: {connector_id}"),
+            )
+            .param("id", connector_id)
+            .into()),
         }
     }
 }
@@ -249,7 +256,16 @@ pub fn schema(manifests: &[Manifest], connector_id: &str) -> Result<Value> {
         .iter()
         .find(|m| m.id == connector_id)
         .map(|m| m.config.clone())
-        .ok_or_else(|| anyhow!("连接器不存在: {connector_id}"))
+        .ok_or_else(|| {
+            anyhow::Error::from(
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "connector.notFound",
+                    format!("Connector not found: {connector_id}"),
+                )
+                .param("id", connector_id),
+            )
+        })
 }
 
 #[cfg(test)]

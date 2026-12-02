@@ -28,7 +28,8 @@
   "defaultAccount": "Default Account",
   "manageAccounts": "Manage Accounts…",
   "switchedAccount": "Switched this session to \"{{label}}\"",
-  "sideChatsCount": "Side · {{count}}",
+  "sideChatsCount_one": "Side · {{count}}",
+  "sideChatsCount_other": "Side · {{count}}",
   "sideChatsMenuTip": "View or reopen side chats attached to this session",
   "newSideChat": "New side chat",
   "newSideChatWithTool": "New side chat with {{tool}}…",
@@ -57,5 +58,7 @@
   "wtPopoverCopyDirTip": "Click to copy directory path: {{cwd}}",
   "dropToOpenInFilePanel": "Drop to open in file panel",
   "openingDroppedFile": "Opening {{name}}…",
-  "browserEngineNativeShort": "Native WebView"
+  "browserEngineNativeShort": "Native WebView",
+  "sessionTitleTip": "Yi Console Session ID: {{id}}\nDouble-click to rename, copy ID from More menu",
+  "sessionTitleTipWithExternal": "{{tool}} Session ID: {{externalId}}\nYi Console Session ID: {{id}}\nDouble-click to rename, copy ID from More menu"
 }

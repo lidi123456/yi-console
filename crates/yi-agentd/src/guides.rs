@@ -356,7 +356,7 @@ pub fn cli_main(args: &[String]) -> Result<()> {
         "get" => {
             let name = args
                 .get(1)
-                .ok_or_else(|| anyhow!("用法: yi-agentd guide get <browser|computer-use> [--topic <t>] [--full]"))?;
+                .ok_or_else(|| anyhow!("Usage: yi-agentd guide get <browser|computer-use> [--topic <t>] [--full]"))?;
             let full = args.iter().any(|a| a == "--full");
             let topic_opt = if full {
                 Some("all".to_string())
@@ -377,14 +377,14 @@ pub fn cli_main(args: &[String]) -> Result<()> {
         "stub" => {
             let name = args
                 .get(1)
-                .ok_or_else(|| anyhow!("用法: yi-agentd guide stub <browser|computer-use>"))?;
+                .ok_or_else(|| anyhow!("Usage: yi-agentd guide stub <browser|computer-use>"))?;
             let text = render_skill_stub(normalize_guide_name(name)?)?;
             print!("{text}");
             Ok(())
         }
         _ => {
             println!(
-                "yi-agentd {} — 版本同步指南\n\n用法:\n  yi-agentd guide list\n  yi-agentd guide get <browser|computer-use> [--topic <topic>] [--full]\n  yi-agentd guide stub <browser|computer-use>",
+                "yi-agentd {} - version-matched guides\n\nUsage:\n  yi-agentd guide list\n  yi-agentd guide get <browser|computer-use> [--topic <topic>] [--full]\n  yi-agentd guide stub <browser|computer-use>",
                 yi_proto::DAEMON_VERSION
             );
             Ok(())
@@ -398,7 +398,7 @@ fn normalize_guide_name(raw: &str) -> Result<&'static str> {
         "computer-use" | "computer_use" | "yi_computer_use" | "yi-computer-use" | "desktop" => {
             Ok("computer-use")
         }
-        other => bail!("未知指南 `{other}`，可选: browser, computer-use"),
+        other => bail!("unknown guide `{other}`; available: browser, computer-use"),
     }
 }
 

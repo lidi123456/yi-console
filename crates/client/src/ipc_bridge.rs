@@ -7,9 +7,10 @@
 //! - Response: `{"id":1,"result":...}` or `{"id":1,"error":"...","errorCode":-32001}`
 //! - Event:    `{"event":{...}}`
 
-use crate::{error_code, ClientHub, Sink};
+use crate::{error_code, error_detail, ClientHub, Sink};
 use anyhow::{anyhow, Result};
 use base64::Engine;
+use yi_proto::AppError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -41,6 +42,8 @@ struct WireResp {
     error: Option<String>,
     #[serde(rename = "errorCode", skip_serializing_if = "Option::is_none")]
     error_code: Option<i32>,
+    #[serde(rename = "errorDetail", skip_serializing_if = "Option::is_none")]
+    error_detail: Option<yi_proto::ErrorDetail>,
 }
 
 async fn wait_true(rx: &mut watch::Receiver<bool>) {
@@ -228,12 +231,14 @@ pub async fn serve_stream<R, W>(
                         })),
                         error: None,
                         error_code: None,
+                        error_detail: None,
                     },
                     Err(e) => WireResp {
                         id: req.id,
                         result: None,
                         error: Some(format!("{e:#}")),
                         error_code: error_code(&e),
+                        error_detail: error_detail(&e),
                     },
                 }
             } else {
@@ -243,12 +248,14 @@ pub async fn serve_stream<R, W>(
                         result: Some(v),
                         error: None,
                         error_code: None,
+                        error_detail: None,
                     },
                     Err(e) => WireResp {
                         id: req.id,
                         result: None,
                         error: Some(format!("{e:#}")),
                         error_code: error_code(&e),
+                        error_detail: error_detail(&e),
                     },
                 }
             };
@@ -287,14 +294,22 @@ struct PendingState {
 
 type PendingMap = Arc<Mutex<PendingState>>;
 
-fn fail_all_pending(pending: &PendingMap, msg: &str) {
+fn ipc_disconnected_err() -> anyhow::Error {
+    AppError::disconnected("ipc.disconnected", "Background connection closed").into()
+}
+
+fn ipc_proxy_stopped_err() -> anyhow::Error {
+    AppError::disconnected("ipc.proxyStopped", "Background proxy stopped").into()
+}
+
+fn fail_all_pending(pending: &PendingMap, make_err: impl Fn() -> anyhow::Error) {
     let drained: Vec<oneshot::Sender<Result<Value>>> = {
         let mut g = pending.lock().unwrap();
         g.closed = true;
         g.map.drain().map(|(_, tx)| tx).collect()
     };
     for tx in drained {
-        let _ = tx.send(Err(anyhow!("{msg}")));
+        let _ = tx.send(Err(make_err()));
     }
 }
 
@@ -309,13 +324,13 @@ impl ActiveConn {
         {
             let mut g = self.pending.lock().unwrap();
             if g.closed {
-                return Err(anyhow!("后台连接已断开"));
+                return Err(ipc_disconnected_err());
             }
             g.map.insert(id, tx);
         }
         if self.tx.send(raw).is_err() {
             self.pending.lock().unwrap().map.remove(&id);
-            return Err(anyhow!("后台连接已断开"));
+            return Err(ipc_disconnected_err());
         }
         Ok(rx)
     }
@@ -383,7 +398,7 @@ impl HubProxy {
                                 }
                             }
                             let _ = dead_tx_w.send(true);
-                            fail_all_pending(&p_w, "后台连接已断开");
+                            fail_all_pending(&p_w, ipc_disconnected_err);
                         });
 
                         let mut lines = BufReader::new(r).lines();
@@ -407,10 +422,20 @@ impl HubProxy {
                             if let Ok(resp) = serde_json::from_value::<WireResp>(v) {
                                 if let Some(tx) = pending.lock().unwrap().map.remove(&resp.id) {
                                     let res = match resp.error {
-                                        Some(msg) => match resp.error_code {
-                                            Some(code) => Err(yi_proto::AppError::new(code, msg).into()),
-                                            None => Err(anyhow!(msg)),
-                                        },
+                                        Some(msg) => {
+                                            if resp.error_code.is_some() || resp.error_detail.is_some() {
+                                                let mut app = yi_proto::AppError::new(
+                                                    resp.error_code.unwrap_or(yi_proto::error_codes::INTERNAL),
+                                                    msg,
+                                                );
+                                                if let Some(d) = resp.error_detail {
+                                                    app = app.with_detail(d);
+                                                }
+                                                Err(app.into())
+                                            } else {
+                                                Err(anyhow!(msg))
+                                            }
+                                        }
                                         None => Ok(resp.result.unwrap_or(Value::Null)),
                                     };
                                     let _ = tx.send(res);
@@ -426,7 +451,7 @@ impl HubProxy {
                         }
                         let _ = dead_tx.send(true);
                         writer.abort();
-                        fail_all_pending(&pending, "后台连接已断开");
+                        fail_all_pending(&pending, ipc_disconnected_err);
                         if *stop_rx.borrow() {
                             break;
                         }
@@ -460,12 +485,16 @@ impl HubProxy {
                 return Ok(c);
             }
             if *self.stop.borrow() {
-                return Err(anyhow!("后台代理已停止"));
+                return Err(ipc_proxy_stopped_err());
             }
             tokio::select! {
                 _ = notified => {}
                 _ = tokio::time::sleep_until(deadline) => {
-                    return Err(anyhow!("连接后台服务超时"));
+                    return Err(AppError::timeout(
+                        "ipc.connectTimeout",
+                        "Timed out connecting to background service",
+                    )
+                    .into());
                 }
             }
         }
@@ -483,17 +512,24 @@ impl HubProxy {
         let rx = conn.send_request(id, raw)?;
         match tokio::time::timeout(RPC_WAIT_TIMEOUT, rx).await {
             Ok(Ok(r)) => r,
-            Ok(Err(_)) => Err(anyhow!("后台连接已断开")),
+            Ok(Err(_)) => Err(ipc_disconnected_err()),
             Err(_) => {
                 conn.pending.lock().unwrap().map.remove(&id);
-                Err(anyhow!("后台请求超时: {cmd}"))
+                Err(AppError::timeout(
+                    "ipc.requestTimeout",
+                    format!("Background request timed out: {cmd}"),
+                )
+                .param("cmd", cmd)
+                .into())
             }
         }
     }
 
     pub async fn serve_preview(&self, url_path: &str) -> Result<(Vec<u8>, String)> {
         let r = self.call("__preview", json!({ "path": url_path })).await?;
-        let b64 = r["data"].as_str().ok_or_else(|| anyhow!("读取失败"))?;
+        let b64 = r["data"].as_str().ok_or_else(|| {
+            AppError::i18n("ipc.previewReadFailed", "Failed to read preview data")
+        })?;
         let mime = r["mime"].as_str().unwrap_or("application/octet-stream").to_string();
         let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
         Ok((bytes, mime))
@@ -503,7 +539,7 @@ impl HubProxy {
         let _ = self.stop.send(true);
         self.ready.notify_waiters();
         if let Some(c) = self.conn.lock().unwrap().take() {
-            fail_all_pending(&c.pending, "后台代理已停止");
+            fail_all_pending(&c.pending, ipc_proxy_stopped_err);
         }
     }
 }
@@ -930,7 +966,7 @@ mod tests {
             tx,
             pending: Arc::new(Mutex::new(PendingState::default())),
         };
-        fail_all_pending(&active.pending, "closed");
+        fail_all_pending(&active.pending, ipc_disconnected_err);
         assert!(active.send_request(1, "{}".into()).is_err());
     }
 }

@@ -5,7 +5,8 @@
 // Releases are made by CI from a v* tag (.github/workflows/build.yml, scripts/release-manifest.mjs).
 
 import { useSyncExternalStore } from 'react';
-import { errText } from './store';
+import { trErr } from './i18n';
+import type { ErrorDetail } from './rpcError';
 import { isTauri } from './transport';
 import { lsGet, lsSet } from './util';
 
@@ -75,16 +76,16 @@ export function useUpdate(): UpdateState {
 
 // ---------- Android events ----------
 
-let androidCheck: ((r: { ok: boolean; available?: boolean; version?: string; notes?: string; current?: string; message?: string }) => void) | null =
+let androidCheck: ((r: { ok: boolean; available?: boolean; version?: string; notes?: string; current?: string; message?: string; errorDetail?: ErrorDetail }) => void) | null =
   null;
 
 type AndroidEvent =
-  | { type: 'check'; ok: boolean; current?: string; available?: boolean; version?: string; notes?: string; message?: string }
+  | { type: 'check'; ok: boolean; current?: string; available?: boolean; version?: string; notes?: string; message?: string; errorDetail?: ErrorDetail }
   | { type: 'progress'; got: number; total: number }
   | { type: 'downloaded' }
   | { type: 'permission'; granted?: boolean }
   | { type: 'installing' }
-  | { type: 'error'; message: string };
+  | { type: 'error'; message: string; errorDetail?: ErrorDetail };
 
 if (platform === 'android') {
   (window as unknown as { __yiUpdate: (e: AndroidEvent) => void }).__yiUpdate = (e) => {
@@ -107,7 +108,7 @@ if (platform === 'android') {
         set({ phase: 'installing' });
         break;
       case 'error':
-        set({ phase: 'error', error: errText(e.message) });
+        set({ phase: 'error', error: trErr(e.message, e.errorDetail) });
         break;
     }
   };
@@ -201,7 +202,7 @@ export async function installUpdate(): Promise<void> {
     // Only returns on failure: on success the app restarts (on Windows the installer closes it first)
     await invoke('update_install');
   } catch (e) {
-    set({ phase: 'error', error: errText(e) });
+    set({ phase: 'error', error: trErr(e) });
   } finally {
     off();
   }

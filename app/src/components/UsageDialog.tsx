@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useBack } from '../back';
-import { getT } from '../i18n';
+import { getT, trErr } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
 import { errorToast, onAccountsUpdated, toast } from '../store';
 import { rpc } from '../transport';
@@ -56,10 +56,14 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
             if (!entry) {
               loadSingle();
             } else {
-              setQuota(entry.error ? errText(entry.error) : entry.quota ?? null);
+              setQuota(
+                entry.error || entry.errorDetail
+                  ? trErr(entry.error ?? '', entry.errorDetail)
+                  : entry.quota ?? null,
+              );
             }
-          } else if (group.error) {
-            setQuota(errText(group.error));
+          } else if (group.error || group.errorDetail) {
+            setQuota(trErr(group.error ?? '', group.errorDetail));
           } else if (group.nativeQuota) {
             setQuota(group.nativeQuota);
           } else {
@@ -245,7 +249,13 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
                             {t('switchToThisAccount')}
                           </button>
                         </div>
-                        <QuotaBody q={acc.error ? errText(acc.error) : acc.quota ?? undefined} />
+                        <QuotaBody
+                          q={
+                            acc.error || acc.errorDetail
+                              ? trErr(acc.error ?? '', acc.errorDetail)
+                              : acc.quota ?? undefined
+                          }
+                        />
                       </div>
                     ))}
                   </div>

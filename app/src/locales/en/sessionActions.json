@@ -82,5 +82,8 @@
   "deleteBrowserWithContainer": "Saved cookies and cached data in container \"{{name}}\" will also be deleted.",
   "deleteBrowserKeepContainer": "Only removes the session record; container \"{{name}}\" keeps its saved cookies and logins.",
   "manageBrowserContainers": "Manage Browser Containers…",
-  "deleteSessionAndContainer": "Delete Session & Container Data…"
+  "deleteSessionAndContainer": "Delete Session & Container Data…",
+  "clearToolGeneric": "the tool",
+  "clearConversationMessage": "Chat history will be permanently deleted, token usage and cost reset to zero, and {{tool}} will start fresh on the next message.",
+  "clearConversationMessageBusy": "Chat history will be permanently deleted, token usage and cost reset to zero, and {{tool}} will start fresh on the next message.\nThe current turn in progress will be interrupted."
 }

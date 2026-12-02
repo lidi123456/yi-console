@@ -1,7 +1,7 @@
 import { McpSettingsCard } from './McpSettingsCard';
 import { openAccountManager } from './AccountManagerModal';
 import { useEffect, useState } from 'react';
-import { getT, isEn } from '../i18n';
+import { getT } from '../i18n';
 import { Icon } from './Icon';
 import { errorToast, invalidateSnippets, navigate, redetectTools, toast, useStore } from '../store';
 import { rpc } from '../transport';
@@ -284,12 +284,14 @@ export function SettingsView({ hostId }: { hostId: string }) {
   );
 }
 
-const SAMPLE_CMD = `#!/bin/sh
-# stdin 是一段 JSON（和 Claude Code statusLine 的格式一样），输出的第一行显示在状态栏
+function sampleStatusLineCmd() {
+  return `#!/bin/sh
+# ${t('sampleStatusLineComment')}
 input=$(cat)
 model=$(echo "$input" | jq -r '.model.display_name')
 dir=$(echo "$input" | jq -r '.workspace.current_dir')
 printf '\\033[36m%s\\033[0m in %s' "$model" "\${dir##*/}"`;
+}
 
 const DOMAINS_SAMPLE = ['example.com', '*.example.com', 'localhost'].join('\n');
 
@@ -542,7 +544,7 @@ function StatusLineCard({ v, onChange }: { v: StatusLineSettings; onChange: (v: 
               {sample ? t('hideSample') : t('showSampleScript')}
             </button>
           </span>
-          {sample && <pre className="sl-sample mono small">{SAMPLE_CMD}</pre>}
+          {sample && <pre className="sl-sample mono small">{sampleStatusLineCmd()}</pre>}
         </label>
         <label className="check">
           <input type="checkbox" checked={v.useClaude} onChange={(e) => onChange({ ...v, useClaude: e.target.checked })} />
@@ -581,9 +583,9 @@ function SnippetsCard({ list, onChange }: { list: Snippet[]; onChange: (v: Snipp
             className="btn small"
             onClick={() =>
               onChange([
-                { name: 'review', text: isEn() ? 'Review this change: list bugs, edge cases, and simplifications. Do not edit yet.' : '帮我 review 这次的改动：指出 bug、边界情况和可以简化的地方，先列问题，不要直接改。' },
-                { name: 'test', text: isEn() ? 'Add unit tests for the code just changed, covering the happy path and edge cases, then run them.' : '给刚才改动的代码补上单元测试，覆盖正常路径和边界情况，然后运行测试。' },
-                { name: 'explain', text: isEn() ? 'Explain how this code works, including the main data flow and call relationships.' : '解释一下这段代码是怎么工作的，关键的数据流和调用关系是什么。' },
+                { name: 'review', text: t('exampleSnippetReview') },
+                { name: 'test', text: t('exampleSnippetTest') },
+                { name: 'explain', text: t('exampleSnippetExplain') },
               ])
             }
           >

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use store::{detect_secret, MemoryStore, SaveInput};
-use yi_proto::{DaemonSettings, EventBody, MemoryMode, MemoryScope, PendingMemory};
+use yi_proto::{error_codes, AppError, DaemonSettings, EventBody, MemoryMode, MemoryScope, PendingMemory};
 
 pub const SERVER: &str = "yi_memory";
 pub const READ_TOOLS: &[&str] = &["memory_list", "memory_read", "memory_search"];
@@ -76,7 +76,12 @@ impl Memories {
     #[allow(dead_code)]
     pub fn ensure_session(&self, sid: &str, cwd: &Path, readonly_session: bool) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
-            bail!("会话 ID 无效");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.invalidId",
+                "Invalid session ID",
+            )
+            .into());
         }
         let path = self.ticket_path(sid);
         let mut grants = self.grants.lock().unwrap();
@@ -164,19 +169,35 @@ impl Memories {
         packet: Value,
         pid: Option<u32>,
     ) -> Result<Value> {
-        let pid = pid.ok_or_else(|| anyhow!("无法确认记忆代理进程"))?;
+        let pid = pid.ok_or_else(|| {
+            AppError::unauthorized(
+                "memory.proxyPidUnknown",
+                "Unable to verify memory proxy process",
+            )
+        })?;
         {
             let mut grants = self.grants.lock().unwrap();
-            let g = grants
-                .get_mut(sid)
-                .ok_or_else(|| anyhow!("当前会话未启用个人记忆"))?;
+            let g = grants.get_mut(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "memory.sessionNotEnabled",
+                    "Personal memory is not enabled for this session",
+                )
+            })?;
             if g.ticket != ticket {
-                bail!("记忆代理凭据已失效，请重新打开会话");
+                return Err(AppError::unauthorized(
+                    "memory.ticketInvalid",
+                    "Memory proxy ticket is no longer valid; reopen the session",
+                )
+                .into());
             }
             let parent = process::parent(pid);
             match proxy_access(g.proxy, pid, parent, process::alive) {
                 ProxyAccess::Deny => {
-                    bail!("yi_memory 只接受 AI 工具自己启动的代理，请直接调用 yi_memory 工具")
+                    return Err(AppError::forbidden(
+                        "memory.proxyDenied",
+                        "yi_memory only accepts the proxy started by the AI tool itself; call yi_memory tools directly",
+                    )
+                    .into());
                 }
                 ProxyAccess::Bind => g.proxy = Some((pid, parent)),
                 ProxyAccess::Allow => {}
@@ -188,11 +209,18 @@ impl Memories {
     pub fn mcp(&self, hub: &crate::hub::Hub, sid: &str, ticket: &str, packet: Value) -> Result<Value> {
         let (cwd, readonly_session) = {
             let grants = self.grants.lock().unwrap();
-            let g = grants
-                .get(sid)
-                .ok_or_else(|| anyhow!("当前会话未启用个人记忆"))?;
+            let g = grants.get(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "memory.sessionNotEnabled",
+                    "Personal memory is not enabled for this session",
+                )
+            })?;
             if g.ticket != ticket {
-                bail!("记忆代理凭据已失效，请重新打开会话");
+                return Err(AppError::unauthorized(
+                    "memory.ticketInvalid",
+                    "Memory proxy ticket is no longer valid; reopen the session",
+                )
+                .into());
             }
             (g.cwd.clone(), g.readonly_session)
         };
@@ -215,7 +243,7 @@ impl Memories {
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "prompts/list" => Ok(json!({"prompts": []})),
             "tools/call" => self.tool_call(hub, sid, &cwd, readonly_session, &settings, params),
-            m => bail!("不支持的 yi_memory MCP 请求：{m}"),
+            m => bail!("Unsupported yi_memory MCP request: {m}"),
         }
     }
 
@@ -229,13 +257,13 @@ impl Memories {
         params: &Value,
     ) -> Result<Value> {
         if !settings.memory.enabled {
-            return Ok(tool_error("这台主机已关闭个人长期记忆功能"));
+            return Ok(tool_error("Personal long-term memory is disabled on this host"));
         }
         let tool = params["name"]
             .as_str()
-            .ok_or_else(|| anyhow!("缺少工具名称"))?;
+            .ok_or_else(|| anyhow!("Missing tool name"))?;
         if !tool_names().any(|t| t == tool) {
-            bail!("未知的记忆工具：{tool}");
+            bail!("Unknown memory tool: {tool}");
         }
         let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
         // Strip display-only fields added by Kiro / Antigravity
@@ -243,7 +271,7 @@ impl Memories {
         args.remove("toolSummary");
         let args = Value::Object(args);
         if serde_json::to_vec(&args)?.len() > 128 * 1024 {
-            return Ok(tool_error("记忆工具参数过大"));
+            return Ok(tool_error("Memory tool arguments are too large"));
         }
 
         match tool {
@@ -252,7 +280,7 @@ impl Memories {
             "memory_search" => Ok(self.call_search(cwd, &args)),
             "memory_save" => Ok(self.call_save(hub, sid, cwd, readonly_session, settings, &args)),
             "memory_delete" => Ok(self.call_delete(hub, sid, cwd, readonly_session, settings, &args)),
-            _ => bail!("未知的记忆工具：{tool}"),
+            _ => bail!("Unknown memory tool: {tool}"),
         }
     }
 
@@ -334,7 +362,7 @@ impl Memories {
             }
         }
         if requests.is_empty() {
-            return tool_error("请提供要读取的记忆 id（或 items 数组）");
+            return tool_error("Provide a memory `id` (or `items` array) to read");
         }
 
         let resolved_project = self.store.resolve_project(cwd);
@@ -377,7 +405,7 @@ impl Memories {
 
         if found.is_empty() {
             return tool_error(&format!(
-                "未找到记忆：{}。请先调用 memory_list 或 memory_search 确认标识。",
+                "Memory not found: {}. Call memory_list or memory_search first to confirm the ID.",
                 missing.join(", ")
             ));
         }
@@ -389,7 +417,7 @@ impl Memories {
 
     pub(crate) fn call_search(&self, cwd: &Path, args: &Value) -> Value {
         let Some(query) = args["query"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return tool_error("请提供搜索关键词 query");
+            return tool_error("Provide a search keyword in `query`");
         };
         let scope = parse_scope_opt(args["scope"].as_str());
         let limit = args["limit"].as_u64().unwrap_or(10).clamp(1, 30) as usize;
@@ -420,21 +448,21 @@ impl Memories {
     ) -> Result<&'static str, Value> {
         if readonly_session {
             return Err(tool_error(
-                "Bot 会话中的主机个人记忆为只读；请使用 Bot 自身的记忆工具，不要写入全局/项目个人环境记忆",
+                "Host personal memory is read-only in Bot sessions; use the Bot's own memory tools instead of writing to global/project environment memory",
             ));
         }
         if let Ok(info) = hub.info(sid) {
             if info.bot.is_some() {
-                return Err(tool_error("Bot 会话中的主机个人记忆为只读"));
+                return Err(tool_error("Host personal memory is read-only in Bot sessions"));
             }
             if info.permission_mode.as_deref() == Some("plan") {
-                return Err(tool_error("当前是只读规划模式，不能写入或删除长期记忆"));
+                return Err(tool_error("Cannot save or delete long-term memories in read-only plan mode"));
             }
         }
         let policy = settings.memory.normalized_policy();
         if policy == "readonly" {
             return Err(tool_error(
-                "这台主机已将个人长期记忆设为只读模式，AI 不能修改记忆",
+                "Personal long-term memory is set to read-only on this host; AI cannot modify memories",
             ));
         }
         Ok(policy)
@@ -454,10 +482,10 @@ impl Memories {
             Err(e) => return e,
         };
         let Some(id) = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return tool_error("缺少记忆标识 id（仅支持字母、数字、下划线、短横线）");
+            return tool_error("Missing memory `id` (ASCII letters, digits, underscores, and hyphens only)");
         };
         let Some(content) = args["content"].as_str().filter(|s| !s.trim().is_empty()) else {
-            return tool_error("缺少记忆正文 content");
+            return tool_error("Missing memory `content`");
         };
         let title = args["title"]
             .as_str()
@@ -474,7 +502,7 @@ impl Memories {
             Some("on-demand") | None => Some(MemoryMode::OnDemand),
             Some(other) => {
                 return tool_error(&format!(
-                    "无效的 mode：{other}（只能是 on-demand 或 always）"
+                    "Invalid `mode`: {other} (must be 'on-demand' or 'always')"
                 ))
             }
         };
@@ -496,7 +524,7 @@ impl Memories {
         {
             if let Some(kind) = detect_secret(text) {
                 return tool_error(&format!(
-                    "记忆内容疑似包含敏感凭据（{kind}），已拒绝保存。请不要在记忆中写入密码、API Key、Token 或私钥，只记录它们存放的位置即可。"
+                    "Refused to save: memory content appears to contain sensitive credentials ({kind}). Do not store passwords, API keys, tokens, or private keys in memory; record only where they are stored."
                 ));
             }
         }
@@ -514,12 +542,12 @@ impl Memories {
             }
             Some(other) => {
                 return tool_error(&format!(
-                    "无效的 scope：{other}（只能是 global 或 project）"
+                    "Invalid `scope`: {other} (must be 'global' or 'project')"
                 ))
             }
         };
         if scope == MemoryScope::Project && resolved_project.is_none() {
-            return tool_error("当前会话目录不是项目目录，请传 scope: \"global\" 保存为全局记忆");
+            return tool_error("Current session directory is not a project directory; pass scope: \"global\" to save as a global memory");
         }
 
         if policy == "confirm" {
@@ -528,7 +556,7 @@ impl Memories {
             }
             if content.len() > store::MAX_CONTENT_BYTES {
                 return tool_error(&format!(
-                    "记忆正文超过上限（最多 {} KB）",
+                    "Memory content exceeds the limit (max {} KB)",
                     store::MAX_CONTENT_BYTES / 1024
                 ));
             }
@@ -641,10 +669,10 @@ impl Memories {
             Err(e) => return e,
         };
         let Some(id) = args["id"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            return tool_error("缺少要删除的记忆标识 id");
+            return tool_error("Missing memory `id` to delete");
         };
         let Some(scope) = parse_scope_opt(args["scope"].as_str()) else {
-            return tool_error("删除记忆必须明确指定 scope（global 或 project）");
+            return tool_error("Deleting a memory requires specifying `scope` ('global' or 'project')");
         };
         let resolved_project = if scope == MemoryScope::Project {
             self.store.resolve_project(cwd)
@@ -652,7 +680,7 @@ impl Memories {
             None
         };
         if scope == MemoryScope::Project && resolved_project.is_none() {
-            return tool_error("当前会话目录不是项目目录");
+            return tool_error("Current session directory is not a project directory");
         }
         let existing = match self.store.get(
             scope,
@@ -854,8 +882,8 @@ pub fn proxy_main(args: &[String]) -> Result<()> {
         StdioProxyConfig {
             method: yi_proto::methods::MEMORY_MCP,
             timeout_secs: 30,
-            missing_ticket_err: "缺少记忆连接凭据",
-            invalid_ticket_err: "记忆连接凭据无效",
+            missing_ticket_err: "Missing memory connection ticket",
+            invalid_ticket_err: "Invalid memory connection ticket",
             require_server: false,
         },
     )

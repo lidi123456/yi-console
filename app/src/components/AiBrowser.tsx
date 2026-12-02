@@ -42,7 +42,7 @@ export function useAiBrowserBusy(hostId: string, sessionId: string): boolean {
   return busyMap.get(`${hostId}/${sessionId}`) ?? false;
 }
 
-/** Page size presets of the size menu (as agent-browser's dashboard): the largest size of that ratio in the panel */
+/** Page size presets of the size menu: the largest size of that ratio in the panel */
 const RATIOS: [number, number][] = [
   [16, 9],
   [4, 3],

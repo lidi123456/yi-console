@@ -33,10 +33,52 @@ pub struct Response {
     pub error: Option<RpcError>,
 }
 
+/// Structured localization payload carried on RPC errors (`RpcError.data`) and structured events/status fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorDetail {
+    /// Dot-separated i18n key under the `errors` namespace (e.g. "session.notFound", "git.branchNotMerged").
+    pub key: String,
+    /// Interpolation arguments for i18next; values may themselves be nested `ErrorDetail` JSON objects.
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub params: serde_json::Map<String, Value>,
+}
+
+impl ErrorDetail {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            params: serde_json::Map::new(),
+        }
+    }
+
+    pub fn param(mut self, k: impl Into<String>, v: impl Into<Value>) -> Self {
+        self.params.insert(k.into(), v.into());
+        self
+    }
+
+    pub fn param_detail(mut self, k: impl Into<String>, nested: ErrorDetail) -> Self {
+        if let Ok(v) = serde_json::to_value(nested) {
+            self.params.insert(k.into(), v);
+        }
+        self
+    }
+
+    pub fn param_cause(mut self, k: impl Into<String>, nested: Option<ErrorDetail>, fallback: impl Into<String>) -> Self {
+        let v = nested
+            .and_then(|d| serde_json::to_value(d).ok())
+            .unwrap_or_else(|| Value::String(fallback.into()));
+        self.params.insert(k.into(), v);
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcError {
     pub code: i32,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<ErrorDetail>,
 }
 
 pub mod error_codes {
@@ -48,13 +90,21 @@ pub mod error_codes {
     pub const NOT_FOUND: i32 = -32003;
     pub const PAIRING_INVALID: i32 = -32004;
     pub const BRANCH_NOT_MERGED: i32 = -32005;
+    pub const BUSY: i32 = -32006;
+    pub const UNSUPPORTED: i32 = -32007;
+    pub const UNAUTHORIZED: i32 = -32008;
+    pub const FORBIDDEN: i32 = -32009;
+    pub const TIMEOUT: i32 = -32010;
+    pub const DISCONNECTED: i32 = -32011;
 }
 
-/// Typed application error carried across JSON-RPC (`RpcError.code`) and client layers.
+/// Typed application error carried across JSON-RPC (`RpcError.code` + `RpcError.data`) and client layers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppError {
     pub code: i32,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ErrorDetail>,
 }
 
 impl AppError {
@@ -62,11 +112,68 @@ impl AppError {
         Self {
             code,
             message: message.into(),
+            detail: None,
         }
     }
 
+    pub fn coded(code: i32, key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            detail: Some(ErrorDetail::new(key)),
+        }
+    }
+
+    pub fn i18n(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::coded(error_codes::INTERNAL, key, message)
+    }
+
+    pub fn from_rpc(e: RpcError) -> Self {
+        Self {
+            code: e.code,
+            message: e.message,
+            detail: e.data,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
+        self.detail = Some(detail);
+        self
+    }
+
+    pub fn with_key(mut self, key: impl Into<String>) -> Self {
+        self.detail = Some(ErrorDetail::new(key));
+        self
+    }
+
+    pub fn param(mut self, k: impl Into<String>, v: impl Into<Value>) -> Self {
+        if let Some(ref mut d) = self.detail {
+            d.params.insert(k.into(), v.into());
+        }
+        self
+    }
+
+    pub fn param_cause(mut self, k: impl Into<String>, nested: Option<ErrorDetail>, fallback: impl Into<String>) -> Self {
+        if let Some(ref mut d) = self.detail {
+            let v = nested
+                .and_then(|nd| serde_json::to_value(nd).ok())
+                .unwrap_or_else(|| Value::String(fallback.into()));
+            d.params.insert(k.into(), v);
+        }
+        self
+    }
+
+    pub fn key(&self) -> Option<&str> {
+        self.detail.as_ref().map(|d| d.key.as_str())
+    }
+
     pub fn method_not_found(method: &str) -> Self {
-        Self::new(error_codes::METHOD_NOT_FOUND, format!("未知方法: {method}"))
+        Self::coded(
+            error_codes::METHOD_NOT_FOUND,
+            "common.unknownMethod",
+            format!("Unknown method: {method}"),
+        )
+        .param("method", method)
     }
 
     pub fn invalid_params(message: impl Into<String>) -> Self {
@@ -87,6 +194,30 @@ impl AppError {
 
     pub fn branch_not_merged(message: impl Into<String>) -> Self {
         Self::new(error_codes::BRANCH_NOT_MERGED, message)
+    }
+
+    pub fn busy(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::coded(error_codes::BUSY, key, message)
+    }
+
+    pub fn unsupported(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::coded(error_codes::UNSUPPORTED, key, message)
+    }
+
+    pub fn unauthorized(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::coded(error_codes::UNAUTHORIZED, key, message)
+    }
+
+    pub fn forbidden(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::coded(error_codes::FORBIDDEN, key, message)
+    }
+
+    pub fn timeout(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::coded(error_codes::TIMEOUT, key, message)
+    }
+
+    pub fn disconnected(key: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::coded(error_codes::DISCONNECTED, key, message)
     }
 }
 
@@ -639,6 +770,8 @@ pub struct PendingBrief {
     pub request_id: String,
     pub tool_name: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_detail: Option<ErrorDetail>,
     /// The concrete command or file path from the request input, truncated
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
@@ -847,13 +980,15 @@ pub struct FileDiff {
     pub unified: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionOption {
     pub id: String,
     pub label: String,
     /// allow_once / allow_always / reject_once / reject_always
     pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_key: Option<String>,
 }
 
 /// A question the AI asks the user (Claude's AskUserQuestion, Codex's requestUserInput, Cursor's ask_question),
@@ -885,6 +1020,8 @@ pub struct QuestionOption {
     pub label: String,
     #[serde(default)]
     pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -997,6 +1134,8 @@ pub enum EventBody {
         args: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_detail: Option<ErrorDetail>,
     },
     ToolCall {
         id: String,
@@ -1017,6 +1156,8 @@ pub enum EventBody {
         request_id: String,
         tool_name: String,
         title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title_detail: Option<ErrorDetail>,
         #[serde(default)]
         input: Value,
         options: Vec<PermissionOption>,
@@ -1039,6 +1180,8 @@ pub enum EventBody {
         status: SessionStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ErrorDetail>,
     },
     TurnEnd {
         #[serde(default)]
@@ -1052,9 +1195,13 @@ pub enum EventBody {
     },
     Error {
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ErrorDetail>,
     },
     System {
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<ErrorDetail>,
     },
     /// Context compaction: phase = start / done / failed; trigger = auto / manual (empty if the tool doesn't say)
     Compact {
@@ -1116,6 +1263,34 @@ pub enum EventBody {
 impl EventBody {
     pub fn is_ephemeral(&self) -> bool {
         matches!(self, EventBody::AssistantDelta { .. } | EventBody::ThinkingDelta { .. })
+    }
+
+    pub fn error(message: impl Into<String>) -> Self {
+        EventBody::Error {
+            message: message.into(),
+            detail: None,
+        }
+    }
+
+    pub fn error_coded(detail: ErrorDetail, message: impl Into<String>) -> Self {
+        EventBody::Error {
+            message: message.into(),
+            detail: Some(detail),
+        }
+    }
+
+    pub fn system(text: impl Into<String>) -> Self {
+        EventBody::System {
+            text: text.into(),
+            detail: None,
+        }
+    }
+
+    pub fn system_coded(detail: ErrorDetail, text: impl Into<String>) -> Self {
+        EventBody::System {
+            text: text.into(),
+            detail: Some(detail),
+        }
     }
 }
 
@@ -1217,6 +1392,8 @@ pub struct AccountProfileView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_i18n: Option<ErrorDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<serde_json::Value>,
     #[serde(default)]
     pub updated_at: i64,
@@ -1263,6 +1440,8 @@ pub struct ToolNativeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail_i18n: Option<ErrorDetail>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual: Option<ActualAuth>,
 }
 
@@ -1306,6 +1485,8 @@ pub struct AccountLoginUpdate {
     pub output: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<ErrorDetail>,
     /// When the device code stops working (ms since the epoch), if the CLI said so
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
@@ -1419,6 +1600,8 @@ pub struct HistoryImportResultItem {
     pub already_existed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<ErrorDetail>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

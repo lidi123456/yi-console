@@ -6,9 +6,10 @@
 //! symlinks pointing outside are rejected by yi-agentd),
 //! and the preview page sits in a sandboxed iframe without allow-same-origin, so it can't touch the app itself.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use yi_proto::{error_codes, AppError};
 
 const MAX_FILE_TOKENS: usize = 128;
 
@@ -101,7 +102,12 @@ impl Previews {
                     continue;
                 }
                 if s == ".." || s.contains(['/', '\\']) || s.contains(':') {
-                    bail!("路径无效");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "preview.invalidPath",
+                        "Invalid preview path",
+                    )
+                    .into());
                 }
                 segs.push(s);
             }
@@ -126,7 +132,12 @@ impl Previews {
             for s in rest.split('/') {
                 let s = pct_decode(s);
                 if s == ".." || s.contains(['/', '\\']) {
-                    bail!("路径无效");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "preview.invalidPath",
+                        "Invalid preview path",
+                    )
+                    .into());
                 }
             }
             let entry = files.remove(pos);
@@ -142,7 +153,12 @@ impl Previews {
             files.push(entry);
             return Ok(out);
         }
-        bail!("预览地址已失效")
+        Err(AppError::coded(
+            error_codes::NOT_FOUND,
+            "preview.expired",
+            "Preview URL has expired",
+        )
+        .into())
     }
 }
 
@@ -209,7 +225,7 @@ mod tests {
         let r1 = p.resolve(&format!("{t}/css/a%20b.css?v=1")).unwrap();
         assert_eq!((r1.host.as_str(), r1.root.as_deref(), r1.path.as_str(), r1.is_file_token), ("h", Some("/repo/site"), "/repo/site/css/a b.css", false));
         assert_eq!(p.resolve(&format!("/{t}/")).unwrap().path, "/repo/site/index.html");
-        assert_eq!(p.resolve(&format!("{t}/a+b%E4%B8%AD.html")).unwrap().path, "/repo/site/a+b中.html");
+        assert_eq!(p.resolve(&format!("{t}/a+b%E4%B8%AD.html")).unwrap().path, "/repo/site/a+b\u{4E2D}.html");
         assert!(p.resolve(&format!("{t}/../etc/passwd")).is_err());
         assert!(p.resolve(&format!("{t}/%2e%2e/x")).is_err());
         assert!(p.resolve(&format!("{t}/a%2F..%2Fb")).is_err());
@@ -218,8 +234,8 @@ mod tests {
         assert_eq!(p.resolve(&format!("{w}/js/app.js")).unwrap().path, r"C:\site\js\app.js");
         assert!(p.resolve(&format!("{w}/C%3A/x")).is_err());
         // % followed by multi-byte (CJK) characters must not panic
-        assert_eq!(pct_decode("%a中"), "%a中");
-        assert!(p.resolve(&format!("{t}/%中.html")).is_ok());
+        assert_eq!(pct_decode("%a\u{4E2D}"), "%a\u{4E2D}");
+        assert!(p.resolve(&format!("{t}/%\u{4E2D}.html")).is_ok());
     }
 
     #[test]

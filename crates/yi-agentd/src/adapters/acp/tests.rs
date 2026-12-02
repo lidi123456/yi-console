@@ -1376,7 +1376,7 @@ mod model_config_tests {
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id.starts_with("agy-sub:") && output.contains("/tmp/cat.png"))));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "tc-sub-1" && output == "Image saved at /tmp/cat.png")));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Here is your image: ![cat](/tmp/cat.png)")));
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：子 agent Image Generator")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: subagent Image Generator")));
         // The finished line comes before the wakeup reply
         let done = evs.iter().position(|e| matches!(&e.body, EventBody::System { .. })).unwrap();
         let reply = evs.iter().position(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text.starts_with("Here is"))).unwrap();
@@ -1520,7 +1520,7 @@ mod model_config_tests {
         ]);
         let spec = agy_test_spec();
         let (mut next_id, mut pending) = (1, HashMap::new());
-        let errors = || hub.store.events_since("s", 0, 100).unwrap().iter().filter(|e| matches!(&e.body, EventBody::Error { message } if message.starts_with("子 agent 在等待审批"))).count();
+        let errors = || hub.store.events_since("s", 0, 100).unwrap().iter().filter(|e| matches!(&e.body, EventBody::Error { message, .. } if message.starts_with("A subagent is waiting for approval"))).count();
         for stall_check in [false, true] {
             let mut watch = AgyWatch::new("p1".into(), root.clone(), 0, 1, None, HashMap::new(), HashMap::from([("s1".to_string(), 0)]), stall_check);
             watch.detached = true;
@@ -1544,7 +1544,7 @@ mod model_config_tests {
                 watch.flush_out(&em);
                 assert!(watch.tasks().is_empty());
                 let evs = hub.store.events_since("s", 0, 100).unwrap();
-                assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务已停止：子 agent s1")));
+                assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task stopped: subagent s1")));
             }
         }
         assert_eq!(count_agy_transcript_steps(&root, "s1"), 2);
@@ -1595,7 +1595,7 @@ mod model_config_tests {
         assert_eq!(tasks[0].description, "Frontend build");
         assert_eq!(tasks[0].output_file.as_deref(), Some("/tmp/task-2.log"));
         assert!(tasks[0].unstoppable);
-        assert!(hub.stop_task("s", "p-bg-1/task-2").unwrap_err().to_string().contains("不支持从外部停止"));
+        assert!(hub.stop_task("s", "p-bg-1/task-2").unwrap_err().to_string().contains("cannot be stopped externally"));
 
         let mut steps = vec![
             json!({"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"build it"}),
@@ -1641,7 +1641,7 @@ mod model_config_tests {
 
         let evs = hub.store.events_since("s", 0, 100).unwrap();
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "tc-cmd-1" && output == "BUILD-OK" && !is_error)));
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：Frontend build")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: Frontend build")));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Build finished: BUILD-OK")));
 
         std::fs::remove_dir_all(root).unwrap();
@@ -1716,9 +1716,9 @@ mod model_config_tests {
         assert!(hub.info("s").unwrap().background_tasks.is_empty());
 
         let evs = hub.store.events_since("s", 0, 100).unwrap();
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：Review workflow")));
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务已停止：sleep 60")));
-        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text.contains("Timer: 30s"))));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: Review workflow")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task stopped: sleep 60")));
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text.contains("Timer: 30s"))));
 
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1781,7 +1781,7 @@ mod model_config_tests {
 
         let evs = hub.store.events_since("s", 0, 100).unwrap();
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error } if id == "tc-live-1" && output == "Tool execution was canceled" && *is_error)));
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务已停止：Sync and build")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task stopped: Sync and build")));
 
         // Even after bg_tasks move into st.agy.watch on TurnEnd, a late empty `{}` completed update must defer to SYSTEM_MESSAGE
         update(
@@ -2166,7 +2166,7 @@ mod model_config_tests {
                 _ => None,
             })
             .expect("PermissionRequest emitted for elicitation/create");
-        assert_eq!(title, "Antigravity 有问题想问你");
+        assert_eq!(title, "Antigravity has a question for you");
         assert_eq!(qs.len(), 2);
         assert_eq!(qs[0].id, "q1");
         assert!(!qs[0].multi_select);
@@ -2492,7 +2492,7 @@ mod model_config_tests {
         assert!(!crate::hub::test_restart_pending(&hub, "s"), "after_turn should run deferred restart once wakeup finishes");
 
         let evs = hub.store.events_since("s", 0, 100).unwrap();
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务失败：Run isolated E2E")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task failed: Run isolated E2E")));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "E2E timed out; fixing and retrying.")));
     }
 
@@ -3364,7 +3364,7 @@ mod model_config_tests {
                 .expect("expected invoke_subagent ToolResult");
             let done_idx = evs
                 .iter()
-                .position(|e| matches!(&e.body, EventBody::System { text } if text == &format!("后台任务完成：子 agent {role}")))
+                .position(|e| matches!(&e.body, EventBody::System { text, .. } if text == &format!("Background task completed: subagent {role}")))
                 .expect("expected subagent done notice");
             assert!(res_idx < reply_idx, "subagent ToolResult must precede final reply");
             assert!(done_idx < reply_idx, "subagent done notice must precede final reply");
@@ -3487,11 +3487,11 @@ mod model_config_tests {
 
         let evs = hub.store.events_since("s", 0, 200).unwrap();
         assert_eq!(
-            evs.iter().filter(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：子 agent Fast")).count(),
+            evs.iter().filter(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: subagent Fast")).count(),
             1
         );
         assert_eq!(
-            evs.iter().filter(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：子 agent Slow")).count(),
+            evs.iter().filter(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: subagent Slow")).count(),
             1
         );
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Both done.")));
@@ -3649,7 +3649,7 @@ mod model_config_tests {
 
         let evs = hub.store.events_since("s", 0, 100).unwrap();
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "tc-det" && output == "Detached raw report")));
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务完成：子 agent Detached")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: subagent Detached")));
         assert!(!evs.iter().any(|e| matches!(e.body, EventBody::AssistantText { .. })));
     }
 
@@ -4253,10 +4253,10 @@ mod model_config_tests {
 
         let evs = hub.store.events_since("s", 0, 200).unwrap();
         let systems: Vec<&str> = evs.iter().filter_map(|e| match &e.body {
-            EventBody::System { text } => Some(text.as_str()),
+            EventBody::System { text, .. } => Some(text.as_str()),
             _ => None,
         }).collect();
-        assert_eq!(systems, vec!["后台任务完成：New turn build"]);
+        assert_eq!(systems, vec!["Background task completed: New turn build"]);
         assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { id, .. } if id.starts_with("agy-sub:"))));
         assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::Compact { .. })));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error: false } if id == "fg-cmd-1" && output == "matched line 12")));
@@ -4377,10 +4377,10 @@ mod model_config_tests {
 
         let evs = hub.store.events_since("s", 0, 100).unwrap();
         let notices: Vec<&str> = evs.iter().filter_map(|e| match &e.body {
-            EventBody::System { text } => Some(text.as_str()),
+            EventBody::System { text, .. } => Some(text.as_str()),
             _ => None,
         }).collect();
-        assert_eq!(notices, vec!["后台任务完成：Single build"]);
+        assert_eq!(notices, vec!["Background task completed: Single build"]);
     }
 
     #[test]

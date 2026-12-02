@@ -91,26 +91,26 @@ fn main() {
         "relay" => relay_cmd(&args[1..]),
         _ => {
             println!(
-                "yi-agentd {}\n\n用法:\n  yi-agentd serve [-f]\n  yi-agentd bridge\n  yi-agentd install | uninstall | status | stop | version\n  yi-agentd guide list | get <name> [--topic <t>] [--full] | stub <name>\n  yi-agentd relay setup <yiconsole://relay?… 接入链接>\n  yi-agentd relay setup <wss://中继地址> [--invite 邀请码] [--fp 证书指纹]\n  yi-agentd relay pair | clients | revoke <id> | reset | disable",
+                "yi-agentd {}\n\nUsage:\n  yi-agentd serve [-f]\n  yi-agentd bridge\n  yi-agentd install | uninstall | status | stop | version\n  yi-agentd guide list | get <name> [--topic <t>] [--full] | stub <name>\n  yi-agentd relay setup <yiconsole://relay?... access-link>\n  yi-agentd relay setup <wss://relay-address> [--invite code] [--fp fingerprint]\n  yi-agentd relay pair | clients | revoke <id> | reset | disable",
                 yi_proto::DAEMON_VERSION
             );
             Ok(())
         }
     };
     if let Err(e) = res {
-        eprintln!("错误: {e:#}");
+        eprintln!("error: {e:#}");
         std::process::exit(1);
     }
 }
 
 fn relay_cmd(args: &[String]) -> Result<()> {
-    const USAGE: &str = "用法: yi-agentd relay setup <接入链接 | wss://中继地址 [--invite 邀请码] [--fp 指纹]> | pair | clients | revoke <id> | reset | disable";
+    const USAGE: &str = "Usage: yi-agentd relay setup <access-link | wss://relay-address [--invite code] [--fp fingerprint]> | pair | clients | revoke <id> | reset | disable";
     let opt = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
     match args.first().map(String::as_str) {
         Some("setup") => {
             let url = args.get(1).ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
             if opt("--token").is_some() || args.iter().any(|a| a == "--reset-key") {
-                anyhow::bail!("--token / --reset-key 已经去掉：登记中继用邀请（--invite 或接入链接），重置配对用 yi-agentd relay reset");
+                anyhow::bail!("--token and --reset-key have been removed: register with an invite (--invite or access link), and reset pairings with `yi-agentd relay reset`");
             }
             // An access link can also be given directly; address, fingerprint and invite code are all taken from it
             let c = if url.starts_with("yiconsole://") {
@@ -119,21 +119,21 @@ fn relay_cmd(args: &[String]) -> Result<()> {
             } else {
                 relay::setup(url, opt("--fp").as_deref(), &opt("--invite").unwrap_or_default())?
             };
-            println!("中继已设置：{}", c.url);
+            println!("Relay configured: {}", c.url);
             // Make the running daemon reload its config
             install::stop_running();
             spawn_detached()?;
-            println!("守护进程已重启。运行 `yi-agentd relay pair` 生成配对二维码。");
+            println!("Daemon restarted. Run `yi-agentd relay pair` to generate a pairing QR code.");
             Ok(())
         }
         Some("pair") => {
             let r = daemon_call("relay.pairStart", serde_json::json!({}))?;
             let uri = r["uri"].as_str().unwrap_or("");
-            println!("用 Yi Console App 扫描下面的二维码，或复制配对链接（10 分钟内有效，只能用一次）：\n");
+            println!("Scan the QR code below with the Yi Console app, or copy the pairing link (valid for 10 minutes, single use):\n");
             relay::print_qr(uri);
             println!("{uri}\n");
             if r["online"] != true {
-                println!("注意：守护进程还没连上中继，对方要等这边连上后才能完成配对。");
+                println!("Note: the daemon is not connected to the relay yet; pairing will complete once it connects.");
             }
             Ok(())
         }
@@ -141,34 +141,34 @@ fn relay_cmd(args: &[String]) -> Result<()> {
             let r = daemon_call("relay.clients", serde_json::json!({}))?;
             let list = r.as_array().cloned().unwrap_or_default();
             if list.is_empty() {
-                println!("还没有配对的设备");
+                println!("No paired devices");
             }
             for c in list {
                 println!(
                     "{}  {}{}",
                     c["id"].as_str().unwrap_or(""),
                     c["name"].as_str().unwrap_or(""),
-                    if c["online"] == true { "  （在线）" } else { "" }
+                    if c["online"] == true { "  (online)" } else { "" }
                 );
             }
             Ok(())
         }
         Some("revoke") => {
-            let id = args.get(1).ok_or_else(|| anyhow::anyhow!("用法: yi-agentd relay revoke <设备 id>（yi-agentd relay clients 查看）"))?;
+            let id = args.get(1).ok_or_else(|| anyhow::anyhow!("Usage: yi-agentd relay revoke <device-id> (run `yi-agentd relay clients` to list)"))?;
             daemon_call("relay.revoke", serde_json::json!({ "id": id }))?;
-            println!("已移除 {id}，它的连接已断开");
+            println!("Revoked {id}; its connection has been closed");
             Ok(())
         }
         Some("reset") => {
             daemon_call("relay.reset", serde_json::json!({}))?;
-            println!("已清空所有配对，旧的配对链接和已配对设备都失效了");
+            println!("Cleared all pairings; previous pairing links and paired devices are now invalid");
             Ok(())
         }
         Some("disable") => {
             relay::disable()?;
             install::stop_running();
             spawn_detached()?;
-            println!("已关闭中继");
+            println!("Relay disabled");
             Ok(())
         }
         _ => {
@@ -194,10 +194,16 @@ fn daemon_request(method: &str, params: serde_json::Value, start: bool, timeout_
                     conn = Some(c);
                     break;
                 }
-                Err(_) if !start && method == yi_proto::methods::COMPUTER_USE_MCP => anyhow::bail!("连不上守护进程，请重新开启操作电脑"),
-                Err(_) if !start && method == yi_proto::methods::BROWSER_USE_MCP => anyhow::bail!("连不上守护进程，请重新开启浏览器"),
-                Err(_) if !start && method == yi_proto::methods::MEMORY_MCP => anyhow::bail!("连不上守护进程，无法访问个人记忆"),
-                Err(_) if !start => anyhow::bail!("连不上守护进程"),
+                Err(_) if !start && method == yi_proto::methods::COMPUTER_USE_MCP => {
+                    anyhow::bail!("Cannot connect to daemon; please re-enable Computer Use")
+                }
+                Err(_) if !start && method == yi_proto::methods::BROWSER_USE_MCP => {
+                    anyhow::bail!("Cannot connect to daemon; please re-enable AI Browser")
+                }
+                Err(_) if !start && method == yi_proto::methods::MEMORY_MCP => {
+                    anyhow::bail!("Cannot connect to daemon; unable to access personal memory")
+                }
+                Err(_) if !start => anyhow::bail!("Cannot connect to daemon"),
                 Err(_) if i == 0 => {
                     paths::ensure_base()?;
                     spawn_detached()?;
@@ -205,7 +211,7 @@ fn daemon_request(method: &str, params: serde_json::Value, start: bool, timeout_
                 Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
             }
         }
-        let conn = conn.ok_or_else(|| anyhow::anyhow!("连不上守护进程"))?;
+        let conn = conn.ok_or_else(|| anyhow::anyhow!("Cannot connect to daemon"))?;
         let (r, mut w) = tokio::io::split(conn);
         let req = serde_json::json!({"id": 1, "method": method, "params": params});
         w.write_all(format!("{req}\n").as_bytes()).await?;
@@ -221,7 +227,7 @@ fn daemon_request(method: &str, params: serde_json::Value, start: bool, timeout_
             }
             return Ok(v["result"].clone());
         }
-        anyhow::bail!("守护进程没有响应")
+        anyhow::bail!("Daemon did not respond")
     })
 }
 
@@ -248,7 +254,7 @@ fn serve(foreground: bool) -> Result<()> {
             Ok(l) => l,
             Err(e) => {
                 // Nobody watches stderr when running in the background, so the reason goes to the log
-                crate::warn!("监听失败，守护进程退出: {e:#}");
+                crate::warn!("listener failed, daemon exiting: {e:#}");
                 return Err(e);
             }
         };
@@ -273,7 +279,7 @@ fn serve(foreground: bool) -> Result<()> {
         tokio::select! {
             r = listen => if let Err(e) = r {
                 // Nobody watches stderr when running in the background, so the reason goes to the log
-                crate::warn!("本地连接中断，守护进程退出: {e:#}");
+                crate::warn!("local connection lost, daemon exiting: {e:#}");
                 return Err(e);
             },
             _ = hub.shutdown.notified() => info!("shutdown requested"),
@@ -346,7 +352,7 @@ pub fn spawn_detached() -> Result<()> {
             .creation_flags(0x0800_0000)
             .status()?;
         if !st.success() {
-            anyhow::bail!("启动守护进程失败");
+            anyhow::bail!("Failed to start daemon");
         }
     }
     Ok(())
@@ -379,7 +385,7 @@ fn bridge(local: bool) -> Result<()> {
                 }
                 match got {
                     Some(c) => c,
-                    None => anyhow::bail!("无法启动守护进程: {:?}", last),
+                    None => anyhow::bail!("Unable to start daemon: {:?}", last),
                 }
             }
         };

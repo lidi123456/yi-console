@@ -87,22 +87,22 @@ fn open_lock_file(dir: &Path) -> Result<std::fs::File> {
             .mode(0o600)
             .open(&p)
     }
-    .with_context(|| format!("打开锁文件 {} 失败", p.display()))?;
+    .with_context(|| format!("failed to open lock file {}", p.display()))?;
     #[cfg(not(unix))]
     let file = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
         .write(true)
         .open(&p)
-        .with_context(|| format!("打开锁文件 {} 失败", p.display()))?;
+        .with_context(|| format!("failed to open lock file {}", p.display()))?;
     Ok(file)
 }
 
 fn read_json<T: for<'de> Deserialize<'de> + Default>(p: &Path) -> Result<T> {
     match std::fs::read_to_string(p) {
-        Ok(s) => serde_json::from_str(&s).with_context(|| format!("解析 {} 失败", p.display())),
+        Ok(s) => serde_json::from_str(&s).with_context(|| format!("failed to parse {}", p.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(e) => Err(e).with_context(|| format!("读取 {} 失败", p.display())),
+        Err(e) => Err(e).with_context(|| format!("failed to read {}", p.display())),
     }
 }
 
@@ -111,7 +111,7 @@ fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
     let name = p
         .file_name()
         .and_then(|n| n.to_str())
-        .ok_or_else(|| anyhow!("无效路径：{}", p.display()))?;
+        .ok_or_else(|| anyhow!("invalid path: {}", p.display()))?;
     let tmp = p.with_file_name(format!(".{name}.tmp.{}", yi_link::random_id()));
     let data = serde_json::to_string_pretty(v)?;
     let res = (|| -> Result<()> {
@@ -137,7 +137,7 @@ fn write_json<T: Serialize>(p: &Path, v: &T) -> Result<()> {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
-        std::fs::rename(&tmp, p).with_context(|| format!("写入 {} 失败", p.display()))?;
+        std::fs::rename(&tmp, p).with_context(|| format!("failed to write {}", p.display()))?;
         #[cfg(unix)]
         if let Some(parent) = p.parent() {
             if let Ok(dir) = std::fs::File::open(parent) {
@@ -159,7 +159,7 @@ fn mtime_and_len(p: &Path) -> Option<(SystemTime, u64)> {
 
 impl Store {
     pub fn new(dir: &Path) -> Result<Store> {
-        std::fs::create_dir_all(dir).with_context(|| format!("创建数据目录 {} 失败", dir.display()))?;
+        std::fs::create_dir_all(dir).with_context(|| format!("failed to create data directory {}", dir.display()))?;
         Ok(Store {
             dir: dir.to_path_buf(),
             lock: std::sync::Mutex::new(()),
@@ -170,7 +170,7 @@ impl Store {
         let mem = self.lock.lock().unwrap();
         let file = open_lock_file(&self.dir)?;
         file.lock_shared()
-            .with_context(|| format!("加共享锁 {} 失败", self.dir.join("relay.lock").display()))?;
+            .with_context(|| format!("failed to acquire shared lock on {}", self.dir.join("relay.lock").display()))?;
         Ok(StoreLockGuard { _mem: mem, file })
     }
 
@@ -178,7 +178,7 @@ impl Store {
         let mem = self.lock.lock().unwrap();
         let file = open_lock_file(&self.dir)?;
         file.lock()
-            .with_context(|| format!("加排他锁 {} 失败", self.dir.join("relay.lock").display()))?;
+            .with_context(|| format!("failed to acquire exclusive lock on {}", self.dir.join("relay.lock").display()))?;
         Ok(StoreLockGuard { _mem: mem, file })
     }
 
@@ -242,7 +242,7 @@ impl Store {
     /// Generate an invite code; returns (record, plaintext invite code)
     pub fn create_invite(&self, ttl: u64, uses: u32, note: &str, by: &str) -> Result<(InviteRec, String)> {
         if uses == 0 {
-            bail!("可用次数至少为 1");
+            bail!("uses must be at least 1");
         }
         let _g = self.lock_exclusive()?;
         let code = yi_link::hex(&yi_link::random_bytes::<16>());
@@ -375,7 +375,7 @@ impl Store {
         let _g = self.lock_exclusive()?;
         let mut all: BTreeMap<String, DeviceRec> = read_json(&self.devices_path())?;
         if !all.contains_key(device) {
-            return Err(anyhow!("没有这台设备：{device}"));
+            return Err(anyhow!("device not found: {device}"));
         }
         let mut gone = vec![device.to_string()];
         let mut i = 0;
@@ -402,13 +402,13 @@ impl Store {
 pub fn parse_ttl(s: &str) -> Result<u64> {
     let s = s.trim();
     let (num, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
-    let n: u64 = num.parse().map_err(|_| anyhow!("时长格式错误：{s}（例如 24h、10m、7d）"))?;
+    let n: u64 = num.parse().map_err(|_| anyhow!("invalid duration format: {s} (e.g. 24h, 10m, 7d)"))?;
     let mul = match unit {
         "" | "s" => 1,
         "m" => 60,
         "h" => 3600,
         "d" => 86400,
-        _ => bail!("时长格式错误：{s}（例如 24h、10m、7d）"),
+        _ => bail!("invalid duration format: {s} (e.g. 24h, 10m, 7d)"),
     };
     Ok(n * mul)
 }
@@ -434,7 +434,7 @@ mod tests {
         assert!(s.consume_invite(&code).unwrap().is_some());
         assert!(s.consume_invite(&code).unwrap().is_none());
         let (_, code) = s.create_invite(0, 1, "", "admin").unwrap();
-        assert!(s.consume_invite(&code).unwrap().is_none(), "过期的邀请");
+        assert!(s.consume_invite(&code).unwrap().is_none(), "expired invite");
         let (rec, code) = s.create_invite(600, 1, "", "admin").unwrap();
         assert!(s.revoke_invite(&rec.id).unwrap());
         assert!(s.consume_invite(&code).unwrap().is_none());

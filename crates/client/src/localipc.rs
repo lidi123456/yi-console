@@ -89,8 +89,7 @@ pub async fn connect() -> std::io::Result<impl LocalStream> {
             Err(e) if e.raw_os_error() == Some(5) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
-                    "守护进程以另一种权限运行（例如管理员），当前进程无权连接。\
-                     请先结束已有的 yi-agentd.exe，再重新连接",
+                    "The daemon is running with different privileges (e.g. Administrator) and cannot be reached by the current process. Stop the existing yi-agentd.exe and reconnect.",
                 ))
             }
             Err(e) => return Err(e),

@@ -161,7 +161,7 @@ pub(super) fn cursor_compact_start(st: &mut State, em: &Emitter, prior: &str, ex
 pub(super) fn cursor_compact_summarized(st: &mut State, spec: &StartSpec, em: &Emitter, r: &Value) -> Vec<Value> {
     let stop = r["stopReason"].as_str().unwrap_or("end_turn").to_string();
     if let Some(msg) = meta_error(r) {
-        cursor_compact_fail(st, em, Some(login_hint(spec, &msg)), "error");
+        cursor_compact_fail(st, em, Some((login_hint(spec, &msg), None)), "error");
         return vec![];
     }
     if stop == "cancelled" {
@@ -175,7 +175,15 @@ pub(super) fn cursor_compact_summarized(st: &mut State, spec: &StartSpec, em: &E
     let Some(c) = st.cursor.compact.as_mut() else { return vec![] };
     c.summary = c.summary.trim().to_string();
     if c.summary.is_empty() {
-        cursor_compact_fail(st, em, Some("压缩上下文失败：Cursor 没有返回摘要，原会话保持不变".into()), &stop);
+        cursor_compact_fail(
+            st,
+            em,
+            Some((
+                "Compaction failed: Cursor returned no summary, the session is unchanged".into(),
+                Some(ErrorDetail::new("compact.cursorEmptySummary")),
+            )),
+            &stop,
+        );
         return vec![];
     }
     c.replacing = true;
@@ -211,14 +219,19 @@ pub(super) fn cursor_compact_done(st: &mut State, spec: &StartSpec, em: &Emitter
     em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
 }
 
-pub(super) fn cursor_compact_fail(st: &mut State, em: &Emitter, msg: Option<String>, stop: &str) {
+pub(super) fn cursor_compact_fail(
+    st: &mut State,
+    em: &Emitter,
+    msg: Option<(String, Option<ErrorDetail>)>,
+    stop: &str,
+) {
     let started = st.cursor.compact.take().map(|c| c.started).unwrap_or_else(now_ms);
     st.compacting = None;
     st.prompting = false;
     st.want_model = None;
     st.end_subagents();
-    if let Some(message) = msg {
-        em.event(EventBody::Error { message });
+    if let Some((message, detail)) = msg {
+        em.event(EventBody::Error { message, detail });
     }
     let duration = u64::try_from(now_ms() - started).ok();
     em.event(EventBody::Compact { phase: "failed".into(), trigger: Some("manual".into()), pre_tokens: None, post_tokens: None, duration_ms: duration });

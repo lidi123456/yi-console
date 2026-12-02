@@ -11,14 +11,14 @@
 
 use crate::computer_use::{process, proxy_access, ProxyAccess};
 use crate::mcp::{run_stdio_proxy, tool_error, write_ticket_file, StdioProxyConfig};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
-use yi_proto::{methods, ClientMcp, Notification};
+use yi_proto::{error_codes, methods, AppError, ClientMcp, Notification};
 
 /// How long a tool call may wait for the client. Bot tools may create sessions and worktrees on other hosts
 const CALL_TIMEOUT: Duration = Duration::from_secs(300);
@@ -37,7 +37,7 @@ struct Ticket {
     proxy: Option<(u32, Option<u32>)>,
 }
 
-type Reply = oneshot::Sender<Result<Value, String>>;
+type Reply = oneshot::Sender<Result<Value, AppError>>;
 
 #[derive(Default)]
 pub struct Clients {
@@ -75,18 +75,46 @@ pub fn validate(list: &[ClientMcp], settings: &yi_proto::DaemonSettings) -> Resu
     let mut seen = std::collections::HashSet::new();
     for m in list {
         if !valid_name(&m.name) {
-            bail!("MCP 名称只能包含字母、数字、下划线和短横线，长度为 1–64");
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "mcp.invalidName",
+                "MCP name may only contain letters, digits, underscores, and hyphens (length 1-64)",
+            ));
         }
         if crate::mcp::is_builtin_server(&m.name)
             || settings.mcp_servers.iter().any(|s| s.name == m.name)
         {
-            bail!("MCP 名称和这台主机上已有的 MCP 重名：{}", m.name);
+            bail!(
+                AppError::coded(
+                    error_codes::ALREADY_EXISTS,
+                    "clientMcp.nameConflictHost",
+                    format!(
+                        "MCP name conflicts with an existing host MCP server: {}",
+                        m.name
+                    ),
+                )
+                .param("name", m.name.clone())
+            );
         }
         if !seen.insert(&m.name) {
-            bail!("MCP 名称重复：{}", m.name);
+            bail!(
+                AppError::coded(
+                    error_codes::ALREADY_EXISTS,
+                    "mcp.duplicateName",
+                    format!("Duplicate MCP name: {}", m.name),
+                )
+                .param("name", m.name.clone())
+            );
         }
         if m.client_id.is_empty() {
-            bail!("缺少客户端标识：{}", m.name);
+            bail!(
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "clientMcp.missingClientId",
+                    format!("Missing client ID for MCP server: {}", m.name),
+                )
+                .param("name", m.name.clone())
+            );
         }
     }
     Ok(())
@@ -95,7 +123,17 @@ pub fn validate(list: &[ClientMcp], settings: &yi_proto::DaemonSettings) -> Resu
 impl Clients {
     /// `client.hello` on connection `conn`. Returns whether the set of desktop apps on this machine changed
     pub fn hello(&self, conn: u64, tx: mpsc::Sender<String>, local: bool, p: &Value) -> Result<bool> {
-        let id = p["clientId"].as_str().filter(|s| !s.is_empty() && s.len() <= 128).ok_or_else(|| anyhow!("缺少参数 clientId"))?;
+        let id = p["clientId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "common.missingParam",
+                    "Missing parameter: clientId",
+                )
+                .param("param", "clientId")
+            })?;
         let kind = p["kind"].as_str().unwrap_or("desktop").to_string();
         let name = p["name"].as_str().unwrap_or("").chars().take(128).collect();
         let desktop = local && kind == "desktop";
@@ -120,22 +158,36 @@ impl Clients {
             ids.into_iter().filter_map(|k| calls.remove(&k)).map(|(_, r)| r).collect()
         };
         for r in gone {
-            let _ = r.send(Err("客户端已断开".into()));
+            let _ = r.send(Err(AppError::disconnected(
+                "clientMcp.clientDisconnected",
+                "Client disconnected",
+            )));
         }
         desktop_gone
     }
 
     /// `clientMcp.result` / `client.result` from a client. Only the connection the call went to may answer it
     pub fn result(&self, conn: u64, p: &Value) -> Result<Value> {
-        let id = p["callId"].as_str().ok_or_else(|| anyhow!("缺少参数 callId"))?;
+        let id = p["callId"].as_str().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: callId",
+            )
+            .param("param", "callId")
+        })?;
         let mut calls = self.calls.lock().unwrap();
         match calls.get(id) {
             Some((c, _)) if *c == conn => {}
-            _ => bail!("调用不存在或已超时"),
+            _ => bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "clientMcp.callNotFoundOrExpired",
+                "Call does not exist or has timed out",
+            )),
         }
         let (_, reply) = calls.remove(id).unwrap();
         let r = match p["error"].as_str() {
-            Some(e) => Err(e.to_string()),
+            Some(e) => Err(AppError::new(error_codes::INTERNAL, e.to_string())),
             None => Ok(p["result"].clone()),
         };
         let _ = reply.send(r);
@@ -161,23 +213,49 @@ impl Clients {
 
     /// `client.call`: relay a remote-control command to a desktop app on this machine
     pub async fn remote_call(&self, p: &Value) -> Result<Value> {
-        let client = p["clientId"].as_str().ok_or_else(|| anyhow!("缺少参数 clientId"))?;
-        let cmd = p["cmd"].as_str().ok_or_else(|| anyhow!("缺少参数 cmd"))?;
+        let client = p["clientId"].as_str().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: clientId",
+            )
+            .param("param", "clientId")
+        })?;
+        let cmd = p["cmd"].as_str().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: cmd",
+            )
+            .param("param", "cmd")
+        })?;
         if !["bots.", "tasks.", "connectors."].iter().any(|x| cmd.starts_with(x)) {
-            bail!("不能遥控这个命令：{cmd}");
+            bail!(
+                AppError::forbidden(
+                    "clientMcp.commandNotAllowed",
+                    format!("Command cannot be remote-controlled: {cmd}"),
+                )
+                .param("cmd", cmd)
+            );
         }
         let target = {
             let conns = self.conns.lock().unwrap();
             conns.get(client).is_some_and(|c| c.local && c.kind == "desktop")
         };
         if !target {
-            bail!("桌面端不在线");
+            bail!(AppError::disconnected(
+                "clientMcp.desktopOffline",
+                "Desktop app is offline",
+            ));
         }
         let args = if p["args"].is_null() { json!({}) } else { p["args"].clone() };
         match self.call(client, methods::EV_CLIENT_CALL, json!({"cmd": cmd, "args": args})).await {
             Ok(v) => Ok(v),
-            Err(Some(e)) => Err(anyhow!(e)),
-            Err(None) => bail!("桌面端不在线"),
+            Err(Some(e)) => Err(e.into()),
+            Err(None) => bail!(AppError::disconnected(
+                "clientMcp.desktopOffline",
+                "Desktop app is offline",
+            )),
         }
     }
 
@@ -188,13 +266,18 @@ impl Clients {
         let (id, _) = conns
             .iter()
             .find(|(_, c)| c.conn == conn && c.local && c.kind == "desktop")
-            .ok_or_else(|| anyhow!("只有本机登记的桌面端可以推送事件"))?;
+            .ok_or_else(|| {
+                AppError::forbidden(
+                    "clientMcp.localDesktopOnly",
+                    "Only a desktop app registered on this machine may push events",
+                )
+            })?;
         Ok(json!({"clientId": id, "event": p["event"].clone()}))
     }
 
     /// Send a call (`method`: clientMcp.call / client.call) to a client and wait for its answer. Err(None): the
     /// client is not connected
-    async fn call(&self, client_id: &str, method: &str, params: Value) -> std::result::Result<Value, Option<String>> {
+    async fn call(&self, client_id: &str, method: &str, params: Value) -> std::result::Result<Value, Option<AppError>> {
         let call_id = uuid::Uuid::new_v4().to_string();
         let (tx, rx) = oneshot::channel();
         let (conn_tx, payload) = {
@@ -213,10 +296,16 @@ impl Clients {
         match tokio::time::timeout(CALL_TIMEOUT, rx).await {
             Ok(Ok(Ok(v))) => Ok(v),
             Ok(Ok(Err(e))) => Err(Some(e)),
-            Ok(Err(_)) => Err(Some("客户端已断开".into())),
+            Ok(Err(_)) => Err(Some(AppError::disconnected(
+                "clientMcp.clientDisconnected",
+                "Client disconnected",
+            ))),
             Err(_) => {
                 self.calls.lock().unwrap().remove(&call_id);
-                Err(Some("客户端处理超时".into()))
+                Err(Some(AppError::timeout(
+                    "clientMcp.clientTimeout",
+                    "Client request timed out",
+                )))
             }
         }
     }
@@ -266,15 +355,30 @@ impl Clients {
     }
 
     fn check_ticket(&self, sid: &str, server: &str, ticket: &str, pid: Option<u32>) -> Result<()> {
-        let pid = pid.ok_or_else(|| anyhow!("无法确认 MCP 代理进程"))?;
+        let pid = pid.ok_or_else(|| {
+            AppError::unauthorized(
+                "clientMcp.unverifiedProxy",
+                "Unable to verify MCP proxy process",
+            )
+        })?;
         let mut tickets = self.tickets.lock().unwrap();
         let t = tickets
             .get_mut(&(sid.to_string(), server.to_string()))
             .filter(|t| t.ticket == ticket)
-            .ok_or_else(|| anyhow!("MCP 凭据已失效"))?;
+            .ok_or_else(|| {
+                AppError::unauthorized("clientMcp.invalidTicket", "MCP credential has expired")
+            })?;
         let parent = process::parent(pid);
         match proxy_access(t.proxy, pid, parent, process::alive) {
-            ProxyAccess::Deny => bail!("{server} 只接受 AI 工具自己启动的 MCP 代理，请直接调用它的工具"),
+            ProxyAccess::Deny => bail!(
+                AppError::forbidden(
+                    "clientMcp.proxyDenied",
+                    format!(
+                        "{server} only accepts the MCP proxy started by the AI tool itself; call its tools directly"
+                    ),
+                )
+                .param("server", server)
+            ),
             ProxyAccess::Bind => t.proxy = Some((pid, parent)),
             ProxyAccess::Allow => {}
         }
@@ -283,9 +387,30 @@ impl Clients {
 
     /// One MCP request from a proxy process
     pub async fn proxy(&self, hub: &crate::hub::Hub, p: &Value, pid: Option<u32>) -> Result<Value> {
-        let sid = p["sessionId"].as_str().ok_or_else(|| anyhow!("缺少参数 sessionId"))?;
-        let server = p["server"].as_str().ok_or_else(|| anyhow!("缺少参数 server"))?;
-        let ticket = p["ticket"].as_str().ok_or_else(|| anyhow!("缺少参数 ticket"))?;
+        let sid = p["sessionId"].as_str().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: sessionId",
+            )
+            .param("param", "sessionId")
+        })?;
+        let server = p["server"].as_str().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: server",
+            )
+            .param("param", "server")
+        })?;
+        let ticket = p["ticket"].as_str().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                "Missing parameter: ticket",
+            )
+            .param("param", "ticket")
+        })?;
         self.check_ticket(sid, server, ticket, pid)?;
         let info = hub.info(sid)?;
         let entry = info
@@ -293,7 +418,14 @@ impl Clients {
             .iter()
             .find(|m| m.name == server)
             .cloned()
-            .ok_or_else(|| anyhow!("这个会话没有挂载 {server}"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "clientMcp.serverNotMounted",
+                    format!("This session does not have {server} mounted"),
+                )
+                .param("server", server)
+            })?;
         let packet = &p["packet"];
         Ok(match packet["method"].as_str().unwrap_or("") {
             "initialize" => json!({
@@ -310,7 +442,14 @@ impl Clients {
                     .iter()
                     .any(|t| matches!(t["name"].as_str(), Some("bot_call" | "task_call")));
                 if !entry.tools.iter().any(|t| t["name"] == tool.as_str()) && !has_progressive_call {
-                    bail!("未知工具：{tool}");
+                    bail!(
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "clientMcp.unknownTool",
+                            format!("Unknown tool: {tool}"),
+                        )
+                        .param("tool", tool)
+                    );
                 }
                 let arguments = packet["params"]["arguments"].clone();
                 let params = json!({
@@ -321,7 +460,7 @@ impl Clients {
                 });
                 match self.call(&entry.client_id, methods::EV_CLIENT_MCP_CALL, params).await {
                     Ok(v) => call_result(v),
-                    Err(Some(e)) => tool_error(&e),
+                    Err(Some(e)) => tool_error(&e.to_string()),
                     Err(None) => {
                         let action_key = arguments["action"]
                             .as_str()
@@ -334,14 +473,22 @@ impl Clients {
                             .or_else(|| entry.offline.get(&tool));
                         match offline_text {
                             Some(text) => json!({"content": [{"type": "text", "text": text}]}),
-                            None => tool_error("提供这个工具的客户端（桌面 App）不在线，请稍后再试"),
+                            None => tool_error(
+                                "The client (desktop app) providing this tool is offline; try again later",
+                            ),
                         }
                     }
                 }
             }
             "resources/list" => json!({"resources": []}),
             "prompts/list" => json!({"prompts": []}),
-            m => bail!("不支持的 MCP 方法：{m}"),
+            m => bail!(
+                AppError::unsupported(
+                    "clientMcp.unsupportedMethod",
+                    format!("Unsupported MCP method: {m}"),
+                )
+                .param("method", m)
+            ),
         })
     }
 }
@@ -371,8 +518,8 @@ pub fn proxy_main(args: &[String]) -> Result<()> {
         StdioProxyConfig {
             method: methods::CLIENT_MCP_PROXY,
             timeout_secs: CALL_TIMEOUT.as_secs() + 30,
-            missing_ticket_err: "缺少 MCP 凭据",
-            invalid_ticket_err: "MCP 凭据无效",
+            missing_ticket_err: "Missing MCP credential",
+            invalid_ticket_err: "Invalid MCP credential",
             require_server: true,
         },
     )
@@ -443,8 +590,8 @@ mod tests {
         assert_eq!(n["method"], methods::EV_CLIENT_CALL);
         assert_eq!(n["params"]["cmd"], "bots.list");
         assert_eq!(n["params"]["args"], json!({}));
-        clients.result(1, &json!({"callId": n["params"]["callId"], "error": "不行"})).unwrap();
-        assert_eq!(task.await.unwrap().unwrap_err().to_string(), "不行");
+        clients.result(1, &json!({"callId": n["params"]["callId"], "error": "not allowed"})).unwrap();
+        assert_eq!(task.await.unwrap().unwrap_err().to_string(), "not allowed");
 
         // Only the registered desktop pushes events
         assert_eq!(clients.event(1, &json!({"event": {"type": "bots.changed"}})).unwrap()["clientId"], "desk");

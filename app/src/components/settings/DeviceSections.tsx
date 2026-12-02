@@ -13,7 +13,7 @@ import {
   ZOOM_MIN,
 } from '../../fontPrefs';
 import { customHandoffTemplate, defaultHandoffTemplate, HANDOFF_VARS, setHandoffTemplate } from '../../handoff';
-import { getT, setLangPref, useLang, type LangPref } from '../../i18n';
+import { getLocaleResource, getT, setLangPref, trErr, useLang, type LangPref } from '../../i18n';
 import {
   DEFAULT_BACKGROUND,
   DEFAULT_NOTIFY,
@@ -136,7 +136,7 @@ export function AppearanceSection() {
             value={lang}
             options={[
               ['auto', tx('system')],
-              ['zh', '简体中文'],
+              ['zh', getLocaleResource('zh', 'util', 'langNameZh')],
               ['en', 'English'],
             ]}
             onChange={setLangPref}
@@ -399,6 +399,7 @@ export function NotifyNetworkSection() {
   useLang();
   const client = useStore((s) => s.client);
   const detected = useStore((s) => s.detectedProxy);
+  const detectedDetail = useStore((s) => s.detectedProxyDetail);
   const botsAvailable = useBots((b) => b.list !== null);
   const n = client?.notify ?? DEFAULT_NOTIFY;
   const [perm, setPerm] = useState('');
@@ -522,7 +523,9 @@ export function NotifyNetworkSection() {
         <div className="ss-card-foot">
           <span>
             {tx('current')}
-            {detected ? tx('viaProxy', { detected }) : tx('directConnection')}
+            {detected || detectedDetail
+              ? tx('viaProxy', { detected: trErr(detected ?? '', detectedDetail) })
+              : tx('directConnection')}
           </span>
         </div>
       </SettingSection>

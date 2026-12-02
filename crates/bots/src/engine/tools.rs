@@ -10,6 +10,7 @@ use crate::tools::{self, BOT_SERVER, TASK_SERVER};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use yi_proto::{error_codes, AppError};
 
 impl Engine {
     /// A `clientMcp.call` relayed by a host
@@ -24,7 +25,13 @@ impl Engine {
                     .bots()?
                     .into_iter()
                     .find(|b| b.session.as_ref().is_some_and(|s| s.host == host && s.session_id == sid))
-                    .ok_or_else(|| anyhow!("这个会话不是 Bot 会话"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "bots.notBotSession",
+                            "This session is not a Bot session",
+                        )
+                    })?;
                 self.bot_tool(&bot, tool, args).await
             }
             Some(TASK_SERVER) => {
@@ -33,10 +40,25 @@ impl Engine {
                     .tasks(None, 10_000)?
                     .into_iter()
                     .find(|t| t.host == host && t.session_id.as_deref() == Some(sid))
-                    .ok_or_else(|| anyhow!("这个会话不是任务"))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "bots.notTaskSession",
+                            "This session is not a task session",
+                        )
+                    })?;
                 self.task_tool(&t.id, tool, args).await
             }
-            _ => Err(anyhow!("未知的 MCP: {}", params["server"])),
+            _ => {
+                let server = params["server"].as_str().map(str::to_string).unwrap_or_else(|| params["server"].to_string());
+                Err(AppError::coded(
+                    error_codes::METHOD_NOT_FOUND,
+                    "bots.unknownMcp",
+                    format!("Unknown MCP server: {server}"),
+                )
+                .param("server", server)
+                .into())
+            }
         };
         self.changed();
         Ok(match r {
@@ -49,7 +71,13 @@ impl Engine {
     pub(super) fn bot_event(&self, bot_id: &str, id: &str) -> Result<EventRow> {
         let e = self.store.event(id)?;
         if e.bot_id != bot_id {
-            bail!("事件不存在: {id}");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "bots.eventNotFound",
+                format!("Event not found: {id}"),
+            )
+            .param("id", id)
+            .into());
         }
         Ok(e)
     }
@@ -99,7 +127,7 @@ impl Engine {
                 }
                 if c.budget.tasks_per_day > 0 {
                     if self.store.tasks_since(&c.id, local_midnight(0))? >= c.budget.tasks_per_day {
-                        self.attention(&c.id, None, "今天的任务数已到上限", "normal");
+                        self.attention(&c.id, None, "Daily task limit reached", "normal");
                         bail!("Daily task budget used up ({}). Tell the owner if this is urgent.", c.budget.tasks_per_day);
                     }
                 }
@@ -319,7 +347,14 @@ impl Engine {
                         fresh.last_report = Some(json!({"state": next_state, "summary": summary, "by": "bot", "at": now_ms()}));
                         Ok(Some(fresh.clone()))
                     })?
-                    .ok_or_else(|| anyhow!("任务不存在: {}", t0.id))?;
+                    .ok_or_else(|| {
+                        AppError::coded(
+                            error_codes::NOT_FOUND,
+                            "bots.taskNotFound",
+                            format!("Task not found: {}", t0.id),
+                        )
+                        .param("id", t0.id.as_str())
+                    })?;
                 self.store.resolve_attention(None, Some(&t.id), now_ms())?;
                 self.release_task_desktop(&t).await;
                 self.start_queued_for_host(&c.id, &t.host).await;
@@ -598,7 +633,13 @@ impl Engine {
                 let mid = s("id");
                 let existing = self.store.memory(&mid)?;
                 if existing.bot_id != c.id {
-                    bail!("记忆不存在: {mid}");
+                    return Err(AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "bots.memoryNotFound",
+                        format!("Memory not found: {mid}"),
+                    )
+                    .param("id", mid.as_str())
+                    .into());
                 }
                 if trust == TurnTrust::TaskReport {
                     let allowed_ws = !existing.scope.is_empty()
@@ -659,7 +700,13 @@ impl Engine {
     pub(super) fn bot_task(&self, bot_id: &str, id: &str) -> Result<TaskRow> {
         let t = self.store.task(id)?;
         if t.bot_id != bot_id {
-            bail!("任务不存在: {id}");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "bots.taskNotFound",
+                format!("Task not found: {id}"),
+            )
+            .param("id", id)
+            .into());
         }
         Ok(t)
     }
@@ -743,7 +790,7 @@ impl Engine {
                     self.attention(
                         &t.bot_id,
                         Some(&t.id),
-                        &format!("{}（已达自动预审上限，待你验收）：{}", t.title, truncate(&s("summary"), 200)),
+                        &format!("{} (auto pre-review limit reached, ready for your review): {}", t.title, truncate(&s("summary"), 200)),
                         "normal",
                     );
                 }
@@ -801,7 +848,14 @@ impl Engine {
                 if let Some(sent) = already_sent {
                     return Ok(json!(format!("Already acknowledged when the task was created (\"{sent}\"); nothing sent.")));
                 }
-                let t = updated.ok_or_else(|| anyhow!("任务不存在: {task_id}"))?;
+                let t = updated.ok_or_else(|| {
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "bots.taskNotFound",
+                        format!("Task not found: {task_id}"),
+                    )
+                    .param("id", task_id)
+                })?;
                 let bot = self.store.bot(&t.bot_id)?;
                 // The acknowledgement goes back to the source conversation, when there is one that takes replies
                 let event_id = a["event_id"].as_str().map(str::to_string).or(t.event_ids.first().cloned());
@@ -829,9 +883,16 @@ impl Engine {
                 Ok(json!("Handed back to the Bot."))
             }
             "read_event" => {
-                let e = self.store.event(&s("event_id"))?;
+                let id = s("event_id");
+                let e = self.store.event(&id)?;
                 if e.bot_id != t.bot_id {
-                    bail!("事件不存在");
+                    return Err(AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "bots.eventNotFound",
+                        format!("Event not found: {id}"),
+                    )
+                    .param("id", id)
+                    .into());
                 }
                 Ok(serde_json::to_value(e)?)
             }

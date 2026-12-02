@@ -1,6 +1,9 @@
 // Types mirroring crates/proto
 
 /** files: workspace file panel; browser: isolated web browser session with cookie container */
+import type { ErrorDetail } from './rpcError';
+export type { ErrorDetail };
+
 export type ToolKind = 'claude' | 'codex' | 'cursor' | 'kiro' | 'qoder' | 'codebuddy' | 'antigravity' | 'shell' | 'files' | 'browser';
 export type BrowserEngine = 'native' | 'cdp';
 
@@ -219,6 +222,7 @@ export interface PendingBrief {
   requestId: string;
   toolName: string;
   title: string;
+  titleDetail?: ErrorDetail | null;
   /** The concrete command or file path, truncated */
   detail?: string;
   detailKind?: 'command' | 'file' | 'other' | string;
@@ -348,10 +352,13 @@ export interface ImageRef {
 
 export interface QuotaWindow {
   label: string;
+  labelKey?: string | null;
+  labelParams?: Record<string, unknown> | null;
   usedPercent: number | null;
   /** Millisecond timestamp or ISO string */
   resetsAt?: number | string | null;
   detail?: string;
+  detailI18n?: ErrorDetail | null;
 }
 
 export interface Quota {
@@ -365,6 +372,7 @@ export interface Quota {
   account?: { email?: string | null; plan?: string | null };
   windows: QuotaWindow[];
   note?: string | null;
+  noteDetail?: ErrorDetail | null;
   fetchedAt: number | null;
 }
 
@@ -402,6 +410,7 @@ export interface AccountProfileView {
   apiConfig?: ApiKeyConfig | null;
   state: AccountState;
   stateDetail?: string | null;
+  stateI18n?: ErrorDetail | null;
   quota?: Quota | null;
   updatedAt: number;
   /** What the tool really authenticates with (Codex: a custom provider selected in config.toml) */
@@ -427,6 +436,7 @@ export interface ToolNativeStatus {
   envApiKeyMatchedId?: string | null;
   hasLocalOauth?: boolean;
   detail?: string | null;
+  detailI18n?: ErrorDetail | null;
   actual?: ActualAuth | null;
 }
 
@@ -456,6 +466,7 @@ export interface AccountLoginUpdate {
   needsInput: boolean;
   output: string[];
   error?: string | null;
+  errorDetail?: ErrorDetail | null;
   /** When the device code expires (ms since the epoch) */
   expiresAt?: number | null;
 }
@@ -468,6 +479,7 @@ export interface AccountQuotaEntry {
   active: boolean;
   quota?: Quota | null;
   error?: string | null;
+  errorDetail?: ErrorDetail | null;
 }
 
 export interface ToolQuotasGroup {
@@ -477,6 +489,7 @@ export interface ToolQuotasGroup {
   accounts: AccountQuotaEntry[];
   nativeQuota?: Quota | null;
   error?: string | null;
+  errorDetail?: ErrorDetail | null;
 }
 
 export interface ToolsQuotasResponse {
@@ -494,6 +507,7 @@ export interface PermissionOption {
   id: string;
   label: string;
   kind: string;
+  labelKey?: string | null;
 }
 
 /** A question the AI asks the user, sent the same way as approvals: permission_request carries questions */
@@ -501,6 +515,7 @@ export interface QuestionOption {
   id: string;
   label: string;
   description?: string;
+  labelKey?: string | null;
 }
 
 export interface Question {
@@ -553,6 +568,7 @@ export type ConsoleActionEvent = {
   summary: string;
   args?: unknown;
   resultSummary?: string | null;
+  resultDetail?: ErrorDetail | null;
 };
 
 export type EventBody =
@@ -575,17 +591,18 @@ export type EventBody =
       requestId: string;
       toolName: string;
       title: string;
+      titleDetail?: ErrorDetail | null;
       input?: unknown;
       options: PermissionOption[];
       questions?: Question[];
     }
   | { kind: 'permission_resolved'; requestId: string; optionId: string; answers?: QuestionAnswer[] }
   | { kind: 'plan'; entries: PlanEntry[]; sessionScoped?: boolean }
-  | { kind: 'status'; status: SessionStatus; message?: string }
+  | { kind: 'status'; status: SessionStatus; message?: string; detail?: ErrorDetail | null }
   | { kind: 'turn_end'; stopReason?: string | null; model?: string | null }
   | { kind: 'usage'; usage: Usage }
-  | { kind: 'error'; message: string }
-  | { kind: 'system'; text: string }
+  | { kind: 'error'; message: string; detail?: ErrorDetail | null }
+  | { kind: 'system'; text: string; detail?: ErrorDetail | null }
   /** /clear: all events before this one have been deleted on yi-agentd */
   | { kind: 'cleared' }
   /** Continue with another tool: `to` in the original session (the work went to sessionId), else in the new one */
@@ -641,6 +658,7 @@ export interface ToolJob {
   running: boolean;
   ok: boolean | null;
   error: string | null;
+  errorDetail?: ErrorDetail | null;
   from: string | null;
   to: string | null;
   startedAt: number;
@@ -652,6 +670,7 @@ export interface ToolJob {
 export interface ToolLatest {
   latest?: string;
   error?: string;
+  errorDetail?: ErrorDetail | null;
   via?: 'npm' | 'native';
   canUpdate: boolean;
 }
@@ -700,6 +719,7 @@ export interface HostConfig {
 export interface HostStatus {
   status?: 'connecting' | 'connected' | 'disconnected' | 'error';
   error?: string;
+  errorDetail?: ErrorDetail | null;
   code?: string | null;
   hello?: Hello;
   versionMismatch?: boolean;
@@ -752,6 +772,7 @@ export interface HistoryImportResultItem {
   sessionId: string;
   alreadyExisted: boolean;
   error?: string | null;
+  errorDetail?: ErrorDetail | null;
 }
 
 export interface HistoryImportResponse {
@@ -1037,29 +1058,36 @@ export interface BrowserViewStatus {
   downloads?: BrowserDownload[];
 }
 
-export const TOOL_LABEL: Record<ToolKind, string> = new Proxy(
-  {
-    claude: 'Claude Code',
-    codex: 'Codex',
-    cursor: 'Cursor',
-    kiro: 'Kiro',
-    qoder: 'Qoder',
-    codebuddy: 'CodeBuddy',
-    antigravity: 'Antigravity',
-    shell: '终端',
-    files: '文件',
-    browser: 'Web 浏览器',
+type ToolLabelResolver = (tool: ToolKind) => string | undefined;
+let toolLabelResolver: ToolLabelResolver | null = null;
+
+/** Registered by i18n.ts at startup so types.ts stays free of runtime i18next/JSON imports for Node unit tests. */
+export function registerToolLabelResolver(fn: ToolLabelResolver) {
+  toolLabelResolver = fn;
+}
+
+const TOOL_LABEL_BASE: Record<ToolKind, string> = {
+  claude: 'Claude Code',
+  codex: 'Codex',
+  cursor: 'Cursor',
+  kiro: 'Kiro',
+  qoder: 'Qoder',
+  codebuddy: 'CodeBuddy',
+  antigravity: 'Antigravity',
+  shell: 'Terminal',
+  files: 'Files',
+  browser: 'Web Browser',
+};
+
+export const TOOL_LABEL: Record<ToolKind, string> = new Proxy(TOOL_LABEL_BASE, {
+  get(target, prop: string) {
+    if (toolLabelResolver && prop in target) {
+      const resolved = toolLabelResolver(prop as ToolKind);
+      if (resolved) return resolved;
+    }
+    return target[prop as ToolKind];
   },
-  {
-    get(target, prop: string) {
-      const en = typeof document !== 'undefined' && document.documentElement.lang === 'en';
-      if (prop === 'shell' && en) return 'Terminal';
-      if (prop === 'files' && en) return 'Files';
-      if (prop === 'browser' && en) return 'Web Browser';
-      return target[prop as ToolKind];
-    },
-  },
-);
+});
 
 export interface NotifyPrefs {
   enabled: boolean;

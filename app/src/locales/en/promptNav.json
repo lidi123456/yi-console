@@ -38,8 +38,11 @@
   "tickLabel": "#{{index}} {{text}}",
   "indexOfTotal": "{{index}} / {{total}}",
   "indexOfTotalCompact": "{{index}}/{{total}}",
-  "refsBadge": "@{{count}}",
-  "imagesSummary": "[{{count}} image(s)]",
-  "refsSummary": "[{{count}} ref(s)]",
+  "refsBadge_one": "@{{count}}",
+  "refsBadge_other": "@{{count}}",
+  "imagesSummary_one": "[{{count}} image]",
+  "imagesSummary_other": "[{{count}} images]",
+  "refsSummary_one": "[{{count}} ref]",
+  "refsSummary_other": "[{{count}} refs]",
   "emptyPromptFallback": "[Empty prompt]"
 }

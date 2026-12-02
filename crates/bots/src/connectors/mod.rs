@@ -12,10 +12,11 @@ pub mod cron;
 pub mod package;
 pub mod wasm;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
+use yi_proto::{error_codes, AppError};
 
 /// The `yi:connector` interface version this app implements
 pub const API_VERSION: &str = "0.1";
@@ -152,10 +153,20 @@ pub trait ConnectorInstance: Send + Sync {
     fn stop(&self);
     /// `key` is an idempotency key: a retry must not send twice
     fn reply(&self, _thread: &str, _reply_to: Option<&str>, _key: &str, _text: &str) -> Result<SendResult> {
-        bail!("这个连接器不能回复")
+        Err(AppError::coded(
+            error_codes::UNSUPPORTED,
+            "connector.cannotReply",
+            "This connector cannot send replies",
+        )
+        .into())
     }
     fn notify(&self, _text: &str, _key: &str) -> Result<SendResult> {
-        bail!("这个连接器不能发提醒")
+        Err(AppError::coded(
+            error_codes::UNSUPPORTED,
+            "connector.cannotNotify",
+            "This connector cannot send notifications",
+        )
+        .into())
     }
     fn read_context(&self, _thread: &str, _cursor: Option<&str>) -> Result<ContextPage> {
         Ok(ContextPage::default())
@@ -164,7 +175,12 @@ pub trait ConnectorInstance: Send + Sync {
         vec![]
     }
     fn call_tool(&self, _name: &str, _input: &Value) -> Result<String> {
-        bail!("这个连接器没有工具")
+        Err(AppError::coded(
+            error_codes::UNSUPPORTED,
+            "connector.noTools",
+            "This connector does not provide any tools",
+        )
+        .into())
     }
     /// Built-in connectors only: notifications from connected hosts (session-events)
     fn on_host_event(&self, _host: &str, _method: &str, _params: &Value) {}
@@ -202,7 +218,15 @@ pub fn keep_secrets(schema: &Value, config: &mut Value, old: &Value) -> Result<(
                     Some(v) => {
                         obj.insert(k.clone(), v.clone());
                     }
-                    None => bail!("密钥占位符没有原值，请重新填写：{k}"),
+                    None => {
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "connector.secretPlaceholderMissing",
+                            format!("Secret placeholder has no stored value; please re-enter: {k}"),
+                        )
+                        .param("key", k.as_str())
+                        .into());
+                    }
                 }
             }
         }
@@ -213,10 +237,23 @@ pub fn keep_secrets(schema: &Value, config: &mut Value, old: &Value) -> Result<(
 /// Minimal check of a configuration against the manifest schema: required fields and simple types
 /// Check a configuration against the plugin's schema; `required`: also insist on the required settings
 pub fn validate_config(schema: &Value, config: &Value, required: bool) -> Result<()> {
-    let Some(obj) = config.as_object() else { bail!("连接器配置必须是对象") };
+    let Some(obj) = config.as_object() else {
+        return Err(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "connector.configMustBeObject",
+            "Connector configuration must be an object",
+        )
+        .into());
+    };
     for r in schema["required"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).filter(|_| required) {
         if obj.get(r).map_or(true, |v| v.is_null() || v.as_str() == Some("")) {
-            bail!("缺少配置项：{r}");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "connector.configMissingField",
+                format!("Missing required configuration field: {r}"),
+            )
+            .param("key", r)
+            .into());
         }
     }
     if let Some(props) = schema["properties"].as_object() {
@@ -230,11 +267,23 @@ pub fn validate_config(schema: &Value, config: &Value, required: bool) -> Result
                 _ => true,
             };
             if !ok && !v.is_null() {
-                bail!("配置项类型不对：{k}");
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "connector.configInvalidType",
+                    format!("Invalid type for configuration field: {k}"),
+                )
+                .param("key", k.as_str())
+                .into());
             }
             if let Some(values) = p["enum"].as_array() {
                 if !v.is_null() && !values.contains(v) {
-                    bail!("配置项取值不对：{k}");
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "connector.configInvalidValue",
+                        format!("Invalid value for configuration field: {k}"),
+                    )
+                    .param("key", k.as_str())
+                    .into());
                 }
             }
         }

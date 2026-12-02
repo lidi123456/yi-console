@@ -34,9 +34,9 @@ fn the_last_message_of_a_turn_is_its_trailing_text() {
     let next = [ev("assistant_text", "old"), ev("turn_end", ""), ev("turn_end", "")];
     assert_eq!(final_text(&next), "");
     assert_eq!(clip("short"), "short");
-    let long = "字".repeat(REPORT_CHARS + 10);
+    let long = "\u{2605}".repeat(REPORT_CHARS + 10);
     let c = clip(&long);
-    assert!(c.starts_with(&"字".repeat(REPORT_CHARS)));
+    assert!(c.starts_with(&"\u{2605}".repeat(REPORT_CHARS)));
     assert!(c.ends_with(&format!("[{} characters in all; task_status gives the full text]", REPORT_CHARS + 10)));
 }
 
@@ -111,8 +111,9 @@ fn config_changes_merge_and_sensitive_ones_wait() {
 
 #[test]
 fn a_new_bot_is_named_after_its_role_and_its_first_turn_is_the_owners() {
-    assert_eq!(default_name("每天早上汇总昨天的提交记录并发给我"), "每天早上汇总昨天的提交记录并发给…");
-    assert_eq!(default_name("修 bug。\n其余不管"), "修 bug");
+    assert_eq!(default_name("Summarize yesterday's commits every morning"), "Summarize yester…");
+    assert_eq!(default_name("Fix bug\u{3002}\nIgnore the rest"), "Fix bug");
+    assert_eq!(default_name("Fix bug.\nIgnore the rest"), "Fix bug");
     assert_eq!(default_name("Triage issues"), "Triage issues");
     assert_eq!(default_name("\n  "), "Bot");
     let item = |wake, owner| Inbox::note(String::new(), wake, if owner { TurnTrust::Owner } else { TurnTrust::External });
@@ -631,8 +632,10 @@ async fn concurrent_approve_only_executes_once() {
     let (r1, r2) = tokio::join!(engine.decide("ap1", true, None), engine.decide("ap1", true, None));
     let oks = [r1.is_ok(), r2.is_ok()].into_iter().filter(|&x| x).count();
     assert_eq!(oks, 1);
-    let err_msg = r1.err().or(r2.err()).unwrap().to_string();
-    assert!(err_msg.contains("已经处理过"), "{err_msg}");
+    let err = r1.err().or(r2.err()).unwrap();
+    assert_eq!(yi_client::error_code(&err), Some(yi_proto::error_codes::CONFLICT));
+    assert_eq!(yi_client::error_detail(&err).map(|d| d.key), Some("bots.approvalAlreadyHandled".into()));
+    assert!(err.to_string().contains("already been handled"), "{err}");
     assert_eq!(engine.store.approval("ap1").unwrap().state, ApprovalState::Approved);
 
     let _ = std::fs::remove_dir_all(&dir);

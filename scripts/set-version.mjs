@@ -15,13 +15,13 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (process.argv[2] ?? '').trim();
 const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(arg);
 if (!m) {
-  console.error(`版本号格式不对: "${arg}"，应为 v<major>.<minor>.<patch>，例如 v0.2.0`);
+  console.error(`Invalid version format: "${arg}"; expected v<major>.<minor>.<patch>, e.g. v0.2.0`);
   process.exit(1);
 }
 const [major, minor, patch] = m.slice(1).map(Number);
 // Tauri derives Android's versionCode as major*1000000 + minor*1000 + patch, which must keep increasing
 if (minor > 999 || patch > 999 || major > 2000) {
-  console.error('minor / patch 不能超过 999，major 不能超过 2000（Android versionCode 由它们算出）');
+  console.error('minor and patch must not exceed 999, and major must not exceed 2000 (used to derive Android versionCode)');
   process.exit(1);
 }
 const version = `${major}.${minor}.${patch}`;
@@ -31,7 +31,7 @@ function edit(rel, fn) {
   const before = readFileSync(p, 'utf8');
   const after = fn(before);
   if (after === before && !before.includes(version)) {
-    console.error(`没能在 ${rel} 里改到版本号`);
+    console.error(`Failed to update version in ${rel}`);
     process.exit(1);
   }
   writeFileSync(p, after);

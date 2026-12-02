@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { getT, isEn, useLang } from '../i18n';
+import { getT, useLang } from '../i18n';
 import { Compartment, EditorState } from '@codemirror/state';
 import {
   crosshairCursor,
@@ -265,23 +265,22 @@ export const theme = EditorView.theme({
 });
 
 export function searchPhrases() {
-  if (isEn()) return [];
   return EditorState.phrases.of({
-    Find: '查找',
-    Replace: '替换',
-    next: '下一个',
-    previous: '上一个',
-    all: '全部',
-    'match case': '区分大小写',
-    regexp: '正则',
-    'by word': '全词',
-    replace: '替换',
-    'replace all': '全部替换',
-    close: '关闭',
-    'Go to line': '跳转到行',
-    go: '跳转',
-    'current match': '当前匹配',
-    'on line': '行',
+    Find: tx('cmFind'),
+    Replace: tx('cmReplace'),
+    next: tx('cmNext'),
+    previous: tx('cmPrevious'),
+    all: tx('cmAll'),
+    'match case': tx('cmMatchCase'),
+    regexp: tx('cmRegexp'),
+    'by word': tx('cmByWord'),
+    replace: tx('cmReplaceLower'),
+    'replace all': tx('cmReplaceAll'),
+    close: tx('cmClose'),
+    'Go to line': tx('cmGoToLine'),
+    go: tx('cmGo'),
+    'current match': tx('cmCurrentMatch'),
+    'on line': tx('cmOnLine'),
   });
 }
 
@@ -544,7 +543,7 @@ export const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(function
     desc
       ?.load()
       .then((lang) => alive && v.dispatch({ effects: c.lang.reconfigure(lang) }))
-      .catch((e) => console.warn('加载语法高亮失败', filename, e));
+      .catch((e) => console.warn('Failed to load syntax highlighting', filename, e));
     return () => {
       alive = false;
       flush();

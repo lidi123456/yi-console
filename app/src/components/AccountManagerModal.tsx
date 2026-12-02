@@ -678,7 +678,7 @@ export function AccountManagerModal({
             <div className="acc-details">
               {ns.envOverride && <div className="acc-warn small">{tx('envOverrideWarn', { env: ns.envOverride })}</div>}
               {ns.actual && <ActualAuthLines a={ns.actual} oauthUnused={!!ns.hasLocalOauth} />}
-              {ns.detail && <div className="muted small">{trErr(ns.detail)}</div>}
+              {(ns.detail || ns.detailI18n) && <div className="muted small">{trErr(ns.detail ?? '', ns.detailI18n)}</div>}
             </div>
           )}
           {accounts.length > 0 && (isolation === 'hostActive' || accounts.length > 1) && (
@@ -715,11 +715,14 @@ export function AccountManagerModal({
                 const st = stateChip(acc.state);
                 const qEntry = quotasByAcc[acc.id];
                 // The state line already says why (e.g. an expired login); don't repeat it as the quota error
-                const qVal = qEntry?.error
-                  ? qEntry.error === acc.stateDetail
-                    ? undefined
-                    : quotaErrText(qEntry.error)
-                  : qEntry?.quota ?? acc.quota ?? undefined;
+                const qVal =
+                  qEntry?.error || qEntry?.errorDetail
+                    ? qEntry.error === acc.stateDetail
+                      ? undefined
+                      : qEntry.errorDetail
+                        ? trErr(qEntry.error ?? '', qEntry.errorDetail)
+                        : quotaErrText(qEntry.error)
+                    : qEntry?.quota ?? acc.quota ?? undefined;
                 const mismatch = actualMismatch(acc);
                 const isSessionAcc = !!sessionId && sessionAccId === acc.id;
                 const sub = [
@@ -727,7 +730,7 @@ export function AccountManagerModal({
                   acc.identity.workspace,
                   acc.actual?.baseUrl ?? acc.apiConfig?.baseUrl,
                   acc.apiConfig?.defaultModel,
-                  acc.stateDetail ? trErr(acc.stateDetail) : null,
+                  acc.stateDetail || acc.stateI18n ? trErr(acc.stateDetail ?? '', acc.stateI18n) : null,
                 ].filter((v, i, arr): v is string => !!v && arr.indexOf(v) === i);
                 const foot = [
                   acc.inUseSessions > 0 ? tx('inUseCount', { count: acc.inUseSessions }) : null,

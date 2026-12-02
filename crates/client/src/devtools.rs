@@ -44,7 +44,12 @@ impl DevToolsProxy {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         {
-            anyhow::bail!("无效的调试目标 ID");
+            return Err(yi_proto::AppError::coded(
+                yi_proto::error_codes::INVALID_PARAMS,
+                "devtools.invalidTargetId",
+                "Invalid DevTools target ID",
+            )
+            .into());
         }
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let local_port = listener.local_addr()?.port();

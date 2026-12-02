@@ -1,5 +1,5 @@
 // Generated once by `i18next-cli types`, then edited (it is not overwritten): type options for t().
-// resources.d.ts is regenerated from the Chinese files by `npm run i18n:check`.
+// resources.d.ts is regenerated from the English files by `npm run i18n:check`.
 import type Resources from './resources';
 
 declare module 'i18next' {

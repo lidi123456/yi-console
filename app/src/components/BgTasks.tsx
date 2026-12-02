@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
-import { getT, isEn } from '../i18n';
+import { getT } from '../i18n';
 import { errorToast } from '../store';
 import { rpc } from '../transport';
 import type { BackgroundTask, SessionInfo } from '../types';
 import { Icon } from './Icon';
 
 const tx = getT('bgTasks');
+const tUtil = getT('util');
 
 function kindLabel(k: string) {
   switch (k) {
@@ -83,7 +84,7 @@ export function BgTasks({ hostId, info }: { hostId: string; info: SessionInfo })
         <span className="bg-tasks-count">{tx('backgroundTaskS', { length: tasks.length })}</span>
         {!open && (
           <span className="bg-tasks-sum truncate" title={tasks.map((t) => t.description || t.id).join('\n')}>
-            {tasks.map((t) => oneLine(t.description || t.id)).join(isEn() ? ', ' : '、')}
+            {tasks.map((t) => oneLine(t.description || t.id)).join(tUtil('listSep'))}
           </span>
         )}
         {!open && tasks.length === 1 && <span className="bg-tasks-time">{fmtElapsed(now - tasks[0].startedAt)}</span>}

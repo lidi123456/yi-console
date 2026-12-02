@@ -76,8 +76,16 @@
   "autoResumePausedTooltip": "Hit usage limit repeatedly, auto-continue paused",
   "sideChatAutoResumePaused": "auto-continue paused",
   "nativeWebviewEngine": "Native WebView",
-  "tabsCount": "{{count}} tab(s)",
+  "tabsCount_one": "{{count}} tab",
+  "tabsCount_other": "{{count}} tabs",
   "newWebBrowser": "New Web Browser",
   "webBrowserGroup": "Web Browser",
-  "manageContainers": "Manage Containers…"
+  "manageContainers": "Manage Containers…",
+  "shortMinutes": "{{n}}m",
+  "shortHours": "{{n}}h",
+  "shortDays": "{{n}}d",
+  "hostTooltipExpand": "{{name}}\n{{status}}\nClick to expand, right-click for more",
+  "hostTooltipCollapse": "{{name}}\n{{status}}\nClick to collapse, right-click for more",
+  "dirTooltipExpand": "{{cwd}}\nClick to expand, right-click for more",
+  "dirTooltipCollapse": "{{cwd}}\nClick to collapse, right-click for more"
 }

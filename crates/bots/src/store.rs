@@ -1,7 +1,7 @@
 //! Local database of the desktop app's Bots (`<app data>/bots.db`).
 
 use crate::config::{BotConfig, PromptSections, Sop, SopHistory};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
+use yi_proto::{error_codes, AppError};
 
 /// Disposition of an incoming trigger event recorded in `trigger_events`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -59,7 +60,13 @@ impl FromStr for EventDisposition {
             "attached" => Ok(Self::Attached),
             "ignored" => Ok(Self::Ignored),
             "spawned" => Ok(Self::Spawned),
-            _ => bail!("无效的事件状态: {s}"),
+            _ => Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.invalidEventDisposition",
+                format!("Invalid event disposition: {s}"),
+            )
+            .param("state", s)
+            .into()),
         }
     }
 }
@@ -155,7 +162,13 @@ impl FromStr for TaskState {
             "failed" => Ok(Self::Failed),
             "done" => Ok(Self::Done),
             "stopped" => Ok(Self::Stopped),
-            _ => bail!("无效的任务状态: {s}"),
+            _ => Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.invalidTaskState",
+                format!("Invalid task state: {s}"),
+            )
+            .param("state", s)
+            .into()),
         }
     }
 }
@@ -197,7 +210,13 @@ impl FromStr for ApprovalState {
             "approved" => Ok(Self::Approved),
             "rejected" => Ok(Self::Rejected),
             "expired" => Ok(Self::Expired),
-            _ => bail!("无效的审批状态: {s}"),
+            _ => Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.invalidApprovalState",
+                format!("Invalid approval state: {s}"),
+            )
+            .param("state", s)
+            .into()),
         }
     }
 }
@@ -562,7 +581,16 @@ impl Store {
     }
 
     pub fn bot(&self, id: &str) -> Result<BotRow> {
-        self.bots()?.into_iter().find(|b| b.config.id == id).ok_or_else(|| anyhow!("Bot 不存在: {id}"))
+        self.bots()?.into_iter().find(|b| b.config.id == id).ok_or_else(|| {
+            anyhow::Error::from(
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.notFound",
+                    format!("Bot not found: {id}"),
+                )
+                .param("id", id),
+            )
+        })
     }
 
     pub fn save_bot(&self, c: &BotConfig, now: i64) -> Result<()> {
@@ -599,7 +627,13 @@ impl Store {
                 )
                 .optional()?;
             let Some((raw_cfg, notes, session, created_at, updated_at)) = row else {
-                bail!("Bot 不存在: {}", c.id);
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.notFound",
+                    format!("Bot not found: {}", c.id),
+                )
+                .param("id", c.id.as_str())
+                .into());
             };
             let config: BotConfig = serde_json::from_str(&raw_cfg)?;
             Some(BotRow {
@@ -849,7 +883,14 @@ impl Store {
             .unwrap()
             .query_row("SELECT data FROM trigger_events WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?
-            .ok_or_else(|| anyhow!("事件不存在: {id}"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.eventNotFound",
+                    format!("Event not found: {id}"),
+                )
+                .param("id", id)
+            })?;
         Ok(serde_json::from_str(&data)?)
     }
 
@@ -886,7 +927,14 @@ impl Store {
         let data: String = tx
             .query_row("SELECT data FROM tasks WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?
-            .ok_or_else(|| anyhow!("任务不存在: {id}"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.taskNotFound",
+                    format!("Task not found: {id}"),
+                )
+                .param("id", id)
+            })?;
         let mut t: TaskRow = serde_json::from_str(&data)?;
         let out = f(&mut t)?;
         if out.is_some() {
@@ -903,10 +951,23 @@ impl Store {
         let data: String = tx
             .query_row("SELECT data FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
             .optional()?
-            .ok_or_else(|| anyhow!("任务不存在: {task_id}"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.taskNotFound",
+                    format!("Task not found: {task_id}"),
+                )
+                .param("id", task_id)
+            })?;
         let mut t: TaskRow = serde_json::from_str(&data)?;
         if t.bot_id != event.bot_id {
-            bail!("任务不存在");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "bots.taskNotFound",
+                format!("Task not found: {task_id}"),
+            )
+            .param("id", task_id)
+            .into());
         }
         put_event(&tx, event)?;
         if !t.threads.contains(&event.thread) {
@@ -943,7 +1004,14 @@ impl Store {
             .unwrap()
             .query_row("SELECT data FROM tasks WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?
-            .ok_or_else(|| anyhow!("任务不存在: {id}"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.taskNotFound",
+                    format!("Task not found: {id}"),
+                )
+                .param("id", id)
+            })?;
         Ok(serde_json::from_str(&data)?)
     }
 
@@ -1149,7 +1217,13 @@ impl Store {
         let data: String = db
             .query_row("SELECT data FROM routine_runs WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?
-            .ok_or_else(|| anyhow!("找不到这次运行"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.routineRunNotFound",
+                    "Routine run not found",
+                )
+            })?;
         Ok(serde_json::from_str(&data)?)
     }
 
@@ -1186,7 +1260,13 @@ impl Store {
         let data: String = db
             .query_row("SELECT data FROM approvals WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?
-            .ok_or_else(|| anyhow!("找不到这条待批准的操作"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.approvalNotFound",
+                    "Pending approval not found",
+                )
+            })?;
         Ok(serde_json::from_str(&data)?)
     }
 
@@ -1243,7 +1323,16 @@ impl Store {
                 },
             )
             .optional()?
-            .ok_or_else(|| anyhow!("记忆不存在: {id}"))
+            .ok_or_else(|| {
+                anyhow::Error::from(
+                    AppError::coded(
+                        error_codes::NOT_FOUND,
+                        "bots.memoryNotFound",
+                        format!("Memory not found: {id}"),
+                    )
+                    .param("id", id),
+                )
+            })
     }
 
     /// Global memories (`scope == ""`) plus memories matching this task's exact canonical workspace (`"<host>:<cwd>"`),
@@ -1273,7 +1362,12 @@ impl Store {
     pub fn save_memory(&self, bot_id: &str, id: Option<&str>, scope: &str, content: &str, source: &str, now: i64) -> Result<MemoryRow> {
         let content = content.trim();
         if content.is_empty() {
-            bail!("记忆内容不能为空");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.memoryEmpty",
+                "Memory content cannot be empty",
+            )
+            .into());
         }
         let content: String = if content.chars().count() > MEMORY_MAX_CHARS {
             let mut s: String = content.chars().take(MEMORY_MAX_CHARS).collect();
@@ -1290,10 +1384,22 @@ impl Store {
                 .query_row("SELECT bot_id, scope FROM bot_memories WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
                 .optional()?;
             let Some((owner_bot, old_scope)) = existing else {
-                bail!("记忆不存在: {id}");
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.memoryNotFound",
+                    format!("Memory not found: {id}"),
+                )
+                .param("id", id)
+                .into());
             };
             if owner_bot != bot_id {
-                bail!("记忆不存在: {id}");
+                return Err(AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.memoryNotFound",
+                    format!("Memory not found: {id}"),
+                )
+                .param("id", id)
+                .into());
             }
             if old_scope != scope {
                 let scope_count: i64 = db.query_row(
@@ -1302,7 +1408,13 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 if scope_count as usize >= MEMORY_MAX_SCOPE {
-                    bail!("该作用域的记忆已达上限（{MEMORY_MAX_SCOPE} 条），请先调用 memory_list 并用 memory_delete 合并清理旧记忆。");
+                    return Err(AppError::coded(
+                        error_codes::CONFLICT,
+                        "bots.memoryScopeLimitReached",
+                        format!("Memory limit for this scope reached ({MEMORY_MAX_SCOPE}); call memory_list and memory_delete to merge or clean up old memories first"),
+                    )
+                    .param("limit", MEMORY_MAX_SCOPE)
+                    .into());
                 }
             }
             db.execute(
@@ -1338,7 +1450,13 @@ impl Store {
 
         let total: i64 = db.query_row("SELECT COUNT(*) FROM bot_memories WHERE bot_id = ?1", params![bot_id], |r| r.get(0))?;
         if total as usize >= MEMORY_MAX_TOTAL {
-            bail!("记忆库已达上限（{MEMORY_MAX_TOTAL} 条），请先调用 memory_list 并用 memory_delete 合并或清理过时记忆后再保存。");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "bots.memoryTotalLimitReached",
+                format!("Memory store limit reached ({MEMORY_MAX_TOTAL}); call memory_list and memory_delete to merge or clean up outdated memories first"),
+            )
+            .param("limit", MEMORY_MAX_TOTAL)
+            .into());
         }
         let scope_count: i64 = db.query_row(
             "SELECT COUNT(*) FROM bot_memories WHERE bot_id = ?1 AND scope = ?2",
@@ -1346,7 +1464,13 @@ impl Store {
             |r| r.get(0),
         )?;
         if scope_count as usize >= MEMORY_MAX_SCOPE {
-            bail!("该作用域的记忆已达上限（{MEMORY_MAX_SCOPE} 条），请先调用 memory_list 并用 memory_delete 合并或清理过时记忆后再保存。");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "bots.memoryScopeLimitReached",
+                format!("Memory limit for this scope reached ({MEMORY_MAX_SCOPE}); call memory_list and memory_delete to merge or clean up old memories first"),
+            )
+            .param("limit", MEMORY_MAX_SCOPE)
+            .into());
         }
 
         let new_id = format!("mem_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
@@ -1385,7 +1509,13 @@ impl Store {
         let data: String = tx
             .query_row("SELECT data FROM approvals WHERE id = ?1", params![id], |r| r.get(0))
             .optional()?
-            .ok_or_else(|| anyhow!("找不到这条待批准的操作"))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.approvalNotFound",
+                    "Pending approval not found",
+                )
+            })?;
         let mut ap: ApprovalRow = serde_json::from_str(&data)?;
         if ap.state != ApprovalState::Pending {
             return Ok(None);

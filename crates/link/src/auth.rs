@@ -84,10 +84,10 @@ pub struct AuthRequest {
 impl AuthRequest {
     pub fn parse(v: &Value) -> Result<AuthRequest> {
         if v["type"] != "auth" {
-            bail!("第一条消息应为 auth");
+            bail!("first message must be auth");
         }
         let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
-        let sig: [u8; 64] = unb64(&s("sig"))?.try_into().map_err(|_| anyhow!("签名长度错误"))?;
+        let sig: [u8; 64] = unb64(&s("sig"))?.try_into().map_err(|_| anyhow!("invalid signature length"))?;
         Ok(AuthRequest {
             role: s("role"),
             device: s("device"),

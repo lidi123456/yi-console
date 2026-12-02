@@ -1,13 +1,17 @@
-use super::helpers::{attr, brief, now_ms, phase1_handoff_text, task_uses_computer, truncate};
+use super::helpers::{
+    attr, brief, is_already_exists, is_desktop_unavailable, is_not_git_repo, is_worktree_not_found, now_ms, phase1_handoff_text,
+    task_uses_computer, truncate,
+};
 use super::{Engine, ENGINE_ORIGIN};
 use crate::config::BotConfig;
 use crate::prompt;
 use crate::store::{EventRow, TaskRow, TaskState};
 use crate::tools;
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::Mutex;
+use yi_proto::{error_codes, AppError};
 
 fn worktree_add_payload(t: &TaskRow) -> Value {
     let mut payload = json!({
@@ -68,9 +72,9 @@ impl Engine {
                 .or_else(|| t.last_report.as_ref().and_then(|r| r["summary"].as_str()).map(str::to_string))
                 .unwrap_or_default();
             let text = if summary.is_empty() {
-                format!("{}: 已完成预审，待你验收", t.title)
+                format!("{}: pre-review complete, ready for your review", t.title)
             } else {
-                format!("{}（待验收）：{}", t.title, truncate(&summary, 240))
+                format!("{} (ready for review): {}", t.title, truncate(&summary, 240))
             };
             self.attention(&t.bot_id, Some(&t.id), &text, "normal");
         }
@@ -94,25 +98,55 @@ impl Engine {
         if !configured && (t.spec["adHoc"].as_bool() != Some(true) || trust < super::TurnTrust::Review) {
             bail!("Cannot upgrade to worktree outside configured workspaces.");
         }
-        let old_sid = t.session_id.clone().ok_or_else(|| anyhow!("任务会话不存在"))?;
+        let old_sid = t.session_id.clone().ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "bots.taskSessionNotFound",
+                "Task session not found",
+            )
+        })?;
         let old_cwd = t.cwd.clone();
         let want_cu = task_uses_computer(t);
         if want_cu {
             if let Some(other) = self.desktop_holder(&t.host, Some(&t.id))? {
-                bail!("主机上另一个桌面任务「{}」正在运行，请稍后再试", other.title);
+                return Err(AppError::coded(
+                    error_codes::BUSY,
+                    "bots.desktopTaskBusy",
+                    format!("Another desktop task \"{}\" is already running on this host; try again later", other.title),
+                )
+                .param("title", other.title.as_str())
+                .into());
             }
             let cu = self.rpc(&t.host, "computerUse.status", json!({})).await?;
             if cu["supported"] == false || cu["status"] == "driverMissing" || cu["status"] == "desktopUnavailable" {
-                bail!("桌面当前不可用，无法升级桌面任务");
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "bots.desktopUnavailableUpgrade",
+                    "Desktop is currently unavailable; cannot upgrade this desktop task",
+                )
+                .into());
             }
         }
 
         // 1. Create the worktree first; if this fails (e.g. non-git dir), the phase-1 session stays untouched
-        let w = self
-            .rpc(&t.host, "git.worktreeAdd", worktree_add_payload(t))
-            .await
-            .map_err(|e| anyhow!("无法创建 worktree（旧会话保持不变）：{e:#}"))?;
-        let wt_path = w["path"].as_str().ok_or_else(|| anyhow!("worktree 路径缺失"))?.to_string();
+        let w = self.rpc(&t.host, "git.worktreeAdd", worktree_add_payload(t)).await.map_err(|e| {
+            AppError::coded(
+                error_codes::INTERNAL,
+                "bots.worktreeCreateFailed",
+                format!("Failed to create worktree (previous session unchanged): {e:#}"),
+            )
+            .param_cause("cause", yi_client::error_detail(&e), format!("{e:#}"))
+        })?;
+        let wt_path = w["path"]
+            .as_str()
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INTERNAL,
+                    "bots.worktreePathMissing",
+                    "Worktree path missing from host response",
+                )
+            })?
+            .to_string();
         let branch = w["branch"].as_str().map(str::to_string);
 
         // 2. Build phase-2 system prompt (worktree rules + matched SOP + repo memories)
@@ -160,10 +194,25 @@ impl Engine {
             Err(e) => {
                 // Roll back the freshly created worktree on session creation failure
                 let _ = self.rpc(&t.host, "git.worktreeRemove", json!({"path": wt_path, "force": true})).await;
-                return Err(anyhow!("创建 worktree 阶段会话失败（已回滚）：{e:#}"));
+                return Err(AppError::coded(
+                    error_codes::INTERNAL,
+                    "bots.worktreeSessionCreateFailed",
+                    format!("Failed to create worktree phase session (rolled back): {e:#}"),
+                )
+                .param_cause("cause", yi_client::error_detail(&e), format!("{e:#}"))
+                .into());
             }
         };
-        let new_sid = info["id"].as_str().ok_or_else(|| anyhow!("创建 worktree 阶段会话失败"))?.to_string();
+        let new_sid = info["id"]
+            .as_str()
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INTERNAL,
+                    "bots.worktreeSessionMissingId",
+                    "Failed to create worktree phase session",
+                )
+            })?
+            .to_string();
         let final_cwd = info["cwd"].as_str().map(str::to_string).unwrap_or(wt_path);
 
         // 4. Preserve full phase-1 findings & decision for phase-2 handoff
@@ -184,7 +233,13 @@ impl Engine {
         {
             let _ = self.rpc(&t.host, "session.delete", json!({"sessionId": new_sid})).await;
             let _ = self.rpc(&t.host, "git.worktreeRemove", json!({"path": final_cwd, "force": true})).await;
-            return Err(anyhow!("发送 worktree 阶段指令失败（已回滚）：{e:#}"));
+            return Err(AppError::coded(
+                error_codes::INTERNAL,
+                "bots.worktreePromptSendFailed",
+                format!("Failed to send worktree phase instructions (rolled back): {e:#}"),
+            )
+            .param_cause("cause", yi_client::error_detail(&e), format!("{e:#}"))
+            .into());
         }
 
         // 5. Commit the atomic switch on the same TaskRow BEFORE touching the old session
@@ -219,7 +274,14 @@ impl Engine {
                 fresh.seen_seq = 0;
                 Ok(Some(fresh.clone()))
             })?
-            .ok_or_else(|| anyhow!("任务不存在: {}", t.id))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.taskNotFound",
+                    format!("Task not found: {}", t.id),
+                )
+                .param("id", t.id.as_str())
+            })?;
         *t = fresh;
         self.synced_task_mcp.lock().unwrap().insert((t.id.clone(), new_sid.clone()), mcp_digest);
         self.store.resolve_attention(None, Some(&t.id), now_ms())?;
@@ -267,26 +329,63 @@ impl Engine {
             return Ok(());
         }
         if let Some(other) = self.desktop_holder(&t.host, Some(&t.id))? {
-            bail!("主机上另一个桌面任务「{}」正在运行，请稍后再试", other.title);
+            return Err(AppError::coded(
+                error_codes::BUSY,
+                "bots.desktopTaskBusy",
+                format!("Another desktop task \"{}\" is already running on this host; try again later", other.title),
+            )
+            .param("title", other.title.as_str())
+            .into());
         }
-        let sid = t.session_id.as_deref().ok_or_else(|| anyhow!("任务会话不存在"))?;
+        let sid = t.session_id.as_deref().ok_or_else(|| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "bots.taskSessionNotFound",
+                "Task session not found",
+            )
+        })?;
         let cu = self.rpc(&t.host, "computerUse.status", json!({"sessionId": sid})).await?;
         if cu["supported"] == false {
-            bail!("操作电脑仅支持 Windows x64 和 macOS");
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "bots.computerUseUnsupported",
+                "Computer use is only supported on Windows x64 and macOS",
+            )
+            .into());
         }
         if cu["status"] == "driverMissing" {
-            bail!("远端电脑缺少桌面驱动");
+            return Err(AppError::coded(
+                error_codes::UNSUPPORTED,
+                "bots.desktopDriverMissing",
+                "Desktop driver is missing on the remote computer",
+            )
+            .into());
         }
         if cu["status"] == "desktopUnavailable" {
-            bail!("桌面不可用，请先在远端电脑上登录并解锁桌面");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "bots.desktopUnavailable",
+                "Desktop is unavailable; sign in and unlock the remote computer first",
+            )
+            .into());
         }
         if cu["enabled"] != true {
             let enabled = self.rpc(&t.host, "session.computerUse", json!({"sessionId": sid, "action": "enable"})).await?;
             if enabled["status"] == "permissionsRequired" {
-                bail!("请先在远端 Mac 的系统设置中为 Cua Driver 开启辅助功能和屏幕录制权限");
+                return Err(AppError::coded(
+                    error_codes::FORBIDDEN,
+                    "bots.macDesktopPermissionsRequired",
+                    "Enable Accessibility and Screen Recording permissions for Cua Driver in System Settings on the remote Mac",
+                )
+                .into());
             }
         } else if cu["status"] == "permissionsRequired" {
-            bail!("请先在远端 Mac 的系统设置中为 Cua Driver 开启辅助功能和屏幕录制权限");
+            return Err(AppError::coded(
+                error_codes::FORBIDDEN,
+                "bots.macDesktopPermissionsRequired",
+                "Enable Accessibility and Screen Recording permissions for Cua Driver in System Settings on the remote Mac",
+            )
+            .into());
         }
         Ok(())
     }
@@ -334,7 +433,13 @@ impl Engine {
 
     /// Send a message to a working, blocked or ready task, enabling desktop access (and sending a held initial brief) first when needed.
     pub(super) async fn send_to_task(&self, t: &mut TaskRow, text: String) -> Result<()> {
-        let sid = t.session_id.clone().filter(|_| t.state.accepts_messages()).ok_or_else(|| anyhow!("任务已结束"))?;
+        let sid = t.session_id.clone().filter(|_| t.state.accepts_messages()).ok_or_else(|| {
+            AppError::coded(
+                error_codes::CONFLICT,
+                "bots.taskEnded",
+                "Task has already ended",
+            )
+        })?;
         self.check_task_desktop_ready(t).await?;
         let pending_brief = t.spec["pendingBrief"].as_bool().unwrap_or(false);
         self.reopen(t)?;
@@ -442,7 +547,13 @@ impl Engine {
                     }
                     Ok(None)
                 });
-                Err(anyhow!("Could not start the task: {e:#}"))
+                Err(AppError::coded(
+                    error_codes::INTERNAL,
+                    "bots.taskStartFailed",
+                    format!("Could not start the task: {e:#}"),
+                )
+                .param_cause("cause", yi_client::error_detail(&e), format!("{e:#}"))
+                .into())
             }
         }
     }
@@ -474,7 +585,7 @@ impl Engine {
             let dir = super::helpers::scratch_dir(&t.bot_id, &t.id);
             match self.rpc(&t.host, "fs.mkdir", json!({"path": &dir})).await {
                 Ok(r) => r["path"].as_str().map(str::to_string).unwrap_or(dir),
-                Err(e) if format!("{e:#}").contains("已经存在") => dir,
+                Err(e) if is_already_exists(&e) => dir,
                 Err(e) => return Err(e),
             }
         } else {
@@ -488,7 +599,7 @@ impl Engine {
                     created_worktree = Some(cwd.clone());
                     t.worktree = Some(w);
                 }
-                Err(e) if format!("{e:#}").contains("不是 git 仓库") => {
+                Err(e) if is_not_git_repo(&e) => {
                     mode = "repo".into();
                     t.spec["mode"] = json!("repo");
                 }
@@ -531,13 +642,23 @@ impl Engine {
                 if let Some(wp) = created_worktree.as_deref() {
                     let _ = self.rpc(&t.host, "git.worktreeRemove", json!({"path": wp, "force": false})).await;
                 }
-                bail!("Host {} does not support computer use (Windows x64 and macOS only)", t.host);
+                return Err(AppError::coded(
+                    error_codes::UNSUPPORTED,
+                    "bots.computerUseUnsupported",
+                    "Computer use is only supported on Windows x64 and macOS",
+                )
+                .into());
             }
             if cu["status"] == "driverMissing" {
                 if let Some(wp) = created_worktree.as_deref() {
                     let _ = self.rpc(&t.host, "git.worktreeRemove", json!({"path": wp, "force": false})).await;
                 }
-                bail!("Desktop driver is missing on host {}", t.host);
+                return Err(AppError::coded(
+                    error_codes::UNSUPPORTED,
+                    "bots.desktopDriverMissing",
+                    "Desktop driver is missing on the remote computer",
+                )
+                .into());
             }
             if cu["status"] == "desktopUnavailable" {
                 return self.park_desktop_unavailable(c, t, cwd).await;
@@ -570,7 +691,7 @@ impl Engine {
             .await;
         let info = match create {
             Ok(info) => info,
-            Err(e) if want_cu && format!("{e:#}").contains("桌面不可用") => return self.park_desktop_unavailable(c, t, cwd).await,
+            Err(e) if want_cu && is_desktop_unavailable(&e) => return self.park_desktop_unavailable(c, t, cwd).await,
             Err(e) => {
                 if let Some(wp) = created_worktree.as_deref() {
                     let _ = self.rpc(&t.host, "git.worktreeRemove", json!({"path": wp, "force": false})).await;
@@ -681,11 +802,23 @@ impl Engine {
                 fresh.last_report = Some(json!({"state": "blocked", "summary": summary, "question": question, "at": now_ms()}));
                 Ok(Some(fresh.clone()))
             })?
-            .ok_or_else(|| anyhow!("任务不存在: {}", t.id))?;
+            .ok_or_else(|| {
+                AppError::coded(
+                    error_codes::NOT_FOUND,
+                    "bots.taskNotFound",
+                    format!("Task not found: {}", t.id),
+                )
+                .param("id", t.id.as_str())
+            })?;
         if let Some(sid_str) = sid_for_mcp {
             self.synced_task_mcp.lock().unwrap().insert((t.id.clone(), sid_str), mcp_digest);
         }
-        self.attention(&fresh.bot_id, Some(&fresh.id), &format!("{}: 远端电脑当前锁屏或桌面不可用，请解锁后点继续", fresh.title), "normal");
+        self.attention(
+            &fresh.bot_id,
+            Some(&fresh.id),
+            &format!("{}: remote desktop is locked or unavailable; unlock it and click Continue", fresh.title),
+            "normal",
+        );
         self.push(
             &fresh.bot_id,
             format!("<report task=\"{}\" title=\"{}\" state=\"blocked\">\n{summary}\nQuestion: {question}\n</report>", fresh.id, attr(&fresh.title)),
@@ -714,7 +847,13 @@ impl Engine {
     pub async fn stop_task(&self, id: &str, bot_id: Option<&str>) -> Result<()> {
         let t = self.store.task(id)?;
         if bot_id.is_some_and(|b| b != t.bot_id) {
-            bail!("任务不存在");
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "bots.taskNotFound",
+                format!("Task not found: {id}"),
+            )
+            .param("id", id)
+            .into());
         }
         if t.state.is_in_flight() {
             if let Some(sid) = &t.session_id {
@@ -800,7 +939,7 @@ impl Engine {
             let gone = match &r {
                 Ok(_) => true,
                 // Removed by hand already
-                Err(e) if e.to_string().contains("worktree 不存在") => true,
+                Err(e) if is_worktree_not_found(e) => true,
                 Err(e) => {
                     mark(fresh, "error", json!(e.to_string()));
                     false

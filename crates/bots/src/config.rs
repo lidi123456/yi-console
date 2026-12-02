@@ -1,7 +1,8 @@
 //! Bot configuration (stored as JSON in `bots.config`), with defaults and validation.
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use yi_proto::{error_codes, AppError};
 
 /// Tools a Bot or task may use: the AI tools with MCP support, chat mode only
 pub const AI_TOOLS: [&str; 7] = ["claude", "codex", "cursor", "kiro", "qoder", "codebuddy", "antigravity"];
@@ -293,7 +294,7 @@ pub struct Sop {
     /// Monotonic version bumped whenever content changes (backward compatible: defaults to 1).
     #[serde(default = "one")]
     pub version: u32,
-    /// Short display name (1..=40 chars), e.g. "修线上 Bug" / "PR review"
+    /// Short display name (1..=40 chars), e.g. "Production bugfix" / "PR review"
     pub name: String,
     /// When this SOP applies (event pattern, request kind, or routine)
     pub when: String,
@@ -372,13 +373,28 @@ impl ActiveHours {
 
     pub fn check(&self) -> Result<()> {
         let (Some(s), Some(e)) = (Self::minutes(&self.start), Self::minutes(&self.end)) else {
-            bail!("活跃时段的时间格式应为 HH:MM");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.activeHoursFormat",
+                "Active hours must use the HH:MM format",
+            )
+            .into());
         };
         if s == e {
-            bail!("活跃时段的开始和结束不能相同");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.activeHoursSame",
+                "Active hours start and end times cannot be the same",
+            )
+            .into());
         }
         if self.days.iter().any(|d| !(1..=7).contains(d)) {
-            bail!("活跃时段的星期应为 1-7（1 是周一）");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.activeHoursDays",
+                "Active hours weekdays must be 1-7 (1 is Monday)",
+            )
+            .into());
         }
         Ok(())
     }
@@ -526,60 +542,149 @@ impl BotConfig {
 
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() || self.name.chars().count() > 40 {
-            bail!("Bot 名称不能为空，最多 40 个字");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.nameInvalid",
+                "Bot name is required and must be at most 40 characters",
+            )
+            .into());
         }
         if !AI_TOOLS.contains(&self.bot.tool.as_str()) {
-            bail!("Bot 只能使用支持 MCP 的 AI 工具: {}", self.bot.tool);
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.toolUnsupported",
+                format!("Bots can only use AI tools that support MCP: {}", self.bot.tool),
+            )
+            .param("tool", self.bot.tool.as_str())
+            .into());
         }
         if !AI_TOOLS.contains(&self.task.tool.as_str()) {
-            bail!("任务只能使用支持 MCP 的 AI 工具: {}", self.task.tool);
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.taskToolUnsupported",
+                format!("Tasks can only use AI tools that support MCP: {}", self.task.tool),
+            )
+            .param("tool", self.task.tool.as_str())
+            .into());
         }
         if let Some(t) = self.task.tools.iter().find(|t| !AI_TOOLS.contains(&t.as_str())) {
-            bail!("任务只能使用支持 MCP 的 AI 工具: {t}");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.taskToolUnsupported",
+                format!("Tasks can only use AI tools that support MCP: {t}"),
+            )
+            .param("tool", t.as_str())
+            .into());
         }
         if self.bot.host.is_empty() {
-            bail!("请选择 Bot 所在的主机");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bots.hostRequired",
+                "Select the host for this Bot",
+            )
+            .into());
         }
         for w in &self.workspaces {
             if w.host.is_empty() || w.cwd.is_empty() {
-                bail!("工作区需要主机和目录");
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "bots.workspaceIncomplete",
+                    "Each workspace requires both a host and a directory",
+                )
+                .into());
             }
         }
         for s in &self.sops {
             if s.name.is_empty() || s.name.chars().count() > 40 {
-                bail!("SOP 名称不能为空，最多 40 个字");
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "bots.sopNameInvalid",
+                    "SOP name is required and must be at most 40 characters",
+                )
+                .into());
             }
             if s.when.is_empty() || s.how.is_empty() {
-                bail!("SOP「{}」需要填写适用场景（when）和执行方式（how）", s.name);
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "bots.sopFieldsRequired",
+                    format!("SOP \"{}\" requires both \"when\" and \"how\" fields", s.name),
+                )
+                .param("name", s.name.as_str())
+                .into());
             }
             if s.references.len() > 12 {
-                bail!("SOP「{}」的参考页最多 12 个", s.name);
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "bots.sopTooManyRefs",
+                    format!("SOP \"{}\" can have at most 12 reference pages", s.name),
+                )
+                .param("name", s.name.as_str())
+                .into());
             }
             for r in &s.references {
                 if r.slug.is_empty()
                     || r.slug.len() > 48
                     || !r.slug.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
                 {
-                    bail!("SOP「{}」的参考页标识无效：{}", s.name, r.slug);
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "bots.sopRefSlugInvalid",
+                        format!("SOP \"{}\" has an invalid reference slug: {}", s.name, r.slug),
+                    )
+                    .param("name", s.name.as_str())
+                    .param("slug", r.slug.as_str())
+                    .into());
                 }
                 if r.title.chars().count() > 60 {
-                    bail!("SOP「{}」参考页标题最多 60 个字", s.name);
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "bots.sopRefTitleTooLong",
+                        format!("Reference page titles in SOP \"{}\" must be at most 60 characters", s.name),
+                    )
+                    .param("name", s.name.as_str())
+                    .into());
                 }
                 if r.content.trim().is_empty() || r.content.chars().count() > 8000 {
-                    bail!("SOP「{}」参考页「{}」内容不能为空且最多 8000 字", s.name, r.slug);
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "bots.sopRefContentInvalid",
+                        format!("Reference page \"{}\" in SOP \"{}\" must be non-empty and at most 8000 characters", r.slug, s.name),
+                    )
+                    .param("name", s.name.as_str())
+                    .param("slug", r.slug.as_str())
+                    .into());
                 }
             }
         }
         for r in &self.routines {
             if r.name.is_empty() || r.prompt.trim().is_empty() {
-                bail!("例行任务需要名称和要做的事");
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "bots.routineIncomplete",
+                    "Each routine requires a name and an instruction",
+                )
+                .into());
             }
             if let Err(e) = crate::connectors::cron::Cron::parse(&r.schedule) {
-                bail!("例行任务「{}」的时间表无效: {e}", r.name);
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "bots.routineScheduleInvalid",
+                    format!("Routine \"{}\" has an invalid schedule: {e:#}", r.name),
+                )
+                .param("name", r.name.as_str())
+                .param_cause("cause", yi_client::error_detail(&e), format!("{e:#}"))
+                .into());
             }
             if let Some(sid) = r.sop_id.as_deref() {
                 if !self.sops.iter().any(|s| s.id == sid) {
-                    bail!("例行任务「{}」关联的 SOP 不存在: {sid}", r.name);
+                    return Err(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "bots.routineSopNotFound",
+                        format!("Routine \"{}\" references a missing SOP: {sid}", r.name),
+                    )
+                    .param("name", r.name.as_str())
+                    .param("sopId", sid)
+                    .into());
                 }
             }
         }

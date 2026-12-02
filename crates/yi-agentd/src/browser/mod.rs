@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Mutex as AsyncMutex};
 use yi_browser::{Browser, CastConfig, Hooks, LaunchOptions, RawCookie};
-use yi_proto::{BrowserCookie, BrowserDownload, BrowserSettings, DaemonSettings, EventBody, ImageRef, ToolKind};
+use yi_proto::{error_codes, AppError, BrowserCookie, BrowserDownload, BrowserSettings, DaemonSettings, EventBody, ImageRef, ToolKind};
 
 pub const SERVER: &str = "yi_browser";
 pub const GUIDE_TOOL: &str = "browser_guide";
@@ -44,8 +44,32 @@ fn runtime_ctx(hub: &crate::hub::Hub, sid: &str) -> crate::guides::BrowserRuntim
 const IDLE: Duration = Duration::from_secs(3600);
 /// One tool call, including a page load and the longest wait
 const CALL_TIMEOUT: Duration = Duration::from_secs(150);
-const MISSING: &str = "没有找到 Chrome、Edge 或 Chromium。请在这台主机上安装 Chrome，或在主机设置里指定浏览器路径";
-const PROFILE_BUSY: &str = "保留登录状态的浏览器资料正被另一个会话使用。先在那个会话里关闭 AI 浏览器，或在主机设置里关掉“保留登录状态”";
+fn err_browser_missing() -> AppError {
+    AppError::coded(
+        error_codes::NOT_FOUND,
+        "browser.notFound",
+        "No Chrome, Edge, or Chromium found on this host; install Chrome or set the browser path in host settings",
+    )
+}
+
+fn err_profile_busy() -> AppError {
+    AppError::busy(
+        "browser.profileBusy",
+        "The persistent browser profile is already in use by another session; turn off the AI browser in that session or disable 'Keep logins' in host settings",
+    )
+}
+
+fn err_invalid_sid() -> AppError {
+    AppError::coded(error_codes::INVALID_PARAMS, "session.invalidId", "Invalid session ID")
+}
+
+fn err_invalid_profile_id() -> AppError {
+    AppError::coded(
+        error_codes::INVALID_PARAMS,
+        "browser.invalidProfileId",
+        "Invalid browser container ID",
+    )
+}
 /// Waiting this long for a viewer's ack, then the next frame goes anyway (a lost ack must not freeze the view)
 const ACK_TIMEOUT: Duration = Duration::from_secs(2);
 const IMAGE_PREFIX: &str = "browser-";
@@ -144,7 +168,7 @@ struct Grant {
     ticket: String,
     paused: bool,
     proxy: Option<(u32, Option<u32>)>,
-    /// Boundary nonce, random per grant (agent-browser: per process)
+    /// Boundary nonce, random per grant
     nonce: String,
     slot: Arc<Slot>,
     /// True when this grant is an AI Copilot side chat borrowing a parent Browser session's live Slot
@@ -261,7 +285,7 @@ fn copy_dir_filtered(src: &std::path::Path, dst: &std::path::Path) -> Result<()>
 
 pub fn clone_container_dir(src_id: &str, dst_id: &str) -> Result<()> {
     if !is_safe_profile_id(src_id) || !is_safe_profile_id(dst_id) {
-        bail!("容器 ID 无效");
+        return Err(err_invalid_profile_id().into());
     }
     let src = container_dir(src_id);
     if !src.exists() {
@@ -467,10 +491,10 @@ impl Browsers {
     /// Turn the browser on for a session: a fresh ticket and an empty profile. The browser itself starts on first use
     pub fn configure(&self, sid: &str, settings: &DaemonSettings) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
-            bail!("会话 ID 无效");
+            return Err(err_invalid_sid().into());
         }
         if find(settings).is_none() {
-            bail!(MISSING);
+            return Err(err_browser_missing().into());
         }
         let path = ticket_path(sid);
         let ticket = uuid::Uuid::new_v4().to_string();
@@ -480,7 +504,7 @@ impl Browsers {
         let persistent = settings.browser.persistent_profile && clean_domains(&settings.browser.allowed_domains).is_empty();
         let mut grants = self.grants.lock().unwrap();
         if persistent && grants.iter().any(|(k, g)| k != sid && g.slot.persistent && g.slot.profile_id.is_none()) {
-            bail!(PROFILE_BUSY);
+            return Err(err_profile_busy().into());
         }
         let slot = Arc::new(Slot::with_meta(
             if persistent { persistent_dir() } else { profile_dir(sid) },
@@ -507,17 +531,21 @@ impl Browsers {
     /// Configure a persistent container-backed slot owned by a `ToolKind::Browser` session (idempotent for same profile).
     pub fn configure_container(&self, sid: &str, profile_id: &str, settings: &DaemonSettings) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(sid) {
-            bail!("会话 ID 无效");
+            return Err(err_invalid_sid().into());
         }
         if !is_safe_profile_id(profile_id) {
-            bail!("容器 ID 无效");
+            return Err(err_invalid_profile_id().into());
         }
         if find(settings).is_none() {
-            bail!(MISSING);
+            return Err(err_browser_missing().into());
         }
         let mut grants = self.grants.lock().unwrap();
         if grants.iter().any(|(k, g)| k != sid && !g.shared && g.slot.profile_id.as_deref() == Some(profile_id)) {
-            bail!("该容器正在另一个 Chrome (CDP) 浏览器会话中使用，请先关闭或切换那个会话");
+            return Err(AppError::busy(
+                "browser.containerInUse",
+                "This container is already in use by another Chrome (CDP) browser session; close or switch that session first",
+            )
+            .into());
         }
         if let Some(cur) = grants.get(sid) {
             if !cur.shared && cur.slot.profile_id.as_deref() == Some(profile_id) && !cur.slot.closed.load(Ordering::SeqCst) {
@@ -555,10 +583,10 @@ impl Browsers {
     /// Idempotent when `side_sid` is already bound to the same live owner slot (preserves ticket & pause state).
     pub fn configure_shared(&self, side_sid: &str, parent_sid: &str, settings: &DaemonSettings) -> Result<()> {
         if !crate::hub::is_safe_ticket_sid(side_sid) {
-            bail!("会话 ID 无效");
+            return Err(err_invalid_sid().into());
         }
         if find(settings).is_none() {
-            bail!(MISSING);
+            return Err(err_browser_missing().into());
         }
         let path = ticket_path(side_sid);
         let parent_slot = {
@@ -567,7 +595,12 @@ impl Browsers {
                 .get(parent_sid)
                 .filter(|g| !g.slot.closed.load(Ordering::SeqCst))
                 .map(|g| g.slot.clone())
-                .ok_or_else(|| anyhow!("浏览器容器尚未启动"))?;
+                .ok_or_else(|| {
+                    AppError::i18n(
+                        "browser.containerNotStarted",
+                        "Browser container has not started yet",
+                    )
+                })?;
             if let Some(cur) = grants.get(side_sid) {
                 if cur.shared && Arc::ptr_eq(&cur.slot, &ps) && path.is_file() {
                     return Ok(());
@@ -709,7 +742,12 @@ impl Browsers {
             "pause" | "resume" => {
                 let paused = action == "pause";
                 let slot = {
-                    let g = grants.get_mut(sid).ok_or_else(|| anyhow!("当前会话未开启浏览器"))?;
+                    let g = grants.get_mut(sid).ok_or_else(|| {
+                        AppError::i18n(
+                            "browser.notEnabled",
+                            "AI browser is not enabled for this session",
+                        )
+                    })?;
                     g.paused = paused;
                     (g.shared, g.slot.clone())
                 };
@@ -728,7 +766,14 @@ impl Browsers {
                 }
                 slot.1.tick();
             }
-            _ => bail!("未知的浏览器控制命令"),
+            _ => {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "browser.unknownAction",
+                    "Unknown browser control action",
+                )
+                .into());
+            }
         }
         Ok(())
     }
@@ -762,25 +807,54 @@ impl Browsers {
 
     fn check(&self, sid: &str, ticket: &str, active: bool) -> Result<(Arc<Slot>, String, bool)> {
         let grants = self.grants.lock().unwrap();
-        let g = grants.get(sid).ok_or_else(|| anyhow!("浏览器已关闭，请由用户重新开启"))?;
+        let g = grants.get(sid).ok_or_else(|| {
+            AppError::forbidden(
+                "browser.disabled",
+                "AI browser is turned off; ask the user to enable it again",
+            )
+        })?;
         if g.ticket != ticket {
-            bail!("浏览器连接已失效，请重连会话");
+            return Err(AppError::unauthorized(
+                "browser.ticketInvalid",
+                "Browser connection is no longer valid; reconnect the session",
+            )
+            .into());
         }
         if active && g.paused {
-            bail!("浏览器操作已暂停，用户发下一条消息后恢复");
+            return Err(AppError::forbidden(
+                "browser.paused",
+                "Browser actions are paused and will resume on the user's next message",
+            )
+            .into());
         }
         Ok((g.slot.clone(), g.nonce.clone(), g.shared))
     }
 
     pub async fn proxy_call(&self, hub: &crate::hub::Hub, sid: &str, ticket: &str, packet: Value, pid: Option<u32>) -> Result<Value> {
         self.check(sid, ticket, false)?;
-        let pid = pid.ok_or_else(|| anyhow!("无法确认浏览器代理进程"))?;
+        let pid = pid.ok_or_else(|| {
+            AppError::unauthorized(
+                "browser.proxyPidUnknown",
+                "Unable to verify browser proxy process",
+            )
+        })?;
         {
             let mut grants = self.grants.lock().unwrap();
-            let g = grants.get_mut(sid).ok_or_else(|| anyhow!("浏览器已关闭，请由用户重新开启"))?;
+            let g = grants.get_mut(sid).ok_or_else(|| {
+                AppError::forbidden(
+                    "browser.disabled",
+                    "AI browser is turned off; ask the user to enable it again",
+                )
+            })?;
             let parent = process::parent(pid);
             match proxy_access(g.proxy, pid, parent, process::alive) {
-                ProxyAccess::Deny => bail!("yi_browser 只接受 AI 工具自己启动的代理，请直接调用 yi_browser 工具"),
+                ProxyAccess::Deny => {
+                    return Err(AppError::forbidden(
+                        "browser.proxyDenied",
+                        "yi_browser only accepts the proxy started by the AI tool itself; call yi_browser tools directly",
+                    )
+                    .into());
+                }
                 ProxyAccess::Bind => g.proxy = Some((pid, parent)),
                 ProxyAccess::Allow => {}
             }
@@ -812,7 +886,7 @@ impl Browsers {
                 } else if let Some(rest) = uri.strip_prefix("yi://browser/guide/") {
                     rest
                 } else {
-                    bail!("未知的浏览器资源：{uri}");
+                    bail!("Unknown browser resource: {uri}");
                 };
                 let ctx = runtime_ctx(hub, sid);
                 let (_canonical, text) = crate::guides::render_browser_guide(Some(topic), Some(&ctx))?;
@@ -827,7 +901,7 @@ impl Browsers {
             "resources/templates/list" => Ok(json!({"resourceTemplates": []})),
             "prompts/list" => Ok(json!({"prompts": []})),
             "tools/call" => self.tool_call(hub, sid, ticket, params).await,
-            m => bail!("不支持的 yi_browser MCP 请求：{m}"),
+            m => bail!("Unsupported yi_browser MCP request: {m}"),
         }
     }
 
@@ -855,7 +929,7 @@ impl Browsers {
     }
 
     async fn tool_call(&self, hub: &crate::hub::Hub, sid: &str, ticket: &str, params: &Value) -> Result<Value> {
-        let tool = params["name"].as_str().ok_or_else(|| anyhow!("缺少工具名称"))?.to_string();
+        let tool = params["name"].as_str().ok_or_else(|| anyhow!("Missing tool name"))?.to_string();
         if tool == GUIDE_TOOL {
             self.check(sid, ticket, false)?;
             let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
@@ -880,23 +954,23 @@ impl Browsers {
             ));
         }
         if !yi_browser::tool_names().any(|t| t == tool) {
-            bail!("未知的浏览器工具：{tool}");
+            bail!("Unknown browser tool: {tool}");
         }
         let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
         // Kiro's display-only field
         args.remove("__tool_use_purpose");
         let args = Value::Object(args);
         if serde_json::to_vec(&args)?.len() > 256 * 1024 {
-            bail!("浏览器工具参数过大");
+            bail!("Browser tool arguments are too large");
         }
         let info = hub.info(sid)?;
         let category = yi_browser::category(&tool, &args).unwrap_or("interact");
         if info.permission_mode.as_deref() == Some("plan") && !yi_browser::READ_ONLY.contains(&category) {
-            return Ok(tool_error("当前是只读规划模式：只能打开、浏览和读取页面，不能点击、输入或处理对话框"));
+            return Ok(tool_error("Read-only plan mode: only opening, browsing, and reading pages are allowed; clicking, typing, and handling dialogs are disabled"));
         }
         let settings = hub.settings.read().unwrap().clone();
         if settings.browser.denied_actions.iter().any(|d| d.trim() == category) {
-            return Ok(tool_error(&format!("这台主机的设置禁止浏览器执行 {category} 类操作")));
+            return Ok(tool_error(&format!("Host settings deny browser actions in category '{category}'")));
         }
         let (slot, nonce, shared) = self.check(sid, ticket, true)?;
         let uploads = Self::upload_roots_for_grant(shared, &info.cwd, sid, &slot.downloads);
@@ -921,14 +995,14 @@ impl Browsers {
             if let Some(n) = slot.note.lock().unwrap().take() {
                 out.notes.insert(0, n);
             } else if restarted {
-                out.notes.insert(0, "浏览器是重新启动的：之前的标签页和 ref 都已失效".into());
+                out.notes.insert(0, "The browser was restarted: previous tabs and refs are no longer valid".into());
             }
             Ok::<_, anyhow::Error>(out)
         };
         let result = tokio::select! {
             biased;
-            _ = cancel.wait_for(|m| m.get(sid).copied() != before) => Err(anyhow!("浏览器操作已被用户中断，结果未知，请先 browser_snapshot 查看页面")),
-            r = tokio::time::timeout(CALL_TIMEOUT, run) => r.unwrap_or_else(|_| Err(anyhow!("浏览器操作超时，请先 browser_snapshot 查看页面再继续"))),
+            _ = cancel.wait_for(|m| m.get(sid).copied() != before) => Err(anyhow!("Browser action was interrupted by the user; the outcome is unknown—run browser_snapshot to inspect the page first")),
+            r = tokio::time::timeout(CALL_TIMEOUT, run) => r.unwrap_or_else(|_| Err(anyhow!("Browser action timed out; run browser_snapshot to inspect the page before continuing"))),
         };
         *slot.last_used.lock().unwrap() = Some(Instant::now());
         // Nothing reported as done after the user stopped it
@@ -967,7 +1041,18 @@ impl Browsers {
 
 impl Browsers {
     fn slot(&self, sid: &str) -> Result<Arc<Slot>> {
-        self.grants.lock().unwrap().get(sid).map(|g| g.slot.clone()).ok_or_else(|| anyhow!("当前会话未开启浏览器"))
+        self.grants
+            .lock()
+            .unwrap()
+            .get(sid)
+            .map(|g| g.slot.clone())
+            .ok_or_else(|| {
+                AppError::i18n(
+                    "browser.notEnabled",
+                    "AI browser is not enabled for this session",
+                )
+                .into()
+            })
     }
 
     /// The person starts the browser before the AI does (to sign in, say)
@@ -1035,7 +1120,10 @@ impl Browsers {
                 r?;
                 slot.tick();
                 if has_shared {
-                    *slot.note.lock().unwrap() = Some(format!("用户新建并切换到了标签页 {}：先 browser_snapshot 再继续", b.current_url()));
+                    *slot.note.lock().unwrap() = Some(format!(
+                        "The user opened and switched to a new tab ({}); run browser_snapshot before continuing",
+                        b.current_url()
+                    ));
                 }
                 return Ok(());
             }
@@ -1053,14 +1141,24 @@ impl Browsers {
             "open" => ("browser_open", json!({"url": p["url"].as_str().unwrap_or("")})),
             "back" | "forward" | "reload" => ("browser_open", json!({"action": action})),
             "tab" | "select" => ("browser_tabs", json!({"action": "select", "tab": p["tab"].as_str().unwrap_or("")})),
-            _ => bail!("未知的浏览器控制命令"),
+            _ => {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "browser.unknownAction",
+                    "Unknown browser control action",
+                )
+                .into());
+            }
         };
         // Through the tool lock: a person's navigation waits for the AI's current step instead of racing it
         let r = b.call(tool, &args).await;
         *slot.last_used.lock().unwrap() = Some(Instant::now());
         r?;
         if slot.profile_id.is_none() || has_shared {
-            *slot.note.lock().unwrap() = Some(format!("用户在 AI 浏览器里打开了 {}，页面和原来的 ref 可能已经变化：先 browser_snapshot 再继续", b.current_url()));
+            *slot.note.lock().unwrap() = Some(format!(
+                "The user navigated the AI browser to {}; the page and previous refs may have changed—run browser_snapshot before continuing",
+                b.current_url()
+            ));
         }
         slot.tick();
         Ok(())
@@ -1108,7 +1206,15 @@ impl Browsers {
                 b.clear_data_raw(true, false).await?;
                 Ok(json!({ "ok": true }))
             }
-            _ => bail!("未知的 Cookie 操作: {action}"),
+            _ => {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "browser.unknownCookieAction",
+                    format!("Unknown cookie action: {action}"),
+                )
+                .param("action", action)
+                .into());
+            }
         }
     }
 
@@ -1121,7 +1227,7 @@ impl Browsers {
         cache: bool,
     ) -> Result<()> {
         if !is_safe_profile_id(profile_id) {
-            bail!("容器 ID 无效");
+            return Err(err_invalid_profile_id().into());
         }
         let plock = self.profile_lock(profile_id);
         let _pguard = plock.lock().await;
@@ -1162,12 +1268,12 @@ impl Browsers {
     /// List, delete, or clear per-container downloaded files on disk and in live CDP state.
     pub async fn session_downloads(&self, sid: &str, profile_id: Option<&str>, p: &Value) -> Result<Value> {
         if !crate::hub::is_safe_ticket_sid(sid) {
-            bail!("会话 ID 无效");
+            return Err(err_invalid_sid().into());
         }
         let dir = match profile_id {
             Some(pid) => {
                 if !is_safe_profile_id(pid) {
-                    bail!("容器 ID 无效");
+                    return Err(err_invalid_profile_id().into());
                 }
                 container_downloads_dir(pid)
             }
@@ -1285,7 +1391,12 @@ impl Browsers {
                         if canon_dir.is_some() && canon_parent == canon_dir {
                             if let Ok(meta) = std::fs::symlink_metadata(rec_path) {
                                 if !meta.file_type().is_file() {
-                                    bail!("目标不是普通文件");
+                                    return Err(AppError::coded(
+                                        error_codes::INVALID_PARAMS,
+                                        "browser.downloadNotRegularFile",
+                                        "Target is not a regular file",
+                                    )
+                                    .into());
                                 }
                                 remove_file_retry(rec_path)?;
                             }
@@ -1298,17 +1409,31 @@ impl Browsers {
                     }
                 } else if let Some(n) = name {
                     if !is_safe_download_name(n) {
-                        bail!("文件名无效");
+                        return Err(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "browser.invalidFileName",
+                            "Invalid file name",
+                        )
+                        .into());
                     }
                     let target = dir.join(n);
                     let canon_dir = dir.canonicalize().ok();
                     let canon_parent = target.parent().and_then(|p| p.canonicalize().ok());
                     if canon_dir.is_some() && canon_parent != canon_dir {
-                        bail!("文件路径超出下载目录");
+                        return Err(AppError::forbidden(
+                            "browser.downloadPathOutsideDir",
+                            "File path is outside the downloads directory",
+                        )
+                        .into());
                     }
                     if let Ok(meta) = std::fs::symlink_metadata(&target) {
                         if !meta.file_type().is_file() {
-                            bail!("目标不是普通文件");
+                            return Err(AppError::coded(
+                                error_codes::INVALID_PARAMS,
+                                "browser.downloadNotRegularFile",
+                                "Target is not a regular file",
+                            )
+                            .into());
                         }
                         remove_file_retry(&target)?;
                     }
@@ -1352,7 +1477,15 @@ impl Browsers {
                 }
                 Ok(json!({ "ok": true }))
             }
-            _ => bail!("未知的下载操作: {action}"),
+            _ => {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "browser.unknownDownloadAction",
+                    format!("Unknown download action: {action}"),
+                )
+                .param("action", action)
+                .into());
+            }
         }
     }
 
@@ -1360,9 +1493,12 @@ impl Browsers {
     pub async fn session_devtools(&self, sid: &str, settings: &DaemonSettings) -> Result<Value> {
         let slot = self.slot(sid)?;
         let (b, _) = ensure(&slot, settings).await?;
-        let (port, target_id) = b
-            .devtools_target()
-            .ok_or_else(|| anyhow!("无法获取当前标签页的调试地址"))?;
+        let (port, target_id) = b.devtools_target().ok_or_else(|| {
+            AppError::i18n(
+                "browser.devtoolsUnavailable",
+                "Unable to obtain DevTools URL for the current tab",
+            )
+        })?;
         Ok(json!({
             "port": port,
             "targetId": target_id,
@@ -1402,7 +1538,11 @@ impl Browsers {
     pub async fn restart(&self, sid: &str, headless: bool, settings: &DaemonSettings) -> Result<()> {
         let slot = self.slot(sid)?;
         if !headless && !yi_browser::has_display() && !cfg!(target_os = "linux") {
-            bail!("这台主机没有图形桌面，不能用有窗口模式打开浏览器");
+            return Err(AppError::unsupported(
+                "browser.noDisplayForHeaded",
+                "This host has no graphical display and cannot open the browser in windowed mode",
+            )
+            .into());
         }
         let mut guard = slot.browser.lock().await;
         let old = guard.take().filter(|b| b.alive());
@@ -1435,8 +1575,8 @@ impl Browsers {
         if let Some(id) = current {
             let _ = browser.call("browser_tabs", &json!({"action": "select", "tab": id})).await;
         }
-        let mode = if headless { "无头模式（面板画面）" } else { "有窗口模式（用户在真实窗口里操作）" };
-        *slot.note.lock().unwrap() = Some(format!("浏览器已用{mode}重启并重新打开了原来的页面：之前的 ref 全部失效，没提交的表单内容也已丢失，先 browser_snapshot 再继续"));
+        let mode = if headless { "headless mode (live view panel)" } else { "windowed mode (real window on host)" };
+        *slot.note.lock().unwrap() = Some(format!("The browser was restarted in {mode} and reopened its tabs: previous refs are invalid and unsent form input was lost—run browser_snapshot before continuing"));
         *slot.last_used.lock().unwrap() = Some(Instant::now());
         slot.tick();
         Ok(())
@@ -1445,9 +1585,16 @@ impl Browsers {
     /// A person's input on the live view
     pub async fn input(&self, sid: &str, events: &[Value]) -> Result<()> {
         let slot = self.slot(sid)?;
-        let b = slot.live().ok_or_else(|| anyhow!("浏览器未运行"))?;
+        let b = slot.live().ok_or_else(|| {
+            AppError::i18n("browser.notRunning", "Browser is not running")
+        })?;
         if events.len() > 200 {
-            bail!("输入事件过多");
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "browser.tooManyInputEvents",
+                "Too many input events",
+            )
+            .into());
         }
         for ev in events {
             b.human_input(ev)?;
@@ -1466,7 +1613,7 @@ impl Browsers {
             if slot.live().is_none() {
                 continue;
             }
-            *slot.note.lock().unwrap() = Some("主机的浏览器设置变了，浏览器已按新设置重新启动：之前的标签页和 ref 都已失效".into());
+            *slot.note.lock().unwrap() = Some("Host browser settings changed and the browser will restart with the new settings: previous tabs and refs are no longer valid".into());
             tokio::spawn(async move {
                 let b = slot.browser.lock().await.take();
                 slot.live.lock().unwrap().take();
@@ -1603,7 +1750,7 @@ pub struct ViewOpts {
 
 impl ViewOpts {
     /// Local connections get full frames; SSH and relay connections share the link with the chat, so they default to
-    /// 2 fps at 640 px (agent-browser measured about 9 KB per 640×360 frame at quality 20)
+    /// 2 fps at 640 px (~9 KB per 640×360 frame at quality 20)
     pub fn new(local: bool, p: &Value) -> Self {
         let (fps, width, quality) = if local { (30, 2560, 80) } else { (2, 640, 40) };
         let get = |k: &str, d: u32, lo: u32, hi: u32| p[k].as_u64().map(|v| (v as u32).clamp(lo, hi)).unwrap_or(d);
@@ -1659,7 +1806,7 @@ async fn ensure(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<(Arc<Brow
 }
 
 async fn launch(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<Arc<Browser>> {
-    let exe = find(settings).ok_or_else(|| anyhow!(MISSING))?;
+    let exe = find(settings).ok_or_else(err_browser_missing)?;
     let mut options = LaunchOptions::new(exe, slot.profile.clone(), slot.headless.load(Ordering::SeqCst));
     options.allowed_domains = clean_domains(&settings.browser.allowed_domains);
     options.ignore_https_errors = settings.browser.ignore_https_errors;
@@ -1668,8 +1815,8 @@ async fn launch(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<Arc<Brows
     let prepare = |cmd: &mut tokio::process::Command| crate::proctree::prepare(cmd);
     let attach = |child: &tokio::process::Child| -> Box<dyn std::any::Any + Send + Sync> { Box::new(crate::proctree::Tree::attach(child)) };
     let browser = Arc::new(Browser::launch(options, Hooks { prepare: &prepare, attach: &attach }).await.map_err(|e| {
-        if slot.persistent && e.to_string().contains("正被另一个浏览器进程使用") {
-            anyhow!(PROFILE_BUSY)
+        if slot.persistent && e.to_string().contains("in use by another browser process") {
+            err_profile_busy().into()
         } else {
             e
         }
@@ -1689,7 +1836,7 @@ async fn launch(slot: &Arc<Slot>, settings: &DaemonSettings) -> Result<Arc<Brows
     forward(slot, &browser);
     browser.set_screencast(slot.cast());
     slot.tick();
-    // Idle cleanup for this browser: headless, nobody calling and nobody watching (agent-browser keeps headed ones)
+    // Idle cleanup for this browser: headless, nobody calling and nobody watching (headed sessions stay alive)
     let weak = Arc::downgrade(slot);
     let mine = Arc::downgrade(&browser);
     tokio::spawn(async move {
@@ -1850,8 +1997,8 @@ pub fn proxy_main(args: &[String]) -> Result<()> {
         StdioProxyConfig {
             method: yi_proto::methods::BROWSER_USE_MCP,
             timeout_secs: CALL_TIMEOUT.as_secs() + 30,
-            missing_ticket_err: "缺少浏览器连接凭据",
-            invalid_ticket_err: "浏览器连接凭据无效",
+            missing_ticket_err: "Missing browser connection ticket",
+            invalid_ticket_err: "Invalid browser connection ticket",
             require_server: false,
         },
     )
@@ -1933,7 +2080,7 @@ mod tests {
         let watch = b.cancel.subscribe();
         b.change(&sid, "pause").unwrap();
         assert!(!b.authorizes(&sid, "mcp__yi_browser__browser_click"));
-        assert!(b.check(&sid, &ticket, true).err().unwrap().to_string().contains("暂停"));
+        assert!(b.check(&sid, &ticket, true).err().unwrap().to_string().contains("paused"));
         assert!(b.check(&sid, &ticket, false).is_ok());
         b.resume_if_paused(&sid);
         assert!(b.check(&sid, &ticket, true).is_ok());
@@ -1942,7 +2089,7 @@ mod tests {
         assert_eq!(watch.borrow().get("other"), None);
         b.change(&sid, "stop").unwrap();
         assert!(b.mcp_config(&sid).is_none() && !b.enabled(&sid));
-        assert!(b.check(&sid, &ticket, false).err().unwrap().to_string().contains("已关闭"));
+        assert!(b.check(&sid, &ticket, false).err().unwrap().to_string().contains("turned off"));
         assert!(!ticket_path(&sid).exists());
     }
 
@@ -1963,7 +2110,7 @@ mod tests {
         let (s1, s2) = (format!("p1-{}", uuid::Uuid::new_v4()), format!("p2-{}", uuid::Uuid::new_v4()));
         b.configure(&s1, &settings).unwrap();
         assert!(b.grants.lock().unwrap()[&s1].slot.persistent);
-        assert!(b.configure(&s2, &settings).unwrap_err().to_string().contains("另一个会话"));
+        assert!(b.configure(&s2, &settings).unwrap_err().to_string().contains("another session"));
         // With an allowlist the shared profile is not used
         settings.browser.allowed_domains = vec!["a.test".into()];
         b.configure(&s2, &settings).unwrap();
@@ -1984,15 +2131,15 @@ mod tests {
         let call = |name: &str, args: Value| json!({"method": "tools/call", "params": {"name": name, "arguments": args}});
         let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_click", json!({"ref": "e1"}))).await.unwrap();
         assert_eq!(r["isError"], true);
-        assert!(r["content"][0]["text"].as_str().unwrap().contains("只读规划模式"));
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("Read-only plan mode"));
         assert!(hub.browsers.mcp(&hub, "s", &ticket, call("browser_nope", json!({}))).await.is_err());
         // Plan mode refuses eval too; denied categories are refused in every mode
         let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_eval", json!({"expression": "1"}))).await.unwrap();
-        assert!(r["content"][0]["text"].as_str().unwrap().contains("只读规划模式"));
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("Read-only plan mode"));
         crate::hub::test_set_permission_mode(&hub, "s", "default");
         hub.settings.write().unwrap().browser.denied_actions = vec!["eval".into()];
         let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_eval", json!({"expression": "1"}))).await.unwrap();
-        assert!(r["content"][0]["text"].as_str().unwrap().contains("禁止浏览器执行 eval"), "{r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("category 'eval'"), "{r}");
         assert!(hub.browsers.mcp(&hub, "s", "stale", call("browser_snapshot", json!({}))).await.is_err());
         let list = hub.browsers.mcp(&hub, "s", &ticket, json!({"method": "tools/list"})).await.unwrap();
         assert_eq!(list["tools"].as_array().unwrap().len(), tool_names().count());
@@ -2099,7 +2246,7 @@ mod tests {
         assert_eq!(hub.browser_status(Some("s"))["viewers"], 1);
         hub.browsers.input("s", &[json!({"type": "mouse", "event": "move", "x": 10, "y": 10})]).await.unwrap();
         let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_get", json!({"what": "url"}))).await.unwrap();
-        assert!(r["content"][0]["text"].as_str().unwrap().contains("用户在实时画面里操作过"), "{r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("interacted with this browser in live view"), "{r}");
         // Real window and back: the page comes back, the grant stays, and the AI hears its refs are gone
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -2118,11 +2265,11 @@ mod tests {
         assert_eq!(hub.browser_status(Some("s"))["headless"], false);
         let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_tabs", json!({"action": "list"}))).await.unwrap();
         let text = r["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("有窗口模式") && text.contains(&format!("* t1 {page}")), "{r}");
+        assert!(text.contains("windowed mode") && text.contains(&format!("* t1 {page}")), "{r}");
         hub.browsers.restart("s", true, &settings).await.unwrap();
         assert_eq!(hub.browser_status(Some("s"))["headless"], true);
         let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_get", json!({"what": "url"}))).await.unwrap();
-        assert!(r["content"][0]["text"].as_str().unwrap().contains("重启"), "{r}");
+        assert!(r["content"][0]["text"].as_str().unwrap().contains("restarted"), "{r}");
         drop(view);
         assert_eq!(hub.browser_status(Some("s"))["viewers"], 0);
         // Stopping closes the browser and deletes its profile
@@ -2153,7 +2300,7 @@ mod tests {
         // Idempotent for same owner & profile
         b.configure_container(&p1, &pid, &settings).unwrap();
         // Exclusive among owner sessions
-        assert!(b.configure_container(&p2, &pid, &settings).unwrap_err().to_string().contains("另一个 Chrome"));
+        assert!(b.configure_container(&p2, &pid, &settings).unwrap_err().to_string().contains("another Chrome"));
         // Copilot / Ask AI side chat borrows the same Slot and keeps ticket/paused on idempotent re-config
         b.configure_shared(&side, &p1, &settings).unwrap();
         assert!(b.authorizes(&side, "mcp__yi_browser__browser_snapshot"));

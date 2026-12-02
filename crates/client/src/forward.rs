@@ -4,7 +4,7 @@
 //!
 //! Only listens on loopback, so other machines can't connect.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Serialize;
 use std::future::Future;
 use std::pin::Pin;
@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use yi_proto::{error_codes, AppError, ErrorDetail};
 
 pub type BoxR = Box<dyn AsyncRead + Unpin + Send>;
 pub type BoxW = Box<dyn AsyncWrite + Unpin + Send>;
@@ -31,6 +32,8 @@ pub struct ForwardInfo {
     pub conns: usize,
     /// Reason for the last failed connection (e.g. nothing listening on that port on the host)
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<ErrorDetail>,
     pub label: Option<String>,
 }
 
@@ -71,6 +74,7 @@ pub fn direct(host_id: &str, port: u16, label: Option<String>) -> Forward {
             direct: true,
             conns: 0,
             error: None,
+            error_detail: None,
             label,
         }),
         conns: Arc::new(AtomicUsize::new(0)),
@@ -82,7 +86,15 @@ pub fn direct(host_id: &str, port: u16, label: Option<String>) -> Forward {
 /// Start the local listener. Try the same port number as on the host first (easy to remember, and dev-server callback URLs still match); if taken, pick any
 pub async fn start(host_id: &str, port: u16, local: Option<u16>, label: Option<String>, open: Opener) -> Result<Arc<Forward>> {
     let l = match local {
-        Some(p) => TcpListener::bind(("127.0.0.1", p)).await.with_context(|| format!("本机 {p} 端口已被占用"))?,
+        Some(p) => TcpListener::bind(("127.0.0.1", p)).await.map_err(|e| {
+            AppError::coded(
+                error_codes::CONFLICT,
+                "forward.localPortInUse",
+                format!("Local port {p} is already in use: {e}"),
+            )
+            .param("port", p)
+            .param("cause", e.to_string())
+        })?,
         None => match TcpListener::bind(("127.0.0.1", port)).await {
             Ok(l) => l,
             Err(_) => TcpListener::bind(("127.0.0.1", 0)).await?,
@@ -110,7 +122,17 @@ pub async fn start(host_id: &str, port: u16, local: Option<u16>, label: Option<S
                     };
                     conns.fetch_sub(1, Ordering::Relaxed);
                     if let Some(f) = weak.upgrade() {
-                        f.info.lock().unwrap().error = r.err().map(|e| format!("{e:#}"));
+                        let mut info = f.info.lock().unwrap();
+                        match r {
+                            Ok(()) => {
+                                info.error = None;
+                                info.error_detail = None;
+                            }
+                            Err(e) => {
+                                info.error_detail = crate::error_detail(&e);
+                                info.error = Some(format!("{e:#}"));
+                            }
+                        }
                     }
                 });
             }
@@ -123,6 +145,7 @@ pub async fn start(host_id: &str, port: u16, local: Option<u16>, label: Option<S
                 direct: false,
                 conns: 0,
                 error: None,
+                error_detail: None,
                 label,
             }),
             conns,
@@ -178,7 +201,7 @@ mod tests {
         });
         let f = start("h", sp, None, None, open).await.unwrap();
         let lp = f.snapshot().local_port;
-        assert_ne!(lp, sp, "同号端口被服务本身占着，应该换一个");
+        assert_ne!(lp, sp, "same port is already used by the service itself; should pick another");
         let mut c = tokio::net::TcpStream::connect(("127.0.0.1", lp)).await.unwrap();
         c.write_all(b"ping").await.unwrap();
         let mut b = [0u8; 4];
@@ -186,6 +209,6 @@ mod tests {
         assert_eq!(&b, b"ping");
         drop(f);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(tokio::net::TcpStream::connect(("127.0.0.1", lp)).await.is_err(), "停止后端口应该关掉");
+        assert!(tokio::net::TcpStream::connect(("127.0.0.1", lp)).await.is_err(), "port should be closed after stopping");
     }
 }

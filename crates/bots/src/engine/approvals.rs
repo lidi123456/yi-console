@@ -4,8 +4,9 @@ use crate::config::{BotConfig, Routine};
 use crate::connectors::cron::Cron;
 use crate::connectors::SendResult;
 use crate::store::{ApprovalRow, ApprovalState, EventRow, OutboxRow, RoutineRun, TaskRow};
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use serde_json::{json, Value};
+use yi_proto::{error_codes, AppError};
 
 impl Engine {
     // ---------- routines ----------
@@ -57,7 +58,12 @@ impl Engine {
         let busy = self.store.runs(&c.id, Some(&r.id), 1)?.into_iter().any(|x| matches!(x.state.as_str(), "queued" | "running"));
         if busy {
             if manual {
-                bail!("这个例行任务上一次还没结束");
+                return Err(AppError::coded(
+                    error_codes::BUSY,
+                    "bots.routineStillRunning",
+                    "The previous run of this routine is still in progress",
+                )
+                .into());
             }
             run.state = "skipped".into();
             run.summary = "The previous run had not finished".into();
@@ -149,7 +155,12 @@ impl Engine {
     pub(super) async fn decide(&self, id: &str, approve: bool, text: Option<String>) -> Result<Value> {
         let next = if approve { ApprovalState::Approved } else { ApprovalState::Rejected };
         let Some((mut ap, edited, original)) = self.store.claim_approval(id, next, now_ms(), text.as_deref())? else {
-            bail!("这条操作已经处理过了");
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "bots.approvalAlreadyHandled",
+                "This approval has already been handled",
+            )
+            .into());
         };
         let what = if ap.kind == "reply" { "reply" } else { "action" };
         if !approve {
@@ -233,7 +244,12 @@ impl Engine {
 
     pub(super) async fn attempt(&self, mut o: OutboxRow) -> OutboxRow {
         let r = match self.instance(&o.instance_id) {
-            None => Err(anyhow!("这份连接器配置没有在运行")),
+            None => Err(AppError::coded(
+                error_codes::DISCONNECTED,
+                "connector.notRunning",
+                "This connector instance is not running",
+            )
+            .into()),
             Some(inst) => {
                 let m = o.clone();
                 blocking(move || {
@@ -267,7 +283,7 @@ impl Engine {
         // A reply that never made it is worth a look; failed notifications are not (they are how people get told)
         if o.state == "failed" && o.kind == "reply" {
             if let Some(b) = &o.bot_id {
-                self.attention(b, None, &format!("回复没有发出去（{}）：{}", o.instance_id, truncate(&o.text, 200)), "low");
+                self.attention(b, None, &format!("Reply failed to send ({}): {}", o.instance_id, truncate(&o.text, 200)), "low");
             }
         }
         self.changed();

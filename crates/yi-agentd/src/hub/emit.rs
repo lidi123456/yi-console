@@ -131,7 +131,15 @@ impl Emitter {
     }
 
     pub fn status(&self, status: SessionStatus, message: Option<String>) {
-        self.event(EventBody::Status { status, message });
+        self.event(EventBody::Status { status, message, detail: None });
+    }
+
+    pub fn status_coded(&self, status: SessionStatus, detail: ErrorDetail, message: String) {
+        self.event(EventBody::Status {
+            status,
+            message: Some(message),
+            detail: Some(detail),
+        });
     }
 
     pub fn external_id(&self, id: &str) {
@@ -370,7 +378,11 @@ impl Emitter {
     }
 
     pub fn exited(&self, message: Option<String>) {
-        self.hub.exited(&self.sid, self.gen, message);
+        self.hub.exited(&self.sid, self.gen, message, None);
+    }
+
+    pub fn exited_coded(&self, detail: ErrorDetail, message: String) {
+        self.hub.exited(&self.sid, self.gen, Some(message), Some(detail));
     }
 
     /// Record the events produced while cleaning up a process that is exiting.
@@ -544,7 +556,7 @@ impl Hub {
             None
         };
 
-        let mut notify: Option<(String, String)> = None;
+        let mut notify: Option<(String, Option<ErrorDetail>, String, Option<ErrorDetail>)> = None;
         let mut limit_notice: Option<Value> = None;
         // Only the turn's activity changed: broadcast (throttled) without saving
         let mut activity = false;
@@ -592,7 +604,7 @@ impl Hub {
                     }
                 }
                 EventBody::PermissionRequest {
-                    request_id, tool_name, title, input, options, questions,
+                    request_id, tool_name, title, title_detail, input, options, questions,
                 } => {
                     {
                         let mut turn_rt = rt.turn.lock().unwrap();
@@ -601,6 +613,7 @@ impl Hub {
                             request_id,
                             tool_name,
                             title,
+                            title_detail.clone(),
                             input,
                             options,
                             !questions.is_empty(),
@@ -612,10 +625,21 @@ impl Hub {
                     }
                     info.status = SessionStatus::WaitingPermission;
                     changed = true;
+                    let name = display_name(&info);
                     notify = Some(if questions.is_empty() {
-                        (format!("{} 等待审批", display_name(&info)), title.clone())
+                        (
+                            format!("{name} awaiting approval"),
+                            Some(ErrorDetail::new("notify.awaitingApproval").param("name", name)),
+                            title.clone(),
+                            title_detail.clone(),
+                        )
                     } else {
-                        (format!("{} 在等你回答", display_name(&info)), questions[0].question.clone())
+                        (
+                            format!("{name} is waiting for your answer"),
+                            Some(ErrorDetail::new("notify.waitingAnswer").param("name", name)),
+                            questions[0].question.clone(),
+                            None,
+                        )
                     });
                 }
                 EventBody::PermissionResolved { request_id, option_id, .. } => {
@@ -686,7 +710,13 @@ impl Hub {
                 // Doesn't block the turn, so no pending or status change; only tell the user someone is waiting
                 EventBody::AsyncQuestion { questions, .. } if info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()) => {
                     if let Some(q) = questions.first() {
-                        notify = Some((format!("{} 在等你回答", display_name(&info)), q.question.clone()));
+                        let name = display_name(&info);
+                        notify = Some((
+                            format!("{name} is waiting for your answer"),
+                            Some(ErrorDetail::new("notify.waitingAnswer").param("name", name)),
+                            q.question.clone(),
+                            None,
+                        ));
                     }
                 }
                 EventBody::TurnEnd { stop_reason, .. } => {
@@ -713,15 +743,23 @@ impl Hub {
                         t.activity = None;
                     }
                     changed = true;
-                    let what = match stop_reason.as_deref() {
-                        Some("error" | "failed") => "出错了",
-                        Some("interrupted" | "cancelled") => "已中断",
-                        _ => "回复完成",
+                    let (what, key_plain, key_titled) = match stop_reason.as_deref() {
+                        Some("error" | "failed") => ("failed", "notify.turnError", "notify.turnErrorTitled"),
+                        Some("interrupted" | "cancelled") => ("interrupted", "notify.turnInterrupted", "notify.turnInterruptedTitled"),
+                        _ => ("replied", "notify.turnDone", "notify.turnDoneTitled"),
                     };
-                    let title = if info.title.trim().is_empty() {
-                        format!("{} {what}", display_name(&info))
+                    let name = display_name(&info);
+                    let (title, title_detail) = if info.title.trim().is_empty() {
+                        (
+                            format!("{name} {what}"),
+                            ErrorDetail::new(key_plain).param("name", name.clone()),
+                        )
                     } else {
-                        format!("{} {what}：{}", display_name(&info), snippet(&info.title, 60))
+                        let topic = snippet(&info.title, 60);
+                        (
+                            format!("{name} {what}: {topic}"),
+                            ErrorDetail::new(key_titled).param("name", name.clone()).param("title", topic),
+                        )
                     };
                     if is_limited {
                         if !failover_pending {
@@ -729,13 +767,23 @@ impl Hub {
                             let at = info.auto_resume.as_ref().map(|a| a.at);
                             let probing = limit_probing && self.settings.read().unwrap().auto_resume.unwrap_or(true);
                             notify = Some((
-                                format!("{} 额度已用完", display_name(&info)),
-                                if at.is_some() || probing { "额度恢复后会自动继续".into() } else { "不会自动继续".into() },
+                                format!("{name} usage limit reached"),
+                                Some(ErrorDetail::new("notify.usageLimitReached").param("name", name.clone())),
+                                if at.is_some() || probing {
+                                    "Will continue automatically after reset".into()
+                                } else {
+                                    "Will not continue automatically".into()
+                                },
+                                Some(ErrorDetail::new(if at.is_some() || probing {
+                                    "notify.usageLimitAutoContinue"
+                                } else {
+                                    "notify.usageLimitNoAutoContinue"
+                                })),
                             ));
-                            limit_notice = Some(json!({ "name": display_name(&info), "tool": info.tool, "resumeAt": at, "probing": probing }));
+                            limit_notice = Some(json!({ "name": name, "tool": info.tool, "resumeAt": at, "probing": probing }));
                         }
                     } else {
-                        notify = Some((title, snippet(&reply, 240)));
+                        notify = Some((title, Some(title_detail), snippet(&reply, 240), None));
                     }
                 }
                 EventBody::AccountSwitched { .. } => {
@@ -781,7 +829,7 @@ impl Hub {
         };
 
         if let Err(e) = self.store.append_event(sid, &ev) {
-            crate::warn!("落库失败 {sid}: {e}");
+            crate::warn!("failed to persist event for session {sid}: {e}");
             *rt.info.lock().unwrap() = prev_info;
             drop(_persist);
             drop(_delivery);
@@ -801,7 +849,7 @@ impl Hub {
         }
         if changed {
             if let Err(e) = self.store.save_session(&info) {
-                crate::warn!("保存会话 {sid} 状态失败: {e}");
+                crate::warn!("failed to save state for session {sid}: {e}");
             }
         }
         self.publish(
@@ -824,9 +872,15 @@ impl Hub {
             }
         }
         // In-app notifications: the client decides whether to show them based on its own preferences
-        if let Some((title, body)) = notify {
+        if let Some((title, title_detail, body, body_detail)) = notify {
             let mut p = json!({ "sessionId": sid, "title": title, "body": body,
                         "kind": if kind_turn_end { "turn_end" } else { "permission" } });
+            if let Some(td) = title_detail {
+                p["titleDetail"] = json!(td);
+            }
+            if let Some(bd) = body_detail {
+                p["bodyDetail"] = json!(bd);
+            }
             if let Some(pid) = &info.parent_id {
                 p["parentId"] = json!(pid);
             }
@@ -964,7 +1018,7 @@ impl Hub {
     pub(super) fn persist_info(&self, rt: &SessionRt, f: impl FnOnce(&mut SessionInfo) -> bool) -> Result<Option<SessionInfo>> {
         let _persist = rt.persist_lock.lock().unwrap();
         if rt.deleted.load(Ordering::Acquire) {
-            bail!("会话已删除");
+            bail!(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted"));
         }
         let info = {
             let mut i = rt.info.lock().unwrap();
@@ -991,7 +1045,7 @@ impl Hub {
             i.clone()
         };
         if let Err(e) = self.store.save_session(&info) {
-            crate::warn!("保存会话 {} 状态失败: {e}", info.id);
+            crate::warn!("failed to save state for session {}: {e}", info.id);
         }
         self.broadcast_updated(&info);
         Some(info)
@@ -1018,7 +1072,7 @@ impl Hub {
             i.clone()
         };
         if let Err(e) = self.store.save_session(&info) {
-            crate::warn!("保存会话 {sid} 状态失败: {e}");
+            crate::warn!("failed to save state for session {sid}: {e}");
         }
         self.broadcast_updated(&info);
     }
@@ -1045,7 +1099,7 @@ impl Hub {
     }
 
     /// Adapter exited: clear pending approvals and mark exited
-    pub(super) fn exited(&self, sid: &str, gen: u64, message: Option<String>) {
+    pub(super) fn exited(&self, sid: &str, gen: u64, message: Option<String>, detail: Option<ErrorDetail>) {
         // Close the run even for an old generation (a process swap invalidates it before the old process exits)
         if let Ok(rt) = self.get(sid) {
             if let Some(r) = rt.proc.lock().unwrap().runs.iter_mut().find(|r| r.gen == gen && r.end.is_none()) {
@@ -1080,8 +1134,17 @@ impl Hub {
         let failed = message.is_some();
         if let Some(m) = &message {
             let tool = rt.info.lock().unwrap().tool;
-            crate::warn!("{} 会话 {sid} 出错退出: {m}", tool.as_str());
-            self.emit_inner(sid, gen, EventBody::Error { message: m.clone() }, false, false);
+            crate::warn!("{} session {sid} exited with error: {m}", tool.as_str());
+            self.emit_inner(
+                sid,
+                gen,
+                EventBody::Error {
+                    message: m.clone(),
+                    detail: detail.clone(),
+                },
+                false,
+                false,
+            );
         }
         self.emit(
             sid,
@@ -1093,6 +1156,7 @@ impl Hub {
                     SessionStatus::Exited
                 },
                 message,
+                detail,
             },
         );
         // A failure still allows sending another message to trigger a restart, so after Error everything falls back to Exited semantics, handled by send
@@ -1137,6 +1201,7 @@ fn pending_brief(
     request_id: &str,
     tool_name: &str,
     title: &str,
+    title_detail: Option<ErrorDetail>,
     input: &Value,
     options: &[PermissionOption],
     question: bool,
@@ -1147,6 +1212,7 @@ fn pending_brief(
         request_id: request_id.to_string(),
         tool_name: tool_name.to_string(),
         title: one_line(title, 200),
+        title_detail,
         detail_kind: detail.as_ref().map(|d| d.1.to_string()),
         detail: detail.map(|d| d.0),
         at,

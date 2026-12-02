@@ -263,7 +263,10 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     args.extend(spec.extra_args.iter().cloned());
     let mut p = match JsonProc::spawn_with_env(&spec.program, &args, &spec.cwd, &spec.env, &spec.env_unset) {
         Ok(p) => p,
-        Err(e) => return em.exited(Some(format!("启动 codex 失败: {e}"))),
+        Err(e) => return em.exited_coded(
+            ErrorDetail::new("process.spawnFailed").param("program", "codex").param("cause", e.to_string()),
+            format!("Failed to start codex: {e}"),
+        ),
     };
     let mut st = State {
         effort: spec.effort.clone().filter(|e| !e.is_empty()),
@@ -665,25 +668,39 @@ pub fn slash_commands() -> Vec<SlashCommand> {
         scope: None,
     };
     vec![
-        c("review", "代码审查：默认审查未提交的改动", "[branch <分支> | commit <sha> | 审查要求]"),
-        c("init", "为这个仓库生成 AGENTS.md", ""),
-        c("compact", "压缩上下文", ""),
+        c("review", "Code review: uncommitted changes by default", "[branch <name> | commit <sha> | instructions]"),
+        c("init", "Generate AGENTS.md for this repository", ""),
+        c("compact", "Compact conversation context", ""),
     ]
 }
 
-const INIT_PROMPT: &str = "为这个仓库生成一份 AGENTS.md，作为给 AI 编码助手和新贡献者看的项目指南。\
-先浏览目录结构、构建脚本和现有文档，再写：项目结构与模块划分、构建/测试/运行命令、代码风格与命名约定、\
-测试约定、提交与 PR 约定，以及其他需要注意的事项。内容简洁具体，200～400 字为宜；已有 AGENTS.md 时在原文基础上补充，不要整篇重写。";
+const INIT_PROMPT: &str = "Generate an AGENTS.md file for this repository as a project guide for AI coding assistants and new contributors. \
+Inspect the directory layout, build scripts, and existing docs first, then document: project structure and module map, build/test/run commands, \
+code style and naming conventions, testing conventions, commit/PR conventions, and important gotchas. Keep it concise and concrete (around 200-400 words); \
+if AGENTS.md already exists, extend it in place rather than rewriting from scratch.";
 
 /// /review argument -> review/start target
 fn review_target(arg: &str) -> Value {
-    let (head, rest) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+    let trimmed = arg.trim();
+    if trimmed.is_empty() {
+        return json!({"type":"uncommittedChanges"});
+    }
+    let (head, rest) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed, ""));
     let rest = rest.trim();
-    match head {
-        "" => json!({"type":"uncommittedChanges"}),
-        "branch" | "分支" if !rest.is_empty() => json!({"type":"baseBranch","branch":rest}),
-        "commit" | "提交" if !rest.is_empty() => json!({"type":"commit","sha":rest}),
-        _ => json!({"type":"custom","instructions":arg}),
+    match head.to_ascii_lowercase().as_str() {
+        "branch" | "--branch" | "-b" | "base" if !rest.is_empty() => {
+            json!({"type":"baseBranch","branch":rest})
+        }
+        "commit" | "--commit" | "-c" if !rest.is_empty() => {
+            json!({"type":"commit","sha":rest})
+        }
+        _ if rest.is_empty()
+            && (7..=40).contains(&trimmed.len())
+            && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) =>
+        {
+            json!({"type":"commit","sha":trimmed})
+        }
+        _ => json!({"type":"custom","instructions":trimmed}),
     }
 }
 
@@ -802,6 +819,7 @@ fn user_input_questions(params: &Value) -> Vec<Question> {
                                         id: label.clone(),
                                         label,
                                         description: o["description"].as_str().unwrap_or("").to_string(),
+                                        label_key: None,
                                     })
                                 })
                                 .collect()
@@ -916,7 +934,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 }
                 return out;
             }
-            let msg = err["message"].as_str().unwrap_or("codex 返回错误").to_string();
+            let msg = err["message"].as_str().unwrap_or("Codex returned an error").to_string();
             // Native side-chat fork failed (e.g. older Codex without thread/fork, archived/missing rollout, or provider mismatch):
             // fall back transparently to a fresh thread carrying the full portable side-chat digest.
             if kind == Pending::Thread && st.forked {
@@ -956,7 +974,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 out.push(st.req(Pending::Thread, "thread/start", params));
                 return out;
             }
-            em.event(EventBody::Error { message: msg.clone() });
+            em.event(EventBody::error(msg.clone()));
             if kind == Pending::Thread {
                 let had_turn = !st.queue.is_empty() || st.turn_id.take().is_some();
                 st.queue.clear();
@@ -1146,12 +1164,18 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     return out;
                 }
                 let reason = params["reason"].as_str().unwrap_or("");
-                let title = if reason.is_empty() {
-                    format!("执行命令: {cmd}")
+                let (title, title_detail) = if reason.is_empty() {
+                    (
+                        format!("Run command: {cmd}"),
+                        Some(ErrorDetail::new("perm.runCommand").param("cmd", cmd.clone())),
+                    )
                 } else {
-                    format!("执行命令: {cmd}（{reason}）")
+                    (
+                        format!("Run command: {cmd} ({reason})"),
+                        Some(ErrorDetail::new("perm.runCommandReason").param("cmd", cmd.clone()).param("reason", reason)),
+                    )
                 };
-                ask(st, em, v, method, rid, "shell", title, codex_options(true));
+                ask(st, em, v, method, rid, "shell", title, title_detail, codex_options(true));
             }
             "item/fileChange/requestApproval" | "applyPatchApproval"
                 if read_only_review =>
@@ -1166,6 +1190,14 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
             }
             "item/fileChange/requestApproval" | "applyPatchApproval" => {
                 let reason = params["reason"].as_str().unwrap_or("");
+                let (title, title_detail) = if reason.is_empty() {
+                    ("Modify files".to_string(), Some(ErrorDetail::new("perm.modifyFiles")))
+                } else {
+                    (
+                        format!("Modify files ({reason})"),
+                        Some(ErrorDetail::new("perm.modifyFilesReason").param("reason", reason)),
+                    )
+                };
                 ask(
                     st,
                     em,
@@ -1173,7 +1205,8 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     method,
                     rid,
                     "apply_patch",
-                    format!("修改文件{}", if reason.is_empty() { String::new() } else { format!("（{reason}）") }),
+                    title,
+                    title_detail,
                     codex_options(true),
                 );
             }
@@ -1184,7 +1217,13 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 out.push(quick_approval(v, method, params, "accept"));
             }
             "item/permissions/requestApproval" => {
-                let reason = params["reason"].as_str().unwrap_or("申请额外权限");
+                let (title, title_detail) = match params["reason"].as_str().filter(|r| !r.is_empty()) {
+                    Some(reason) => (reason.to_string(), None),
+                    None => (
+                        "Request additional permissions".to_string(),
+                        Some(ErrorDetail::new("perm.additionalPermissions")),
+                    ),
+                };
                 ask(
                     st,
                     em,
@@ -1192,7 +1231,8 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     method,
                     rid,
                     "permissions",
-                    reason.to_string(),
+                    title,
+                    title_detail,
                     codex_options(true),
                 );
             }
@@ -1213,7 +1253,8 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 em.event(EventBody::PermissionRequest {
                     request_id: rid,
                     tool_name: "request_user_input".into(),
-                    title: "Codex 有问题想问你".into(),
+                    title: "Codex has a question for you".into(),
+                    title_detail: Some(ErrorDetail::new("question.promptTitle").param("name", "Codex")),
                     input: params.clone(),
                     options: super::question_options(),
                     questions,
@@ -1309,9 +1350,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
             if turn["status"] == "failed" {
                 let msg = turn["error"]["message"].as_str().unwrap_or("");
                 if !msg.is_empty() {
-                    em.event(EventBody::Error {
-                        message: msg.to_string(),
-                    });
+                    em.event(EventBody::error(msg));
                 }
                 if std::mem::take(&mut st.usage_limited) || is_usage_limit(&turn["error"]) || super::is_usage_limit_text(msg) {
                     em.event(super::limit_hit(limit_reset(&st.rate_limits), None));
@@ -1378,9 +1417,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
             }
             if !params["willRetry"].as_bool().unwrap_or(false) {
                 if let Some(m) = params["error"]["message"].as_str() {
-                    em.event(EventBody::Error {
-                        message: m.to_string(),
-                    });
+                    em.event(EventBody::error(m));
                 }
             }
         }
@@ -1523,12 +1560,12 @@ fn sub_notification(st: &mut State, sub: &str, method: &str, params: &Value, em:
             // While the main turn waits for it, its result above says enough; otherwise leave a line, as for
             // Claude's background tasks (format parsed by ChatView)
             if st.turn_id.is_none() {
-                let what = match status {
-                    _ if stopped || status == "interrupted" => "已停止",
-                    "completed" => "完成",
-                    _ => "失败",
+                let st_code = match status {
+                    _ if stopped || status == "interrupted" => "stopped",
+                    "completed" => "completed",
+                    _ => "failed",
                 };
-                em.event(EventBody::System { text: format!("后台任务{what}：子 agent {name}") });
+                em.event(super::bg_task_event(st_code, &name, true));
             }
             publish_tasks(st, em);
         }
@@ -1609,6 +1646,7 @@ fn ask(
     rid: String,
     tool: &str,
     title: String,
+    title_detail: Option<ErrorDetail>,
     options: Vec<PermissionOption>,
 ) {
     st.approvals.insert(
@@ -1624,6 +1662,7 @@ fn ask(
         request_id: rid,
         tool_name: tool.to_string(),
         title,
+        title_detail,
         input: v["params"].clone(),
         options,
         questions: vec![],
@@ -1633,25 +1672,29 @@ fn ask(
 fn codex_options(session: bool) -> Vec<PermissionOption> {
     let mut v = vec![PermissionOption {
         id: "accept".into(),
-        label: "允许".into(),
+        label: "Allow".into(),
         kind: "allow_once".into(),
+        label_key: Some("perm.allow".into()),
     }];
     if session {
         v.push(PermissionOption {
             id: "acceptForSession".into(),
-            label: "本会话内允许".into(),
+            label: "Allow for session".into(),
             kind: "allow_always".into(),
+            label_key: Some("perm.allowForSession".into()),
         });
     }
     v.push(PermissionOption {
         id: "decline".into(),
-        label: "拒绝".into(),
+        label: "Deny".into(),
         kind: "reject_once".into(),
+        label_key: Some("perm.deny".into()),
     });
     v.push(PermissionOption {
         id: "cancel".into(),
-        label: "拒绝并停止".into(),
+        label: "Deny and stop".into(),
         kind: "reject_always".into(),
+        label_key: Some("perm.denyAndStop".into()),
     });
     v
 }
@@ -1672,7 +1715,7 @@ fn async_questions(v: &Value) -> Vec<Question> {
                 .into_iter()
                 .flatten()
                 .filter_map(|o| o.as_str().map(str::trim).filter(|o| !o.is_empty()))
-                .map(|o| QuestionOption { id: o.to_string(), label: o.to_string(), description: String::new() })
+                .map(|o| QuestionOption { id: o.to_string(), label: o.to_string(), description: String::new(), label_key: None })
                 .collect(),
             allow_other: true,
             ..Default::default()
@@ -1876,7 +1919,7 @@ pub fn item_events(item: &Value, with_user: bool) -> Vec<EventBody> {
             input: item.clone(),
             diffs: vec![],
         }],
-        "plan" => vec![EventBody::System { text: s("text") }],
+        "plan" => vec![EventBody::system(s("text"))],
         "contextCompaction" => vec![EventBody::Compact {
             phase: "done".into(),
             trigger: None,
@@ -1884,7 +1927,13 @@ pub fn item_events(item: &Value, with_user: bool) -> Vec<EventBody> {
             post_tokens: None,
             duration_ms: None,
         }],
-        "enteredReviewMode" => vec![EventBody::System { text: format!("开始代码审查：{}", s("review")) }],
+        "enteredReviewMode" => {
+            let rev = s("review");
+            vec![EventBody::system_coded(
+                ErrorDetail::new("review.entered").param("review", rev.clone()),
+                format!("Started code review: {rev}"),
+            )]
+        }
         _ => vec![],
     }
 }
@@ -2091,7 +2140,7 @@ mod tests {
         assert!(bodies.iter().any(|b| matches!(b, EventBody::ToolCall { id, .. } if id == "cx-sub:exec-1")));
         assert!(bodies.iter().any(|b| matches!(b, EventBody::ToolResult { id, output, .. } if id == "cx-sub:exec-1" && output == "LATE-OK\n")));
         assert!(bodies.iter().any(|b| matches!(b, EventBody::ToolResult { id, output, is_error: false } if id == "call_1" && output == "LATE-OK")));
-        assert!(bodies.iter().any(|b| matches!(b, EventBody::System { text } if text == "后台任务完成：子 agent late_ok")));
+        assert!(bodies.iter().any(|b| matches!(b, EventBody::System { text, detail: Some(d) } if text == "Background task completed: subagent late_ok" && d.key == "bgTask.completed")));
         // The subagent's reply is the spawn result, not a main-thread message
         assert_eq!(bodies.iter().filter(|b| matches!(b, EventBody::AssistantText { .. })).count(), 1);
         let usage: u64 = bodies.iter().filter_map(|b| match b { EventBody::Usage { usage } => Some(usage.input_tokens), _ => None }).sum();
@@ -2112,7 +2161,7 @@ mod tests {
         assert_eq!(m["params"], json!({"threadId":"sub","turnId":"st2"}));
         handle(&mut st, &sp, &note("turn/completed", "sub", json!({"turn":{"id":"st2","status":"interrupted"}})), &em);
         let evs = hub.store.events_since("s", 0, 100).unwrap();
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text } if text == "后台任务已停止：子 agent sleeper")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, detail: Some(d) } if text == "Background task stopped: subagent sleeper" && d.key == "bgTask.stopped")));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, is_error: true, .. } if id == "call_2")));
         assert!(hub.info("s").unwrap().background_tasks.is_empty());
         // Never a TurnEnd from a subagent
@@ -2123,8 +2172,11 @@ mod tests {
     fn review_targets() {
         assert_eq!(review_target(""), json!({"type":"uncommittedChanges"}));
         assert_eq!(review_target("branch main"), json!({"type":"baseBranch","branch":"main"}));
+        assert_eq!(review_target("--branch release"), json!({"type":"baseBranch","branch":"release"}));
+        assert_eq!(review_target("-b main"), json!({"type":"baseBranch","branch":"main"}));
         assert_eq!(review_target("commit abc123"), json!({"type":"commit","sha":"abc123"}));
-        assert_eq!(review_target("重点看并发安全"), json!({"type":"custom","instructions":"重点看并发安全"}));
+        assert_eq!(review_target("deadbeef"), json!({"type":"commit","sha":"deadbeef"}));
+        assert_eq!(review_target("focus on concurrency safety"), json!({"type":"custom","instructions":"focus on concurrency safety"}));
         assert_eq!(review_target("branch"), json!({"type":"custom","instructions":"branch"}));
     }
 
@@ -2195,7 +2247,7 @@ mod tests {
         assert!(st.queue.is_empty());
         assert_eq!(hub.info("s").unwrap().status, SessionStatus::Idle);
         let evs = hub.store.events_since("s", 0, 100).unwrap();
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::Error { message } if message == "bad config")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::Error { message, .. } if message == "bad config")));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::TurnEnd { stop_reason: Some(r), .. } if r == "error")));
     }
 

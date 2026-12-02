@@ -38,8 +38,8 @@
   "tickLabel": "#{{index}} {{text}}",
   "indexOfTotal": "{{index}} / {{total}}",
   "indexOfTotalCompact": "{{index}}/{{total}}",
-  "refsBadge": "@{{count}}",
-  "imagesSummary": "[{{count}} 张图片]",
-  "refsSummary": "[{{count}} 个引用]",
+  "refsBadge_other": "@{{count}}",
+  "imagesSummary_other": "[{{count}} 张图片]",
+  "refsSummary_other": "[{{count}} 个引用]",
   "emptyPromptFallback": "[空提问]"
 }

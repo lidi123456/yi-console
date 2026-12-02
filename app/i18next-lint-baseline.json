@@ -28,8 +28,7 @@
     "hardcoded: localhost:": 1
   },
   "src/components/PrefsView.tsx": {
-    "hardcoded: Yi Console": 1,
-    "hardcoded: px": 1
+    "hardcoded: Yi Console": 1
   },
   "src/components/SearchView.tsx": {
     "concatenation: Avoid string concatenation in translations. Use a single string with placeholders instead.": 1

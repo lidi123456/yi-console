@@ -46,29 +46,29 @@ pub fn action_allowed(
         return Err(match role {
             ActionRoles::BOT => {
                 if domain == "memory" {
-                    "Bot 会话中的主机个人记忆为只读，请使用 Bot 自身的记忆工具".into()
+                    "Host personal memory is read-only in Bot sessions; use the Bot's own memory tools instead".into()
                 } else {
-                    "Bot 会话仅允许通过 yi_console 只读访问个人长期记忆，其他系统域请使用 yi_bot / yi_task".into()
+                    "Bot sessions can only access personal long-term memory in read-only mode via yi_console; use yi_bot / yi_task for other system domains".into()
                 }
             }
             ActionRoles::REVIEW => match domain {
-                "memory" => "代码审阅侧聊为只读模式，不允许修改长期记忆".into(),
-                "session" => "代码审阅侧聊为只读模式，仅支持 session.info / session.list_related / session.read".into(),
-                "review" => "审阅侧聊内仅支持 review.scope / review.diff / review.submit_findings".into(),
-                "worktree" => "代码审阅侧聊为只读模式，不允许操作 Worktree".into(),
-                _ => format!("代码审阅侧聊不支持操作：{domain}.{}", action.name),
+                "memory" => "Code review side chats are read-only and cannot modify long-term memories".into(),
+                "session" => "Code review side chats are read-only and only support session.info / session.list_related / session.read".into(),
+                "review" => "Review side chats only support review.scope / review.diff / review.submit_findings".into(),
+                "worktree" => "Code review side chats are read-only and cannot operate on worktrees".into(),
+                _ => format!("Code review side chats do not support action: {domain}.{}", action.name),
             },
             ActionRoles::SIDE => match domain {
-                "session" => "侧聊中不允许嵌套创建或转交新会话".into(),
-                "review" => "普通侧聊中不支持发起或管理代码审阅".into(),
-                "worktree" => "侧聊中不允许修改或创建 Worktree".into(),
-                _ => format!("侧聊不支持操作：{domain}.{}", action.name),
+                "session" => "Side chats cannot create nested sessions or hand off sessions".into(),
+                "review" => "Regular side chats cannot start or manage code reviews".into(),
+                "worktree" => "Side chats cannot modify or create worktrees".into(),
+                _ => format!("Side chats do not support action: {domain}.{}", action.name),
             },
             _ => {
                 if domain == "review" && action.roles.contains(ActionRoles::REVIEW) {
-                    "review.scope / review.diff / review.submit_findings 仅在代码审阅侧聊内可用".into()
+                    "review.scope / review.diff / review.submit_findings are only available inside code review side chats".into()
                 } else {
-                    format!("当前会话不支持操作：{domain}.{}", action.name)
+                    format!("Current session does not support action: {domain}.{}", action.name)
                 }
             }
         });
@@ -77,29 +77,29 @@ pub fn action_allowed(
     // 2. Dynamic host settings & permission mode guards
     if domain == "memory" {
         if !settings.memory.enabled {
-            return Err("这台主机已关闭个人长期记忆功能".into());
+            return Err("Personal long-term memory is disabled on this host".into());
         }
         if action.access != ActionAccess::ReadOnly {
             if is_plan {
-                return Err("当前是只读规划模式，不允许修改或删除长期记忆".into());
+                return Err("Cannot modify or delete long-term memories in read-only plan mode".into());
             }
             if settings.memory.normalized_policy() == "readonly" {
-                return Err("这台主机已将个人长期记忆设为只读模式".into());
+                return Err("Personal long-term memory is set to read-only on this host".into());
             }
         }
         return Ok(());
     }
 
     if domain == "session" && action.name == "rename" && !crate::gitops::effective_allow_ai_session_rename(settings) {
-        return Err("已在主机设置中禁用 AI 通过 MCP 修改会话名与分支名".into());
+        return Err("AI session and branch renaming via MCP is disabled in host settings".into());
     }
 
     if is_plan && matches!(action.access, ActionAccess::ScopedWrite | ActionAccess::Confirm) {
         return Err(match domain {
-            "session" => "当前是只读规划模式，不允许执行此会话写入操作".into(),
-            "review" => "当前是只读规划模式，不允许发起或修改代码审阅".into(),
-            "worktree" => "当前是只读规划模式，不允许修改 Worktree".into(),
-            _ => format!("当前是只读规划模式，不允许执行写入操作：{domain}.{}", action.name),
+            "session" => "This session write action is not allowed in read-only plan mode".into(),
+            "review" => "Cannot start or modify code reviews in read-only plan mode".into(),
+            "worktree" => "Cannot modify worktrees in read-only plan mode".into(),
+            _ => format!("Write action is not allowed in read-only plan mode: {domain}.{}", action.name),
         });
     }
 

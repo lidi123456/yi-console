@@ -53,7 +53,7 @@ export function UpgradeOverlay() {
         {blocking.map(([id, u]) => (
           <div key={id} className="upgrade-item">
             <div className="upgrade-host">{name(id)}</div>
-            <div className={u.phase === 'error' ? 'error-text small' : 'muted small'}>{trErr(u.message)}</div>
+            <div className={u.phase === 'error' ? 'error-text small' : 'muted small'}>{trErr(u.message, u.detail)}</div>
             {u.phase !== 'error' && (
               <>
                 <div className="upgrade-bar">
@@ -176,7 +176,7 @@ export function DaemonUpgradePill({
           : t('pillMultiWaiting', { count: items.length });
   }
 
-  const tip = items.map(([id, u]) => `${name(id)}${t('text')}${trErr(u.message)}`).join('\n');
+  const tip = items.map(([id, u]) => `${name(id)}${t('text')}${trErr(u.message, u.detail)}`).join('\n');
 
   return (
     <div ref={anchorRef} className="tb-pill-wrap">
@@ -213,7 +213,7 @@ export function DaemonUpgradePill({
             <div key={id} className="tb-host-row">
               <div className="grow min0">
                 <div className="tb-host-name truncate">{name(id)}</div>
-                <div className={`tb-host-msg ${u.phase === 'error' ? 'error-text' : ''}`}>{trErr(u.message)}</div>
+                <div className={`tb-host-msg ${u.phase === 'error' ? 'error-text' : ''}`}>{trErr(u.message, u.detail)}</div>
                 {(u.phase === 'uploading' || u.phase === 'restarting') && (
                   <div className="upgrade-bar tb-host-bar">
                     <div

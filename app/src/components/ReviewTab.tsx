@@ -128,6 +128,7 @@ export interface ReviewScopeResult {
   total?: number | null;
   files: ReviewScopeFile[];
   error?: string | null;
+  errorDetail?: import('../rpcError').ErrorDetail | null;
 }
 
 export interface ReviewMeta {
@@ -1484,10 +1485,10 @@ export function ReviewLaunchDialog({
             <div className="wp-review-files-box">
               {legacyDaemon ? (
                 <div className="wp-review-files-msg muted small">{tx('reviewLegacyDaemonHint')}</div>
-              ) : scopeRes?.error ? (
+              ) : scopeRes?.error || scopeRes?.errorDetail ? (
                 <div className="wp-review-scope-err">
                   <Icon name="alert" size={13} />
-                  <span>{trErr(scopeRes.error)}</span>
+                  <span>{trErr(scopeRes.error ?? '', scopeRes.errorDetail)}</span>
                 </div>
               ) : scopeLoading && !scopeRes ? (
                 <div className="wp-review-files-msg muted small">
@@ -1661,6 +1662,7 @@ export function ReviewSidePane({
   const data = useSessionData(key);
   const info = useStore((s) => s.sessions[hostId]?.find((x) => x.id === reviewSessionId));
   const hasInfo = !!info;
+  const [, lang] = useLang();
   const connected = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
   const inMemMeta = getReviewMeta(reviewSessionId);
   const meta = resolveReviewMeta(info, inMemMeta);
@@ -1747,10 +1749,10 @@ export function ReviewSidePane({
   const lastError = useMemo(() => {
     for (let i = data.events.length - 1; i >= 0; i--) {
       const e = data.events[i];
-      if (e.kind === 'error') return e.message;
+      if (e.kind === 'error') return trErr(e.message, e.detail);
     }
     return '';
-  }, [data.events, data.events.length]);
+  }, [data.events, data.events.length, lang]);
 
   const pending = useMemo(() => {
     const open = new Map<string, Extract<HubEvent, { kind: 'permission_request' }>>();

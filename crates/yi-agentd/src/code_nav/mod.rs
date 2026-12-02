@@ -352,7 +352,14 @@ pub(crate) fn expand_root(raw: &str) -> Result<PathBuf> {
     let p = crate::paths::expand(raw);
     let canon = canon_clean(&p).unwrap_or(p);
     if !canon.is_dir() {
-        bail!("目录不存在: {}", canon.display());
+        bail!(
+            yi_proto::AppError::coded(
+                yi_proto::error_codes::NOT_FOUND,
+                "nav.dirNotFound",
+                format!("Directory not found: {}", canon.display()),
+            )
+            .param("path", canon.display().to_string())
+        );
     }
     Ok(canon)
 }

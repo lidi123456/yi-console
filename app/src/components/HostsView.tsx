@@ -2,9 +2,9 @@ import QRCode from 'qrcode';
 import { useEffect, useRef, useState } from 'react';
 import { errorToast, navigate, refreshHosts, toast, triggerHostUpgrade, useStore, type HostEntry } from '../store';
 import { hubCall, rpc } from '../transport';
-import type { HostConfig, SshTarget } from '../types';
+import type { ErrorDetail, HostConfig, SshTarget } from '../types';
 import { readClipboard, writeClipboard } from '../clipboard';
-import { getT, useLang } from '../i18n';
+import { getT, trErr, useLang } from '../i18n';
 import { askConfirm, askText } from './Overlay';
 import { HostTools } from './HostTools';
 import { Icon } from './Icon';
@@ -90,6 +90,7 @@ interface RelayInfo {
   deviceId?: string;
   name?: string;
   error?: string;
+  errorDetail?: ErrorDetail | null;
   clients?: number;
 }
 
@@ -307,7 +308,9 @@ function RelayPanel({ hostId }: { hostId: string }) {
                 {hostOf(info.url)}
                 {info.online ? <span className="ok-text">{tx('connected2')}</span> : !info.error && <span className="muted">{tx('connecting2')}</span>}
               </div>
-              {info.error && <div className="error-text small">{info.error}</div>}
+              {(info.error || info.errorDetail) && (
+                <div className="error-text small">{trErr(info.error ?? '', info.errorDetail)}</div>
+              )}
               <div className="row">
                 <button className="btn small" onClick={() => setChanging(true)}>
                   {info.error ? tx('useAnotherAccessLink') : tx('changeRelay')}
@@ -815,7 +818,11 @@ function HostCard({ h, onEdit }: { h: HostEntry; onEdit: () => void }) {
       {h.status.status === 'error' && h.status.code?.startsWith('HOSTKEY') ? (
         <HostKeyPrompt h={h} onDone={() => refreshHosts()} />
       ) : (
-        h.status.status === 'error' && <div className="error-text small">{h.status.error?.replace(/^[A-Z_]+:/, '')}</div>
+        h.status.status === 'error' && (
+          <div className="error-text small">
+            {trErr(h.status.error?.replace(/^[A-Z_]+:/, '') ?? '', h.status.errorDetail)}
+          </div>
+        )
       )}
       {h.status.versionMismatch && (
         <div className="callout callout-warn small">
