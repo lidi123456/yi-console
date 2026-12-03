@@ -115,7 +115,7 @@ pub fn bot_action_defs() -> Vec<BotActionDef> {
                 "tool": {"type": "string", "description": "Task tool, one of those listed under Environment; omit for the default"},
                 "model": {"type": "string"},
                 "sop": {"type": "string", "description": "SOP id (or exact name) from your Standard Operating Procedures section when the request matches one"},
-                "branch_slug": {"type": "string", "description": "Optional 2-5 word lowercase English kebab-case branch slug (without prefix) for worktree mode, e.g. fix-build-script"},
+                "branch_slug": {"type": "string", "description": "Optional semantic Git branch name for worktree mode using Conventional Branch format, e.g. feat/add-export or fix/build-script"},
                 "computer_use": {"type": "boolean", "description": "true to let this task operate the host's desktop GUI (only when task.computerUse is enabled under Environment and the request genuinely needs GUI apps)"},
             }),
             &["title"],

@@ -334,8 +334,22 @@ impl Hub {
         } else {
             rt.turn.lock().unwrap().pending_handoff.take()
         };
+        let is_sys_continue = matches!(
+            text,
+            RESTART_CONTINUE_ZH
+                | RESTART_CONTINUE_EN
+                | CONTINUE_ZH
+                | CONTINUE_EN
+                | FAILOVER_CONTINUE_ZH
+                | FAILOVER_CONTINUE_EN
+                | SWITCH_CONTINUE_ZH
+                | SWITCH_CONTINUE_EN
+        );
+        let mut sent_title_hint = false;
+        let mut sent_branch_hint = false;
         let naming_hint = if !defer_handoff
             && !is_control_slash
+            && !is_sys_continue
             && info.mode == SessionMode::Structured
             && info.parent_id.is_none()
             && info.bot.is_none()
@@ -343,36 +357,50 @@ impl Hub {
             && crate::mcp::supported(info.tool)
         {
             let settings = self.settings.read().unwrap().clone();
-            let naming_ok = crate::gitops::effective_worktree_naming_mode(&settings) == WorktreeNamingMode::Mcp
-                && crate::gitops::effective_allow_ai_session_rename(&settings);
-            let (live_wt, has_title) = {
+            let (live_wt, title_empty) = {
                 let i = rt.info.lock().unwrap();
-                (i.worktree.clone(), !i.title.trim().is_empty())
+                (i.worktree.clone(), i.title.trim().is_empty())
             };
-            if naming_ok {
-                if let Some(wt) = live_wt.filter(|w| w.temporary_branch && !w.attached) {
-                    if !rt.naming_hint_sent.swap(true, Ordering::AcqRel) {
-                        let expected = serde_json::to_string(&wt.branch).unwrap_or_else(|_| "\"\"".into());
-                        let hint = if has_title {
-                            format!(
-                                "<yi-session-naming>\nThis session already has a title and is on a placeholder Git worktree branch (`{}`). Early in this turn, call `yi_call` (in `yi_console`) once with `{{\"action\":\"session.rename\",\"args\":{{\"branchSlug\":\"<2-5 lowercase English kebab-case words, no prefix>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}` to name its branch without changing the existing title. Do not call it again unless the user explicitly asks to rename.\n</yi-session-naming>",
-                                wt.branch
-                            )
-                        } else {
-                            format!(
-                                "<yi-session-naming>\nThis session is on a placeholder Git worktree branch (`{}`). Early in this turn, call `yi_call` (in `yi_console`) once with `{{\"action\":\"session.rename\",\"args\":{{\"title\":\"<concise title in user's language>\",\"branchSlug\":\"<2-5 lowercase English kebab-case words, no prefix>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}` to name both the session and its branch. Do not call it again unless the user explicitly asks to rename.\n</yi-session-naming>",
-                                wt.branch
-                            )
-                        };
-                        Some(hint)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
+            let title_eligible = crate::gitops::effective_session_auto_rename(&settings)
+                && crate::gitops::effective_allow_ai_session_rename(&settings)
+                && (title_empty || rt.title_auto.load(Ordering::Acquire));
+            let branch_wt = if crate::gitops::effective_worktree_naming_mode(&settings) == WorktreeNamingMode::Mcp
+                && crate::gitops::effective_allow_ai_worktree_rename(&settings)
+            {
+                live_wt.filter(|w| w.temporary_branch && !w.attached)
             } else {
                 None
+            };
+            let want_title = title_eligible && !rt.title_naming_hint_sent.swap(true, Ordering::AcqRel);
+            let want_branch_wt = branch_wt.filter(|_| !rt.branch_naming_hint_sent.swap(true, Ordering::AcqRel));
+            sent_title_hint = want_title;
+            sent_branch_hint = want_branch_wt.is_some();
+
+            match (want_title, want_branch_wt) {
+                (true, Some(wt)) => {
+                    let expected = serde_json::to_string(&wt.branch).unwrap_or_else(|_| "\"\"".into());
+                    let title_rules = crate::gitops::effective_session_naming_prompt(&settings);
+                    let branch_rules = crate::gitops::effective_worktree_naming_prompt(&settings);
+                    Some(format!(
+                        "<yi-session-naming>\nThis session does not have a title yet and is on a temporary placeholder Git worktree branch (`{}`). Early in this turn, call `yi_call` (in `yi_console`) once for each in parallel:\n1. `{{\"action\":\"session.rename\",\"args\":{{\"title\":\"<concise title>\",\"onlyIfAuto\":true}}}}`\n2. `{{\"action\":\"worktree.rename\",\"args\":{{\"branch\":\"<branch name>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}`\nDo not call them again unless the user explicitly asks to rename.\nTitle naming rules:\n{title_rules}\nBranch naming rules:\n{branch_rules}\n</yi-session-naming>",
+                        wt.branch
+                    ))
+                }
+                (true, None) => {
+                    let title_rules = crate::gitops::effective_session_naming_prompt(&settings);
+                    Some(format!(
+                        "<yi-session-naming>\nThis session does not have a title yet. Early in this turn, call `yi_call` (in `yi_console`) once with `{{\"action\":\"session.rename\",\"args\":{{\"title\":\"<concise title>\",\"onlyIfAuto\":true}}}}` to name the session. Do not call it again unless the user explicitly asks to rename.\nTitle naming rules:\n{title_rules}\n</yi-session-naming>"
+                    ))
+                }
+                (false, Some(wt)) => {
+                    let expected = serde_json::to_string(&wt.branch).unwrap_or_else(|_| "\"\"".into());
+                    let branch_rules = crate::gitops::effective_worktree_naming_prompt(&settings);
+                    Some(format!(
+                        "<yi-session-naming>\nThis session is on a temporary placeholder Git worktree branch (`{}`). Early in this turn, call `yi_call` (in `yi_console`) once with `{{\"action\":\"worktree.rename\",\"args\":{{\"branch\":\"<branch name>\",\"expectedBranch\":{expected},\"onlyIfTemporary\":true}}}}` to name its branch. Do not call it again unless the user explicitly asks to rename.\nBranch naming rules:\n{branch_rules}\n</yi-session-naming>",
+                        wt.branch
+                    ))
+                }
+                (false, None) => None,
             }
         } else {
             None
@@ -399,8 +427,11 @@ impl Hub {
             if handoff.is_some() {
                 rt.turn.lock().unwrap().pending_handoff = handoff;
             }
-            if naming_hint.is_some() {
-                rt.naming_hint_sent.store(false, Ordering::Release);
+            if sent_title_hint {
+                rt.title_naming_hint_sent.store(false, Ordering::Release);
+            }
+            if sent_branch_hint {
+                rt.branch_naming_hint_sent.store(false, Ordering::Release);
             }
             cleanup_pre_ckpt(&pre_ckpt);
             return Err(DeliverError::BeforeCommit(
@@ -457,8 +488,11 @@ impl Hub {
                         None
                     }
                 };
-                if naming_hint.is_some() {
-                    rt.naming_hint_sent.store(false, Ordering::Release);
+                if sent_title_hint {
+                    rt.title_naming_hint_sent.store(false, Ordering::Release);
+                }
+                if sent_branch_hint {
+                    rt.branch_naming_hint_sent.store(false, Ordering::Release);
                 }
                 if let Some(aborted) = aborted {
                     crate::gitops::delete_ref(&info.cwd, &aborted.base_ref);

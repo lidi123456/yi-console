@@ -1,10 +1,24 @@
 use super::terminal::norm_cwd;
 use super::*;
 
-/// Options for [`Hub::rename_session_meta`].
+/// Options for [`Hub::rename_session_worktree`].
+#[derive(Debug, Default, Clone)]
+pub struct RenameWorktreeOpts<'a> {
+    pub branch: &'a str,
+    /// Optional guard: only rename the branch if the managed worktree is still on this exact branch name.
+    pub expected_branch: Option<&'a str>,
+    /// Optional guard: only rename the branch if it is still a temporary placeholder branch.
+    pub only_if_temporary: bool,
+    /// Automatically append `-2`..`-100` on branch collision (enabled for auto-naming / `only_if_temporary`).
+    pub resolve_collision: bool,
+    pub from_ai: bool,
+}
+
+/// Options for legacy [`Hub::rename_session_meta`] (`yi_session` compatibility).
 #[derive(Debug, Default, Clone)]
 pub struct RenameSessionMetaOpts<'a> {
     pub title: Option<&'a str>,
+    pub only_if_auto_title: bool,
     pub branch_slug: Option<&'a str>,
     pub exact_branch: Option<&'a str>,
     /// Optional guard: only rename the branch if the managed worktree is still on this exact branch name.
@@ -103,7 +117,7 @@ impl Hub {
         base: Option<&str>,
     ) -> Result<SessionInfo> {
         let rt = self.get(id)?;
-        let (cur, wt_root, folder_name, auto_slug, wt_prefix, wt_temp, auto_rename_seed, mut busy_guard) = {
+        let (cur, wt_root, folder_name, auto_branch, wt_temp, auto_rename_seed, mut busy_guard) = {
             let _delivery = rt.delivery_lock.lock().unwrap();
             if rt.deleted.load(Ordering::Acquire) {
                 return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
@@ -156,7 +170,6 @@ impl Hub {
 
             let settings = self.settings.read().unwrap().clone();
             let wt_root = crate::gitops::worktree_root(&settings);
-            let wt_prefix = crate::gitops::effective_worktree_branch_prefix(&settings);
             let codename_style = crate::gitops::effective_worktree_codename_style(&settings);
             let explicit_name = name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             let explicit_branch = branch.map(str::trim).filter(|s| !s.is_empty());
@@ -187,15 +200,15 @@ impl Hub {
                 explicit_branch
                     .and_then(|b| crate::gitops::sanitize_worktree_folder_name(&wt_root, &cur.cwd, b))
                     .unwrap_or_else(|| {
-                        crate::gitops::pick_worktree_codename(&wt_root, &cur.cwd, id, codename_style, &wt_prefix)
+                        crate::gitops::pick_worktree_codename(&wt_root, &cur.cwd, id, codename_style)
                     })
             });
-            let (auto_slug, wt_prefix, wt_temp) = if let Some(n) = explicit_name {
-                (Some(n), wt_prefix, false)
+            let (auto_branch, wt_temp) = if explicit_name.is_some() {
+                (None, false)
             } else {
-                plan_session_worktree_naming(&folder_name, &settings, explicit_branch, auto_rename_seed.as_deref())
+                plan_session_worktree_naming(&settings, explicit_branch, auto_rename_seed.as_deref())
             };
-            (cur, wt_root, folder_name, auto_slug, wt_prefix, wt_temp, auto_rename_seed, busy_guard)
+            (cur, wt_root, folder_name, auto_branch, wt_temp, auto_rename_seed, busy_guard)
         };
 
         let (wt_path, wt_meta) = crate::gitops::worktree_add_session(
@@ -203,9 +216,8 @@ impl Hub {
             &cur.cwd,
             &folder_name,
             branch,
-            auto_slug.as_deref(),
+            auto_branch.as_deref(),
             base,
-            &wt_prefix,
             wt_temp,
         )?;
 
@@ -267,7 +279,7 @@ impl Hub {
                 proc.clear_commands();
             }
             if wt_meta.temporary_branch {
-                rt.naming_hint_sent.store(false, Ordering::Release);
+                rt.branch_naming_hint_sent.store(false, Ordering::Release);
             }
             crate::statusline::invalidate_session(id);
             self.broadcast_updated(&updated);
@@ -331,6 +343,7 @@ impl Hub {
         }) {
             crate::statusline::invalidate_session(&info.id);
         }
+        rt.branch_naming_hint_sent.store(true, Ordering::Release);
         if changed {
             self.emit(
                 id,
@@ -346,7 +359,278 @@ impl Hub {
         self.info(id)
     }
 
-    /// Update a session's title and/or its managed Git worktree branch (called by `yi_session` `rename` action)
+    /// Update a session's title (called by `yi_console` `session.rename` action; works in any directory)
+    pub fn rename_session_title(
+        self: &Arc<Self>,
+        id: &str,
+        title: &str,
+        only_if_auto: bool,
+        from_ai: bool,
+    ) -> Result<Value> {
+        let rt = self.get(id)?;
+        if rt.deleted.load(Ordering::Acquire) {
+            return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
+        }
+        let cur = rt.info.lock().unwrap().clone();
+        if cur.review.is_some() {
+            return Err(AppError::forbidden(
+                "session.reviewNoRenameTitle",
+                "Read-only review sessions cannot be renamed via MCP",
+            )
+            .into());
+        }
+        let collapsed = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let clean_title = truncate(collapsed.trim(), 80);
+        if clean_title.is_empty() {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "session.titleRequired",
+                "Provide a non-empty session title",
+            )
+            .into());
+        }
+        let mut title_changed = false;
+        let mut skipped_title: Option<String> = None;
+        let mut unchanged_title: Option<String> = None;
+        let updated = self.persist_info(&rt, |i| {
+            if only_if_auto && !rt.title_auto.load(Ordering::Acquire) && !i.title.trim().is_empty() {
+                skipped_title = Some(i.title.clone());
+                if from_ai {
+                    rt.title_naming_hint_sent.store(true, Ordering::Release);
+                }
+                return false;
+            }
+            rt.title_auto.store(false, Ordering::Release);
+            if from_ai {
+                rt.title_naming_hint_sent.store(true, Ordering::Release);
+            }
+            if i.title != clean_title {
+                i.title = clean_title.clone();
+                title_changed = true;
+                true
+            } else {
+                unchanged_title = Some(i.title.clone());
+                false
+            }
+        })?;
+        if let Some(existing) = skipped_title {
+            return Ok(json!({
+                "title": existing,
+                "titleChanged": false,
+                "titleSkippedReason": "Session title was already finalized or set manually; skipped auto-rename",
+            }));
+        }
+        let final_title = updated
+            .map(|u| u.title)
+            .or(unchanged_title)
+            .unwrap_or(clean_title);
+        Ok(json!({
+            "title": final_title,
+            "titleChanged": title_changed,
+            "titleSkippedReason": Value::Null,
+        }))
+    }
+
+    /// Rename the current session's managed Git worktree branch (called by `yi_console` `worktree.rename` action)
+    pub fn rename_session_worktree(
+        self: &Arc<Self>,
+        id: &str,
+        opts: RenameWorktreeOpts<'_>,
+    ) -> Result<Value> {
+        let rt = self.get(id)?;
+        if rt.deleted.load(Ordering::Acquire) {
+            return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
+        }
+        let cur = rt.info.lock().unwrap().clone();
+        let raw_branch = opts.branch.trim();
+        if raw_branch.is_empty() {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "worktree.invalidBranchName",
+                "Invalid branch name: provide a valid Git branch name (e.g. feat/add-oauth, fix/login-timeout)",
+            )
+            .into());
+        }
+        let desired = if opts.only_if_temporary || opts.resolve_collision {
+            crate::gitops::parse_generated_branch_name(raw_branch).ok_or_else(|| {
+                AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "worktree.invalidBranchName",
+                    "Invalid branch name: provide a valid Git branch name (e.g. feat/add-oauth, fix/login-timeout)",
+                )
+            })?
+        } else {
+            let trimmed = raw_branch
+                .trim_matches(|c: char| "`'\"".contains(c))
+                .trim();
+            if trimmed.is_empty() {
+                return Err(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "worktree.invalidBranchName",
+                    "Invalid branch name: provide a valid Git branch name (e.g. feat/add-oauth, fix/login-timeout)",
+                )
+                .into());
+            }
+            trimmed.to_string()
+        };
+        let clean_expected_branch = opts.expected_branch.map(str::trim).filter(|s| !s.is_empty());
+        let is_guarded = opts.only_if_temporary || clean_expected_branch.is_some();
+
+        let (skip_err, hard_error): (Option<AppError>, bool) = if cur.review.is_some() || cur.side_chat {
+            (
+                Some(AppError::forbidden(
+                    "worktree.sideChatNoRenameBranch",
+                    "Side chat and review sessions cannot modify Git branches",
+                )),
+                true,
+            )
+        } else if cur.worktree.is_none() {
+            (
+                Some(AppError::i18n(
+                    "worktree.mainDirNoRenameBranch",
+                    "Session is running in the main directory rather than an isolated worktree; Git branch was not modified",
+                )),
+                true,
+            )
+        } else if let Some(wt) = cur.worktree.as_ref() {
+            if wt.attached {
+                (
+                    Some(AppError::unsupported(
+                        "worktree.attachedNoAutoRename",
+                        "Session is attached to an existing external worktree; its branch will not be auto-renamed",
+                    )),
+                    true,
+                )
+            } else if opts.only_if_temporary && !wt.temporary_branch {
+                (
+                    Some(AppError::i18n(
+                        "worktree.alreadyNamed",
+                        "Current worktree branch is already named or not temporary; skipped auto-rename",
+                    )),
+                    false,
+                )
+            } else if let Some(exp) = clean_expected_branch.filter(|e| *e != wt.branch.as_str()) {
+                (
+                    Some(
+                        AppError::coded(
+                            error_codes::CONFLICT,
+                            "worktree.branchMismatchExpected",
+                            format!("Current worktree branch changed to {} (expected {exp}); skipped rename", wt.branch),
+                        )
+                        .param("actual", wt.branch.clone())
+                        .param("expected", exp),
+                    ),
+                    false,
+                )
+            } else {
+                let live_branch = crate::gitops::current_branch(Path::new(&cur.cwd));
+                if live_branch.is_none() {
+                    (
+                        Some(AppError::i18n(
+                            "worktree.detachedHead",
+                            "Current worktree is in detached HEAD state; Git branch was not modified",
+                        )),
+                        !is_guarded,
+                    )
+                } else if live_branch.as_deref() != Some(wt.branch.as_str()) {
+                    let actual = live_branch.as_deref().unwrap_or("");
+                    (
+                        Some(
+                            AppError::coded(
+                                error_codes::CONFLICT,
+                                "worktree.branchDiverged",
+                                format!(
+                                    "Current worktree is on branch {actual}, which differs from managed branch {}; Git branch was not modified",
+                                    wt.branch
+                                ),
+                            )
+                            .param("actual", actual)
+                            .param("managed", wt.branch.clone()),
+                        ),
+                        !is_guarded,
+                    )
+                } else if opts.from_ai && crate::gitops::has_upstream(Path::new(&cur.cwd)) {
+                    (
+                        Some(AppError::forbidden(
+                            "worktree.pushedToUpstream",
+                            "Current worktree branch has an upstream remote branch; rename it manually",
+                        )),
+                        true,
+                    )
+                } else {
+                    (None, false)
+                }
+            }
+        } else {
+            (None, false)
+        };
+
+        if let Some(err) = skip_err {
+            if hard_error {
+                return Err(err.into());
+            }
+            if opts.from_ai {
+                rt.branch_naming_hint_sent.store(true, Ordering::Release);
+            }
+            return Ok(json!({
+                "branch": cur.worktree.as_ref().map(|w| w.branch.clone()),
+                "oldBranch": Value::Null,
+                "branchChanged": false,
+                "branchSkippedReason": err.message,
+            }));
+        }
+
+        let wt = cur.worktree.as_ref().unwrap();
+        self.bump_worktree_sync_gen();
+        let res = crate::gitops::rename_branch(&cur.cwd, Some(&wt.branch), &desired, opts.resolve_collision)?;
+        self.bump_worktree_sync_gen();
+        let prev = res["oldBranch"].as_str().unwrap_or("").to_string();
+        let next = res["branch"].as_str().unwrap_or(&desired).to_string();
+        let changed = res["changed"].as_bool().unwrap_or(false);
+
+        let mut wt_updated = false;
+        let updated = self.persist_info(&rt, |i| {
+            if let Some(wt) = i.worktree.as_mut() {
+                if wt.branch != next || wt.temporary_branch {
+                    wt.branch = next.clone();
+                    wt.temporary_branch = false;
+                    wt_updated = true;
+                    return true;
+                }
+            }
+            false
+        })?;
+        if let Some(updated) = updated {
+            if wt_updated {
+                crate::statusline::invalidate_session(&updated.id);
+            }
+        }
+        self.sync_worktree_branch_for_cwd(&cur.cwd, &next);
+        if changed {
+            self.emit(
+                id,
+                0,
+                EventBody::system_coded(
+                    ErrorDetail::new("worktree.branchRenamed")
+                        .param("from", prev.clone())
+                        .param("to", next.clone()),
+                    format!("Worktree branch renamed: {prev} -> {next}"),
+                ),
+            );
+        }
+        if opts.from_ai {
+            rt.branch_naming_hint_sent.store(true, Ordering::Release);
+        }
+
+        Ok(json!({
+            "branch": next,
+            "oldBranch": prev,
+            "branchChanged": changed,
+            "branchSkippedReason": Value::Null,
+        }))
+    }
+
+    /// Update a session's title and/or its managed Git worktree branch (legacy `yi_session` compatibility)
     pub fn rename_session_meta(
         self: &Arc<Self>,
         id: &str,
@@ -356,18 +640,10 @@ impl Hub {
         if rt.deleted.load(Ordering::Acquire) {
             return Err(AppError::coded(error_codes::NOT_FOUND, "session.deleted", "Session has been deleted").into());
         }
-        let cur = rt.info.lock().unwrap().clone();
-        let clean_title = opts
-            .title
-            .map(|raw| {
-                let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-                truncate(collapsed.trim(), 80)
-            })
-            .filter(|s| !s.is_empty());
-        let clean_slug_raw = opts.branch_slug.map(str::trim).filter(|s| !s.is_empty());
+        let clean_title = opts.title.map(str::trim).filter(|s| !s.is_empty());
+        let clean_slug = opts.branch_slug.map(str::trim).filter(|s| !s.is_empty());
         let clean_branch = opts.exact_branch.map(str::trim).filter(|s| !s.is_empty());
-        let clean_expected_branch = opts.expected_branch.map(str::trim).filter(|s| !s.is_empty());
-        if clean_title.is_none() && clean_slug_raw.is_none() && clean_branch.is_none() {
+        if clean_title.is_none() && clean_slug.is_none() && clean_branch.is_none() {
             return Err(AppError::coded(
                 error_codes::INVALID_PARAMS,
                 "worktree.renameMissingArgs",
@@ -375,204 +651,76 @@ impl Hub {
             )
             .into());
         }
-        let parsed_slug = if clean_branch.is_none() {
-            match clean_slug_raw {
-                Some(raw) => Some(crate::gitops::parse_generated_branch_slug(raw).ok_or_else(|| {
-                    AppError::coded(
-                        error_codes::INVALID_PARAMS,
-                        "worktree.invalidBranchSlug",
-                        "Invalid branchSlug: provide 2 to 5 lowercase English words (kebab-case, without prefix)",
-                    )
-                })?),
-                None => None,
-            }
-        } else {
-            None
-        };
-
-        // Validate and execute any Git branch rename BEFORE persisting the title so a failed branch rename
-        // never leaves a half-committed title change while reporting a tool error.
-        let want_branch = clean_branch.is_some() || parsed_slug.is_some();
-        let is_guarded = opts.only_if_temporary || clean_expected_branch.is_some();
+        let cur = rt.info.lock().unwrap().clone();
         let mut final_branch: Option<String> = cur.worktree.as_ref().map(|w| w.branch.clone());
         let mut old_branch: Option<String> = None;
         let mut branch_changed = false;
         let mut branch_skipped_reason: Option<String> = None;
-        let mut renamed_branch: Option<(String, String, bool)> = None;
 
-        if want_branch {
-            let (skip_err, hard_error_if_no_title): (Option<AppError>, bool) = if cur.review.is_some() || cur.side_chat {
-                (
-                    Some(AppError::forbidden(
-                        "worktree.sideChatNoRenameBranch",
-                        "Side chat and review sessions cannot modify Git branches",
-                    )),
-                    true,
-                )
-            } else if cur.worktree.is_none() {
-                (
-                    Some(AppError::i18n(
-                        "worktree.mainDirNoRenameBranch",
-                        "Session is running in the main directory rather than an isolated worktree; Git branch was not modified",
-                    )),
-                    true,
-                )
-            } else if let Some(wt) = cur.worktree.as_ref() {
-                if wt.attached {
-                    (
-                        Some(AppError::unsupported(
-                            "worktree.attachedNoAutoRename",
-                            "Session is attached to an existing external worktree; its branch will not be auto-renamed",
-                        )),
-                        true,
-                    )
-                } else if opts.only_if_temporary && !wt.temporary_branch {
-                    (
-                        Some(AppError::i18n(
-                            "worktree.alreadyNamed",
-                            "Current worktree branch is already named or not temporary; skipped auto-rename",
-                        )),
-                        false,
-                    )
-                } else if let Some(exp) = clean_expected_branch.filter(|e| *e != wt.branch.as_str()) {
-                    (
-                        Some(
-                            AppError::coded(
-                                error_codes::CONFLICT,
-                                "worktree.branchMismatchExpected",
-                                format!("Current worktree branch changed to {} (expected {exp}); skipped rename", wt.branch),
+        // Validate and execute any Git branch rename BEFORE persisting the title so a failed branch rename
+        // never leaves a half-committed title change while reporting a tool error.
+        if let Some((raw_br, resolve_collision)) = clean_branch
+            .map(|b| (b, false))
+            .or_else(|| clean_slug.map(|s| (s, true)))
+        {
+            match self.rename_session_worktree(
+                id,
+                RenameWorktreeOpts {
+                    branch: raw_br,
+                    expected_branch: opts.expected_branch,
+                    only_if_temporary: opts.only_if_temporary,
+                    resolve_collision,
+                    from_ai: opts.from_ai,
+                },
+            ) {
+                Ok(res) => {
+                    final_branch = res["branch"].as_str().map(str::to_string);
+                    old_branch = res["oldBranch"].as_str().map(str::to_string);
+                    branch_changed = res["branchChanged"].as_bool().unwrap_or(false);
+                    branch_skipped_reason = res["branchSkippedReason"].as_str().map(str::to_string);
+                }
+                Err(e) => {
+                    if clean_title.is_none() {
+                        return Err(e);
+                    }
+                    let soft_skip = e
+                        .chain()
+                        .find_map(|c| c.downcast_ref::<AppError>())
+                        .and_then(|a| a.detail.as_ref())
+                        .is_some_and(|d| {
+                            matches!(
+                                d.key.as_str(),
+                                "worktree.mainDirNoRenameBranch"
+                                    | "worktree.attachedNoAutoRename"
+                                    | "worktree.branchDiverged"
+                                    | "worktree.detachedHead"
+                                    | "worktree.sideChatNoRenameBranch"
+                                    | "worktree.pushedToUpstream"
                             )
-                            .param("actual", wt.branch.clone())
-                            .param("expected", exp),
-                        ),
-                        false,
-                    )
-                } else {
-                    let live_branch = crate::gitops::current_branch(Path::new(&cur.cwd));
-                    if live_branch.is_none() {
-                        (
-                            Some(AppError::i18n(
-                                "worktree.detachedHead",
-                                "Current worktree is in detached HEAD state; Git branch was not modified",
-                            )),
-                            !is_guarded,
-                        )
-                    } else if live_branch.as_deref() != Some(wt.branch.as_str()) {
-                        let actual = live_branch.as_deref().unwrap_or("");
-                        (
-                            Some(
-                                AppError::coded(
-                                    error_codes::CONFLICT,
-                                    "worktree.branchDiverged",
-                                    format!(
-                                        "Current worktree is on branch {actual}, which differs from managed branch {}; Git branch was not modified",
-                                        wt.branch
-                                    ),
-                                )
-                                .param("actual", actual)
-                                .param("managed", wt.branch.clone()),
-                            ),
-                            !is_guarded,
-                        )
-                    } else if opts.from_ai && crate::gitops::has_upstream(Path::new(&cur.cwd)) {
-                        (
-                            Some(AppError::forbidden(
-                                "worktree.pushedToUpstream",
-                                "Current worktree branch has an upstream remote branch; rename it manually",
-                            )),
-                            true,
-                        )
-                    } else {
-                        (None, false)
+                        });
+                    if !soft_skip {
+                        return Err(e);
                     }
+                    branch_skipped_reason = Some(e.to_string());
                 }
-            } else {
-                (None, false)
-            };
-
-            if let Some(err) = skip_err {
-                if hard_error_if_no_title && clean_title.is_none() {
-                    return Err(err.into());
-                }
-                branch_skipped_reason = Some(err.message);
-            } else {
-                let wt = cur.worktree.as_ref().unwrap();
-                let (desired, resolve_collision) = if let Some(exact) = clean_branch {
-                    (exact.to_string(), false)
-                } else {
-                    let slug = parsed_slug.as_deref().unwrap_or("");
-                    let prefix = crate::gitops::effective_worktree_branch_prefix(&self.settings.read().unwrap());
-                    (crate::gitops::format_worktree_branch(&prefix, slug), true)
-                };
-                self.bump_worktree_sync_gen();
-                let res = crate::gitops::rename_branch(&cur.cwd, Some(&wt.branch), &desired, resolve_collision)?;
-                self.bump_worktree_sync_gen();
-                let prev = res["oldBranch"].as_str().unwrap_or("").to_string();
-                let next = res["branch"].as_str().unwrap_or(&desired).to_string();
-                let changed = res["changed"].as_bool().unwrap_or(false);
-                renamed_branch = Some((prev, next, changed));
             }
         }
 
-        let mut final_title = cur.title.clone();
-        let mut title_changed = false;
-        let mut wt_updated = false;
-        if clean_title.is_some() || renamed_branch.is_some() {
-            let updated = self.persist_info(&rt, |i| {
-                let mut dirty = false;
-                if let Some(ref next_title) = clean_title {
-                    if i.title != *next_title {
-                        i.title = next_title.clone();
-                        title_changed = true;
-                        dirty = true;
-                    }
-                }
-                if let Some((_, ref next_branch, _)) = renamed_branch {
-                    if let Some(wt) = i.worktree.as_mut() {
-                        if wt.branch != *next_branch || wt.temporary_branch {
-                            wt.branch = next_branch.clone();
-                            wt.temporary_branch = false;
-                            wt_updated = true;
-                            dirty = true;
-                        }
-                    }
-                }
-                dirty
-            })?;
-            if let Some(updated) = updated {
-                final_title = updated.title;
-                if wt_updated {
-                    crate::statusline::invalidate_session(&updated.id);
-                }
-            } else if let Some(next_title) = clean_title {
-                final_title = next_title;
-            }
-        }
-        if let Some((prev, next, changed)) = renamed_branch {
-            self.sync_worktree_branch_for_cwd(&cur.cwd, &next);
-            if changed {
-                self.emit(
-                    id,
-                    0,
-                    EventBody::system_coded(
-                        ErrorDetail::new("worktree.branchRenamed")
-                            .param("from", prev.clone())
-                            .param("to", next.clone()),
-                        format!("Worktree branch renamed: {prev} -> {next}"),
-                    ),
-                );
-            }
-            old_branch = Some(prev);
-            final_branch = Some(next);
-            branch_changed = changed;
-        }
-        if opts.from_ai {
-            rt.naming_hint_sent.store(true, Ordering::Release);
-        }
+        let (final_title, title_changed, title_skipped_reason) = if let Some(t) = clean_title {
+            let res = self.rename_session_title(id, t, opts.only_if_auto_title, opts.from_ai)?;
+            (
+                res["title"].as_str().unwrap_or("").to_string(),
+                res["titleChanged"].as_bool().unwrap_or(false),
+                res["titleSkippedReason"].as_str().map(str::to_string),
+            )
+        } else {
+            (cur.title, false, None)
+        };
 
         Ok(json!({
             "title": final_title,
             "titleChanged": title_changed,
+            "titleSkippedReason": title_skipped_reason,
             "branch": final_branch,
             "oldBranch": old_branch,
             "branchChanged": branch_changed,
@@ -777,8 +925,8 @@ impl Hub {
         });
     }
 
-    /// Apply a resolved slug to a temporary session worktree branch unless manually renamed or pushed already
-    pub fn apply_auto_worktree_branch_slug(&self, id: &str, slug: &str) -> Result<bool> {
+    /// Apply a resolved semantic branch name to a temporary session worktree branch unless manually renamed or pushed already
+    pub fn apply_auto_worktree_branch(&self, id: &str, branch: &str) -> Result<bool> {
         let rt = self.get(id)?;
         let cur = rt.info.lock().unwrap().clone();
         let Some(wt) = cur.worktree else {
@@ -794,8 +942,9 @@ impl Hub {
         if crate::gitops::has_upstream(work_dir) {
             return Ok(false);
         }
-        let prefix = crate::gitops::effective_worktree_branch_prefix(&self.settings.read().unwrap());
-        let desired = crate::gitops::format_worktree_branch(&prefix, slug);
+        let Some(desired) = crate::gitops::parse_generated_branch_name(branch) else {
+            return Ok(false);
+        };
         self.bump_worktree_sync_gen();
         let res = crate::gitops::rename_branch(&cur.cwd, Some(&wt.branch), &desired, true)?;
         self.bump_worktree_sync_gen();
@@ -846,22 +995,27 @@ impl Hub {
         };
         let hub = self.clone();
         let sid = id.to_string();
+        let has_custom_prompt = crate::gitops::has_custom_worktree_naming_prompt(&settings);
         handle.spawn(async move {
             let _busy_guard = FlagGuard(&rt.worktree_auto_renaming);
-            let det = crate::gitops::derive_semantic_slug(&source);
-            let slug = if let Some(ref s) = det {
-                if crate::gitops::is_strong_ascii_slug(&source, s) {
-                    Some(s.clone())
-                } else {
-                    generate_branch_slug_via_cli(&hub, tool, account_id.as_deref(), &source).await
-                }
+            let branch = if has_custom_prompt {
+                generate_branch_name_via_cli(&hub, tool, account_id.as_deref(), &source).await
             } else {
-                generate_branch_slug_via_cli(&hub, tool, account_id.as_deref(), &source).await
+                let det = crate::gitops::derive_semantic_branch(&source);
+                if let Some(ref b) = det {
+                    if crate::gitops::is_strong_ascii_branch(&source, b) {
+                        Some(b.clone())
+                    } else {
+                        generate_branch_name_via_cli(&hub, tool, account_id.as_deref(), &source).await
+                    }
+                } else {
+                    generate_branch_name_via_cli(&hub, tool, account_id.as_deref(), &source).await
+                }
             };
-            if let Some(slug) = slug {
+            if let Some(branch) = branch {
                 let hub2 = hub.clone();
                 let sid2 = sid.clone();
-                let _ = tokio::task::spawn_blocking(move || hub2.apply_auto_worktree_branch_slug(&sid2, &slug)).await;
+                let _ = tokio::task::spawn_blocking(move || hub2.apply_auto_worktree_branch(&sid2, &branch)).await;
             }
         });
     }
@@ -876,33 +1030,32 @@ fn valid_synced_branch_name(s: &str) -> Option<&str> {
     }
 }
 
-/// Choose worktree branch planning: `(auto_slug, prefix, temporary_branch)`
+/// Choose worktree branch planning: `(auto_branch, temporary_branch)`
 pub(super) fn plan_session_worktree_naming(
-    folder_name: &str,
     settings: &DaemonSettings,
     explicit_branch: Option<&str>,
     seed_text: Option<&str>,
-) -> (Option<String>, String, bool) {
-    let prefix = crate::gitops::effective_worktree_branch_prefix(settings);
+) -> (Option<String>, bool) {
     if explicit_branch.map(str::trim).is_some_and(|s| !s.is_empty()) {
-        return (None, prefix, false);
+        return (None, false);
     }
     match crate::gitops::effective_worktree_naming_mode(settings) {
-        WorktreeNamingMode::Off => (Some(folder_name.to_string()), prefix, false),
+        WorktreeNamingMode::Off => (None, false),
         WorktreeNamingMode::Mcp => (
-            Some(folder_name.to_string()),
-            prefix,
-            crate::gitops::effective_allow_ai_session_rename(settings),
+            None,
+            crate::gitops::effective_allow_ai_worktree_rename(settings),
         ),
         WorktreeNamingMode::BackgroundCli => {
-            let seed = seed_text.map(str::trim).filter(|s| !s.is_empty());
-            let semantic = seed.and_then(crate::gitops::derive_semantic_slug);
-            if let (Some(src), Some(sl)) = (seed, semantic.as_deref()) {
-                if crate::gitops::is_strong_ascii_slug(src, sl) {
-                    return (Some(sl.to_string()), prefix, false);
+            if !crate::gitops::has_custom_worktree_naming_prompt(settings) {
+                let seed = seed_text.map(str::trim).filter(|s| !s.is_empty());
+                let semantic = seed.and_then(crate::gitops::derive_semantic_branch);
+                if let (Some(src), Some(br)) = (seed, semantic.as_deref()) {
+                    if crate::gitops::is_strong_ascii_branch(src, br) {
+                        return (Some(br.to_string()), false);
+                    }
                 }
             }
-            (Some(folder_name.to_string()), prefix, true)
+            (None, true)
         }
     }
 }
@@ -932,7 +1085,7 @@ pub(super) fn resolve_branch_slug_cli_target(
 }
 
 #[cfg(test)]
-async fn generate_branch_slug_via_cli(
+async fn generate_branch_name_via_cli(
     _hub: &Arc<Hub>,
     _session_tool: ToolKind,
     _account_id: Option<&str>,
@@ -942,7 +1095,7 @@ async fn generate_branch_slug_via_cli(
 }
 
 #[cfg(not(test))]
-async fn generate_branch_slug_via_cli(
+async fn generate_branch_name_via_cli(
     hub: &Arc<Hub>,
     session_tool: ToolKind,
     account_id: Option<&str>,
@@ -954,9 +1107,11 @@ async fn generate_branch_slug_via_cli(
     let settings = hub.settings.read().unwrap().clone();
     let program = crate::tools::resolve(kind, &settings)?;
     let snippet: String = source_text.chars().take(600).collect();
+    let rules = crate::gitops::effective_worktree_naming_prompt(&settings);
     let prompt = format!(
-        "Generate a concise English git branch slug for this coding task. \
-         Rules: 2 to 5 lowercase ASCII kebab-case words (a-z, 0-9, -), no slashes or prefixes like feat/ or yi/, output ONLY the slug and nothing else.\n\nTask:\n{snippet}"
+        "Generate a concise Git branch name for this coding task.\n\
+         Rules: {rules}\n\
+         Output ONLY the single Git branch name and nothing else (no explanation, no code fences).\n\nTask:\n{snippet}"
     );
     let args: Vec<String> = match kind {
         ToolKind::Claude => [
@@ -1010,7 +1165,7 @@ async fn generate_branch_slug_via_cli(
     .await;
     if let Ok(Ok(output)) = out {
         if output.status.success() {
-            return crate::gitops::parse_generated_branch_slug(&String::from_utf8_lossy(&output.stdout));
+            return crate::gitops::parse_generated_branch_name(&String::from_utf8_lossy(&output.stdout));
         }
     }
     None

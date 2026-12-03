@@ -1664,7 +1664,11 @@ function consoleToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string
     return { label: t('consoleToolReview'), arg: parts.join(' · '), kind: action === 'list' || action === 'findings' ? 'read' : 'other' };
   }
   if (domain === 'worktree') {
-    const parts = [action, str(args, 'branch'), str(args, 'path')].filter(Boolean);
+    if (action === 'rename') {
+      const br = str(args, 'branch') || str(args, 'branchSlug');
+      return { label: t('worktreeToolRename'), arg: br, kind: 'other' };
+    }
+    const parts = [action, str(args, 'branch') || str(args, 'branchSlug'), str(args, 'path')].filter(Boolean);
     return { label: t('consoleToolWorktree'), arg: parts.join(' · '), kind: action === 'list' ? 'read' : 'other' };
   }
   const fq = [domain, action].filter(Boolean).join('.');

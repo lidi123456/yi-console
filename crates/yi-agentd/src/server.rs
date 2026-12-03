@@ -1271,25 +1271,22 @@ pub async fn dispatch(
             tokio::task::spawn_blocking(move || {
                 let root = crate::gitops::worktree_root(&settings);
                 if auto_name {
-                    let prefix = crate::gitops::effective_worktree_branch_prefix(&settings);
                     let style = crate::gitops::effective_worktree_codename_style(&settings);
                     let folder = crate::gitops::pick_worktree_codename(
                         &root,
                         &cwd,
                         &uuid::Uuid::new_v4().to_string(),
                         style,
-                        &prefix,
                     );
                     let effective_branch = if let Some(explicit) = branch {
                         Some(explicit)
                     } else if existing_branch {
                         None
                     } else {
-                        let slug = branch_slug
+                        let desired = branch_slug
                             .as_deref()
-                            .and_then(crate::gitops::parse_generated_branch_slug)
-                            .unwrap_or_else(|| folder.clone());
-                        let desired = crate::gitops::format_worktree_branch(&prefix, &slug);
+                            .and_then(crate::gitops::parse_generated_branch_name)
+                            .unwrap_or_else(|| crate::gitops::format_temporary_worktree_branch(&folder));
                         let dir_input = crate::paths::expand(&cwd);
                         let resolved = crate::gitops::main_repo_root(&dir_input)
                             .or_else(|| crate::gitops::repo_root(&dir_input))

@@ -1,7 +1,7 @@
 //! `worktree` domain for `yi_console` (Yi Console managed Git worktrees & session bindings).
 
 use super::{blocking_confirm, blocking_val, CallCtx, ConfirmExecResult};
-use crate::hub::{EnterWorktreeOutcome, Hub};
+use crate::hub::{EnterWorktreeOutcome, Hub, RenameWorktreeOpts};
 use crate::mcp::{tool_error, tool_ok};
 use crate::mcp_domain::{fq_schema_error, ActionAccess, ActionDef, ActionRoles, DomainEntry};
 use serde_json::{json, Value};
@@ -10,7 +10,7 @@ use std::sync::Arc;
 use yi_proto::{error_codes, ErrorDetail, SessionInfo};
 
 pub const NAME: &str = "worktree";
-pub const SUMMARY: &str = "Manage Yi Console Git worktrees and session bindings (enter, list, add, remove, prune).";
+pub const SUMMARY: &str = "Manage Yi Console Git worktrees and session bindings (enter, rename, list, add, remove, prune).";
 
 pub const ENTRY: DomainEntry = DomainEntry {
     name: NAME,
@@ -54,6 +54,10 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
         "enter" => {
             let (h, sid, a) = (hub.clone(), caller_sid.to_string(), args);
             blocking_val(move || call_worktree_enter(&h, &sid, act, &a)).await
+        }
+        "rename" => {
+            let (h, sid, a) = (hub.clone(), caller_sid.to_string(), args);
+            blocking_val(move || call_worktree_rename(&h, &sid, act, &a)).await
         }
         _ => tool_error(&format!("Unknown action: {NAME}.{}", act.name)),
     }
@@ -119,13 +123,11 @@ pub(crate) async fn execute_confirm_with_detail(
             let base = args["base"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             blocking_confirm(move || {
                 let root = crate::gitops::worktree_root(&settings);
-                let prefix = crate::gitops::effective_worktree_branch_prefix(&settings);
                 let res = if let Some(n) = name.as_deref() {
                     let effective_branch = branch.clone().or_else(|| {
                         branch_slug
                             .as_deref()
-                            .and_then(crate::gitops::parse_generated_branch_slug)
-                            .map(|slug| crate::gitops::format_worktree_branch(&prefix, &slug))
+                            .and_then(crate::gitops::parse_generated_branch_name)
                     });
                     crate::gitops::worktree_add_with(
                         &root,
@@ -143,19 +145,17 @@ pub(crate) async fn execute_confirm_with_detail(
                         &cwd,
                         &uuid::Uuid::new_v4().to_string(),
                         style,
-                        &prefix,
                     );
-                    let slug = branch_slug
+                    let parsed = branch_slug
                         .as_deref()
-                        .and_then(crate::gitops::parse_generated_branch_slug);
+                        .and_then(crate::gitops::parse_generated_branch_name);
                     crate::gitops::worktree_add_session(
                         &root,
                         &cwd,
                         &folder,
                         branch.as_deref(),
-                        slug.as_deref(),
+                        parsed.as_deref(),
                         base.as_deref(),
-                        &prefix,
                         false,
                     )
                     .map(|(wt_path, wt)| json!({"path": wt_path, "branch": wt.branch, "repo": wt.repo_root}))
@@ -295,16 +295,14 @@ fn call_worktree_enter(hub: &Arc<Hub>, caller_sid: &str, act: &ActionDef, args: 
     let resolved_branch: Option<String> = if let Some(b) = explicit_branch {
         Some(b.to_string())
     } else if let Some(raw) = raw_slug {
-        let Some(slug) = crate::gitops::parse_generated_branch_slug(raw) else {
+        let Some(parsed) = crate::gitops::parse_generated_branch_name(raw) else {
             return fq_schema_error(
                 "worktree",
                 act,
-                "Invalid `branchSlug`: expected a concise kebab-case slug (e.g. `isolate-refactor`).",
+                "Invalid `branchSlug`: expected a concise Git branch name (e.g. `refactor/isolate-module`).",
             );
         };
-        let settings = hub.settings.read().unwrap().clone();
-        let prefix = crate::gitops::effective_worktree_branch_prefix(&settings);
-        Some(crate::gitops::format_worktree_branch(&prefix, &slug))
+        Some(parsed)
     } else {
         None
     };
@@ -349,6 +347,52 @@ fn call_worktree_enter(hub: &Arc<Hub>, caller_sid: &str, act: &ActionDef, args: 
     }
 }
 
+fn call_worktree_rename(hub: &Arc<Hub>, caller_sid: &str, act: &ActionDef, args: &Value) -> Value {
+    let raw_branch = args["branch"]
+        .as_str()
+        .or_else(|| args["branchSlug"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(branch) = raw_branch else {
+        return fq_schema_error("worktree", act, "Missing required `branch` (e.g. `feat/add-oauth` or `fix/login-timeout`).");
+    };
+    let expected_branch = args["expectedBranch"].as_str();
+    let only_if_temporary = args["onlyIfTemporary"].as_bool().unwrap_or(false);
+    match hub.rename_session_worktree(
+        caller_sid,
+        RenameWorktreeOpts {
+            branch,
+            expected_branch,
+            only_if_temporary,
+            resolve_collision: only_if_temporary,
+            from_ai: true,
+        },
+    ) {
+        Ok(res) => {
+            let mut parts = Vec::new();
+            if res["branchChanged"].as_bool().unwrap_or(false) {
+                parts.push(format!(
+                    "branch={} -> {}",
+                    res["oldBranch"].as_str().unwrap_or(""),
+                    res["branch"].as_str().unwrap_or("")
+                ));
+            } else if let Some(br) = res["branch"].as_str().filter(|s| !s.is_empty()) {
+                parts.push(format!("branch={br}"));
+            }
+            if let Some(skip) = res["branchSkippedReason"].as_str().filter(|s| !s.is_empty()) {
+                parts.push(format!("branchSkipped: {skip}"));
+            }
+            let summary = if parts.is_empty() {
+                "Worktree branch unchanged.".to_string()
+            } else {
+                format!("Updated worktree branch: {}", parts.join(", "))
+            };
+            tool_ok(&summary, res)
+        }
+        Err(e) => fq_schema_error("worktree", act, &e.to_string()),
+    }
+}
+
 pub static ACTIONS: &[ActionDef] = &[
     ActionDef {
         name: "list",
@@ -373,13 +417,30 @@ pub static ACTIONS: &[ActionDef] = &[
         input_schema: || json!({
             "type": "object",
             "properties": {
-                "branchSlug": {"type": "string", "description": "Optional 2-5 word kebab-case slug (formatted with the host worktree branch prefix)"},
-                "branch": {"type": "string", "description": "Optional explicit branch name (used as-is)"},
+                "branch": {"type": "string", "description": "Optional branch name (e.g. feat/add-oauth, refactor/isolate-module; defaults to a temporary placeholder tmp/<codename>)"},
+                "branchSlug": {"type": "string", "description": "Optional legacy alias for `branch`"},
                 "base": {"type": "string", "description": "Optional base branch/ref (defaults to HEAD)"},
                 "name": {"type": "string", "description": "Optional worktree folder name"}
             }
         }),
-        example: || json!({"branchSlug": "isolate-refactor"}),
+        example: || json!({"branch": "refactor/isolate-module"}),
+    },
+    ActionDef {
+        name: "rename",
+        access: ActionAccess::SelfMetaWrite,
+        roles: ActionRoles::MAIN,
+        summary: "Rename the current session's managed Git worktree branch.",
+        notes: "Only renames the Git branch of the current session's managed, unpushed worktree (e.g. `feat/custom-naming`, `fix/login-timeout`). Optional guards `expectedBranch` and `onlyIfTemporary` skip renaming if the branch was already changed. Never alters main-directory branches, attached worktrees, switched-out/detached HEAD branches, pushed branches (with upstream), side-chat branches, or read-only review sessions.",
+        input_schema: || json!({
+            "type": "object",
+            "required": ["branch"],
+            "properties": {
+                "branch": {"type": "string", "description": "Target Git branch name (e.g. feat/custom-naming, fix/login-timeout)"},
+                "expectedBranch": {"type": "string", "description": "Optional guard: only rename if the managed worktree is still on this exact branch name"},
+                "onlyIfTemporary": {"type": "boolean", "description": "Optional guard: only rename if the worktree branch is still a temporary placeholder branch"}
+            }
+        }),
+        example: || json!({"branch": "fix/login-timeout"}),
     },
     ActionDef {
         name: "add",
@@ -391,12 +452,12 @@ pub static ACTIONS: &[ActionDef] = &[
             "type": "object",
             "properties": {
                 "name": {"type": "string"},
-                "branchSlug": {"type": "string"},
-                "branch": {"type": "string"},
+                "branch": {"type": "string", "description": "Optional branch name (e.g. feat/parallel-experiment; defaults to tmp/<codename>)"},
+                "branchSlug": {"type": "string", "description": "Optional legacy alias for `branch`"},
                 "base": {"type": "string"}
             }
         }),
-        example: || json!({"branchSlug": "parallel-experiment"}),
+        example: || json!({"branch": "feat/parallel-experiment"}),
     },
     ActionDef {
         name: "remove",

@@ -2,6 +2,11 @@ import { McpSettingsCard } from './McpSettingsCard';
 import { openAccountManager } from './AccountManagerModal';
 import { useEffect, useState } from 'react';
 import { getT } from '../i18n';
+import {
+  DEFAULT_SESSION_NAMING_PROMPT,
+  DEFAULT_WORKTREE_NAMING_PROMPT,
+  MAX_CUSTOM_NAMING_PROMPT_CHARS,
+} from '../namingDefaults';
 import { Icon } from './Icon';
 import { errorToast, invalidateSnippets, navigate, redetectTools, toast, useStore } from '../store';
 import { rpc } from '../transport';
@@ -135,50 +140,77 @@ export function SettingsView({ hostId }: { hostId: string }) {
             />
           </label>
           <p className="muted small">{t('worktreeRootHint')}</p>
-          <label>
-            {t('worktreeBranchPrefix')}
-            <input
-              value={s.worktreeBranchPrefix ?? 'yi'}
-              placeholder="yi"
-              onChange={(e) => setS({ ...s, worktreeBranchPrefix: e.target.value })}
-            />
-          </label>
-          <p className="muted small">
-            {t('worktreeBranchPrefixHint', {
-              example: (() => {
-                const raw = s.worktreeBranchPrefix === undefined ? 'yi' : s.worktreeBranchPrefix;
-                const clean = raw
-                  .split(/[/\\]/)
-                  .map((seg) =>
-                    seg
-                      .trim()
-                      .replace(/[^A-Za-z0-9_]+/g, '-')
-                      .replace(/^[.-]+|[.-]+$/g, ''),
-                  )
-                  .filter(Boolean)
-                  .join('/');
-                return clean ? `${clean}/fix-login` : 'fix-login';
-              })(),
-            })}
-          </p>
-          <label>
-            {t('worktreeCodenameStyle')}
-            <select
-              value={s.worktreeCodenameStyle ?? 'nature'}
-              onChange={(e) => setS({ ...s, worktreeCodenameStyle: e.target.value as WorktreeCodenameStyle })}
-            >
-              <option value="nature">{t('codenameNature')}</option>
-              <option value="city">{t('codenameCity')}</option>
-              <option value="short-id">{t('codenameShortId')}</option>
-            </select>
-          </label>
-          <p className="muted small">{t('worktreeCodenameStyleHint')}</p>
           {(() => {
+            const sessionAutoRename = s.sessionAutoRename ?? true;
+            const allowAiSessionRename = s.allowAiSessionRename ?? true;
             const namingMode: WorktreeNamingMode =
               s.worktreeNamingMode ?? (s.worktreeAutoRename === false ? 'off' : 'mcp');
-            const allowAiRename = s.allowAiSessionRename ?? true;
+            const allowAiWorktreeRename = s.allowAiWorktreeRename ?? s.allowAiSessionRename ?? true;
             return (
               <>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={sessionAutoRename}
+                    onChange={(e) =>
+                      setS({
+                        ...s,
+                        sessionAutoRename: e.target.checked,
+                        ...(e.target.checked && s.allowAiSessionRename === false
+                          ? {
+                              allowAiSessionRename: true,
+                              allowAiWorktreeRename: s.allowAiWorktreeRename ?? allowAiWorktreeRename,
+                            }
+                          : {}),
+                      })
+                    }
+                  />
+                  {t('sessionAutoRename')}
+                </label>
+                <p className="muted small">{t('sessionAutoRenameHint')}</p>
+                <label className="check">
+                  <input
+                    type="checkbox"
+                    checked={allowAiSessionRename}
+                    onChange={(e) =>
+                      setS({
+                        ...s,
+                        allowAiSessionRename: e.target.checked,
+                        allowAiWorktreeRename: s.allowAiWorktreeRename ?? allowAiWorktreeRename,
+                      })
+                    }
+                  />
+                  {t('allowAiSessionRename')}
+                </label>
+                <p className="muted small">{t('allowAiSessionRenameHint')}</p>
+                {sessionAutoRename && !allowAiSessionRename && (
+                  <p className="small" style={{ color: 'var(--warn)' }}>
+                    {t('sessionNamingMcpDisabledHint')}
+                  </p>
+                )}
+                <label>
+                  {t('sessionNamingPrompt')}
+                  <textarea
+                    rows={3}
+                    maxLength={MAX_CUSTOM_NAMING_PROMPT_CHARS}
+                    value={s.sessionNamingPrompt ?? ''}
+                    placeholder={DEFAULT_SESSION_NAMING_PROMPT}
+                    onChange={(e) => setS({ ...s, sessionNamingPrompt: e.target.value ? e.target.value : undefined })}
+                  />
+                </label>
+                <p className="muted small">{t('sessionNamingPromptHint')}</p>
+                <label>
+                  {t('worktreeCodenameStyle')}
+                  <select
+                    value={s.worktreeCodenameStyle ?? 'nature'}
+                    onChange={(e) => setS({ ...s, worktreeCodenameStyle: e.target.value as WorktreeCodenameStyle })}
+                  >
+                    <option value="nature">{t('codenameNature')}</option>
+                    <option value="city">{t('codenameCity')}</option>
+                    <option value="short-id">{t('codenameShortId')}</option>
+                  </select>
+                </label>
+                <p className="muted small">{t('worktreeCodenameStyleHint')}</p>
                 <label>
                   {t('worktreeNamingMode')}
                   <select
@@ -189,9 +221,7 @@ export function SettingsView({ hostId }: { hostId: string }) {
                         ...s,
                         worktreeNamingMode: mode,
                         worktreeAutoRename: mode !== 'off',
-                        ...(mode === 'mcp' && s.allowAiSessionRename === false
-                          ? { allowAiSessionRename: true }
-                          : {}),
+                        ...(mode === 'mcp' && !allowAiWorktreeRename ? { allowAiWorktreeRename: true } : {}),
                       });
                     }}
                   >
@@ -204,17 +234,28 @@ export function SettingsView({ hostId }: { hostId: string }) {
                 <label className="check">
                   <input
                     type="checkbox"
-                    checked={allowAiRename}
-                    onChange={(e) => setS({ ...s, allowAiSessionRename: e.target.checked })}
+                    checked={allowAiWorktreeRename}
+                    onChange={(e) => setS({ ...s, allowAiWorktreeRename: e.target.checked })}
                   />
-                  {t('allowAiSessionRename')}
+                  {t('allowAiWorktreeRename')}
                 </label>
-                <p className="muted small">{t('allowAiSessionRenameHint')}</p>
-                {namingMode === 'mcp' && !allowAiRename && (
+                <p className="muted small">{t('allowAiWorktreeRenameHint')}</p>
+                {namingMode === 'mcp' && !allowAiWorktreeRename && (
                   <p className="small" style={{ color: 'var(--warn)' }}>
                     {t('worktreeNamingMcpDisabledHint')}
                   </p>
                 )}
+                <label>
+                  {t('worktreeNamingPrompt')}
+                  <textarea
+                    rows={4}
+                    maxLength={MAX_CUSTOM_NAMING_PROMPT_CHARS}
+                    value={s.worktreeNamingPrompt ?? ''}
+                    placeholder={DEFAULT_WORKTREE_NAMING_PROMPT}
+                    onChange={(e) => setS({ ...s, worktreeNamingPrompt: e.target.value ? e.target.value : undefined })}
+                  />
+                </label>
+                <p className="muted small">{t('worktreeNamingPromptHint')}</p>
               </>
             );
           })()}

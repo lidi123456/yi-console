@@ -121,6 +121,16 @@ describe('worktreePickerModel', () => {
         prunable: false,
       },
       {
+        path: '/data/custom-wt/amber-fox',
+        head: 'bcd',
+        branch: 'tmp/amber-fox',
+        detached: false,
+        isMain: false,
+        isCurrent: false,
+        bare: false,
+        prunable: false,
+      },
+      {
         path: '/data/git/yi-console-p2',
         head: 'def',
         branch: 'feat/p2-turn-checkpoints',
@@ -145,10 +155,12 @@ describe('worktreePickerModel', () => {
       ['main'],
     );
 
-    // After branches load: occupied yi/* moves to tempOccupied, external feature branch stays in primary
+    // After branches load: occupied tmp/* and legacy yi/* move to tempOccupied (even under custom root paths),
+    // while external feature branches stay in primary
     const loaded = partitionBaseBranches({
       branches: [
         { name: 'yi/web-cookie', current: false },
+        { name: 'tmp/amber-fox', current: false },
         { name: 'feat/bots', current: false },
         { name: 'feat/p2-turn-checkpoints', current: false },
         { name: 'main', current: true },
@@ -164,9 +176,9 @@ describe('worktreePickerModel', () => {
     );
     assert.deepEqual(
       loaded.tempOccupied.map((b) => b.name),
-      ['yi/web-cookie'],
+      ['yi/web-cookie', 'tmp/amber-fox'],
     );
-    assert.equal(loaded.totalCount, 4);
+    assert.equal(loaded.totalCount, 5);
 
     // Query filters across both groups
     const filtered = partitionBaseBranches({

@@ -682,6 +682,7 @@ impl Hub {
                 EventBody::UserMessage { text, .. } => {
                     if info.title.trim().is_empty() {
                         info.title = truncate(text.lines().next().unwrap_or(""), 80);
+                        rt.title_auto.store(true, Ordering::Release);
                     }
                     if info.status == SessionStatus::Idle {
                         info.status = SessionStatus::Running;

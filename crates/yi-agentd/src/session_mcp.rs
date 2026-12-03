@@ -264,7 +264,9 @@ fn action_allowed(caller: &SessionInfo, settings: &DaemonSettings, action: &Acti
                 Err("Bot sessions cannot modify metadata via yi_session".into())
             } else if caller.review.is_some() {
                 Err("Code review side chats are read-only and cannot rename sessions or branches".into())
-            } else if !crate::gitops::effective_allow_ai_session_rename(settings) {
+            } else if !crate::gitops::effective_allow_ai_session_rename(settings)
+                && !crate::gitops::effective_allow_ai_worktree_rename(settings)
+            {
                 Err("AI session and branch renaming via MCP is disabled in host settings".into())
             } else {
                 Ok(())
@@ -292,7 +294,8 @@ fn call_guide(hub: &crate::hub::Hub, caller_sid: &str, args: &Value) -> Value {
         "sideChat": caller.side_chat,
         "readOnlyReview": caller.review.is_some(),
         "worktree": wt_ctx,
-        "branchPrefix": crate::gitops::effective_worktree_branch_prefix(&settings),
+        "allowAiSessionRename": crate::gitops::effective_allow_ai_session_rename(&settings),
+        "allowAiWorktreeRename": crate::gitops::effective_allow_ai_worktree_rename(&settings),
     });
     let requested = args["action"].as_str();
     SESSION_DOMAIN.render_guide(
@@ -330,6 +333,10 @@ pub(crate) fn call_rename(
     args: &Value,
 ) -> Value {
     let title = args.get("title").and_then(Value::as_str);
+    let only_if_auto_title = args
+        .get("onlyIfAuto")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let branch_slug = args.get("branchSlug").and_then(Value::as_str);
     let branch = args.get("branch").and_then(Value::as_str);
     let expected_branch = args.get("expectedBranch").and_then(Value::as_str);
@@ -337,19 +344,27 @@ pub(crate) fn call_rename(
         .get("onlyIfTemporary")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    if title.map(str::trim).filter(|s| !s.is_empty()).is_none()
-        && branch_slug.map(str::trim).filter(|s| !s.is_empty()).is_none()
-        && branch.map(str::trim).filter(|s| !s.is_empty()).is_none()
-    {
+    let has_title = title.map(str::trim).filter(|s| !s.is_empty()).is_some();
+    let has_branch = branch_slug.map(str::trim).filter(|s| !s.is_empty()).is_some()
+        || branch.map(str::trim).filter(|s| !s.is_empty()).is_some();
+    if !has_title && !has_branch {
         return schema_error(
             action,
             "Provide at least one of `title`, `branchSlug`, or `branch`.",
         );
     }
+    let settings = hub.settings.read().unwrap().clone();
+    if has_title && !crate::gitops::effective_allow_ai_session_rename(&settings) {
+        return tool_error("AI session title renaming via MCP is disabled in host settings");
+    }
+    if has_branch && !crate::gitops::effective_allow_ai_worktree_rename(&settings) {
+        return tool_error("AI worktree branch renaming via MCP is disabled in host settings");
+    }
     match hub.rename_session_meta(
         caller_sid,
         crate::hub::RenameSessionMetaOpts {
             title,
+            only_if_auto_title,
             branch_slug,
             exact_branch: branch,
             expected_branch,
@@ -1181,20 +1196,21 @@ static SESSION_ACTIONS: &[ActionDef] = &[
         access: ActionAccess::SelfMetaWrite,
         roles: ActionRoles::MAIN_AND_SIDE,
         summary: "Update the current session's title and/or its managed Git worktree branch.",
-        notes: "Only updates the current session. Pass `title` (<= 80 chars, in the user's language) and/or `branchSlug` (2-5 lowercase ASCII kebab-case words; configured prefix & collision suffix are added automatically). Pass exact `branch` only when the user explicitly specified a full branch name with prefix. Optional guards `expectedBranch` and `onlyIfTemporary` skip branch renaming if the worktree branch was already changed. Never alters main-directory branches, attached worktrees, switched-out/detached HEAD branches, pushed branches (with upstream), side-chat branches, or read-only review sessions.",
+        notes: "Only updates the current session. Pass `title` (<= 80 chars, in the user's language) and/or `branch` (e.g. `feat/add-oauth`, `fix/login-timeout`). Optional guards `onlyIfAuto`, `expectedBranch`, and `onlyIfTemporary` skip renaming if already changed. Never alters main-directory branches, attached worktrees, switched-out/detached HEAD branches, pushed branches (with upstream), side-chat branches, or read-only review sessions.",
         input_schema: || {
             json!({
                 "type": "object",
                 "properties": {
                     "title": {"type": "string", "description": "Concise session title in the user's language (<= 80 chars)"},
-                    "branchSlug": {"type": "string", "description": "2-5 lowercase English kebab-case words without prefix (e.g. fix-login-timeout)"},
-                    "branch": {"type": "string", "description": "Exact full Git branch name, ONLY when the user explicitly specified a full branch name"},
+                    "onlyIfAuto": {"type": "boolean", "description": "Optional guard: only rename the title if it has not been finalized manually or by AI"},
+                    "branch": {"type": "string", "description": "Target Git branch name (e.g. feat/add-oauth, fix/login-timeout)"},
+                    "branchSlug": {"type": "string", "description": "Legacy alias for `branch` (e.g. fix/login-timeout)"},
                     "expectedBranch": {"type": "string", "description": "Optional guard: only rename the Git branch if the managed worktree is still on this exact branch name"},
                     "onlyIfTemporary": {"type": "boolean", "description": "Optional guard: only rename the Git branch if it is still a temporary placeholder branch"}
                 }
             })
         },
-        example: || json!({"title": "Fix login timeout", "branchSlug": "fix-login-timeout"}),
+        example: || json!({"title": "Fix login timeout", "branch": "fix/login-timeout"}),
     },
 ];
 

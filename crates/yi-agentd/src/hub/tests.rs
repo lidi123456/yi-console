@@ -749,7 +749,10 @@ async fn queue_kept_across_restart_and_held() {
 
 #[tokio::test]
 async fn queue_edit_move_pause_resume() {
-    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let hub = Hub::new(
+        crate::store::Store::open_memory().unwrap(),
+        DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
+    );
     let mut rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
     let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
     for t in ["a", "b", "c"] {
@@ -848,7 +851,10 @@ fn limit_phases(hub: &Hub, id: &str) -> Vec<String> {
 
 #[tokio::test]
 async fn auto_resume_flow() {
-    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let hub = Hub::new(
+        crate::store::Store::open_memory().unwrap(),
+        DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
+    );
     let mut rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
     let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
     hub.get("s").unwrap().queue.lock().unwrap().push_back(Queued { id: "q".into(), text: "later".into(), images: vec![], now: false, origin: None, reads: vec![] });
@@ -1563,7 +1569,10 @@ fn launch_if_stopped_preserves_existing_process_when_resume_races_deliver() {
 
 #[tokio::test]
 async fn clear_resets_pending_handoff_and_failover_state() {
-    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let hub = Hub::new(
+        Store::open_memory().unwrap(),
+        DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
+    );
     let rx = live(&hub, "s-clear", SessionMode::Structured, SessionStatus::Idle, 1);
     let rt = hub.get("s-clear").unwrap();
     rt.turn.lock().unwrap().pending_handoff = Some("<yi-account-handoff>\nstale summary\n</yi-account-handoff>".into());
@@ -2611,7 +2620,7 @@ async fn session_worktree_enter_attach_and_safe_delete_cleanup() {
 
     let migrated = hub.enter_worktree(sid1, Some("dirty-wt"), None, None).unwrap();
     let wt1 = migrated.worktree.clone().expect("worktree metadata must be attached");
-    assert_eq!(wt1.branch, "yi/dirty-wt");
+    assert_eq!(wt1.branch, "tmp/dirty-wt");
     assert!(Path::new(&migrated.cwd).starts_with(&wt_root));
     assert!(migrated.external_id.is_none());
     assert!(test_pending_handoff(&hub, sid1).is_some_and(|h| h.contains("<yi-workspace-handoff>")));
@@ -2749,7 +2758,6 @@ async fn worktree_rename_sync_prefix_and_auto_rename() {
 
     let settings = DaemonSettings {
         worktree_root: Some(wt_root.to_string_lossy().to_string()),
-        worktree_branch_prefix: Some("feat/".into()),
         worktree_auto_rename: Some(true),
         ..Default::default()
     };
@@ -2762,7 +2770,7 @@ async fn worktree_rename_sync_prefix_and_auto_rename() {
     let wt_info = hub.enter_worktree(sid1, None, None, None).unwrap();
     let orig_dir = wt_info.cwd.clone();
     let orig_branch = wt_info.worktree.as_ref().unwrap().branch.clone();
-    assert!(orig_branch.starts_with("feat/"), "{orig_branch}");
+    assert!(orig_branch.starts_with("tmp/"), "{orig_branch}");
     assert!(wt_info.worktree.as_ref().unwrap().temporary_branch);
 
     let sid2 = "55555555-5555-5555-5555-555555555555";
@@ -2844,26 +2852,18 @@ async fn worktree_rename_sync_prefix_and_auto_rename() {
         "feat/ext-live"
     );
 
-    // 3. Auto-rename skips manually renamed (non-temporary) branches, works on temporary ones, and respects prefix=""
-    assert!(!hub.apply_auto_worktree_branch_slug(sid1, "should-skip").unwrap());
-    {
-        *hub.settings.write().unwrap() = DaemonSettings {
-            worktree_root: Some(wt_root.to_string_lossy().to_string()),
-            worktree_branch_prefix: Some(String::new()),
-            worktree_auto_rename: Some(true),
-            ..Default::default()
-        };
-    }
+    // 3. Auto-rename skips manually renamed (non-temporary) branches and preserves semantic prefixes directly
+    assert!(!hub.apply_auto_worktree_branch(sid1, "fix/should-skip").unwrap());
     let sid3 = "66666666-6666-6666-6666-666666666666";
     let _rx3 = live(&hub, sid3, SessionMode::Structured, SessionStatus::Idle, 1);
     hub.get(sid3).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
     let wt3 = hub.enter_worktree(sid3, None, None, None).unwrap();
     let wt3_branch = wt3.worktree.as_ref().unwrap().branch.clone();
-    assert!(wt3_branch.contains('-') && !wt3_branch.starts_with("yi/"), "{wt3_branch}");
+    assert!(wt3_branch.starts_with("tmp/"), "{wt3_branch}");
     assert!(wt3.worktree.as_ref().unwrap().temporary_branch);
-    assert!(hub.apply_auto_worktree_branch_slug(sid3, "fix-review-panel").unwrap());
+    assert!(hub.apply_auto_worktree_branch(sid3, "fix/review-panel").unwrap());
     let wt3_after = hub.info(sid3).unwrap();
-    assert_eq!(wt3_after.worktree.as_ref().unwrap().branch, "fix-review-panel");
+    assert_eq!(wt3_after.worktree.as_ref().unwrap().branch, "fix/review-panel");
     assert!(!wt3_after.worktree.as_ref().unwrap().temporary_branch);
 
     // 4. Auto-rename skips branches that already have a remote upstream (pushed)
@@ -2876,7 +2876,7 @@ async fn worktree_rename_sync_prefix_and_auto_rename() {
     let wt4 = hub.enter_worktree(sid4, None, None, None).unwrap();
     let wt4_branch = wt4.worktree.as_ref().unwrap().branch.clone();
     run(Path::new(&wt4.cwd), &["push", "-qu", "origin", &wt4_branch]);
-    assert!(!hub.apply_auto_worktree_branch_slug(sid4, "should-not-rename-pushed").unwrap());
+    assert!(!hub.apply_auto_worktree_branch(sid4, "fix/should-not-rename-pushed").unwrap());
     assert_eq!(hub.info(sid4).unwrap().worktree.as_ref().unwrap().branch, wt4_branch);
 }
 
@@ -2923,7 +2923,7 @@ fn session_domain_mcp_rename_worktree_naming_modes_and_short_id_compat() {
     let wt1 = hub.enter_worktree(sid1, None, None, None).unwrap();
     let wt1_dir = wt1.cwd.clone();
     let wt1_init_branch = wt1.worktree.as_ref().unwrap().branch.clone();
-    assert!(wt1_init_branch.starts_with("yi/"), "{wt1_init_branch}");
+    assert!(wt1_init_branch.starts_with("tmp/"), "{wt1_init_branch}");
     assert!(wt1.worktree.as_ref().unwrap().temporary_branch);
 
     let t1 = ticket_of(sid1);
@@ -2936,23 +2936,23 @@ fn session_domain_mcp_rename_worktree_naming_modes_and_short_id_compat() {
     let guide_actions: Vec<&str> = guide["structuredContent"]["actions"].as_array().unwrap().iter().filter_map(|a| a["name"].as_str()).collect();
     assert_eq!(guide_actions, vec!["read", "list_related", "rename"]);
 
-    // session_call(rename) updates both title and managed worktree branch, keeping directory intact
+    // session_call(rename) updates both title and managed worktree branch (preserving semantic prefix), keeping directory intact
     let renamed = smcp.mcp(&hub, sid1, &t1, json!({
         "method": "tools/call",
         "params": {
             "name": "session_call",
-            "arguments": {"action": "rename", "args": {"title": "排查 Worktree 命名规则", "branchSlug": "inspect-worktree-naming"}}
+            "arguments": {"action": "rename", "args": {"title": "排查 Worktree 命名规则", "branchSlug": "feat/inspect-worktree-naming"}}
         }
     })).unwrap();
     assert_eq!(renamed["isError"], false);
     assert_eq!(renamed["structuredContent"]["title"], "排查 Worktree 命名规则");
-    assert_eq!(renamed["structuredContent"]["branch"], "yi/inspect-worktree-naming");
+    assert_eq!(renamed["structuredContent"]["branch"], "feat/inspect-worktree-naming");
     assert_eq!(renamed["structuredContent"]["branchChanged"], true);
 
     let info1 = hub.info(sid1).unwrap();
     assert_eq!(info1.cwd, wt1_dir);
     assert_eq!(info1.title, "排查 Worktree 命名规则");
-    assert_eq!(info1.worktree.as_ref().unwrap().branch, "yi/inspect-worktree-naming");
+    assert_eq!(info1.worktree.as_ref().unwrap().branch, "feat/inspect-worktree-naming");
     assert!(!info1.worktree.as_ref().unwrap().temporary_branch);
 
     // session_call(list_related) works through the domain router
@@ -3037,10 +3037,10 @@ fn session_domain_mcp_rename_worktree_naming_modes_and_short_id_compat() {
     let remote = d.path().join("remote.git");
     run(d.path(), &["init", "--bare", "-q", &remote.to_string_lossy()]);
     run(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
-    run(Path::new(&wt1_dir), &["push", "-qu", "origin", "yi/inspect-worktree-naming"]);
+    run(Path::new(&wt1_dir), &["push", "-qu", "origin", "feat/inspect-worktree-naming"]);
     let pushed_err = smcp.mcp(&hub, sid1, &t1, json!({
         "method": "tools/call",
-        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"branchSlug": "overwrite-pushed"}}}
+        "params": {"name": "session_call", "arguments": {"action": "rename", "args": {"branchSlug": "fix/overwrite-pushed"}}}
     })).unwrap();
     assert_eq!(pushed_err["isError"], true);
 
@@ -3054,15 +3054,15 @@ fn session_domain_mcp_rename_worktree_naming_modes_and_short_id_compat() {
     let _rx_c = live(&hub, sid_compat, SessionMode::Structured, SessionStatus::Idle, 1);
     hub.get(sid_compat).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
     let wt_compat = hub.enter_worktree(sid_compat, None, None, None).unwrap();
-    assert_eq!(wt_compat.worktree.as_ref().unwrap().branch, "yi/s-abcdef12");
+    assert_eq!(wt_compat.worktree.as_ref().unwrap().branch, "tmp/s-abcdef12");
     assert!(!wt_compat.worktree.as_ref().unwrap().temporary_branch);
 
-    // 7) Mcp mode with allow_ai_session_rename = false must not leave temporary_branch stuck true
+    // 7) Mcp mode with allow_ai_worktree_rename = false must not leave temporary_branch stuck true
     {
         let mut s = hub.settings.write().unwrap();
         s.worktree_codename_style = Some(WorktreeCodenameStyle::Nature);
         s.worktree_naming_mode = Some(WorktreeNamingMode::Mcp);
-        s.allow_ai_session_rename = Some(false);
+        s.allow_ai_worktree_rename = Some(false);
     }
     let sid_mcp_off = "44444444-4444-4444-4444-444444444444";
     let _rx_mo = live(&hub, sid_mcp_off, SessionMode::Structured, SessionStatus::Idle, 1);
@@ -3075,6 +3075,7 @@ fn session_domain_mcp_rename_worktree_naming_modes_and_short_id_compat() {
         let mut s = hub.settings.write().unwrap();
         s.worktree_naming_mode = Some(WorktreeNamingMode::Mcp);
         s.allow_ai_session_rename = Some(true);
+        s.allow_ai_worktree_rename = Some(true);
     }
 
     // 8) Managed-branch ownership guard, expectedBranch/onlyIfTemporary guards, and atomic title+branch failure
@@ -3137,12 +3138,13 @@ fn session_domain_mcp_rename_worktree_naming_modes_and_short_id_compat() {
     assert_eq!(hub.info(sid_guard).unwrap().worktree.as_ref().unwrap().branch, "yi/manual-branch");
     assert_eq!(crate::gitops::current_branch(Path::new(&wt_guard_dir)).as_deref(), Some("yi/manual-branch"));
 
-    // 9) `<yi-session-naming>` carries `expectedBranch`/`onlyIfTemporary` and preserves pre-existing session titles
+    // 9) `<yi-session-naming>` splits `session.rename` & `worktree.rename`, carries guards, and preserves pre-existing titles
     let sid_untitled = "66666666-6666-6666-6666-666666666666";
     let _rx_u0 = live(&hub, sid_untitled, SessionMode::Structured, SessionStatus::Idle, 1);
     hub.get(sid_untitled).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
     let wt_u = hub.enter_worktree(sid_untitled, None, None, None).unwrap();
     let wt_u_branch = wt_u.worktree.as_ref().unwrap().branch.clone();
+    assert!(wt_u_branch.starts_with("tmp/"), "{wt_u_branch}");
     let rt_u = hub.get(sid_untitled).unwrap();
     let (tx_u, mut rx_u) = mpsc::unbounded_channel();
     rt_u.proc.lock().unwrap().cmd = Some(tx_u);
@@ -3152,20 +3154,17 @@ fn session_domain_mcp_rename_worktree_naming_modes_and_short_id_compat() {
         other => panic!("expected Send, got {other:?}"),
     };
     assert!(prompt_u.contains("<yi-session-naming>"), "{prompt_u}");
-    assert!(prompt_u.contains("\"title\":"), "{prompt_u}");
-    assert!(prompt_u.contains("\"branchSlug\":"), "{prompt_u}");
+    assert!(prompt_u.contains("\"action\":\"session.rename\""), "{prompt_u}");
+    assert!(prompt_u.contains("\"onlyIfAuto\":true"), "{prompt_u}");
+    assert!(prompt_u.contains("\"action\":\"worktree.rename\""), "{prompt_u}");
     assert!(prompt_u.contains(&format!("\"expectedBranch\":\"{wt_u_branch}\"")), "{prompt_u}");
     assert!(prompt_u.contains("\"onlyIfTemporary\":true"), "{prompt_u}");
+    assert!(prompt_u.contains("feat, fix, refactor"), "{prompt_u}");
 
     let sid_titled = "77777777-7777-7777-7777-777777777777";
     let _rx_t0 = live(&hub, sid_titled, SessionMode::Structured, SessionStatus::Idle, 1);
-    {
-        let rt_t = hub.get(sid_titled).unwrap();
-        let mut info = rt_t.info.lock().unwrap();
-        info.cwd = repo.to_string_lossy().to_string();
-        info.title = "Keep Existing Title".into();
-        hub.store.save_session(&info).unwrap();
-    }
+    hub.get(sid_titled).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    hub.rename(sid_titled, "Keep Existing Title").unwrap();
     let wt_t = hub.enter_worktree(sid_titled, None, None, None).unwrap();
     let wt_t_branch = wt_t.worktree.as_ref().unwrap().branch.clone();
     let rt_t = hub.get(sid_titled).unwrap();
@@ -3177,8 +3176,8 @@ fn session_domain_mcp_rename_worktree_naming_modes_and_short_id_compat() {
         other => panic!("expected Send, got {other:?}"),
     };
     assert!(prompt_t.contains("<yi-session-naming>"), "{prompt_t}");
-    assert!(!prompt_t.contains("\"title\":"), "should not instruct overwriting existing title: {prompt_t}");
-    assert!(prompt_t.contains("\"branchSlug\":"), "{prompt_t}");
+    assert!(!prompt_t.contains("\"action\":\"session.rename\""), "should not instruct overwriting existing title: {prompt_t}");
+    assert!(prompt_t.contains("\"action\":\"worktree.rename\""), "{prompt_t}");
     assert!(prompt_t.contains(&format!("\"expectedBranch\":\"{wt_t_branch}\"")), "{prompt_t}");
     assert!(prompt_t.contains("\"onlyIfTemporary\":true"), "{prompt_t}");
 }
@@ -4297,7 +4296,10 @@ async fn auto_resume_paused_restore_and_dismiss_flow() {
 
 #[tokio::test]
 async fn auto_resume_restore_after_user_cancel_and_manual_send_clears_tripped() {
-    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let hub = Hub::new(
+        crate::store::Store::open_memory().unwrap(),
+        DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
+    );
     let mut rx = live(&hub, "s-cancel", SessionMode::Structured, SessionStatus::Running, 0);
     let em = Emitter { hub: hub.clone(), sid: "s-cancel".into(), gen: 0 };
 
@@ -5398,7 +5400,6 @@ async fn console_mcp_worktree_enter_defers_while_running_and_prefixes_slug() {
 
     let mut settings = DaemonSettings::default();
     settings.worktree_root = Some(wt_root.to_string_lossy().to_string());
-    settings.worktree_branch_prefix = Some("yi".into());
     let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
     // Use realistic generation >= 1 so retiring the process increments gen and exercises post-migration queue drain
     let mut rx = live(&hub, "s-wt", SessionMode::Structured, SessionStatus::Running, 1);
@@ -5418,7 +5419,7 @@ async fn console_mcp_worktree_enter_defers_while_running_and_prefixes_slug() {
     let tok = ticket["ticket"].as_str().unwrap().to_string();
 
     // Calling worktree.enter during an active Running turn must schedule instead of failing,
-    // and branchSlug must receive the configured worktreeBranchPrefix.
+    // and preserve semantic branch names directly without prepending any global prefix.
     let res = cmcp
         .mcp(
             &hub,
@@ -5430,7 +5431,7 @@ async fn console_mcp_worktree_enter_defers_while_running_and_prefixes_slug() {
                     "name": "yi_call",
                     "arguments": {
                         "action": "worktree.enter",
-                        "args": {"branchSlug": "isolate-refactor"}
+                        "args": {"branchSlug": "refactor/isolate-module"}
                     }
                 }
             }),
@@ -5440,7 +5441,7 @@ async fn console_mcp_worktree_enter_defers_while_running_and_prefixes_slug() {
     assert_eq!(res["isError"], false, "{res}");
     assert_eq!(res["structuredContent"]["scheduled"], true);
     assert_eq!(res["structuredContent"]["deferredUntilTurnEnd"], true);
-    assert_eq!(res["structuredContent"]["branch"], "yi/isolate-refactor");
+    assert_eq!(res["structuredContent"]["branch"], "refactor/isolate-module");
     assert!(hub.info("s-wt").unwrap().worktree.is_none());
 
     // Queue a message while pending_enter_worktree is active: must queue instead of steering into old process
@@ -5491,7 +5492,7 @@ async fn console_mcp_worktree_enter_defers_while_running_and_prefixes_slug() {
 
     let after = hub.info("s-wt").unwrap();
     let wt = after.worktree.expect("session should have migrated into worktree once settled");
-    assert_eq!(wt.branch, "yi/isolate-refactor");
+    assert_eq!(wt.branch, "refactor/isolate-module");
     assert_ne!(after.cwd, repo.to_string_lossy().to_string());
     assert!(
         hub.get("s-wt").unwrap().proc.lock().unwrap().generation > 1,
@@ -5727,10 +5728,9 @@ async fn console_mcp_worktree_remove_canonical_guard_and_prune_skips_open_sessio
         &wt_root,
         &repo.to_string_lossy(),
         "free-wt",
-        Some("yi/free-wt"),
+        Some("feat/free-wt"),
         None,
         None,
-        "yi",
         false,
     )
     .unwrap();
@@ -5738,10 +5738,9 @@ async fn console_mcp_worktree_remove_canonical_guard_and_prune_skips_open_sessio
         &wt_root,
         &repo.to_string_lossy(),
         "bound-wt",
-        Some("yi/bound-wt"),
+        Some("feat/bound-wt"),
         None,
         None,
-        "yi",
         false,
     )
     .unwrap();
@@ -6122,4 +6121,247 @@ async fn console_mcp_session_search_guards_and_confirm_persistence() {
     assert_eq!(rej["status"], "rejected");
     assert_eq!(rej["resultSummary"], "Rejected by user");
     assert!(hub2.store.load_console_pending_confirms().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn console_mcp_split_session_and_worktree_rename_with_custom_prompts_and_non_git_auto_naming() {
+    let dir = tempfile::tempdir().unwrap();
+    let non_git = dir.path().join("plain-folder");
+    let repo = dir.path().join("repo");
+    let wt_root = dir.path().join("wts");
+    std::fs::create_dir_all(&non_git).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    init_test_git_repo(&repo);
+
+    let settings = DaemonSettings {
+        worktree_root: Some(wt_root.to_string_lossy().to_string()),
+        session_auto_rename: Some(true),
+        allow_ai_session_rename: Some(true),
+        allow_ai_worktree_rename: Some(true),
+        session_naming_prompt: Some("Use short Chinese title with <= 12 chars".into()),
+        worktree_naming_prompt: Some("Always use feat/<slug> or fix/<slug> with team rules".into()),
+        ..Default::default()
+    };
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+    let cmcp = crate::console_mcp::ConsoleMcp::new(dir.path().join("tickets"));
+    let ticket_of = |sid: &str, cwd: &Path| {
+        cmcp.ensure_session(sid, cwd, false).unwrap();
+        let v: Value = serde_json::from_slice(&std::fs::read(dir.path().join("tickets").join(format!("{sid}.json"))).unwrap()).unwrap();
+        v["ticket"].as_str().unwrap().to_string()
+    };
+
+    // 1) Non-Git session gets first-turn session.rename hint with custom session prompt,
+    //    hides worktree.rename in yi_guide, and preserves manual titles when onlyIfAuto is true.
+    let sid_ng = "s-non-git";
+    let mut rx_ng = live(&hub, sid_ng, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_ng).unwrap().info.lock().unwrap().cwd = non_git.to_string_lossy().to_string();
+    let tok_ng = ticket_of(sid_ng, &non_git);
+
+    let guide_wt_ng = cmcp
+        .mcp(&hub, sid_ng, &tok_ng, json!({"method": "tools/call", "params": {"name": "yi_guide", "arguments": {"domain": "worktree"}}}))
+        .await
+        .unwrap();
+    let wt_actions_ng: Vec<&str> = guide_wt_ng["structuredContent"]["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["name"].as_str())
+        .collect();
+    assert!(!wt_actions_ng.contains(&"worktree.rename"), "non-Git session must not expose worktree.rename: {wt_actions_ng:?}");
+
+    let blocked_wt_ng = cmcp
+        .mcp(&hub, sid_ng, &tok_ng, json!({
+            "method": "tools/call",
+            "params": {"name": "yi_call", "arguments": {"action": "worktree.rename", "args": {"branch": "feat/nope"}}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(blocked_wt_ng["isError"], true);
+
+    let rt_ng = hub.get(sid_ng).unwrap();
+    hub.deliver(&rt_ng, &hub.info(sid_ng).unwrap(), "帮我整理一下这份非 Git 目录的笔记内容", vec![], vec![], None).unwrap();
+    let prompt_ng = match rx_ng.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(prompt_ng.contains("<yi-session-naming>"), "{prompt_ng}");
+    assert!(prompt_ng.contains("\"action\":\"session.rename\""), "{prompt_ng}");
+    assert!(prompt_ng.contains("\"onlyIfAuto\":true"), "{prompt_ng}");
+    assert!(prompt_ng.contains("Use short Chinese title with <= 12 chars"), "{prompt_ng}");
+    assert!(!prompt_ng.contains("\"action\":\"worktree.rename\""), "{prompt_ng}");
+    // emit_user_message populates an immediate fallback title while title_auto stays true
+    assert!(!hub.info(sid_ng).unwrap().title.is_empty());
+
+    // Calling session.rename with onlyIfAuto: true upgrades the fallback title cleanly
+    let ren_title = cmcp
+        .mcp(&hub, sid_ng, &tok_ng, json!({
+            "method": "tools/call",
+            "params": {"name": "yi_call", "arguments": {"action": "session.rename", "args": {"title": "整理目录笔记", "onlyIfAuto": true}}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(ren_title["isError"], false, "{ren_title}");
+    assert_eq!(ren_title["structuredContent"]["title"], "整理目录笔记");
+    assert_eq!(ren_title["structuredContent"]["titleChanged"], true);
+
+    // Calling session.rename again with onlyIfAuto: true skips without overwriting finalized/manual title
+    hub.rename(sid_ng, "用户手改标题").unwrap();
+    let skip_auto = cmcp
+        .mcp(&hub, sid_ng, &tok_ng, json!({
+            "method": "tools/call",
+            "params": {"name": "yi_call", "arguments": {"action": "session.rename", "args": {"title": "不应覆盖", "onlyIfAuto": true}}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(skip_auto["isError"], false, "{skip_auto}");
+    assert_eq!(skip_auto["structuredContent"]["titleChanged"], false);
+    assert!(skip_auto["structuredContent"]["titleSkippedReason"].as_str().is_some());
+    assert_eq!(hub.info(sid_ng).unwrap().title, "用户手改标题");
+
+    // 2) Managed worktree session gets parallel session.rename + worktree.rename with custom prompts,
+    //    works in plan mode, and preserves feat/ prefix directly without any global prefix.
+    let sid_wt = "s-wt-split";
+    let _rx0 = live(&hub, sid_wt, SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get(sid_wt).unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = repo.to_string_lossy().to_string();
+        i.permission_mode = Some("plan".into());
+        hub.store.save_session(&i).unwrap();
+    }
+    let wt_info = hub.enter_worktree(sid_wt, None, None, None).unwrap();
+    let wt_br = wt_info.worktree.as_ref().unwrap().branch.clone();
+    assert!(wt_br.starts_with("tmp/"), "{wt_br}");
+    let tok_wt = ticket_of(sid_wt, Path::new(&wt_info.cwd));
+
+    let rt_wt = hub.get(sid_wt).unwrap();
+    let (tx_wt, mut rx_wt) = mpsc::unbounded_channel();
+    rt_wt.proc.lock().unwrap().cmd = Some(tx_wt);
+    hub.deliver(&rt_wt, &hub.info(sid_wt).unwrap(), "implement custom naming prompt", vec![], vec![], None).unwrap();
+    let prompt_wt = match rx_wt.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(prompt_wt.contains("\"action\":\"session.rename\""), "{prompt_wt}");
+    assert!(prompt_wt.contains("\"action\":\"worktree.rename\""), "{prompt_wt}");
+    assert!(prompt_wt.contains("Use short Chinese title with <= 12 chars"), "{prompt_wt}");
+    assert!(prompt_wt.contains("Always use feat/<slug> or fix/<slug> with team rules"), "{prompt_wt}");
+
+    // Even in read-only plan mode, SelfMetaWrite worktree.rename succeeds and keeps feat/ prefix intact
+    let ren_br = cmcp
+        .mcp(&hub, sid_wt, &tok_wt, json!({
+            "method": "tools/call",
+            "params": {"name": "yi_call", "arguments": {"action": "worktree.rename", "args": {
+                "branch": "feat/custom-naming-prompt",
+                "expectedBranch": wt_br,
+                "onlyIfTemporary": true
+            }}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(ren_br["isError"], false, "{ren_br}");
+    assert_eq!(ren_br["structuredContent"]["branch"], "feat/custom-naming-prompt");
+    assert_eq!(ren_br["structuredContent"]["branchChanged"], true);
+    assert_eq!(hub.info(sid_wt).unwrap().worktree.as_ref().unwrap().branch, "feat/custom-naming-prompt");
+
+    // 3) Independent toggles: disabling allow_ai_session_rename blocks session.rename while keeping worktree.rename enabled
+    {
+        let mut s = hub.settings.write().unwrap();
+        s.allow_ai_session_rename = Some(false);
+        s.allow_ai_worktree_rename = Some(true);
+    }
+    let blocked_sess = cmcp
+        .mcp(&hub, sid_wt, &tok_wt, json!({
+            "method": "tools/call",
+            "params": {"name": "yi_call", "arguments": {"action": "session.rename", "args": {"title": "Blocked"}}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(blocked_sess["isError"], true);
+    let ok_wt = cmcp
+        .mcp(&hub, sid_wt, &tok_wt, json!({
+            "method": "tools/call",
+            "params": {"name": "yi_call", "arguments": {"action": "worktree.rename", "args": {"branch": "fix/rename-still-allowed"}}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(ok_wt["isError"], false, "{ok_wt}");
+    assert_eq!(hub.info(sid_wt).unwrap().worktree.as_ref().unwrap().branch, "fix/rename-still-allowed");
+
+    // 4) Disabling session_auto_rename suppresses first-turn title hint while still allowing explicit session.rename
+    {
+        let mut s = hub.settings.write().unwrap();
+        s.session_auto_rename = Some(false);
+        s.allow_ai_session_rename = Some(true);
+    }
+    let sid_no_auto = "s-no-auto-title";
+    let mut rx_na = live(&hub, sid_no_auto, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_no_auto).unwrap().info.lock().unwrap().cwd = non_git.to_string_lossy().to_string();
+    let rt_na = hub.get(sid_no_auto).unwrap();
+    hub.deliver(&rt_na, &hub.info(sid_no_auto).unwrap(), "just chatting", vec![], vec![], None).unwrap();
+    let prompt_na = match rx_na.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(!prompt_na.contains("<yi-session-naming>"), "auto-title disabled must not inject hint: {prompt_na}");
+    let tok_na = ticket_of(sid_no_auto, &non_git);
+    let verbal_ren = cmcp
+        .mcp(&hub, sid_no_auto, &tok_na, json!({
+            "method": "tools/call",
+            "params": {"name": "yi_call", "arguments": {"action": "session.rename", "args": {"title": "Verbal Rename OK"}}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(verbal_ren["isError"], false, "{verbal_ren}");
+    assert_eq!(hub.info(sid_no_auto).unwrap().title, "Verbal Rename OK");
+
+    // 5) BackgroundCli mode respects custom worktree_naming_prompt even for English prompts
+    let bg_default = DaemonSettings {
+        worktree_naming_mode: Some(WorktreeNamingMode::BackgroundCli),
+        ..Default::default()
+    };
+    assert_eq!(
+        plan_session_worktree_naming(&bg_default, None, Some("Fix login timeout")),
+        (Some("fix/login-timeout".into()), false)
+    );
+    let bg_custom = DaemonSettings {
+        worktree_naming_mode: Some(WorktreeNamingMode::BackgroundCli),
+        worktree_naming_prompt: Some("Use team/PROJ-123/<slug>".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        plan_session_worktree_naming(&bg_custom, None, Some("Fix login timeout")),
+        (None, true)
+    );
+
+    // maybe_auto_rename_worktree with a custom prompt skips the built-in English heuristic
+    {
+        let mut s = hub.settings.write().unwrap();
+        s.worktree_naming_mode = Some(WorktreeNamingMode::BackgroundCli);
+        s.worktree_naming_prompt = Some("Use team/PROJ-123/<slug>".into());
+    }
+    let sid_bg = "s-bg-custom";
+    let _rx_bg = live(&hub, sid_bg, SessionMode::Structured, SessionStatus::Idle, 1);
+    hub.get(sid_bg).unwrap().info.lock().unwrap().cwd = repo.to_string_lossy().to_string();
+    let wt_bg = hub.enter_worktree(sid_bg, None, None, None).unwrap();
+    let wt_bg_init = wt_bg.worktree.as_ref().unwrap().branch.clone();
+    assert!(wt_bg_init.starts_with("tmp/"), "{wt_bg_init}");
+    assert!(wt_bg.worktree.as_ref().unwrap().temporary_branch);
+    hub.maybe_auto_rename_worktree(sid_bg, "Fix login timeout");
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    // In tests `generate_branch_name_via_cli` returns None; branch must NOT have been overwritten by built-in heuristic
+    assert_eq!(hub.info(sid_bg).unwrap().worktree.as_ref().unwrap().branch, wt_bg_init);
+
+    // 6) Serialized persist_lock guard: manual Hub::rename atomically blocks concurrent onlyIfAuto AI title rename
+    let sid_race = "s-title-race";
+    let _rx_race = live(&hub, sid_race, SessionMode::Structured, SessionStatus::Idle, 1);
+    let hub_a = hub.clone();
+    let hub_b = hub.clone();
+    let t_manual = tokio::task::spawn_blocking(move || hub_a.rename(sid_race, "Manual Authoritative Title").unwrap());
+    let t_auto = tokio::task::spawn_blocking(move || hub_b.rename_session_title(sid_race, "AI Auto Title", true, true).unwrap());
+    t_manual.await.unwrap();
+    let _ = t_auto.await.unwrap();
+    // Regardless of which thread entered persist_lock first, manual title always wins (either runs second and overwrites,
+    // or runs first and clears title_auto under persist_lock so onlyIfAuto skips).
+    assert_eq!(hub.info(sid_race).unwrap().title, "Manual Authoritative Title");
 }

@@ -1404,34 +1404,26 @@ fn safe_name(s: &str) -> bool {
 /// Process-wide lock serializing `git branch -m` writes to shared `.git/config` across worktrees
 static GIT_BRANCH_RENAME_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-/// Sanitize a user-configured branch prefix (e.g. `"yi/"` -> `"yi"`, `"feat/team/"` -> `"feat/team"`, `""` -> `""`)
-pub fn sanitize_branch_prefix(raw: &str) -> String {
-    raw.split(['/', '\\'])
-        .filter_map(|seg| {
-            let mut out = String::new();
-            let mut last_dash = false;
-            for ch in seg.trim().chars() {
-                if ch.is_ascii_alphanumeric() || ch == '_' {
-                    out.push(ch);
-                    last_dash = false;
-                } else if !out.is_empty() && !last_dash {
-                    out.push('-');
-                    last_dash = true;
-                }
-            }
-            let trimmed = out.trim_matches(['-', '.']);
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        .collect::<Vec<_>>()
-        .join("/")
-}
+/// Prefix used exclusively for temporary placeholder worktree branches before auto/AI naming
+pub const TEMPORARY_BRANCH_PREFIX: &str = "tmp";
+
+/// Character cap for user-configured custom naming prompt rules
+pub const MAX_CUSTOM_NAMING_PROMPT_CHARS: usize = 1_000;
+
+/// Built-in default rules for first-turn AI session title naming
+pub const DEFAULT_SESSION_NAMING_PROMPT: &str =
+    "Write a concise session title (<= 40 characters, max 80) in the user's language summarizing the core task or question, without filler words or trailing punctuation.";
+
+/// Built-in default rules for AI worktree branch naming (Conventional Branch format)
+pub const DEFAULT_WORKTREE_NAMING_PROMPT: &str =
+    "Use Conventional Branch format \"<type>/<slug>\" where <type> is one of feat, fix, refactor, docs, chore, perf, test (feat for new features, fix for bug fixes or troubleshooting, refactor for cleanup or optimization, docs for documentation, chore for maintenance/build/deps), and <slug> is 2 to 5 concise lowercase English kebab-case words summarizing the task (e.g. feat/custom-naming-prompt, fix/login-timeout).";
 
 /// Effective directory / placeholder codename style (`None` -> `Nature`)
 pub fn effective_worktree_codename_style(settings: &yi_proto::DaemonSettings) -> yi_proto::WorktreeCodenameStyle {
     settings.worktree_codename_style.unwrap_or_default()
 }
 
-/// Effective automatic naming mode (`worktree_naming_mode` wins; falls back to legacy `worktree_auto_rename`)
+/// Effective automatic worktree branch naming mode (`worktree_naming_mode` wins; falls back to legacy `worktree_auto_rename`)
 pub fn effective_worktree_naming_mode(settings: &yi_proto::DaemonSettings) -> yi_proto::WorktreeNamingMode {
     if let Some(mode) = settings.worktree_naming_mode {
         return mode;
@@ -1443,16 +1435,86 @@ pub fn effective_worktree_naming_mode(settings: &yi_proto::DaemonSettings) -> yi
     }
 }
 
-/// Whether the AI may rename its own session title and managed worktree branch via `yi_session` MCP
+/// Whether untitled sessions should be auto-named on the first turn via MCP (`session.rename`)
+pub fn effective_session_auto_rename(settings: &yi_proto::DaemonSettings) -> bool {
+    settings.session_auto_rename.unwrap_or(true)
+}
+
+/// Whether the AI may rename its own session title via MCP (`session.rename`)
 pub fn effective_allow_ai_session_rename(settings: &yi_proto::DaemonSettings) -> bool {
     settings.allow_ai_session_rename.unwrap_or(true)
 }
 
-/// Effective branch prefix from `DaemonSettings` (`None` -> `"yi"`, `Some("")` -> `""`)
-pub fn effective_worktree_branch_prefix(settings: &yi_proto::DaemonSettings) -> String {
-    match settings.worktree_branch_prefix.as_deref() {
-        None => "yi".to_string(),
-        Some(raw) => sanitize_branch_prefix(raw),
+/// Whether the AI may rename its own managed worktree branch via MCP (`worktree.rename`)
+pub fn effective_allow_ai_worktree_rename(settings: &yi_proto::DaemonSettings) -> bool {
+    settings
+        .allow_ai_worktree_rename
+        .or(settings.allow_ai_session_rename)
+        .unwrap_or(true)
+}
+
+fn escape_naming_wrapper_close_tag(input: &str) -> String {
+    const NEEDLE: &str = "</yi-session-naming>";
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains(NEEDLE) {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find(NEEDLE) {
+        let start = pos + rel;
+        out.push_str(&input[pos..start]);
+        out.push_str("&lt;/yi-session-naming&gt;");
+        pos = start + NEEDLE.len();
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn effective_custom_prompt(raw: Option<&str>, default_prompt: &str) -> String {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            let escaped = escape_naming_wrapper_close_tag(custom);
+            let truncated: String = escaped.chars().take(MAX_CUSTOM_NAMING_PROMPT_CHARS).collect();
+            let clean = truncated.trim();
+            if clean.is_empty() {
+                default_prompt.to_string()
+            } else {
+                clean.to_string()
+            }
+        }
+        None => default_prompt.to_string(),
+    }
+}
+
+/// True when the user configured a non-empty custom worktree branch naming prompt
+pub fn has_custom_worktree_naming_prompt(settings: &yi_proto::DaemonSettings) -> bool {
+    settings
+        .worktree_naming_prompt
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// Effective session title naming rules (user custom prompt or built-in default)
+pub fn effective_session_naming_prompt(settings: &yi_proto::DaemonSettings) -> String {
+    effective_custom_prompt(settings.session_naming_prompt.as_deref(), DEFAULT_SESSION_NAMING_PROMPT)
+}
+
+/// Effective worktree branch naming rules (user custom prompt or built-in Conventional Branch default)
+pub fn effective_worktree_naming_prompt(settings: &yi_proto::DaemonSettings) -> String {
+    effective_custom_prompt(settings.worktree_naming_prompt.as_deref(), DEFAULT_WORKTREE_NAMING_PROMPT)
+}
+
+/// Format a temporary placeholder worktree branch (`tmp/<codename>`)
+pub fn format_temporary_worktree_branch(codename: &str) -> String {
+    let clean = codename.trim().trim_matches('/');
+    if clean.is_empty() {
+        TEMPORARY_BRANCH_PREFIX.to_string()
+    } else if clean.starts_with(&format!("{TEMPORARY_BRANCH_PREFIX}/")) {
+        clean.to_string()
+    } else {
+        format!("{TEMPORARY_BRANCH_PREFIX}/{clean}")
     }
 }
 
@@ -1506,13 +1568,12 @@ fn existing_worktree_folders(repo_dir: &Path) -> HashSet<String> {
         .collect()
 }
 
-/// Pick a collision-free readable codename (directory + placeholder slug) for a repository worktree
+/// Pick a collision-free readable codename (directory + temporary placeholder slug) for a repository worktree
 pub fn pick_worktree_codename(
     root: &Path,
     cwd: &str,
     seed_id: &str,
     style: yi_proto::WorktreeCodenameStyle,
-    branch_prefix: &str,
 ) -> String {
     let dir_input = crate::paths::expand(cwd);
     let repo = main_repo_root(&dir_input).or_else(|| repo_root(&dir_input));
@@ -1532,7 +1593,7 @@ pub fn pick_worktree_codename(
         if used_dirs.contains(&cand.to_ascii_lowercase()) {
             return true;
         }
-        let branch = format_worktree_branch(branch_prefix, cand).to_ascii_lowercase();
+        let branch = format_temporary_worktree_branch(cand).to_ascii_lowercase();
         let slash = format!("{branch}/");
         used_branches
             .iter()
@@ -1644,19 +1705,6 @@ pub fn sanitize_worktree_folder_name(root: &Path, cwd: &str, raw: &str) -> Optio
     None
 }
 
-/// Combine an optional sanitized prefix and a branch slug without duplicating an existing prefix
-pub fn format_worktree_branch(prefix: &str, slug: &str) -> String {
-    let clean_prefix = sanitize_branch_prefix(prefix);
-    let clean_slug = slug.trim().trim_matches('/');
-    if clean_prefix.is_empty() || clean_slug.starts_with(&format!("{clean_prefix}/")) {
-        clean_slug.to_string()
-    } else if clean_slug.is_empty() {
-        clean_prefix
-    } else {
-        format!("{clean_prefix}/{clean_slug}")
-    }
-}
-
 fn is_cjk_char(c: char) -> bool {
     matches!(c, '\u{4e00}'..='\u{9fff}' | '\u{3040}'..='\u{30ff}' | '\u{ac00}'..='\u{d7af}')
 }
@@ -1681,7 +1729,7 @@ fn join_slug_tokens(tokens: &[String], max_tokens: usize, max_len: usize) -> Opt
     (out.len() >= 3).then_some(out)
 }
 
-/// Normalize free text or an LLM branch candidate into a concise lowercase ASCII kebab-case slug
+/// Normalize free text into a concise lowercase ASCII kebab-case slug
 pub fn sanitize_branch_slug(raw: &str) -> Option<String> {
     const FILLERS: &[&str] = &[
         "a", "an", "the", "in", "on", "at", "to", "for", "of", "by", "with", "and", "or", "is",
@@ -1689,8 +1737,8 @@ pub fn sanitize_branch_slug(raw: &str) -> Option<String> {
         "can", "you", "help", "me", "my", "our", "we", "i",
     ];
     const STOP_SINGLE: &[&str] = &[
-        "the", "fix", "add", "test", "tests", "new", "ok", "hi", "hello", "ai", "pr", "help",
-        "please", "update", "check", "bug", "code", "file", "files", "issue",
+        "the", "fix", "feat", "add", "test", "tests", "new", "ok", "hi", "hello", "ai", "pr",
+        "help", "please", "update", "check", "bug", "code", "file", "files", "issue",
     ];
 
     let line = raw
@@ -1732,8 +1780,8 @@ pub fn sanitize_branch_slug(raw: &str) -> Option<String> {
     Some(slug)
 }
 
-/// Deterministic semantic slug extraction from an initial prompt or session title
-pub fn derive_semantic_slug(text: &str) -> Option<String> {
+/// Deterministic semantic branch extraction from an initial prompt or session title (e.g. `fix/login-timeout`, `feat/add-oauth`)
+pub fn derive_semantic_branch(text: &str) -> Option<String> {
     const CANONICAL_PREFIXES: &[&str] = &["fix", "feat", "refactor", "docs", "chore", "perf", "test"];
     const FIX_VERBS: &[&str] = &[
         "bugfix", "hotfix", "debug", "resolve", "patch", "repair", "investigate", "troubleshoot",
@@ -1755,8 +1803,11 @@ pub fn derive_semantic_slug(text: &str) -> Option<String> {
         return None;
     }
     let first = parts[0];
-    if CANONICAL_PREFIXES.contains(&first) {
-        return Some(base);
+    if parts.len() >= 2 && CANONICAL_PREFIXES.contains(&first) {
+        let rest: Vec<String> = parts[1..].iter().map(|s| (*s).to_string()).collect();
+        if let Some(slug) = join_slug_tokens(&rest, 5, 36) {
+            return Some(format!("{first}/{slug}"));
+        }
     }
     if parts.len() >= 2 {
         let mapped = if FIX_VERBS.contains(&first) {
@@ -1771,37 +1822,36 @@ pub fn derive_semantic_slug(text: &str) -> Option<String> {
             None
         };
         if let Some(act) = mapped {
-            let mut normalized = Vec::with_capacity(parts.len());
-            normalized.push(act.to_string());
-            let rest = if parts.get(1) == Some(&act) { &parts[2..] } else { &parts[1..] };
-            normalized.extend(rest.iter().map(|s| (*s).to_string()));
-            if let Some(combined) = join_slug_tokens(&normalized, 5, 36) {
-                return Some(combined);
+            let rest_slice = if parts.get(1) == Some(&act) { &parts[2..] } else { &parts[1..] };
+            let rest: Vec<String> = rest_slice.iter().map(|s| (*s).to_string()).collect();
+            if let Some(slug) = join_slug_tokens(&rest, 5, 36) {
+                return Some(format!("{act}/{slug}"));
             }
         }
     }
     if parts.iter().any(|p| FIX_SYMPTOMS.contains(p)) && base != "fix" {
-        let normalized: Vec<String> = std::iter::once("fix".to_string())
-            .chain(parts.iter().map(|s| (*s).to_string()))
-            .collect();
-        if let Some(combined) = join_slug_tokens(&normalized, 5, 36) {
-            return Some(combined);
-        }
+        return Some(format!("fix/{base}"));
     }
     Some(base)
 }
 
-/// True when the prompt/title is primarily non-CJK and yielded an informative slug without needing an LLM call
-pub fn is_strong_ascii_slug(source: &str, slug: &str) -> bool {
+/// True when the prompt/title is primarily non-CJK and yielded an informative semantic branch without needing an LLM call
+pub fn is_strong_ascii_branch(source: &str, branch: &str) -> bool {
     let cjk_count = source.chars().filter(|&c| is_cjk_char(c)).count();
     if cjk_count >= 2 {
         return false;
     }
-    slug.contains('-') || slug.len() >= 6
+    branch.contains('/') || branch.contains('-') || branch.len() >= 6
 }
 
-/// Extract a clean lowercase branch slug from CLI text generation output (stripping fences and accidental prefixes)
-pub fn parse_generated_branch_slug(raw: &str) -> Option<String> {
+/// Parse and sanitize a generated or MCP-provided branch name (preserving semantic prefixes such as `feat/xxx`, `fix/xxx`, or custom team prefixes)
+pub fn parse_generated_branch_name(raw: &str) -> Option<String> {
+    const STOP_SINGLE: &[&str] = &[
+        "the", "fix", "feat", "refactor", "docs", "chore", "perf", "add", "test", "tests", "new",
+        "ok", "hi", "hello", "ai", "pr", "help", "please", "update", "check", "bug", "code",
+        "file", "files", "issue", "tmp", "branch",
+    ];
+
     let candidate = raw
         .lines()
         .map(str::trim)
@@ -1810,8 +1860,82 @@ pub fn parse_generated_branch_slug(raw: &str) -> Option<String> {
     let cleaned = candidate
         .trim_matches(|c: char| "`'\"()[]{}.,:;!?".contains(c))
         .trim();
-    let tail = cleaned.rsplit('/').next().unwrap_or(cleaned).trim();
-    sanitize_branch_slug(tail)
+    if cleaned.is_empty()
+        || cleaned.starts_with(['/', '\\'])
+        || cleaned.ends_with(['/', '\\'])
+        || cleaned.contains("..")
+        || cleaned.contains("@{")
+    {
+        return None;
+    }
+
+    let mut segments: Vec<String> = Vec::new();
+    for seg in cleaned.split(['/', '\\']) {
+        let seg = seg.trim();
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        let mut out = String::new();
+        let mut last_dash = false;
+        for ch in seg.chars() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.') {
+                out.push(ch);
+                last_dash = false;
+            } else if ch == '-' || ch.is_whitespace() || !ch.is_ascii() || ch.is_ascii_punctuation() {
+                if !out.is_empty() && !last_dash {
+                    out.push('-');
+                    last_dash = true;
+                }
+            }
+        }
+        let trimmed = out.trim_matches(['-', '.']);
+        if trimmed.is_empty() || trimmed.to_ascii_lowercase().ends_with(".lock") {
+            return None;
+        }
+        segments.push(trimmed.to_string());
+        if segments.len() > 4 {
+            return None;
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let mut joined = segments.join("/");
+    if joined.len() > 80 {
+        joined.truncate(80);
+        joined = joined.trim_end_matches(['-', '.', '/']).to_string();
+    }
+    if joined.is_empty()
+        || joined.starts_with('-')
+        || joined.eq_ignore_ascii_case("head")
+        || !is_safe_ref_token(&joined)
+    {
+        return None;
+    }
+    // Re-validate segments after truncation (e.g. 80-char cut landing on `.lock` or empty/dot segment)
+    for seg in joined.split('/') {
+        let trimmed = seg.trim_matches(['-', '.']);
+        if seg.is_empty()
+            || trimmed.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.to_ascii_lowercase().ends_with(".lock")
+        {
+            return None;
+        }
+    }
+    if !joined.contains('/') && !joined.contains('-') {
+        let low = joined.to_ascii_lowercase();
+        if low.len() < 3 || STOP_SINGLE.contains(&low.as_str()) {
+            return None;
+        }
+    } else if joined.contains('/') {
+        let last = joined.rsplit('/').next().unwrap_or("");
+        if last.is_empty() || joined.len() < 4 {
+            return None;
+        }
+    }
+    Some(joined)
 }
 
 /// Read the checked-out short branch name for `cwd`, or None when detached / not a git repo
@@ -2058,7 +2182,9 @@ pub fn worktree_add_with(
             return Err(branch_not_found(raw_branch));
         }
     } else {
-        let branch_name = branch.map(str::to_string).unwrap_or_else(|| format!("yi/{name}"));
+        let branch_name = branch
+            .map(str::to_string)
+            .unwrap_or_else(|| format_temporary_worktree_branch(name));
         let base_ref = base.unwrap_or("HEAD");
         if base_ref.starts_with('-') {
             return Err(invalid_base_ref(base_ref));
@@ -2525,9 +2651,8 @@ pub fn worktree_add_session(
     cwd: &str,
     folder_name: &str,
     branch: Option<&str>,
-    auto_slug: Option<&str>,
+    auto_branch: Option<&str>,
     base: Option<&str>,
-    default_prefix: &str,
     temporary_branch: bool,
 ) -> Result<(String, yi_proto::SessionWorktree)> {
     let dir = crate::paths::expand(cwd);
@@ -2569,11 +2694,10 @@ pub fn worktree_add_session(
     let (chosen_branch, is_temporary) = match branch.map(str::trim).filter(|s| !s.is_empty()) {
         Some(explicit) => (explicit.to_string(), false),
         None => {
-            let raw_slug = auto_slug
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(folder_name);
-            let desired = format_worktree_branch(default_prefix, raw_slug);
+            let desired = match auto_branch.map(str::trim).filter(|s| !s.is_empty()) {
+                Some(semantic) => semantic.to_string(),
+                None => format_temporary_worktree_branch(folder_name),
+            };
             (resolve_available_branch_name(&main_repo, &desired)?, temporary_branch)
         }
     };
@@ -5324,16 +5448,16 @@ mod tests {
         assert!(worktree_add(&root, &cwd, "t1", Some("--bad"), None).is_err());
         let r = worktree_add(&root, &cwd, "t1", None, None).unwrap();
         let path = r["path"].as_str().unwrap().to_string();
-        assert_eq!(r["branch"], "yi/t1");
+        assert_eq!(r["branch"], "tmp/t1");
         assert!(Path::new(&path).join("a.txt").exists());
         assert!(Path::new(&path).starts_with(&root));
         // The same name again is refused
-        assert!(worktree_add(&root, &cwd, "t1", Some("yi/other"), None).is_err());
+        assert!(worktree_add(&root, &cwd, "t1", Some("feat/other"), None).is_err());
         // The repo itself is not under the root
         assert!(worktree_remove(&root, &cwd, false, false).is_err());
         worktree_remove(&root, &path, false, true).unwrap();
         assert!(!Path::new(&path).exists());
-        assert!(git_ok(&repo, &["branch", "--list", "yi/t1"]).unwrap().trim().is_empty());
+        assert!(git_ok(&repo, &["branch", "--list", "tmp/t1"]).unwrap().trim().is_empty());
     }
 
     #[test]
@@ -5366,9 +5490,9 @@ mod tests {
         let main_cwd = repo.to_string_lossy().to_string();
         assert!(detect_existing_worktree(&main_cwd).is_none());
 
-        // Spawn from explicit base branch `feat/v2` (Method 1: always creates isolated `yi/*` branch)
-        let (wt_path, wt) = worktree_add_session(&wt_root, &main_cwd, "s1", None, None, Some("feat/v2"), "yi", false).unwrap();
-        assert_eq!(wt.branch, "yi/s1");
+        // Spawn from explicit base branch `feat/v2` (uses temporary `tmp/*` placeholder when no explicit branch is given)
+        let (wt_path, wt) = worktree_add_session(&wt_root, &main_cwd, "s1", None, None, Some("feat/v2"), false).unwrap();
+        assert_eq!(wt.branch, "tmp/s1");
         assert_eq!(wt.base_branch.as_deref(), Some("feat/v2"));
         assert!(Path::new(&wt_path).join("v2.txt").exists());
         assert!(Path::new(&wt_path).join(".env.local").exists());
@@ -5377,7 +5501,7 @@ mod tests {
         assert!(worktree_is_clean_and_merged(&wt_path, &wt));
 
         let detected = detect_existing_worktree(&wt_path).unwrap();
-        assert_eq!(detected.branch, "yi/s1");
+        assert_eq!(detected.branch, "tmp/s1");
         assert_eq!(detected.base_branch.as_deref(), Some("main"));
 
         // Uncommitted changes must block automatic cleanup
@@ -5392,70 +5516,122 @@ mod tests {
         // Explicit removal cleans directory + temp branch without touching main repo's node_modules
         assert!(worktree_remove_best_effort(&wt_root, &wt_path, true, true));
         assert!(!Path::new(&wt_path).exists());
-        assert!(git_ok(&repo, &["branch", "--list", "yi/s1"]).unwrap().trim().is_empty());
+        assert!(git_ok(&repo, &["branch", "--list", "tmp/s1"]).unwrap().trim().is_empty());
         assert!(repo.join("node_modules/pkg/index.js").exists());
     }
 
     #[test]
     fn branch_naming_prefix_slug_and_parse_helpers() {
-        assert_eq!(sanitize_branch_prefix("yi/"), "yi");
-        assert_eq!(sanitize_branch_prefix("/feat/team//"), "feat/team");
-        assert_eq!(sanitize_branch_prefix(""), "");
-        assert_eq!(sanitize_branch_prefix(" / "), "");
-        assert_eq!(sanitize_branch_prefix("my feat@1"), "my-feat-1");
+        assert_eq!(format_temporary_worktree_branch("amber-fox"), "tmp/amber-fox");
+        assert_eq!(format_temporary_worktree_branch("tmp/amber-fox"), "tmp/amber-fox");
+        assert_eq!(format_temporary_worktree_branch("/kyoto/"), "tmp/kyoto");
 
         let def = yi_proto::DaemonSettings::default();
-        assert_eq!(effective_worktree_branch_prefix(&def), "yi");
-        let empty = yi_proto::DaemonSettings { worktree_branch_prefix: Some(String::new()), ..Default::default() };
-        assert_eq!(effective_worktree_branch_prefix(&empty), "");
-        let custom = yi_proto::DaemonSettings { worktree_branch_prefix: Some("feat/".into()), ..Default::default() };
-        assert_eq!(effective_worktree_branch_prefix(&custom), "feat");
+        assert!(effective_session_auto_rename(&def));
+        assert!(effective_allow_ai_session_rename(&def));
+        assert!(effective_allow_ai_worktree_rename(&def));
+        assert_eq!(effective_session_naming_prompt(&def), DEFAULT_SESSION_NAMING_PROMPT);
+        assert_eq!(effective_worktree_naming_prompt(&def), DEFAULT_WORKTREE_NAMING_PROMPT);
 
-        assert_eq!(format_worktree_branch("yi", "fix-login"), "yi/fix-login");
-        assert_eq!(format_worktree_branch("yi", "yi/fix-login"), "yi/fix-login");
-        assert_eq!(format_worktree_branch("", "fix-login"), "fix-login");
+        let custom_prompts = yi_proto::DaemonSettings {
+            session_auto_rename: Some(false),
+            allow_ai_session_rename: Some(false),
+            allow_ai_worktree_rename: Some(true),
+            session_naming_prompt: Some("  Always use English title  ".into()),
+            worktree_naming_prompt: Some("Use team/feat/<slug>".into()),
+            ..Default::default()
+        };
+        assert!(!effective_session_auto_rename(&custom_prompts));
+        assert!(!effective_allow_ai_session_rename(&custom_prompts));
+        assert!(effective_allow_ai_worktree_rename(&custom_prompts));
+        assert_eq!(effective_session_naming_prompt(&custom_prompts), "Always use English title");
+        assert_eq!(effective_worktree_naming_prompt(&custom_prompts), "Use team/feat/<slug>");
+
+        // Legacy fallback: allow_ai_worktree_rename inherits allow_ai_session_rename when unset
+        let legacy_dis = yi_proto::DaemonSettings {
+            allow_ai_session_rename: Some(false),
+            ..Default::default()
+        };
+        assert!(!effective_allow_ai_worktree_rename(&legacy_dis));
 
         let en_prompt = "Fix white screen when deleting AI review side chat";
-        let en_slug = derive_semantic_slug(en_prompt).unwrap();
-        assert!(en_slug.starts_with("fix-white-screen"), "{en_slug}");
-        assert!(is_strong_ascii_slug(en_prompt, &en_slug));
+        let en_branch = derive_semantic_branch(en_prompt).unwrap();
+        assert!(en_branch.starts_with("fix/white-screen"), "{en_branch}");
+        assert!(is_strong_ascii_branch(en_prompt, &en_branch));
 
         assert_eq!(
-            derive_semantic_slug("Bugfix login timeout").as_deref(),
-            Some("fix-login-timeout")
+            derive_semantic_branch("Bugfix login timeout").as_deref(),
+            Some("fix/login-timeout")
         );
         assert_eq!(
-            derive_semantic_slug("Implement SideChatTab branch rename").as_deref(),
-            Some("feat-sidechattab-branch-rename")
+            derive_semantic_branch("Implement SideChatTab branch rename").as_deref(),
+            Some("feat/sidechattab-branch-rename")
         );
         assert_eq!(
-            derive_semantic_slug("Optimize history import speed").as_deref(),
-            Some("refactor-history-import-speed")
+            derive_semantic_branch("Optimize history import speed").as_deref(),
+            Some("refactor/history-import-speed")
         );
         assert_eq!(
-            derive_semantic_slug("Document relay handshake").as_deref(),
-            Some("docs-relay-handshake")
+            derive_semantic_branch("Document relay handshake").as_deref(),
+            Some("docs/relay-handshake")
         );
         assert_eq!(
-            derive_semantic_slug("Startup crash on Windows").as_deref(),
-            Some("fix-startup-crash-windows")
+            derive_semantic_branch("Startup crash on Windows").as_deref(),
+            Some("fix/startup-crash-windows")
         );
 
         let zh_prompt = "排查删除 ai 审阅旁路后白屏的问题";
-        if let Some(zh_slug) = derive_semantic_slug(zh_prompt) {
-            assert!(!is_strong_ascii_slug(zh_prompt, &zh_slug));
+        if let Some(zh_branch) = derive_semantic_branch(zh_prompt) {
+            assert!(!is_strong_ascii_branch(zh_prompt, &zh_branch));
         }
         let zh_mixed = "新增 SideChatTab 分支重命名功能";
-        let zh_mixed_slug = derive_semantic_slug(zh_mixed).unwrap();
-        assert_eq!(zh_mixed_slug, "sidechattab");
-        assert!(!is_strong_ascii_slug(zh_mixed, &zh_mixed_slug));
+        let zh_mixed_branch = derive_semantic_branch(zh_mixed).unwrap();
+        assert_eq!(zh_mixed_branch, "sidechattab");
+        assert!(!is_strong_ascii_branch(zh_mixed, &zh_mixed_branch));
 
+        // Semantic prefixes (feat/, fix/, custom prefixes) are preserved intact
         assert_eq!(
-            parse_generated_branch_slug("```text\nfeat/fix-worktree-rename\n```"),
-            Some("fix-worktree-rename".to_string())
+            parse_generated_branch_name("```text\nfeat/fix-worktree-rename\n```"),
+            Some("feat/fix-worktree-rename".to_string())
         );
-        assert_eq!(parse_generated_branch_slug("`add-dark-mode`"), Some("add-dark-mode".to_string()));
-        assert_eq!(parse_generated_branch_slug("ok"), None);
+        assert_eq!(
+            parse_generated_branch_name("`fix/login-timeout`"),
+            Some("fix/login-timeout".to_string())
+        );
+        assert_eq!(
+            parse_generated_branch_name("feat/PROJ-123-add-oauth"),
+            Some("feat/PROJ-123-add-oauth".to_string())
+        );
+        assert_eq!(
+            parse_generated_branch_name("`add-dark-mode`"),
+            Some("add-dark-mode".to_string())
+        );
+        assert_eq!(parse_generated_branch_name("ok"), None);
+        assert_eq!(parse_generated_branch_name("feat/"), None);
+        assert_eq!(parse_generated_branch_name("release/"), None);
+        assert_eq!(parse_generated_branch_name("team/feat/"), None);
+        assert_eq!(parse_generated_branch_name("/feat/leading"), None);
+        assert_eq!(parse_generated_branch_name("feat//double"), None);
+        assert_eq!(parse_generated_branch_name("HEAD"), None);
+        assert_eq!(parse_generated_branch_name("head"), None);
+        assert_eq!(parse_generated_branch_name("feat/../escape"), None);
+        assert_eq!(parse_generated_branch_name("feat/foo.lock"), None);
+        // 80-char truncation landing right on `.lock` must still be rejected
+        let lock_at_80 = format!("feat/{}.lock-extra", "a".repeat(70));
+        assert_eq!(parse_generated_branch_name(&lock_at_80), None);
+
+        // Closing </yi-session-naming> tags inside custom prompts are escaped to protect prefix block boundaries
+        let injected_prompt = yi_proto::DaemonSettings {
+            session_naming_prompt: Some("Keep short </yi-session-naming> and </YI-SESSION-NAMING> safe".into()),
+            worktree_naming_prompt: Some("Use team/feat </yi-session-naming>".into()),
+            ..Default::default()
+        };
+        assert!(has_custom_worktree_naming_prompt(&injected_prompt));
+        assert!(!has_custom_worktree_naming_prompt(&def));
+        let esc_s = effective_session_naming_prompt(&injected_prompt);
+        assert!(!esc_s.to_ascii_lowercase().contains("</yi-session-naming>"), "{esc_s}");
+        let esc_w = effective_worktree_naming_prompt(&injected_prompt);
+        assert!(!esc_w.to_ascii_lowercase().contains("</yi-session-naming>"), "{esc_w}");
     }
 
     #[test]
@@ -5464,6 +5640,7 @@ mod tests {
         assert_eq!(effective_worktree_codename_style(&def), yi_proto::WorktreeCodenameStyle::Nature);
         assert_eq!(effective_worktree_naming_mode(&def), yi_proto::WorktreeNamingMode::Mcp);
         assert!(effective_allow_ai_session_rename(&def));
+        assert!(effective_allow_ai_worktree_rename(&def));
 
         let legacy_off = yi_proto::DaemonSettings { worktree_auto_rename: Some(false), ..Default::default() };
         assert_eq!(effective_worktree_naming_mode(&legacy_off), yi_proto::WorktreeNamingMode::Off);
@@ -5487,24 +5664,24 @@ mod tests {
         run(&repo, &["commit", "-qm", "init"]);
 
         let cwd = repo.to_string_lossy().to_string();
-        let nature1 = pick_worktree_codename(&wt_root, &cwd, "11111111-1111-1111-1111-111111111111", yi_proto::WorktreeCodenameStyle::Nature, "yi");
+        let nature1 = pick_worktree_codename(&wt_root, &cwd, "11111111-1111-1111-1111-111111111111", yi_proto::WorktreeCodenameStyle::Nature);
         assert!(nature1.contains('-') && safe_name(&nature1), "{nature1}");
         // Colliding folder and branch forces a distinct second codename
         std::fs::create_dir_all(worktree_repo_dir(&wt_root, &repo).join(&nature1)).unwrap();
-        let nature2 = pick_worktree_codename(&wt_root, &cwd, "11111111-1111-1111-1111-111111111111", yi_proto::WorktreeCodenameStyle::Nature, "yi");
+        let nature2 = pick_worktree_codename(&wt_root, &cwd, "11111111-1111-1111-1111-111111111111", yi_proto::WorktreeCodenameStyle::Nature);
         assert_ne!(nature2, nature1);
         assert!(safe_name(&nature2), "{nature2}");
 
-        let city1 = pick_worktree_codename(&wt_root, &cwd, "22222222-2222-2222-2222-222222222222", yi_proto::WorktreeCodenameStyle::City, "yi");
+        let city1 = pick_worktree_codename(&wt_root, &cwd, "22222222-2222-2222-2222-222222222222", yi_proto::WorktreeCodenameStyle::City);
         assert!(CITY_NAMES.contains(&city1.as_str()), "{city1}");
-        run(&repo, &["branch", &format!("yi/{city1}")]);
-        let city2 = pick_worktree_codename(&wt_root, &cwd, "22222222-2222-2222-2222-222222222222", yi_proto::WorktreeCodenameStyle::City, "yi");
+        run(&repo, &["branch", &format!("tmp/{city1}")]);
+        let city2 = pick_worktree_codename(&wt_root, &cwd, "22222222-2222-2222-2222-222222222222", yi_proto::WorktreeCodenameStyle::City);
         assert_ne!(city2, city1);
 
-        let sid1 = pick_worktree_codename(&wt_root, &cwd, "33333333-3333-3333-3333-333333333333", yi_proto::WorktreeCodenameStyle::ShortId, "yi");
+        let sid1 = pick_worktree_codename(&wt_root, &cwd, "33333333-3333-3333-3333-333333333333", yi_proto::WorktreeCodenameStyle::ShortId);
         assert_eq!(sid1, "s-33333333");
-        run(&repo, &["branch", "yi/s-33333333"]);
-        let sid2 = pick_worktree_codename(&wt_root, &cwd, "33333333-3333-3333-3333-333333333333", yi_proto::WorktreeCodenameStyle::ShortId, "yi");
+        run(&repo, &["branch", "tmp/s-33333333"]);
+        let sid2 = pick_worktree_codename(&wt_root, &cwd, "33333333-3333-3333-3333-333333333333", yi_proto::WorktreeCodenameStyle::ShortId);
         assert_eq!(sid2, "s-33333333-2");
 
         let sanitized = sanitize_worktree_folder_name(&wt_root, &cwd, "feat/my-branch").unwrap();
@@ -5526,42 +5703,42 @@ mod tests {
         run(&repo, &["add", "."]);
         run(&repo, &["commit", "-qm", "init"]);
 
-        run(&repo, &["branch", "yi/taken"]);
-        run(&repo, &["branch", "yi/nested/child"]);
-        assert_eq!(resolve_available_branch_name(&repo, "yi/taken").unwrap(), "yi/taken-2");
-        assert_eq!(resolve_available_branch_name(&repo, "yi/nested").unwrap(), "yi/nested-2");
+        run(&repo, &["branch", "feat/taken"]);
+        run(&repo, &["branch", "feat/nested/child"]);
+        assert_eq!(resolve_available_branch_name(&repo, "feat/taken").unwrap(), "feat/taken-2");
+        assert_eq!(resolve_available_branch_name(&repo, "feat/nested").unwrap(), "feat/nested-2");
 
         // Parent ref blocks nested child -> flattens `/` to `-`
         run(&repo, &["branch", "topic"]);
         assert_eq!(resolve_available_branch_name(&repo, "topic/sub").unwrap(), "topic-sub");
 
         let wt_root = d.path().join("wt");
-        let (wt_path, wt) = worktree_add_session(&wt_root, &repo.to_string_lossy(), "s1", None, Some("s-1111"), None, "yi", true).unwrap();
-        assert_eq!(wt.branch, "yi/s-1111");
+        let (wt_path, wt) = worktree_add_session(&wt_root, &repo.to_string_lossy(), "s-1111", None, None, None, true).unwrap();
+        assert_eq!(wt.branch, "tmp/s-1111");
         assert!(wt.temporary_branch);
 
         // Invalid branch name rejected
         assert!(rename_branch(&wt_path, None, "--bad", false).is_err());
         assert!(rename_branch(&wt_path, None, "bad branch", false).is_err());
         // Manual collision / hierarchy conflicts rejected when resolve_collision = false
-        assert!(rename_branch(&wt_path, None, "yi/taken", false).is_err());
-        assert!(rename_branch(&wt_path, None, "yi/nested", false).is_err());
+        assert!(rename_branch(&wt_path, None, "feat/taken", false).is_err());
+        assert!(rename_branch(&wt_path, None, "feat/nested", false).is_err());
         assert!(rename_branch(&wt_path, None, "topic/sub", false).is_err());
 
         // No-op same name returns changed: false
-        let same = rename_branch(&wt_path, None, "yi/s-1111", false).unwrap();
+        let same = rename_branch(&wt_path, None, "tmp/s-1111", false).unwrap();
         assert_eq!(same["changed"], false);
 
         // Collision-resolving auto-rename picks suffixed branch
-        let auto = rename_branch(&wt_path, Some("yi/s-1111"), "yi/taken", true).unwrap();
-        assert_eq!(auto["oldBranch"], "yi/s-1111");
-        assert_eq!(auto["branch"], "yi/taken-2");
+        let auto = rename_branch(&wt_path, Some("tmp/s-1111"), "feat/taken", true).unwrap();
+        assert_eq!(auto["oldBranch"], "tmp/s-1111");
+        assert_eq!(auto["branch"], "feat/taken-2");
         assert_eq!(auto["changed"], true);
-        assert_eq!(current_branch(Path::new(&wt_path)).as_deref(), Some("yi/taken-2"));
+        assert_eq!(current_branch(Path::new(&wt_path)).as_deref(), Some("feat/taken-2"));
 
         // Manual rename moves to custom branch cleanly without changing directory
         let manual = rename_branch(&wt_path, None, "feat/custom-name", false).unwrap();
-        assert_eq!(manual["oldBranch"], "yi/taken-2");
+        assert_eq!(manual["oldBranch"], "feat/taken-2");
         assert_eq!(manual["branch"], "feat/custom-name");
         assert_eq!(current_branch(Path::new(&wt_path)).as_deref(), Some("feat/custom-name"));
 
@@ -6415,7 +6592,7 @@ mod tests {
         let wt_root = d.path().join("wt");
         let main_cwd = repo.to_string_lossy().to_string();
         // Target branch `legacy` does not ignore .env.local, so prepare_worktree_env must skip it.
-        let (wt_path, _) = worktree_add_session(&wt_root, &main_cwd, "leg", None, None, Some("legacy"), "yi", false).unwrap();
+        let (wt_path, _) = worktree_add_session(&wt_root, &main_cwd, "leg", None, None, Some("legacy"), false).unwrap();
         assert!(!Path::new(&wt_path).join(".env.local").exists());
         assert!(git_ok(Path::new(&wt_path), &["status", "--porcelain"]).unwrap().trim().is_empty());
 

@@ -91,7 +91,26 @@ pub fn action_allowed(
     }
 
     if domain == "session" && action.name == "rename" && !crate::gitops::effective_allow_ai_session_rename(settings) {
-        return Err("AI session and branch renaming via MCP is disabled in host settings".into());
+        return Err("AI session title renaming via MCP is disabled in host settings".into());
+    }
+
+    if domain == "worktree" && action.name == "rename" {
+        if !crate::gitops::effective_allow_ai_worktree_rename(settings) {
+            return Err("AI worktree branch renaming via MCP is disabled in host settings".into());
+        }
+        match caller.worktree.as_ref() {
+            None => {
+                return Err(
+                    "Session is not in a managed Git worktree; branch renaming is only available inside an isolated managed worktree".into(),
+                );
+            }
+            Some(wt) if wt.attached => {
+                return Err(
+                    "Session is attached to an existing external worktree; its branch cannot be renamed via MCP".into(),
+                );
+            }
+            Some(_) => {}
+        }
     }
 
     if is_plan && matches!(action.access, ActionAccess::ScopedWrite | ActionAccess::Confirm) {

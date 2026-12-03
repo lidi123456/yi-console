@@ -1674,21 +1674,30 @@ pub struct DaemonSettings {
     /// Where `git.worktreeAdd` puts new worktrees (`~` allowed); `~/.yi-console/worktrees` if unset
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_root: Option<String>,
-    /// Branch prefix for new session worktrees (e.g. `yi`, `feat`, or `""` for no prefix); defaults to `yi` when unset
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worktree_branch_prefix: Option<String>,
     /// Automatically rename temporary worktree branches from the first prompt or session title; on when unset (legacy compatibility)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_auto_rename: Option<bool>,
     /// Directory / placeholder codename style for newly created worktrees (`nature`, `city`, `short-id`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_codename_style: Option<WorktreeCodenameStyle>,
-    /// Automatic branch/title naming strategy for worktree sessions (`mcp`, `background-cli`, `off`)
+    /// Automatic branch naming strategy for worktree sessions (`mcp`, `background-cli`, `off`)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_naming_mode: Option<WorktreeNamingMode>,
-    /// Allow the session AI to rename its own session title and managed worktree branch via `yi_session` MCP; on when unset
+    /// Automatically name untitled sessions on the first turn via MCP (`session.rename`); on when unset
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_auto_rename: Option<bool>,
+    /// Allow the session AI to rename its own session title via MCP (`session.rename`); on when unset
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_ai_session_rename: Option<bool>,
+    /// Custom naming rules appended to the first-turn session title naming prompt (empty = built-in default)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_naming_prompt: Option<String>,
+    /// Allow the session AI to rename its own managed worktree branch via MCP (`worktree.rename`); falls back to `allow_ai_session_rename` -> on when unset
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_ai_worktree_rename: Option<bool>,
+    /// Custom naming rules appended to worktree branch naming prompts (MCP & background CLI; empty = built-in Conventional Branch default)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_naming_prompt: Option<String>,
     /// The AI browser (`yi_browser`)
     #[serde(default, skip_serializing_if = "BrowserSettings::is_default")]
     pub browser: BrowserSettings,

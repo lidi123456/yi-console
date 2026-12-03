@@ -547,6 +547,7 @@ fn match_prefix_block_end(trimmed: &str) -> Option<usize> {
         "yi-account-handoff",
         "yi-workspace-handoff",
         "yi-side-context",
+        "yi-session-naming",
         "notes",
         "memories",
         "sops",
@@ -2760,6 +2761,19 @@ mod tests {
         let (rewritten, extra) = prepare_skill_inputs(with_handoff, &skills);
         assert_eq!(rewritten, "<yi-account-handoff>\nUser: used $other-skill\n</yi-account-handoff>\n\n<notes>\n$other-skill\n</notes>\n\n<memories>\n$other-skill\n</memories>\n\n<sops>\n$other-skill\n</sops>\n\n<sops-updated summary=\"cleared\">\nRemoved $other-skill\n</sops-updated>\n\n$my-skill continue");
         assert_eq!(extra, vec![json!({"type": "skill", "name": "my-skill", "path": "/skills/my-skill/SKILL.md"})]);
+
+        // 2b) First-turn <yi-session-naming> prefix is skipped so Codex /<skill> runs cleanly
+        // and any $<skill> inside custom naming rules is never mis-triggered.
+        let with_naming = "<yi-session-naming>\nThis session does not have a title yet.\nTitle naming rules:\nDo not echo $other-skill in titles.\n</yi-session-naming>\n\n/my-skill continue";
+        let (rewritten_naming, extra_naming) = prepare_skill_inputs(with_naming, &skills);
+        assert_eq!(
+            rewritten_naming,
+            "<yi-session-naming>\nThis session does not have a title yet.\nTitle naming rules:\nDo not echo $other-skill in titles.\n</yi-session-naming>\n\n$my-skill continue"
+        );
+        assert_eq!(
+            extra_naming,
+            vec![json!({"type": "skill", "name": "my-skill", "path": "/skills/my-skill/SKILL.md"})]
+        );
 
         // Unrecognized wrapper tag is NOT skipped as a prefix block
         let (rewritten_unknown, extra_unknown) = prepare_skill_inputs("<notes-custom>\nhi\n</notes-custom>\n\n/my-skill continue", &skills);

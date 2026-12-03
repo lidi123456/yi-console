@@ -183,7 +183,7 @@ export function buildSessionByDir(hostSessions: readonly SessionInfo[]): Map<str
   return map;
 }
 
-/** Whether `branchName` is a temporary worktree branch (e.g. `yi/*` or living under `.../worktrees/...`) */
+/** Whether `branchName` is a temporary worktree branch (e.g. `tmp/*`, legacy `yi/*`, or living under `.../worktrees/...`) */
 export function isOccupiedTempBranch(
   branchName: string,
   wt: WorktreeEntry | undefined,
@@ -193,7 +193,7 @@ export function isOccupiedTempBranch(
   if (!wt || wt.isMain) return false;
   if (branchName === currentBranch) return false;
   if (defaultBranch && branchName === defaultBranch) return false;
-  return branchName.startsWith('yi/') || /[/\\]worktrees[/\\]/i.test(wt.path);
+  return branchName.startsWith('tmp/') || branchName.startsWith('yi/') || /[/\\]worktrees[/\\]/i.test(wt.path);
 }
 
 /**

@@ -708,10 +708,11 @@ fn call_guide(hub: &Hub, caller_sid: &str, args: &Value) -> Value {
         "readOnlyReview": caller.review.is_some(),
         "isBot": caller.bot.is_some(),
         "worktree": wt_ctx,
-        "branchPrefix": crate::gitops::effective_worktree_branch_prefix(&settings),
         "memoryEnabled": settings.memory.enabled,
         "memoryWritePolicy": settings.memory.normalized_policy(),
+        "sessionAutoRename": crate::gitops::effective_session_auto_rename(&settings),
         "allowAiSessionRename": crate::gitops::effective_allow_ai_session_rename(&settings),
+        "allowAiWorktreeRename": crate::gitops::effective_allow_ai_worktree_rename(&settings),
         "autoApproveHighImpact": settings.console_mcp.auto_approve_high_impact,
         "autonomousDomains": settings.console_mcp.autonomous_domains,
     });
@@ -780,7 +781,7 @@ mod tests {
                 total_actions += 1;
             }
         }
-        assert_eq!(total_actions, 40);
+        assert_eq!(total_actions, 41);
     }
 
     #[test]

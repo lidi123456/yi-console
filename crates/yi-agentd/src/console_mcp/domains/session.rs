@@ -50,7 +50,7 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
         "history_list" => call_session_history_list(hub, caller, &args).await,
         "rename" => {
             let (h, sid, a) = (hub.clone(), caller_sid.to_string(), args);
-            blocking_val(move || crate::session_mcp::call_rename(&h, &sid, act, &a)).await
+            blocking_val(move || call_session_rename(&h, &sid, act, &a)).await
         }
         "spawn_side_chat" => call_session_spawn_side_chat(hub, caller, act, &args).await,
         "send_side_chat" => call_session_send_side_chat(hub, caller, act, &args).await,
@@ -1110,6 +1110,31 @@ fn call_session_queue(hub: &Arc<Hub>, caller: &SessionInfo, act: &ActionDef, arg
 }
 
 
+fn call_session_rename(hub: &Arc<Hub>, caller_sid: &str, act: &ActionDef, args: &Value) -> Value {
+    let Some(title) = args["title"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+        return fq_schema_error("session", act, "Missing required non-empty `title`.");
+    };
+    let only_if_auto = args["onlyIfAuto"].as_bool().unwrap_or(false);
+    match hub.rename_session_title(caller_sid, title, only_if_auto, true) {
+        Ok(res) => {
+            let mut parts = Vec::new();
+            if res["titleChanged"].as_bool().unwrap_or(false) {
+                parts.push(format!("title=\"{}\"", res["title"].as_str().unwrap_or("")));
+            }
+            if let Some(skip) = res["titleSkippedReason"].as_str().filter(|s| !s.is_empty()) {
+                parts.push(format!("titleSkipped: {skip}"));
+            }
+            let summary = if parts.is_empty() {
+                format!("Session title unchanged (\"{}\").", res["title"].as_str().unwrap_or(""))
+            } else {
+                format!("Updated session title: {}", parts.join(", "))
+            };
+            tool_ok(&summary, res)
+        }
+        Err(e) => fq_schema_error("session", act, &e.to_string()),
+    }
+}
+
 pub static ACTIONS: &[ActionDef] = &[
     ActionDef {
         name: "info",
@@ -1234,19 +1259,17 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "rename",
         access: ActionAccess::SelfMetaWrite,
         roles: ActionRoles::MAIN_AND_SIDE,
-        summary: "Update the current session's title and/or its managed Git worktree branch.",
-        notes: "Pass `title` (<= 80 chars) and/or `branchSlug` (2-5 lowercase ASCII kebab-case words; prefix added automatically). Pass exact `branch` only when explicitly specified. Optional `expectedBranch` / `onlyIfTemporary` guards.",
+        summary: "Update the current session's title (works in any directory, Git or non-Git).",
+        notes: "Updates only the current session's title (<= 80 chars). Pass `onlyIfAuto: true` during first-turn auto-naming so manual user titles are never overwritten. To rename a managed Git worktree branch, use `worktree.rename`.",
         input_schema: || json!({
             "type": "object",
+            "required": ["title"],
             "properties": {
-                "title": {"type": "string"},
-                "branchSlug": {"type": "string"},
-                "branch": {"type": "string"},
-                "expectedBranch": {"type": "string"},
-                "onlyIfTemporary": {"type": "boolean"}
+                "title": {"type": "string", "description": "Concise session title (<= 80 chars)"},
+                "onlyIfAuto": {"type": "boolean", "description": "Optional guard: only rename if the title has not been finalized manually or by AI"}
             }
         }),
-        example: || json!({"title": "Fix login timeout", "branchSlug": "fix-login-timeout"}),
+        example: || json!({"title": "Fix login timeout"}),
     },
     ActionDef {
         name: "spawn_side_chat",

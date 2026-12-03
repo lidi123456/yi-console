@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { getT, useLang } from '../../i18n';
+import {
+  DEFAULT_SESSION_NAMING_PROMPT,
+  DEFAULT_WORKTREE_NAMING_PROMPT,
+  MAX_CUSTOM_NAMING_PROMPT_CHARS,
+} from '../../namingDefaults';
 import { navigate, openSettings, type HostEntry } from '../../store';
 import {
   TOOL_LABEL,
@@ -77,21 +82,6 @@ function AutoSaveBadge({ lastAt, saving }: { lastAt: number; saving: boolean }) 
   );
 }
 
-function previewBranch(raw?: string) {
-  const src = raw === undefined ? 'yi' : raw;
-  const clean = src
-    .split(/[/\\]/)
-    .map((seg) =>
-      seg
-        .trim()
-        .replace(/[^A-Za-z0-9_]+/g, '-')
-        .replace(/^[.-]+|[.-]+$/g, ''),
-    )
-    .filter(Boolean)
-    .join('/');
-  return clean ? `${clean}/fix-login` : 'fix-login';
-}
-
 export function HostSessionsSection({ host }: { host?: HostEntry }) {
   useLang();
   const { draft, loading, dirty, saving, lastAutoSavedAt, setDraft, saveImmediate, commitDraft, discardDraft } = useHostSettings();
@@ -100,9 +90,13 @@ export function HostSessionsSection({ host }: { host?: HostEntry }) {
 
   const isWinHost = host.status.hello?.os?.toLowerCase().includes('win') ?? false;
   const autoResumeOff = draft.autoResume === false;
+  const sessionAutoRename = draft.sessionAutoRename ?? true;
+  const allowAiSessionRename = draft.allowAiSessionRename ?? true;
   const namingMode: WorktreeNamingMode =
     draft.worktreeNamingMode ?? (draft.worktreeAutoRename === false ? 'off' : 'mcp');
-  const allowAiRename = draft.allowAiSessionRename ?? true;
+  const allowAiWorktreeRename = draft.allowAiWorktreeRename ?? draft.allowAiSessionRename ?? true;
+  const hasCustomSessionPrompt = !!(draft.sessionNamingPrompt && draft.sessionNamingPrompt.trim());
+  const hasCustomWorktreePrompt = !!(draft.worktreeNamingPrompt && draft.worktreeNamingPrompt.trim());
 
   return (
     <>
@@ -186,6 +180,85 @@ export function HostSessionsSection({ host }: { host?: HostEntry }) {
           </SettingRow>
         </SettingSection>
 
+        <SettingSection title={ts('sectionSessionNaming')}>
+          <SettingRow title={t('sessionAutoRename')} desc={t('sessionAutoRenameHint')}>
+            <Switch
+              checked={sessionAutoRename}
+              onChange={(v) =>
+                void saveImmediate((cur) => ({
+                  ...cur,
+                  sessionAutoRename: v,
+                  ...(v && cur.allowAiSessionRename === false
+                    ? {
+                        allowAiSessionRename: true,
+                        allowAiWorktreeRename: cur.allowAiWorktreeRename ?? allowAiWorktreeRename,
+                      }
+                    : {}),
+                }))
+              }
+            />
+          </SettingRow>
+
+          <SettingRow
+            title={t('allowAiSessionRename')}
+            desc={
+              <>
+                <div>{t('allowAiSessionRenameHint')}</div>
+                {sessionAutoRename && !allowAiSessionRename && (
+                  <div style={{ color: 'var(--warn)', marginTop: 4 }}>{t('sessionNamingMcpDisabledHint')}</div>
+                )}
+              </>
+            }
+          >
+            <Switch
+              checked={allowAiSessionRename}
+              onChange={(v) =>
+                void saveImmediate((cur) => ({
+                  ...cur,
+                  allowAiSessionRename: v,
+                  allowAiWorktreeRename: cur.allowAiWorktreeRename ?? allowAiWorktreeRename,
+                }))
+              }
+            />
+          </SettingRow>
+
+          <SettingRow
+            title={
+              <>
+                <span>{t('sessionNamingPrompt')}</span>
+                <button
+                  type="button"
+                  className="btn ghost small"
+                  onClick={() =>
+                    setDraft((cur) => ({
+                      ...cur,
+                      sessionNamingPrompt: hasCustomSessionPrompt ? undefined : DEFAULT_SESSION_NAMING_PROMPT,
+                    }))
+                  }
+                >
+                  {hasCustomSessionPrompt ? t('namingPromptResetDefault') : t('namingPromptFillDefault')}
+                </button>
+              </>
+            }
+            desc={t('sessionNamingPromptHint')}
+            stack
+          >
+            <textarea
+              className="ss-ta"
+              rows={3}
+              maxLength={MAX_CUSTOM_NAMING_PROMPT_CHARS}
+              value={draft.sessionNamingPrompt ?? ''}
+              placeholder={DEFAULT_SESSION_NAMING_PROMPT}
+              onChange={(e) =>
+                setDraft((cur) => ({
+                  ...cur,
+                  sessionNamingPrompt: e.target.value ? e.target.value : undefined,
+                }))
+              }
+            />
+          </SettingRow>
+        </SettingSection>
+
         <SettingSection title={ts('sectionWorktree')}>
           <SettingRow title={t('worktreeRoot')} desc={t('worktreeRootHint')}>
             <input
@@ -193,25 +266,6 @@ export function HostSessionsSection({ host }: { host?: HostEntry }) {
               value={draft.worktreeRoot ?? ''}
               placeholder="~/.yi-console/worktrees"
               onChange={(e) => setDraft((cur) => ({ ...cur, worktreeRoot: e.target.value.trim() || undefined }))}
-            />
-          </SettingRow>
-
-          <SettingRow
-            title={t('worktreeBranchPrefix')}
-            desc={
-              <span>
-                {ts('branchPreview')}
-                <StatusPill tone="ok" icon="git-branch">
-                  <span className="mono">{previewBranch(draft.worktreeBranchPrefix)}</span>
-                </StatusPill>
-              </span>
-            }
-          >
-            <input
-              className="ss-inp ss-inp-sm mono"
-              value={draft.worktreeBranchPrefix ?? 'yi'}
-              placeholder="yi"
-              onChange={(e) => setDraft((cur) => ({ ...cur, worktreeBranchPrefix: e.target.value }))}
             />
           </SettingRow>
 
@@ -238,7 +292,7 @@ export function HostSessionsSection({ host }: { host?: HostEntry }) {
                   ...cur,
                   worktreeNamingMode: mode,
                   worktreeAutoRename: mode !== 'off',
-                  ...(mode === 'mcp' && cur.allowAiSessionRename === false ? { allowAiSessionRename: true } : {}),
+                  ...(mode === 'mcp' && !allowAiWorktreeRename ? { allowAiWorktreeRename: true } : {}),
                 }));
               }}
             >
@@ -249,19 +303,55 @@ export function HostSessionsSection({ host }: { host?: HostEntry }) {
           </SettingRow>
 
           <SettingRow
-            title={t('allowAiSessionRename')}
+            title={t('allowAiWorktreeRename')}
             desc={
               <>
-                <div>{t('allowAiSessionRenameHint')}</div>
-                {namingMode === 'mcp' && !allowAiRename && (
+                <div>{t('allowAiWorktreeRenameHint')}</div>
+                {namingMode === 'mcp' && !allowAiWorktreeRename && (
                   <div style={{ color: 'var(--warn)', marginTop: 4 }}>{t('worktreeNamingMcpDisabledHint')}</div>
                 )}
               </>
             }
           >
             <Switch
-              checked={allowAiRename}
-              onChange={(v) => void saveImmediate((cur) => ({ ...cur, allowAiSessionRename: v }))}
+              checked={allowAiWorktreeRename}
+              onChange={(v) => void saveImmediate((cur) => ({ ...cur, allowAiWorktreeRename: v }))}
+            />
+          </SettingRow>
+
+          <SettingRow
+            title={
+              <>
+                <span>{t('worktreeNamingPrompt')}</span>
+                <button
+                  type="button"
+                  className="btn ghost small"
+                  onClick={() =>
+                    setDraft((cur) => ({
+                      ...cur,
+                      worktreeNamingPrompt: hasCustomWorktreePrompt ? undefined : DEFAULT_WORKTREE_NAMING_PROMPT,
+                    }))
+                  }
+                >
+                  {hasCustomWorktreePrompt ? t('namingPromptResetDefault') : t('namingPromptFillDefault')}
+                </button>
+              </>
+            }
+            desc={t('worktreeNamingPromptHint')}
+            stack
+          >
+            <textarea
+              className="ss-ta"
+              rows={4}
+              maxLength={MAX_CUSTOM_NAMING_PROMPT_CHARS}
+              value={draft.worktreeNamingPrompt ?? ''}
+              placeholder={DEFAULT_WORKTREE_NAMING_PROMPT}
+              onChange={(e) =>
+                setDraft((cur) => ({
+                  ...cur,
+                  worktreeNamingPrompt: e.target.value ? e.target.value : undefined,
+                }))
+              }
             />
           </SettingRow>
         </SettingSection>

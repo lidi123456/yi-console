@@ -848,16 +848,22 @@ export interface DaemonSettings {
   uiLang?: string;
   /** Where `git.worktreeAdd` puts worktrees (Bot tasks); `~/.yi-console/worktrees` if unset */
   worktreeRoot?: string;
-  /** Branch prefix for new session worktrees (e.g. `yi`, `feat`, or `""` for no prefix); defaults to `yi` */
-  worktreeBranchPrefix?: string;
   /** Automatically rename temporary worktree branches from the first prompt or session title; on if unset (legacy compatibility) */
   worktreeAutoRename?: boolean;
   /** Directory / placeholder codename style for new worktrees (`nature` | `city` | `short-id`) */
   worktreeCodenameStyle?: WorktreeCodenameStyle;
-  /** Automatic branch/title naming strategy (`mcp` | `background-cli` | `off`) */
+  /** Automatic branch naming strategy (`mcp` | `background-cli` | `off`) */
   worktreeNamingMode?: WorktreeNamingMode;
-  /** Allow the session AI to rename its own title and managed worktree branch via `yi_session` MCP; on if unset */
+  /** Automatically name untitled sessions on the first turn via MCP (`session.rename`); on if unset */
+  sessionAutoRename?: boolean;
+  /** Allow the session AI to rename its own session title via MCP (`session.rename`); on if unset */
   allowAiSessionRename?: boolean;
+  /** Custom naming rules for AI session title naming (empty = built-in default) */
+  sessionNamingPrompt?: string;
+  /** Allow the session AI to rename its own managed worktree branch via MCP (`worktree.rename`); on if unset */
+  allowAiWorktreeRename?: boolean;
+  /** Custom naming rules for AI worktree branch naming (empty = built-in Conventional Branch default) */
+  worktreeNamingPrompt?: string;
   /** The AI browser (`yi_browser`) */
   browser?: BrowserSettings;
   /** Host personal long-term memory (`yi_console` `memory.*` / `yi_memory`) */

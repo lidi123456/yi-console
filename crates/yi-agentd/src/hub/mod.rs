@@ -10,7 +10,7 @@ mod worktree;
 mod tests;
 
 pub use emit::Emitter;
-pub use worktree::{EnterWorktreeOutcome, RenameSessionMetaOpts};
+pub use worktree::{EnterWorktreeOutcome, RenameSessionMetaOpts, RenameWorktreeOpts};
 pub(crate) use deliver::strip_handoff_prefix;
 #[cfg(test)]
 pub(crate) use terminal::{codex_owners, kiro_owned, RunRef};
@@ -373,8 +373,12 @@ struct SessionRt {
     worktree_busy: AtomicBool,
     /// Guards in-flight background semantic branch auto-rename so at most one runs per session
     worktree_auto_renaming: AtomicBool,
-    /// Ensures the one-shot MCP session/branch naming hint is only injected once per temporary worktree lifecycle
-    naming_hint_sent: AtomicBool,
+    /// True while `info.title` is still empty or auto-filled from the first user message (never manually/AI finalized)
+    title_auto: AtomicBool,
+    /// Ensures the one-shot MCP session title naming hint is only injected once per untitled session lifecycle
+    title_naming_hint_sent: AtomicBool,
+    /// Ensures the one-shot MCP worktree branch naming hint is only injected once per temporary worktree lifecycle
+    branch_naming_hint_sent: AtomicBool,
     /// Guards in-flight `/clear` against concurrent sends, queue dispatches, resumes, or mode switches
     clearing: AtomicBool,
     /// Guards in-flight mode transitions (`set_mode`) against concurrent operations
@@ -429,7 +433,9 @@ impl SessionRt {
             watch_active,
             worktree_busy: _,
             worktree_auto_renaming: _,
-            naming_hint_sent,
+            title_auto,
+            title_naming_hint_sent,
+            branch_naming_hint_sent,
             clearing: _,
             transitioning: _,
             deleted: _,
@@ -439,7 +445,10 @@ impl SessionRt {
         proc.lock().unwrap().reset(kind);
         watch_active.store(false, Ordering::Relaxed);
         if matches!(kind, ResetKind::Clear) {
-            naming_hint_sent.store(false, Ordering::Release);
+            branch_naming_hint_sent.store(false, Ordering::Release);
+            if title_auto.load(Ordering::Acquire) {
+                title_naming_hint_sent.store(false, Ordering::Release);
+            }
         }
         turn.lock().unwrap().reset(kind)
     }
@@ -1332,17 +1341,15 @@ impl Hub {
         let (cwd, session_worktree) = if p.worktree {
             let settings = self.settings.read().unwrap().clone();
             let wt_root = crate::gitops::worktree_root(&settings);
-            let wt_prefix = crate::gitops::effective_worktree_branch_prefix(&settings);
             let codename_style = crate::gitops::effective_worktree_codename_style(&settings);
             let cwd_str = cwd.to_string_lossy().to_string();
             let explicit_wt_branch = p.worktree_branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let folder_name = explicit_wt_branch
                 .and_then(|b| crate::gitops::sanitize_worktree_folder_name(&wt_root, &cwd_str, b))
                 .unwrap_or_else(|| {
-                    crate::gitops::pick_worktree_codename(&wt_root, &cwd_str, &id, codename_style, &wt_prefix)
+                    crate::gitops::pick_worktree_codename(&wt_root, &cwd_str, &id, codename_style)
                 });
-            let (auto_slug, wt_prefix, wt_temp) = plan_session_worktree_naming(
-                &folder_name,
+            let (auto_branch, wt_temp) = plan_session_worktree_naming(
                 &settings,
                 explicit_wt_branch,
                 auto_rename_seed.as_deref(),
@@ -1352,9 +1359,8 @@ impl Hub {
                 &cwd_str,
                 &folder_name,
                 explicit_wt_branch,
-                auto_slug.as_deref(),
+                auto_branch.as_deref(),
                 p.worktree_base.as_deref(),
-                &wt_prefix,
                 wt_temp,
             )?;
             (PathBuf::from(wt_path), Some(wt_meta))
@@ -3388,13 +3394,18 @@ impl Hub {
 
     pub fn rename(self: &Arc<Self>, id: &str, title: &str) -> Result<()> {
         let rt = self.get(id)?;
+        let non_empty = !title.trim().is_empty();
         let Some(info) = self.persist_info(&rt, |i| {
             i.title = title.to_string();
+            if non_empty {
+                rt.title_auto.store(false, Ordering::Release);
+                rt.title_naming_hint_sent.store(true, Ordering::Release);
+            }
             true
         })? else {
             return Ok(());
         };
-        if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) && !title.trim().is_empty() {
+        if info.worktree.as_ref().is_some_and(|w| w.temporary_branch) && non_empty {
             self.maybe_auto_rename_worktree(id, title);
         }
         Ok(())
@@ -4176,6 +4187,7 @@ fn url_host_label(url: &str) -> Option<String> {
 
 fn new_rt(info: SessionInfo) -> SessionRt {
     let max_checkpoint_turn = info.checkpoints.iter().map(|c| c.turn).max().unwrap_or(0);
+    let title_auto = info.title.trim().is_empty();
     SessionRt {
         info: Mutex::new(info),
         proc: Mutex::new(ProcessRt::new()),
@@ -4188,7 +4200,9 @@ fn new_rt(info: SessionInfo) -> SessionRt {
         watch_active: AtomicBool::new(false),
         worktree_busy: AtomicBool::new(false),
         worktree_auto_renaming: AtomicBool::new(false),
-        naming_hint_sent: AtomicBool::new(false),
+        title_auto: AtomicBool::new(title_auto),
+        title_naming_hint_sent: AtomicBool::new(false),
+        branch_naming_hint_sent: AtomicBool::new(false),
         clearing: AtomicBool::new(false),
         transitioning: AtomicBool::new(false),
         deleted: AtomicBool::new(false),

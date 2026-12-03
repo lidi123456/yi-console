@@ -43,13 +43,13 @@ describe('reconcileDraft', () => {
   });
 
   test('adopts server-normalized manual commit while keeping mid-flight edits', () => {
-    const prev = baseSettings({ worktreeBranchPrefix: 'yi' });
-    const expected = baseSettings({ worktreeBranchPrefix: 'feat', snippets: [{ name: '  a  ', text: 'hi' }] });
-    const actual = baseSettings({ worktreeBranchPrefix: 'feat', snippets: [{ name: 'a', text: 'hi' }] });
-    const cur = baseSettings({ worktreeBranchPrefix: 'feat/v2', snippets: [{ name: '  a  ', text: 'hi' }] });
+    const prev = baseSettings({ worktreeNamingPrompt: 'old rule' });
+    const expected = baseSettings({ worktreeNamingPrompt: 'feat/<slug>', snippets: [{ name: '  a  ', text: 'hi' }] });
+    const actual = baseSettings({ worktreeNamingPrompt: 'feat/<slug>', snippets: [{ name: 'a', text: 'hi' }] });
+    const cur = baseSettings({ worktreeNamingPrompt: 'feat/v2/<slug>', snippets: [{ name: '  a  ', text: 'hi' }] });
 
     const merged = reconcileDraft(cur, prev, expected, actual);
-    assert.equal(merged.worktreeBranchPrefix, 'feat/v2');
+    assert.equal(merged.worktreeNamingPrompt, 'feat/v2/<slug>');
     assert.deepEqual(merged.snippets, [{ name: 'a', text: 'hi' }]);
   });
 });
