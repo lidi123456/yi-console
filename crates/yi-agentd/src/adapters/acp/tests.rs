@@ -577,7 +577,7 @@ fn state_substructs_isolate_tool_state_and_end_subagents() {
             model: Some("gemini-pro".into()),
             ..Default::default()
         },
-        kiro: KiroState { turn_credits: 3.5 },
+        kiro: KiroState { turn_credits: 3.5, ..Default::default() },
         ..Default::default()
     };
     assert!(!st.ready_to_prompt(), "queued Cursor config must block prompt");
@@ -4700,5 +4700,773 @@ mod model_config_tests {
         assert_eq!((cur_cmds[2].name.as_str(), cur_cmds[2].kind.as_deref(), cur_cmds[2].scope.as_deref()), ("proj-sk", Some("skill"), Some("repo")));
         assert!(cur_cmds[2].description.ends_with('…'));
         assert_eq!((cur_cmds[3].name.as_str(), cur_cmds[3].kind.as_deref(), cur_cmds[3].scope.as_deref()), ("usr-sk", Some("skill"), Some("user")));
+    }
+
+    fn text_prompt(s: &str) -> Prompt {
+        Prompt { text: s.into(), images: vec![] }
+    }
+
+    fn count_turn_ends(hub: &crate::hub::Hub, sid: &str) -> usize {
+        hub.store
+            .events_since(sid, 0, 1000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| matches!(e.body, EventBody::TurnEnd { .. }))
+            .count()
+    }
+
+    fn usages(hub: &crate::hub::Hub, sid: &str) -> Vec<Usage> {
+        hub.store
+            .events_since(sid, 0, 1000)
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.body {
+                EventBody::Usage { usage } => Some(usage),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn antigravity_concurrent_prompt_steer_yields_without_premature_turn_end() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st = State {
+            session_id: Some("agy-1".into()),
+            image_ok: true,
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        let p1 = prompt(&mut st, &em, &text_prompt("run sleep"));
+        let id1 = p1["id"].as_u64().unwrap();
+        assert!(st.prompting);
+        // Simulate an active background tool call tracked by prompt 1
+        st.agy.open_bg_calls.push_back(("tc-1".into(), "run_command".into()));
+
+        // Send mid-turn follow-up: must issue concurrent `session/prompt` without resetting active turn state
+        let p2 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("also add token")).expect("concurrent prompt");
+        let id2 = p2["id"].as_u64().unwrap();
+        assert_eq!(p2["method"], "session/prompt");
+        assert_eq!(st.agy.open_bg_calls.len(), 1, "steer must preserve open_bg_calls");
+
+        // Antigravity yields prompt 1 immediately with partial usage while prompt 2 owns the turn
+        let resp1 = json!({
+            "jsonrpc": "2.0",
+            "id": id1,
+            "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 20}}
+        });
+        handle(&mut st, &spec, &resp1, &em).unwrap();
+        assert!(st.prompting, "must stay prompting while prompt 2 is still in flight");
+        assert_eq!(count_turn_ends(&hub, "s"), 0, "yielded prompt 1 must not emit TurnEnd");
+        assert_eq!(st.agy.open_bg_calls.len(), 1, "yielded prompt 1 must not clear active bg calls");
+        let u1 = usages(&hub, "s");
+        assert_eq!(u1.len(), 1);
+        assert_eq!((u1[0].input_tokens, u1[0].output_tokens), (100, 20));
+
+        // Final prompt 2 settles the turn with its incremental usage and emits a single TurnEnd
+        st.agy.open_bg_calls.clear();
+        let resp2 = json!({
+            "jsonrpc": "2.0",
+            "id": id2,
+            "result": {"stopReason": "end_turn", "usage": {"inputTokens": 50, "cachedReadTokens": 80, "outputTokens": 30}}
+        });
+        handle(&mut st, &spec, &resp2, &em).unwrap();
+        assert!(!st.prompting);
+        assert_eq!(count_turn_ends(&hub, "s"), 1);
+        let u2 = usages(&hub, "s");
+        assert_eq!(u2.len(), 2);
+        assert_eq!((u2[1].input_tokens, u2[1].cache_read_tokens, u2[1].output_tokens), (50, 80, 30));
+
+        // Legacy CLI error on concurrent prompt 2 while prompt 1 runs: falls back to queue & latches unsupported
+        let p3 = prompt(&mut st, &em, &text_prompt("turn 2"));
+        let id3 = p3["id"].as_u64().unwrap();
+        let p4 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("concurrent fail")).unwrap();
+        let id4 = p4["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id4,"error":{"code":-32000,"message":"prompt already running"}}), &em).unwrap();
+        assert!(st.prompting, "rejected concurrent prompt must keep prompt 3 running");
+        assert!(st.steer_unsupported, "must latch unsupported on concurrent rejection");
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].text, "concurrent fail");
+        assert_eq!(count_turn_ends(&hub, "s"), 1);
+        // Further mid-turn sends queue directly once unsupported is latched
+        assert!(enqueue_or_steer(&mut st, &spec, &em, text_prompt("third")).is_none());
+        assert_eq!(st.queue.len(), 2);
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id3,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(!st.prompting);
+        assert!(st.ready_to_prompt());
+        assert_eq!(count_turn_ends(&hub, "s"), 1, "must hold TurnEnd while fallback steers wait in st.queue");
+    }
+
+    #[test]
+    fn qoder_prompt_queueing_capability_gates_concurrent_steer() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = cursor_spec("");
+        spec.tool = ToolKind::Qoder;
+        spec.program = "qodercli".into();
+
+        // Without `_meta.qoder.promptQueueing: true`, mid-turn send queues locally
+        let mut st_old = State { session_id: Some("q-old".into()), ..Default::default() };
+        let init_old = st_old.req(Pending::Init, "initialize", json!({}));
+        handle(&mut st_old, &spec, &json!({"jsonrpc":"2.0","id":init_old["id"],"result":{"agentCapabilities":{}}}), &em).unwrap();
+        assert!(!st_old.qoder.prompt_queueing);
+        let _ = prompt(&mut st_old, &em, &text_prompt("step 1"));
+        assert!(enqueue_or_steer(&mut st_old, &spec, &em, text_prompt("follow up")).is_none());
+        assert_eq!(st_old.queue.len(), 1);
+
+        // With `_meta.qoder.promptQueueing: true`, mid-turn send issues concurrent `session/prompt`
+        let mut st = State { session_id: Some("q-new".into()), ..Default::default() };
+        let init_new = st.req(Pending::Init, "initialize", json!({}));
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":init_new["id"],"result":{"agentCapabilities":{"_meta":{"qoder":{"promptQueueing":true}}}}}),
+            &em,
+        )
+        .unwrap();
+        assert!(st.qoder.prompt_queueing);
+        let p1 = prompt(&mut st, &em, &text_prompt("step 1"));
+        let id1 = p1["id"].as_u64().unwrap();
+        let p2 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("step 2")).expect("qoder concurrent prompt");
+        let id2 = p2["id"].as_u64().unwrap();
+        assert_eq!(p2["method"], "session/prompt");
+
+        // Resolving prompt 1 while prompt 2 is still in flight must NOT emit TurnEnd immediately (arms orphan_grace)
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id1,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(st.prompting);
+        assert!(st.qoder.orphan_grace.is_some());
+        assert_eq!(count_turn_ends(&hub, "s"), 0);
+
+        // Qoder >= 1.1.101 resolves prompt 2 right after prompt 1 -> clears orphan_grace and finishes the turn
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id2,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(!st.prompting);
+        assert!(st.qoder.orphan_grace.is_none());
+        assert_eq!(count_turn_ends(&hub, "s"), 1);
+
+        // Qoder <= 1.1.80 absorbs prompt 2 into prompt 1 without ever resolving id2 -> orphan_grace settles cleanly
+        let p3 = prompt(&mut st, &em, &text_prompt("step 3"));
+        let id3 = p3["id"].as_u64().unwrap();
+        let p4 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("step 4 absorbed")).unwrap();
+        let id4 = p4["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id3,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(st.prompting);
+        assert!(!qoder_orphan_settle(&mut st, &em), "must wait out grace window");
+        // Backdate grace window past QODER_ORPHAN_PROMPT_GRACE_MS -> settles cleanly & retires id4
+        st.qoder.orphan_grace.as_mut().unwrap().since -= qoder::QODER_ORPHAN_PROMPT_GRACE_MS + 100;
+        assert!(qoder_orphan_settle(&mut st, &em));
+        assert!(!st.prompting);
+        assert!(st.ready_to_prompt());
+        assert!(st.qoder.orphaned_prompts.contains(&id4));
+        assert_eq!(count_turn_ends(&hub, "s"), 2);
+
+        // If `runPump` streams new updates during orphan_grace, grace is cancelled and waits for id6 normally
+        let p5 = prompt(&mut st, &em, &text_prompt("step 5"));
+        let id5 = p5["id"].as_u64().unwrap();
+        let p6 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("step 6 next turn")).unwrap();
+        let id6 = p6["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id5,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(st.qoder.orphan_grace.is_some());
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"q-new","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"running next turn"}}}}),
+            &em,
+        )
+        .unwrap();
+        assert!(st.qoder.orphan_grace.is_none(), "active follow-up stream must cancel orphan_grace");
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id6,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(!st.prompting);
+        assert_eq!(count_turn_ends(&hub, "s"), 3);
+    }
+
+    #[test]
+    fn codebuddy_session_steer_accepts_images_falls_back_on_idle_and_downgrades_on_32601() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = cursor_spec("");
+        spec.tool = ToolKind::Codebuddy;
+        spec.program = "codebuddy".into();
+        let mut st = State {
+            session_id: Some("cb-1".into()),
+            image_ok: true,
+            ..Default::default()
+        };
+
+        let p1 = prompt(&mut st, &em, &text_prompt("initial"));
+        let id1 = p1["id"].as_u64().unwrap();
+        let steer_req = enqueue_or_steer(
+            &mut st,
+            &spec,
+            &em,
+            Prompt {
+                text: "use dark theme".into(),
+                images: vec![crate::adapters::PromptImage {
+                    mime_type: "image/png".into(),
+                    path: PathBuf::from("/tmp/a.png"),
+                    data: "AAAA".into(),
+                }],
+            },
+        )
+        .expect("codebuddy session/steer");
+        let sid_rpc = steer_req["id"].as_u64().unwrap();
+        assert_eq!(steer_req["method"], "session/steer");
+        assert_eq!(steer_req["params"]["sessionId"], "cb-1");
+        let blocks = steer_req["params"]["contentBlocks"].as_array().unwrap();
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0]["type"], "image");
+        assert_eq!(blocks[1]["text"], "use dark theme");
+
+        // Accepted mid-turn
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":sid_rpc,"result":{"steered":true,"ownerRequestId":"r1"}}), &em).unwrap();
+        assert!(st.steers.is_empty());
+        assert!(st.queue.is_empty());
+
+        // Race: second steer sent right as prompt 1 returns `end_turn` before steer replies `{steered: false, reason: "idle"}`
+        let steer_race = enqueue_or_steer(&mut st, &spec, &em, text_prompt("late follow-up")).unwrap();
+        let race_id = steer_race["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id1,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(!st.prompting);
+        assert_eq!(count_turn_ends(&hub, "s"), 0, "TurnEnd must wait for in-flight session/steer");
+        assert!(!st.ready_to_prompt(), "must not start another prompt while steer RPC is in flight");
+
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":race_id,"result":{"steered":false,"reason":"idle"}}), &em).unwrap();
+        assert_eq!(count_turn_ends(&hub, "s"), 0, "seamless fallback must not emit premature TurnEnd");
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].text, "late follow-up");
+        assert!(st.ready_to_prompt());
+
+        // Older CodeBuddy without `session/steer` (-32601): fall back to queue and latch unsupported
+        let next2 = st.pop_queued().unwrap();
+        let p2 = prompt(&mut st, &em, &next2);
+        let id2 = p2["id"].as_u64().unwrap();
+        let steer_old = enqueue_or_steer(&mut st, &spec, &em, text_prompt("old cli")).unwrap();
+        let old_id = steer_old["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":old_id,"error":{"code":-32601,"message":"Method not found"}}), &em).unwrap();
+        assert!(st.steer_unsupported);
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].text, "old cli");
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id2,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert_eq!(count_turn_ends(&hub, "s"), 0, "must hold TurnEnd while fallback steer waits in st.queue");
+        assert!(st.ready_to_prompt());
+        let next3 = st.pop_queued().unwrap();
+        let p3 = prompt(&mut st, &em, &next3);
+        let id3 = p3["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id3,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert_eq!(count_turn_ends(&hub, "s"), 1);
+    }
+
+    #[test]
+    fn kiro_steer_v2_v3_injection_and_turn_end_recovery() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = cursor_spec("");
+        spec.tool = ToolKind::Kiro;
+        spec.program = "kiro-cli".into();
+        let mut st = State {
+            session_id: Some("k-1".into()),
+            image_ok: true,
+            ..Default::default()
+        };
+
+        // --- 1. Kiro v2 happy path: queued + injected mid-turn ---
+        let p1 = prompt(&mut st, &em, &text_prompt("run build"));
+        let id1 = p1["id"].as_u64().unwrap();
+        // Images must NOT steer on Kiro
+        let img_prompt = Prompt {
+            text: "check screenshot".into(),
+            images: vec![crate::adapters::PromptImage {
+                mime_type: "image/png".into(),
+                path: PathBuf::from("/tmp/x.png"),
+                data: "AAAA".into(),
+            }],
+        };
+        assert!(enqueue_or_steer(&mut st, &spec, &em, img_prompt).is_none());
+        assert_eq!(st.queue.len(), 1);
+        st.clear_queue();
+
+        let s1 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("use release flag")).expect("kiro _session/steer");
+        let s1_id = s1["id"].as_u64().unwrap();
+        assert_eq!(s1["method"], "_session/steer");
+        assert_eq!(s1["params"], json!({"sessionId": "k-1", "message": "use release flag"}));
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s1_id,"result":{"queued":true}}), &em).unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","method":"_kiro.dev/session/update","params":{"sessionId":"k-1","update":{"sessionUpdate":"AgentExecutionUserMessageQueued","messageId":"steer-1","content":"use release flag"}}}),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(st.kiro.steers.len(), 1);
+        assert_eq!(st.kiro.steers[0].message_id.as_deref(), Some("steer-1"));
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","method":"_kiro.dev/session/update","params":{"sessionId":"k-1","update":{"sessionUpdate":"AgentExecutionSteeringInjected","messageId":"steer-1","content":"use release flag"}}}),
+            &em,
+        )
+        .unwrap();
+        assert!(st.kiro.steers.is_empty(), "injected steer must be cleared");
+        let out_end = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id1,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(out_end.is_empty(), "no _session/steer/clear needed when already injected");
+        assert_eq!(count_turn_ends(&hub, "s"), 1);
+
+        // --- 2. Kiro v3 happy path: session_info_update _meta.kiro.kind == steering_injected ---
+        let p2 = prompt(&mut st, &em, &text_prompt("turn 2"));
+        let id2 = p2["id"].as_u64().unwrap();
+        let s2 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("v3 steer")).unwrap();
+        let s2_id = s2["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s2_id,"result":{"queued":true,"messageId":"steer-v3"}}), &em).unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"k-1","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"kind":"steering_injected","messageId":"steer-v3","content":"v3 steer"}}}}}),
+            &em,
+        )
+        .unwrap();
+        assert!(st.kiro.steers.is_empty());
+        let out_end2 = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id2,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(out_end2.is_empty());
+        assert_eq!(count_turn_ends(&hub, "s"), 2);
+
+        // --- 3. Race: turn ends without injecting acked steer -> clear buffer & recover into queue ---
+        let p3 = prompt(&mut st, &em, &text_prompt("turn 3"));
+        let id3 = p3["id"].as_u64().unwrap();
+        let s3 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("missed window")).unwrap();
+        let s3_id = s3["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s3_id,"result":{"queued":true}}), &em).unwrap();
+        let out_rec = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id3,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert_eq!(out_rec.len(), 1);
+        assert_eq!(out_rec[0]["method"], "_session/steer/clear");
+        let clear_id = out_rec[0]["id"].as_u64().unwrap();
+        assert!(st.kiro.clearing_steer);
+        assert!(!st.ready_to_prompt(), "must wait for _session/steer/clear before resending prompt");
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].text, "missed window");
+        assert_eq!(count_turn_ends(&hub, "s"), 2, "must withhold TurnEnd across steer recovery");
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":clear_id,"result":{"cleared":true}}), &em).unwrap();
+        assert!(!st.kiro.clearing_steer);
+        assert!(st.ready_to_prompt());
+
+        // --- 4. Race: turn ends while `_session/steer` RPC is still in flight -> defer then clear & recover ---
+        let next4 = st.pop_queued().unwrap();
+        let p4 = prompt(&mut st, &em, &next4);
+        let id4 = p4["id"].as_u64().unwrap();
+        let s4 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("in flight race")).unwrap();
+        let s4_id = s4["id"].as_u64().unwrap();
+        let out_defer = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id4,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(out_defer.is_empty());
+        assert_eq!(count_turn_ends(&hub, "s"), 2);
+        assert!(!st.ready_to_prompt());
+        let out_after_ack = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s4_id,"result":{"queued":true}}), &em).unwrap();
+        assert_eq!(out_after_ack.len(), 1);
+        assert_eq!(out_after_ack[0]["method"], "_session/steer/clear");
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].text, "in flight race");
+    }
+
+    #[test]
+    fn acp_steer_defers_while_permission_open_and_cursor_always_queues() {
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let spec_agy = agy_test_spec();
+        let mut st = State {
+            session_id: Some("agy-perm".into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let _ = prompt(&mut st, &em, &text_prompt("do work"));
+        // Simulate an open permission request racing with Send
+        st.perms.insert("perm-1".into(), json!(99));
+        assert!(enqueue_or_steer(&mut st, &spec_agy, &em, text_prompt("after approval")).is_none());
+        assert_eq!(st.deferred_steers.len(), 1);
+        assert!(st.queue.is_empty());
+        // Still blocked while permission is open
+        assert!(drain_deferred_steers(&mut st, &spec_agy, &em).is_empty());
+        // Once permission resolves, deferred steer dispatches immediately
+        st.perms.clear();
+        let sent = drain_deferred_steers(&mut st, &spec_agy, &em);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["method"], "session/prompt");
+        assert!(st.deferred_steers.is_empty());
+
+        // Cursor never steers mid-turn
+        let spec_cur = cursor_spec("");
+        let mut st_cur = State {
+            session_id: Some("cur-1".into()),
+            cursor: CursorState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let _ = prompt(&mut st_cur, &em, &text_prompt("cursor turn"));
+        assert!(enqueue_or_steer(&mut st_cur, &spec_cur, &em, text_prompt("cursor next")).is_none());
+        assert_eq!(st_cur.queue.len(), 1);
+        assert_eq!(st_cur.queue[0].text, "cursor next");
+    }
+
+    #[test]
+    fn kiro_steer_injected_before_rpc_reply_and_error_never_deadlocks() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = cursor_spec("");
+        spec.tool = ToolKind::Kiro;
+        spec.program = "kiro-cli".into();
+        let mut st = State {
+            session_id: Some("k-race".into()),
+            ..Default::default()
+        };
+
+        // Case 1 (ri-0 result path): S1 acked, S2 unacked, turn ends -> S2 injected before S2 RPC replies ->
+        // S2 RPC reply must still recover remaining acked S1 via `_session/steer/clear` (never deadlock).
+        let p1 = prompt(&mut st, &em, &text_prompt("turn 1"));
+        let id1 = p1["id"].as_u64().unwrap();
+        let s1 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("s1")).unwrap();
+        let s1_id = s1["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s1_id,"result":{"queued":true,"messageId":"m1"}}), &em).unwrap();
+
+        let s2 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("s2")).unwrap();
+        let s2_id = s2["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id1,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(!st.prompting);
+        assert_eq!(count_turn_ends(&hub, "s"), 0);
+        // S2 gets injected notice BEFORE its Pending::Steer RPC returns
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"k-race","update":{"sessionUpdate":"session_info_update","_meta":{"kiro":{"kind":"steering_injected","messageId":"m2","content":"s2"}}}}}),
+            &em,
+        )
+        .unwrap();
+        assert_eq!(st.kiro.steers.len(), 1);
+        assert_eq!(st.kiro.steers[0].message_id.as_deref(), Some("m1"));
+        // S2 RPC reply arrives now (no longer in st.kiro.steers) -> must trigger `_session/steer/clear` for S1
+        let out = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s2_id,"result":{"queued":true,"messageId":"m2"}}), &em).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["method"], "_session/steer/clear");
+        let clear_id = out[0]["id"].as_u64().unwrap();
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].text, "s1");
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":clear_id,"result":{"cleared":true}}), &em).unwrap();
+        assert!(st.ready_to_prompt());
+
+        // Case 2 (ri-0 error path): S3 removed by injection before its Pending::Steer RPC errors -> must emit TurnEnd
+        let next = st.pop_queued().unwrap();
+        let p2 = prompt(&mut st, &em, &next);
+        let id2 = p2["id"].as_u64().unwrap();
+        let s3 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("s3")).unwrap();
+        let s3_id = s3["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id2,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","method":"_kiro.dev/session/update","params":{"sessionId":"k-race","update":{"sessionUpdate":"AgentExecutionSteeringInjected","messageId":"m3","content":"s3"}}}),
+            &em,
+        )
+        .unwrap();
+        assert!(st.kiro.steers.is_empty());
+        assert_eq!(count_turn_ends(&hub, "s"), 0);
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s3_id,"error":{"code":-32000,"message":"late error"}}), &em).unwrap();
+        assert_eq!(count_turn_ends(&hub, "s"), 1, "deferred TurnEnd must settle on late error after injection");
+        assert!(st.ready_to_prompt());
+    }
+
+    #[test]
+    fn kiro_discard_steers_clears_inflight_unacked_steer_on_abort_and_error() {
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = cursor_spec("");
+        spec.tool = ToolKind::Kiro;
+        spec.program = "kiro-cli".into();
+        let mut st = State {
+            session_id: Some("k-disc".into()),
+            ..Default::default()
+        };
+
+        // Unacked steer in flight when turn cancels -> MUST still send `_session/steer/clear` (Pending::SteerClear)
+        let p1 = prompt(&mut st, &em, &text_prompt("turn 1"));
+        let id1 = p1["id"].as_u64().unwrap();
+        let s1 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("cancel me")).unwrap();
+        let s1_id = s1["id"].as_u64().unwrap();
+        assert!(!st.kiro.steers[0].acked);
+        let out = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id1,"result":{"stopReason":"cancelled"}}), &em).unwrap();
+        assert_eq!(out.len(), 1, "must clear Kiro buffer even for unacked in-flight steer");
+        assert_eq!(out[0]["method"], "_session/steer/clear");
+        let clear_id = out[0]["id"].as_u64().unwrap();
+        assert!(st.kiro.clearing_steer);
+        assert!(!st.ready_to_prompt(), "must gate next prompt until SteerClear and cancelled steer settle");
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s1_id,"result":{"queued":true}}), &em).unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":clear_id,"result":{"cleared":true}}), &em).unwrap();
+        assert!(!st.kiro.clearing_steer);
+        assert!(st.ready_to_prompt());
+
+        // Same when Prompt returns RPC error while an unacked steer is in flight
+        let p2 = prompt(&mut st, &em, &text_prompt("turn 2"));
+        let id2 = p2["id"].as_u64().unwrap();
+        let s2 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("err steer")).unwrap();
+        let s2_id = s2["id"].as_u64().unwrap();
+        let out_err = handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id2,"error":{"code":-32000,"message":"boom"}}), &em).unwrap();
+        assert_eq!(out_err.len(), 1);
+        assert_eq!(out_err[0]["method"], "_session/steer/clear");
+        let clear_id2 = out_err[0]["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s2_id,"error":{"code":-32000,"message":"aborted"}}), &em).unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":clear_id2,"error":{"code":-32601,"message":"not found"}}), &em).unwrap();
+        assert!(st.ready_to_prompt());
+    }
+
+    #[test]
+    fn antigravity_earlier_concurrent_prompt_error_keeps_steer_enabled_without_requeue() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let spec = agy_test_spec();
+        let mut st = State {
+            session_id: Some("agy-multi".into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+
+        let p1 = prompt(&mut st, &em, &text_prompt("p1"));
+        let id1 = p1["id"].as_u64().unwrap();
+        let p2 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("p2")).unwrap();
+        let id2 = p2["id"].as_u64().unwrap();
+        // P1 yields cleanly to P2
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id1,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        // Send P3 concurrently while P2 owns the turn
+        let p3 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("p3")).unwrap();
+        let id3 = p3["id"].as_u64().unwrap();
+        // Now earlier P2 errors while newer P3 is still in flight -> must NOT latch steer_unsupported or requeue P2
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id2,"error":{"code":-32000,"message":"p2 failed"}}), &em).unwrap();
+        assert!(!st.steer_unsupported, "earlier prompt error must not latch steer_unsupported");
+        assert!(st.queue.is_empty(), "already-active p2 must not be requeued");
+        assert!(st.prompting);
+        assert!(hub.store.events_since("s", 0, 100).unwrap().iter().any(|e| matches!(&e.body, EventBody::Error { message, .. } if message.contains("p2 failed"))));
+        // P3 completes the turn normally
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id3,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(!st.prompting);
+        assert_eq!(count_turn_ends(&hub, "s"), 1);
+    }
+
+    #[test]
+    fn kiro_steer_injected_respects_mismatched_ids_and_handles_unlabelled_batches() {
+        let (_hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = cursor_spec("");
+        spec.tool = ToolKind::Kiro;
+        spec.program = "kiro-cli".into();
+        let mut st = State {
+            session_id: Some("k-ids".into()),
+            ..Default::default()
+        };
+        let _ = prompt(&mut st, &em, &text_prompt("turn"));
+
+        // 1. Duplicate/stale id "m1" must NOT delete entry tagged with "m2"
+        let s2 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("keep m2")).unwrap();
+        let s2_id = s2["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s2_id,"result":{"queued":true,"messageId":"m2"}}), &em).unwrap();
+        kiro_steer_injected(&mut st, &em, &["m1"], Some("stale"));
+        assert_eq!(st.kiro.steers.len(), 1, "mismatched id must not drop labelled steer");
+        assert_eq!(st.kiro.steers[0].message_id.as_deref(), Some("m2"));
+
+        // 2. Mixed batch ["m2", "m3"] where m2 is labelled and m3 is unlabelled -> removes BOTH
+        let _ = enqueue_or_steer(&mut st, &spec, &em, text_prompt("unlabelled m3")).unwrap();
+        assert_eq!(st.kiro.steers.len(), 2);
+        kiro_steer_injected(&mut st, &em, &["m2", "m3"], None);
+        assert!(st.kiro.steers.is_empty(), "mixed labelled + unlabelled batch must remove both");
+
+        // 3. Fully unlabelled batch ["m4", "m5", "m4"] (with duplicate id) -> removes both unlabelled entries
+        let _ = enqueue_or_steer(&mut st, &spec, &em, text_prompt("u1")).unwrap();
+        let _ = enqueue_or_steer(&mut st, &spec, &em, text_prompt("u2")).unwrap();
+        let _ = enqueue_or_steer(&mut st, &spec, &em, text_prompt("u3")).unwrap();
+        kiro_steer_injected(&mut st, &em, &["m4", "m5", "m4"], None);
+        assert_eq!(st.kiro.steers.len(), 1, "deduped batch of 2 ids must remove exactly 2 unlabelled steers");
+        assert_eq!(st.kiro.steers[0].prompt.text, "u3");
+    }
+
+    #[test]
+    fn steer_fallback_preserves_fifo_order_and_clears_deferred_turn_end() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = cursor_spec("");
+        spec.tool = ToolKind::Codebuddy;
+        spec.program = "codebuddy".into();
+        let mut st = State {
+            session_id: Some("cb-fifo".into()),
+            ..Default::default()
+        };
+
+        // 1. CodeBuddy ri-4: S1 in flight at turn end -> S2 arrives into st.queue -> S1 replies {steered: true} ->
+        // deferred_turn_end MUST be cleared so it cannot leak into later turns or Interrupt.
+        let p1 = prompt(&mut st, &em, &text_prompt("p1"));
+        let id1 = p1["id"].as_u64().unwrap();
+        let s1 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("s1")).unwrap();
+        let s1_id = s1["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id1,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(st.deferred_turn_end.is_some());
+        assert!(enqueue_or_steer(&mut st, &spec, &em, text_prompt("s2")).is_none());
+        assert_eq!(st.queue.len(), 1);
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s1_id,"result":{"steered":true}}), &em).unwrap();
+        assert!(st.deferred_turn_end.is_none(), "deferred_turn_end must clear when non-empty queue continues");
+        assert_eq!(count_turn_ends(&hub, "s"), 0);
+
+        // 2. CodeBuddy ri-5: S3 in flight at turn end -> S4 arrives into st.queue -> S3 falls back ({steered: false}) ->
+        // st.queue MUST preserve FIFO order [S3, S4].
+        let next = st.pop_queued().unwrap();
+        let p2 = prompt(&mut st, &em, &next);
+        let id2 = p2["id"].as_u64().unwrap();
+        let s3 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("s3-earlier")).unwrap();
+        let s3_id = s3["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id2,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(enqueue_or_steer(&mut st, &spec, &em, text_prompt("s4-later")).is_none());
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":s3_id,"result":{"steered":false,"reason":"idle"}}), &em).unwrap();
+        let texts: Vec<&str> = st.queue.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts, vec!["s3-earlier", "s4-later"], "fallback steer must stay ahead of later queued message");
+
+        // 3. deferred_steers ri-5: S5 deferred during permission -> /slash S6 queued -> turn ends -> [S5, S6]
+        st.clear_queue();
+        let p3 = prompt(&mut st, &em, &text_prompt("p3"));
+        let id3 = p3["id"].as_u64().unwrap();
+        st.perms.insert("perm-1".into(), json!(1));
+        assert!(enqueue_or_steer(&mut st, &spec, &em, text_prompt("s5-deferred")).is_none());
+        assert!(enqueue_or_steer(&mut st, &spec, &em, text_prompt("/compact")).is_none());
+        st.perms.clear();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id3,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        let texts2: Vec<&str> = st.queue.iter().map(|p| p.text.as_str()).collect();
+        assert_eq!(texts2, vec!["s5-deferred", "/compact"]);
+    }
+
+    #[test]
+    fn antigravity_reopened_watch_holds_turn_end_while_queue_non_empty() {
+        let root = std::env::temp_dir().join(format!("yi-agy-qhold-{}", uuid::Uuid::new_v4()));
+        let parent_id = "p-watch-qhold";
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let bg1 = "Created At: x\nTool is running as a background task with task id: p-watch-qhold/task-1\nTask Description: build\nTask logs are available at: file:///tmp/t1.log";
+        let steps = vec![
+            json!({"step_index":0,"type":"USER_INPUT","status":"DONE","content":"go"}),
+            json!({"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","tool_calls":[{"name":"run_command","args":{"CommandLine":"sleep 5","toolSummary":"Step 1"}}]}),
+            json!({"step_index":2,"type":"GENERIC","status":"RUNNING","content":bg1}),
+            json!({"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","content":"Running step 1."}),
+            json!({"step_index":4,"type":"SYSTEM_MESSAGE","status":"DONE","content":"<SYSTEM_MESSAGE>\n[Message] timestamp=x sender=p-watch-qhold/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"p-watch-qhold/task-1\" finished with result:\nCommand exited with code 0.\n\nCommand output:\nok-1\nLog: file:///tmp/t1.log\n</SYSTEM_MESSAGE>"}),
+            json!({"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","content":"Wakeup reply finished."}),
+        ];
+        write_agy_steps(&root, parent_id, &steps);
+
+        let mut st = State {
+            session_id: Some(parent_id.into()),
+            agy: AgyState { enabled: true, ..Default::default() },
+            ..Default::default()
+        };
+        let mut watch = AgyWatch::new(parent_id.into(), root.clone(), 0, 4, Some("end_turn".into()), HashMap::new(), HashMap::new(), true);
+        watch.detached = true;
+        watch.add_bg_task(AgyBgTask {
+            id: "p-watch-qhold/task-1".into(),
+            kind: "local_bash".into(),
+            description: "Step 1".into(),
+            started_at: 1,
+            output_file: None,
+            tc_id: Some("tc-1".into()),
+            is_daemon: false,
+            timer_cond: None,
+            done: false,
+            announced: false,
+            result: None,
+            reported_at_step: None,
+        });
+        st.agy.watch = Some(watch);
+        // Simulate a user message arriving during the reopened wakeup (held in st.queue)
+        assert!(enqueue_or_steer(&mut st, &agy_test_spec(), &em, text_prompt("follow-up during wake")).is_none());
+        assert_eq!(st.queue.len(), 1);
+
+        // First poll reopens the watch and emits the wakeup reply (waits one stability poll);
+        // second poll settles `AgyStep::Done` and must withhold TurnEnd while st.queue is non-empty.
+        assert!(poll_agy_watch(&mut st, &agy_test_spec(), &em).is_none());
+        assert!(st.agy.watch.as_ref().is_some_and(|w| w.reopened));
+        assert!(!st.ready_to_prompt());
+        let resume_req = poll_agy_watch(&mut st, &agy_test_spec(), &em);
+        assert!(st.agy.watch.is_none());
+        assert_eq!(count_turn_ends(&hub, "s"), 0, "must hold TurnEnd when st.queue is waiting to continue");
+        if let Some(req) = resume_req {
+            let rid = req["id"].as_u64().unwrap();
+            handle(&mut st, &agy_test_spec(), &json!({"jsonrpc":"2.0","id":rid,"result":{}}), &em).unwrap();
+        }
+        assert!(st.ready_to_prompt());
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn qoder_orphan_grace_handles_stale_tools_interrupt_queue_and_prompt_error() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut spec = cursor_spec("");
+        spec.tool = ToolKind::Qoder;
+        spec.program = "qodercli".into();
+        let mut st = State {
+            session_id: Some("q-edge".into()),
+            ..Default::default()
+        };
+        let init = st.req(Pending::Init, "initialize", json!({}));
+        handle(
+            &mut st,
+            &spec,
+            &json!({"jsonrpc":"2.0","id":init["id"],"result":{"agentCapabilities":{"_meta":{"qoder":{"promptQueueing":true}}}}}),
+            &em,
+        )
+        .unwrap();
+
+        // 1. ri1-0: A stale unclosed tool call from an earlier turn must NOT block `qoder_orphan_settle`
+        st.tools.insert(
+            "stale-tc".into(),
+            ToolState {
+                name: "Bash".into(),
+                kind: "execute".into(),
+                title: "stale".into(),
+                input: json!({}),
+                diffs: vec![],
+                done: false,
+                agy_detached: false,
+            },
+        );
+        let p1 = prompt(&mut st, &em, &text_prompt("p1"));
+        let id1 = p1["id"].as_u64().unwrap();
+        let p2 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("p2")).unwrap();
+        let id2 = p2["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id1,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(st.qoder.orphan_grace.is_some());
+
+        // 2. ri1-2 part 1: Sending P3 during `orphan_grace` must queue cleanly instead of mixing with orphaned id2
+        assert!(enqueue_or_steer(&mut st, &spec, &em, text_prompt("p3 during grace")).is_none());
+        assert_eq!(st.queue.len(), 1);
+        assert_eq!(st.queue[0].text, "p3 during grace");
+        assert!(st.qoder.orphan_grace.is_some(), "queued P3 must not clear orphan_grace");
+
+        // Grace elapses despite stale unclosed tool -> retires id2, holds TurnEnd because P3 waits in st.queue
+        st.qoder.orphan_grace.as_mut().unwrap().since -= qoder::QODER_ORPHAN_PROMPT_GRACE_MS + 100;
+        assert!(qoder_orphan_settle(&mut st, &em), "stale tool must not block qoder_orphan_settle");
+        assert!(!st.prompting);
+        assert!(st.ready_to_prompt());
+        assert!(st.qoder.orphaned_prompts.contains(&id2));
+        assert_eq!(count_turn_ends(&hub, "s"), 0, "must hold TurnEnd while P3 is queued");
+
+        // 3. ri1-1: Interrupt during `orphan_grace` retires orphaned prompt id, clears queue, and emits TurnEnd(cancelled)
+        let next = st.pop_queued().unwrap();
+        let p3 = prompt(&mut st, &em, &next);
+        let id3 = p3["id"].as_u64().unwrap();
+        let p4 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("p4")).unwrap();
+        let id4 = p4["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id3,"result":{"stopReason":"end_turn"}}), &em).unwrap();
+        assert!(enqueue_or_steer(&mut st, &spec, &em, text_prompt("queued before cancel")).is_none());
+        assert!(qoder_interrupt_orphan_grace(&mut st, &em));
+        assert!(!st.prompting);
+        assert!(st.queue.is_empty());
+        assert!(st.qoder.orphaned_prompts.contains(&id4));
+        assert!(st.ready_to_prompt());
+        assert_eq!(count_turn_ends(&hub, "s"), 1);
+
+        // 4. ri1-2 part 2: Earlier P5 returns JSON-RPC error while absorbed id6 is in `st.pending` ->
+        // must arm `orphan_grace(Some("error"))` and settle cleanly instead of hanging forever.
+        let p5 = prompt(&mut st, &em, &text_prompt("p5"));
+        let id5 = p5["id"].as_u64().unwrap();
+        let p6 = enqueue_or_steer(&mut st, &spec, &em, text_prompt("p6")).unwrap();
+        let id6 = p6["id"].as_u64().unwrap();
+        handle(&mut st, &spec, &json!({"jsonrpc":"2.0","id":id5,"error":{"code":-32000,"message":"p5 failed"}}), &em).unwrap();
+        assert!(st.prompting);
+        assert_eq!(
+            st.qoder.orphan_grace.as_ref().and_then(|g| g.stop_reason.as_deref()),
+            Some("error")
+        );
+        st.qoder.orphan_grace.as_mut().unwrap().since -= qoder::QODER_ORPHAN_PROMPT_GRACE_MS + 100;
+        assert!(qoder_orphan_settle(&mut st, &em));
+        assert!(!st.prompting);
+        assert!(st.qoder.orphaned_prompts.contains(&id6));
+        assert!(st.ready_to_prompt());
+        assert_eq!(count_turn_ends(&hub, "s"), 2);
     }
 }

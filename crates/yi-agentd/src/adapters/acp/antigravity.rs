@@ -3525,7 +3525,9 @@ pub(super) fn poll_agy_watch_with_cache(
             if watch.reopened {
                 watch.reopened = false;
                 st.end_subagents();
-                em.event(agy_wake_end(&watch));
+                if st.queue.is_empty() {
+                    em.event(agy_wake_end(&watch));
+                }
             }
             watch.wake = false;
             watch.wake_failed = false;
@@ -3540,10 +3542,14 @@ pub(super) fn poll_agy_watch_with_cache(
             if !watch.detached {
                 st.prompting = false;
                 st.end_subagents();
-                em.event(EventBody::TurnEnd { stop_reason: watch.stop_reason, model: None });
+                if st.queue.is_empty() {
+                    em.event(EventBody::TurnEnd { stop_reason: watch.stop_reason, model: None });
+                }
             } else if watch.reopened {
                 st.end_subagents();
-                em.event(agy_wake_end(&watch));
+                if st.queue.is_empty() {
+                    em.event(agy_wake_end(&watch));
+                }
             }
             req
         }

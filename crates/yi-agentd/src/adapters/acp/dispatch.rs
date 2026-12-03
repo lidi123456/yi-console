@@ -13,10 +13,14 @@ use super::cursor::{
     cursor_compact_summarized, cursor_context, publish_config,
 };
 use super::elicitation::{elicit_title, parse_elicitation, PendingElicit};
-use super::kiro::{compaction_status, kiro_lock_holder, kiro_mcp_identity, parse_kiro_commands};
+use super::kiro::{
+    compaction_status, kiro_discard_steers, kiro_handle_meta_steering, kiro_handle_session_update,
+    kiro_lock_holder, kiro_mcp_identity, kiro_recover_uninjected_steers, parse_kiro_commands,
+};
 use super::qoder::{
-    qoder_context, qoder_wake_touch, seed_codebuddy_usage, seed_qoder_usage, sync_codebuddy_usage,
-    sync_qoder_usage,
+    qoder_context, qoder_orphan_touch, qoder_orphaned_prompt_settled, qoder_wake_touch,
+    seed_codebuddy_usage, seed_qoder_usage, sync_codebuddy_usage, sync_qoder_usage,
+    QoderOrphanGrace,
 };
 use super::{
     apply_mode, chunk, clean_diff_texts, content_text, flush, gateway_tool, is_auth_error,
@@ -38,9 +42,9 @@ pub(super) fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) 
         };
         let kind = st.pending.remove(&id).unwrap_or(Pending::Other);
         if let Some(err) = v.get("error") {
-            return handle_error(st, spec, em, kind, err);
+            return handle_error(st, spec, em, id, kind, err);
         }
-        return handle_result(st, spec, em, kind, &v["result"]);
+        return handle_result(st, spec, em, id, kind, &v["result"]);
     }
 
     let method = method.unwrap_or("");
@@ -53,10 +57,51 @@ pub(super) fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) 
     Ok(vec![])
 }
 
+/// Settle any turn-end work held across in-flight `Pending::Steer` RPCs (both success and error paths,
+/// including when a Kiro steer was already removed from `st.kiro.steers` by `steering_injected` before
+/// its JSON-RPC response arrived).
+fn settle_post_turn_steers(st: &mut State, spec: &StartSpec, em: &Emitter, out: &mut Vec<Value>) {
+    if st.prompting {
+        return;
+    }
+    if !st.steers.is_empty() || st.pending.values().any(|p| matches!(p, Pending::Steer)) {
+        return;
+    }
+    if spec.tool == ToolKind::Kiro && !st.kiro.steers.is_empty() {
+        if st.kiro.steers.iter().all(|s| s.acked) {
+            let pending_end = st.deferred_turn_end.take();
+            if let Some(clear) = kiro_recover_uninjected_steers(st) {
+                out.push(clear);
+            } else if st.queue.is_empty() {
+                if let Some(stop_reason) = pending_end {
+                    em.event(EventBody::TurnEnd {
+                        stop_reason,
+                        model: None,
+                    });
+                }
+            }
+        }
+        return;
+    }
+    if !st.queue.is_empty() {
+        // Fallback or later-queued prompt continues immediately via `drain_queued_prompt`:
+        // clear any held `deferred_turn_end` so it cannot leak into a future turn or Interrupt.
+        st.deferred_turn_end = None;
+        return;
+    }
+    if let Some(stop_reason) = st.deferred_turn_end.take() {
+        em.event(EventBody::TurnEnd {
+            stop_reason,
+            model: None,
+        });
+    }
+}
+
 fn handle_error(
     st: &mut State,
     spec: &StartSpec,
     em: &Emitter,
+    id: u64,
     kind: Pending,
     err: &Value,
 ) -> Result<Vec<Value>, String> {
@@ -124,7 +169,44 @@ fn handle_error(
         }
         Pending::Auth | Pending::Session | Pending::Load | Pending::Resume | Pending::Init => Err(login_hint(spec, &msg)),
         Pending::Prompt => {
+            let failed_concurrent = st.concurrent_prompts.remove(&id);
+            let has_earlier_prompt = st
+                .pending
+                .iter()
+                .any(|(&k, p)| k < id && matches!(p, Pending::Prompt));
+            let more_prompts = st.pending.values().any(|p| matches!(p, Pending::Prompt));
+            if let (Some((seq, prompt)), true) = (failed_concurrent, has_earlier_prompt) {
+                // An older CLI rejected a concurrent `session/prompt` while an earlier turn is still active:
+                // latch unsupported for this process and queue the prompt for normal post-turn delivery.
+                st.steer_unsupported = true;
+                st.insert_queued(seq, prompt);
+                return Ok(out);
+            }
+            if more_prompts {
+                // An earlier prompt errored while a newer concurrent prompt is still in flight.
+                em.event(EventBody::error(msg));
+                if spec.tool == ToolKind::Qoder {
+                    // Qoder <= 1.1.80 may have absorbed the concurrent prompt into the failing turn
+                    // without ever resolving its JSON-RPC id: arm `orphan_grace` so we settle cleanly
+                    // if no immediate resolution or `runPump` activity arrives.
+                    st.qoder.orphan_grace = Some(QoderOrphanGrace {
+                        since: crate::util::now_ms(),
+                        stop_reason: Some("error".into()),
+                    });
+                }
+                return Ok(out);
+            }
             st.prompting = false;
+            st.qoder.orphan_grace = None;
+            st.clear_queue();
+            st.steers.clear();
+            st.deferred_steers.clear();
+            st.deferred_turn_end = None;
+            if spec.tool == ToolKind::Kiro {
+                if let Some(clear) = kiro_discard_steers(st) {
+                    out.push(clear);
+                }
+            }
             st.end_subagents();
             flush(st, em);
             if st.kiro.turn_credits > 0.0 {
@@ -163,6 +245,24 @@ fn handle_error(
                 stop_reason: Some("error".into()),
                 model: None,
             });
+            Ok(out)
+        }
+        Pending::Steer => {
+            if err["code"].as_i64() == Some(-32601) {
+                st.steer_unsupported = true;
+            }
+            if let Some((seq, prompt)) = st.steers.remove(&id) {
+                st.insert_queued(seq, prompt);
+            }
+            if let Some(pos) = st.kiro.steers.iter().position(|s| s.rpc_id == id) {
+                let entry = st.kiro.steers.remove(pos);
+                st.insert_queued(entry.send_seq, entry.prompt);
+            }
+            settle_post_turn_steers(st, spec, em, &mut out);
+            Ok(out)
+        }
+        Pending::SteerClear => {
+            st.kiro.clearing_steer = false;
             Ok(out)
         }
         Pending::SetModel => {
@@ -261,6 +361,7 @@ fn handle_error(
             }
             Ok(out)
         }
+        Pending::Other if qoder_orphaned_prompt_settled(st, em, id) => Ok(out),
         Pending::AgyResume | Pending::Other => Ok(out),
     };
 }
@@ -269,6 +370,7 @@ fn handle_result(
     st: &mut State,
     spec: &StartSpec,
     em: &Emitter,
+    id: u64,
     kind: Pending,
     r: &Value,
 ) -> Result<Vec<Value>, String> {
@@ -282,6 +384,8 @@ fn handle_result(
                 .as_bool()
                 .unwrap_or(false);
             st.can_resume = r["agentCapabilities"]["sessionCapabilities"]["resume"].is_object();
+            st.qoder.prompt_queueing = spec.tool == ToolKind::Qoder
+                && r["agentCapabilities"]["_meta"]["qoder"]["promptQueueing"].as_bool() == Some(true);
             // If an explicit auth_method (e.g. "gemini-api-key") is selected for the session,
             // authenticate upfront before session/new so it wins over host cached OAuth.
             if let Some(explicit) = &spec.auth_method {
@@ -469,6 +573,36 @@ fn handle_result(
             out.extend(cursor_compact_summarized(st, spec, em, r));
         }
         Pending::Prompt => {
+            st.concurrent_prompts.remove(&id);
+            let more_prompts = st.pending.values().any(|p| matches!(p, Pending::Prompt));
+            if more_prompts {
+                // Earlier concurrent prompt finished/yielded while a newer `session/prompt` is still active
+                // (Antigravity `YieldTurn` or Qoder mid-turn drain): settle its incremental usage/errors only,
+                // keeping active turn state, background tasks, and `st.prompting` alive for the latest prompt.
+                flush(st, em);
+                if let Some(msg) = meta_error(r) {
+                    em.event(EventBody::error(login_hint(spec, &msg)));
+                }
+                if spec.tool == ToolKind::Antigravity {
+                    if let Some(usage) = prompt_usage(&r["usage"]) {
+                        em.event(EventBody::Usage { usage });
+                    }
+                } else if spec.tool == ToolKind::Qoder {
+                    sync_qoder_usage(st, em);
+                    if let Some(p) = st.session_id.as_deref().and_then(qoder_context) {
+                        em.context(p);
+                    }
+                    // Qoder <= 1.1.80 absorbs concurrent mid-turn prompts into the first prompt's turn
+                    // without ever resolving their JSON-RPC ids; arm a short grace timer so we settle cleanly
+                    // if no immediate resolution (Qoder >= 1.1.101) or `runPump` follow-up activity arrives.
+                    st.qoder.orphan_grace = Some(QoderOrphanGrace {
+                        since: crate::util::now_ms(),
+                        stop_reason: r["stopReason"].as_str().map(str::to_string),
+                    });
+                }
+                return Ok(out);
+            }
+            st.qoder.orphan_grace = None;
             if st.agy.enabled {
                 settle_agy_prompt_bg(st, em);
             }
@@ -544,6 +678,17 @@ fn handle_result(
                     }
                 }
             }
+            let aborted = stop_reason.as_deref() == Some("cancelled")
+                || meta_err.is_some()
+                || limit_left.is_some();
+            if aborted {
+                st.deferred_steers.clear();
+                st.clear_queue();
+            } else if !st.deferred_steers.is_empty() {
+                for (seq, p) in std::mem::take(&mut st.deferred_steers) {
+                    st.insert_queued(seq, p);
+                }
+            }
             let should_watch = st.agy.enabled
                 && steps_ref.as_deref().is_some_and(|steps| {
                     agy_needs_watch_after_prompt(
@@ -584,9 +729,12 @@ fn handle_result(
                     mark_watch_settled(st, Some(spec), em, &mut watch);
                     st.prompting = false;
                     st.end_subagents();
-                    // A wakeup already seen in this pass reopened the turn: that one ends it
+                    // A wakeup already seen in this pass reopened the turn: that one ends it.
+                    // If fallback prompts are queued in `st.queue`, hold TurnEnd so `drain_queued_prompt`
+                    // continues the turn without triggering premature Idle or `restart_pending` teardown.
                     let reopened = watch.reopened;
-                    if !reopened {
+                    let has_queued = !aborted && !st.queue.is_empty();
+                    if !reopened && !has_queued {
                         em.event(EventBody::TurnEnd { stop_reason: watch.stop_reason.clone(), model: None });
                     }
                     match step {
@@ -595,7 +743,7 @@ fn handle_result(
                             st.agy.preserve_parent_from(&mut watch);
                             st.agy.carry.unresumed_items.append(&mut watch.unresumed_items);
                             out.extend(req);
-                            if reopened {
+                            if reopened && !has_queued {
                                 em.event(agy_wake_end(&watch));
                             }
                         }
@@ -603,7 +751,9 @@ fn handle_result(
                             remember_agy_wake_progress(st, &watch);
                             if reopened {
                                 watch.reopened = false;
-                                em.event(agy_wake_end(&watch));
+                                if !has_queued {
+                                    em.event(agy_wake_end(&watch));
+                                }
                             }
                             watch.wake = false;
                             watch.wake_failed = false;
@@ -653,10 +803,71 @@ fn handle_result(
             }
             st.prompting = false;
             st.end_subagents();
-            em.event(EventBody::TurnEnd {
-                stop_reason,
-                model: None,
-            });
+            let steer_in_flight =
+                !st.steers.is_empty() || st.pending.values().any(|p| matches!(p, Pending::Steer));
+            if aborted {
+                st.steers.clear();
+                st.deferred_turn_end = None;
+                if spec.tool == ToolKind::Kiro {
+                    if let Some(clear) = kiro_discard_steers(st) {
+                        out.push(clear);
+                    }
+                }
+                em.event(EventBody::TurnEnd {
+                    stop_reason,
+                    model: None,
+                });
+            } else if steer_in_flight {
+                // One or more `Pending::Steer` RPCs are still in flight (CodeBuddy or Kiro):
+                // hold TurnEnd until they all settle via `settle_post_turn_steers`.
+                st.deferred_turn_end = Some(stop_reason);
+            } else if spec.tool == ToolKind::Kiro && !st.kiro.steers.is_empty() {
+                if st.kiro.steers.iter().all(|s| s.acked) {
+                    // Kiro finished without injecting buffered steer(s): clear its buffer and run them as normal prompts.
+                    if let Some(clear) = kiro_recover_uninjected_steers(st) {
+                        out.push(clear);
+                    } else if st.queue.is_empty() {
+                        em.event(EventBody::TurnEnd {
+                            stop_reason,
+                            model: None,
+                        });
+                    }
+                } else {
+                    st.deferred_turn_end = Some(stop_reason);
+                }
+            } else if !st.queue.is_empty() {
+                // Fallback steer prompts wait in `st.queue`: keep the turn open so `drain_queued_prompt`
+                // dispatches them immediately without triggering premature Idle or `restart_pending` teardown.
+            } else {
+                em.event(EventBody::TurnEnd {
+                    stop_reason,
+                    model: None,
+                });
+            }
+        }
+        Pending::Steer => {
+            if let Some((seq, prompt)) = st.steers.remove(&id) {
+                // CodeBuddy `session/steer`: `{steered: true}` is buffered into the active turn;
+                // `{steered: false, reason: "idle"|"stale"}` means the turn just ended, so fall back to `session/prompt`.
+                if r["steered"].as_bool() != Some(true) {
+                    st.insert_queued(seq, prompt);
+                }
+            } else if let Some(pos) = st.kiro.steers.iter().position(|s| s.rpc_id == id) {
+                // Kiro `_session/steer`: `{queued: true, messageId?}` or `{queued: false, dropped}`.
+                if r["queued"].as_bool() == Some(false) {
+                    let entry = st.kiro.steers.remove(pos);
+                    st.insert_queued(entry.send_seq, entry.prompt);
+                } else {
+                    st.kiro.steers[pos].acked = true;
+                    if let Some(mid) = r["messageId"].as_str().filter(|s| !s.is_empty()) {
+                        st.kiro.steers[pos].message_id = Some(mid.to_string());
+                    }
+                }
+            }
+            settle_post_turn_steers(st, spec, em, &mut out);
+        }
+        Pending::SteerClear => {
+            st.kiro.clearing_steer = false;
         }
         Pending::SetModel => {
             if let Some(m) = st.switching.take() {
@@ -686,7 +897,9 @@ fn handle_result(
             st.agy.carry.unresumed_items.clear();
             st.agy.last_streamed_steps = st.agy.last_streamed_steps.max(st.agy.wake_from);
         }
-        Pending::Other => {}
+        Pending::Other => {
+            qoder_orphaned_prompt_settled(st, em, id);
+        }
     }
     Ok(out)
 }
@@ -701,6 +914,7 @@ fn handle_request(
 ) -> Result<Vec<Value>, String> {
     let mut out = vec![];
     if method == "session/request_permission" {
+        st.qoder.orphan_grace = None;
         flush(st, em);
         let rid = v["id"].to_string();
         let tc = &params["toolCall"];
@@ -856,6 +1070,7 @@ fn handle_request(
             questions,
         });
     } else if method == "elicitation/create" {
+        st.qoder.orphan_grace = None;
         // ACP form elicitation (Antigravity's `ask_question` and MCP form elicitations):
         // {sessionId, toolCallId?, mode: "form", message, requestedSchema: {type: "object", properties: {...}}}
         flush(st, em);
@@ -905,12 +1120,14 @@ fn handle_notification(st: &mut State, spec: &StartSpec, em: &Emitter, method: &
                     em.watch_active(true);
                 }
             } else {
+                qoder_orphan_touch(st, &params["update"]);
                 qoder_wake_touch(st, em, &params["update"]);
                 update_with(st, Some(spec.tool), &spec.cwd, spec.data_dir.as_deref(), em, &params["update"]);
             }
         }
         "_kiro.dev/commands/available" => em.commands(parse_kiro_commands(params, &spec.cwd)),
         "_kiro.dev/compaction/status" => compaction_status(st, em, &params["status"]["type"]),
+        "_kiro.dev/session/update" => kiro_handle_session_update(st, em, &params["update"]),
         "_kiro.dev/metadata" => {
             if let Some(p) = params["contextUsagePercentage"].as_f64() {
                 em.context(p);
@@ -1034,6 +1251,9 @@ fn update_with(
         "session_info_update" => {
             if let Some(t) = u["title"].as_str().map(str::trim).filter(|t| !t.is_empty()) {
                 em.title_if_empty(t);
+            }
+            if !u["_meta"]["kiro"].is_null() {
+                kiro_handle_meta_steering(st, em, &u["_meta"]["kiro"]);
             }
         }
         "agent_message_chunk" => chunk(st, em, Seg::Agent, &content_text(&u["content"])),

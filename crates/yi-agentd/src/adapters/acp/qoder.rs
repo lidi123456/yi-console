@@ -1,4 +1,4 @@
-use super::{flush, State};
+use super::{flush, has_open_interactions, Pending, State};
 use crate::hub::Emitter;
 use crate::util::now_ms;
 use serde_json::Value;
@@ -10,6 +10,17 @@ use yi_proto::*;
 #[derive(Default)]
 pub(super) struct QoderState {
     pub(super) config_dir: Option<PathBuf>,
+    /// Advertised by `initialize` (`agentCapabilities._meta.qoder.promptQueueing == true`):
+    /// concurrent `session/prompt` calls are drained mid-turn between tool calls.
+    pub(super) prompt_queueing: bool,
+    /// Qoder <= 1.1.80 absorbs a concurrent mid-turn `session/prompt` into the active prompt's turn
+    /// and resolves only the first prompt's JSON-RPC id without resolving the absorbed concurrent id.
+    /// After the first prompt returns while concurrent prompt(s) remain in `st.pending`, wait briefly
+    /// for either their immediate resolution (Qoder >= 1.1.101) or new `runPump` activity before settling.
+    pub(super) orphan_grace: Option<QoderOrphanGrace>,
+    /// Concurrent Qoder prompt ids retired by `qoder_orphan_settle`; if a slow `runPump` turn later
+    /// wakes and resolves one of these ids, we immediately close the reopened wake turn.
+    pub(super) orphaned_prompts: HashSet<u64>,
     /// Qoder: a background-task wakeup still streaming after the prompt returned; see `qoder_wake_touch` / `qoder_wake_settle`
     pub(super) wake: Option<QoderWake>,
     /// Subagent (Agent / Task) tool calls still running in the foreground. Qoder's ACP bridge forwards every subagent's
@@ -28,8 +39,136 @@ pub(super) struct QoderState {
 pub(super) const QODER_WAKE_REPLY_QUIET_MS: i64 = 5_000;
 /// Fallback silence before closing a Qoder wakeup that stopped mid-work (long model latency between steps)
 pub(super) const QODER_WAKE_QUIET_MS: i64 = 45_000;
+/// Grace window after an earlier Qoder prompt returns `end_turn` while a concurrent mid-turn prompt id
+/// is still pending: Qoder >= 1.1.101 resolves the second id within milliseconds; Qoder <= 1.1.80 leaves
+/// an absorbed mid-turn id permanently unresolved while idle.
+pub(super) const QODER_ORPHAN_PROMPT_GRACE_MS: i64 = 2_000;
 /// A wakeup tool call that never reports a terminal status blocks settling only this long (finite fallback)
 pub(super) const QODER_WAKE_OPEN_TOOL_CAP_MS: i64 = 120_000;
+
+/// Pending grace timer waiting to distinguish a Qoder <= 1.1.80 absorbed concurrent `session/prompt`
+/// (permanently unresolved while idle) from a second turn started by `runPump`.
+pub(super) struct QoderOrphanGrace {
+    pub(super) since: i64,
+    pub(super) stop_reason: Option<String>,
+}
+
+/// Cancel `orphan_grace` if Qoder streams new activity after the first prompt returned, meaning
+/// `runPump` actually launched the concurrent prompt as a follow-up turn.
+pub(super) fn qoder_orphan_touch(st: &mut State, u: &Value) {
+    if st.qoder.orphan_grace.is_none() || st.loading {
+        return;
+    }
+    let kind = u["sessionUpdate"].as_str().unwrap_or("");
+    let active = match kind {
+        "agent_message_chunk" | "agent_thought_chunk" | "tool_call" => true,
+        "tool_call_update" => {
+            let terminal = matches!(u["status"].as_str(), Some("completed" | "failed"));
+            let known = st.tools.contains_key(u["toolCallId"].as_str().unwrap_or(""));
+            !(terminal && known)
+        }
+        _ => false,
+    };
+    if active {
+        st.qoder.orphan_grace = None;
+    }
+}
+
+/// Retire remaining concurrent `Pending::Prompt` ids so a Qoder <= 1.1.80 absorbed prompt
+/// cannot keep `st.pending` blocked forever, while allowing a late `runPump` response to settle cleanly.
+fn retire_orphan_prompts(st: &mut State) {
+    let orphan_ids: Vec<u64> = st
+        .pending
+        .iter()
+        .filter_map(|(&id, k)| matches!(k, Pending::Prompt).then_some(id))
+        .collect();
+    for id in orphan_ids {
+        st.pending.remove(&id);
+        st.concurrent_prompts.remove(&id);
+        st.qoder.orphaned_prompts.insert(id);
+    }
+}
+
+/// Settle an absorbed concurrent Qoder `session/prompt` (Qoder <= 1.1.80) once the grace window
+/// elapses with no new stream updates or pending approvals/questions.
+/// Note: we intentionally do NOT gate on `st.tools` here because `st.tools` retains stale unclosed
+/// calls across turns, whereas any new `tool_call` or non-terminal `tool_call_update` already cancels
+/// `orphan_grace` via `qoder_orphan_touch`.
+pub(super) fn qoder_orphan_settle(st: &mut State, em: &Emitter) -> bool {
+    let Some(g) = st.qoder.orphan_grace.as_ref() else {
+        return false;
+    };
+    if !st.prompting {
+        st.qoder.orphan_grace = None;
+        return false;
+    }
+    if has_open_interactions(st) {
+        return false;
+    }
+    if now_ms() - g.since < QODER_ORPHAN_PROMPT_GRACE_MS {
+        return false;
+    }
+    let g = st.qoder.orphan_grace.take().unwrap();
+    retire_orphan_prompts(st);
+    st.prompting = false;
+    st.end_subagents();
+    flush(st, em);
+    sync_qoder_usage(st, em);
+    if let Some(p) = st.session_id.as_deref().and_then(qoder_context) {
+        em.context(p);
+    }
+    if !st.deferred_steers.is_empty() {
+        for (seq, p) in std::mem::take(&mut st.deferred_steers) {
+            st.insert_queued(seq, p);
+        }
+    }
+    if st.queue.is_empty() {
+        em.event(EventBody::TurnEnd {
+            stop_reason: g.stop_reason,
+            model: None,
+        });
+    }
+    true
+}
+
+/// Interrupt while Qoder is waiting out `orphan_grace`: Qoder <= 1.1.80 is already idle and ignores
+/// `session/cancel`, so retire orphaned prompt ids, drop queued prompts, and close the turn immediately.
+pub(super) fn qoder_interrupt_orphan_grace(st: &mut State, em: &Emitter) -> bool {
+    if st.qoder.orphan_grace.take().is_none() {
+        return false;
+    }
+    retire_orphan_prompts(st);
+    st.prompting = false;
+    st.end_subagents();
+    flush(st, em);
+    st.clear_queue();
+    em.event(EventBody::TurnEnd {
+        stop_reason: Some("cancelled".into()),
+        model: None,
+    });
+    true
+}
+
+/// If a slow `runPump` follow-up prompt resolved after `qoder_orphan_settle` had already retired its id
+/// and `qoder_wake_touch` reopened the turn, close that reopened wake turn immediately.
+pub(super) fn qoder_orphaned_prompt_settled(st: &mut State, em: &Emitter, id: u64) -> bool {
+    if !st.qoder.orphaned_prompts.remove(&id) {
+        return false;
+    }
+    if st.qoder.wake.is_some() {
+        flush(st, em);
+        sync_qoder_usage(st, em);
+        if let Some(p) = st.session_id.as_deref().and_then(qoder_context) {
+            em.context(p);
+        }
+        if em.end_wake_turn() {
+            st.qoder.wake = None;
+            st.end_subagents();
+            em.watch_active(false);
+        }
+    }
+    true
+}
 
 /// Qoder's ACP bridge can return `end_turn` while a background task is still running, then keep streaming the
 /// task's wakeup as fresh updates with no second stopReason. Tracks that reopened stream so it can be closed.

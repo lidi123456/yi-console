@@ -344,8 +344,21 @@ export function Composer({
   const running = info.status === 'running' || info.status === 'starting' || info.status === 'waiting-permission';
   const busy = info.status === 'running' || info.status === 'waiting-permission';
   const queued = info.queued ?? [];
-  // For Claude and Codex, messages sent mid-reply go straight to the tool, which reads them after its next tool call; other tools wait for the turn to end
-  const steer = (info.tool === 'claude' || info.tool === 'codex') && queued.length === 0;
+  // Claude / Codex steer mid-turn directly; ACP tools (Antigravity, Qoder, CodeBuddy, Kiro) steer while running
+  // (holding in the hub queue during waiting-permission, leading slash commands, or Kiro images); Cursor queues.
+  const acpSteerTool =
+    info.tool === 'antigravity' ||
+    info.tool === 'qoder' ||
+    info.tool === 'codebuddy' ||
+    info.tool === 'kiro';
+  const steer =
+    queued.length === 0 &&
+    (info.tool === 'claude' ||
+      info.tool === 'codex' ||
+      (acpSteerTool &&
+        info.status === 'running' &&
+        !text.trimStart().startsWith('/') &&
+        (info.tool !== 'kiro' || imgs.length === 0)));
 
   useEffect(() => {
     setDismissed('');
@@ -895,7 +908,7 @@ export function Composer({
         images: curImgs.map((i) => ({ mimeType: i.mimeType, data: i.data })),
         // Referenced sessions: the daemon grants yi_session read access when this message is delivered
         readSessions: sessionRefIds(curRefs),
-        // Turn still running: Claude and Codex read it at their next step; other tools queue it until the turn ends
+        // Turn still running: steer-capable tools read it on their next step; ineligible cases queue until turn end
         queue: true,
       };
       // Direct owner messages in an active Bot chat go through `bots.send` so pending notes/memories/SOP updates

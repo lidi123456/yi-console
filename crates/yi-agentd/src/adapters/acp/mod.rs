@@ -28,8 +28,8 @@ use antigravity::{
 use cursor::{base_model, config_pending, next_config, retry_failed_model, split_compact, cursor_compact_start, CursorState};
 use dispatch::handle;
 use elicitation::{elicit_response, PendingElicit};
-use kiro::KiroState;
-use qoder::{qoder_wake_settle, QoderState};
+use kiro::{kiro_discard_steers, KiroState, KiroSteer};
+use qoder::{qoder_interrupt_orphan_grace, qoder_orphan_settle, qoder_wake_settle, QoderState};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -51,6 +51,10 @@ enum Pending {
     /// Antigravity's `thought_level` option
     SetEffort,
     AgyResume,
+    /// Dedicated mid-turn steer RPC (`session/steer` for CodeBuddy, `_session/steer` for Kiro)
+    Steer,
+    /// Kiro's `_session/steer/clear` before starting a recovered fallback prompt
+    SteerClear,
     Other,
 }
 
@@ -109,6 +113,21 @@ struct State {
     session_id: Option<String>,
     prompting: bool,
     queue: Vec<Prompt>,
+    /// Monotonic send sequence assigned to each incoming `AdapterCmd::Send` so fallback steers,
+    /// `deferred_steers`, and `queue` always preserve strict FIFO delivery order.
+    send_seq: u64,
+    /// Parallel send sequence numbers for entries in `queue` (same indices as `queue`).
+    queue_seqs: Vec<u64>,
+    /// In-flight CodeBuddy `session/steer` requests (`rpc_id -> (send_seq, Prompt)`) for fallback if the turn ended
+    steers: HashMap<u64, (u64, Prompt)>,
+    /// In-flight mid-turn concurrent `session/prompt` requests (Antigravity / Qoder) for fallback on older CLIs
+    concurrent_prompts: HashMap<u64, (u64, Prompt)>,
+    /// Mid-turn sends that arrived while an approval/question prompt was open; flushed once interactions settle
+    deferred_steers: Vec<(u64, Prompt)>,
+    /// Held `TurnEnd` stop_reason while an in-flight `Pending::Steer` RPC settles at turn end
+    deferred_turn_end: Option<Option<String>>,
+    /// Latched when an older CLI rejects mid-turn steering (`-32601` or concurrent prompt error)
+    steer_unsupported: bool,
     /// initialize declared support for image input
     image_ok: bool,
     /// initialize declared support for session/resume (attach without history replay)
@@ -176,6 +195,42 @@ impl State {
         json!({"jsonrpc":"2.0","id": self.next_id, "method": method, "params": params})
     }
 
+    fn next_send_seq(&mut self) -> u64 {
+        self.send_seq += 1;
+        self.send_seq
+    }
+
+    /// Insert a prompt into `queue` ordered by its original `send_seq`, preserving FIFO order
+    /// across late-failing steers, `deferred_steers`, and newly queued prompts.
+    fn insert_queued(&mut self, seq: u64, prompt: Prompt) {
+        while self.queue_seqs.len() < self.queue.len() {
+            self.queue_seqs.push(u64::MAX);
+        }
+        self.queue_seqs.truncate(self.queue.len());
+        let pos = self
+            .queue_seqs
+            .iter()
+            .position(|&existing| existing > seq)
+            .unwrap_or(self.queue.len());
+        self.queue.insert(pos, prompt);
+        self.queue_seqs.insert(pos, seq);
+    }
+
+    fn pop_queued(&mut self) -> Option<Prompt> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        if !self.queue_seqs.is_empty() {
+            self.queue_seqs.remove(0);
+        }
+        Some(self.queue.remove(0))
+    }
+
+    fn clear_queue(&mut self) {
+        self.queue.clear();
+        self.queue_seqs.clear();
+    }
+
     /// A turn ended: a subagent call the tool never reported as finished mustn't swallow the next turn
     fn end_subagents(&mut self) {
         self.qoder.subagents.clear();
@@ -202,7 +257,13 @@ impl State {
             && !self.prompting
             && !self.loading
             && self.compacting.is_none()
-            && !self.pending.values().any(|p| matches!(p, Pending::AgyResume))
+            && !self.kiro.clearing_steer
+            && self.steers.is_empty()
+            && self.kiro.steers.is_empty()
+            && !self
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::AgyResume | Pending::Steer | Pending::SteerClear))
             && self.agy.watch.as_ref().is_none_or(|watch| !watch.reopened)
     }
 }
@@ -388,19 +449,27 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                 }
             }
             // Task notifications can wake Qoder after the ACP prompt has returned. Its task files still change.
-            _ = qoder_tick.tick(), if st.qoder.config_dir.is_some() && st.session_id.is_some() && !st.loading => {
+            // Also settle Qoder <= 1.1.80 absorbed concurrent prompts whose JSON-RPC id never resolves on its own.
+            _ = qoder_tick.tick(), if (st.qoder.config_dir.is_some() || st.qoder.orphan_grace.is_some()) && st.session_id.is_some() && !st.loading => {
                 if let Some(dir) = &st.qoder.config_dir {
                     em.sync_qoder_plan(dir);
+                }
+                if qoder_orphan_settle(&mut st, &em) {
+                    drain_queued_prompt(&mut st, &em, &mut p).await;
                 }
                 qoder_wake_settle(&mut st, &em);
             }
             cmd = rx.recv() => match cmd {
                 Some(AdapterCmd::Send(next)) => {
-                    em.status(SessionStatus::Running, None);
+                    if !has_open_interactions(&st) {
+                        em.status(SessionStatus::Running, None);
+                    }
                     if retry_failed_model(&mut st) {
                         if let Some(m) = next_config(&mut st) { let _ = p.send(&m).await; }
                     }
-                    st.queue.push(next);
+                    if let Some(m) = enqueue_or_steer(&mut st, &spec, &em, next) {
+                        let _ = p.send(&m).await;
+                    }
                     drain_queued_prompt(&mut st, &em, &mut p).await;
                 }
                 Some(AdapterCmd::SetModel(model)) => {
@@ -452,9 +521,36 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                     }
                 }
                 Some(AdapterCmd::Interrupt) => {
-                    // Messages held during a compaction have no turn to cancel: drop them and end the wait here
-                    if st.compacting.is_some() && !st.prompting && !st.queue.is_empty() {
-                        st.queue.clear();
+                    st.deferred_steers.clear();
+                    st.steers.clear();
+                    st.concurrent_prompts.clear();
+                    let had_deferred_end = st.deferred_turn_end.take().is_some();
+                    let had_clearing_steer = std::mem::replace(&mut st.kiro.clearing_steer, false);
+                    let had_queued = !st.queue.is_empty();
+                    let watch_reopened = st.agy.watch.as_ref().is_some_and(|w| w.reopened);
+                    let qoder_wake = st.qoder.wake.is_some();
+                    let interrupted_qoder_orphan = qoder_interrupt_orphan_grace(&mut st, &em);
+                    if spec.tool == ToolKind::Kiro {
+                        if let Some(m) = kiro_discard_steers(&mut st) {
+                            let _ = p.send(&m).await;
+                        }
+                    }
+                    if st.prompting
+                        || st.compacting.is_some()
+                        || had_clearing_steer
+                        || had_deferred_end
+                        || watch_reopened
+                        || qoder_wake
+                    {
+                        st.clear_queue();
+                    }
+                    // Close any turn that was only held open for an in-flight steer/recovery or compaction wait
+                    if !interrupted_qoder_orphan
+                        && !st.prompting
+                        && (had_deferred_end
+                            || (had_clearing_steer && had_queued)
+                            || (st.compacting.is_some() && had_queued))
+                    {
                         em.event(EventBody::TurnEnd { stop_reason: Some("cancelled".into()), model: None });
                     }
                     // The watch's turn is only open while the parent's wakeup runs. Interrupting that stops the parent;
@@ -534,6 +630,10 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                     // wait for the user doesn't let the next tick settle before the tool starts output again
                     if resolved {
                         st.resume_wake_after_approval();
+                        for m in drain_deferred_steers(&mut st, &spec, &em) {
+                            let _ = p.send(&m).await;
+                        }
+                        drain_queued_prompt(&mut st, &em, &mut p).await;
                     }
                 }
                 Some(AdapterCmd::StopTask(task)) if st.agy.enabled => {
@@ -558,15 +658,171 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
 }
 
 async fn drain_queued_prompt(st: &mut State, em: &Emitter, p: &mut JsonProc) -> bool {
-    if st.ready_to_prompt() && !st.queue.is_empty() {
-        let next = st.queue.remove(0);
-        em.status(SessionStatus::Running, None);
-        let m = prompt(st, em, &next);
-        let _ = p.send(&m).await;
-        true
-    } else {
-        false
+    if st.ready_to_prompt() {
+        if let Some(next) = st.pop_queued() {
+            em.status(SessionStatus::Running, None);
+            let m = prompt(st, em, &next);
+            let _ = p.send(&m).await;
+            return true;
+        }
     }
+    false
+}
+
+fn has_open_interactions(st: &State) -> bool {
+    !st.perms.is_empty() || !st.elicits.is_empty() || !st.cursor.asks.is_empty()
+}
+
+fn tool_supports_mid_turn_steer(st: &State, spec: &StartSpec, p: &Prompt) -> bool {
+    if p.text.trim_start().starts_with('/') {
+        return false;
+    }
+    match spec.tool {
+        ToolKind::Antigravity => true,
+        ToolKind::Qoder => st.qoder.prompt_queueing,
+        ToolKind::Codebuddy => true,
+        ToolKind::Kiro => p.images.is_empty() && !p.text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Dispatch an incoming user prompt: steer mid-turn when the tool supports it and a prompt is actively
+/// running with no open approval/question, hold in `deferred_steers` if a permission raced with send,
+/// or push onto `st.queue` for normal turn-end delivery.
+fn enqueue_or_steer(st: &mut State, spec: &StartSpec, em: &Emitter, next: Prompt) -> Option<Value> {
+    let seq = st.next_send_seq();
+    enqueue_or_steer_with_seq(st, spec, em, seq, next)
+}
+
+fn enqueue_or_steer_with_seq(
+    st: &mut State,
+    spec: &StartSpec,
+    em: &Emitter,
+    seq: u64,
+    next: Prompt,
+) -> Option<Value> {
+    let earlier_queued = !st.queue.is_empty()
+        && st.queue_seqs.first().copied().unwrap_or(0) < seq;
+    let eligible = st.prompting
+        && !st.loading
+        && st.session_id.is_some()
+        && !st.steer_unsupported
+        && st.compacting.is_none()
+        && !config_pending(st)
+        && st.agy.compact.is_none()
+        && st.qoder.orphan_grace.is_none()
+        && !earlier_queued
+        && tool_supports_mid_turn_steer(st, spec, &next);
+    if !eligible {
+        st.insert_queued(seq, next);
+        return None;
+    }
+    if has_open_interactions(st) {
+        // Race: an approval or question arrived on stdout right before this Send.
+        // Hold until the user answers so we never supersede or dismiss an open prompt.
+        st.deferred_steers.push((seq, next));
+        return None;
+    }
+    let sid = st.session_id.clone().unwrap_or_default();
+    match spec.tool {
+        ToolKind::Antigravity | ToolKind::Qoder => {
+            // Concurrent `session/prompt`: Antigravity yields the earlier prompt and transfers live
+            // turn ownership without cancelling running tools; Qoder drains into its `inter_turn`
+            // `queued_command` attachment. Do NOT reset active turn / AgyWatch / background tracking.
+            st.qoder.orphan_grace = None;
+            let blocks = build_prompt_blocks(st, em, &next, false);
+            let req = st.req(
+                Pending::Prompt,
+                "session/prompt",
+                json!({"sessionId": sid, "prompt": blocks}),
+            );
+            st.concurrent_prompts.insert(st.next_id, (seq, next));
+            Some(req)
+        }
+        ToolKind::Codebuddy => {
+            let blocks = build_prompt_blocks(st, em, &next, false);
+            let req = st.req(
+                Pending::Steer,
+                "session/steer",
+                json!({"sessionId": sid, "contentBlocks": blocks}),
+            );
+            st.steers.insert(st.next_id, (seq, next));
+            Some(req)
+        }
+        ToolKind::Kiro => {
+            let req = st.req(
+                Pending::Steer,
+                "_session/steer",
+                json!({"sessionId": sid, "message": next.text}),
+            );
+            st.kiro.steers.push(KiroSteer {
+                rpc_id: st.next_id,
+                send_seq: seq,
+                message_id: None,
+                prompt: next,
+                acked: false,
+            });
+            Some(req)
+        }
+        _ => {
+            st.insert_queued(seq, next);
+            None
+        }
+    }
+}
+
+/// Flush any mid-turn sends that raced with an approval/question prompt once all interactions settle.
+fn drain_deferred_steers(st: &mut State, spec: &StartSpec, em: &Emitter) -> Vec<Value> {
+    if has_open_interactions(st) || st.deferred_steers.is_empty() {
+        return vec![];
+    }
+    let mut out = vec![];
+    for (seq, next) in std::mem::take(&mut st.deferred_steers) {
+        if let Some(m) = enqueue_or_steer_with_seq(st, spec, em, seq, next) {
+            out.push(m);
+        }
+    }
+    out
+}
+
+fn build_prompt_blocks(st: &mut State, em: &Emitter, p: &Prompt, include_notices: bool) -> Vec<Value> {
+    let mut blocks = vec![];
+    if !p.images.is_empty() {
+        if st.image_ok {
+            for i in &p.images {
+                blocks.push(json!({"type":"image","mimeType":i.mime_type,"data":i.data}));
+            }
+        } else {
+            em.event(EventBody::error_coded(
+                ErrorDetail::new("session.imageUnsupported"),
+                "This tool does not support image input; the image was not sent",
+            ));
+        }
+    }
+    // Slash commands must stay the first block for the tool to recognize them; the notice waits for a real prompt
+    if include_notices && !p.text.trim_start().starts_with('/') {
+        if let Some(mem) = st.memory_notice.take() {
+            blocks.push(json!({"type":"text","text":mem}));
+        }
+        if let Some(notice) = st.system_notice.take() {
+            blocks.push(json!({"type":"text","text":notice}));
+        }
+        if let Some(handoff) = st.account_handoff.take() {
+            blocks.push(json!({"type":"text","text":handoff}));
+        }
+        if st.desktop_notice {
+            st.desktop_notice = false;
+            blocks.push(json!({"type":"text","text":crate::computer_use::acp_notice()}));
+        }
+        if st.browser_notice {
+            st.browser_notice = false;
+            blocks.push(json!({"type":"text","text":crate::browser::acp_notice()}));
+        }
+    }
+    if !p.text.trim().is_empty() || blocks.is_empty() {
+        blocks.push(json!({"type":"text","text":p.text}));
+    }
+    blocks
 }
 
 /// Cursor only exposes individual model parameters when `parameterizedModelPicker` is declared;
@@ -586,6 +842,8 @@ fn prompt(st: &mut State, em: &Emitter, p: &Prompt) -> Value {
 
 fn prompt_with_brain_dir(st: &mut State, em: &Emitter, p: &Prompt, brain_dir: Option<&std::path::Path>) -> Value {
     st.prompting = true;
+    st.deferred_turn_end = None;
+    st.qoder.orphan_grace = None;
     st.agy.prompt_gen = st.agy.prompt_gen.wrapping_add(1);
     // A real prompt now owns the turn: drop any reopened wakeup so it doesn't add a stray TurnEnd later
     if st.qoder.wake.take().is_some() {
@@ -663,42 +921,7 @@ fn prompt_with_brain_dir(st: &mut State, em: &Emitter, p: &Prompt, brain_dir: Op
             duration_ms: None,
         });
     }
-    let mut blocks = vec![];
-    if !p.images.is_empty() {
-        if st.image_ok {
-            for i in &p.images {
-                blocks.push(json!({"type":"image","mimeType":i.mime_type,"data":i.data}));
-            }
-        } else {
-            em.event(EventBody::error_coded(
-                ErrorDetail::new("session.imageUnsupported"),
-                "This tool does not support image input; the image was not sent",
-            ));
-        }
-    }
-    // Slash commands must stay the first block for the tool to recognize them; the notice waits for a real prompt
-    if !p.text.trim_start().starts_with('/') {
-        if let Some(mem) = st.memory_notice.take() {
-            blocks.push(json!({"type":"text","text":mem}));
-        }
-        if let Some(notice) = st.system_notice.take() {
-            blocks.push(json!({"type":"text","text":notice}));
-        }
-        if let Some(handoff) = st.account_handoff.take() {
-            blocks.push(json!({"type":"text","text":handoff}));
-        }
-    }
-    if st.desktop_notice && !p.text.trim_start().starts_with('/') {
-        st.desktop_notice = false;
-        blocks.push(json!({"type":"text","text":crate::computer_use::acp_notice()}));
-    }
-    if st.browser_notice && !p.text.trim_start().starts_with('/') {
-        st.browser_notice = false;
-        blocks.push(json!({"type":"text","text":crate::browser::acp_notice()}));
-    }
-    if !p.text.trim().is_empty() || blocks.is_empty() {
-        blocks.push(json!({"type":"text","text":p.text}));
-    }
+    let blocks = build_prompt_blocks(st, em, p, true);
     st.req(
         Pending::Prompt,
         "session/prompt",

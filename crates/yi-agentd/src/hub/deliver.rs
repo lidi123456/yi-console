@@ -1,9 +1,41 @@
 use super::*;
 
+/// Whether a message sent while the session is busy can be delivered immediately to the running
+/// adapter (mid-turn steer, read at the next tool call / model step) instead of waiting in the hub queue.
+pub(super) fn supports_mid_turn_steer(
+    tool: ToolKind,
+    status: SessionStatus,
+    text: &str,
+    has_images: bool,
+) -> bool {
+    match tool {
+        ToolKind::Claude | ToolKind::Codex => true,
+        ToolKind::Antigravity | ToolKind::Qoder | ToolKind::Codebuddy | ToolKind::Kiro => {
+            // While an ACP approval or question prompt is open, hold follow-ups in the hub queue
+            // so steering cannot race or dismiss the open prompt (e.g. Antigravity closes open prompts
+            // when a new `session/prompt` supersedes the turn).
+            if status == SessionStatus::WaitingPermission {
+                return false;
+            }
+            // Control and leading slash commands wait for the current turn to end.
+            if text.trim_start().starts_with('/') {
+                return false;
+            }
+            // Kiro's `_session/steer` accepts plain text (`message: string`) only, not image blocks.
+            if tool == ToolKind::Kiro && (has_images || text.trim().is_empty()) {
+                return false;
+            }
+            true
+        }
+        ToolKind::Cursor | ToolKind::Shell | ToolKind::Files | ToolKind::Browser => false,
+    }
+}
+
 impl Hub {
     /// Send a user message; resumes automatically if the process has exited.
-    /// With `queue` true and the turn still running: Claude and Codex get it directly and read it after their next tool call
-    /// (anything that misses that is handled by the tool after the turn ends); other tools queue it and send in order after the turn
+    /// With `queue` true and the turn still running: Claude, Codex, Antigravity, Qoder, CodeBuddy,
+    /// and Kiro (plain text, non-slash, not waiting on permission) receive it directly and read it
+    /// at their next tool call / step; Cursor and ineligible cases queue in the hub until turn end.
     pub fn send(
         self: &Arc<Self>,
         id: &str,
@@ -86,7 +118,7 @@ impl Hub {
         let queue_empty = rt.queue.lock().unwrap().is_empty();
         let restart_pending = rt.proc.lock().unwrap().restart_pending;
         let pending_worktree = rt.turn.lock().unwrap().pending_enter_worktree.is_some();
-        let steer = matches!(info.tool, ToolKind::Claude | ToolKind::Codex)
+        let steer = supports_mid_turn_steer(info.tool, info.status, text, !refs.is_empty())
             && queue_empty
             && !restart_pending
             && !pending_worktree;

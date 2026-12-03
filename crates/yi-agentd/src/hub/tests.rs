@@ -707,6 +707,7 @@ async fn queue_kept_across_restart_and_held() {
     {
         let hub = Hub::new(crate::store::Store::open(&db).unwrap(), DaemonSettings::default());
         let _rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
+        hub.get("s").unwrap().info.lock().unwrap().tool = ToolKind::Cursor;
         hub.store.save_session(&hub.info("s").unwrap()).unwrap();
         hub.send("s", "one", vec![], true, None).unwrap();
         hub.send("s", "two", vec![], true, None).unwrap();
@@ -754,6 +755,7 @@ async fn queue_edit_move_pause_resume() {
         DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
     );
     let mut rx = live(&hub, "s", SessionMode::Structured, SessionStatus::Running, 0);
+    hub.get("s").unwrap().info.lock().unwrap().tool = ToolKind::Cursor;
     let em = Emitter { hub: hub.clone(), sid: "s".into(), gen: 0 };
     for t in ["a", "b", "c"] {
         hub.send("s", t, vec![], true, None).unwrap();
@@ -794,6 +796,7 @@ async fn queue_edit_move_pause_resume() {
 async fn hand_over_moves_queue_and_cancels_resume() {
     let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
     let _ra = live(&hub, "a", SessionMode::Structured, SessionStatus::Running, 0);
+    hub.get("a").unwrap().info.lock().unwrap().tool = ToolKind::Cursor;
     let _rb = live(&hub, "b", SessionMode::Structured, SessionStatus::Running, 0);
     let em = Emitter { hub: hub.clone(), sid: "a".into(), gen: 0 };
     hub.send("a", "next step", vec![], true, None).unwrap();
@@ -816,9 +819,10 @@ async fn hand_over_moves_queue_and_cancels_resume() {
 async fn read_grants_follow_queued_messages_through_hand_over() {
     let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
     let _ra = live(&hub, "a", SessionMode::Structured, SessionStatus::Running, 0);
+    hub.get("a").unwrap().info.lock().unwrap().tool = ToolKind::Cursor;
     let _rb = live(&hub, "b", SessionMode::Structured, SessionStatus::Idle, 0);
     let _rt = live(&hub, "t", SessionMode::Structured, SessionStatus::Idle, 0);
-    // Kiro mid-turn: the message is queued, and no grant exists until it is delivered
+    // Cursor mid-turn: the message is queued, and no grant exists until it is delivered
     hub.send_with_reads("a", "see the referenced session", vec![], true, None, vec!["t".into()]).unwrap();
     assert_eq!(queue_texts(&hub, "a"), ["see the referenced session"]);
     assert!(!hub.store.has_session_read("a", "t").unwrap());
@@ -835,6 +839,78 @@ async fn read_grants_follow_queued_messages_through_hand_over() {
     // Delivered at once when idle; a deleted target is skipped without failing the message
     hub.send_with_reads("t", "hello", vec![], true, None, vec!["gone".into()]).unwrap();
     assert!(!hub.store.has_session_read("t", "gone").unwrap());
+}
+
+#[tokio::test]
+async fn mid_turn_steer_rules_across_tools() {
+    use base64::Engine;
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let png = IncomingImage {
+        mime_type: "image/png".into(),
+        data: base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n"),
+    };
+
+    // Antigravity, Qoder, CodeBuddy, Kiro steer directly while Running
+    for (sid, tool) in [
+        ("s-agy", ToolKind::Antigravity),
+        ("s-qoder", ToolKind::Qoder),
+        ("s-cb", ToolKind::Codebuddy),
+        ("s-kiro", ToolKind::Kiro),
+    ] {
+        let mut rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Running, 0);
+        hub.get(sid).unwrap().info.lock().unwrap().tool = tool;
+        hub.send(sid, "follow up now", vec![], true, None).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "follow up now"), "{tool:?} should steer while running");
+        assert!(queue_texts(&hub, sid).is_empty(), "{tool:?} should not queue plain text while running");
+
+        // Leading slash commands still queue on ACP tools
+        hub.send(sid, "/compact", vec![], true, None).unwrap();
+        assert!(rx.try_recv().is_err(), "{tool:?} slash command should queue");
+        assert_eq!(queue_texts(&hub, sid), ["/compact"]);
+        hub.queue_action(sid, &json!({"action": "clear"})).unwrap();
+
+        // WaitingPermission queues on all ACP tools
+        hub.get(sid).unwrap().info.lock().unwrap().status = SessionStatus::WaitingPermission;
+        hub.send(sid, "wait for approval", vec![], true, None).unwrap();
+        assert!(rx.try_recv().is_err(), "{tool:?} must queue while WaitingPermission");
+        assert_eq!(queue_texts(&hub, sid), ["wait for approval"]);
+        hub.queue_action(sid, &json!({"action": "clear"})).unwrap();
+        hub.get(sid).unwrap().info.lock().unwrap().status = SessionStatus::Running;
+    }
+
+    // Kiro with image queues, while Antigravity/Qoder/CodeBuddy with image steer
+    for (sid, tool, expect_steer) in [
+        ("s-kiro-img", ToolKind::Kiro, false),
+        ("s-cb-img", ToolKind::Codebuddy, true),
+        ("s-agy-img", ToolKind::Antigravity, true),
+        ("s-qoder-img", ToolKind::Qoder, true),
+    ] {
+        let mut rx = live(&hub, sid, SessionMode::Structured, SessionStatus::Running, 0);
+        hub.get(sid).unwrap().info.lock().unwrap().tool = tool;
+        hub.send(sid, "look at this", vec![png.clone()], true, None).unwrap();
+        if expect_steer {
+            assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.images.len() == 1), "{tool:?} should steer with image");
+            assert!(queue_texts(&hub, sid).is_empty());
+        } else {
+            assert!(rx.try_recv().is_err(), "{tool:?} with image must queue");
+            assert_eq!(queue_texts(&hub, sid), ["look at this"]);
+        }
+    }
+
+    // Cursor stays queued while Running
+    let mut rx_cur = live(&hub, "s-cur", SessionMode::Structured, SessionStatus::Running, 0);
+    hub.get("s-cur").unwrap().info.lock().unwrap().tool = ToolKind::Cursor;
+    hub.send("s-cur", "wait turn end", vec![], true, None).unwrap();
+    assert!(rx_cur.try_recv().is_err());
+    assert_eq!(queue_texts(&hub, "s-cur"), ["wait turn end"]);
+
+    // Claude / Codex keep steering during WaitingPermission
+    for (sid, tool) in [("s-cl", ToolKind::Claude), ("s-cx", ToolKind::Codex)] {
+        let mut rx = live(&hub, sid, SessionMode::Structured, SessionStatus::WaitingPermission, 0);
+        hub.get(sid).unwrap().info.lock().unwrap().tool = tool;
+        hub.send(sid, "still steer", vec![], true, None).unwrap();
+        assert!(matches!(rx.try_recv(), Ok(AdapterCmd::Send(p)) if p.text == "still steer"), "{tool:?} should keep steering");
+    }
 }
 
 fn limit_phases(hub: &Hub, id: &str) -> Vec<String> {
