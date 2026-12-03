@@ -107,9 +107,9 @@ try {
     }
     // Focus composer
     await page.locator('.composer textarea').first().focus();
-    // Verify prose max-width is constrained (~66ch)
+    // Verify prose fills the full chat column width without premature wrapping
     const proseMaxW = await page.locator('.chat.modern .msg-assistant .md > p').first().evaluate((el) => getComputedStyle(el).maxWidth);
-    assert.ok(proseMaxW !== 'none', `expected constrained prose maxWidth, got ${proseMaxW}`);
+    assert.equal(proseMaxW, 'none', `expected unconstrained prose maxWidth, got ${proseMaxW}`);
     await shot(page, 'REAL-03-chat-diff-dark');
 
     // 4. Desktop Light: Settings Space -> Appearance

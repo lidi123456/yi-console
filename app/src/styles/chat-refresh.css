@@ -83,11 +83,6 @@
   color: var(--chat-prose);
 }
 
-/* Comfortable ~66ch reading measure for prose while letting code blocks, tables, and diagrams use full width */
-.chat.modern .msg-assistant .md > :is(p, ul, ol, blockquote) {
-  max-width: 66ch;
-}
-
 /* Headings: generous space above, tight space below so each heading clearly binds to its section */
 .chat.modern .msg-assistant .md > :is(ul, ol) + * {
   margin-top: calc(var(--m-gap) + 3px);

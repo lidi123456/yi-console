@@ -338,7 +338,7 @@ const chatEvents: HubEvent[] = [
       '',
       '- 将深色外壳从旧橄榄棕 `#4a4616` 切换为与品牌图标一致的深墨海蓝 `#0e131d → #090d16`，内画布统一为 `#131720`。',
       '- 将 `--text-3` 提升至 `#5b6778`（浅色 5.74:1）与 `#8292a8`（深色 5.66:1），`--shell-muted` 全线突破 6.1:1。',
-      '- 引入 `--ts-display` / `--ts-title` / `--ts-body` / `--ts-ui` / `--ts-meta` 规范，正文段落限制 `66ch` 舒适阅读行宽。',
+      '- 引入 `--ts-display` / `--ts-title` / `--ts-body` / `--ts-ui` / `--ts-meta` 规范，正文段落保持完整对话列宽。',
       '',
       '```css',
       ':root[data-theme="dark"] {',
