@@ -1,6 +1,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { extractContainerBefore, extractTokenFromLine } from '../src/codeNavToken.ts';
+import { resolveCodeNavJump } from '../src/codeNavTarget.ts';
 import { outline } from '../src/outline.ts';
 
 describe('codeNavToken extraction', () => {
@@ -155,5 +156,305 @@ describe('outline multi-language support', () => {
       outline('widget.hh', 'class Widget {\n};\nvoid Widget::resize(int w) {}\n').map((s) => s.name),
       ['Widget', 'Widget::resize'],
     );
+  });
+});
+
+describe('resolveCodeNavJump (independent diff tabs)', () => {
+  test('same-file jump from working diff tab stays in diff tab and preserves side (b, a, del-file, rename, Windows case)', () => {
+    const originB = { path: 'diff:/repo/src/a.ts', line: 40, col: 8, diff: true, side: 'b' };
+    assert.deepEqual(
+      resolveCodeNavJump({
+        origin: originB,
+        originNavPath: '/repo/src/a.ts',
+        targetAbsPath: '/repo/src/a.ts',
+        line: 12,
+        col: 4,
+        len: 6,
+        targetHasChange: true,
+      }),
+      {
+        openPath: 'diff:/repo/src/a.ts',
+        diff: true,
+        at: { line: 12, col: 4, len: 6, side: 'b' },
+        destPoint: { path: 'diff:/repo/src/a.ts', line: 12, col: 4, diff: true, side: 'b', rev: undefined },
+      },
+    );
+
+    // Side 'a' (split left pane or unified deleted chunk) preserves side 'a'
+    const originA = { path: 'diff:/repo/src/a.ts', line: 35, col: 2, diff: true, side: 'a', rev: 'HEAD' };
+    assert.deepEqual(
+      resolveCodeNavJump({
+        origin: originA,
+        originNavPath: '/repo/src/old_a.ts',
+        targetAbsPath: '/repo/src/old_a.ts',
+        line: 9,
+        col: 1,
+        len: 3,
+        targetHasChange: false,
+      }),
+      {
+        openPath: 'diff:/repo/src/a.ts',
+        diff: true,
+        at: { line: 9, col: 1, len: 3, side: 'a' },
+        destPoint: { path: 'diff:/repo/src/a.ts', line: 9, col: 1, diff: true, side: 'a', rev: 'HEAD' },
+      },
+    );
+
+    // Purely deleted file diff preserves 'del-file' side
+    const originDel = { path: 'diff:/repo/src/gone.ts', line: 20, col: 0, diff: true, side: 'del-file' };
+    const resDel = resolveCodeNavJump({
+      origin: originDel,
+      originNavPath: '/repo/src/gone.ts',
+      targetAbsPath: '/repo/src/gone.ts',
+      line: 5,
+      col: 2,
+      len: 4,
+      targetHasChange: true,
+      targetIsDeleted: true,
+    });
+    assert.equal(resDel.openPath, 'diff:/repo/src/gone.ts');
+    assert.equal(resDel.diff, true);
+    assert.equal(resDel.at.side, 'del-file');
+
+    // Windows drive/casing differences still match same diff tab
+    const originWin = { path: 'diff:D:\\Repo\\Src\\App.ts', line: 50, col: 4, diff: true, side: 'b' };
+    const resWin = resolveCodeNavJump({
+      origin: originWin,
+      originNavPath: 'D:\\Repo\\Src\\App.ts',
+      targetAbsPath: 'd:/repo/src/app.ts',
+      line: 10,
+      col: 2,
+      len: 5,
+      targetHasChange: true,
+    });
+    assert.equal(resWin.openPath, 'diff:D:\\Repo\\Src\\App.ts');
+    assert.equal(resWin.diff, true);
+    assert.equal(resWin.at.side, 'b');
+  });
+
+  test('cross-file jump from diff tab opens diff tab when target also has changes, or normal tab when unchanged', () => {
+    const origin = { path: 'diff:/repo/src/a.ts', line: 40, col: 8, diff: true, side: 'b' };
+
+    const toChanged = resolveCodeNavJump({
+      origin,
+      originNavPath: '/repo/src/a.ts',
+      targetAbsPath: '/repo/src/b.ts',
+      line: 25,
+      col: 10,
+      len: 7,
+      targetHasChange: true,
+    });
+    assert.deepEqual(toChanged, {
+      openPath: 'diff:/repo/src/b.ts',
+      diff: true,
+      at: { line: 25, col: 10, len: 7, side: 'b' },
+      destPoint: { path: 'diff:/repo/src/b.ts', line: 25, col: 10, diff: true, side: 'b' },
+    });
+
+    const toDeleted = resolveCodeNavJump({
+      origin,
+      originNavPath: '/repo/src/a.ts',
+      targetAbsPath: '/repo/src/removed.ts',
+      line: 3,
+      col: 0,
+      len: 4,
+      targetHasChange: true,
+      targetIsDeleted: true,
+    });
+    assert.equal(toDeleted.openPath, 'diff:/repo/src/removed.ts');
+    assert.equal(toDeleted.diff, true);
+    assert.equal(toDeleted.at.side, 'del-file');
+
+    const toUnchanged = resolveCodeNavJump({
+      origin,
+      originNavPath: '/repo/src/a.ts',
+      targetAbsPath: '/repo/src/c.ts',
+      line: 88,
+      col: 6,
+      len: 5,
+      targetHasChange: false,
+    });
+    assert.deepEqual(toUnchanged, {
+      openPath: '/repo/src/c.ts',
+      diff: false,
+      at: { line: 88, col: 6, len: 5 },
+      destPoint: { path: '/repo/src/c.ts', line: 88, col: 6, diff: false, side: 'b' },
+    });
+  });
+
+  test('commit diff tab stays inside commit tab on same-file jump and uses diff/normal tab on cross-file jump', () => {
+    const commitOrigin = {
+      path: 'git:abc1234:src/a.ts',
+      line: 30,
+      col: 5,
+      diff: true,
+      side: 'a',
+      rev: 'abc1234^',
+    };
+    const sameCommit = resolveCodeNavJump({
+      origin: commitOrigin,
+      originNavPath: '/repo/src/a.ts',
+      targetAbsPath: '/repo/src/a.ts',
+      line: 14,
+      col: 2,
+      len: 6,
+      targetHasChange: false,
+    });
+    assert.deepEqual(sameCommit, {
+      openPath: 'git:abc1234:src/a.ts',
+      diff: true,
+      at: { line: 14, col: 2, len: 6, side: 'a' },
+      destPoint: { path: 'git:abc1234:src/a.ts', line: 14, col: 2, diff: true, side: 'a', rev: 'abc1234^' },
+    });
+
+    const crossCommitChanged = resolveCodeNavJump({
+      origin: commitOrigin,
+      originNavPath: '/repo/src/a.ts',
+      targetAbsPath: '/repo/src/b.ts',
+      line: 7,
+      col: 0,
+      len: 4,
+      targetHasChange: true,
+    });
+    assert.equal(crossCommitChanged.openPath, 'diff:/repo/src/b.ts');
+    assert.equal(crossCommitChanged.diff, true);
+  });
+
+  test('compare diff preserves compare mode when jumping to either compared file', () => {
+    const cmpOrigin = {
+      path: '/repo/src/left.ts',
+      line: 18,
+      col: 3,
+      diff: true,
+      side: 'a',
+      comparePath: '/repo/src/right.ts',
+    };
+    const jumpLeft = resolveCodeNavJump({
+      origin: cmpOrigin,
+      originNavPath: '/repo/src/left.ts',
+      targetAbsPath: '/repo/src/left.ts',
+      line: 4,
+      col: 0,
+      len: 5,
+      targetHasChange: false,
+    });
+    assert.equal(jumpLeft.openPath, '/repo/src/left.ts');
+    assert.equal(jumpLeft.comparePath, '/repo/src/right.ts');
+    assert.equal(jumpLeft.at.side, 'a');
+
+    const jumpRight = resolveCodeNavJump({
+      origin: cmpOrigin,
+      originNavPath: '/repo/src/left.ts',
+      targetAbsPath: '/repo/src/right.ts',
+      line: 22,
+      col: 4,
+      len: 5,
+      targetHasChange: false,
+    });
+    assert.equal(jumpRight.openPath, '/repo/src/left.ts');
+    assert.equal(jumpRight.comparePath, '/repo/src/right.ts');
+    assert.equal(jumpRight.at.side, 'b');
+
+    const jumpThird = resolveCodeNavJump({
+      origin: cmpOrigin,
+      originNavPath: '/repo/src/left.ts',
+      targetAbsPath: '/repo/src/third.ts',
+      line: 9,
+      col: 0,
+      len: 3,
+      targetHasChange: true,
+    });
+    assert.equal(jumpThird.openPath, 'diff:/repo/src/third.ts');
+    assert.equal(jumpThird.comparePath, undefined);
+
+    // Compare initiated from a diff:<path> tab preserves the diff: prefix on both compared sides
+    const diffCmpOrigin = {
+      path: 'diff:/repo/src/left.ts',
+      line: 12,
+      col: 2,
+      diff: true,
+      side: 'a',
+      comparePath: '/repo/src/right.ts',
+    };
+    const jumpDiffLeft = resolveCodeNavJump({
+      origin: diffCmpOrigin,
+      originNavPath: '/repo/src/left.ts',
+      targetAbsPath: '/repo/src/left.ts',
+      line: 3,
+      col: 1,
+      len: 4,
+      targetHasChange: true,
+    });
+    assert.equal(jumpDiffLeft.openPath, 'diff:/repo/src/left.ts');
+    assert.equal(jumpDiffLeft.comparePath, '/repo/src/right.ts');
+    assert.equal(jumpDiffLeft.at.side, 'a');
+
+    const jumpDiffRight = resolveCodeNavJump({
+      origin: diffCmpOrigin,
+      originNavPath: '/repo/src/left.ts',
+      targetAbsPath: '/repo/src/right.ts',
+      line: 19,
+      col: 0,
+      len: 4,
+      targetHasChange: false,
+    });
+    assert.equal(jumpDiffRight.openPath, 'diff:/repo/src/left.ts');
+    assert.equal(jumpDiffRight.comparePath, '/repo/src/right.ts');
+    assert.equal(jumpDiffRight.at.side, 'b');
+  });
+
+  test('search-replace preview on a normal file tab does not unexpectedly open a git diff tab', () => {
+    // compare.replace renders MergeDiff (origin.diff === true) on a normal path with comparePath === undefined
+    const replaceOrigin = { path: '/repo/src/a.ts', line: 15, col: 4, diff: true, side: 'a' };
+    const sameFile = resolveCodeNavJump({
+      origin: replaceOrigin,
+      originNavPath: '/repo/src/a.ts',
+      targetAbsPath: '/repo/src/a.ts',
+      line: 4,
+      col: 2,
+      len: 6,
+      targetHasChange: true,
+    });
+    assert.deepEqual(sameFile, {
+      openPath: '/repo/src/a.ts',
+      diff: false,
+      at: { line: 4, col: 2, len: 6 },
+      destPoint: { path: '/repo/src/a.ts', line: 4, col: 2, diff: false, side: 'b' },
+    });
+
+    const otherChangedFile = resolveCodeNavJump({
+      origin: replaceOrigin,
+      originNavPath: '/repo/src/a.ts',
+      targetAbsPath: '/repo/src/b.ts',
+      line: 22,
+      col: 0,
+      len: 5,
+      targetHasChange: true,
+    });
+    assert.deepEqual(otherChangedFile, {
+      openPath: '/repo/src/b.ts',
+      diff: false,
+      at: { line: 22, col: 0, len: 5 },
+      destPoint: { path: '/repo/src/b.ts', line: 22, col: 0, diff: false, side: 'b' },
+    });
+  });
+
+  test('normal file tab never unexpectedly jumps into a diff tab even when target has git changes', () => {
+    const normalOrigin = { path: '/repo/src/a.ts', line: 10, col: 4, diff: false };
+    const res = resolveCodeNavJump({
+      origin: normalOrigin,
+      originNavPath: '/repo/src/a.ts',
+      targetAbsPath: '/repo/src/b.ts',
+      line: 33,
+      col: 2,
+      len: 8,
+      targetHasChange: true,
+    });
+    assert.deepEqual(res, {
+      openPath: '/repo/src/b.ts',
+      diff: false,
+      at: { line: 33, col: 2, len: 8 },
+      destPoint: { path: '/repo/src/b.ts', line: 33, col: 2, diff: false, side: 'b' },
+    });
   });
 });

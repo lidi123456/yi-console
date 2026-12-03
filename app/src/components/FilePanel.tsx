@@ -75,15 +75,19 @@ import {
 } from './ReviewTab';
 import { ReviewInlineWidget } from './ReviewInlineWidget';
 import {
+  diffTabPath,
   hasTextBuffer,
   isCacheableDiskFile,
+  isDiffTab,
   isDirtyOpenFile,
+  isDiskBackedTabKey,
   isDraftRestorableFile,
   isEditableTextContent,
   isPanelNavTab,
   isReloadableTextDiskTab,
   isWorkspaceFileTab,
   openFileFromFsRead,
+  stripDiffTabPrefix,
   type FsReadResult,
   type OpenDiskFile,
   type OpenFile,
@@ -91,7 +95,15 @@ import {
   type OpenPdfFile,
   type OpenUntitledFile,
 } from '../fileTabPredicates';
-import { decidePostCloseAction, renameOpenTabInPlace, replaceTabPath, resolveFallbackTab, upsertOpenTab } from '../fileTabState';
+import {
+  convertDiffTabToNormal,
+  decidePostCloseAction,
+  hasOtherTabForDiskPath,
+  renameOpenTabInPlace,
+  replaceTabPath,
+  resolveFallbackTab,
+  upsertOpenTab,
+} from '../fileTabState';
 import { INSERT_COMPOSER, setCopiedRef, toB64 } from '../composerBridge';
 import { FileIcon, gitMark, LineStat } from './fileIcons';
 import {
@@ -340,8 +352,8 @@ export function FilePanel({
   const [fetching, setFetching] = useState(false);
   const [gitBusy, setGitBusy] = useState(false);
   const [discarding, setDiscarding] = useState(false);
+  const discardingRef = useRef(false);
   const [view, setView] = useState<'all' | 'changes' | 'search'>(() => lsGet(viewKey, 'all'));
-  const [showDiff, setShowDiff] = useState(false);
   // Default to Cursor-style single-file inline diff with the full file expanded
   const [diffLayout, setDiffLayout] = useState<'split' | 'unified'>(() => lsGet('wp-diff-mode', 'unified'));
   const [diffCollapse, setDiffCollapse] = useState(() => lsGet('wp-diff-fold', false));
@@ -366,13 +378,13 @@ export function FilePanel({
   const [grepQuery, setGrepQuery] = useState<{ query: string; caseSensitive?: boolean; wholeWord?: boolean; regex?: boolean; n: number } | null>(null);
   const openSeqRef = useRef(0);
   const pendingOpenPathRef = useRef<string | null>(null);
-  const showDiffRef = useRef(showDiff);
-  showDiffRef.current = showDiff;
   const compareRef = useRef(compare);
   compareRef.current = compare;
   const secondRef = useRef(second);
   secondRef.current = second;
   const mergeEditableRef = useRef(false);
+  const hasChangeRef = useRef<(path: string) => boolean>(() => false);
+  const isDeletedRef = useRef<(path: string) => boolean>(() => false);
   const openFileInternalRef = useRef<
     (
       path0: string,
@@ -389,7 +401,6 @@ export function FilePanel({
   };
   const clearActiveFile = () => {
     commitFile(null);
-    setShowDiff(false);
     setCompare(null);
     secondRef.current = null;
     setSecond(null);
@@ -428,8 +439,9 @@ export function FilePanel({
     rel,
     fileRef,
     secondRef,
-    showDiffRef,
     compareRef,
+    hasChangeRef,
+    isDeletedRef,
     openFileInternalRef,
     isPathAvailableRef: isNavPathAvailableRef,
   });
@@ -515,7 +527,7 @@ export function FilePanel({
       const cur = fileRef.current;
       if (cur && cur.path === targetPath && cur.rev === targetRev && hasTextBuffer(cur)) {
         if (cur.kind === 'untitled') untitled.set(targetPath, draft);
-        else setDirtyDraft(hostId, norm(targetPath), { draft, content: cur.content, modified: cur.modified, size: cur.size });
+        else setDirtyDraft(hostId, norm(stripDiffTabPrefix(targetPath)), { draft, content: cur.content, modified: cur.modified, size: cur.size });
         fileRef.current = { ...cur, draft };
       } else if (isUntitled(targetPath)) {
         untitled.set(targetPath, draft);
@@ -818,77 +830,82 @@ export function FilePanel({
         return null;
       }
     }
+    const wantsDiff = isDiffTab(path);
+    const diskPath = stripDiffTabPrefix(path);
+    const wrapTab = <T extends OpenFile>(f: T): T => (wantsDiff ? ({ ...f, path: diffTabPath(f.path) } as T) : f);
     const applyCachedDraft = (f: OpenFile): OpenFile | null => {
       if (!isDraftRestorableFile(f)) return null;
-      const d = getDirtyDraft(hostId, norm(f.path));
+      const d = getDirtyDraft(hostId, norm(stripDiffTabPrefix(f.path)));
       if (!d || d.draft === d.content) return null;
       return { ...f, content: d.content, draft: d.draft, modified: d.modified, size: d.size };
     };
     if (!force) {
-      const hit = getCachedFile(path);
+      const hit = getCachedFile(diskPath);
       if (hit) {
         const restored = applyCachedDraft(hit);
-        return restored ? { file: restored, fromCache: false } : { file: hit, fromCache: true };
+        return restored
+          ? { file: wrapTab(restored), fromCache: false }
+          : { file: wrapTab(hit), fromCache: true };
       }
       if (!connected) {
-        const d = getDirtyDraft(hostId, norm(path));
+        const d = getDirtyDraft(hostId, norm(diskPath));
         if (d && d.draft !== d.content) {
           return {
-            file: { kind: 'text', path, content: d.content, draft: d.draft, truncated: false, size: d.size, modified: d.modified, rev: nextFileRev() },
+            file: wrapTab({ kind: 'text', path: diskPath, content: d.content, draft: d.draft, truncated: false, size: d.size, modified: d.modified, rev: nextFileRev() }),
             fromCache: false,
           };
         }
       }
     }
-    const mime = IMAGE_MIME[extOf(path)];
+    const mime = IMAGE_MIME[extOf(diskPath)];
     try {
-      let opened: OpenFile;
+      let opened: OpenDiskFile;
       if (mime) {
         if (isLocal && (await supportsStreamingFilePreview())) {
-          const r = await previewFileUrl(hostId, path, 'image');
+          const r = await previewFileUrl(hostId, diskPath, 'image');
           opened = {
             kind: 'image',
-            path: unverbatim(r.path || path),
+            path: unverbatim(r.path || diskPath),
             size: r.size ?? 0,
             modified: r.modified ?? 0,
             image: r.url,
             rev: nextFileRev(),
           };
         } else {
-          const r = await rpc<{ path: string; size: number; modified: number; base64: string }>(hostId, 'fs.read', { path, image: true });
-          opened = { kind: 'image', path: unverbatim(r.path || path), size: r.size, modified: r.modified, image: `data:${mime};base64,${r.base64}`, rev: nextFileRev() };
+          const r = await rpc<{ path: string; size: number; modified: number; base64: string }>(hostId, 'fs.read', { path: diskPath, image: true });
+          opened = { kind: 'image', path: unverbatim(r.path || diskPath), size: r.size, modified: r.modified, image: `data:${mime};base64,${r.base64}`, rev: nextFileRev() };
         }
-      } else if (extOf(path) === 'pdf') {
+      } else if (extOf(diskPath) === 'pdf') {
         if (isLocal && (await supportsStreamingFilePreview())) {
-          const r = await previewFileUrl(hostId, path, 'pdf');
+          const r = await previewFileUrl(hostId, diskPath, 'pdf');
           opened = {
             kind: 'pdf',
-            path: unverbatim(r.path || path),
+            path: unverbatim(r.path || diskPath),
             size: r.size ?? 0,
             modified: r.modified ?? 0,
             pdfSrc: r.url,
             rev: nextFileRev(),
           };
         } else {
-          const r = await rpc<{ path: string; size: number; modified: number; base64: string }>(hostId, 'fs.read', { path, raw: true });
-          opened = { kind: 'pdf', path: unverbatim(r.path || path), size: r.size, modified: r.modified, pdf: r.base64, rev: nextFileRev() };
+          const r = await rpc<{ path: string; size: number; modified: number; base64: string }>(hostId, 'fs.read', { path: diskPath, raw: true });
+          opened = { kind: 'pdf', path: unverbatim(r.path || diskPath), size: r.size, modified: r.modified, pdf: r.base64, rev: nextFileRev() };
         }
       } else {
-        const r = await rpc<FsReadResult>(hostId, 'fs.read', { path });
+        const r = await rpc<FsReadResult>(hostId, 'fs.read', { path: diskPath });
         opened = openFileFromFsRead(r, nextFileRev());
       }
       putCachedFile(opened);
       if (!force) {
         const restored = applyCachedDraft(opened);
-        if (restored) return { file: restored, fromCache: false };
+        if (restored) return { file: wrapTab(restored), fromCache: false };
       }
-      return { file: opened, fromCache: false };
+      return { file: wrapTab(opened), fromCache: false };
     } catch (e) {
       if (!force) {
-        const d = getDirtyDraft(hostId, norm(path));
+        const d = getDirtyDraft(hostId, norm(diskPath));
         if (d && d.draft !== d.content) {
           return {
-            file: { kind: 'text', path, content: d.content, draft: d.draft, truncated: false, size: d.size, modified: d.modified, rev: nextFileRev() },
+            file: wrapTab({ kind: 'text', path: diskPath, content: d.content, draft: d.draft, truncated: false, size: d.size, modified: d.modified, rev: nextFileRev() }),
             fromCache: false,
           };
         }
@@ -902,7 +919,9 @@ export function FilePanel({
     (await readFileWithMeta(path, quiet, force))?.file ?? null;
 
   const revalidateFile = async (cached: OpenDiskFile, reqPath?: string): Promise<OpenDiskFile | 'unchanged'> => {
-    const targetPath = reqPath ?? cached.path;
+    const wantsDiff = isDiffTab(cached.path);
+    const targetPath = stripDiffTabPrefix(reqPath ?? cached.path);
+    const wrapTab = (f: OpenDiskFile): OpenDiskFile => (wantsDiff ? { ...f, path: diffTabPath(f.path) } : f);
     const canStreamCached =
       isLocal &&
       ((cached.kind === 'image' && isStreamingImageSrc(cached.image)) || (cached.kind === 'pdf' && !!cached.pdfSrc)) &&
@@ -931,7 +950,7 @@ export function FilePanel({
               rev: nextFileRev(),
             };
       putCachedFile(fresh);
-      return fresh;
+      return wrapTab(fresh);
     }
     const mime = cached.kind === 'image' ? IMAGE_MIME[extOf(targetPath)] : undefined;
     if (cached.kind === 'image' && mime) {
@@ -953,7 +972,7 @@ export function FilePanel({
         rev: nextFileRev(),
       };
       putCachedFile(fresh);
-      return fresh;
+      return wrapTab(fresh);
     }
     if (cached.kind === 'pdf' && cached.pdf) {
       const r = await rpc<{ unchanged?: boolean; path: string; size: number; modified: number; base64?: string }>(hostId, 'fs.read', {
@@ -974,7 +993,7 @@ export function FilePanel({
         rev: nextFileRev(),
       };
       putCachedFile(fresh);
-      return fresh;
+      return wrapTab(fresh);
     }
     const r = await rpc<{ unchanged?: boolean } & FsReadResult>(hostId, 'fs.read', {
       path: targetPath,
@@ -993,7 +1012,7 @@ export function FilePanel({
     }
     const fresh = openFileFromFsRead(r, nextFileRev());
     putCachedFile(fresh);
-    return fresh;
+    return wrapTab(fresh);
   };
 
   const revalidateActiveCached = async (cached: OpenDiskFile, quiet = false, reqPath?: string) => {
@@ -1019,7 +1038,7 @@ export function FilePanel({
       setSaveError('');
       loadGit(true);
     } catch (e) {
-      dropCachedFile(reqPath ?? cached.path);
+      dropCachedFile(stripDiffTabPrefix(reqPath ?? cached.path));
       loadGit(true);
       const live = fileRef.current;
       if (
@@ -1045,7 +1064,8 @@ export function FilePanel({
 
   const fallbackStreamingImage = async (target: OpenImageFile): Promise<boolean> => {
     if (!isStreamingImageSrc(target.image)) return false;
-    const mime = IMAGE_MIME[extOf(target.path)];
+    const diskPath = stripDiffTabPrefix(target.path);
+    const mime = IMAGE_MIME[extOf(diskPath)];
     if (!mime) return false;
     const attemptKey = `${hostId}\n${target.path}#${target.rev}`;
     if (imageFallbackTriedRef.current.has(attemptKey)) return false;
@@ -1053,7 +1073,7 @@ export function FilePanel({
     const gen = treeGenRef.current;
     try {
       const r = await rpc<{ path: string; size: number; modified: number; base64: string }>(hostId, 'fs.read', {
-        path: target.path,
+        path: diskPath,
         image: true,
       });
       if (
@@ -1065,23 +1085,24 @@ export function FilePanel({
       ) {
         return false;
       }
-      const fresh: OpenImageFile = {
+      const freshDisk: OpenImageFile = {
         kind: 'image',
-        path: target.path,
+        path: diskPath,
         size: r.size,
         modified: r.modified,
         image: `data:${mime};base64,${r.base64}`,
         rev: nextFileRev(),
       };
       // Evict the stale streaming entry first so >2MB images still clear it even when putCachedFile skips caching.
-      dropCachedFile(target.path);
-      putCachedFile(fresh);
+      dropCachedFile(diskPath);
+      putCachedFile(freshDisk);
+      const fresh: OpenImageFile = { ...freshDisk, path: target.path };
       fileRef.current = fresh;
       setFile(fresh);
       return true;
     } catch {
       if (treeGenRef.current === gen) {
-        dropCachedFile(target.path);
+        dropCachedFile(diskPath);
       }
       return false;
     }
@@ -1113,11 +1134,12 @@ export function FilePanel({
       okText: tx('discard'),
       danger: true,
     });
-    if (ok && cur.kind !== 'untitled') deleteDirtyDraft(hostId, norm(cur.path));
+    if (ok && cur.kind !== 'untitled') deleteDirtyDraft(hostId, norm(stripDiffTabPrefix(cur.path)));
     return ok;
   };
 
-  const gitOf = (path: string) => git?.files.get(norm(path));
+  const diskNorm = (path: string) => norm(stripDiffTabPrefix(path));
+  const gitOf = (path: string) => git?.files.get(diskNorm(path));
   /** Active diff map for the current Changes scope: uncommitted vs HEAD, branch vs merge-base, or per-turn checkpoint */
   const activeDiffFiles =
     diffScope === 'turn' && turnDiff
@@ -1125,7 +1147,7 @@ export function FilePanel({
       : diffScope === 'branch' && branchDiff
         ? branchDiff.files
         : git?.files;
-  const diffGitOf = (path: string) => activeDiffFiles?.get(norm(path));
+  const diffGitOf = (path: string) => activeDiffFiles?.get(diskNorm(path));
   const diffCacheKey = (path: string) =>
     `${
       diffScope === 'turn' && activeTurnCkpt?.endRef
@@ -1133,7 +1155,7 @@ export function FilePanel({
         : diffScope === 'branch'
           ? branchDiff?.mergeBase ?? 'branch'
           : 'HEAD'
-    }\n${norm(path)}`;
+    }\n${diskNorm(path)}`;
   /** Changes to this file: in a git repo, working tree vs HEAD, branch vs merge-base, or turn checkpoint; otherwise session tool edits */
   const diffOf = (path: string): FileDiff | null => {
     const g = diffGitOf(path);
@@ -1142,16 +1164,24 @@ export function FilePanel({
     return null;
   };
   /** Outside a git repo, each edit tools made to this file in the session (each is a snippet, shown separately) */
-  const sessionDiffsOf = (path: string): FileDiff[] => (gitReady && !git ? touched.get(norm(path)) ?? [] : []);
+  const sessionDiffsOf = (path: string): FileDiff[] => (gitReady && !git ? touched.get(diskNorm(path)) ?? [] : []);
   /** Whether this file has changes to view (the diff may not have arrived yet) */
   const hasChange = (path: string) => !!diffGitOf(path) || sessionDiffsOf(path).length > 0;
+  hasChangeRef.current = hasChange;
+  isDeletedRef.current = (path: string) => {
+    const g = diffGitOf(path);
+    return !!g && gitMark(g.status)[0] === 'D';
+  };
 
-  // Fetch the diff when a changed file is opened
-  const curKey = isWorkspaceFileTab(file) ? norm(file!.path) : '';
-  const curDiffCacheKey = isWorkspaceFileTab(file) ? diffCacheKey(file!.path) : '';
-  const curGit = file ? diffGitOf(file.path) : undefined;
+  const isDiff = isDiffTab(file?.path);
+  const curDiskPath = file && isWorkspaceFileTab(file) && file.kind !== 'untitled' ? stripDiffTabPrefix(file.path) : null;
+
+  // Fetch the diff when a changed file is opened in a diff tab
+  const curKey = curDiskPath ? norm(curDiskPath) : '';
+  const curDiffCacheKey = curDiskPath ? diffCacheKey(curDiskPath) : '';
+  const curGit = curDiskPath ? diffGitOf(curDiskPath) : undefined;
   useEffect(() => {
-    if (!showDiff || !curKey || !curGit || curGit.diff || curDiffCacheKey in fileDiffs) return;
+    if (!isDiff || !curKey || !curGit || curGit.diff || curDiffCacheKey in fileDiffs) return;
     const k = curDiffCacheKey;
     const gen = gitCacheGenRef.current;
     const inflightKey = `${gen}\n${hostId}\n${cwd}\n${k}`;
@@ -1185,10 +1215,10 @@ export function FilePanel({
         setFileDiffs((m) => ({ ...m, [k]: '' }));
       })
       .finally(() => diffInFlightRef.current.delete(inflightKey));
-  }, [showDiff, curKey, curDiffCacheKey, curGit, fileDiffs, diffScope, branchBase, activeTurnCkpt?.baseRef, activeTurnCkpt?.endRef]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isDiff, curKey, curDiffCacheKey, curGit, fileDiffs, diffScope, branchBase, activeTurnCkpt?.baseRef, activeTurnCkpt?.endRef]); // eslint-disable-line react-hooks/exhaustive-deps
   // Status unchanged but the content may have changed again: refetch the current file's diff in the background and swap it in when it arrives, without showing "loading"
   refreshCurDiff.current = () => {
-    if (!showDiff || !curKey || !curGit || !(curDiffCacheKey in fileDiffs) || diffScope === 'turn') return;
+    if (!isDiff || !curKey || !curGit || !(curDiffCacheKey in fileDiffs) || diffScope === 'turn') return;
     const k = curDiffCacheKey;
     const gen = gitCacheGenRef.current;
     const inflightKey = `${gen}\n${hostId}\n${cwd}\n${k}`;
@@ -1214,16 +1244,71 @@ export function FilePanel({
       .catch(() => {})
       .finally(() => diffInFlightRef.current.delete(inflightKey));
   };
-  // The file no longer has changes (e.g. just committed): if we're still on "Changes", switch back to the file
+  // When a diff tab no longer has uncommitted changes (e.g. just committed or reverted), convert/focus its normal file tab
+  // (or close it cleanly if a deleted file's deletion was committed).
+  const prevGitHeadRef = useRef<string | null | undefined>(git?.head);
   useEffect(() => {
-    if (showDiff && file && file.kind !== 'deleted' && !dirty && gitReady && !hasChange(file.path)) setShowDiff(false);
-  }, [git, showDiff, file?.path, dirty]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (diffScope !== 'uncommitted' || !gitReady || gitLoading || discarding || discardingRef.current) return;
+    const headChanged = prevGitHeadRef.current !== undefined && git?.head !== prevGitHeadRef.current;
+    prevGitHeadRef.current = git?.head;
+    // After a commit (HEAD changed), drop background diff tabs that already have a normal sibling tab and no longer differ.
+    if (headChanged) {
+      const curPath = fileRef.current?.path;
+      const curTabs = openTabsRef.current;
+      const staleBgDiffs = curTabs.filter((t) => {
+        if (t === curPath || !isDiffTab(t) || hasChange(t)) return false;
+        const dp = stripDiffTabPrefix(t);
+        if (getDirtyDraft(hostId, norm(dp))) return false;
+        return curTabs.some((o) => !isDiffTab(o) && isDiskBackedTabKey(o) && norm(o) === norm(dp));
+      });
+      if (staleBgDiffs.length) {
+        const drop = new Set(staleBgDiffs);
+        commitTabs((prev) => prev.filter((t) => !drop.has(t)));
+      }
+    }
+    const cur = fileRef.current;
+    if (!cur || !openTabsRef.current.includes(cur.path) || !isDiffTab(cur.path) || dirty || hasUnsyncedEdits() || hasChange(cur.path)) return;
+    const curTab = cur.path;
+    const curRev = cur.rev;
+    const diskPath = stripDiffTabPrefix(curTab);
+    if (cur.kind === 'deleted') {
+      let alive = true;
+      void readFileWithMeta(diskPath, true, true).then((res) => {
+        if (!alive) return;
+        const live = fileRef.current;
+        if (!live || live.path !== curTab || live.rev !== curRev || !openTabsRef.current.includes(curTab)) return;
+        if (res) {
+          const { tabs: nextTabs, targetPath } = convertDiffTabToNormal(openTabsRef.current, curTab, res.file.path);
+          commitTabs(nextTabs);
+          const nextFile = res.file.path === targetPath ? res.file : { ...res.file, path: targetPath };
+          commitFile(nextFile);
+          setCompare(null);
+          setSaveState(null);
+          setSaveError('');
+          previewFor(targetPath);
+        } else {
+          const idx = openTabsRef.current.indexOf(curTab);
+          const rest = commitTabs(openTabsRef.current.filter((t) => t !== curTab));
+          void reconcileAfterTabClose(rest, new Set([curTab]), idx >= 0 ? idx : rest.length - 1, null, true);
+        }
+      });
+      return () => {
+        alive = false;
+      };
+    }
+    const { tabs: nextTabs, targetPath } = convertDiffTabToNormal(openTabsRef.current, curTab, diskPath);
+    commitTabs(nextTabs);
+    commitFile({ ...cur, path: targetPath });
+    setCompare(null);
+    previewFor(targetPath);
+  }, [git, diffScope, gitReady, gitLoading, discarding, file?.path, dirty]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** Whether to open the preview when opening a file: CSV defaults to the table; Markdown reuses the last choice of source / split / preview, and isn't preview-only when jumping to a line */
   const previewFor = (path: string, at?: unknown) => {
-    if (isCsv(path)) return setPreview(!at), setMdSplit(false);
-    if (isHtml(path)) return setPreview(false), setMdSplit(false);
-    if (!isMarkdown(path)) return setPreview(false), setMdSplit(false);
+    const dp = stripDiffTabPrefix(path);
+    if (isCsv(dp)) return setPreview(!at), setMdSplit(false);
+    if (isHtml(dp)) return setPreview(false), setMdSplit(false);
+    if (!isMarkdown(dp)) return setPreview(false), setMdSplit(false);
     const m = lsGet<'source' | 'split' | 'preview'>('wp-md-mode', 'preview');
     setMdSplit(m === 'split' || (m === 'preview' && !!at && wide()));
     setPreview(m === 'preview' && !at);
@@ -1237,9 +1322,9 @@ export function FilePanel({
 
   useEffect(() => {
     cancelPendingNav();
-  }, [file?.path, showDiff, compare?.path, compare?.replace, second?.path, diffLayout, cancelPendingNav]);
+  }, [file?.path, compare?.path, compare?.replace, second?.path, diffLayout, cancelPendingNav]);
 
-  /** diff: files opened from the changes list show the diff by default; line: jump to this line after opening.
+  /** diff: open the independent `diff:<path>` tab (e.g. from Changes, Review, or diff code-nav); at: jump to line/col/side after opening.
    *  Returns explicit outcome so history jumps only commit after the target opens cleanly. */
   const openFileInternal = async (
     path0: string,
@@ -1249,7 +1334,32 @@ export function FilePanel({
   ): Promise<'opened' | 'cancelled' | 'failed'> => {
     const seq = ++openSeqRef.current;
     setOpeningPath(null);
-    const path = unverbatim(path0);
+    const rawPath = unverbatim(path0);
+    const isSpecial = isSideTab(rawPath) || isReviewTab(rawPath) || isWebTab(rawPath) || isUntitled(rawPath) || isCommitTab(rawPath);
+    const diskPath = isSpecial ? rawPath : stripDiffTabPrefix(rawPath);
+    const g = isSpecial ? undefined : diffGitOf(diskPath);
+    const isDel = !!g && gitMark(g.status)[0] === 'D';
+    const diffScopeLoading = (diffScope === 'branch' && branchDiffLoading) || (diffScope === 'turn' && turnDiffLoading);
+    const staleUncommittedDiff =
+      !isSpecial &&
+      isDiffTab(rawPath) &&
+      diffScope === 'uncommitted' &&
+      gitReady &&
+      !gitLoading &&
+      !isDel &&
+      !hasChange(diskPath) &&
+      !getDirtyDraft(hostId, norm(diskPath));
+    let wantsDiffTab = false;
+    if (!isSpecial) {
+      if (isDiffTab(rawPath)) wantsDiffTab = !staleUncommittedDiff;
+      else if (!opts?.comparePath) {
+        if (isDel) wantsDiffTab = true;
+        else if (diff) wantsDiffTab = !gitReady || diffScopeLoading || hasChange(diskPath);
+      }
+    }
+    const desiredPath = isSpecial ? rawPath : wantsDiffTab ? diffTabPath(diskPath) : diskPath;
+    const existingTab = openTabsRef.current.find((t) => norm(t) === norm(desiredPath));
+    const path = existingTab ?? desiredPath;
     pendingOpenPathRef.current = path;
     const jump = () => at && setGoto({ ...at, n: Date.now() });
     const cur = fileRef.current;
@@ -1264,14 +1374,17 @@ export function FilePanel({
                 path: cur.path,
                 line: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.line : 1,
                 col: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.col : 0,
-                diff: showDiffRef.current || cur.kind === 'commit' || !!compareRef.current,
+                diff: isDiffTab(cur.path) || cur.kind === 'commit' || !!compareRef.current,
                 side: norm(curPosRef.current.path) === norm(cur.path) ? curPosRef.current.side : undefined,
                 comparePath: compareRef.current && !compareRef.current.replace ? compareRef.current.path : undefined,
               }
             : null;
-    if (curOpen && cur.path === path) {
+    if (curOpen && norm(cur.path) === norm(path)) {
       try {
-        const canDiff = cur.kind === 'commit' || cur.kind === 'deleted' || !!opts?.comparePath || hasChange(path);
+        if (staleUncommittedDiff && openTabsRef.current.includes(rawPath)) {
+          commitTabs((prev) => convertDiffTabToNormal(prev, rawPath, cur.path).tabs);
+        }
+        const curIsDiffTab = isDiffTab(cur.path) || cur.kind === 'commit';
         if (opts?.comparePath) {
           flushActiveEditor();
           if (norm(compareRef.current?.path ?? '') !== norm(opts.comparePath)) {
@@ -1287,25 +1400,23 @@ export function FilePanel({
             }
             setCompare({ path: cf.path, text: cf.kind === 'text' ? cf.content : '' });
           }
-          setShowDiff(false);
-        } else if (diff && canDiff) {
+        } else if (compareRef.current) {
           flushActiveEditor();
           setCompare(null);
-          setShowDiff(true);
         }
         if (at) {
           if (!opts?.skipHistory && !navSteppingRef.current && !restoring.current && prevPoint && prevPoint.line !== at.line) {
-            recordNavJump(prevPoint, { path, line: at.line, col: at.col ?? 0, diff: !opts?.comparePath && diff && canDiff, side: at.side, comparePath: opts?.comparePath });
+            recordNavJump(prevPoint, {
+              path: cur.path,
+              line: at.line,
+              col: at.col ?? 0,
+              diff: curIsDiffTab || !!opts?.comparePath,
+              side: at.side,
+              comparePath: opts?.comparePath,
+            });
           }
-          curPosRef.current = { path, line: at.line, col: at.col ?? 0, side: at.side };
-          if (!opts?.comparePath) {
-            if (!diff || !canDiff) {
-              flushActiveEditor();
-              setShowDiff(false);
-            }
-            setCompare(null);
-          }
-          if (preview && !diff && !opts?.comparePath) previewFor(path, at);
+          curPosRef.current = { path: cur.path, line: at.line, col: at.col ?? 0, side: at.side };
+          if (preview && !curIsDiffTab && !opts?.comparePath) previewFor(cur.path, at);
           jump();
         }
         if (window.matchMedia('(max-width: 760px)').matches) setTreeOpen(false);
@@ -1319,9 +1430,11 @@ export function FilePanel({
     }
     try {
       // Only flush/prompt for the active file if its tab is still open (not already closed mid-fallback).
+      // Switching between a file's normal tab and its `diff:` tab shares the same dirty draft seamlessly (VS Code model).
       if (curOpen) {
-        // An untitled tab keeps its text in memory when you switch away; flush debounced edits first
-        if (cur.kind === 'untitled') flushActiveEditor();
+        const curDisk = isWorkspaceFileTab(cur) && cur.kind !== 'untitled' ? stripDiffTabPrefix(cur.path) : null;
+        const sameUnderlyingFile = !isSpecial && !!curDisk && norm(curDisk) === norm(diskPath);
+        if (cur.kind === 'untitled' || sameUnderlyingFile) flushActiveEditor();
         else if (!(await confirmDiscard())) {
           if (openSeqRef.current === seq && fileRef.current && !openTabsRef.current.includes(fileRef.current.path)) {
             void loadFallbackTabRef.current(openTabsRef.current.length - 1, null, !!opts?.quiet);
@@ -1330,26 +1443,29 @@ export function FilePanel({
         }
       }
       if (openSeqRef.current !== seq) return 'cancelled';
-      const g = diffGitOf(path);
-      const isDel = g && gitMark(g.status)[0] === 'D';
-      const isSpecial = isSideTab(path) || isReviewTab(path) || isWebTab(path) || isUntitled(path);
-      const cachedHit = !isDel && !isSpecial && !parseCommitTab(path) ? hasCachedFile(path) : false;
-      if (!cachedHit && !isDel && !isSpecial) setOpeningPath(path);
+      const cachedHit = !isDel && !isSpecial ? hasCachedFile(diskPath) : false;
+      if (!cachedHit && !isDel && !isSpecial) setOpeningPath(diskPath);
       let f: OpenFile | null = null;
       let openedFromCache = false;
       if (isDel) {
-        f = { kind: 'deleted', path, rev: nextFileRev() };
+        f = { kind: 'deleted', path: diffTabPath(diskPath), rev: nextFileRev() };
       } else {
         const res = await readFileWithMeta(path, !!opts?.quiet);
         if (res) {
           f = res.file;
           openedFromCache = res.fromCache;
         } else if (diffScope === 'turn' && g) {
-          f = { kind: 'deleted', path, rev: nextFileRev() };
+          f = { kind: 'deleted', path: diffTabPath(diskPath), rev: nextFileRev() };
         }
       }
       if (openSeqRef.current !== seq) return 'cancelled';
       if (!f) {
+        if (staleUncommittedDiff && openTabsRef.current.includes(rawPath)) {
+          const idx = openTabsRef.current.indexOf(rawPath);
+          const rest = commitTabs(openTabsRef.current.filter((t) => t !== rawPath));
+          await reconcileAfterTabClose(rest, new Set([rawPath]), idx >= 0 ? idx : rest.length - 1, null, !!opts?.quiet);
+          return 'failed';
+        }
         if (fileRef.current && !openTabsRef.current.includes(fileRef.current.path)) {
           void loadFallbackTabRef.current(openTabsRef.current.length - 1, null, !!opts?.quiet, new Set([path]));
         }
@@ -1367,36 +1483,49 @@ export function FilePanel({
         }
         nextCompare = { path: cf.path, text: cf.kind === 'text' ? cf.content : '' };
       }
-      const tabPath = f.path;
-      const willDiff = !nextCompare && (f.kind === 'deleted' || (diff && hasChange(tabPath)) || f.kind === 'commit');
+      const conv =
+        staleUncommittedDiff && openTabsRef.current.includes(rawPath)
+          ? convertDiffTabToNormal(openTabsRef.current, rawPath, f.path)
+          : null;
+      const tabPath = conv ? conv.targetPath : f.path;
+      const finalFile = f.path === tabPath ? f : { ...f, path: tabPath };
+      const tabIsDiff = isDiffTab(tabPath) || finalFile.kind === 'commit' || !!nextCompare;
       if (
         !opts?.skipHistory &&
         !navSteppingRef.current &&
         !restoring.current &&
-        f.kind !== 'web' &&
-        f.kind !== 'untitled'
+        finalFile.kind !== 'web' &&
+        finalFile.kind !== 'untitled'
       ) {
         recordNavJump(
           prevPoint,
-          f.kind === 'side' || f.kind === 'review'
+          finalFile.kind === 'side' || finalFile.kind === 'review'
             ? { path: tabPath, line: 1, col: 0, diff: false }
-            : { path: tabPath, line: at?.line ?? 1, col: at?.col ?? 0, diff: willDiff || !!nextCompare, side: at?.side, comparePath: nextCompare?.path },
+            : { path: tabPath, line: at?.line ?? 1, col: at?.col ?? 0, diff: tabIsDiff, side: at?.side, comparePath: nextCompare?.path },
         );
       }
       curPosRef.current =
-        f.kind === 'side' || f.kind === 'review'
+        finalFile.kind === 'side' || finalFile.kind === 'review'
           ? { path: tabPath, line: 1, col: 0, side: undefined }
           : { path: tabPath, line: at?.line ?? 1, col: at?.col ?? 0, side: at?.side };
-      commitFile(f);
-      commitTabs((t) => upsertOpenTab(t, tabPath, path));
+      commitFile(finalFile);
+      if (conv) {
+        commitTabs(conv.tabs);
+      } else {
+        commitTabs((t) => upsertOpenTab(t, tabPath, path));
+      }
       // The live picture / side chat needs the room: hide the tree for this session
       if (isAiTab(tabPath) || isSideTab(tabPath)) setTree(false);
       setSaveState(null);
-      previewFor(tabPath, at);
+      if (isDiffTab(tabPath)) {
+        setPreview(false);
+        setMdSplit(false);
+      } else {
+        previewFor(tabPath, at);
+      }
       setCompare(nextCompare);
       setGoto(at ? { ...at, n: Date.now() } : null);
-      setShowDiff(willDiff);
-      if (openedFromCache && isCacheableDiskFile(f)) void revalidateActiveCached(f, !!opts?.quiet, tabPath);
+      if (openedFromCache && isCacheableDiskFile(finalFile)) void revalidateActiveCached(finalFile, !!opts?.quiet, tabPath);
       if (window.matchMedia('(max-width: 760px)').matches) setTreeOpen(false);
       return 'opened';
     } finally {
@@ -1555,10 +1684,27 @@ export function FilePanel({
       { clientX: r.right - 260, clientY: r.bottom + 4 },
       [...tabs].reverse().map((t) => {
         const isRevSide = isSideTab(t) && !!(sideTabInfo(t)?.review || getReviewMeta(sideTabSession(t)));
+        const isDiffT = isDiffTab(t);
+        const dp = isDiffT ? stripDiffTabPrefix(t) : t;
+        const dirHint = rel(parentOf(dp)) === '.' ? '' : rel(parentOf(dp));
         return {
           label: isSideTab(t) ? sideTabLabel(t) : isReviewTab(t) ? reviewTabLabel(t) : isWebTab(t) ? webTabTitle(t) : commitTabLabel(t) ?? nameOf(t),
-          icon: isSideTab(t) ? (isRevSide ? 'sparkles' : 'sideChat') : isReviewTab(t) ? 'sparkles' : isWebTab(t) ? 'globe' : isCommitTab(t) ? 'diff' : 'file',
-          hint: isSideTab(t) || isReviewTab(t) || isWebTab(t) || isCommitTab(t) || isUntitled(t) || rel(parentOf(t)) === '.' ? undefined : rel(parentOf(t)),
+          icon: isSideTab(t)
+            ? isRevSide
+              ? 'sparkles'
+              : 'sideChat'
+            : isReviewTab(t)
+              ? 'sparkles'
+              : isWebTab(t)
+                ? 'globe'
+                : isCommitTab(t) || isDiffT
+                  ? 'diff'
+                  : 'file',
+          hint: isSideTab(t) || isReviewTab(t) || isWebTab(t) || isCommitTab(t) || isUntitled(t)
+            ? undefined
+            : isDiffT
+              ? (dirHint ? `${tx('diffTabBadge')} · ${dirHint}` : tx('diffTabBadge'))
+              : dirHint || undefined,
           active: t === file?.path,
           run: () => openFile(t),
         };
@@ -1667,10 +1813,15 @@ export function FilePanel({
         load: async (target) => {
           const isSpecial =
             isSideTab(target) || isReviewTab(target) || isWebTab(target) || isUntitled(target) || !!parseCommitTab(target);
-          const g = !isSpecial ? diffGitOf(target) : undefined;
+          const diskTarget = isSpecial ? target : stripDiffTabPrefix(target);
+          const g = !isSpecial ? diffGitOf(diskTarget) : undefined;
           const isDel = !!g && gitMark(g.status)[0] === 'D';
           if (isDel) {
-            return { file: { kind: 'deleted', path: target, rev: nextFileRev() }, fromCache: false, isDeleted: true };
+            return {
+              file: { kind: 'deleted', path: isDiffTab(target) ? target : diffTabPath(diskTarget), rev: nextFileRev() },
+              fromCache: false,
+              isDeleted: true,
+            };
           }
           const res = await readFileWithMeta(target, quiet);
           if (!res) return null;
@@ -1689,11 +1840,15 @@ export function FilePanel({
       }
       curPosRef.current = { path: f.path, line: 1, col: 0, side: undefined };
       commitFile(f);
-      setShowDiff(!!value.isDeleted || f.kind === 'commit');
       setCompare(null);
       setSaveState(null);
       setSaveError('');
-      previewFor(f.path);
+      if (isDiffTab(f.path)) {
+        setPreview(false);
+        setMdSplit(false);
+      } else {
+        previewFor(f.path);
+      }
       if (value.fromCache && isCacheableDiskFile(f)) void revalidateActiveCached(f, quiet, f.path);
     } finally {
       if (openSeqRef.current === seq) {
@@ -1743,12 +1898,20 @@ export function FilePanel({
     }
   }, [tabs.length, file]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  /** Close a tab: if it's the current file, switch to its neighbor; once all are closed, go back to tree only */
+  /** Close a tab: if it's the current file, switch to its neighbor; once all are closed, go back to tree only.
+   *  When a sibling normal/`diff:` tab for the same disk file survives, keep the shared dirty draft without prompting. */
   const closeTab = async (path: string) => {
-    if (fileRef.current?.path === path) {
-      if (!(await confirmDiscard())) return;
+    const closingSet = new Set([path]);
+    const curBefore = fileRef.current;
+    if (curBefore?.path === path) {
+      const curDisk = isWorkspaceFileTab(curBefore) && curBefore.kind !== 'untitled' ? stripDiffTabPrefix(curBefore.path) : null;
+      if (curDisk && hasOtherTabForDiskPath(openTabsRef.current, closingSet, curDisk)) {
+        flushActiveEditor();
+      } else if (!(await confirmDiscard())) {
+        return;
+      }
     } else {
-      if (!(await confirmLoseUntitled([path]))) return;
+      if (!(await confirmLoseUnsavedTabs([path], closingSet))) return;
     }
     const latestTabs = openTabsRef.current;
     const idx = latestTabs.indexOf(path);
@@ -1758,7 +1921,7 @@ export function FilePanel({
       cleanupReviewTab(path);
       cleanupSideTab(path);
     }
-    await reconcileAfterTabClose(rest, new Set([path]), idx >= 0 ? idx : rest.length - 1);
+    await reconcileAfterTabClose(rest, closingSet, idx >= 0 ? idx : rest.length - 1);
   };
 
   /** Keep only the tabs in keep; if the current file gets closed, switch to the right-clicked tab t (like VS Code) */
@@ -1766,12 +1929,11 @@ export function FilePanel({
     const keepSet = new Set(keep);
     const closing = openTabsRef.current.filter((x) => !keepSet.has(x));
     if (!closing.length) return;
-    if (!(await confirmLoseUntitled(closing.filter((x) => x !== fileRef.current?.path)))) return;
     const closingSet = new Set(closing);
-    const curBefore = fileRef.current;
-    if (curBefore && closingSet.has(curBefore.path)) {
-      if (!(await confirmDiscard())) return;
-    }
+    // Flush active editor edits first so one confirmation covers both the active tab and any background tabs,
+    // and drafts are only deleted if the user confirms.
+    flushActiveEditor();
+    if (!(await confirmLoseUnsavedTabs(closing, closingSet))) return;
     const latestTabs = openTabsRef.current;
     const actuallyClosed = latestTabs.filter((x) => closingSet.has(x));
     const rest = commitTabs(latestTabs.filter((x) => !closingSet.has(x)));
@@ -1806,20 +1968,46 @@ export function FilePanel({
   useEffect(() => onFileOpen?.(paneShown), [paneShown]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Remember opened files (per host + working directory; Files sessions per session) and restore the tabs and current file next time the panel opens
-  /** Tab title: untitled tabs are named after their first line, like VS Code */
-  const nameOf = (t: string) => (isUntitled(t) ? untitledLabel(t, t === file?.path && file && hasTextBuffer(file) ? file.draft : untitled.get(t) ?? '') : baseName(t));
-  /** Closing untitled tabs (other than the current one) that have text: ask first, since nothing is on disk */
-  const confirmLoseUntitled = async (list: string[]) => {
-    const lost = list.filter((x) => isUntitled(x) && untitled.get(x));
-    return (
-      !lost.length ||
-      askConfirm({
-        title: tx('discardChangesTo', { v: lost.map(nameOf).join(', ') }),
-        message: tx('unsavedEditsWillBeDiscarded'),
-        okText: tx('discard'),
-        danger: true,
-      })
-    );
+  /** Tab title: untitled tabs are named after their first line, like VS Code; `diff:` tabs display their underlying file name */
+  const nameOf = (t: string) =>
+    isUntitled(t)
+      ? untitledLabel(t, t === file?.path && file && hasTextBuffer(file) ? file.draft : untitled.get(t) ?? '')
+      : baseName(stripDiffTabPrefix(t));
+  /** Closing untitled tabs with text or disk tabs with orphaned unsaved drafts: ask once and drop drafts only after confirmation */
+  const confirmLoseUnsavedTabs = async (list: string[], closingSet: ReadonlySet<string>) => {
+    const cur = fileRef.current;
+    const curDiskNorm = cur && isWorkspaceFileTab(cur) && cur.kind !== 'untitled' ? norm(stripDiffTabPrefix(cur.path)) : null;
+    const lostNames: string[] = [];
+    const seenDiskNorms = new Set<string>();
+    const orphanedDiskNorms: string[] = [];
+    for (const x of list) {
+      if (isUntitled(x)) {
+        const isActive = cur?.path === x && hasTextBuffer(cur);
+        const hasDraft = isActive ? cur.draft !== cur.content : !!untitled.get(x);
+        if (hasDraft) lostNames.push(nameOf(x));
+      } else if (isDiskBackedTabKey(x)) {
+        const dp = stripDiffTabPrefix(x);
+        const dn = norm(dp);
+        if (seenDiskNorms.has(dn)) continue;
+        seenDiskNorms.add(dn);
+        const hasDraft = !!getDirtyDraft(hostId, dn) || (curDiskNorm === dn && isDirtyOpenFile(cur));
+        if (hasDraft && !hasOtherTabForDiskPath(openTabsRef.current, closingSet, dp)) {
+          lostNames.push(nameOf(x));
+          orphanedDiskNorms.push(dn);
+        }
+      }
+    }
+    if (!lostNames.length) return true;
+    const ok = await askConfirm({
+      title: tx('discardChangesTo', { v: lostNames.join(', ') }),
+      message: tx('unsavedEditsWillBeDiscarded'),
+      okText: tx('discard'),
+      danger: true,
+    });
+    if (ok) {
+      for (const dn of orphanedDiskNorms) deleteDirtyDraft(hostId, dn);
+    }
+    return ok;
   };
   /** Like VS Code's double-click on the empty tab bar: a new Untitled-N tab (the lowest number not open) */
   const newUntitled = () => {
@@ -1842,17 +2030,15 @@ export function FilePanel({
     if (!saved?.tabs?.length) return;
     const r = norm(root);
     const inRoot = (p: string) => norm(p).startsWith(r + '/');
-    const keep = [...new Set(saved.tabs.map((t) => (isSideTab(t) || isWebTab(t) || isUntitled(t) ? t : unverbatim(t))))].filter((t) =>
-      isSideTab(t)
-        ? hostSessions.some((s) => s.id === sideTabSession(t) && s.parentId === sessionId && (s.sideChat || !!s.review))
-        : isUntitled(t)
-          ? untitled.has(t)
-          : isAiTab(t)
-            ? aiTabSession(t) === sessionId
-            : isWebTab(t)
-              ? !webTabFile(t) || inRoot(webTabFile(t)!)
-              : inRoot(t) || (isAbsPath(t) && !isCommitTab(t) && !isReviewTab(t) && !isOtherSessionUpload(t, sessionId)),
-    );
+    const keep = [...new Set(saved.tabs.map((t) => (isSideTab(t) || isWebTab(t) || isUntitled(t) ? t : unverbatim(t))))].filter((t) => {
+      if (isSideTab(t)) return hostSessions.some((s) => s.id === sideTabSession(t) && s.parentId === sessionId && (s.sideChat || !!s.review));
+      if (isUntitled(t)) return untitled.has(t);
+      if (isAiTab(t)) return aiTabSession(t) === sessionId;
+      if (isWebTab(t)) return !webTabFile(t) || inRoot(webTabFile(t)!);
+      if (isCommitTab(t) || isReviewTab(t)) return false;
+      const dp = stripDiffTabPrefix(t);
+      return inRoot(dp) || (isAbsPath(dp) && !isOtherSessionUpload(dp, sessionId));
+    });
     const savedCur = saved.current
       ? isSideTab(saved.current) || isWebTab(saved.current) || isUntitled(saved.current)
         ? saved.current
@@ -1885,7 +2071,12 @@ export function FilePanel({
       const resolvedKeep = replaceTabPath(keep, cur, f.path);
       commitTabs(resolvedKeep);
       commitFile(f);
-      previewFor(f.path);
+      if (isDiffTab(f.path)) {
+        setPreview(false);
+        setMdSplit(false);
+      } else {
+        previewFor(f.path);
+      }
       if (res?.fromCache && isCacheableDiskFile(f)) void revalidateActiveCached(res.file, true, f.path);
       // On phones a restored file normally takes the screen; not when the panel was opened for "Changes".
       // On desktop, auto-hide the tree when restoring an AI browser / side chat tab unless explicitly toggled for this session.
@@ -1949,11 +2140,15 @@ export function FilePanel({
           commitTabs((prev) => replaceTabPath(prev, outcome.requestedPath, f.path));
         }
         commitFile(f);
-        setShowDiff(f.kind === 'commit');
         setCompare(null);
         setSaveState(null);
         setSaveError('');
-        previewFor(f.path);
+        if (isDiffTab(f.path)) {
+          setPreview(false);
+          setMdSplit(false);
+        } else {
+          previewFor(f.path);
+        }
         if (outcome.value.fromCache && isCacheableDiskFile(f)) void revalidateActiveCached(f, true, f.path);
       })();
     }
@@ -1963,9 +2158,10 @@ export function FilePanel({
     const target = fileRef.current;
     if (!target) return;
     const targetPath = target.path;
+    const targetDiskPath = stripDiffTabPrefix(targetPath);
     const targetRev = target.rev;
-    dropCachedFile(targetPath);
-    deleteDirtyDraft(hostId, norm(targetPath));
+    dropCachedFile(targetDiskPath);
+    deleteDirtyDraft(hostId, norm(targetDiskPath));
     const f = await readFile(targetPath, false, true);
     if (!f) return;
     const live = fileRef.current;
@@ -1974,7 +2170,7 @@ export function FilePanel({
     commitFile(normalized);
     setSaveState(null);
     setSaveError('');
-    toast(tx('reloadedFromDisk', { v: baseName(normalized.path) }));
+    toast(tx('reloadedFromDisk', { v: baseName(targetDiskPath) }));
   };
 
   /** Saving an untitled tab: ask for a path (relative to the workspace or absolute), write it, then the tab becomes that file */
@@ -2089,17 +2285,18 @@ export function FilePanel({
     if (f?.kind === 'untitled') return saveState === 'saving' ? undefined : saveUntitled({ ...f, draft: draftText });
     if (!f || f.kind !== 'text' || draftText === f.content || saveState === 'saving') return;
     const targetPath = f.path;
+    const targetDiskPath = stripDiffTabPrefix(f.path);
     const targetRev = f.rev;
     setSaveState('saving');
     try {
       const r = await rpc<{ modified: number; size: number }>(hostId, 'fs.write', {
-        path: targetPath,
+        path: targetDiskPath,
         content: draftText,
         expectModified: overwrite ? undefined : f.modified,
         expectSize: overwrite ? undefined : f.size,
       });
-      deleteDirtyDraft(hostId, norm(targetPath));
-      putCachedFile({ ...f, content: draftText, draft: draftText, modified: r.modified, size: r.size });
+      deleteDirtyDraft(hostId, norm(targetDiskPath));
+      putCachedFile({ ...f, path: targetDiskPath, content: draftText, draft: draftText, modified: r.modified, size: r.size });
       const live = fileRef.current;
       const stillActive =
         !!live &&
@@ -2117,7 +2314,7 @@ export function FilePanel({
         setSaveState(null);
       }
       loadGit(true);
-      toast(tx('saved', { v: baseName(targetPath) }));
+      toast(tx('saved', { v: baseName(targetDiskPath) }));
     } catch (e) {
       const msg = trErr(e);
       const conflict = isConflict(e);
@@ -2138,16 +2335,19 @@ export function FilePanel({
     refreshTree();
     const f = fileRef.current;
     if (f && openTabsRef.current.includes(f.path) && !isDirtyOpenFile(f) && !hasUnsyncedEdits() && isReloadableTextDiskTab(f)) {
-      dropCachedFile(f.path);
-      rpc<FsReadResult>(hostId, 'fs.read', { path: f.path })
+      const fDiskPath = stripDiffTabPrefix(f.path);
+      const fIsDiff = isDiffTab(f.path);
+      dropCachedFile(fDiskPath);
+      rpc<FsReadResult>(hostId, 'fs.read', { path: fDiskPath })
         .then((r) => {
           const unchanged =
             r.modified === f.modified &&
             r.size === f.size &&
             (f.kind === 'text' ? !r.binary && r.content === f.content && r.truncated === f.truncated && !!r.notUtf8 === !!f.notUtf8 : r.binary);
           if (unchanged) return;
-          const nextF = openFileFromFsRead(r, nextFileRev());
-          putCachedFile(nextF);
+          const nextDiskF = openFileFromFsRead(r, nextFileRev());
+          putCachedFile(nextDiskF);
+          const nextF = fIsDiff ? { ...nextDiskF, path: diffTabPath(nextDiskF.path) } : nextDiskF;
           const live = fileRef.current;
           if (
             !live ||
@@ -2201,7 +2401,7 @@ export function FilePanel({
       danger: true,
     });
     if (!ok) return;
-    deleteDirtyDraft(hostId, norm(targetPath));
+    deleteDirtyDraft(hostId, norm(stripDiffTabPrefix(targetPath)));
     const nextRev = nextFileRev();
     const live = fileRef.current;
     if (live && live.kind === 'text' && live.path === targetPath && live.rev === targetRev) {
@@ -2244,6 +2444,11 @@ export function FilePanel({
       const sep = sepOf(path);
       const move = (p: string) => (p === path ? to : p.startsWith(path + sep) ? to + p.slice(path.length) : p);
       const moveTab = (t: string) => {
+        if (isDiffTab(t)) {
+          const inner = stripDiffTabPrefix(t);
+          const movedInner = move(inner);
+          return movedInner === inner ? t : diffTabPath(movedInner);
+        }
         const f = isWebTab(t) ? webTabFile(t) : null;
         return f ? (move(f) === f ? t : t.slice(0, t.length - f.length) + move(f)) : isWebTab(t) ? t : move(t);
       };
@@ -2271,7 +2476,7 @@ export function FilePanel({
   const tabDiskPath = (t: string): string | null => {
     if (isSideTab(t) || isReviewTab(t) || isCommitTab(t) || isUntitled(t)) return null;
     if (isWebTab(t)) return webTabFile(t);
-    return t;
+    return stripDiffTabPrefix(t);
   };
   const closeRemovedTabs = async (matchPath: (absPath: string) => boolean) => {
     const curTabs = openTabsRef.current;
@@ -2392,6 +2597,7 @@ export function FilePanel({
       danger: true,
     });
     if (!ok) return;
+    discardingRef.current = true;
     setDiscarding(true);
     try {
       await rpc(hostId, 'git.discard', { cwd, paths: discardPathsOf(files) });
@@ -2404,23 +2610,55 @@ export function FilePanel({
       if (removedNorms.size) {
         await closeRemovedTabs((p) => removedNorms.has(norm(p)));
       }
-      const cur = fileRef.current;
-      if (cur && isWorkspaceFileTab(cur) && cur.kind !== 'untitled') {
-        const curPath = cur.path;
-        const curRev = cur.rev;
-        const curNorm = norm(curPath);
-        if (files.some((f) => norm(f.path) === curNorm && !removedNorms.has(curNorm))) {
-          const next = await readFile(curPath, true, true);
-          const live = fileRef.current;
-          if (!live || live.path !== curPath || live.rev !== curRev || !openTabsRef.current.includes(curPath)) {
-            // Active tab was closed or switched while discarding; do not resurrect it.
-          } else if (next) {
-            const normalized = next.path === curPath ? next : { ...next, path: curPath };
-            commitFile(normalized);
-            setShowDiff(false);
-            setSaveState(null);
-          } else {
-            await closeRemovedTabs((p) => norm(p) === curNorm);
+      const discardedTrackedNorms = new Set(
+        files.filter((f) => !removedNorms.has(norm(f.path))).map((f) => norm(f.path)),
+      );
+      // Convert background `diff:` tabs for discarded tracked files immediately, but keep the active `diff:` tab
+      // in `tabs` until fresh disk content is loaded so concurrent refreshes/closes never see an orphaned active path.
+      if (discardedTrackedNorms.size) {
+        const activeBefore = fileRef.current;
+        const activeBeforePath = activeBefore?.path;
+        commitTabs((prev) => {
+          let nextTabs = prev.slice();
+          for (const t of prev) {
+            if (!isDiffTab(t) || t === activeBeforePath) continue;
+            const dp = stripDiffTabPrefix(t);
+            if (!discardedTrackedNorms.has(norm(dp))) continue;
+            nextTabs = convertDiffTabToNormal(nextTabs, t, dp).tabs;
+          }
+          return nextTabs;
+        });
+        if (activeBefore && isWorkspaceFileTab(activeBefore) && activeBefore.kind !== 'untitled') {
+          const curPath = activeBefore.path;
+          const curDisk = stripDiffTabPrefix(curPath);
+          const curRev = activeBefore.rev;
+          const curNorm = norm(curDisk);
+          if (discardedTrackedNorms.has(curNorm)) {
+            const next = await readFile(curDisk, true, true);
+            const live = fileRef.current;
+            if (!live || live.path !== curPath || live.rev !== curRev || !openTabsRef.current.includes(curPath)) {
+              // Active tab was closed or switched while discarding; convert it only if it remains open in the background.
+              if (isDiffTab(curPath) && openTabsRef.current.includes(curPath)) {
+                commitTabs((prev) => convertDiffTabToNormal(prev, curPath, curDisk).tabs);
+              }
+            } else if (next) {
+              if (isDiffTab(curPath)) {
+                const conv = convertDiffTabToNormal(openTabsRef.current, curPath, next.path);
+                commitTabs(conv.tabs);
+                const normalized = next.path === conv.targetPath ? next : { ...next, path: conv.targetPath };
+                commitFile(normalized);
+                setCompare(null);
+                setSaveState(null);
+                previewFor(conv.targetPath);
+              } else {
+                const normalized = next.path === curPath ? next : { ...next, path: curPath };
+                commitFile(normalized);
+                setCompare(null);
+                setSaveState(null);
+              }
+            } else {
+              await closeRemovedTabs((p) => norm(p) === curNorm);
+            }
           }
         }
       }
@@ -2429,6 +2667,7 @@ export function FilePanel({
     } catch (e) {
       errorToast(e);
     } finally {
+      discardingRef.current = false;
       setDiscarding(false);
     }
   };
@@ -2912,23 +3151,24 @@ export function FilePanel({
   // ---------- Side by side, compare ----------
   const wide = () => !window.matchMedia('(max-width: 900px)').matches;
   const openSecond = async (path: string) => {
-    if (!file) return openFile(path);
-    if (path === file.path) return;
-    const f = await readFileValidated(path);
+    const dp = stripDiffTabPrefix(path);
+    if (!file) return openFile(dp);
+    if (norm(dp) === norm(stripDiffTabPrefix(file.path))) return;
+    const f = await readFileValidated(dp);
     if (!f) return;
     setSecond(f);
     // Three columns is too cramped: collapse the tree first (not saved in settings); the top-right button reopens it
     setTreeOpen(false);
   };
   const compareWith = async (path: string) => {
-    if (!file || path === file.path) return;
+    const dp = stripDiffTabPrefix(path);
+    if (!file || norm(dp) === norm(stripDiffTabPrefix(file.path))) return;
     if (!hasTextBuffer(file)) return toast(tx('currentFileIsNotText'));
-    const f = await readFileValidated(path);
+    const f = await readFileValidated(dp);
     if (!f) return;
-    if (f.kind !== 'text') return toast(tx('isNotATextFile', { v: baseName(path) }));
+    if (f.kind !== 'text') return toast(tx('isNotATextFile', { v: baseName(dp) }));
     flushActiveEditor();
-    setCompare({ path, text: f.content });
-    setShowDiff(false);
+    setCompare({ path: dp, text: f.content });
   };
 
   // ---------- Drag and drop ----------
@@ -3010,7 +3250,7 @@ export function FilePanel({
     const list = view === 'all' && q ? sRows : view === 'changes' ? cRows : view === 'all' ? rows : [];
     if (!list.length) return;
     let i = list.findIndex((r) => r.key === focusKey);
-    if (i < 0) i = Math.max(0, list.findIndex((r) => r.path === file?.path));
+    if (i < 0) i = Math.max(0, list.findIndex((r) => r.path === (curDiskPath ?? file?.path)));
     const r = list[i];
     const flip = (x: TreeRow) => (view === 'all' && !q ? toggle(x.path) : toggleCollapsed(x));
     const page = Math.max(1, Math.floor((treeBox.current?.clientHeight ?? 300) / 28) - 1);
@@ -3042,13 +3282,24 @@ export function FilePanel({
   const rowMenu = (ev: React.MouseEvent, r: TreeRow) => {
     if (r.loading) return;
     const dir = r.isDir ? r.path : parentOf(r.path);
-    const canSide = !r.isDir && isWorkspaceFileTab(file) && file!.path !== r.path && wide();
+    const activeDisk = file && isWorkspaceFileTab(file) && file.kind !== 'untitled' ? stripDiffTabPrefix(file.path) : null;
+    const canSide = !r.isDir && isWorkspaceFileTab(file) && (!activeDisk || norm(activeDisk) !== norm(r.path)) && wide();
     const rowGit = !r.isDir ? gitOf(r.path) : undefined;
+    const rowDiffGit = !r.isDir ? diffGitOf(r.path) : undefined;
+    const rowIsDel = !!rowDiffGit && gitMark(rowDiffGit.status)[0] === 'D';
     const dirGitFiles = r.isDir ? uncommittedInDir(r.path) : [];
     openMenu(ev, [
-      r.isDir
-        ? { label: r.expanded ? tx('collapse') : tx('expand'), icon: 'folder', run: () => toggle(r.path) }
-        : { label: tx('open'), icon: 'file', run: () => openFile(r.path) },
+      ...(r.isDir
+        ? [{ label: r.expanded ? tx('collapse') : tx('expand'), icon: 'folder', run: () => toggle(r.path) }]
+        : view === 'changes'
+          ? [
+              { label: tx('openChangesAction'), icon: 'diff', run: () => openFile(r.path, true) },
+              ...(!rowIsDel ? [{ label: tx('openFileAction'), icon: 'file', run: () => openFile(r.path, false) }] : []),
+            ]
+          : [
+              { label: tx('open'), icon: 'file', run: () => openFile(r.path) },
+              ...(hasChange(r.path) ? [{ label: tx('openChangesAction'), icon: 'diff', run: () => openFile(r.path, true) }] : []),
+            ]),
       ...(r.isDir && !r.loading
         ? [{ label: tx('findInFolder'), icon: 'search', run: () => (pickView('search'), setGrepInclude({ value: `./${rel(r.path)}`, n: Date.now() })) }]
         : []),
@@ -3056,7 +3307,7 @@ export function FilePanel({
       ...(canSide
         ? [
             { label: tx('openToTheSide'), icon: 'columns', run: () => openSecond(r.path) },
-            { label: tx('compareWith', { v: baseName(file!.path) }), icon: 'compare', run: () => compareWith(r.path) },
+            { label: tx('compareWith', { v: nameOf(file!.path) }), icon: 'compare', run: () => compareWith(r.path) },
           ]
         : []),
       ...(standalone ? [] : [{ label: tx('addToChat'), icon: 'chat', run: () => addToChat(r.path, r.isDir) }]),
@@ -3193,6 +3444,7 @@ export function FilePanel({
 
   const fileMenu = (e: React.MouseEvent<HTMLElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
+    const diskP = file ? stripDiffTabPrefix(file.path) : '';
     const items: (MenuItem | '-')[] = file?.kind === 'untitled'
       ? [
           { label: tx('goToSymbol'), icon: 'search', hint: `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl+'}Shift+O`, run: () => openQuick('@') },
@@ -3205,19 +3457,24 @@ export function FilePanel({
         ]
       : file
       ? [
+          ...(isDiffTab(file.path) && file.kind !== 'deleted'
+            ? [{ label: tx('openFileAction'), icon: 'file', run: () => void openFile(diskP, false) }, '-' as const]
+            : !isDiffTab(file.path) && hasChange(diskP) && file.kind !== 'deleted'
+              ? [{ label: tx('openChangesAction'), icon: 'diff', run: () => void openFile(diskP, true) }, '-' as const]
+              : []),
           { label: tx('goToSymbol'), icon: 'search', hint: `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl+'}Shift+O`, run: () => openQuick('@') },
           { label: tx('goToLine'), hint: `${navigator.platform.includes('Mac') ? '⌘' : 'Ctrl+'}G`, run: () => openQuick(':') },
           '-',
-          { label: tx('download'), icon: 'download', disabled: file.kind === 'deleted', run: () => download(file.path) },
-          ...nativeItems(file.path),
-          { label: tx('copyPath'), icon: 'copy', run: () => copy(file.path) },
-          { label: tx('copyRelativePath'), run: () => copy(rel(file.path)) },
+          { label: tx('download'), icon: 'download', disabled: file.kind === 'deleted', run: () => download(diskP) },
+          ...nativeItems(diskP),
+          { label: tx('copyPath'), icon: 'copy', run: () => copy(diskP) },
+          { label: tx('copyRelativePath'), run: () => copy(rel(diskP)) },
           { label: tx('copyFileContents'), icon: 'copy', disabled: !hasTextBuffer(file), run: () => copy(hasTextBuffer(file) ? file.draft : '', tx('fileContentsCopied')) },
           ...(standalone
             ? []
             : [
-                { label: tx('addToChat'), icon: 'chat', run: () => addToChat(file.path, false) },
-                { label: tx('copyPasteInInputTo'), run: () => copyRef(file.path, false) },
+                { label: tx('addToChat'), icon: 'chat', run: () => addToChat(diskP, false) },
+                { label: tx('copyPasteInInputTo'), run: () => copyRef(diskP, false) },
               ]),
           '-',
           { label: wrap ? tx('disableWordWrap') : tx('enableWordWrap'), icon: 'wrap', hint: 'Alt+Z', run: toggleWrap },
@@ -3225,7 +3482,7 @@ export function FilePanel({
             ? { label: tx('discardAndReload'), icon: 'refresh', danger: true, run: async () => (await confirmDiscard()) && reload() }
             : { label: tx('reload'), icon: 'refresh', run: reload },
           '-',
-          { label: tx('rename'), icon: 'edit', run: () => rename(file.path) },
+          { label: tx('rename'), icon: 'edit', disabled: file.kind === 'deleted', run: () => rename(diskP) },
         ]
       : [
           { label: tx('copyDirectoryPath'), icon: 'copy', run: () => copy(root ?? cwd) },
@@ -3547,9 +3804,9 @@ export function FilePanel({
   const fileSessionDiffs = file ? sessionDiffsOf(file.path) : [];
   const diffPending = !!curGit && !curGit.diff && !(curDiffCacheKey in fileDiffs);
   const state = saveState ?? (dirty ? 'dirty' : null);
-  const md = !!file && hasTextBuffer(file) && isMarkdown(file.path);
-  const csv = !!file && hasTextBuffer(file) && isCsv(file.path);
-  const html = !!file && hasTextBuffer(file) && isHtml(file.path);
+  const md = !!file && hasTextBuffer(file) && isMarkdown(curDiskPath ?? file.path);
+  const csv = !!file && hasTextBuffer(file) && isCsv(curDiskPath ?? file.path);
+  const html = !!file && hasTextBuffer(file) && isHtml(curDiskPath ?? file.path);
   const relOpen = (r: string) => (root ? join(root, r.split('/').join(sepOf(root))) : r);
   const layout: 'split' | 'unified' = diffLayout === 'split' && wide() ? 'split' : 'unified';
   const flipLayout = () => {
@@ -3558,7 +3815,7 @@ export function FilePanel({
     lsSet('wp-diff-mode', v);
     setDiffLayout(v);
   };
-  const viewing = compare ? 'compare' : showDiff ? 'diff' : 'file';
+  const viewing = compare ? 'compare' : isDiff || file?.kind === 'commit' ? 'diff' : 'file';
 
   // ---------- Full-file diff (VS Code style): both whole files, falling back to the hunk-only diff ----------
   /** Revisions to fetch for the current view: working tree vs HEAD/merge-base, turn checkpoint pair, or commit vs parent */
@@ -4015,13 +4272,22 @@ export function FilePanel({
           root={root}
           visible={visible && view === 'search'}
           onOpen={(r, line, col, len) => openFile(relOpen(r), false, { line, col, len, colUnit: 'char' })}
-          openFiles={tabs.filter((t) => !isWebTab(t) && !isReviewTab(t) && !isSideTab(t) && !parseCommitTab(t) && rel(t) !== t).map(rel)}
-          dirty={dirty && file && file.kind === 'text' && rel(file.path) !== file.path ? { rel: rel(file.path), draft: file.draft } : null}
+          openFiles={[
+            ...new Set(
+              tabs
+                .filter((t) => isDiskBackedTabKey(t))
+                .map((t) => stripDiffTabPrefix(t))
+                .filter((p) => rel(p) !== p)
+                .map(rel),
+            ),
+          ]}
+          dirty={dirty && file && file.kind === 'text' && curDiskPath && rel(curDiskPath) !== curDiskPath ? { rel: rel(curDiskPath), draft: file.draft } : null}
           getLiveDirty={() => {
             const cur = fileRef.current;
             if (!cur || cur.kind !== 'text') return null;
-            const r = rel(cur.path);
-            if (r === cur.path) return null;
+            const dp = stripDiffTabPrefix(cur.path);
+            const r = rel(dp);
+            if (r === dp) return null;
             const liveDraft = getActiveEditorText(cur);
             return liveDraft !== cur.content ? { path: cur.path, rel: r, rev: cur.rev, draft: liveDraft } : null;
           }}
@@ -4030,7 +4296,7 @@ export function FilePanel({
           onPreview={async (r, line, col, len, after) => {
             const abs = relOpen(r);
             await openFile(abs, false, { line, col, len, colUnit: 'char' });
-            if (norm(fileRef.current?.path ?? '') === norm(abs)) {
+            if (norm(stripDiffTabPrefix(fileRef.current?.path ?? '')) === norm(abs)) {
               flushActiveEditor();
               setCompare({ path: abs, text: after, replace: true });
             }
@@ -4042,11 +4308,12 @@ export function FilePanel({
             const liveDraft = getActiveEditorText(curNow);
             if (liveDraft !== expect.draft) return null;
             if (hasUnsyncedEdits()) flushActiveEditor();
-            const inActiveCode = !showDiffRef.current && !compareRef.current && !!codeRef.current;
-            const nextRev = inActiveCode || (showDiffRef.current && mergeEditableRef.current) ? curNow.rev : nextFileRev();
+            const curInDiff = isDiffTab(curNow.path);
+            const inActiveCode = !curInDiff && !compareRef.current && !!codeRef.current;
+            const nextRev = inActiveCode || (curInDiff && mergeEditableRef.current) ? curNow.rev : nextFileRev();
             if (inActiveCode) codeRef.current!.setValue(next);
             if (curNow.kind === 'untitled') untitled.set(curNow.path, next);
-            else setDirtyDraft(hostId, norm(curNow.path), { draft: next, content: curNow.content, modified: curNow.modified, size: curNow.size });
+            else setDirtyDraft(hostId, norm(stripDiffTabPrefix(curNow.path)), { draft: next, content: curNow.content, modified: curNow.modified, size: curNow.size });
             fileRef.current = { ...curNow, draft: next, rev: nextRev };
             setFile((cur) =>
               cur && hasTextBuffer(cur) && cur.path === expect.path && cur.rev === expect.rev ? { ...cur, draft: next, rev: nextRev } : cur,
@@ -4057,7 +4324,7 @@ export function FilePanel({
             for (const p of paths) dropCachedFile(p);
             refreshTree();
             const f = fileRef.current;
-            if (!f || isDirtyOpenFile(f) || hasUnsyncedEdits() || !paths.some((p) => norm(p) === norm(f.path))) return;
+            if (!f || isDirtyOpenFile(f) || hasUnsyncedEdits() || !paths.some((p) => norm(p) === norm(stripDiffTabPrefix(f.path)))) return;
             readFile(f.path, true, true).then((n) => {
               if (!n) return;
               const live = fileRef.current;
@@ -4209,7 +4476,7 @@ export function FilePanel({
                     rows={sRows}
                     scroller={treeBox}
                     git={git}
-                    selected={file?.path}
+                    selected={isDiff ? undefined : file?.path}
                     focused={focusKey}
                     onToggle={toggleCollapsed}
                     onOpen={(r) => openFile(r.path)}
@@ -4310,7 +4577,7 @@ export function FilePanel({
                     scroller={treeBox}
                     stats
                     git={activeChangesGit}
-                    selected={file?.path}
+                    selected={isDiff ? (curDiskPath ?? undefined) : undefined}
                     focused={focusKey}
                     onToggle={toggleCollapsed}
                     onOpen={(r) => openFile(r.path, true)}
@@ -4344,7 +4611,7 @@ export function FilePanel({
                   scroller={treeBox}
                   git={git}
                   loadingDirs={loadingDirs}
-                  selected={file?.path}
+                  selected={isDiff ? undefined : file?.path}
                   focused={focusKey}
                   onToggle={(r) => toggle(r.path)}
                   onOpen={(r) => openFile(r.path)}
@@ -4702,10 +4969,10 @@ export function FilePanel({
   ) : html && preview && viewing === 'file' ? (
     <BrowserPane hostId={hostId} root={root ?? cwd} tab={`${WEB_PREFIX}file:${file.path}`} reload={file.kind === 'text' ? file.modified : undefined} onNavigate={(t) => openFile(t)} />
   ) : viewing === 'compare' && full ? (
-    mergeView(full, baseName(file.path), {
+    mergeView(full, baseName(curDiskPath ?? file.path), {
       editable: false,
-      refPath: file.path,
-      pathA: file.path,
+      refPath: curDiskPath ?? file.path,
+      pathA: curDiskPath ?? file.path,
       pathB: compare!.path,
       revA: 'working',
       revB: compare!.replace ? 'replace-preview' : 'compare',
@@ -4713,15 +4980,15 @@ export function FilePanel({
     })
   ) : viewing === 'compare' ? (
     <div className="wp-diff">
-      <PaneDiff diff={{ path: rel(file.path), oldText: hasTextBuffer(file) ? file.draft : '', newText: compare!.text }} layout={layout} {...paneDiffActions(file.path)} />
+      <PaneDiff diff={{ path: rel(curDiskPath ?? file.path), oldText: hasTextBuffer(file) ? file.draft : '', newText: compare!.text }} layout={layout} {...paneDiffActions(curDiskPath ?? file.path)} />
     </div>
   ) : viewing === 'diff' ? (
     full ? (
-      mergeView(full, baseName(file.path), {
+      mergeView(full, baseName(curDiskPath ?? file.path), {
         editable: !isTurnSnapshot && isEditableTextContent(file),
-        refPath: file.path,
-        pathA: !isTurnSnapshot && diffBaseRev === 'HEAD' && curGit?.oldPath ? relOpen(curGit.oldPath) : file.path,
-        pathB: file.path,
+        refPath: curDiskPath ?? file.path,
+        pathA: !isTurnSnapshot && diffBaseRev === 'HEAD' && curGit?.oldPath ? relOpen(curGit.oldPath) : (curDiskPath ?? file.path),
+        pathB: curDiskPath ?? file.path,
         revA: diffBaseRev,
         revB: isTurnSnapshot ? diffEndRev : 'working',
       })
@@ -4729,7 +4996,7 @@ export function FilePanel({
       loadingChanges
     ) : fileDiff ? (
       <div className="wp-diff">
-        <PaneDiff diff={{ ...fileDiff, path: rel(file.path) }} layout={layout} {...paneDiffActions(file.path)} />
+        <PaneDiff diff={{ ...fileDiff, path: rel(curDiskPath ?? file.path) }} layout={layout} {...paneDiffActions(curDiskPath ?? file.path)} />
       </div>
     ) : diffPending ? (
       <div className="wp-empty">
@@ -4741,7 +5008,7 @@ export function FilePanel({
       <div className="wp-diff">
         <div className="wp-limit">{tx('notAGitRepoBelow', { length: fileSessionDiffs.length })}</div>
         {fileSessionDiffs.map((d, i) => (
-          <PaneDiff key={i} diff={{ ...d, path: rel(file.path) }} layout={layout} {...paneDiffActions(file.path)} />
+          <PaneDiff key={i} diff={{ ...d, path: rel(curDiskPath ?? file.path) }} layout={layout} {...paneDiffActions(curDiskPath ?? file.path)} />
         ))}
       </div>
     ) : (
@@ -4818,6 +5085,7 @@ export function FilePanel({
           className="icon-btn"
           title={tx('compareWith', { v: baseName(file.path) })}
           onClick={() => {
+            if (!hasTextBuffer(file)) return toast(tx('currentFileIsNotText'));
             if (!hasTextBuffer(second)) return;
             flushActiveEditor();
             setCompare({ path: second.path, text: second.kind === 'text' ? second.content : second.draft });
@@ -4921,6 +5189,16 @@ export function FilePanel({
           nameOf={nameOf}
           rel={rel}
           gitOf={gitOf}
+          diffGitOf={diffGitOf}
+          hasChange={hasChange}
+          hasDirtyDraft={(p) => !!getDirtyDraft(hostId, norm(stripDiffTabPrefix(p)))}
+          diffScopeLabel={
+            diffScope === 'turn' && activeTurnCkpt
+              ? tx('diffScopeTurnN', { n: activeTurnCkpt.turn })
+              : diffScope === 'branch' && effBranchBase
+                ? tx('diffScopeBranchVs', { base: effBranchBase })
+                : tx('diffScopeUncommitted')
+          }
           wide={wide}
           openSecond={openSecond}
           compareWith={compareWith}
@@ -4983,8 +5261,8 @@ export function FilePanel({
         <div className="wp-head">
           {navBtns}
           {compare ? (
-            <div className="wp-compare-title truncate" title={`${file.path}\n${compare.path}`}>
-              <span className="pd-tag del">{baseName(file.path)}</span>
+            <div className="wp-compare-title truncate" title={`${curDiskPath ?? file.path}\n${compare.path}`}>
+              <span className="pd-tag del">{baseName(curDiskPath ?? file.path)}</span>
               <Icon name="forward" size={12} />
               <span className="pd-tag add">{compare.replace ? tx('afterReplace') : rel(compare.path)}</span>
             </div>
@@ -4992,7 +5270,7 @@ export function FilePanel({
             file.kind === 'untitled' ? (
               <span className="wp-untitled-title truncate">{nameOf(file.path)}</span>
             ) : (
-              <Breadcrumbs hostId={hostId} root={root ?? cwd} path={file.path} hidden={hidden} git={git} onOpen={openFile} dirty={dirty} visible={visible} />
+              <Breadcrumbs hostId={hostId} root={root ?? cwd} path={curDiskPath ?? file.path} hidden={hidden} git={git} onOpen={openFile} dirty={dirty} visible={visible} />
             )
           )}
           <div className="wp-actions">
@@ -5022,20 +5300,30 @@ export function FilePanel({
                 {tx('endCompare')}
               </button>
             )}
-            {hasChange(file.path) && file.kind !== 'deleted' && !compare && (
-              <div className="seg wp-seg">
-                <button className={!showDiff ? 'active' : ''} onClick={() => { flushActiveEditor(); setShowDiff(false); }}>
-                  {tx('file')}
-                </button>
-                <button className={showDiff ? 'active' : ''} onClick={() => { flushActiveEditor(); setShowDiff(true); }} title={tx('changesSinceTheLastCommit')}>
-                  {tx('changes')}
-                </button>
-              </div>
-            )}
             {viewing !== 'file' && mergeBtns}
             {viewing !== 'file' && wide() && !singleFile && (
               <button className="icon-btn" title={layout === 'split' ? tx('switchToStacked') : tx('switchToSideBySide')} onClick={flipLayout}>
                 <Icon name={layout === 'split' ? 'rows' : 'columns'} size={14} />
+              </button>
+            )}
+            {isDiff && file.kind !== 'deleted' && !compare && curDiskPath && (
+              <button
+                className="icon-btn"
+                title={tx('openFileAction')}
+                aria-label={tx('openFileAction')}
+                onClick={() => void openFile(curDiskPath, false)}
+              >
+                <Icon name="file" size={14} />
+              </button>
+            )}
+            {!isDiff && hasChange(file.path) && file.kind !== 'deleted' && !compare && curDiskPath && (
+              <button
+                className="icon-btn"
+                title={tx('openChangesAction')}
+                aria-label={tx('openChangesAction')}
+                onClick={() => void openFile(curDiskPath, true)}
+              >
+                <Icon name="diff" size={14} />
               </button>
             )}
             {(csv || html) && viewing === 'file' && (
@@ -5067,7 +5355,7 @@ export function FilePanel({
                 </button>
               </div>
             )}
-            {viewing === 'file' && hasTextBuffer(file) && (!preview || md) && (
+            {(viewing === 'file' || viewing === 'diff') && hasTextBuffer(file) && (!preview || md || viewing === 'diff') && (
               <button className="icon-btn" title={tx('outlineGoToAFunction', { v: navigator.platform.includes('Mac') ? '⌘' : 'Ctrl+' })} onClick={() => openQuick('@')}>
                 <Icon name="outline" size={14} />
               </button>
@@ -5147,17 +5435,23 @@ export function FilePanel({
           hostId={hostId}
           root={root}
           initial={quick}
-          recent={[...tabs].reverse().filter((t) => !isWebTab(t) && !isReviewTab(t) && !isSideTab(t) && !isCommitTab(t) && !isUntitled(t)).map(rel)}
-          current={file && hasTextBuffer(file) ? { name: baseName(file.path), text: file.draft, lines: file.draft.split('\n').length } : null}
+          recent={[
+            ...new Set(
+              [...tabs]
+                .reverse()
+                .filter((t) => isDiskBackedTabKey(t))
+                .map((t) => rel(stripDiffTabPrefix(t))),
+            ),
+          ]}
+          current={file && hasTextBuffer(file) ? { name: baseName(curDiskPath ?? file.path), text: file.draft, lines: file.draft.split('\n').length } : null}
           onOpen={(r) => openFile(relOpen(r))}
           onGoto={(line) => {
             flushActiveEditor();
-            setShowDiff(false);
-            setCompare(null);
+            if (compare) setCompare(null);
             // Jumping via the outline in the Markdown preview: only scroll the preview, don't switch back to source
-            if (md && preview) return setMdGoto({ line, n: Date.now() });
-            if (md && mdSplit) setMdGoto({ line, n: Date.now() });
-            setPreview(false);
+            if (viewing === 'file' && md && preview) return setMdGoto({ line, n: Date.now() });
+            if (viewing === 'file' && md && mdSplit) setMdGoto({ line, n: Date.now() });
+            if (viewing === 'file') setPreview(false);
             setGoto({ line, n: Date.now() });
           }}
           onClose={() => setQuick(null)}
@@ -5253,8 +5547,9 @@ export function FilePanel({
           coords={navPicker.coords}
           onPick={(loc) => {
             const orig = navPicker.origin;
+            const origNavPath = navPicker.originNavPath;
             cancelPendingNav();
-            jumpToNavTarget(orig, loc.absPath, loc.line, loc.col, loc.len);
+            jumpToNavTarget(orig, origNavPath, loc.absPath, loc.line, loc.col, loc.len);
           }}
           onClose={cancelPendingNav}
         />
@@ -5268,8 +5563,9 @@ export function FilePanel({
           containerWidth={mainRef.current?.clientWidth ?? 640}
           onJump={(hit) => {
             const orig = navPeek.origin;
+            const origNavPath = navPeek.originNavPath;
             cancelPendingNav();
-            jumpToNavTarget(orig, hit.absPath, hit.line, hit.col, hit.len);
+            jumpToNavTarget(orig, origNavPath, hit.absPath, hit.line, hit.col, hit.len);
           }}
           onOpenInSearch={(sym) => {
             cancelPendingNav();

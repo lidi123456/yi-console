@@ -515,5 +515,9 @@
   "cmGoToLine": "Go to line",
   "cmGo": "go",
   "cmCurrentMatch": "current match",
-  "cmOnLine": "on line"
+  "cmOnLine": "on line",
+  "diffTabBadge": "Diff",
+  "diffTabTitle": "{{path}}\nDiff ({{scope}})",
+  "openFileAction": "Open file",
+  "openChangesAction": "Open changes"
 }

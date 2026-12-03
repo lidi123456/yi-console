@@ -128,7 +128,8 @@
   visibility: hidden;
 }
 .wp-ftab:hover .wp-ftab-x,
-.wp-ftab.active .wp-ftab-x {
+.wp-ftab.active .wp-ftab-x,
+.wp-ftab-x.dirty {
   visibility: visible;
 }
 .wp-ftab-x:hover {
@@ -291,7 +292,8 @@
   color: var(--ok);
 }
 .wp-row.g-del .wp-name,
-.wp-row.g-del .wp-git {
+.wp-row.g-del .wp-git,
+.wp-ftab.g-del > .truncate {
   color: var(--err);
 }
 .wp-row.g-del .wp-name {
@@ -1789,6 +1791,14 @@ button.wp-commit-title .chev {
   flex: none;
   font: 10.5px var(--mono);
   color: var(--text-3);
+}
+.wp-ftab.wp-ftab-diff .wp-ftab-diff-tag {
+  flex: none;
+  font: 10px/1.2 var(--mono);
+  color: var(--text-3);
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: var(--bg-3);
 }
 .wp-commit-title {
   flex: 1;

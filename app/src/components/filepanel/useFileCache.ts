@@ -1,8 +1,8 @@
 import { useCallback, useRef } from 'react';
-import { isCacheableDiskFile, type OpenDiskFile, type OpenFile } from '../../fileTabPredicates';
-import { FILE_CACHE_MAX_BYTES, FILE_CACHE_MAX_ENTRIES, norm, unverbatim } from './utils';
+import { isCacheableDiskFile, stripDiffTabPrefix, type OpenDiskFile, type OpenFile } from '../../fileTabPredicates';
+import { FILE_CACHE_MAX_BYTES, FILE_CACHE_MAX_ENTRIES, norm } from './utils';
 
-const cacheKey = (p: string) => unverbatim(p);
+const cacheKey = (p: string) => stripDiffTabPrefix(p);
 
 /** Bounded in-memory LRU cache of clean disk files and monotonic `rev` counter for `FilePanel`. */
 export function useFileCache() {
@@ -26,7 +26,7 @@ export function useFileCache() {
     (p: string) => {
       const exact = cacheKey(p);
       deleteCacheKey(exact);
-      const targetNorm = norm(p);
+      const targetNorm = norm(exact);
       for (const k of [...fileCacheRef.current.keys()]) {
         if (norm(k) === targetNorm) deleteCacheKey(k);
       }

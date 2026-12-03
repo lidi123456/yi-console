@@ -1,7 +1,9 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  convertDiffTabToNormal,
   decidePostCloseAction,
+  hasOtherTabForDiskPath,
   pickNextFallbackTab,
   renameOpenTabInPlace,
   replaceTabPath,
@@ -9,7 +11,14 @@ import {
   stripVerbatimPath,
   upsertOpenTab,
 } from '../src/fileTabState.ts';
-import { openFileFromFsRead } from '../src/fileTabPredicates.ts';
+import {
+  diffTabPath,
+  isCommitTabKey,
+  isDiffTab,
+  isDiskBackedTabKey,
+  openFileFromFsRead,
+  stripDiffTabPrefix,
+} from '../src/fileTabPredicates.ts';
 
 function deferred() {
   let resolve;
@@ -372,5 +381,56 @@ describe('resolveFallbackTab async race scenarios', () => {
 
     const outcome = await run;
     assert.deepEqual(outcome, { status: 'loaded', requestedPath: 'A', value: 'loaded:A' });
+  });
+});
+
+describe('independent diff tabs and shared draft helpers', () => {
+  test('diffTabPath, isDiffTab, stripDiffTabPrefix, and isDiskBackedTabKey classify tab keys cleanly', () => {
+    assert.equal(isDiffTab('diff:/repo/src/a.ts'), true);
+    assert.equal(isDiffTab('/repo/src/a.ts'), false);
+    assert.equal(isDiffTab('diff:'), false);
+    assert.equal(diffTabPath('/repo/src/a.ts'), 'diff:/repo/src/a.ts');
+    assert.equal(diffTabPath('diff:/repo/src/a.ts'), 'diff:/repo/src/a.ts');
+    assert.equal(diffTabPath('\\\\?\\D:\\repo\\a.ts'), 'diff:D:\\repo\\a.ts');
+    assert.equal(stripDiffTabPrefix('diff:\\\\?\\D:\\repo\\a.ts'), 'D:\\repo\\a.ts');
+    assert.equal(stripDiffTabPrefix('/repo/src/a.ts'), '/repo/src/a.ts');
+
+    assert.equal(isCommitTabKey('git:abc1234:src/a.ts'), true);
+    assert.equal(isCommitTabKey('git:abc1234..def5678:src/a.ts'), true);
+    assert.equal(isCommitTabKey('diff:/repo/src/a.ts'), false);
+
+    assert.equal(isDiskBackedTabKey('/repo/src/a.ts'), true);
+    assert.equal(isDiskBackedTabKey('diff:/repo/src/a.ts'), true);
+    assert.equal(isDiskBackedTabKey('git:abc1234:src/a.ts'), false);
+    assert.equal(isDiskBackedTabKey('side:s1'), false);
+    assert.equal(isDiskBackedTabKey('review:r1'), false);
+    assert.equal(isDiskBackedTabKey('web:https://example.com'), false);
+    assert.equal(isDiskBackedTabKey('aiweb:s1'), false);
+    assert.equal(isDiskBackedTabKey('untitled:Untitled-1'), false);
+  });
+
+  test('hasOtherTabForDiskPath detects surviving sibling normal/diff tabs across Windows casing', () => {
+    const tabs = ['D:\\Repo\\a.ts', 'diff:d:/repo/a.ts', '/repo/b.ts'];
+    assert.equal(hasOtherTabForDiskPath(tabs, new Set(['diff:d:/repo/a.ts']), 'D:\\Repo\\a.ts'), true);
+    assert.equal(hasOtherTabForDiskPath(tabs, new Set(['D:\\Repo\\a.ts']), 'd:/repo/a.ts'), true);
+    assert.equal(
+      hasOtherTabForDiskPath(tabs, new Set(['D:\\Repo\\a.ts', 'diff:d:/repo/a.ts']), 'D:\\Repo\\a.ts'),
+      false,
+    );
+    assert.equal(hasOtherTabForDiskPath(tabs, new Set(['/repo/b.ts']), '/repo/b.ts'), false);
+  });
+
+  test('convertDiffTabToNormal replaces in place or deduplicates into existing normal tab', () => {
+    // Only diff tab open -> converts in place to normal tab
+    assert.deepEqual(
+      convertDiffTabToNormal(['/repo/x.ts', 'diff:/repo/a.ts', '/repo/y.ts'], 'diff:/repo/a.ts'),
+      { tabs: ['/repo/x.ts', '/repo/a.ts', '/repo/y.ts'], targetPath: '/repo/a.ts' },
+    );
+
+    // Both normal and diff tabs open -> drops diff tab and focuses existing normal tab (preserving Windows spelling)
+    assert.deepEqual(
+      convertDiffTabToNormal(['D:\\Repo\\A.ts', '/repo/x.ts', 'diff:d:/repo/a.ts'], 'diff:d:/repo/a.ts'),
+      { tabs: ['D:\\Repo\\A.ts', '/repo/x.ts'], targetPath: 'D:\\Repo\\A.ts' },
+    );
   });
 });

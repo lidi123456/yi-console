@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { OpenFile } from '../../fileTabPredicates';
+import { resolveCodeNavJump } from '../../codeNavTarget';
+import { isDiffTab, type OpenFile } from '../../fileTabPredicates';
 import { getT } from '../../i18n';
 import { outline } from '../../outline';
 import {
@@ -30,8 +31,9 @@ export function useCodeNav({
   rel,
   fileRef,
   secondRef,
-  showDiffRef,
   compareRef,
+  hasChangeRef,
+  isDeletedRef,
   openFileInternalRef,
   isPathAvailableRef,
 }: {
@@ -41,8 +43,9 @@ export function useCodeNav({
   rel: (p: string) => string;
   fileRef: React.MutableRefObject<OpenFile | null>;
   secondRef: React.MutableRefObject<OpenFile | null>;
-  showDiffRef: React.MutableRefObject<boolean>;
   compareRef: React.MutableRefObject<{ path: string; text: string; replace?: boolean } | null>;
+  hasChangeRef: React.MutableRefObject<(path: string) => boolean>;
+  isDeletedRef: React.MutableRefObject<(path: string) => boolean>;
   openFileInternalRef: React.MutableRefObject<
     (
       path0: string,
@@ -60,13 +63,20 @@ export function useCodeNav({
   const navStepChainRef = useRef<Promise<void>>(Promise.resolve());
   const navReqIdRef = useRef(0);
   const noticeTimerRef = useRef<number | null>(null);
-  const [navPicker, setNavPicker] = useState<{ symbol: string; locations: NavLocation[]; coords: NavCoords; origin: NavPoint } | null>(null);
+  const [navPicker, setNavPicker] = useState<{
+    symbol: string;
+    locations: NavLocation[];
+    coords: NavCoords;
+    origin: NavPoint;
+    originNavPath: string;
+  } | null>(null);
   const [navPeek, setNavPeek] = useState<{
     symbol: string;
     loading: boolean;
     result: NavReferencesResult | null;
     coords: NavCoords;
     origin: NavPoint;
+    originNavPath: string;
   } | null>(null);
   const [navNotice, setNavNotice] = useState<string | null>(null);
 
@@ -195,22 +205,40 @@ export function useCodeNav({
   stepHistoryRef.current = stepHistory;
 
   const jumpToNavTarget = useCallback(
-    (origin: NavPoint, targetAbsPath: string, line: number, col: number, len = 0) => {
+    (origin: NavPoint, originNavPath: string, targetAbsPath: string, line: number, col: number, len = 0) => {
       navStepChainRef.current = navStepChainRef.current.then(async () => {
         cancelPendingNav();
         navSteppingRef.current = true;
+        const resolved = resolveCodeNavJump({
+          origin,
+          originNavPath,
+          targetAbsPath,
+          line,
+          col,
+          len,
+          targetHasChange: hasChangeRef.current(targetAbsPath),
+          targetIsDeleted: isDeletedRef.current(targetAbsPath),
+        });
         let res: 'opened' | 'cancelled' | 'failed' = 'failed';
         try {
-          res = await openFileInternalRef.current(targetAbsPath, false, { line, col, len }, { skipHistory: true });
+          res = await openFileInternalRef.current(
+            resolved.openPath,
+            resolved.diff,
+            resolved.at,
+            { skipHistory: true, comparePath: resolved.comparePath },
+          );
         } finally {
           navSteppingRef.current = false;
         }
         if (res === 'opened') {
-          recordNavJump(origin, { path: targetAbsPath, line, col, diff: false, side: 'b' });
+          const openedFile = fileRef.current;
+          const openedPath = openedFile?.path ?? resolved.openPath;
+          const openedDiff = isDiffTab(openedPath) || openedFile?.kind === 'commit' || !!resolved.comparePath;
+          recordNavJump(origin, { ...resolved.destPoint, path: openedPath, diff: openedDiff });
         }
       });
     },
-    [cancelPendingNav, recordNavJump, openFileInternalRef],
+    [cancelPendingNav, recordNavJump, openFileInternalRef, fileRef, hasChangeRef, isDeletedRef],
   );
 
   const handleCodeNav = useCallback(
@@ -234,11 +262,16 @@ export function useCodeNav({
       const isOriginStillActive = () => {
         if (navReqIdRef.current !== reqId) return false;
         if (source === 'second') {
-          return norm(secondRef.current?.path ?? '') === norm(originPath) && !showDiffRef.current && !compareRef.current;
+          return (
+            norm(secondRef.current?.path ?? '') === norm(originPath) &&
+            !isDiffTab(fileRef.current?.path) &&
+            fileRef.current?.kind !== 'commit' &&
+            !compareRef.current
+          );
         }
         const curF = fileRef.current;
         if (!curF || norm(curF.path) !== norm(originPath)) return false;
-        const curIsDiff = showDiffRef.current || curF.kind === 'commit' || !!compareRef.current;
+        const curIsDiff = isDiffTab(curF.path) || curF.kind === 'commit' || !!compareRef.current;
         if (curIsDiff !== expectedDiff) return false;
         if (comparePath != null && norm(compareRef.current?.path ?? '') !== norm(comparePath)) return false;
         return true;
@@ -263,7 +296,7 @@ export function useCodeNav({
 
       const runReferences = async (symbol: string) => {
         if (!isOriginStillActive()) return;
-        setNavPeek({ symbol, loading: true, result: null, coords: trigger.coords, origin });
+        setNavPeek({ symbol, loading: true, result: null, coords: trigger.coords, origin, originNavPath: navPath });
         try {
           let res: NavReferencesResult;
           try {
@@ -319,7 +352,7 @@ export function useCodeNav({
             showNavNotice(tx('navNoReferences', { v: symbol }));
             return;
           }
-          setNavPeek({ symbol, loading: false, result: res, coords: trigger.coords, origin });
+          setNavPeek({ symbol, loading: false, result: res, coords: trigger.coords, origin, originNavPath: navPath });
         } catch (e) {
           if (!isOriginStillActive()) return;
           setNavPeek(null);
@@ -401,11 +434,11 @@ export function useCodeNav({
           }
           if (res.locations.length === 1) {
             const loc = res.locations[0];
-            jumpToNavTarget(origin, loc.absPath, loc.line, loc.col, loc.len);
+            jumpToNavTarget(origin, navPath, loc.absPath, loc.line, loc.col, loc.len);
             return;
           }
           if (res.locations.length > 1) {
-            setNavPicker({ symbol: trigger.token.text, locations: res.locations, coords: trigger.coords, origin });
+            setNavPicker({ symbol: trigger.token.text, locations: res.locations, coords: trigger.coords, origin, originNavPath: navPath });
             return;
           }
         }
@@ -427,17 +460,17 @@ export function useCodeNav({
           first.source === 'local' ||
           (first.score >= 900 && (!secondLoc || first.score - secondLoc.score >= 120));
         if (highConfidenceSingle) {
-          jumpToNavTarget(origin, first.absPath, first.line, first.col, first.len);
+          jumpToNavTarget(origin, navPath, first.absPath, first.line, first.col, first.len);
           return;
         }
 
-        setNavPicker({ symbol: trigger.token.text, locations: res.locations, coords: trigger.coords, origin });
+        setNavPicker({ symbol: trigger.token.text, locations: res.locations, coords: trigger.coords, origin, originNavPath: navPath });
       } catch (e) {
         if (!isOriginStillActive()) return;
         errorToast(e);
       }
     },
-    [hostId, root, cwd, rel, fileRef, secondRef, showDiffRef, compareRef, cancelPendingNav, jumpToNavTarget, showNavNotice],
+    [hostId, root, cwd, rel, fileRef, secondRef, compareRef, cancelPendingNav, jumpToNavTarget, showNavNotice],
   );
 
   return {

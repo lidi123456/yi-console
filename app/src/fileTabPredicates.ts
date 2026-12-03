@@ -1,8 +1,52 @@
 /**
  * Discriminated `OpenFile` union and structural predicates over FilePanel tab state
- * so virtual tabs (`web`, `commit`, `review`, `side`, `untitled`, `deleted`) and disk
- * file variants (`text`, `binary`, `image`, `pdf`) are handled consistently.
+ * so virtual tabs (`web`, `commit`, `review`, `side`, `untitled`, `deleted`),
+ * independent diff tabs (`diff:<absPath>`), and disk file variants (`text`, `binary`,
+ * `image`, `pdf`) are handled consistently.
  */
+
+export const DIFF_PREFIX = 'diff:';
+
+const COMMIT_TAB_RE = /^git:[0-9a-f]{4,64}(?:\.\.[0-9a-f]{4,64})?:/;
+const stripVerbatim = (p: string): string => (/^\\\\\?\\[a-z]:/i.test(p) ? p.slice(4) : p);
+
+/** Whether a tab key represents a working-tree / branch / turn diff tab (`diff:<absPath>`). */
+export function isDiffTab(t: string | null | undefined): boolean {
+  return !!t && t.startsWith(DIFF_PREFIX) && t.length > DIFF_PREFIX.length;
+}
+
+/** Build the diff tab key (`diff:<absPath>`) for an absolute workspace disk path. */
+export function diffTabPath(absPath: string): string {
+  const clean = stripVerbatim(absPath);
+  if (clean.startsWith(DIFF_PREFIX)) return `${DIFF_PREFIX}${stripVerbatim(clean.slice(DIFF_PREFIX.length))}`;
+  return `${DIFF_PREFIX}${clean}`;
+}
+
+/** Unwrap a `diff:` tab key to its underlying disk path; strips Windows `\\?\` verbatim prefixes too. */
+export function stripDiffTabPrefix(t: string): string {
+  return isDiffTab(t) ? stripVerbatim(t.slice(DIFF_PREFIX.length)) : stripVerbatim(t);
+}
+
+/** Whether a tab key represents a commit or commit-range diff tab (`git:<hash>:<rel>`). */
+export function isCommitTabKey(t: string | null | undefined): boolean {
+  return !!t && COMMIT_TAB_RE.test(t);
+}
+
+/** Whether a tab key is backed by a workspace disk file (either normal `<absPath>` or `diff:<absPath>`). */
+export function isDiskBackedTabKey(t: string | null | undefined): boolean {
+  if (!t) return false;
+  if (
+    t.startsWith('side:') ||
+    t.startsWith('review:') ||
+    t.startsWith('web:') ||
+    t.startsWith('aiweb:') ||
+    t.startsWith('untitled:') ||
+    COMMIT_TAB_RE.test(t)
+  ) {
+    return false;
+  }
+  return !t.startsWith(DIFF_PREFIX) || t.length > DIFF_PREFIX.length;
+}
 
 export interface CommitFileMeta {
   hash: string;

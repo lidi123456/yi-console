@@ -20,8 +20,9 @@ export interface PanelNavHistoryState {
 
 export const PANEL_NAV_HISTORY_LIMIT = 50;
 
-/** Normalize paths for case-insensitive Windows drives and slash separators. */
+/** Normalize paths for case-insensitive Windows drives and slash separators (preserving `diff:` tab prefixes). */
 export const normNavPath = (p: string): string => {
+  if (p.startsWith('diff:')) return `diff:${normNavPath(p.slice(5))}`;
   const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
   return /^[a-z]:/i.test(s) ? s.toLowerCase() : s;
 };

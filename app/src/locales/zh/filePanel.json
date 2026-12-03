@@ -511,5 +511,9 @@
   "cmGoToLine": "跳转到行",
   "cmGo": "跳转",
   "cmCurrentMatch": "当前匹配",
-  "cmOnLine": "行"
+  "cmOnLine": "行",
+  "diffTabBadge": "Diff",
+  "diffTabTitle": "{{path}}\n差异对比（{{scope}}）",
+  "openFileAction": "打开文件",
+  "openChangesAction": "查看改动"
 }

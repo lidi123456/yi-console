@@ -190,10 +190,12 @@ export function isGitIgnored(git: GitInfo | null | undefined, absPath: string): 
 }
 
 /** Older yi-agentd on Windows returned child paths with a \\?\ prefix (and they got stored in tab records); strip it everywhere */
-export const unverbatim = (p: string) => (/^\\\\\?\\[a-z]:/i.test(p) ? p.slice(4) : p);
+const stripWinVerbatim = (p: string) => (/^\\\\\?\\[a-z]:/i.test(p) ? p.slice(4) : p);
+export const unverbatim = (p: string) => (p.startsWith('diff:') ? `diff:${stripWinVerbatim(p.slice(5))}` : stripWinVerbatim(p));
 
-/** For comparing paths: use / everywhere; Windows drive paths are case-insensitive */
-export const norm = (p: string) => {
+/** For comparing paths: use / everywhere; Windows drive paths are case-insensitive (preserving `diff:` prefixes) */
+export const norm = (p: string): string => {
+  if (p.startsWith('diff:')) return `diff:${norm(p.slice(5))}`;
   const s = p.replace(/\\/g, '/').replace(/\/+$/, '');
   return /^[a-z]:/i.test(s) ? s.toLowerCase() : s;
 };

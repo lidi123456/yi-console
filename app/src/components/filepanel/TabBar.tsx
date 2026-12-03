@@ -1,6 +1,6 @@
 import type { ReactNode, RefObject } from 'react';
 import { DRAG_REF } from '../../dropFiles';
-import type { OpenFile } from '../../fileTabPredicates';
+import { isDiffTab, isWorkspaceFileTab, stripDiffTabPrefix, type OpenFile } from '../../fileTabPredicates';
 import { getT } from '../../i18n';
 import { writeClipboard } from '../../clipboard';
 import { toast } from '../../store';
@@ -14,7 +14,7 @@ import { openMenu, type MenuItem } from '../Overlay';
 import { getReviewMeta, isReviewTab } from '../ReviewTab';
 import { isSideTab, sideTabSession } from '../SideChatTab';
 import { AiTabIcon } from './Breadcrumbs';
-import { baseName, isGitIgnored, isUntitled, type GitFile, type GitInfo } from './utils';
+import { baseName, isGitIgnored, isUntitled, norm, type GitFile, type GitInfo } from './utils';
 
 const tx = getT('filePanel');
 
@@ -47,6 +47,10 @@ export function TabBar({
   nameOf,
   rel,
   gitOf,
+  diffGitOf,
+  hasChange,
+  hasDirtyDraft,
+  diffScopeLabel,
   wide,
   openSecond,
   compareWith,
@@ -67,7 +71,7 @@ export function TabBar({
   untitled: Map<string, string>;
   measureTabs: () => void;
   newUntitled: () => void;
-  openFile: (path: string) => void;
+  openFile: (path: string, diff?: boolean) => void;
   closeTab: (path: string) => void;
   closeItems: (t: string) => (MenuItem | '-')[];
   tabsMenu: (e: React.MouseEvent<HTMLElement>) => void;
@@ -80,6 +84,10 @@ export function TabBar({
   nameOf: (t: string) => string;
   rel: (p: string) => string;
   gitOf: (p: string) => GitFile | undefined;
+  diffGitOf: (p: string) => GitFile | undefined;
+  hasChange: (p: string) => boolean;
+  hasDirtyDraft: (diskPath: string) => boolean;
+  diffScopeLabel: string;
   wide: () => boolean;
   openSecond: (path: string) => void;
   compareWith: (path: string) => void;
@@ -253,9 +261,60 @@ export function TabBar({
                 </button>
               </div>
             );
+          if (isDiffTab(t)) {
+            const diskPath = stripDiffTabPrefix(t);
+            const g = diffGitOf(diskPath) ?? gitOf(diskPath);
+            const mark = g ? gitMark(g.status) : null;
+            const isDel = mark?.[0] === 'D';
+            const tabDirty = cur ? dirty : hasDirtyDraft(diskPath);
+            return (
+              <div
+                key={t}
+                role="tab"
+                aria-selected={cur}
+                className={`wp-ftab wp-ftab-diff ${cur ? 'active' : ''} ${mark ? mark[1] : ''}`}
+                title={tx('diffTabTitle', { path: diskPath, scope: diffScopeLabel })}
+                draggable
+                onDragStart={(e) => {
+                  e.dataTransfer.setData(DRAG_REF, `@${rel(diskPath)} `);
+                  e.dataTransfer.setData('text/plain', diskPath);
+                }}
+                onClick={() => openFile(t)}
+                onAuxClick={(e) => e.button === 1 && closeTab(t)}
+                onContextMenu={(e) =>
+                  openMenu(e, [
+                    ...(!isDel
+                      ? [{ label: tx('openFileAction'), icon: 'file', run: () => openFile(diskPath, false) }, '-' as const]
+                      : []),
+                    { label: tx('close'), icon: 'x', run: () => closeTab(t) },
+                    ...closeItems(t),
+                    '-',
+                    ...(!isDel ? [{ label: tx('download'), icon: 'download', run: () => download(diskPath) }] : []),
+                    { label: tx('copyPasteInInputTo'), icon: 'copy', run: () => copyRef(diskPath, false) },
+                    { label: tx('copyRelativePath'), run: () => copy(rel(diskPath)) },
+                  ])
+                }
+              >
+                <Icon name="diff" size={13} />
+                <span className="truncate">{baseName(diskPath)}</span>
+                <span className="wp-ftab-diff-tag">{tx('diffTabBadge')}</span>
+                <button
+                  className={`wp-ftab-x ${tabDirty ? 'dirty' : ''}`}
+                  title={tx('close')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(t);
+                  }}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              </div>
+            );
+          }
           const g = gitOf(t);
           const mark = g ? gitMark(g.status) : null;
           const ignored = !mark && isGitIgnored(git, t);
+          const tabDirty = cur ? dirty : hasDirtyDraft(t);
           return (
             <div
               key={t}
@@ -272,10 +331,13 @@ export function TabBar({
               onAuxClick={(e) => e.button === 1 && closeTab(t)}
               onContextMenu={(e) =>
                 openMenu(e, [
-                  ...(!cur && wide()
+                  ...(hasChange(t)
+                    ? [{ label: tx('openChangesAction'), icon: 'diff', run: () => openFile(t, true) }, '-' as const]
+                    : []),
+                  ...(isWorkspaceFileTab(file) && (file.kind === 'untitled' || norm(stripDiffTabPrefix(file.path)) !== norm(t)) && wide()
                     ? [
                         { label: tx('openToTheSide'), icon: 'columns', run: () => openSecond(t) },
-                        { label: tx('compareWith', { v: baseName(file.path) }), icon: 'compare', run: () => compareWith(t) },
+                        { label: tx('compareWith', { v: nameOf(file.path) }), icon: 'compare', run: () => compareWith(t) },
                         '-' as const,
                       ]
                     : []),
@@ -291,7 +353,7 @@ export function TabBar({
               <FileIcon name={baseName(t)} size={13} />
               <span className="truncate">{baseName(t)}</span>
               <button
-                className={`wp-ftab-x ${cur && dirty ? 'dirty' : ''}`}
+                className={`wp-ftab-x ${tabDirty ? 'dirty' : ''}`}
                 title={tx('close')}
                 onClick={(e) => {
                   e.stopPropagation();

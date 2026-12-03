@@ -1,14 +1,56 @@
 /**
  * Pure tab-list and post-close active-file reconciliation helpers for `FilePanel`.
  * Keeps `tabs` and the active `file` synchronized across async file loads,
- * rapid tab closes, "close others/left/right", and daemon path expansion.
+ * rapid tab closes, "close others/left/right", shared normal/diff disk tabs, and daemon path expansion.
  */
+
+import { isDiffTab, isDiskBackedTabKey, stripDiffTabPrefix } from './fileTabPredicates.ts';
+import { normNavPath } from './panelNavHistory.ts';
 
 export const MAX_OPEN_TABS = 30;
 
 /** Strip Windows `\\?\` verbatim prefix from drive paths. */
 export function stripVerbatimPath(p: string): string {
   return /^\\\\\?\\[a-z]:/i.test(p) ? p.slice(4) : p;
+}
+
+/**
+ * Whether `tabs` contains another disk-backed tab (normal or `diff:`) outside `excluded`
+ * that points to the same underlying `diskPath` (used to share unsaved drafts without spurious discard prompts).
+ */
+export function hasOtherTabForDiskPath(
+  tabs: readonly string[],
+  excluded: ReadonlySet<string>,
+  diskPath: string,
+): boolean {
+  const targetNorm = normNavPath(stripDiffTabPrefix(diskPath));
+  if (!targetNorm) return false;
+  for (const t of tabs) {
+    if (excluded.has(t) || !isDiskBackedTabKey(t)) continue;
+    if (normNavPath(stripDiffTabPrefix(t)) === targetNorm) return true;
+  }
+  return false;
+}
+
+/**
+ * Convert stale `diff:<path>` tabs (whose git changes were committed or discarded) into their
+ * underlying normal file tab `<path>`, deduplicating against any already-open normal tab for the same path.
+ */
+export function convertDiffTabToNormal(tabs: readonly string[], diffTabKey: string, normalPath?: string): {
+  tabs: string[];
+  targetPath: string;
+} {
+  const disk = stripDiffTabPrefix(normalPath ?? diffTabKey);
+  const diskNorm = normNavPath(disk);
+  const existingNormal = tabs.find((t) => !isDiffTab(t) && isDiskBackedTabKey(t) && normNavPath(t) === diskNorm);
+  const targetPath = existingNormal ?? disk;
+  if (!tabs.includes(diffTabKey)) {
+    return { tabs: tabs.slice(), targetPath };
+  }
+  const next = existingNormal
+    ? tabs.filter((t) => t !== diffTabKey)
+    : [...new Set(tabs.map((t) => (t === diffTabKey ? targetPath : t)))];
+  return { tabs: next, targetPath };
 }
 
 /**

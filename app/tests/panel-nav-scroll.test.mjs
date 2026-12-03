@@ -89,11 +89,18 @@ describe('panelNavHistory', () => {
     assert.deepEqual(branched.entries.map((e) => e.path), ['side:sc-1', '/repo/a.ts', '/repo/b.ts']);
     assert.equal(branched.index, 2);
 
-    // Windows path deduplication
+    // Windows path deduplication (both normal and diff: tabs)
     const win1 = { path: 'D:\\Repo\\Src\\A.ts', line: 5, col: 0, diff: false };
     const win2 = { path: 'd:/repo/src/a.ts', line: 5, col: 0, diff: false };
     const dedup = recordNavJumpState({ entries: [win1], index: 0 }, win1, win2);
     assert.equal(dedup.entries.length, 1);
+
+    const diffWin1 = { path: 'diff:D:\\Repo\\Src\\A.ts', line: 5, col: 0, diff: true, side: 'b' };
+    const diffWin2 = { path: 'diff:d:/repo/src/a.ts', line: 5, col: 0, diff: true, side: 'b' };
+    assert.equal(recordNavJumpState({ entries: [diffWin1], index: 0 }, diffWin1, diffWin2).entries.length, 1);
+    // Normal tab and diff tab for the same file remain distinct history entries
+    const normalToDiff = recordNavJumpState({ entries: [win1], index: 0 }, win1, diffWin1);
+    assert.equal(normalToDiff.entries.length, 2);
 
     // 50-entry cap
     let capped = { entries: [], index: -1 };
