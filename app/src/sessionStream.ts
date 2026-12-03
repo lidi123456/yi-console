@@ -24,6 +24,8 @@ export interface SessionStreamState {
   liveThinking: Map<string, string>;
   loaded: boolean;
   loading: boolean;
+  /** Whether this client currently holds an active `session.subscribe` on the host for this session */
+  subscribed: boolean;
   /** Opening only fetched the most recent part; older events are still on yi-agentd */
   hasMore: boolean;
   loadingOlder: boolean;
@@ -52,6 +54,7 @@ export function createSessionStream(): SessionStreamState {
     liveThinking: new Map(),
     loaded: false,
     loading: false,
+    subscribed: false,
     hasMore: false,
     loadingOlder: false,
     version: 0,
@@ -109,6 +112,171 @@ export function drainTermBacklog(d: SessionStreamState): Uint8Array[] {
   d.termBacklog = [];
   d.termBacklogBytes = 0;
   return out;
+}
+
+/**
+ * Trim an inactive session's buffered event array down to the latest `maxEvents` entries
+ * while keeping `maxSeq`, `contiguousSeq`, `clearSeq`, and `userMessages` intact.
+ */
+export function trimStreamToTail(d: SessionStreamState, maxEvents: number): boolean {
+  const keep = Math.max(1, Math.floor(maxEvents));
+  if (d.events.length <= keep) return false;
+  const dropCount = d.events.length - keep;
+  for (let i = 0; i < dropCount; i++) {
+    const seq = d.events[i].seq;
+    if (seq > 0) d.seqs.delete(seq);
+  }
+  d.events = d.events.slice(dropCount);
+  d.hasMore = true;
+  return true;
+}
+
+/**
+ * Release transient buffers on an inactive session stream (live streaming text/thinking,
+ * buffered terminal bytes, and excess historical events) while keeping watermarks intact.
+ */
+export function releaseInactiveStreamBuffers(
+  d: SessionStreamState,
+  maxEvents: number,
+): { wasSubscribed: boolean; changed: boolean } {
+  const wasSubscribed = d.subscribed;
+  d.subscribed = false;
+  const hadLive = d.live.size > 0 || d.liveThinking.size > 0;
+  d.live.clear();
+  d.liveThinking.clear();
+  const hadTerm = d.termBacklog.length > 0;
+  drainTermBacklog(d);
+  const trimmed = trimStreamToTail(d, maxEvents);
+  return { wasSubscribed, changed: wasSubscribed || hadLive || hadTerm || trimmed };
+}
+
+export interface UnsubscribeQueue {
+  beginSubscribe(hostId: string, sid: string): number;
+  finishSubscribe(hostId: string, sid: string, op: number): void;
+  requestUnsubscribe(hostId: string, sid: string, connected: boolean, now?: number): { send: boolean; op: number };
+  requestOrphanUnsubscribe(hostId: string, sid: string, connected: boolean, now?: number): { send: boolean; op: number };
+  completeUnsubscribe(hostId: string, sid: string, op: number, ok: boolean, isActiveNow: boolean): void;
+  pendingForHost(hostId: string): string[];
+  clearSession(hostId: string, sid: string): void;
+  clearHost(hostId: string): void;
+}
+
+/**
+ * Tracks pending remote `session.unsubscribe` requests across host disconnects, RPC failures,
+ * LRU evictions, and rate-limited orphan event cleanups without overlapping subscribe/unsubscribe ops.
+ */
+export function createUnsubscribeQueue(cooldownMs = 5_000): UnsubscribeQueue {
+  const pending = new Map<string, Set<string>>();
+  const lastSent = new Map<string, number>();
+  const latestOp = new Map<string, number>();
+  const inFlightUnsub = new Map<string, number>();
+  let nextOp = 0;
+
+  const sk = (hostId: string, sid: string) => `${hostId}::${sid}`;
+
+  const markPending = (hostId: string, sid: string) => {
+    let set = pending.get(hostId);
+    if (!set) pending.set(hostId, (set = new Set()));
+    set.add(sid);
+  };
+
+  const unmarkPending = (hostId: string, sid: string) => {
+    const set = pending.get(hostId);
+    if (!set) return;
+    set.delete(sid);
+    if (set.size === 0) pending.delete(hostId);
+  };
+
+  const requestUnsubscribe = (
+    hostId: string,
+    sid: string,
+    connected: boolean,
+    now = Date.now(),
+  ): { send: boolean; op: number } => {
+    const key = sk(hostId, sid);
+    markPending(hostId, sid);
+    if (!connected) return { send: false, op: 0 };
+    const curOp = latestOp.get(key);
+    if (curOp !== undefined && inFlightUnsub.get(key) === curOp) {
+      return { send: false, op: 0 };
+    }
+    const op = ++nextOp;
+    latestOp.set(key, op);
+    inFlightUnsub.set(key, op);
+    lastSent.set(key, now);
+    if (lastSent.size > 64) {
+      for (const [entryKey, ts] of lastSent) {
+        if (now - ts > cooldownMs * 2) lastSent.delete(entryKey);
+      }
+    }
+    return { send: true, op };
+  };
+
+  return {
+    beginSubscribe(hostId, sid) {
+      const key = sk(hostId, sid);
+      const op = ++nextOp;
+      latestOp.set(key, op);
+      unmarkPending(hostId, sid);
+      lastSent.delete(key);
+      return op;
+    },
+    finishSubscribe(hostId, sid, op) {
+      const key = sk(hostId, sid);
+      if (latestOp.get(key) === op) latestOp.delete(key);
+    },
+    requestUnsubscribe,
+    requestOrphanUnsubscribe(hostId, sid, connected, now = Date.now()) {
+      const key = sk(hostId, sid);
+      if (connected && now - (lastSent.get(key) ?? 0) < cooldownMs) {
+        return { send: false, op: 0 };
+      }
+      return requestUnsubscribe(hostId, sid, connected, now);
+    },
+    completeUnsubscribe(hostId, sid, op, ok, isActiveNow) {
+      const key = sk(hostId, sid);
+      if (inFlightUnsub.get(key) === op) inFlightUnsub.delete(key);
+      if (latestOp.get(key) !== op) return;
+      latestOp.delete(key);
+      if (ok || isActiveNow) {
+        unmarkPending(hostId, sid);
+      }
+    },
+    pendingForHost(hostId) {
+      return [...(pending.get(hostId) ?? [])];
+    },
+    clearSession(hostId, sid) {
+      const key = sk(hostId, sid);
+      unmarkPending(hostId, sid);
+      lastSent.delete(key);
+      latestOp.delete(key);
+      inFlightUnsub.delete(key);
+    },
+    clearHost(hostId) {
+      pending.delete(hostId);
+      const prefix = `${hostId}::`;
+      for (const key of [...lastSent.keys()]) if (key.startsWith(prefix)) lastSent.delete(key);
+      for (const key of [...latestOp.keys()]) if (key.startsWith(prefix)) latestOp.delete(key);
+      for (const key of [...inFlightUnsub.keys()]) if (key.startsWith(prefix)) inFlightUnsub.delete(key);
+    },
+  };
+}
+
+/**
+ * Given LRU-ordered session keys (oldest first), return inactive keys exceeding `maxInactive`.
+ */
+export function pickEvictableSessions(
+  keys: Iterable<string>,
+  isActive: (key: string) => boolean,
+  maxInactive: number,
+): string[] {
+  const inactive: string[] = [];
+  for (const key of keys) {
+    if (!isActive(key)) inactive.push(key);
+  }
+  const keep = Math.max(0, Math.floor(maxInactive));
+  if (inactive.length <= keep) return [];
+  return inactive.slice(0, inactive.length - keep);
 }
 
 export function applyEventsToStream(

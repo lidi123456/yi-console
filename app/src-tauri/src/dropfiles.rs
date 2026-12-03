@@ -59,70 +59,82 @@ fn origin_of(url: &Url) -> String {
 
 pub fn setup(app: &AppHandle, w: &WebviewWindow) {
     let app = app.clone();
-    let _ = w.with_webview(move |pw| unsafe {
-        let Ok(core) = pw.controller().CoreWebView2() else {
-            return;
-        };
-        let mut token: i64 = 0;
-        let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
-            let Some(args) = args else {
-                return Ok(());
+    let _ = w.with_webview(move |pw| {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            let Ok(core) = pw.controller().CoreWebView2() else {
+                return;
             };
-            let json = {
-                let mut raw = PWSTR::null();
-                if args.WebMessageAsJson(&mut raw).is_err() {
-                    return Ok(());
-                }
-                take_pwstr(raw)
-            };
-            let Some(id) = parse_drop_req(&json) else {
-                return Ok(());
-            };
-            let src = {
-                let mut raw = PWSTR::null();
-                if args.Source(&mut raw).is_err() {
-                    return Ok(());
-                }
-                take_pwstr(raw)
-            };
-            let expected_origin = app
-                .get_webview("main")
-                .and_then(|v| v.url().ok())
-                .map(|u| origin_of(&u));
-            let source_origin = Url::parse(&src).ok().map(|u| origin_of(&u));
-            if expected_origin.is_none() || source_origin != expected_origin {
-                return Ok(());
-            }
+            let mut token: i64 = 0;
+            let handler = WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let Some(args) = args else {
+                        return;
+                    };
+                    let json = {
+                        let mut raw = PWSTR::null();
+                        if args.WebMessageAsJson(&mut raw).is_err() {
+                            return;
+                        }
+                        take_pwstr(raw)
+                    };
+                    let Some(id) = parse_drop_req(&json) else {
+                        return;
+                    };
+                    let src = {
+                        let mut raw = PWSTR::null();
+                        if args.Source(&mut raw).is_err() {
+                            return;
+                        }
+                        take_pwstr(raw)
+                    };
+                    let expected_origin = app
+                        .get_webview("main")
+                        .and_then(|v| v.url().ok())
+                        .map(|u| origin_of(&u));
+                    let source_origin = Url::parse(&src).ok().map(|u| origin_of(&u));
+                    if expected_origin.is_none() || source_origin != expected_origin {
+                        return;
+                    }
 
-            let mut entries = Vec::new();
-            if let Ok(args2) = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>() {
-                if let Ok(col) = args2.AdditionalObjects() {
-                    let mut count = 0u32;
-                    if col.Count(&mut count).is_ok() {
-                        entries.reserve(count as usize);
-                        for i in 0..count {
-                            let entry = (|| -> Option<DroppedEntry> {
-                                let item = col.GetValueAtIndex(i).ok()?;
-                                let file = item.cast::<ICoreWebView2File>().ok()?;
-                                let mut raw = PWSTR::null();
-                                file.Path(&mut raw).ok()?;
-                                let path = strip_verbatim(&take_pwstr(raw));
-                                let meta = std::fs::metadata(&path).ok()?;
-                                Some(DroppedEntry {
-                                    is_dir: meta.is_dir(),
-                                    path,
-                                })
-                            })();
-                            entries.push(entry);
+                    let mut entries = Vec::new();
+                    if let Ok(args2) = args.cast::<ICoreWebView2WebMessageReceivedEventArgs2>() {
+                        if let Ok(col) = args2.AdditionalObjects() {
+                            let mut count = 0u32;
+                            if col.Count(&mut count).is_ok() {
+                                entries.reserve(count as usize);
+                                for i in 0..count {
+                                    let entry = (|| -> Option<DroppedEntry> {
+                                        let item = col.GetValueAtIndex(i).ok()?;
+                                        let file = item.cast::<ICoreWebView2File>().ok()?;
+                                        let mut raw = PWSTR::null();
+                                        file.Path(&mut raw).ok()?;
+                                        let path = strip_verbatim(&take_pwstr(raw));
+                                        let meta = std::fs::metadata(&path).ok()?;
+                                        Some(DroppedEntry {
+                                            is_dir: meta.is_dir(),
+                                            path,
+                                        })
+                                    })();
+                                    entries.push(entry);
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            let _ = app.emit_to("main", "drop-paths", DropPathsEvent { id, entries });
-            Ok(())
-        }));
-        let _ = core.add_WebMessageReceived(&handler, &mut token);
+                    let _ = app.emit_to("main", "drop-paths", DropPathsEvent { id, entries });
+                }))
+                .is_err()
+                {
+                    crate::diagnostics::log_event("dropfiles.panic", "WebMessageReceived callback panicked");
+                }
+                Ok(())
+            }));
+            let _ = core.add_WebMessageReceived(&handler, &mut token);
+        }))
+        .is_err()
+        {
+            crate::diagnostics::log_event("dropfiles.panic", "setup with_webview closure panicked");
+        }
     });
 }
 

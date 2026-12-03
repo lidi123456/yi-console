@@ -449,7 +449,7 @@ function RegularSideChatPane({
 
   useEffect(() => {
     if (connected && hasInfo) loadSession(hostId, sideSessionId).catch(errorToast);
-  }, [hostId, sideSessionId, connected, hasInfo, data.loaded]);
+  }, [hostId, sideSessionId, connected, hasInfo, data.loaded, data.subscribed]);
 
   useEffect(() => (hasInfo && visible ? registerVisibleChildSession(hostId, sideSessionId) : undefined), [hostId, sideSessionId, hasInfo, visible]);
 

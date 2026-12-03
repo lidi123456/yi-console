@@ -1,5 +1,6 @@
 import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../i18n';
+import { createPromiseByteLru } from '../lruByteCache';
 import { resolveImageDimensions } from '../previewSupport';
 import { Marked, type Token, type Tokens, type TokensList } from 'marked';
 import DOMPurify from 'dompurify';
@@ -463,7 +464,18 @@ export function MdPreview({
   const box = useRef<HTMLDivElement>(null);
   const src = useDeferredValue(text);
   const model = useMemo(() => renderMdPreview(src), [src]);
-  const imgs = useRef(new Map<string, Promise<string>>());
+  const imgs = useRef(
+    createPromiseByteLru<string>({
+      maxEntries: 24,
+      maxBytes: 24 * 1024 * 1024,
+      sizeOf: (url) => url.length * 2,
+    }),
+  );
+  const prevDocRef = useRef(`${hostId}\n${path}`);
+  if (prevDocRef.current !== `${hostId}\n${path}`) {
+    prevDocRef.current = `${hostId}\n${path}`;
+    imgs.current.clear();
+  }
   const anchors = useRef<Anchor[]>([]);
   const muted = useRef(false);
   const copiedUntil = useRef<Map<string, number>>(new Map());
@@ -490,9 +502,11 @@ export function MdPreview({
   }, [model, lang, katexTick]);
 
   useLayoutEffect(() => {
+    const cache = imgs.current;
     return () => {
       for (const timer of timers.current.values()) clearTimeout(timer);
       timers.current.clear();
+      cache.clear();
     };
   }, []);
 
@@ -527,11 +541,9 @@ export function MdPreview({
       const abs = resolvePath(dir, rel);
       const mime = IMG_MIME[rel.slice(rel.lastIndexOf('.') + 1).toLowerCase()];
       if (!mime) continue;
-      let p = imgs.current.get(abs);
-      if (!p) {
-        p = rpc<{ base64: string }>(hostId, 'fs.read', { path: abs, image: true }).then((r) => `data:${mime};base64,${r.base64}`);
-        imgs.current.set(abs, p);
-      }
+      const p = imgs.current.getOrLoad(abs, () =>
+        rpc<{ base64: string }>(hostId, 'fs.read', { path: abs, image: true }).then((r) => `data:${mime};base64,${r.base64}`),
+      );
       p.then(
         (url) => {
           img.src = url;

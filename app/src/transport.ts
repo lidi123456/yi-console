@@ -31,7 +31,13 @@ let tauriReady: Promise<void> | null = null;
 
 async function initTauri() {
   const { listen } = await import('@tauri-apps/api/event');
-  await listen('hub-event', (e) => dispatch(e.payload));
+  await Promise.all([
+    listen('hub-event', (e) => dispatch(e.payload)),
+    listen<unknown[]>('hub-events', (e) => {
+      if (!Array.isArray(e.payload)) return;
+      for (const ev of e.payload) dispatch(ev);
+    }),
+  ]);
 }
 
 // ---------- Web ----------

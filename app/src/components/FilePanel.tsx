@@ -477,10 +477,14 @@ export function FilePanel({
   const activeReviewBusy = activeReviewInfo?.status === 'running' || activeReviewInfo?.status === 'starting';
 
   useEffect(() => {
-    if (connected && activeReviewId && !activeReviewData.loaded) {
+    if (
+      connected &&
+      activeReviewId &&
+      (!activeReviewData.loaded || !activeReviewData.subscribed || activeReviewData.maxSeq > activeReviewData.contiguousSeq)
+    ) {
       loadSession(hostId, activeReviewId).catch(() => {});
     }
-  }, [connected, hostId, activeReviewId, activeReviewData.loaded]);
+  }, [connected, hostId, activeReviewId, activeReviewData.loaded, activeReviewData.subscribed]);
 
   useEffect(() => {
     if (!activeReviewId) setReviewOnlyFilter(false);

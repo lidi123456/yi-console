@@ -3,6 +3,7 @@
 // - Public URLs: always show a placeholder first; the current device only loads them on click (opening a chat never requests third parties automatically)
 // Images that were opened / confirmed are remembered for this run and shown directly when they reappear (streaming redraws, switching away and back).
 import { getT, trErr } from './i18n';
+import { markdownImageCache } from './imageCache';
 import { rpc } from './transport';
 import { askConfirm } from './components/Overlay';
 import { resolvePath } from './components/FilePreview';
@@ -21,8 +22,6 @@ export interface ImgCtx {
   sessionId?: string;
 }
 
-/** Host files: hostId + path -> data URL */
-const fileCache = new Map<string, Promise<string>>();
 /** Public URLs the user clicked to load */
 const webAllowed = new Set<string>();
 
@@ -34,15 +33,11 @@ export function filePath(src: string, cwd?: string) {
 
 function loadFile(hostId: string, path: string) {
   const key = `${hostId}\n${path}`;
-  let p = fileCache.get(key);
-  if (!p) {
-    p = rpc<{ mimeType?: string; base64: string }>(hostId, 'fs.read', { path, image: true, strict: true }).then(
+  return markdownImageCache.getOrLoad(key, () =>
+    rpc<{ mimeType?: string; base64: string }>(hostId, 'fs.read', { path, image: true, strict: true }).then(
       (r) => `data:${r.mimeType || 'image/png'};base64,${r.base64}`,
-    );
-    p.catch(() => fileCache.delete(key));
-    fileCache.set(key, p);
-  }
-  return p;
+    ),
+  );
 }
 
 function errText(e: unknown) {
@@ -118,7 +113,7 @@ function fillFile(el: HTMLElement, ctx: ImgCtx, path: string, alt: string) {
       .then((src) => el.isConnected && showImg(el, src, alt))
       .catch((e) => el.isConnected && showError(el, t('imageUnavailable', { path, v: errText(e) })));
   };
-  if (ctx.local || fileCache.has(key)) return load();
+  if (ctx.local || markdownImageCache.get(key) !== undefined) return load();
   const name = basename(path) || path;
   showPlaceholder(el, alt || name, t('clickToLoad'), async () => {
     showLoading(el);

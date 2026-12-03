@@ -37,6 +37,27 @@ fn wt_err_detail(detail: ErrorDetail, msg: impl Into<String>) -> HubCallError {
 }
 
 const PREFIX: &str = "webtab-";
+const MAX_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn catch_com<F: FnOnce() -> windows::core::Result<()>>(ctx: &'static str, f: F) -> windows::core::Result<()> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(res) => res,
+        Err(_) => {
+            crate::diagnostics::log_event("webtab.panic", ctx);
+            Ok(())
+        }
+    }
+}
+
+fn catch_ui<F: FnOnce()>(ctx: &'static str, f: F) {
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+        crate::diagnostics::log_event("webtab.panic", ctx);
+    }
+}
 
 /// Maps active child webview labels to their container profile id so cleanup and deletion know which views belong to a container.
 static PROFILES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -339,25 +360,36 @@ impl NavTracker {
             ok: None,
         }
     }
+
+    fn on_process_failed(&mut self, msg: String) -> NavAction {
+        let seq = self.pending.take().map(|p| p.nav_seq);
+        self.active_nav_id = None;
+        NavAction::Emit {
+            kind: "error",
+            url: None,
+            title: Some(msg),
+            nav_seq: seq,
+            nav_done: true,
+            ok: Some(false),
+        }
+    }
 }
 
 fn nav_begin_explicit(label: &str, nav_seq: u64, target_url: &str) {
-    NAV_TRACKERS
-        .lock()
-        .unwrap()
+    lock_or_recover(&NAV_TRACKERS)
         .entry(label.to_string())
         .or_default()
         .begin_explicit(nav_seq, target_url.to_string());
 }
 
 fn nav_abort_explicit(label: &str, nav_seq: u64) {
-    if let Some(t) = NAV_TRACKERS.lock().unwrap().get_mut(label) {
+    if let Some(t) = lock_or_recover(&NAV_TRACKERS).get_mut(label) {
         t.abort_explicit(nav_seq);
     }
 }
 
 fn nav_clear_explicit(label: &str) {
-    if let Some(t) = NAV_TRACKERS.lock().unwrap().get_mut(label) {
+    if let Some(t) = lock_or_recover(&NAV_TRACKERS).get_mut(label) {
         t.clear_explicit();
     }
 }
@@ -383,11 +415,14 @@ unsafe fn reconcile_downloads_for_label(app: &AppHandle, label: &str, force_canc
     };
 
     let targets: Vec<(String, ActiveDownload)> = ACTIVE_DOWNLOADS.with(|map| {
-        map.borrow()
-            .iter()
-            .filter(|(_, item)| item.label == label)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        map.try_borrow()
+            .map(|g| {
+                g.iter()
+                    .filter(|(_, item)| item.label == label)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     });
     for (dl_id, entry) in targets {
         if force_cancel {
@@ -397,7 +432,9 @@ unsafe fn reconcile_downloads_for_label(app: &AppHandle, label: &str, force_canc
         let state_err = entry.op.State(&mut state).is_err();
         if force_cancel || state_err || state != COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
             ACTIVE_DOWNLOADS.with(|map| {
-                map.borrow_mut().remove(&dl_id);
+                if let Ok(mut g) = map.try_borrow_mut() {
+                    g.remove(&dl_id);
+                }
             });
             let ok = !force_cancel && !state_err && state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
             let mut reason = Default::default();
@@ -901,17 +938,18 @@ pub async fn webtab_open(
                 format!("Failed to open web page: {e}"),
             )
         })?;
-    ISOLATED_LABELS.lock().unwrap().insert(label.clone());
+    lock_or_recover(&ISOLATED_LABELS).insert(label.clone());
     if let Some(pid) = clean_pid {
-        PROFILES.lock().unwrap().insert(label.clone(), pid);
+        lock_or_recover(&PROFILES).insert(label.clone(), pid);
     }
-    NAV_TRACKERS.lock().unwrap().entry(label.clone()).or_default();
+    lock_or_recover(&NAV_TRACKERS).entry(label.clone()).or_default();
     let app_z = app.clone();
     let label_z = label.clone();
     let (reg_tx, reg_rx) = tokio::sync::oneshot::channel::<WtResult<()>>();
     let reg_slot = std::sync::Arc::new(Mutex::new(Some(reg_tx)));
     let reg_done = reg_slot.clone();
-    let hook_res = webview.with_webview(move |pw| unsafe {
+    let hook_res = webview.with_webview(move |pw| {
+        catch_ui("webtab_open.with_webview", move || unsafe {
         use webview2_com::Microsoft::Web::WebView2::Win32::{
             ICoreWebView2_4, COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED, COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED,
             COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS,
@@ -919,7 +957,8 @@ pub async fn webtab_open(
         use webview2_com::{
             take_pwstr, BytesReceivedChangedEventHandler, ContentLoadingEventHandler,
             DocumentTitleChangedEventHandler, DownloadStartingEventHandler, NavigationCompletedEventHandler,
-            NavigationStartingEventHandler, SourceChangedEventHandler, StateChangedEventHandler,
+            NavigationStartingEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
+            StateChangedEventHandler,
         };
         use windows::core::{Interface, PWSTR};
 
@@ -930,37 +969,71 @@ pub async fn webtab_open(
                     let _ = settings.SetAreDevToolsEnabled(true);
                 }
 
+                let app_pf = app_z.clone();
+                let label_pf = label_z.clone();
+                let mut pf_token = 0i64;
+                let _ = core.add_ProcessFailed(
+                    &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                        catch_com("webtab.ProcessFailed", || {
+                            let Some(info) = args.as_ref().map(crate::diagnostics::describe_process_failed) else {
+                                crate::diagnostics::log_event(
+                                    "webview2.processFailed",
+                                    &format!("label={label_pf} args=none"),
+                                );
+                                return Ok(());
+                            };
+                            crate::diagnostics::log_event(
+                                "webview2.processFailed",
+                                &format!("label={} {} fatal={}", label_pf, info.desc, info.is_main_page_fatal),
+                            );
+                            if info.is_main_page_fatal {
+                                let action = {
+                                    let mut map = lock_or_recover(&NAV_TRACKERS);
+                                    map.entry(label_pf.clone())
+                                        .or_default()
+                                        .on_process_failed(format!("WebView2 process failed ({})", info.desc))
+                                };
+                                emit_nav_action(&app_pf, &label_pf, action);
+                            }
+                            Ok(())
+                        })
+                    })),
+                    &mut pf_token,
+                );
+
                 let app_start = app_z.clone();
                 let label_start = label_z.clone();
                 let origin_start = origin.clone();
                 let mut start_token = 0i64;
                 if let Err(e) = core.add_NavigationStarting(
                     &NavigationStartingEventHandler::create(Box::new(move |_, args| {
-                        let Some(args) = args else {
-                            return Ok(());
-                        };
-                        let mut nav_id = 0u64;
-                        let _ = args.NavigationId(&mut nav_id);
-                        let mut u_pwstr = PWSTR::null();
-                        let uri = if args.Uri(&mut u_pwstr).is_ok() {
-                            take_pwstr(u_pwstr)
-                        } else {
-                            String::new()
-                        };
-                        let mut redir = Default::default();
-                        let is_redirected = args.IsRedirected(&mut redir).is_ok() && redir.as_bool();
-                        let is_allowed = Url::parse(&uri).is_ok_and(|parsed| allowed(origin_start.as_deref(), &parsed));
-                        if !is_allowed {
-                            let _ = args.SetCancel(true);
-                        }
-                        let action = {
-                            let mut map = NAV_TRACKERS.lock().unwrap();
-                            map.entry(label_start.clone())
-                                .or_default()
-                                .on_navigation_starting(nav_id, &uri, is_redirected, is_allowed)
-                        };
-                        emit_nav_action(&app_start, &label_start, action);
-                        Ok(())
+                        catch_com("webtab.NavigationStarting", || {
+                            let Some(args) = args else {
+                                return Ok(());
+                            };
+                            let mut nav_id = 0u64;
+                            let _ = args.NavigationId(&mut nav_id);
+                            let mut u_pwstr = PWSTR::null();
+                            let uri = if args.Uri(&mut u_pwstr).is_ok() {
+                                take_pwstr(u_pwstr)
+                            } else {
+                                String::new()
+                            };
+                            let mut redir = Default::default();
+                            let is_redirected = args.IsRedirected(&mut redir).is_ok() && redir.as_bool();
+                            let is_allowed = Url::parse(&uri).is_ok_and(|parsed| allowed(origin_start.as_deref(), &parsed));
+                            if !is_allowed {
+                                let _ = args.SetCancel(true);
+                            }
+                            let action = {
+                                let mut map = lock_or_recover(&NAV_TRACKERS);
+                                map.entry(label_start.clone())
+                                    .or_default()
+                                    .on_navigation_starting(nav_id, &uri, is_redirected, is_allowed)
+                            };
+                            emit_nav_action(&app_start, &label_start, action);
+                            Ok(())
+                        })
                     })),
                     &mut start_token,
                 ) {
@@ -974,16 +1047,18 @@ pub async fn webtab_open(
                 let mut commit_token = 0i64;
                 let _ = core.add_ContentLoading(
                     &ContentLoadingEventHandler::create(Box::new(move |_, args| {
-                        if let Some(args) = args {
-                            let mut nav_id = 0u64;
-                            if args.NavigationId(&mut nav_id).is_ok() {
-                                let mut map = NAV_TRACKERS.lock().unwrap();
-                                map.entry(label_commit.clone())
-                                    .or_default()
-                                    .on_content_loading(nav_id);
+                        catch_com("webtab.ContentLoading", || {
+                            if let Some(args) = args {
+                                let mut nav_id = 0u64;
+                                if args.NavigationId(&mut nav_id).is_ok() {
+                                    let mut map = lock_or_recover(&NAV_TRACKERS);
+                                    map.entry(label_commit.clone())
+                                        .or_default()
+                                        .on_content_loading(nav_id);
+                                }
                             }
-                        }
-                        Ok(())
+                            Ok(())
+                        })
                     })),
                     &mut commit_token,
                 );
@@ -993,25 +1068,27 @@ pub async fn webtab_open(
                 let mut comp_token = 0i64;
                 let _ = core.add_NavigationCompleted(
                     &NavigationCompletedEventHandler::create(Box::new(move |core_opt, args| {
-                        let Some(args) = args else {
-                            return Ok(());
-                        };
-                        let mut nav_id = 0u64;
-                        let _ = args.NavigationId(&mut nav_id);
-                        let mut success = Default::default();
-                        let is_success = args.IsSuccess(&mut success).is_ok() && success.as_bool();
-                        let current_url = core_opt.and_then(|c| {
-                            let mut s_pwstr = PWSTR::null();
-                            c.Source(&mut s_pwstr).ok().map(|_| take_pwstr(s_pwstr)).filter(|s| !s.is_empty())
-                        });
-                        let action = {
-                            let mut map = NAV_TRACKERS.lock().unwrap();
-                            map.entry(label_comp.clone())
-                                .or_default()
-                                .on_navigation_completed(nav_id, current_url.as_deref(), is_success)
-                        };
-                        emit_nav_action(&app_comp, &label_comp, action);
-                        Ok(())
+                        catch_com("webtab.NavigationCompleted", || {
+                            let Some(args) = args else {
+                                return Ok(());
+                            };
+                            let mut nav_id = 0u64;
+                            let _ = args.NavigationId(&mut nav_id);
+                            let mut success = Default::default();
+                            let is_success = args.IsSuccess(&mut success).is_ok() && success.as_bool();
+                            let current_url = core_opt.and_then(|c| {
+                                let mut s_pwstr = PWSTR::null();
+                                c.Source(&mut s_pwstr).ok().map(|_| take_pwstr(s_pwstr)).filter(|s| !s.is_empty())
+                            });
+                            let action = {
+                                let mut map = lock_or_recover(&NAV_TRACKERS);
+                                map.entry(label_comp.clone())
+                                    .or_default()
+                                    .on_navigation_completed(nav_id, current_url.as_deref(), is_success)
+                            };
+                            emit_nav_action(&app_comp, &label_comp, action);
+                            Ok(())
+                        })
                     })),
                     &mut comp_token,
                 );
@@ -1022,29 +1099,31 @@ pub async fn webtab_open(
                 let mut title_token = 0i64;
                 let _ = core.add_DocumentTitleChanged(
                     &DocumentTitleChangedEventHandler::create(Box::new(move |core_opt, _| {
-                        let Some(c) = core_opt else {
-                            return Ok(());
-                        };
-                        let current_url = {
-                            let mut s_pwstr = PWSTR::null();
-                            c.Source(&mut s_pwstr).ok().map(|_| take_pwstr(s_pwstr)).filter(|s| !s.is_empty())
-                        };
-                        let title = {
-                            let mut t_pwstr = PWSTR::null();
-                            if c.DocumentTitle(&mut t_pwstr).is_ok() {
-                                take_pwstr(t_pwstr)
-                            } else {
-                                String::new()
-                            }
-                        };
-                        let action = {
-                            let mut map = NAV_TRACKERS.lock().unwrap();
-                            map.entry(label_title.clone())
-                                .or_default()
-                                .on_title_changed(current_url.as_deref(), title)
-                        };
-                        emit_nav_action(&app_title, &label_title, action);
-                        Ok(())
+                        catch_com("webtab.DocumentTitleChanged", || {
+                            let Some(c) = core_opt else {
+                                return Ok(());
+                            };
+                            let current_url = {
+                                let mut s_pwstr = PWSTR::null();
+                                c.Source(&mut s_pwstr).ok().map(|_| take_pwstr(s_pwstr)).filter(|s| !s.is_empty())
+                            };
+                            let title = {
+                                let mut t_pwstr = PWSTR::null();
+                                if c.DocumentTitle(&mut t_pwstr).is_ok() {
+                                    take_pwstr(t_pwstr)
+                                } else {
+                                    String::new()
+                                }
+                            };
+                            let action = {
+                                let mut map = lock_or_recover(&NAV_TRACKERS);
+                                map.entry(label_title.clone())
+                                    .or_default()
+                                    .on_title_changed(current_url.as_deref(), title)
+                            };
+                            emit_nav_action(&app_title, &label_title, action);
+                            Ok(())
+                        })
                     })),
                     &mut title_token,
                 );
@@ -1055,23 +1134,25 @@ pub async fn webtab_open(
                 let mut src_token = 0i64;
                 let _ = core.add_SourceChanged(
                     &SourceChangedEventHandler::create(Box::new(move |core_opt, args| {
-                        let Some(args) = args else {
-                            return Ok(());
-                        };
-                        let mut new_doc = Default::default();
-                        let is_new_document = args.IsNewDocument(&mut new_doc).is_ok() && new_doc.as_bool();
-                        let current_url = core_opt.and_then(|c| {
-                            let mut s_pwstr = PWSTR::null();
-                            c.Source(&mut s_pwstr).ok().map(|_| take_pwstr(s_pwstr)).filter(|s| !s.is_empty())
-                        });
-                        let action = {
-                            let mut map = NAV_TRACKERS.lock().unwrap();
-                            map.entry(label_src.clone())
-                                .or_default()
-                                .on_source_changed(is_new_document, current_url.as_deref())
-                        };
-                        emit_nav_action(&app_src, &label_src, action);
-                        Ok(())
+                        catch_com("webtab.SourceChanged", || {
+                            let Some(args) = args else {
+                                return Ok(());
+                            };
+                            let mut new_doc = Default::default();
+                            let is_new_document = args.IsNewDocument(&mut new_doc).is_ok() && new_doc.as_bool();
+                            let current_url = core_opt.and_then(|c| {
+                                let mut s_pwstr = PWSTR::null();
+                                c.Source(&mut s_pwstr).ok().map(|_| take_pwstr(s_pwstr)).filter(|s| !s.is_empty())
+                            });
+                            let action = {
+                                let mut map = lock_or_recover(&NAV_TRACKERS);
+                                map.entry(label_src.clone())
+                                    .or_default()
+                                    .on_source_changed(is_new_document, current_url.as_deref())
+                            };
+                            emit_nav_action(&app_src, &label_src, action);
+                            Ok(())
+                        })
                     })),
                     &mut src_token,
                 );
@@ -1081,6 +1162,7 @@ pub async fn webtab_open(
                 let label_dl = label_z.clone();
                 let mut dl_token = 0i64;
                 let dl_handler = DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    catch_com("webtab.DownloadStarting", || {
                     let Some(args) = args else {
                         return Ok(());
                     };
@@ -1113,16 +1195,18 @@ pub async fn webtab_open(
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "download".to_string());
                     ACTIVE_DOWNLOADS.with(|map| {
-                        map.borrow_mut().insert(
-                            dl_id.clone(),
-                            ActiveDownload {
-                                label: label_dl.clone(),
-                                url: url_str.clone(),
-                                path: path_str.clone(),
-                                name: name.clone(),
-                                op: op.clone(),
-                            },
-                        );
+                        if let Ok(mut g) = map.try_borrow_mut() {
+                            g.insert(
+                                dl_id.clone(),
+                                ActiveDownload {
+                                    label: label_dl.clone(),
+                                    url: url_str.clone(),
+                                    path: path_str.clone(),
+                                    name: name.clone(),
+                                    op: op.clone(),
+                                },
+                            );
+                        }
                     });
                     emit_download(
                         &app_dl,
@@ -1146,34 +1230,36 @@ pub async fn webtab_open(
                     let mut prog_token = 0i64;
                     let _ = op.add_BytesReceivedChanged(
                         &BytesReceivedChangedEventHandler::create(Box::new(move |op_opt, _| {
-                            let Some(op) = op_opt else {
-                                return Ok(());
-                            };
-                            if let Some(prev) = last_tick.get() {
-                                if prev.elapsed().as_millis() < 120 {
+                            catch_com("webtab.BytesReceivedChanged", || {
+                                let Some(op) = op_opt else {
                                     return Ok(());
+                                };
+                                if let Some(prev) = last_tick.get() {
+                                    if prev.elapsed().as_millis() < 120 {
+                                        return Ok(());
+                                    }
                                 }
-                            }
-                            last_tick.set(Some(Instant::now()));
-                            let mut recv_i64 = 0i64;
-                            let recv = op.BytesReceived(&mut recv_i64).ok().filter(|_| recv_i64 >= 0).map(|_| recv_i64 as u64);
-                            let mut tot_i64 = 0i64;
-                            let tot = op.TotalBytesToReceive(&mut tot_i64).ok().filter(|_| tot_i64 > 0).map(|_| tot_i64 as u64);
-                            emit_download(
-                                &app_prog,
-                                &label_prog,
-                                "downloadProgress",
-                                Some(dl_id_prog.clone()),
-                                None,
-                                None,
-                                None,
-                                None,
-                                recv,
-                                tot,
-                                None,
-                                None,
-                            );
-                            Ok(())
+                                last_tick.set(Some(Instant::now()));
+                                let mut recv_i64 = 0i64;
+                                let recv = op.BytesReceived(&mut recv_i64).ok().filter(|_| recv_i64 >= 0).map(|_| recv_i64 as u64);
+                                let mut tot_i64 = 0i64;
+                                let tot = op.TotalBytesToReceive(&mut tot_i64).ok().filter(|_| tot_i64 > 0).map(|_| tot_i64 as u64);
+                                emit_download(
+                                    &app_prog,
+                                    &label_prog,
+                                    "downloadProgress",
+                                    Some(dl_id_prog.clone()),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    recv,
+                                    tot,
+                                    None,
+                                    None,
+                                );
+                                Ok(())
+                            })
                         })),
                         &mut prog_token,
                     );
@@ -1184,65 +1270,70 @@ pub async fn webtab_open(
                     let mut state_token = 0i64;
                     let _ = op.add_StateChanged(
                         &StateChangedEventHandler::create(Box::new(move |op_opt, _| {
-                            let Some(op) = op_opt else {
-                                return Ok(());
-                            };
-                            let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
-                            if op.State(&mut state).is_err() || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
-                                return Ok(());
-                            }
-                            ACTIVE_DOWNLOADS.with(|map| {
-                                map.borrow_mut().remove(&dl_id_done);
-                            });
-                            let ok = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
-                            let mut reason = Default::default();
-                            let canceled = !ok
-                                && op.InterruptReason(&mut reason).is_ok()
-                                && reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
-                            let mut p_pwstr = PWSTR::null();
-                            let path_str = if op.ResultFilePath(&mut p_pwstr).is_ok() {
-                                take_pwstr(p_pwstr)
-                            } else {
-                                String::new()
-                            };
-                            let mut u_pwstr = PWSTR::null();
-                            let url_str = if op.Uri(&mut u_pwstr).is_ok() {
-                                take_pwstr(u_pwstr)
-                            } else {
-                                String::new()
-                            };
-                            let name = Path::new(&path_str)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .filter(|s| !s.is_empty());
-                            let mut recv_i64 = 0i64;
-                            let recv = op.BytesReceived(&mut recv_i64).ok().filter(|_| recv_i64 >= 0).map(|_| recv_i64 as u64);
-                            let size = if ok && !path_str.is_empty() {
-                                std::fs::metadata(&path_str).ok().map(|m| m.len()).or(recv)
-                            } else {
-                                recv
-                            };
-                            let mut tot_i64 = 0i64;
-                            let tot = op.TotalBytesToReceive(&mut tot_i64).ok().filter(|_| tot_i64 > 0).map(|_| tot_i64 as u64).or(size);
-                            emit_download(
-                                &app_done,
-                                &label_done,
-                                "downloadDone",
-                                Some(dl_id_done.clone()),
-                                (!url_str.is_empty()).then_some(url_str),
-                                (!path_str.is_empty()).then_some(path_str),
-                                name,
-                                size,
-                                recv.or(size),
-                                tot,
-                                Some(ok),
-                                canceled.then_some(true),
-                            );
-                            Ok(())
+                            catch_com("webtab.StateChanged", || {
+                                let Some(op) = op_opt else {
+                                    return Ok(());
+                                };
+                                let mut state = COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS;
+                                if op.State(&mut state).is_err() || state == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
+                                    return Ok(());
+                                }
+                                ACTIVE_DOWNLOADS.with(|map| {
+                                    if let Ok(mut g) = map.try_borrow_mut() {
+                                        g.remove(&dl_id_done);
+                                    }
+                                });
+                                let ok = state == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
+                                let mut reason = Default::default();
+                                let canceled = !ok
+                                    && op.InterruptReason(&mut reason).is_ok()
+                                    && reason == COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_USER_CANCELED;
+                                let mut p_pwstr = PWSTR::null();
+                                let path_str = if op.ResultFilePath(&mut p_pwstr).is_ok() {
+                                    take_pwstr(p_pwstr)
+                                } else {
+                                    String::new()
+                                };
+                                let mut u_pwstr = PWSTR::null();
+                                let url_str = if op.Uri(&mut u_pwstr).is_ok() {
+                                    take_pwstr(u_pwstr)
+                                } else {
+                                    String::new()
+                                };
+                                let name = Path::new(&path_str)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .filter(|s| !s.is_empty());
+                                let mut recv_i64 = 0i64;
+                                let recv = op.BytesReceived(&mut recv_i64).ok().filter(|_| recv_i64 >= 0).map(|_| recv_i64 as u64);
+                                let size = if ok && !path_str.is_empty() {
+                                    std::fs::metadata(&path_str).ok().map(|m| m.len()).or(recv)
+                                } else {
+                                    recv
+                                };
+                                let mut tot_i64 = 0i64;
+                                let tot = op.TotalBytesToReceive(&mut tot_i64).ok().filter(|_| tot_i64 > 0).map(|_| tot_i64 as u64).or(size);
+                                emit_download(
+                                    &app_done,
+                                    &label_done,
+                                    "downloadDone",
+                                    Some(dl_id_done.clone()),
+                                    (!url_str.is_empty()).then_some(url_str),
+                                    (!path_str.is_empty()).then_some(path_str),
+                                    name,
+                                    size,
+                                    recv.or(size),
+                                    tot,
+                                    Some(ok),
+                                    canceled.then_some(true),
+                                );
+                                Ok(())
+                            })
                         })),
                         &mut state_token,
                     );
                     Ok(())
+                    })
                 }));
                 let _ = core4.add_DownloadStarting(&dl_handler, &mut dl_token);
             }
@@ -1256,23 +1347,26 @@ pub async fn webtab_open(
         }
         let mut token = 0i64;
         let handler = webview2_com::ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
-            if let Some(c) = controller {
-                let mut z = 1.0f64;
-                if c.ZoomFactor(&mut z).is_ok() {
-                    emit_zoom(&app_z, &label_z, z);
+            catch_com("webtab.ZoomFactorChanged", || {
+                if let Some(c) = controller {
+                    let mut z = 1.0f64;
+                    if c.ZoomFactor(&mut z).is_ok() {
+                        emit_zoom(&app_z, &label_z, z);
+                    }
                 }
-            }
-            Ok(())
+                Ok(())
+            })
         }));
         let _ = pw.controller().add_ZoomFactorChanged(&handler, &mut token);
-        if let Some(tx) = reg_done.lock().unwrap().take() {
+        if let Some(tx) = lock_or_recover(&reg_done).take() {
             let _ = tx.send(nav_reg_res);
         }
+        });
     });
     let cleanup_open_err = |err: HubCallError| -> HubCallError {
-        PROFILES.lock().unwrap().remove(&label);
-        ISOLATED_LABELS.lock().unwrap().remove(&label);
-        NAV_TRACKERS.lock().unwrap().remove(&label);
+        lock_or_recover(&PROFILES).remove(&label);
+        lock_or_recover(&ISOLATED_LABELS).remove(&label);
+        lock_or_recover(&NAV_TRACKERS).remove(&label);
         let _ = webview.clone().close();
         err
     };
@@ -1321,13 +1415,15 @@ pub async fn webtab_open(
 pub async fn webtab_open_devtools(app: AppHandle, label: String) -> WtResult<()> {
     check_label(&label)?;
     let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
-    w.with_webview(|pw| unsafe {
-        if let Ok(core) = pw.controller().CoreWebView2() {
-            if let Ok(settings) = core.Settings() {
-                let _ = settings.SetAreDevToolsEnabled(true);
+    w.with_webview(|pw| {
+        catch_ui("webtab.open_devtools", || unsafe {
+            if let Ok(core) = pw.controller().CoreWebView2() {
+                if let Ok(settings) = core.Settings() {
+                    let _ = settings.SetAreDevToolsEnabled(true);
+                }
+                let _ = core.OpenDevToolsWindow();
             }
-            let _ = core.OpenDevToolsWindow();
-        }
+        });
     })
     .map_err(|e| HubCallError::from(e.to_string()))
 }
@@ -1353,35 +1449,45 @@ fn set_holes(w: &tauri::Webview, b: &Bounds, holes: Vec<Bounds>, scale: f64) {
     use windows::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF};
     let px = move |v: f64| (v * scale).round() as i32;
     let (bw, bh) = (px(b.w), px(b.h));
-    let _ = w.with_webview(move |pw| unsafe {
-        let mut hwnd = HWND::default();
-        if pw.controller().ParentWindow(&mut hwnd).is_err() || hwnd.is_invalid() {
-            return;
-        }
-        if holes.is_empty() {
-            SetWindowRgn(hwnd, None, true);
-            return;
-        }
-        let rgn = CreateRectRgn(0, 0, bw, bh);
-        for h in &holes {
-            let x1 = px(h.x).max(0);
-            let y1 = px(h.y).max(0);
-            let x2 = px(h.x + h.w).min(bw);
-            let y2 = px(h.y + h.h).min(bh);
-            if x2 <= x1 || y2 <= y1 {
-                continue;
+    let _ = w.with_webview(move |pw| {
+        catch_ui("webtab.set_holes", move || unsafe {
+            let mut hwnd = HWND::default();
+            if pw.controller().ParentWindow(&mut hwnd).is_err() || hwnd.is_invalid() {
+                return;
             }
-            let cut = if h.r > 0.5 {
-                let d = px(h.r * 2.0).min(x2 - x1).min(y2 - y1).max(0);
-                CreateRoundRectRgn(x1, y1, x2, y2, d, d)
-            } else {
-                CreateRectRgn(x1, y1, x2, y2)
-            };
-            CombineRgn(Some(rgn), Some(rgn), Some(cut), RGN_DIFF);
-            let _ = DeleteObject(cut.into());
-        }
-        // The system owns the region from here on
-        SetWindowRgn(hwnd, Some(rgn), true);
+            if holes.is_empty() || bw <= 0 || bh <= 0 {
+                SetWindowRgn(hwnd, None, true);
+                return;
+            }
+            let rgn = CreateRectRgn(0, 0, bw, bh);
+            if rgn.is_invalid() {
+                return;
+            }
+            for h in &holes {
+                let x1 = px(h.x).max(0);
+                let y1 = px(h.y).max(0);
+                let x2 = px(h.x + h.w).min(bw);
+                let y2 = px(h.y + h.h).min(bh);
+                if x2 <= x1 || y2 <= y1 {
+                    continue;
+                }
+                let cut = if h.r > 0.5 {
+                    let d = px(h.r * 2.0).min(x2 - x1).min(y2 - y1).max(0);
+                    CreateRoundRectRgn(x1, y1, x2, y2, d, d)
+                } else {
+                    CreateRectRgn(x1, y1, x2, y2)
+                };
+                if cut.is_invalid() {
+                    continue;
+                }
+                CombineRgn(Some(rgn), Some(rgn), Some(cut), RGN_DIFF);
+                let _ = DeleteObject(cut.into());
+            }
+            // The system owns the region only if SetWindowRgn succeeds (non-zero); otherwise we must free it to avoid leaking GDI handles.
+            if SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+                let _ = DeleteObject(rgn.into());
+            }
+        });
     });
 }
 
@@ -1397,31 +1503,44 @@ pub async fn webtab_capture(app: AppHandle, label: String) -> WtResult<String> {
     check_label(&label)?;
     let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     let (tx, rx) = tokio::sync::oneshot::channel::<Result<Vec<u8>, String>>();
-    w.with_webview(move |pw| unsafe {
-        let start = || -> windows::core::Result<()> {
-            let core = pw.controller().CoreWebView2()?;
-            let stream: IStream = CreateStreamOnHGlobal(Default::default(), true)?;
-            let s2 = stream.clone();
-            let handler = CapturePreviewCompletedHandler::create(Box::new(move |r| {
-                let read = || -> windows::core::Result<Vec<u8>> {
-                    r?;
-                    let mut st = STATSTG::default();
-                    s2.Stat(&mut st, STATFLAG_NONAME)?;
-                    s2.Seek(0, STREAM_SEEK_SET, None)?;
-                    let mut buf = vec![0u8; st.cbSize as usize];
-                    let mut got = 0u32;
-                    s2.Read(buf.as_mut_ptr() as _, buf.len() as u32, Some(&mut got)).ok()?;
-                    buf.truncate(got as usize);
-                    Ok(buf)
-                };
-                let _ = tx.send(read().map_err(|e| e.to_string()));
-                Ok(())
-            }));
-            core.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, &stream, &handler)
-        };
-        if let Err(e) = start() {
-            eprintln!("webtab capture: {e}");
-        }
+    w.with_webview(move |pw| {
+        catch_ui("webtab.capture", move || unsafe {
+            let start = || -> windows::core::Result<()> {
+                let core = pw.controller().CoreWebView2()?;
+                let stream: IStream = CreateStreamOnHGlobal(Default::default(), true)?;
+                let s2 = stream.clone();
+                let tx_slot = std::sync::Arc::new(Mutex::new(Some(tx)));
+                let handler = CapturePreviewCompletedHandler::create(Box::new(move |r| {
+                    catch_com("webtab.CapturePreviewCompleted", || {
+                        let read = || -> Result<Vec<u8>, String> {
+                            r.map_err(|e| e.to_string())?;
+                            let mut st = STATSTG::default();
+                            s2.Stat(&mut st, STATFLAG_NONAME).map_err(|e| e.to_string())?;
+                            let sz = usize::try_from(st.cbSize).unwrap_or(usize::MAX);
+                            if sz > MAX_CAPTURE_BYTES {
+                                return Err(format!("Screenshot too large ({sz} bytes)"));
+                            }
+                            s2.Seek(0, STREAM_SEEK_SET, None).map_err(|e| e.to_string())?;
+                            let mut buf = vec![0u8; sz];
+                            let mut got = 0u32;
+                            s2.Read(buf.as_mut_ptr() as _, buf.len() as u32, Some(&mut got))
+                                .ok()
+                                .map_err(|e| e.to_string())?;
+                            buf.truncate(got as usize);
+                            Ok(buf)
+                        };
+                        if let Some(tx) = lock_or_recover(&tx_slot).take() {
+                            let _ = tx.send(read());
+                        }
+                        Ok(())
+                    })
+                }));
+                core.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, &stream, &handler)
+            };
+            if let Err(e) = start() {
+                eprintln!("webtab capture: {e}");
+            }
+        });
     })
     .map_err(|e| e.to_string())?;
     let bytes = tokio::time::timeout(std::time::Duration::from_secs(3), rx)
@@ -1613,16 +1732,20 @@ pub async fn webtab_cancel_download(app: AppHandle, label: String, download_id: 
     let tx_slot = std::sync::Arc::new(Mutex::new(Some(tx)));
     let dl_id = download_id;
     w.with_webview(move |_| {
-        let res = ACTIVE_DOWNLOADS.with(|map| {
-            let opt = map.borrow().get(&dl_id).map(|e| e.op.clone());
-            match opt {
+        catch_ui("webtab.cancel_download", move || {
+            let opt = ACTIVE_DOWNLOADS.with(|map| {
+                map.try_borrow()
+                    .ok()
+                    .and_then(|g| g.get(&dl_id).map(|e| e.op.clone()))
+            });
+            let res = match opt {
                 Some(op) => unsafe { op.Cancel().map_err(|e| e.to_string()) },
                 None => Ok(()),
+            };
+            if let Some(tx) = lock_or_recover(&tx_slot).take() {
+                let _ = tx.send(res);
             }
         });
-        if let Some(tx) = tx_slot.lock().unwrap().take() {
-            let _ = tx.send(res);
-        }
     })
     .map_err(|e| e.to_string())?;
     tokio::time::timeout(std::time::Duration::from_secs(3), rx)
@@ -1635,17 +1758,19 @@ pub async fn webtab_cancel_download(app: AppHandle, label: String, download_id: 
 #[tauri::command]
 pub async fn webtab_close(app: AppHandle, label: String) -> WtResult<()> {
     check_label(&label)?;
-    PROFILES.lock().unwrap().remove(&label);
-    ISOLATED_LABELS.lock().unwrap().remove(&label);
-    NAV_TRACKERS.lock().unwrap().remove(&label);
+    lock_or_recover(&PROFILES).remove(&label);
+    lock_or_recover(&ISOLATED_LABELS).remove(&label);
+    lock_or_recover(&NAV_TRACKERS).remove(&label);
     if let Some(w) = app.get_webview(&label) {
         w.close().map_err(|e| e.to_string())?;
     }
     if let Some(main) = app.get_webview("main") {
         let app2 = app.clone();
         let lbl2 = label;
-        let _ = main.with_webview(move |_| unsafe {
-            reconcile_downloads_for_label(&app2, &lbl2, false);
+        let _ = main.with_webview(move |_| {
+            catch_ui("webtab.close_reconcile", move || unsafe {
+                reconcile_downloads_for_label(&app2, &lbl2, false);
+            });
         });
     }
     Ok(())
@@ -1654,12 +1779,18 @@ pub async fn webtab_close(app: AppHandle, label: String) -> WtResult<()> {
 /// Close every web tab webview: the frontend calls this when it (re)loads, so tabs of a previous page don't linger
 #[tauri::command]
 pub async fn webtab_reset(app: AppHandle) {
-    PROFILES.lock().unwrap().clear();
-    ISOLATED_LABELS.lock().unwrap().clear();
-    NAV_TRACKERS.lock().unwrap().clear();
+    lock_or_recover(&PROFILES).clear();
+    lock_or_recover(&ISOLATED_LABELS).clear();
+    lock_or_recover(&NAV_TRACKERS).clear();
     if let Some(m) = app.get_webview("main") {
         let _ = m.with_webview(|_| {
-            ACTIVE_DOWNLOADS.with(|map| map.borrow_mut().clear());
+            catch_ui("webtab.reset_downloads", || {
+                ACTIVE_DOWNLOADS.with(|map| {
+                    if let Ok(mut g) = map.try_borrow_mut() {
+                        g.clear();
+                    }
+                });
+            });
         });
     }
     for (label, w) in app.webviews() {
@@ -1816,23 +1947,27 @@ async fn clear_data_on_webview(w: tauri::Webview, scope: &str) -> WtResult<()> {
             let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
             let tx_err = std::sync::Arc::new(Mutex::new(Some(tx)));
             let tx_cb = tx_err.clone();
-            w.with_webview(move |pw| unsafe {
-                let start = || -> windows::core::Result<()> {
-                    let core = pw.controller().CoreWebView2()?;
-                    let profile = core.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile2>()?;
-                    let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |r| {
-                        if let Some(tx) = tx_cb.lock().unwrap().take() {
-                            let _ = tx.send(r.map_err(|e| e.to_string()));
+            w.with_webview(move |pw| {
+                catch_ui("webtab.clear_cache", move || unsafe {
+                    let start = || -> windows::core::Result<()> {
+                        let core = pw.controller().CoreWebView2()?;
+                        let profile = core.cast::<ICoreWebView2_13>()?.Profile()?.cast::<ICoreWebView2Profile2>()?;
+                        let handler = ClearBrowsingDataCompletedHandler::create(Box::new(move |r| {
+                            catch_com("webtab.ClearBrowsingDataCompleted", || {
+                                if let Some(tx) = lock_or_recover(&tx_cb).take() {
+                                    let _ = tx.send(r.map_err(|e| e.to_string()));
+                                }
+                                Ok(())
+                            })
+                        }));
+                        profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, &handler)
+                    };
+                    if let Err(e) = start() {
+                        if let Some(tx) = lock_or_recover(&tx_err).take() {
+                            let _ = tx.send(Err(e.to_string()));
                         }
-                        Ok(())
-                    }));
-                    profile.ClearBrowsingData(COREWEBVIEW2_BROWSING_DATA_KINDS_DISK_CACHE, &handler)
-                };
-                if let Err(e) = start() {
-                    if let Some(tx) = tx_err.lock().unwrap().take() {
-                        let _ = tx.send(Err(e.to_string()));
                     }
-                }
+                });
             })
             .map_err(|e| e.to_string())?;
             tokio::time::timeout(std::time::Duration::from_secs(3), rx)
@@ -1848,7 +1983,7 @@ async fn clear_data_on_webview(w: tauri::Webview, scope: &str) -> WtResult<()> {
 #[tauri::command]
 pub async fn webtab_clear_data(app: AppHandle, label: String, scope: String) -> WtResult<()> {
     check_label(&label)?;
-    let isolated = ISOLATED_LABELS.lock().unwrap().contains(&label);
+    let isolated = lock_or_recover(&ISOLATED_LABELS).contains(&label);
     can_clear_webtab_label(isolated)?;
     let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
     clear_data_on_webview(w, &scope).await
@@ -1860,9 +1995,7 @@ pub async fn webtab_clear_profile_data(app: AppHandle, profile_id: String, scope
         return Err(wt_err("webtab.unknownClearScope", "Unknown clear scope"));
     }
     let dir = profile_dir(&app, &profile_id)?;
-    let live_label = PROFILES
-        .lock()
-        .unwrap()
+    let live_label = lock_or_recover(&PROFILES)
         .iter()
         .find_map(|(k, v)| (v == &profile_id).then(|| k.clone()));
     if let Some(w) = live_label.and_then(|l| app.get_webview(&l)) {
@@ -1915,7 +2048,7 @@ pub async fn webtab_profile_clone(app: AppHandle, src_id: String, dst_id: String
 pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> WtResult<()> {
     let dir = profile_dir(&app, &profile_id)?;
     let labels: Vec<String> = {
-        let mut map = PROFILES.lock().unwrap();
+        let mut map = lock_or_recover(&PROFILES);
         let list: Vec<String> = map
             .iter()
             .filter_map(|(k, v)| (v == &profile_id).then(|| k.clone()))
@@ -1932,13 +2065,15 @@ pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> WtResu
             let app2 = app.clone();
             let labels2 = labels.clone();
             if main
-                .with_webview(move |_| unsafe {
-                    for l in &labels2 {
-                        reconcile_downloads_for_label(&app2, l, true);
-                    }
-                    if let Some(tx) = tx_slot.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
+                .with_webview(move |_| {
+                    catch_ui("webtab.profile_delete_reconcile", move || unsafe {
+                        for l in &labels2 {
+                            reconcile_downloads_for_label(&app2, l, true);
+                        }
+                        if let Some(tx) = lock_or_recover(&tx_slot).take() {
+                            let _ = tx.send(());
+                        }
+                    });
                 })
                 .is_ok()
             {
@@ -1947,8 +2082,8 @@ pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> WtResu
         }
     }
     for l in &labels {
-        ISOLATED_LABELS.lock().unwrap().remove(l);
-        NAV_TRACKERS.lock().unwrap().remove(l);
+        lock_or_recover(&ISOLATED_LABELS).remove(l);
+        lock_or_recover(&NAV_TRACKERS).remove(l);
         if let Some(w) = app.get_webview(l) {
             let _ = w.close();
         }
@@ -2349,6 +2484,36 @@ mod tests {
                 title: None,
                 nav_seq: None,
                 nav_done: false,
+                ok: Some(false),
+            }
+        );
+    }
+
+    #[test]
+    fn process_failed_settles_pending_nav_seq_and_clears_active_nav() {
+        let mut tracker = NavTracker::default();
+        tracker.begin_explicit(7, "https://app.example/slow".into());
+        let _ = tracker.on_navigation_starting(42, "https://app.example/slow", false, true);
+
+        assert_eq!(
+            tracker.on_process_failed("WebView2 process failed (kind=RenderProcessExited(1))".into()),
+            NavAction::Emit {
+                kind: "error",
+                url: None,
+                title: Some("WebView2 process failed (kind=RenderProcessExited(1))".into()),
+                nav_seq: Some(7),
+                nav_done: true,
+                ok: Some(false),
+            }
+        );
+        assert_eq!(
+            tracker.on_process_failed("WebView2 process failed (kind=BrowserProcessExited(0))".into()),
+            NavAction::Emit {
+                kind: "error",
+                url: None,
+                title: Some("WebView2 process failed (kind=BrowserProcessExited(0))".into()),
+                nav_seq: None,
+                nav_done: true,
                 ok: Some(false),
             }
         );

@@ -39,6 +39,15 @@ export interface ScrollContainerLike {
 }
 
 const MAX_CACHE_ENTRIES = 100;
+export const MAX_SAVED_CHAT_LIMIT = 600;
+export const MAX_STICK_CHAT_LIMIT = 240;
+
+/** Clamp a persisted render limit so `Infinity` or huge jumps never lock full-history DOM mounts across remounts. */
+export function sanitizeSavedChatLimit(limit: number, stick: boolean): number {
+  const cap = stick ? MAX_STICK_CHAT_LIMIT : MAX_SAVED_CHAT_LIMIT;
+  if (!Number.isFinite(limit) || limit <= 0) return cap;
+  return Math.min(Math.floor(limit), cap);
+}
 
 const chatScrollCache = new Map<string, ChatScrollSnapshot>();
 const reviewPaneCache = new Map<string, ReviewPaneUiState>();
@@ -72,7 +81,10 @@ export function getChatScrollState(key: string): ChatScrollSnapshot | null {
 }
 
 export function setChatScrollState(key: string, state: ChatScrollSnapshot): void {
-  lruSet(chatScrollCache, key, state);
+  lruSet(chatScrollCache, key, {
+    ...state,
+    limit: sanitizeSavedChatLimit(state.limit, state.stick),
+  });
 }
 
 export function deleteChatScrollState(key: string): void {
@@ -136,8 +148,9 @@ export function captureChatScrollSnapshot(
   stick: boolean,
 ): ChatScrollSnapshot {
   const scrollTop = Math.max(0, box.scrollTop);
+  const safeLimit = sanitizeSavedChatLimit(limit, stick);
   if (stick) {
-    return { stick: true, scrollTop, limit };
+    return { stick: true, scrollTop, limit: safeLimit };
   }
   const boxRect = box.getBoundingClientRect();
   let anchorKey: string | undefined;
@@ -155,7 +168,7 @@ export function captureChatScrollSnapshot(
   return {
     stick: false,
     scrollTop,
-    limit,
+    limit: safeLimit,
     ...(anchorKey !== undefined ? { anchorKey, anchorOffset } : {}),
   };
 }

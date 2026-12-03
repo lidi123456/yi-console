@@ -1697,7 +1697,7 @@ export function ReviewSidePane({
 
   useEffect(() => {
     if (connected && hasInfo) loadSession(hostId, reviewSessionId).catch(errorToast);
-  }, [hostId, reviewSessionId, connected, hasInfo, data.loaded]);
+  }, [hostId, reviewSessionId, connected, hasInfo, data.loaded, data.subscribed]);
 
   useEffect(() => {
     setActiveReviewId(hostId, parentSessionId, reviewSessionId);

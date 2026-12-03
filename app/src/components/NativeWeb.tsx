@@ -53,14 +53,23 @@ const labelDownloadKey = new Map<string, string>();
 const downloadIdRoute = new Map<string, string>();
 const downloadListeners = new Set<(downloadKey: string, e: WebEvent) => void>();
 let seq = 0;
-type ParkedWebTab = { label: string; ready: Promise<unknown> };
+type ParkedWebTab = { label: string; ready: Promise<unknown>; idleTimer?: ReturnType<typeof setTimeout> };
 
-const POOL = 6;
+const POOL = 3;
+/** Close parked hidden WebView2 instances automatically after 10 minutes of inactivity to release renderer/GPU RAM. */
+const PARKED_TTL_MS = 10 * 60_000;
 /** Parked webviews by tab key, oldest first */
 const pool = new Map<string, ParkedWebTab>();
 /** Web tabs open in each file panel (`registerWebTabs`): a webview whose tab is gone is closed, not parked */
 const openTabs = new Map<string, Set<string>>();
 const isOpen = (k: string) => [...openTabs.values()].some((s) => s.has(k));
+
+function clearParkedTimer(parked: ParkedWebTab) {
+  if (parked.idleTimer !== undefined) {
+    clearTimeout(parked.idleTimer);
+    parked.idleTimer = undefined;
+  }
+}
 
 function closeWebTabLabel(label: string) {
   labelDownloadKey.delete(label);
@@ -69,6 +78,7 @@ function closeWebTabLabel(label: string) {
 }
 
 function closeParkedWebTab(parked: ParkedWebTab) {
+  clearParkedTimer(parked);
   void parked.ready.catch(() => {}).then(() => closeWebTabLabel(parked.label));
 }
 
@@ -92,7 +102,7 @@ if (NATIVE_WEB) {
   void invoke('webtab_reset').catch(() => {});
   void import('@tauri-apps/api/event').then(({ listen }) =>
     listen<WebEvent & { label: string }>('webtab', (e) => {
-      const p = e.payload;
+      let p = e.payload;
       if (p.kind === 'downloadStart' || p.kind === 'downloadProgress' || p.kind === 'downloadDone') {
         const dk = (p.downloadId ? downloadIdRoute.get(p.downloadId) : undefined) ?? labelDownloadKey.get(p.label);
         if (p.downloadId && dk) {
@@ -104,8 +114,25 @@ if (NATIVE_WEB) {
           return;
         }
       }
+      if (p.kind === 'error' && typeof p.navSeq !== 'number') {
+        const pending = webState.pendingNavSeq(p.label);
+        if (pending > 0) p = { ...p, navSeq: pending, navDone: true };
+      }
+      const handler = handlers.get(p.label);
+      if (p.kind === 'error' && !handler) {
+        // Evict crashed parked webviews immediately so they are never reused later
+        for (const [k, parked] of [...pool.entries()]) {
+          if (parked.label === p.label) {
+            pool.delete(k);
+            closeParkedWebTab(parked);
+            break;
+          }
+        }
+        webState.recordEvent(p.label, p);
+        return;
+      }
       if (!webState.recordEvent(p.label, p)) return;
-      handlers.get(p.label)?.(p);
+      handler?.(p);
     }),
   );
 }
@@ -260,6 +287,7 @@ export function NativeWeb({
     let label: string;
     let prevReady: Promise<unknown> | null = null;
     if (parked) {
+      clearParkedTimer(parked);
       pool.delete(poolKey);
       label = parked.label;
       prevReady = parked.ready;
@@ -273,7 +301,25 @@ export function NativeWeb({
     lastPropSrc.current = src;
     lastNavSeq.current = navSeq ?? 0;
     if (downloadKey) labelDownloadKey.set(label, downloadKey);
+    let dead = false;
+    let openFailed = false;
+    let wasInFlightOnReuse = false;
+    let raf = 0;
+    let frame = 0;
+    let last = '';
+    let mode: 'live' | 'still' | 'hidden' = 'live';
+    let clearStillTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancelClearStill = () => {
+      if (clearStillTimer !== null) {
+        clearTimeout(clearStillTimer);
+        clearStillTimer = null;
+      }
+    };
+    const capture = () => invoke<string>('webtab_capture', { label }).catch(() => '');
     handlers.set(label, (e) => {
+      if (e.kind === 'error') {
+        openFailed = true;
+      }
       if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.url && /^https?:/i.test(e.url)) {
         shownSrc.current = e.url;
       }
@@ -286,19 +332,6 @@ export function NativeWeb({
       }
       ev.current(e);
     });
-    let dead = false;
-    let openFailed = false;
-    let wasInFlightOnReuse = false;
-    let raf = 0;
-    let frame = 0;
-    let last = '';
-    let mode: 'live' | 'still' | 'hidden' = 'live';
-    let shotAt = 0;
-    let cached = '';
-    const capture = () =>
-      invoke<string>('webtab_capture', { label })
-        .then((u) => (cached = u))
-        .catch(() => cached);
     // Bounds updates go one at a time, and only the newest pending one is sent
     let busy = false;
     let pending: { b: Rect; visible: boolean; holes: Rect[] } | null = null;
@@ -525,12 +558,16 @@ export function NativeWeb({
         }
       })
       .catch(() => {});
-    const tick = () => {
-      if (dead) return;
-      raf = requestAnimationFrame(tick);
-      if (frame++ % 3) return;
+    const stopLoop = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+    };
+    const syncLayout = (): boolean => {
+      if (dead) return false;
       const m = rect();
-      if (!m) return;
+      if (!m) return false;
       const { r, z, b } = m;
       const on = r.width > 2 && r.height > 2 && !document.hidden;
       const cover = on ? coverOf(ref.current!, r) : { full: false, holes: [] };
@@ -545,46 +582,85 @@ export function NativeWeb({
               ...(h.r ? { r: h.r * z } : {}),
             }))
           : [];
-      // Keep a recent picture of the page, so a modal can show it without waiting for a capture
-      if (next === 'live' && !holes.length && Date.now() - shotAt > 2500) {
-        shotAt = Date.now();
-        void ready.current?.then(capture);
-      }
       const key = `${next}|${b.x},${b.y},${b.w},${b.h}|${holes.map((h) => `${h.x},${h.y},${h.w},${h.h},${h.r ?? 0}`).join(';')}`;
-      if (key === last) return;
-      last = key;
-      // What the native view does now: 1 live, h live with holes, 0 hidden or replaced by the screen shot (for tests)
-      ref.current?.setAttribute('data-shown', next === 'live' ? (holes.length ? 'h' : '1') : '0');
-      if (next === 'still' && mode !== 'still') {
-        // The cached picture right away, then a fresh one before the live view goes away
-        if (cached) setStill(cached);
-        void ready.current
-          ?.then(capture)
-          .then((u) => {
-            if (!dead && mode === 'still' && u) setStill(u);
-          })
-          .finally(() => {
-            if (dead || mode !== 'still') return;
-            pending = { b, visible: false, holes: [] };
-            flush();
-          });
-      } else {
-        if (next === 'live' && mode === 'still') setTimeout(() => !dead && setStill(''), 120);
-        if (next === 'hidden') setStill('');
-        pending = { b, visible: next === 'live', holes };
-        flush();
+      if (key !== last) {
+        last = key;
+        // What the native view does now: 1 live, h live with holes, 0 hidden or replaced by the screen shot (for tests)
+        ref.current?.setAttribute('data-shown', next === 'live' ? (holes.length ? 'h' : '1') : '0');
+        if (next === 'still' && mode !== 'still') {
+          // Capture on demand right before hiding the live view (avoids continuous background screenshot polling)
+          cancelClearStill();
+          void ready.current
+            ?.then(capture)
+            .then((u) => {
+              if (!dead && mode === 'still' && u) setStill(u);
+            })
+            .finally(() => {
+              if (dead || mode !== 'still') return;
+              pending = { b, visible: false, holes: [] };
+              flush();
+            });
+        } else {
+          if (next === 'live' && mode === 'still') {
+            cancelClearStill();
+            clearStillTimer = setTimeout(() => {
+              clearStillTimer = null;
+              if (!dead && mode === 'live') setStill('');
+            }, 120);
+          }
+          if (next === 'hidden') {
+            cancelClearStill();
+            setStill('');
+          }
+          pending = { b, visible: next === 'live', holes };
+          flush();
+        }
+        mode = next;
       }
-      mode = next;
+      return on;
     };
-    raf = requestAnimationFrame(tick);
+    const tick = () => {
+      raf = 0;
+      if (dead) return;
+      if (frame++ % 6 !== 0) {
+        raf = requestAnimationFrame(tick);
+        return;
+      }
+      if (syncLayout()) {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    const wakeLoop = () => {
+      if (dead) return;
+      frame = 0;
+      if (document.hidden) {
+        stopLoop();
+        syncLayout();
+        return;
+      }
+      if (!raf) raf = requestAnimationFrame(tick);
+    };
+    const onVisibility = () => wakeLoop();
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('resize', wakeLoop);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && ref.current) {
+      ro = new ResizeObserver(() => wakeLoop());
+      ro.observe(ref.current);
+    }
+    wakeLoop();
     return () => {
       dead = true;
       mountedRef.current = false;
-      cancelAnimationFrame(raf);
+      cancelClearStill();
+      stopLoop();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('resize', wakeLoop);
+      ro?.disconnect();
       handlers.delete(label!);
       onReadyRef.current?.('');
       // Park it hidden, right away so a FilePanel effect closing the tab in the same commit finds it;
-      // the oldest parked ones beyond POOL are closed
+      // the oldest parked ones beyond POOL are closed, and idle parked views expire after PARKED_TTL_MS
       const k = keyRef.current;
       const parkedReady = ready.current ?? Promise.resolve();
       if (openFailed || !isOpen(k)) {
@@ -593,8 +669,15 @@ export function NativeWeb({
       }
       const old = pool.get(k);
       if (old && old.label !== label) closeParkedWebTab(old);
+      else if (old) clearParkedTimer(old);
       pool.delete(k);
-      pool.set(k, { label: label!, ready: parkedReady });
+      const entry: ParkedWebTab = { label: label!, ready: parkedReady };
+      entry.idleTimer = setTimeout(() => {
+        if (pool.get(k) !== entry) return;
+        pool.delete(k);
+        closeParkedWebTab(entry);
+      }, PARKED_TTL_MS);
+      pool.set(k, entry);
       while (pool.size > POOL) {
         const [ok, op] = pool.entries().next().value as [string, ParkedWebTab];
         pool.delete(ok);

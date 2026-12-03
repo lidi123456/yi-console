@@ -6,9 +6,13 @@ import {
   applyEventsToStream,
   applySnapshotToStream,
   createSessionStream,
+  createUnsubscribeQueue,
   drainTermBacklog,
   isStaleHistoryResponse,
+  pickEvictableSessions,
   pushTermChunk,
+  releaseInactiveStreamBuffers,
+  trimStreamToTail,
 } from '../src/sessionStream.ts';
 
 const userEv = (seq, text, ts = seq * 1000) => ({
@@ -246,5 +250,125 @@ describe('sessionStream', () => {
       [15, 20, 21],
     );
     assert.equal(loaded.contiguousSeq, 21);
+  });
+
+  test('trimStreamToTail caps inactive events while preserving watermarks and userMessages', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    applyEventsToStream(
+      d,
+      [userEv(1, 'p1'), textEv(2, 'a1', 'r1'), userEv(3, 'p2'), textEv(4, 'a2', 'r2'), textEv(5, 'a3', 'r3')],
+      { authoritative: true, sinceSeq: 0, reset: true },
+    );
+    assert.equal(d.hasMore, false);
+    assert.equal(trimStreamToTail(d, 5), false);
+    assert.equal(trimStreamToTail(d, 2), true);
+    assert.deepEqual(
+      d.events.map((e) => e.seq),
+      [4, 5],
+    );
+    assert.equal(d.seqs.has(1), false);
+    assert.equal(d.seqs.has(3), false);
+    assert.equal(d.seqs.has(4), true);
+    assert.equal(d.seqs.has(5), true);
+    assert.equal(d.hasMore, true);
+    assert.equal(d.maxSeq, 5);
+    assert.equal(d.contiguousSeq, 5);
+    assert.equal(d.userMessages.length, 2);
+
+    // Next live event advances contiguousSeq cleanly without triggering false gaps
+    const next = applyEventsToStream(d, [userEv(6, 'p3')]);
+    assert.equal(next.gapDetected, false);
+    assert.equal(d.contiguousSeq, 6);
+  });
+
+  test('pickEvictableSessions evicts oldest inactive keys beyond cap while skipping active keys', () => {
+    const keys = ['h1::s1', 'h1::s2', 'h1::s3', 'h1::s4', 'h1::s5'];
+    const active = new Set(['h1::s1', 'h1::s4']);
+    assert.deepEqual(
+      pickEvictableSessions(keys, (k) => active.has(k), 1),
+      ['h1::s2', 'h1::s3'],
+    );
+    assert.deepEqual(
+      pickEvictableSessions(keys, (k) => active.has(k), 3),
+      [],
+    );
+  });
+
+  test('releaseInactiveStreamBuffers clears live streaming maps, term backlog, and trims excess events', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    d.subscribed = true;
+    applyEventsToStream(
+      d,
+      [userEv(1, 'p1'), textEv(2, 'a1', 'r1'), userEv(3, 'p2'), textEv(4, 'a2', 'r2')],
+      { authoritative: true, sinceSeq: 0, reset: true },
+    );
+    applyEventsToStream(d, [
+      { kind: 'assistant_delta', seq: 0, ts: 0, id: 'm3', delta: 'half-written' },
+      { kind: 'thinking_delta', seq: 0, ts: 0, id: 't3', delta: 'half-thought' },
+    ]);
+    pushTermChunk(d, new Uint8Array([1, 2, 3]), true);
+
+    const res = releaseInactiveStreamBuffers(d, 2);
+    assert.equal(res.wasSubscribed, true);
+    assert.equal(res.changed, true);
+    assert.equal(d.subscribed, false);
+    assert.equal(d.live.size, 0);
+    assert.equal(d.liveThinking.size, 0);
+    assert.equal(d.termBacklog.length, 0);
+    assert.deepEqual(
+      d.events.map((e) => e.seq),
+      [3, 4],
+    );
+    assert.equal(d.maxSeq, 4);
+    assert.equal(d.contiguousSeq, 4);
+  });
+
+  test('createUnsubscribeQueue retains offline/failed unsubscribes, rate-limits orphans, and cancels on resubscribe', () => {
+    const q = createUnsubscribeQueue(5000);
+
+    // Offline unsubscribe stays queued for reconnect flush
+    const off = q.requestUnsubscribe('h1', 's1', false, 1000);
+    assert.equal(off.send, false);
+    assert.deepEqual(q.pendingForHost('h1'), ['s1']);
+
+    // Reconnect flushes pending and deduplicates concurrent in-flight calls
+    const sent = q.requestUnsubscribe('h1', 's1', true, 2000);
+    assert.equal(sent.send, true);
+    const dup = q.requestUnsubscribe('h1', 's1', true, 2050);
+    assert.equal(dup.send, false);
+
+    // RPC failure keeps sid pending so next reconnect/catchUpHost retries
+    q.completeUnsubscribe('h1', 's1', sent.op, false, false);
+    assert.deepEqual(q.pendingForHost('h1'), ['s1']);
+
+    // Retry succeeds and clears pending
+    const retry = q.requestUnsubscribe('h1', 's1', true, 3000);
+    assert.equal(retry.send, true);
+    q.completeUnsubscribe('h1', 's1', retry.op, true, false);
+    assert.deepEqual(q.pendingForHost('h1'), []);
+
+    // Orphan events within cooldown are dropped without spamming RPC, then retried after cooldown
+    const orphan1 = q.requestOrphanUnsubscribe('h1', 's1', true, 4000);
+    assert.equal(orphan1.send, false);
+    const orphan2 = q.requestOrphanUnsubscribe('h1', 's1', true, 8500);
+    assert.equal(orphan2.send, true);
+    q.completeUnsubscribe('h1', 's1', orphan2.op, true, false);
+
+    // Resubscribing while an unsubscribe is in flight clears pending and ignores the stale completion
+    const unsubInFlight = q.requestUnsubscribe('h1', 's2', true, 9000);
+    assert.equal(unsubInFlight.send, true);
+    const subOp = q.beginSubscribe('h1', 's2');
+    assert.deepEqual(q.pendingForHost('h1'), []);
+    q.completeUnsubscribe('h1', 's2', unsubInFlight.op, false, true);
+    assert.deepEqual(q.pendingForHost('h1'), []);
+    q.finishSubscribe('h1', 's2', subOp);
+
+    // clearHost drops all host state
+    q.requestUnsubscribe('h2', 's9', false, 10000);
+    assert.deepEqual(q.pendingForHost('h2'), ['s9']);
+    q.clearHost('h2');
+    assert.deepEqual(q.pendingForHost('h2'), []);
   });
 });

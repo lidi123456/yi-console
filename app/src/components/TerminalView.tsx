@@ -6,7 +6,7 @@ import '@xterm/xterm/css/xterm.css';
 import { useEffect, useRef, useState } from 'react';
 import { readClipboard, writeClipboard } from '../clipboard';
 import { getT } from '../i18n';
-import { getSession, loadSession, skey } from '../store';
+import { getSession, loadSession, notifySessionDetached, skey } from '../store';
 import { drainTermBacklog } from '../sessionStream';
 import { rpc } from '../transport';
 import { lsGet, lsSet, toB64 } from '../util';
@@ -485,6 +485,7 @@ export function TerminalView({
       ro.disconnect();
       offTheme();
       if (d.term) d.term = undefined;
+      notifySessionDetached(key);
       term.dispose();
       termRef.current = null;
     };

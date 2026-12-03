@@ -8,6 +8,8 @@ import {
   recordNavJumpState,
 } from '../src/panelNavHistory.ts';
 import {
+  MAX_SAVED_CHAT_LIMIT,
+  MAX_STICK_CHAT_LIMIT,
   captureChatScrollSnapshot,
   clearAllChatScrollState,
   clearAllReviewPaneState,
@@ -18,6 +20,7 @@ import {
   getChatScrollState,
   getReviewPaneState,
   resolveRestoredScrollTop,
+  sanitizeSavedChatLimit,
   setChatScrollState,
   setReviewPaneState,
 } from '../src/chatScrollState.ts';
@@ -254,5 +257,21 @@ describe('chatScrollState', () => {
       nodes: [{ key: 'e99', top: 100, bottom: 200 }],
     });
     assert.equal(resolveRestoredScrollTop(boxNoAnchor, snap), 300);
+  });
+
+  test('sanitizeSavedChatLimit prevents Infinity and huge limits from being persisted', () => {
+    assert.equal(sanitizeSavedChatLimit(Infinity, false), MAX_SAVED_CHAT_LIMIT);
+    assert.equal(sanitizeSavedChatLimit(Infinity, true), MAX_STICK_CHAT_LIMIT);
+    assert.equal(sanitizeSavedChatLimit(Number.NaN, false), MAX_SAVED_CHAT_LIMIT);
+    assert.equal(sanitizeSavedChatLimit(0, true), MAX_STICK_CHAT_LIMIT);
+    assert.equal(sanitizeSavedChatLimit(5000, false), MAX_SAVED_CHAT_LIMIT);
+    assert.equal(sanitizeSavedChatLimit(5000, true), MAX_STICK_CHAT_LIMIT);
+    assert.equal(sanitizeSavedChatLimit(120, false), 120);
+
+    setChatScrollState('h1::huge', { stick: false, scrollTop: 900, limit: Infinity });
+    assert.equal(getChatScrollState('h1::huge')?.limit, MAX_SAVED_CHAT_LIMIT);
+
+    const boxBottom = makeMockBox({ scrollTop: 1500, scrollHeight: 2000, clientHeight: 500 });
+    assert.equal(captureChatScrollSnapshot(boxBottom, Infinity, true).limit, MAX_STICK_CHAT_LIMIT);
   });
 });

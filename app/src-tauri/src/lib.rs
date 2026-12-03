@@ -4,8 +4,10 @@
 #[cfg(target_os = "android")]
 mod android_bg;
 mod clipfiles;
+mod diagnostics;
 #[cfg(windows)]
 mod dropfiles;
+mod hub_events;
 #[cfg(desktop)]
 mod updater;
 #[cfg(windows)]
@@ -147,7 +149,7 @@ use std::sync::Arc;
 
 use yi_client::ClientHub;
 use serde_json::Value;
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, State};
 
 #[derive(Clone)]
 enum HubBackend {
@@ -316,6 +318,7 @@ const LOCAL_SUPPORTED: bool = cfg!(not(any(target_os = "android", target_os = "i
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    diagnostics::install_early_hooks();
     #[cfg(target_os = "ios")]
     let ios_hub: Arc<std::sync::Mutex<Option<Arc<ClientHub>>>> = Default::default();
     #[cfg(target_os = "ios")]
@@ -361,17 +364,18 @@ pub fn run() {
             });
         })
         .setup(move |app| {
+            let data_dir = app.path().app_data_dir()?;
+            diagnostics::init(&data_dir, &app.package_info().version.to_string());
             #[cfg(desktop)]
             if let Some(w) = app.get_webview_window("main") {
                 fit_to_screen(&w);
                 #[cfg(windows)]
-                dropfiles::setup(app.handle(), &w);
+                {
+                    dropfiles::setup(app.handle(), &w);
+                    diagnostics::setup_main_webview_guards(&w);
+                }
             }
-            let data_dir = app.path().app_data_dir()?;
-            let handle = app.handle().clone();
-            let sink = Arc::new(move |v: Value| {
-                let _ = handle.emit("hub-event", v);
-            });
+            let sink = hub_events::make_main_sink(app.handle().clone());
             #[cfg(target_os = "android")]
             {
                 // On Android, the single ClientHub lives in the `:background` process behind `bg-hub.sock`.
@@ -503,8 +507,42 @@ pub fn run() {
             }
         });
     }
+    #[cfg(desktop)]
+    let builder = builder.on_window_event(|w, event| match event {
+        tauri::WindowEvent::CloseRequested { .. } => {
+            diagnostics::log_event("window.closeRequested", &format!("label={}", w.label()));
+        }
+        tauri::WindowEvent::Destroyed => {
+            diagnostics::log_event("window.destroyed", &format!("label={}", w.label()));
+        }
+        #[cfg(windows)]
+        tauri::WindowEvent::Resized(_) if w.label() == "main" => {
+            if let Some(wv) = w.app_handle().get_webview_window("main") {
+                if let Ok(min) = w.is_minimized() {
+                    diagnostics::set_main_memory_usage_low(&wv, min);
+                }
+            }
+        }
+        #[cfg(windows)]
+        tauri::WindowEvent::Focused(true) if w.label() == "main" => {
+            if let Some(wv) = w.app_handle().get_webview_window("main") {
+                diagnostics::set_main_memory_usage_low(&wv, false);
+            }
+        }
+        _ => {}
+    });
+
     #[cfg(not(target_os = "ios"))]
-    builder
-        .run(tauri::generate_context!())
-        .expect("failed to start Yi Console");
+    {
+        let app = builder.build(tauri::generate_context!()).expect("failed to start Yi Console");
+        app.run(|_handle, event| match event {
+            tauri::RunEvent::ExitRequested { code, .. } => {
+                diagnostics::log_event("app.exitRequested", &format!("code={code:?}"));
+            }
+            tauri::RunEvent::Exit => {
+                diagnostics::log_event("app.exit", "process exiting normally");
+            }
+            _ => {}
+        });
+    }
 }

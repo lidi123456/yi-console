@@ -7,6 +7,7 @@ import { ContextRefBar } from './ContextRefBar';
 import { parseContextMessage } from '../contextRefs';
 import { parseFindingFollowUp } from '../reviewState';
 import { type ImgCtx } from '../chatImages';
+import { sessionImageCache } from '../imageCache';
 import { getT, trErr, trKey, useLang } from '../i18n';
 import { rpcErrorDetail, rpcErrorKey, rpcErrorMessage, type ErrorDetail } from '../rpcError';
 import { rpc } from '../transport';
@@ -14,6 +15,7 @@ import { TOOL_LABEL, type ConsoleActionEvent, type FileDiff, type HubEvent, type
 import { isMobile } from '../util';
 import { writeClipboard } from '../clipboard';
 import {
+  MAX_STICK_CHAT_LIMIT,
   captureChatScrollSnapshot,
   deleteChatScrollState,
   getChatScrollState,
@@ -1052,20 +1054,14 @@ function CompactNote({ ev, live }: { ev: HubEvent & { kind: 'compact' }; live: b
 
 type RunItem = Item & ({ k: 'tool' } | { k: 'thinking' });
 
-/** Fetch images on demand and cache them; each image is requested only once */
-const imageCache = new Map<string, Promise<string>>();
-
+/** Fetch images on demand and cache them inside a byte-bounded LRU */
 function loadImage(hostId: string, sessionId: string, img: ImageRef) {
   const key = `${hostId}/${sessionId}/${img.id}`;
-  let p = imageCache.get(key);
-  if (!p) {
-    p = rpc<{ mimeType: string; data: string }>(hostId, 'session.image', { sessionId, imageId: img.id }).then(
+  return sessionImageCache.getOrLoad(key, () =>
+    rpc<{ mimeType: string; data: string }>(hostId, 'session.image', { sessionId, imageId: img.id }).then(
       (r) => `data:${r.mimeType};base64,${r.data}`,
-    );
-    p.catch(() => imageCache.delete(key));
-    imageCache.set(key, p);
-  }
-  return p;
+    ),
+  );
 }
 
 export interface UserReeditTarget {
@@ -2330,9 +2326,11 @@ export const ChatView = memo(function ChatView({
     pendingRestoreRef.current = null;
     restoringScrollRef.current = false;
     stick.current = true;
+    const nextLimit = limitRef.current > MAX_STICK_CHAT_LIMIT ? PAGE : limitRef.current;
+    if (nextLimit !== limitRef.current) setLimit(nextLimit);
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
     if (scrollKey && itemsLenRef.current > 0) {
-      setChatScrollState(scrollKey, { stick: true, scrollTop: el.scrollHeight, limit: limitRef.current });
+      setChatScrollState(scrollKey, { stick: true, scrollTop: el.scrollHeight, limit: nextLimit });
     }
     schedulePromptScroll();
   };
@@ -2491,9 +2489,12 @@ export const ChatView = memo(function ChatView({
     }
     const first = events.find((e) => e.seq > 0)?.seq ?? Infinity;
     if (first > focusSeq && hasMore && !loadingOlder && onLoadOlder) {
-      setLimit(Infinity);
       onLoadOlder(focusSeq);
-    } else if (items.length > shown.length) setLimit(Infinity);
+    } else if (items.length > shown.length) {
+      const idx = items.findIndex((x) => x.key === `e${focusSeq}`);
+      const needed = idx >= 0 ? Math.max(PAGE, items.length - idx + 20) : items.length;
+      if (needed > limit) setLimit(needed);
+    }
   });
 
   // Explicit prompt jump (from outline, tick rail, sticky bar, or Alt+Shift+Up/Down)
@@ -2525,15 +2526,16 @@ export const ChatView = memo(function ChatView({
       schedulePromptScroll();
       return;
     }
-    if (items.some((x) => x.key === `e${jumpReq.seq}`)) {
+    const jumpIdx = items.findIndex((x) => x.key === `e${jumpReq.seq}`);
+    if (jumpIdx >= 0) {
       jumpStartedLoaded.current = false;
-      setLimit(Infinity);
+      const needed = Math.max(PAGE, items.length - jumpIdx + 20);
+      if (needed > limit) setLimit(needed);
       return;
     }
     const first = events.find((e) => e.seq > 0)?.seq ?? Infinity;
     if (first > jumpReq.seq && hasMore && !loadingOlder && onLoadOlder) {
       jumpStartedLoaded.current = false;
-      setLimit(Infinity);
       onLoadOlder(jumpReq.seq);
     } else if (!hasMore && !loadingOlder) {
       handledJumpNonce.current = jumpReq.nonce;

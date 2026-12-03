@@ -7,13 +7,17 @@ import {
 } from './chatScrollState';
 import { clearComposerState, dismissComposerReedit } from './composerState';
 import { clearDirtyDraftsForHost } from './draftCache';
+import { clearHostImageCaches, clearSessionImageCache } from './imageCache';
 import {
   applyEventsToStream,
   applySnapshotToStream,
   createSessionStream,
+  createUnsubscribeQueue,
   isStaleHistoryResponse,
   mergeUserMessages,
+  pickEvictableSessions,
   pushTermChunk,
+  releaseInactiveStreamBuffers,
   type SessionStreamState,
 } from './sessionStream';
 // Global state: hosts, session list and the current view live in one small store;
@@ -188,8 +192,113 @@ export type SessionData = SessionStreamState;
 
 const sessionData = new Map<string, SessionData>();
 const sessionSubs = new Map<string, Set<() => void>>();
+const inactiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const unsubQueue = createUnsubscribeQueue(5_000);
+
+/** Max recently visited inactive sessions kept warm in `sessionData` before LRU eviction. */
+const MAX_INACTIVE_SESSIONS = 8;
+/** Grace period before unsubscribing an unmounted session so quick switches / StrictMode don't thrash. */
+const INACTIVE_UNSUBSCRIBE_DELAY_MS = 5_000;
+/** Max buffered events retained on an inactive cached session after it unsubscribes. */
+const INACTIVE_TRIM_EVENTS = 400;
 
 export const skey = (hostId: string, sid: string) => `${hostId}::${sid}`;
+
+function parseSessionKey(key: string): [string, string] | null {
+  const i = key.indexOf('::');
+  if (i <= 0 || i + 2 >= key.length) return null;
+  return [key.slice(0, i), key.slice(i + 2)];
+}
+
+function touchSession(key: string, d: SessionData) {
+  sessionData.delete(key);
+  sessionData.set(key, d);
+}
+
+function cancelInactiveCleanup(key: string) {
+  const t = inactiveTimers.get(key);
+  if (t !== undefined) {
+    clearTimeout(t);
+    inactiveTimers.delete(key);
+  }
+}
+
+function isSessionActive(key: string): boolean {
+  if ((sessionSubs.get(key)?.size ?? 0) > 0) return true;
+  if (visibleChildSessions.has(key)) return true;
+  if (catching.has(key)) return true;
+  const v = state.view;
+  if (v.kind === 'session' && skey(v.hostId, v.sessionId) === key) return true;
+  const d = sessionData.get(key);
+  if (d && (d.term != null || d.loading)) return true;
+  return false;
+}
+
+function dispatchUnsubscribe(hostId: string, sid: string, op: number) {
+  const key = skey(hostId, sid);
+  rpc(hostId, 'session.unsubscribe', { sessionId: sid }).then(
+    () => unsubQueue.completeUnsubscribe(hostId, sid, op, true, isSessionActive(key)),
+    () => unsubQueue.completeUnsubscribe(hostId, sid, op, false, isSessionActive(key)),
+  );
+}
+
+function unsubscribeRemote(hostId: string, sid: string) {
+  const key = skey(hostId, sid);
+  if (isSessionActive(key)) {
+    unsubQueue.clearSession(hostId, sid);
+    return;
+  }
+  const connected = hostStatus(hostId).status === 'connected';
+  const req = unsubQueue.requestUnsubscribe(hostId, sid, connected);
+  if (req.send) dispatchUnsubscribe(hostId, sid, req.op);
+}
+
+function maybeUnsubscribeOrphan(hostId: string, sid: string) {
+  const key = skey(hostId, sid);
+  if (isSessionActive(key)) return;
+  const connected = hostStatus(hostId).status === 'connected';
+  const req = unsubQueue.requestOrphanUnsubscribe(hostId, sid, connected);
+  if (req.send) dispatchUnsubscribe(hostId, sid, req.op);
+}
+
+function releaseInactiveStream(key: string, sendUnsubscribe: boolean, forceRemoteUnsub = false) {
+  const d = sessionData.get(key);
+  if (!d) return;
+  const { wasSubscribed, changed } = releaseInactiveStreamBuffers(d, Math.max(historyTail(), INACTIVE_TRIM_EVENTS));
+  if (changed) d.version++;
+  if (sendUnsubscribe && (wasSubscribed || forceRemoteUnsub)) {
+    const parsed = parseSessionKey(key);
+    if (parsed) unsubscribeRemote(parsed[0], parsed[1]);
+  }
+}
+
+function pruneInactiveSessions() {
+  const evictKeys = pickEvictableSessions(sessionData.keys(), isSessionActive, MAX_INACTIVE_SESSIONS);
+  for (const key of evictKeys) {
+    cancelInactiveCleanup(key);
+    releaseInactiveStream(key, true);
+    sessionData.delete(key);
+    lastCatch.delete(key);
+    catching.delete(key);
+  }
+}
+
+function scheduleInactiveCleanup(key: string) {
+  if (!sessionData.has(key) || isSessionActive(key)) return;
+  cancelInactiveCleanup(key);
+  const timer = setTimeout(() => {
+    inactiveTimers.delete(key);
+    if (!sessionData.has(key) || isSessionActive(key)) return;
+    releaseInactiveStream(key, true);
+    pruneInactiveSessions();
+  }, INACTIVE_UNSUBSCRIBE_DELAY_MS);
+  inactiveTimers.set(key, timer);
+}
+
+/** Notify the store that an attached consumer (e.g. TerminalView) detached so inactive cleanup can run. */
+export function notifySessionDetached(key: string) {
+  scheduleInactiveCleanup(key);
+}
 
 export function getSession(key: string): SessionData {
   let d = sessionData.get(key);
@@ -214,12 +323,18 @@ export function useSessionData(key: string, enabled = true): SessionData {
   useSyncExternalStore(
     (cb) => {
       if (!active) return () => {};
+      cancelInactiveCleanup(key);
+      const d = getSession(key);
+      touchSession(key, d);
       let s = sessionSubs.get(key);
       if (!s) sessionSubs.set(key, (s = new Set()));
       s.add(cb);
       return () => {
         s!.delete(cb);
-        if (s!.size === 0) sessionSubs.delete(key);
+        if (s!.size === 0) {
+          sessionSubs.delete(key);
+          scheduleInactiveCleanup(key);
+        }
       };
     },
     () => (active ? getSession(key).version : -1),
@@ -232,12 +347,18 @@ export function useSessionDiffEvents(key: string, enabled: boolean): HubEvent[] 
   useSyncExternalStore(
     (cb) => {
       if (!enabled || !key) return () => {};
+      cancelInactiveCleanup(key);
+      const d = getSession(key);
+      touchSession(key, d);
       let s = sessionSubs.get(key);
       if (!s) sessionSubs.set(key, (s = new Set()));
       s.add(cb);
       return () => {
         s!.delete(cb);
-        if (s!.size === 0) sessionSubs.delete(key);
+        if (s!.size === 0) {
+          sessionSubs.delete(key);
+          scheduleInactiveCleanup(key);
+        }
       };
     },
     () => (enabled && key ? getSession(key).diffVersion : -1),
@@ -374,10 +495,17 @@ export async function loadOlder(hostId: string, sid: string, targetSeq?: number)
 
 export async function loadSession(hostId: string, sid: string, force = false) {
   const key = skey(hostId, sid);
+  cancelInactiveCleanup(key);
   const d = getSession(key);
-  if ((d.loaded || d.loading) && !force) return;
+  touchSession(key, d);
+  if (d.loading && !force) return;
+  if (d.loaded && !force) {
+    if (!d.subscribed || d.maxSeq > d.contiguousSeq) await catchUp(hostId, sid);
+    return;
+  }
   d.loading = true;
   bump(key);
+  const subOp = unsubQueue.beginSubscribe(hostId, sid);
   const clearBefore = d.clearSeq;
   try {
     // Unloaded sessions (and forced reloads) always fetch a fresh tail window from sinceSeq=0 so gaps never persist.
@@ -403,62 +531,78 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     if (r.terminal !== undefined) writeTerm(key, b64(r.terminal), true);
     upsertSession(hostId, r.info);
     d.loaded = true;
+    d.subscribed = true;
     if (!d.hasMore) {
       d.userMessagesLoaded = true;
     } else {
       loadUserMessages(hostId, sid).catch(() => {});
     }
   } finally {
+    unsubQueue.finishSubscribe(hostId, sid, subOp);
     d.loading = false;
     if (sessionData.get(key) === d) {
       bump(key);
       if (d.loaded && d.maxSeq > d.contiguousSeq) {
         void catchUp(hostId, sid);
       }
+      if (!isSessionActive(key)) scheduleInactiveCleanup(key);
     }
   }
 }
 
-const catching = new Set<string>();
+const catching = new Map<string, Promise<void>>();
 const lastCatch = new Map<string, number>();
 
 /**
- * Catch up the opened sessions from the highest contiguous seq confirmed on the client. ClientHub also catches up on reconnect, but it counts from the seq it received itself:
+ * Catch up an active opened session from the highest contiguous seq confirmed on the client. ClientHub also catches up on reconnect, but it counts from the seq it received itself:
  * when the WebView is paused while the phone is in the background, events reach Rust but not the UI, or a failed catch-up on reconnect makes it drop the subscription, leaving the session stuck on old content.
  * On failure, mark it unloaded so it reloads next time it's opened (or on the session page currently being viewed)
  */
-async function catchUp(hostId: string, sid: string) {
+function catchUp(hostId: string, sid: string): Promise<void> {
   const key = skey(hostId, sid);
+  const existing = catching.get(key);
+  if (existing) return existing;
   const d = sessionData.get(key);
-  if (!d || !d.loaded || d.loading || catching.has(key)) return;
-  catching.add(key);
+  if (!d || !d.loaded || d.loading) return Promise.resolve();
+  const subOp = unsubQueue.beginSubscribe(hostId, sid);
   lastCatch.set(key, Date.now());
   const since = d.contiguousSeq;
   const clearBefore = d.clearSeq;
-  try {
-    const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since });
-    if (sessionData.get(key) !== d) return;
-    const sameClear = d.clearSeq === clearBefore;
-    const clearHistoryBeforeApply = !!r.reset && sameClear;
-    if (clearHistoryBeforeApply) {
-      d.hasMore = !!r.hasMore;
+  let p!: Promise<void>;
+  p = (async () => {
+    try {
+      const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since, tail: historyTail() });
+      if (sessionData.get(key) !== d) return;
+      const sameClear = d.clearSeq === clearBefore;
+      const clearHistoryBeforeApply = !!r.reset && sameClear;
+      if (clearHistoryBeforeApply) {
+        d.hasMore = !!r.hasMore;
+      }
+      addSnapshotEvents(key, r.events ?? [], {
+        authoritative: sameClear,
+        sinceSeq: since,
+        reset: !!r.reset,
+        clearHistoryBeforeApply,
+      });
+      if (r.terminal !== undefined) writeTerm(key, b64(r.terminal), true);
+      if (r.info) upsertSession(hostId, r.info);
+      d.subscribed = true;
+    } catch {
+      if (sessionData.get(key) === d) {
+        d.loaded = false;
+        d.subscribed = false;
+        bump(key);
+      }
+    } finally {
+      unsubQueue.finishSubscribe(hostId, sid, subOp);
+      if (catching.get(key) === p) catching.delete(key);
+      if (sessionData.get(key) === d && !isSessionActive(key)) {
+        scheduleInactiveCleanup(key);
+      }
     }
-    addSnapshotEvents(key, r.events ?? [], {
-      authoritative: sameClear,
-      sinceSeq: since,
-      reset: !!r.reset,
-      clearHistoryBeforeApply,
-    });
-    if (r.terminal !== undefined) writeTerm(key, b64(r.terminal), true);
-    if (r.info) upsertSession(hostId, r.info);
-  } catch {
-    if (sessionData.get(key) === d) {
-      d.loaded = false;
-      bump(key);
-    }
-  } finally {
-    catching.delete(key);
-  }
+  })();
+  catching.set(key, p);
+  return p;
 }
 
 function catchUpHost(hostId: string) {
@@ -466,9 +610,20 @@ function catchUpHost(hostId: string) {
   for (const [key, d] of [...sessionData.entries()]) {
     if (!key.startsWith(prefix)) continue;
     const sid = key.slice(prefix.length);
-    if (d.loaded) catchUp(hostId, sid);
-    else if (!d.loading && (sessionSubs.get(key)?.size ?? 0) > 0) loadSession(hostId, sid).catch(() => {});
+    if (isSessionActive(key)) {
+      if (d.loaded) void catchUp(hostId, sid);
+      else if (!d.loading) loadSession(hostId, sid).catch(() => {});
+    } else {
+      cancelInactiveCleanup(key);
+      releaseInactiveStream(key, true);
+    }
   }
+  for (const sid of unsubQueue.pendingForHost(hostId)) {
+    const key = skey(hostId, sid);
+    if (isSessionActive(key)) unsubQueue.clearSession(hostId, sid);
+    else unsubscribeRemote(hostId, sid);
+  }
+  pruneInactiveSessions();
 }
 
 // Catch up once when returning to the foreground (phone back from background, desktop restored from minimized)
@@ -517,9 +672,12 @@ if (typeof document !== 'undefined') {
 
 function evictSession(hostId: string, sid: string) {
   const key = skey(hostId, sid);
+  cancelInactiveCleanup(key);
+  unsubQueue.clearSession(hostId, sid);
   clearComposerState(key);
   deleteChatScrollState(key);
   deleteReviewPaneState(key);
+  clearSessionImageCache(hostId, sid);
   sessionData.delete(key);
   sessionSubs.delete(key);
   lastCatch.delete(key);
@@ -532,21 +690,26 @@ function evictHost(hostId: string) {
   for (const key of [...sessionData.keys()]) {
     if (key.startsWith(prefix)) evictSession(hostId, key.slice(prefix.length));
   }
+  for (const key of [...inactiveTimers.keys()]) {
+    if (key.startsWith(prefix)) cancelInactiveCleanup(key);
+  }
   for (const key of [...sessionSubs.keys()]) {
     if (key.startsWith(prefix)) sessionSubs.delete(key);
   }
   for (const key of [...lastCatch.keys()]) {
     if (key.startsWith(prefix)) lastCatch.delete(key);
   }
-  for (const key of [...catching]) {
+  for (const key of [...catching.keys()]) {
     if (key.startsWith(prefix)) catching.delete(key);
   }
   for (const key of [...pendingFiles.keys()]) {
     if (key.startsWith(prefix)) pendingFiles.delete(key);
   }
+  unsubQueue.clearHost(hostId);
   clearDirtyDraftsForHost(hostId);
   clearChatScrollStateForHost(hostId);
   clearReviewPaneStateForHost(hostId);
+  clearHostImageCaches(hostId);
   snippetCache.delete(hostId);
   dropRemoteHost(hostId);
   upgradeHostSeq.delete(hostId);
@@ -968,6 +1131,7 @@ const visibleChildSessions = new Map<string, number>();
 
 export function registerVisibleChildSession(hostId: string, childSessionId: string): () => void {
   const k = skey(hostId, childSessionId);
+  cancelInactiveCleanup(k);
   visibleChildSessions.set(k, (visibleChildSessions.get(k) ?? 0) + 1);
   const info = sessionInfo(hostId, childSessionId);
   if (info?.turn?.endedAt) {
@@ -976,7 +1140,10 @@ export function registerVisibleChildSession(hostId: string, childSessionId: stri
   return () => {
     const n = (visibleChildSessions.get(k) ?? 0) - 1;
     if (n > 0) visibleChildSessions.set(k, n);
-    else visibleChildSessions.delete(k);
+    else {
+      visibleChildSessions.delete(k);
+      scheduleInactiveCleanup(k);
+    }
   };
 }
 
@@ -1319,9 +1486,10 @@ export function closeCliImportModal() {
 }
 
 function show(view: View) {
+  const prevView = state.view;
   // A turn that ended while its session was open, or that the user opens now, has been seen (overview board)
   markSeen(
-    [state.view, view].flatMap((v) => {
+    [prevView, view].flatMap((v) => {
       if (v.kind !== 'session') return [];
       const info = sessionInfo(v.hostId, v.sessionId);
       if (info) return info.turn?.endedAt ? [{ hostId: v.hostId, sessionId: v.sessionId, endedAt: info.turn.endedAt }] : [];
@@ -1329,6 +1497,10 @@ function show(view: View) {
     }),
   );
   if (view.kind === 'session') {
+    const nextKey = skey(view.hostId, view.sessionId);
+    cancelInactiveCleanup(nextKey);
+    const cur = sessionData.get(nextKey);
+    if (cur) touchSession(nextKey, cur);
     recentSessions = recordSessionVisit(recentSessions, { hostId: view.hostId, sessionId: view.sessionId });
   }
   if (!isSettingsView(view)) {
@@ -1337,6 +1509,16 @@ function show(view: View) {
     lastSettingsHostId = view.hostId;
   }
   setState({ view, sidebarOpen: false, palette: false });
+  if (
+    prevView.kind === 'session' &&
+    (view.kind !== 'session' || prevView.hostId !== view.hostId || prevView.sessionId !== view.sessionId)
+  ) {
+    const prevKey = skey(prevView.hostId, prevView.sessionId);
+    scheduleInactiveCleanup(prevKey);
+    for (const s of state.sessions[prevView.hostId] ?? []) {
+      if (s.parentId === prevView.sessionId) scheduleInactiveCleanup(skey(prevView.hostId, s.id));
+    }
+  }
   syncUiState();
 }
 
@@ -1657,12 +1839,30 @@ function onNotification(hostId: string, method: string, p: any) {
       break;
     case 'session.event': {
       const key = skey(hostId, p.sessionId);
+      const d = sessionData.get(key);
+      if (!d || (!d.subscribed && !isSessionActive(key))) {
+        maybeUnsubscribeOrphan(hostId, p.sessionId);
+        break;
+      }
       const { gapDetected } = addEvents(key, [p.event]);
-      if (gapDetected && Date.now() - (lastCatch.get(key) ?? 0) > 5000) catchUp(hostId, p.sessionId);
+      if (gapDetected && isSessionActive(key) && Date.now() - (lastCatch.get(key) ?? 0) > 5000) {
+        void catchUp(hostId, p.sessionId);
+      }
       break;
     }
     case 'session.backlog': {
       const key = skey(hostId, p.sessionId);
+      if (p.info) upsertSession(hostId, p.info);
+      if (!sessionData.has(key) || !isSessionActive(key)) {
+        cancelInactiveCleanup(key);
+        if (sessionData.has(key)) {
+          releaseInactiveStream(key, true, true);
+        } else {
+          unsubscribeRemote(hostId, p.sessionId);
+        }
+        break;
+      }
+      unsubQueue.clearSession(hostId, p.sessionId);
       const d = getSession(key);
       if (p.reset) {
         d.events = [];
@@ -1681,13 +1881,20 @@ function onNotification(hostId: string, method: string, p: any) {
         reset: !!p.reset,
       });
       if (p.terminal !== undefined) writeTerm(key, b64(p.terminal), true);
-      if (p.info) upsertSession(hostId, p.info);
+      d.subscribed = true;
       if (p.reset) bump(key);
       break;
     }
-    case 'pty.output':
-      writeTerm(skey(hostId, p.sessionId), b64(p.data), false);
+    case 'pty.output': {
+      const key = skey(hostId, p.sessionId);
+      const d = sessionData.get(key);
+      if (!d || (!d.subscribed && !isSessionActive(key))) {
+        maybeUnsubscribeOrphan(hostId, p.sessionId);
+        break;
+      }
+      writeTerm(key, b64(p.data), false);
       break;
+    }
     case 'notify': {
       const prefs = state.client?.notify ?? DEFAULT_NOTIFY;
       const v = state.view;

@@ -261,8 +261,8 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
 
   useEffect(() => {
     if (connected && hasInfo) loadSession(hostId, sessionId).catch(errorToast);
-    // data.loaded: when a catch-up fetch failed and was marked unloaded, reload the session being viewed too
-  }, [hostId, sessionId, connected, hasInfo, data.loaded]);
+    // data.loaded / data.subscribed: when a catch-up fetch failed or an inactive stream was released, reload/resubscribe
+  }, [hostId, sessionId, connected, hasInfo, data.loaded, data.subscribed]);
 
   const pending = useMemo(() => {
     const open = new Map<string, any>();
