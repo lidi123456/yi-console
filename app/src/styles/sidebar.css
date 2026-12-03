@@ -361,9 +361,15 @@ body.resizing .side-resizer::after {
   color: var(--text);
 }
 
-/* Titles are grey normally and darker on hover and selection; tool icons keep their colors, and the time or status still shows on the right */
+/* Titles are grey normally, brighter and slightly bolder when unread, and full contrast on hover / selection;
+   tool icons keep their colors, and the right slot shows status or time */
 .session-row .session-title {
   color: var(--text-2);
+}
+
+.session-row.is-unread .session-title {
+  color: var(--text);
+  font-weight: 550;
 }
 
 .session-row-wrap:hover .session-title,
@@ -458,6 +464,39 @@ body.resizing .side-resizer::after {
   box-shadow: 0 0 0 1.5px var(--shell-bg);
 }
 
+.row-badge-term.is-live {
+  background: var(--ok);
+  color: var(--bg);
+}
+
+.row-badge-live {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 1.5px var(--shell-bg);
+}
+
+.row-queued {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 15px;
+  padding: 0 4.5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  background: var(--side-active);
+  color: var(--text-2);
+  flex: none;
+}
+
 .row-end {
   flex: none;
   display: inline-flex;
@@ -467,8 +506,20 @@ body.resizing .side-resizer::after {
   min-width: 14px;
 }
 
-/* Side chat active dot in the parent row's status slot: crisp halo matching the top-bar side dot */
-.sdot-side.sdot-busy {
+/* Side chat active/unread indicator in the parent row's status slot: crisp halo distinguishing it from main status */
+.side-spin-halo {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--unread) 14%, transparent);
+  flex: none;
+}
+
+.sdot-side.sdot-busy,
+.sdot-side.sdot-unread {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--unread) 24%, transparent);
 }
 

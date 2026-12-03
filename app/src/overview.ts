@@ -3,6 +3,7 @@
 // (`markSeen` on navigation, `recordChange` on session.updated).
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { trErr } from './i18n';
+import { applyMarkSeen, applyMarkUnread, isTurnUnseen } from './sidebarStatus';
 import { isHostSession, isSideChatSession, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
 
@@ -35,10 +36,12 @@ function signal() {
 // ---------- Seen turns ("To review" column) ----------
 
 const SEEN_KEY = 'ov-seen';
+const UNREAD_KEY = 'ov-unread';
 const SIDE_INIT_KEY = 'ov-seen-side-hosts';
-const SEEN_MAX = 400;
 const seenSig = signal();
 let seen: Record<string, number> = lsGet(SEEN_KEY, {});
+/** Manual "Mark as Unread" overrides kept separate from `ov-seen` so SEEN_MAX eviction never drops older unread sessions */
+let manualUnread: Record<string, number> = lsGet(UNREAD_KEY, {});
 /** Hosts whose existing side chats have been baselined on first sync (avoids client/host clock skew on upgrade) */
 let sideHostInit: Record<string, boolean> = lsGet(SIDE_INIT_KEY, {});
 /** Turns that ended before this device first ran this version count as seen, so old sessions don't flood the column */
@@ -52,23 +55,22 @@ const since: number = (() => {
 
 export function markSeen(items: { hostId: string; sessionId: string; endedAt?: number }[]) {
   if (!items.length) return;
-  const now = Date.now();
-  let changed = false;
-  for (const it of items) {
-    const k = key(it.hostId, it.sessionId);
-    const val = Math.max(seen[k] ?? 0, it.endedAt ?? now);
-    if (seen[k] !== val) {
-      seen[k] = val;
-      changed = true;
-    }
-  }
-  if (!changed) return;
-  const keys = Object.keys(seen);
-  if (keys.length > SEEN_MAX) {
-    keys.sort((a, b) => seen[a] - seen[b]);
-    for (const k of keys.slice(0, keys.length - SEEN_MAX)) delete seen[k];
-  }
-  lsSet(SEEN_KEY, seen);
+  const { seenChanged, unreadChanged } = applyMarkSeen(
+    seen,
+    manualUnread,
+    items.map((it) => ({ key: key(it.hostId, it.sessionId), endedAt: it.endedAt })),
+    Date.now(),
+  );
+  if (!seenChanged && !unreadChanged) return;
+  if (seenChanged) lsSet(SEEN_KEY, seen);
+  if (unreadChanged) lsSet(UNREAD_KEY, manualUnread);
+  seenSig.bump();
+}
+
+/** Mark a finished session as unread on this device so it surfaces in the sidebar and Overview "To review" */
+export function markUnread(hostId: string, sessionId: string, endedAt: number) {
+  if (!applyMarkUnread(manualUnread, key(hostId, sessionId), endedAt)) return;
+  lsSet(UNREAD_KEY, manualUnread);
   seenSig.bump();
 }
 
@@ -90,13 +92,15 @@ export function seedSideChatBaseline(hostId: string, sessions: readonly SessionI
 
 /** The last turn ended and the session wasn't opened on this device since */
 export function unseenTurn(hostId: string, s: SessionInfo): boolean {
-  const end = s.turn?.endedAt;
-  if (!end) return false;
-  if (isSideChatSession(s)) {
-    if (!sideHostInit[hostId]) return false;
-    return end > (seen[key(hostId, s.id)] ?? 0);
-  }
-  return end > Math.max(since, seen[key(hostId, s.id)] ?? 0);
+  const k = key(hostId, s.id);
+  return isTurnUnseen({
+    endedAt: s.turn?.endedAt,
+    seenAt: seen[k],
+    manualUnreadAt: manualUnread[k],
+    since,
+    isSideChat: isSideChatSession(s),
+    sideHostInitialized: !!sideHostInit[hostId],
+  });
 }
 
 export const useSeenVersion = seenSig.use;
@@ -126,11 +130,12 @@ export function isOverviewSession(sessions: readonly SessionInfo[] | undefined, 
   return isHostSession(s) || !!findSideChatParent(sessions, s);
 }
 
-/** Active sidebar status for a side chat (running, waiting for approval/question/restart/paused-resume, fresh error, or auto-resume) */
+/** Active sidebar status for a chat session or side chat (running, waiting for approval/question/restart/paused-resume, fresh error, or auto-resume).
+ *  Terminal-mode sessions keep status "running" while their PTY lives, so they do not report as busy here. */
 export function sideActiveStatus(s: SessionInfo, now = Date.now()): SideActiveKind | null {
   if (s.tool === 'files' || s.tool === 'browser') return null;
   if (s.pendingPermissions > 0 || s.status === 'waiting-permission' || s.restartInterrupted || s.autoResumePaused) return 'attn';
-  if (s.status === 'running' || s.status === 'starting') return 'busy';
+  if (s.mode !== 'terminal' && (s.status === 'running' || s.status === 'starting')) return 'busy';
   if (s.status === 'error' && now - (s.lastProcessErrorAt ?? s.updatedAt) < ERROR_FRESH_MS) return 'err';
   if (s.autoResume) return 'wait';
   return null;
@@ -164,6 +169,9 @@ if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
     if (e.key === SEEN_KEY) {
       seen = lsGet(SEEN_KEY, {});
+      seenSig.bump();
+    } else if (e.key === UNREAD_KEY) {
+      manualUnread = lsGet(UNREAD_KEY, {});
       seenSig.bump();
     } else if (e.key === SIDE_INIT_KEY) {
       sideHostInit = lsGet(SIDE_INIT_KEY, {});

@@ -5,6 +5,8 @@ import { hubCall, rpc } from '../transport';
 import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
 import { customHandoffTemplate, handoffPrompt, handoffTemplate, handoffViaSessionRead, templateNeedsDigest, templateNeedsPath } from '../handoff';
+import { markSeen, markUnread, unseenTurn } from '../overview';
+import { canToggleReadState } from '../sidebarStatus';
 import { canReferenceSessions, sessionDigest } from '../sessionRefs';
 import { writeClipboard } from '../clipboard';
 import { openAccountManager } from './AccountManagerModal';
@@ -562,6 +564,8 @@ export function sessionMenu(
   const alive = info.status !== 'exited' && info.status !== 'error';
   const sid = info.id;
   const mobile = isMobile();
+  const curView = getState().view;
+  const isCurrentSession = !!opts.inSession || (curView.kind === 'session' && curView.hostId === hostId && curView.sessionId === sid);
   if (info.tool === 'files') return filesMenu(hostId, info, opts.inSession);
   if (info.tool === 'browser') return browserMenu(hostId, info, opts.inSession);
   return [
@@ -582,6 +586,21 @@ export function sessionMenu(
             icon: 'pin',
             run: () => call(hostId, sid, 'session.pin', { pinned: !info.pinned }),
           },
+          ...(!isCurrentSession && canToggleReadState(info)
+            ? [
+                unseenTurn(hostId, info)
+                  ? {
+                      label: tx('markAsRead'),
+                      icon: 'check',
+                      run: () => markSeen([{ hostId, sessionId: sid, endedAt: info.turn!.endedAt }]),
+                    }
+                  : {
+                      label: tx('markAsUnread'),
+                      icon: 'eye',
+                      run: () => markUnread(hostId, sid, info.turn!.endedAt!),
+                    },
+              ]
+            : []),
         ]
       : []),
         ]),

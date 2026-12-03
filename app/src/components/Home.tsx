@@ -10,7 +10,7 @@ import type { HostEntry } from '../store';
 import { isHostSession, sessionProjectDir, supportsAccountsTool, TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
 import { basename, fmtTokens, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { openAccountManager } from './AccountManagerModal';
-import { Icon, ToolBadge } from './Icon';
+import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { FeedPanel, ProjectPanel, QuotaDialog, WeekPanel } from './OverviewPanels';
 import { openMenu } from './Overlay';
 import { sessionMenu, showChanges, sideSessionMenu } from './SessionActions';
@@ -409,7 +409,7 @@ const MiniRow = memo(function MiniRow({ x }: { x: Item }) {
       <span className="ov-mini-t truncate">
         {s.title || `${t('newSession')} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)}`}
       </span>
-      {live && <span className="sdot sdot-busy" />}
+      {live && <span className="sdot sdot-ok" />}
       <span className="ov-mini-w">{timeAgo(s.updatedAt)}</span>
     </button>
   );
@@ -434,7 +434,7 @@ function Column({
   return (
     <section className={`ov-col ov-col-${col}${items.length > 0 ? ' has-items' : ''}${shown ? ' ov-show' : ''}`}>
       <div className="ov-col-h">
-        <span className={`sdot sdot-${COL_DOT[col]}`} />
+        {col === 'run' ? <StatusSpinner size={12} /> : <span className={`sdot sdot-${COL_DOT[col]}`} />}
         <span>{colTitle(col)}</span>
         <span className="ov-n">{items.length}</span>
         {col === 'review' && items.length > 0 && (
@@ -484,7 +484,11 @@ function HostLine({ hosts, counts }: { hosts: HostEntry[]; counts: Record<string
             className="ov-hchip"
             onClick={() => navigate({ kind: 'settings', section: st === 'connected' ? 'sessions' : 'connect', hostId: h.config.id })}
           >
-            <span className={`sdot sdot-${st === 'connected' ? 'ok' : st === 'error' ? 'err' : st === 'connecting' ? 'busy' : 'idle'}`} />
+            {st === 'connecting' ? (
+              <StatusSpinner size={11} />
+            ) : (
+              <span className={`sdot sdot-${st === 'connected' ? 'ok' : st === 'error' ? 'err' : 'idle'}`} />
+            )}
             <b>{h.config.name}</b>
             {st === 'connected'
               ? counts[h.config.id] ?? 0

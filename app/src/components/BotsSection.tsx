@@ -12,7 +12,7 @@ import { openUrl } from './PortsView';
 import { fmtTime } from './BotActivity';
 import { askConfirm, openMenu, type MenuItem } from './Overlay';
 import { showChanges } from './SessionActions';
-import { Icon, ToolBadge } from './Icon';
+import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import type { SessionInfo } from '../types';
 
 const t = getT('bots');
@@ -297,7 +297,7 @@ function TaskLine({ task, active, showHost, src }: { task: TaskRow; active: bool
           {showHost && <span className="row-dir"> · {hostName}</span>}
         </span>
         <span className="row-end">
-          {dot ? <span className={`sdot sdot-${dot}`} /> : <span className="row-time">{taskStateLabel(task.state)}</span>}
+          {dot === 'busy' ? <StatusSpinner size={13} /> : dot ? <span className={`sdot sdot-${dot}`} /> : <span className="row-time">{taskStateLabel(task.state)}</span>}
         </span>
       </button>
       <div className="row-actions">
@@ -363,7 +363,7 @@ function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string
           <span className="session-title">{b.config.name}</span>
           {needsYouCount(b) > 0 && <span className="pill pill-attn">{needsYouCount(b)}</span>}
           {collapsed && !q && live.length > 0 && <span className="project-count">{live.length}</span>}
-          <span className="row-end">{dot && <span className={`sdot sdot-${dot}`} />}</span>
+          <span className="row-end">{dot === 'busy' ? <StatusSpinner size={13} /> : dot && <span className={`sdot sdot-${dot}`} />}</span>
         </button>
         <div className="row-actions">
           <button className="row-act" title={t('editBot')} onClick={() => navigate({ kind: 'bot', botId: id, src })}>

@@ -494,6 +494,13 @@ if (typeof document !== 'undefined') {
       hiddenAt = 0;
       hubCall('client.foregroundResume', { suspendedSecs }).catch(() => {});
     }
+    // Returning to a foreground window while viewing a session whose turn finished in the background marks it seen
+    if (state.view.kind === 'session') {
+      const info = sessionInfo(state.view.hostId, state.view.sessionId);
+      if (info?.turn?.endedAt && unseenTurn(state.view.hostId, info)) {
+        markSeen([{ hostId: state.view.hostId, sessionId: info.id, endedAt: info.turn.endedAt }]);
+      }
+    }
     syncUiState();
     for (const h of state.hosts) if (h.status.status === 'connected') catchUpHost(h.config.id);
   });
@@ -622,6 +629,12 @@ function reportLang(hostId: string) {
   rpc(hostId, 'settings.uiLang', { lang: getLang() }).catch(() => {});
 }
 
+function isMainSessionVisible(hostId: string, sessionId: string): boolean {
+  const v = state.view;
+  const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
+  return visible && v.kind === 'session' && v.hostId === hostId && v.sessionId === sessionId;
+}
+
 export async function refreshSessions(hostId: string) {
   try {
     const list = await rpc<SessionInfo[]>(hostId, 'session.list');
@@ -630,7 +643,8 @@ export async function refreshSessions(hostId: string) {
     const seenNow: { hostId: string; sessionId: string; endedAt: number }[] = [];
     for (const x of list) {
       recordChange(hostId, before.get(x.id), x, list);
-      if (isSideChatSession(x) && isChildSessionVisible(hostId, x.id) && x.turn?.endedAt && unseenTurn(hostId, x)) {
+      const visible = isSideChatSession(x) ? isChildSessionVisible(hostId, x.id) : isMainSessionVisible(hostId, x.id);
+      if (visible && x.turn?.endedAt && unseenTurn(hostId, x)) {
         seenNow.push({ hostId, sessionId: x.id, endedAt: x.turn.endedAt });
       }
     }
@@ -644,7 +658,8 @@ export async function refreshSessions(hostId: string) {
 function upsertSession(hostId: string, info: SessionInfo) {
   const curList = state.sessions[hostId] ?? [];
   recordChange(hostId, curList.find((x) => x.id === info.id), info, curList);
-  if (isSideChatSession(info) && isChildSessionVisible(hostId, info.id) && info.turn?.endedAt && unseenTurn(hostId, info)) {
+  const visible = isSideChatSession(info) ? isChildSessionVisible(hostId, info.id) : isMainSessionVisible(hostId, info.id);
+  if (visible && info.turn?.endedAt && unseenTurn(hostId, info)) {
     markSeen([{ hostId, sessionId: info.id, endedAt: info.turn.endedAt }]);
   }
   setState((s) => {

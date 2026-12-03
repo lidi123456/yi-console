@@ -85,5 +85,7 @@
   "deleteSessionAndContainer": "删除会话并清除容器数据…",
   "clearToolGeneric": "工具",
   "clearConversationMessage": "聊天记录会被删除且无法恢复，token 和费用清零，下次发消息时 {{tool}} 会从头开始，不记得之前的内容。",
-  "clearConversationMessageBusy": "聊天记录会被删除且无法恢复，token 和费用清零，下次发消息时 {{tool}} 会从头开始，不记得之前的内容。\nAI 正在回复，这一轮会被中断。"
+  "clearConversationMessageBusy": "聊天记录会被删除且无法恢复，token 和费用清零，下次发消息时 {{tool}} 会从头开始，不记得之前的内容。\nAI 正在回复，这一轮会被中断。",
+  "markAsRead": "标为已读",
+  "markAsUnread": "标为未读"
 }

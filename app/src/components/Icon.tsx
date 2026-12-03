@@ -260,3 +260,28 @@ export function ToolBadge({ tool, size = 22 }: { tool: string; size?: number }) 
     </span>
   );
 }
+
+/** Crisp rotating arc indicator for running/active states (distinct from solid unread dots even with reduced motion) */
+export function StatusSpinner({
+  size = 13,
+  className = '',
+  title,
+}: {
+  size?: number;
+  className?: string;
+  title?: string;
+}) {
+  return (
+    <span
+      className={`status-spin ${className}`.trim()}
+      style={{ width: size, height: size }}
+      title={title}
+      aria-hidden={title ? undefined : true}
+    >
+      <svg width={size} height={size} viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <circle cx="8" cy="8" r="5.6" stroke="currentColor" strokeOpacity="0.28" strokeWidth="2.2" />
+        <path d="M 8 2.4 A 5.6 5.6 0 0 1 11.6 12.29" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" />
+      </svg>
+    </span>
+  );
+}

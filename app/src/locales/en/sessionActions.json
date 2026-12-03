@@ -85,5 +85,7 @@
   "deleteSessionAndContainer": "Delete Session & Container Data…",
   "clearToolGeneric": "the tool",
   "clearConversationMessage": "Chat history will be permanently deleted, token usage and cost reset to zero, and {{tool}} will start fresh on the next message.",
-  "clearConversationMessageBusy": "Chat history will be permanently deleted, token usage and cost reset to zero, and {{tool}} will start fresh on the next message.\nThe current turn in progress will be interrupted."
+  "clearConversationMessageBusy": "Chat history will be permanently deleted, token usage and cost reset to zero, and {{tool}} will start fresh on the next message.\nThe current turn in progress will be interrupted.",
+  "markAsRead": "Mark as Read",
+  "markAsUnread": "Mark as Unread"
 }

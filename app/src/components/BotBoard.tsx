@@ -20,7 +20,7 @@ import {
   visibleAttention,
 } from './BotsSection';
 import { openMenu } from './Overlay';
-import { Icon, ToolBadge } from './Icon';
+import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { timeAgo } from '../util';
 
 const t = getT('bots');
@@ -67,7 +67,7 @@ function BoardTask({ task, src }: { task: TaskRow; src: string }) {
         ) : null}
       </span>
       <span className="muted small">{hostName}</span>
-      {dot && <span className={`sdot sdot-${dot}`} />}
+      {dot === 'busy' ? <StatusSpinner size={12} /> : dot && <span className={`sdot sdot-${dot}`} />}
       <span className="small">{taskStateLabel(task.state)}</span>
     </button>
   );
@@ -91,7 +91,7 @@ function BotCard({ b, src, device }: Row) {
         </button>
         {device && <span className="pill">{device}</span>}
         <span className="grow" />
-        {dot && <span className={`sdot sdot-${dot}`} />}
+        {dot === 'busy' ? <StatusSpinner size={12} /> : dot && <span className={`sdot sdot-${dot}`} />}
         <span className="muted small">{botStateLabel(b.config.enabled ? b.state : 'disabled')}</span>
         <button
           className="icon-btn"

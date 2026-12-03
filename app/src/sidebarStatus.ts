@@ -1,0 +1,160 @@
+// Pure status-classification helpers for sidebar rows, side-chat rollups, folded directories, and read/unread toggles.
+import type { SessionInfo } from './types';
+
+export type SessionDotClass = 'attn' | 'busy' | 'err' | 'off' | 'idle';
+
+export type SideActiveKind = 'attn' | 'busy' | 'err' | 'wait';
+export type SidebarSideKind = SideActiveKind | 'unread';
+export type GroupSummaryKind = SideActiveKind | 'unread';
+
+export type SidebarMainStatus =
+  | { kind: 'attn-count'; count: number }
+  | { kind: 'attn' }
+  | { kind: 'busy' }
+  | { kind: 'err' }
+  | { kind: 'wait'; at: number }
+  | { kind: 'paused' }
+  | { kind: 'unread' }
+  | { kind: 'none' };
+
+export const GROUP_SUMMARY_PRIO: Record<GroupSummaryKind, number> = {
+  attn: 0,
+  busy: 1,
+  err: 2,
+  wait: 3,
+  unread: 4,
+};
+
+/** Terminal / shell sessions keep status "running" while their PTY lives; treat them as alive rather than spinning busy. */
+export function isTerminalLiveSession(s: SessionInfo): boolean {
+  if (s.tool === 'files' || s.tool === 'browser') return false;
+  return s.mode === 'terminal' && (s.status === 'running' || s.status === 'starting');
+}
+
+/** Chat-mode session actively executing or starting a turn. */
+export function isChatRunningSession(s: SessionInfo): boolean {
+  if (s.tool === 'files' || s.tool === 'browser') return false;
+  return s.mode === 'structured' && (s.status === 'running' || s.status === 'starting');
+}
+
+/** Coarse status bucket for a session (used by Sidebar, Palette, and row CSS classes). */
+export function sessionStatusClass(s: SessionInfo): SessionDotClass {
+  if (s.tool === 'files' || s.tool === 'browser') return 'idle';
+  if (s.pendingPermissions > 0 || s.status === 'waiting-permission' || s.restartInterrupted) return 'attn';
+  if (isChatRunningSession(s)) return 'busy';
+  if (s.status === 'error') return 'err';
+  if (s.status === 'exited') return 'off';
+  return 'idle';
+}
+
+/** Whether a session has an actionable status that should take precedence over the unread completed indicator. */
+function hasHigherPriorityStatus(s: SessionInfo): boolean {
+  const cls = sessionStatusClass(s);
+  return cls === 'attn' || cls === 'busy' || cls === 'err' || !!s.autoResume || !!s.autoResumePaused;
+}
+
+/** Whether a session should display the "completed, unread" indicator in the sidebar or command palette. */
+export function isSessionUnread(s: SessionInfo, opts: { unseen: boolean; active: boolean }): boolean {
+  if (opts.active || !opts.unseen) return false;
+  if (s.tool === 'files' || s.tool === 'browser' || s.mode !== 'structured') return false;
+  return !hasHigherPriorityStatus(s);
+}
+
+/** Whether the context menu should offer "Mark as Read" / "Mark as Unread" for this session. */
+export function canToggleReadState(s: SessionInfo): boolean {
+  if (s.tool === 'files' || s.tool === 'browser' || s.mode !== 'structured') return false;
+  if (!s.turn?.endedAt) return false;
+  return !hasHigherPriorityStatus(s);
+}
+
+/** Resolve the single primary status indicator shown in a sidebar session row's right slot. */
+export function resolveMainStatus(s: SessionInfo, opts: { unseen: boolean; active: boolean }): SidebarMainStatus {
+  if (s.tool === 'files' || s.tool === 'browser') return { kind: 'none' };
+  if (s.pendingPermissions > 0) return { kind: 'attn-count', count: s.pendingPermissions };
+  const cls = sessionStatusClass(s);
+  if (cls === 'attn') return { kind: 'attn' };
+  if (cls === 'busy') return { kind: 'busy' };
+  if (cls === 'err') return { kind: 'err' };
+  if (s.autoResume) return { kind: 'wait', at: s.autoResume.at };
+  if (s.autoResumePaused) return { kind: 'paused' };
+  if (isSessionUnread(s, opts)) return { kind: 'unread' };
+  return { kind: 'none' };
+}
+
+/** Pick the higher-priority summary kind between two candidates. */
+export function pickGroupSummary(cur: GroupSummaryKind | null, next: GroupSummaryKind | null): GroupSummaryKind | null {
+  if (!next) return cur;
+  if (!cur || GROUP_SUMMARY_PRIO[next] < GROUP_SUMMARY_PRIO[cur]) return next;
+  return cur;
+}
+
+export const SEEN_MAX = 400;
+export const MANUAL_UNREAD_MAX = 200;
+
+/** Record seen timestamps and clear any matching manual unread marks; caps `seen` at `maxEntries`. */
+export function applyMarkSeen(
+  seen: Record<string, number>,
+  manualUnread: Record<string, number>,
+  items: readonly { key: string; endedAt?: number }[],
+  now: number,
+  maxEntries = SEEN_MAX,
+): { seenChanged: boolean; unreadChanged: boolean } {
+  let seenChanged = false;
+  let unreadChanged = false;
+  for (const it of items) {
+    const val = Math.max(seen[it.key] ?? 0, it.endedAt ?? now);
+    if (seen[it.key] !== val) {
+      seen[it.key] = val;
+      seenChanged = true;
+    }
+    if (it.key in manualUnread) {
+      delete manualUnread[it.key];
+      unreadChanged = true;
+    }
+  }
+  if (seenChanged) {
+    const keys = Object.keys(seen);
+    if (keys.length > maxEntries) {
+      keys.sort((a, b) => seen[a] - seen[b]);
+      for (const k of keys.slice(0, keys.length - maxEntries)) delete seen[k];
+    }
+  }
+  return { seenChanged, unreadChanged };
+}
+
+/** Record a manual unread mark in a dedicated map so `ov-seen` LRU eviction never drops older unread sessions. */
+export function applyMarkUnread(
+  manualUnread: Record<string, number>,
+  k: string,
+  endedAt: number,
+  maxEntries = MANUAL_UNREAD_MAX,
+): boolean {
+  if (!endedAt) return false;
+  if (manualUnread[k] === endedAt) return false;
+  manualUnread[k] = endedAt;
+  const keys = Object.keys(manualUnread);
+  if (keys.length > maxEntries) {
+    keys.sort((a, b) => manualUnread[a] - manualUnread[b]);
+    for (const old of keys.slice(0, keys.length - maxEntries)) delete manualUnread[old];
+  }
+  return true;
+}
+
+/** Whether a session's latest completed turn is unseen on this device (explicit manual unread overrides `since` and `seen`). */
+export function isTurnUnseen(params: {
+  endedAt?: number;
+  seenAt?: number;
+  manualUnreadAt?: number;
+  since: number;
+  isSideChat: boolean;
+  sideHostInitialized: boolean;
+}): boolean {
+  const { endedAt, seenAt, manualUnreadAt, since, isSideChat, sideHostInitialized } = params;
+  if (!endedAt) return false;
+  if (manualUnreadAt !== undefined && endedAt >= manualUnreadAt) return true;
+  if (isSideChat) {
+    if (!sideHostInitialized) return false;
+    return endedAt > (seenAt ?? 0);
+  }
+  return endedAt > Math.max(since, seenAt ?? 0);
+}

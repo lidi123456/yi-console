@@ -10,11 +10,23 @@ import { writeClipboard } from '../clipboard';
 import { openBrowserProfileModal } from './BrowserProfileModal';
 import { deleteDirSessions, openTerminal, renameSession, sessionMenu } from './SessionActions';
 import { sideChatTitle } from '../sideChat';
-import { Icon, ToolBadge } from './Icon';
+import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { MOD } from './Palette';
 import { BotsSections } from './BotsSection';
 import { SettingsSidebarPane } from './settings/SettingsSidebar';
-import { countAttentionSessions, sideActiveStatus, type SideActiveKind } from '../overview';
+import { countAttentionSessions, sideActiveStatus, unseenTurn, useSeenVersion } from '../overview';
+import {
+  GROUP_SUMMARY_PRIO,
+  isSessionUnread,
+  isTerminalLiveSession,
+  pickGroupSummary,
+  resolveMainStatus,
+  sessionStatusClass,
+  type GroupSummaryKind,
+  type SidebarSideKind,
+} from '../sidebarStatus';
+
+export { sessionStatusClass };
 
 const tx = getT('sidebar');
 
@@ -28,14 +40,6 @@ function StatusDot({ s }: { s?: string }) {
 
 function hostIcon(kind: string) {
   return kind === 'local' ? 'laptop' : kind === 'relay' || kind === 'proxy' ? 'cloud' : 'server';
-}
-
-export function sessionStatusClass(s: SessionInfo) {
-  if (s.pendingPermissions > 0 || s.status === 'waiting-permission') return 'attn';
-  if (s.status === 'running' || s.status === 'starting') return 'busy';
-  if (s.status === 'error') return 'err';
-  if (s.status === 'exited') return 'off';
-  return 'idle';
 }
 
 function hostStatusLabel(s?: string) {
@@ -83,33 +87,38 @@ function shortAgo(ms: number): string {
   return `${t.getMonth() + 1}/${t.getDate()}`;
 }
 
-const SIDE_PRIO: Record<SideActiveKind, number> = { attn: 0, busy: 1, err: 2, wait: 3 };
-
 interface SideSummary {
-  cls: SideActiveKind | null;
+  cls: SidebarSideKind | null;
   pending: number;
   waitAt?: number;
-  active: { s: SessionInfo; kind: SideActiveKind }[];
+  active: { s: SessionInfo; kind: SidebarSideKind }[];
 }
 
-function summarizeActiveSides(sides: readonly SessionInfo[] | undefined, now: number): SideSummary {
+function sideKindOf(hostId: string, s: SessionInfo, now: number): SidebarSideKind | null {
+  const active = sideActiveStatus(s, now);
+  if (active) return active;
+  if (isSessionUnread(s, { unseen: unseenTurn(hostId, s), active: false })) return 'unread';
+  return null;
+}
+
+function summarizeActiveSides(hostId: string, sides: readonly SessionInfo[] | undefined, now: number): SideSummary {
   if (!sides?.length) return { cls: null, pending: 0, active: [] };
-  const active: { s: SessionInfo; kind: SideActiveKind }[] = [];
+  const active: { s: SessionInfo; kind: SidebarSideKind }[] = [];
   let pending = 0;
   let waitAt: number | undefined;
   for (const s of sides) {
-    const kind = sideActiveStatus(s, now);
+    const kind = sideKindOf(hostId, s, now);
     if (!kind) continue;
     active.push({ s, kind });
     pending += s.pendingPermissions;
     if (s.autoResume && (waitAt === undefined || s.autoResume.at < waitAt)) waitAt = s.autoResume.at;
   }
   if (!active.length) return { cls: null, pending: 0, active: [] };
-  active.sort((a, b) => SIDE_PRIO[a.kind] - SIDE_PRIO[b.kind] || b.s.updatedAt - a.s.updatedAt);
+  active.sort((a, b) => GROUP_SUMMARY_PRIO[a.kind] - GROUP_SUMMARY_PRIO[b.kind] || b.s.updatedAt - a.s.updatedAt);
   return { cls: active[0].kind, pending, waitAt, active };
 }
 
-function sideStatusLabel(s: SessionInfo, kind: SideActiveKind): string {
+function sideStatusLabel(s: SessionInfo, kind: SidebarSideKind): string {
   switch (kind) {
     case 'attn':
       return s.pendingPermissions > 0 || s.status === 'waiting-permission'
@@ -125,10 +134,12 @@ function sideStatusLabel(s: SessionInfo, kind: SideActiveKind): string {
       return tx('error');
     case 'wait':
       return tx('sideChatWaitingLimit', { v: clock(s.autoResume!.at) });
+    case 'unread':
+      return tx('completedUnread');
   }
 }
 
-function groupSummaryTitle(kind: SideActiveKind): string {
+function groupSummaryTitle(kind: GroupSummaryKind): string {
   switch (kind) {
     case 'attn':
       return tx('sessionWaitingForApproval');
@@ -138,10 +149,15 @@ function groupSummaryTitle(kind: SideActiveKind): string {
       return tx('sessionError');
     case 'wait':
       return tx('sessionWaitingLimit');
+    case 'unread':
+      return tx('sessionUnread');
   }
 }
 
-function GroupSummaryMark({ kind }: { kind: SideActiveKind }) {
+function GroupSummaryMark({ kind }: { kind: GroupSummaryKind }) {
+  if (kind === 'busy') {
+    return <StatusSpinner size={11} title={groupSummaryTitle(kind)} />;
+  }
   if (kind === 'wait') {
     return (
       <span className="row-wait" title={groupSummaryTitle(kind)}>
@@ -170,19 +186,24 @@ function SessionRow({
   const cls = sessionStatusClass(s);
   const wt = s.worktree;
   const wtBranch = wt ? wt.branch.replace(/^yi\//, '') : '';
-  const side = summarizeActiveSides(sides, now);
-  // Only show states that need attention: awaiting approval, running, error, auto-resume; otherwise show the time
+  const termLive = isTerminalLiveSession(s);
+  const main = resolveMainStatus(s, { unseen: unseenTurn(hostId, s), active });
+  const unread = main.kind === 'unread';
+  const side = summarizeActiveSides(hostId, sides, now);
+  // Show actionable states (approval, running, error, auto-resume) and unread completions; otherwise show the time
   const mainStatus =
-    s.pendingPermissions > 0 ? (
-      <span className="pill pill-attn">{s.pendingPermissions}</span>
-    ) : cls === 'attn' || cls === 'busy' || cls === 'err' ? (
-      <span className={`sdot sdot-${cls}`} />
-    ) : s.autoResume ? (
+    main.kind === 'attn-count' ? (
+      <span className="pill pill-attn">{main.count}</span>
+    ) : main.kind === 'busy' ? (
+      <StatusSpinner size={13} />
+    ) : main.kind === 'attn' || main.kind === 'err' || main.kind === 'unread' ? (
+      <span className={`sdot sdot-${main.kind}`} />
+    ) : main.kind === 'wait' ? (
       <span className="row-time row-wait">
         <Icon name="clock" size={11} />
-        {clock(s.autoResume.at)}
+        {clock(main.at)}
       </span>
-    ) : s.autoResumePaused ? (
+    ) : main.kind === 'paused' ? (
       <span className="row-time row-wait row-paused">
         <Icon name="pause" size={11} />
         {tx('autoResumePausedShort')}
@@ -191,7 +212,11 @@ function SessionRow({
   const sideStatus =
     side.pending > 0 ? (
       <span className="pill pill-attn pill-side">{side.pending}</span>
-    ) : side.cls === 'attn' || side.cls === 'busy' || side.cls === 'err' ? (
+    ) : side.cls === 'busy' ? (
+      <span className="side-spin-halo">
+        <StatusSpinner size={11} />
+      </span>
+    ) : side.cls === 'attn' || side.cls === 'err' || side.cls === 'unread' ? (
       <span className={`sdot sdot-${side.cls} sdot-side`} />
     ) : side.cls === 'wait' && side.waitAt ? (
       <span className="row-time row-wait row-wait-side">
@@ -211,10 +236,11 @@ function SessionRow({
       <span className="row-badge">
         <ToolBadge tool={s.tool} size={16} />
         {s.mode === 'terminal' && s.tool !== 'shell' && (
-          <span className="row-badge-term">
+          <span className={`row-badge-term ${termLive ? 'is-live' : ''}`}>
             <Icon name="terminal" size={9} />
           </span>
         )}
+        {s.tool === 'shell' && termLive && <span className="row-badge-live" aria-hidden="true" />}
       </span>
       <span className="session-title">
         {s.tool === 'browser' && s.browser && (
@@ -228,22 +254,40 @@ function SessionRow({
           </span>
         )}
       </span>
-      {(s.queued?.length ?? 0) > 0 && <span className="pill" title={tx('queuedMessages')}>{s.queued!.length}</span>}
       <span className="row-end">
+        {(s.queued?.length ?? 0) > 0 && (
+          <span className="row-queued" title={tx('queuedMessages')}>
+            +{s.queued!.length}
+          </span>
+        )}
         {mainStatus}
         {sideStatus}
         {!mainStatus && !sideStatus && <span className="row-time">{shortAgo(s.updatedAt)}</span>}
       </span>
     </>
   );
+  const mainStateLabel =
+    s.tool === 'files'
+      ? tx('files')
+      : s.restartInterrupted
+        ? tx('interruptedByRestart')
+        : s.autoResume
+          ? tx('usageLimitReachedContinuesAt', { v: clock(s.autoResume.at) })
+          : s.autoResumePaused
+            ? tx('autoResumePausedTooltip')
+            : unread
+              ? tx('completedUnread')
+              : termLive
+                ? tx('terminalActive')
+                : statusText(cls);
   const rowTitle =
     s.tool === 'browser' && s.browser
       ? `${s.title || tx('newSession')}\n${s.browser.profileName} · ${s.browser.engine === 'cdp' ? 'Chrome (CDP)' : tx('nativeWebviewEngine')}${s.browser.tabs?.length ? ` · ${tx('tabsCount', { count: s.browser.tabs.length })}` : ''}${sideTip ? `\n${sideTip}` : ''}`
-      : `${s.title || tx('newSession')}\n${s.cwd}\n${s.tool === 'files' ? tx('files') : s.autoResume ? tx('usageLimitReachedContinuesAt', { v: clock(s.autoResume.at) }) : s.autoResumePaused ? tx('autoResumePausedTooltip') : statusText(cls)}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
+      : `${s.title || tx('newSession')}\n${s.cwd}\n${mainStateLabel}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
   return (
     <div className={`session-row-wrap ${active ? 'active' : ''} ${wt ? 'has-wt' : ''}`}>
       <button
-        className={`session-row s-${cls} ${active ? 'active' : ''} ${wt ? 'row-wt' : ''}`}
+        className={`session-row s-${cls} ${active ? 'active' : ''} ${unread ? 'is-unread' : ''} ${wt ? 'row-wt' : ''}`}
         onClick={() => navigate({ kind: 'session', hostId, sessionId: s.id })}
         onContextMenu={(e) => openMenu(e, sessionMenu(hostId, s))}
         onKeyDown={(e) => {
@@ -426,6 +470,7 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
   const id = h.config.id;
   const sessions = useStore((s) => s.sessions[id]);
   const view = useStore((s) => s.view);
+  const seenV = useSeenVersion();
   const [collapsed, setCollapsed] = useState<boolean>(() => lsGet(`collapse-${id}`, false));
   // Directories whose "Earlier" list is expanded ('' = the flat list in time layout); not remembered
   const [showOld, setShowOld] = useState<string[]>([]);
@@ -473,14 +518,15 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
     const rest = all.filter((s) => !s.pinned);
     const browsers = rest.filter((s) => s.tool === 'browser');
     const nonBrowserRest = rest.filter((s) => s.tool !== 'browser');
-    // Only ended sessions idle past the threshold; never while searching or while a side chat is active
+    // Only ended sessions idle past the threshold; never while searching, unread, or while a side chat is active/unread
     const staleMs = staleDays * 86400_000;
     const isOld = (s: SessionInfo) =>
       !q &&
       staleMs > 0 &&
       (s.status === 'exited' || s.status === 'error') &&
       now - s.updatedAt > staleMs &&
-      summarizeActiveSides(sideByParent.get(s.id), now).cls === null;
+      !isSessionUnread(s, { unseen: unseenTurn(id, s), active: false }) &&
+      summarizeActiveSides(id, sideByParent.get(s.id), now).cls === null;
     const split = (list: SessionInfo[]) => ({ recent: list.filter((s) => !isOld(s)), old: list.filter(isOld) });
     // Sessions arrive newest first, so directories with only old sessions naturally end up at the bottom
     const m = new Map<string, SessionInfo[]>();
@@ -491,16 +537,20 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
     }
     const groups = [...m.entries()].map(([cwd, list]) => ({ cwd, list, ...split(list) }));
     return { pinned, browsers, groups, flat: split(rest), matched: all.length, sideByParent };
-  }, [sessions, q, staleDays, now]);
+    // seenV: summarizeActiveSides reads unseen turn state for side chats
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, sessions, q, staleDays, now, seenV]);
 
-  const summarizeGroup = (list: SessionInfo[]): SideActiveKind | null => {
-    let best: SideActiveKind | null = null;
-    const pick = (k: SideActiveKind | null) => {
-      if (k && (!best || SIDE_PRIO[k] < SIDE_PRIO[best])) best = k;
-    };
+  const isActive = (s: SessionInfo) => view.kind === 'session' && view.hostId === id && view.sessionId === s.id;
+
+  const summarizeGroup = (list: SessionInfo[]): GroupSummaryKind | null => {
+    let best: GroupSummaryKind | null = null;
     for (const s of list) {
-      pick(sideActiveStatus(s, now));
-      pick(summarizeActiveSides(sideByParent.get(s.id), now).cls);
+      best = pickGroupSummary(best, sideActiveStatus(s, now));
+      if (isSessionUnread(s, { unseen: unseenTurn(id, s), active: isActive(s) })) {
+        best = pickGroupSummary(best, 'unread');
+      }
+      best = pickGroupSummary(best, summarizeActiveSides(id, sideByParent.get(s.id), now).cls);
       if (best === 'attn') return 'attn';
     }
     return best;
@@ -526,7 +576,6 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
   };
 
   if (q && matched === 0) return null;
-  const isActive = (s: SessionInfo) => view.kind === 'session' && view.hostId === id && view.sessionId === s.id;
   return (
     <div className="host-block">
       <div

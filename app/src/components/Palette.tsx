@@ -4,8 +4,9 @@ import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessi
 import { renameSession } from './SessionActions';
 import { TOOL_LABEL } from '../types';
 import { basename, fuzzyScore, timeAgo } from '../util';
-import { Icon, ToolBadge } from './Icon';
-import { sessionStatusClass } from './Sidebar';
+import { Icon, StatusSpinner, ToolBadge } from './Icon';
+import { unseenTurn, useSeenVersion } from '../overview';
+import { isSessionUnread, sessionStatusClass } from '../sidebarStatus';
 
 const t = getT('palette');
 
@@ -136,6 +137,8 @@ export function Palette() {
   const open = useStore((s) => s.palette);
   const hosts = useStore((s) => s.hosts);
   const sessions = useStore((s) => s.sessions);
+  const view = useStore((s) => s.view);
+  const seenV = useSeenVersion();
   const [, lang] = useLang();
   const [q, setQ] = useState('');
   const [sel, setSel] = useState(0);
@@ -153,14 +156,24 @@ export function Palette() {
   const entries = useMemo(() => {
     if (!open) return [];
     const hostName = (id: string) => hosts.find((h) => h.config.id === id)?.config.name ?? '';
-    const sess: Entry[] = orderedSessions().map(({ hostId, s }) => ({
-      key: `s-${hostId}-${s.id}`,
-      label: s.title || t('untitledSession'),
-      sub: `${TOOL_LABEL[s.tool]} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
-      tool: s.tool,
-      cls: sessionStatusClass(s),
-      run: () => navigate({ kind: 'session', hostId, sessionId: s.id }),
-    }));
+    const sess: Entry[] = orderedSessions().map(({ hostId, s }) => {
+      const cls = sessionStatusClass(s);
+      const isCur = view.kind === 'session' && view.hostId === hostId && view.sessionId === s.id;
+      const badgeCls =
+        cls === 'busy' || cls === 'attn' || cls === 'err'
+          ? cls
+          : isSessionUnread(s, { unseen: unseenTurn(hostId, s), active: isCur })
+            ? 'unread'
+            : undefined;
+      return {
+        key: `s-${hostId}-${s.id}`,
+        label: s.title || t('untitledSession'),
+        sub: `${TOOL_LABEL[s.tool]} · ${hostName(hostId)} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)} · ${timeAgo(s.updatedAt)}`,
+        tool: s.tool,
+        cls: badgeCls,
+        run: () => navigate({ kind: 'session', hostId, sessionId: s.id }),
+      };
+    });
     const v = getState().view;
     const activeHostId =
       ('hostId' in v && v.hostId && hosts.some((h) => h.config.id === v.hostId && h.status.status === 'connected')
@@ -213,8 +226,9 @@ export function Palette() {
       .map((x) => x.e)
       .slice(0, 40);
     return [...ranked, search];
+    // seenV: unseenTurn reads the seen marks
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, q, hosts, sessions, lang]);
+  }, [open, q, hosts, sessions, view, lang, seenV]);
 
   useEffect(() => {
     navMode.current = 'key';
@@ -278,7 +292,7 @@ export function Palette() {
             >
               {e.tool ? <ToolBadge tool={e.tool} size={18} /> : <Icon name={e.icon ?? 'chat'} size={16} />}
               <span className="palette-label truncate">{e.label}</span>
-              {e.cls && <span className={`sdot sdot-${e.cls}`} />}
+              {e.cls === 'busy' ? <StatusSpinner size={12} /> : e.cls && <span className={`sdot sdot-${e.cls}`} />}
               {e.sub && <span className="palette-sub truncate">{e.sub}</span>}
             </button>
           ))}

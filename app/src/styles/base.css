@@ -411,6 +411,10 @@ textarea {
   background: var(--ok);
 }
 
+.sdot-unread {
+  background: var(--unread);
+}
+
 .sdot-busy {
   background: var(--unread);
   animation: pulse 1.2s infinite;
@@ -422,6 +426,19 @@ textarea {
 
 .sdot-err {
   background: var(--err);
+}
+
+.status-spin {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--unread);
+  flex: none;
+}
+
+.status-spin svg {
+  display: block;
+  animation: spin 0.85s linear infinite;
 }
 
 .tool-badge {

@@ -87,5 +87,9 @@
   "hostTooltipExpand": "{{name}}\n{{status}}\nClick to expand, right-click for more",
   "hostTooltipCollapse": "{{name}}\n{{status}}\nClick to collapse, right-click for more",
   "dirTooltipExpand": "{{cwd}}\nClick to expand, right-click for more",
-  "dirTooltipCollapse": "{{cwd}}\nClick to collapse, right-click for more"
+  "dirTooltipCollapse": "{{cwd}}\nClick to collapse, right-click for more",
+  "completedUnread": "Completed, unread",
+  "interruptedByRestart": "Interrupted by restart",
+  "terminalActive": "Terminal running",
+  "sessionUnread": "Session has unread output"
 }

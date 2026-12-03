@@ -25,7 +25,7 @@ import { LimitDock } from './LimitDock';
 import { WorktreeDock } from './WorktreeDock';
 import { Composer, FILE_MAX, startReeditToComposer, uploadChunked } from './Composer';
 import { extractDroppedEntries, hasExternalFiles, planChatDrop, resolveDroppedLocalPaths } from '../dropFiles';
-import { Icon, ToolBadge } from './Icon';
+import { Icon, StatusSpinner, ToolBadge } from './Icon';
 import { PromptOutlinePanel, PromptOutlineSheet, PromptStickyBar, PromptTickRail, buildPromptEntries, type PromptEntry } from './PromptNav';
 import { TermTools, TerminalView } from './TerminalView';
 import { StatusLine } from './StatusLine';
@@ -767,7 +767,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                   setSideMenuAnchor({ right: r.right, bottom: r.bottom + 4 });
                 }}
               >
-                {attnSideCount > 0 ? <span className="wp-side-dot attn" /> : liveSideCount > 0 ? <span className="wp-side-dot running" /> : <Icon name="sideChat" size={13} />}
+                {attnSideCount > 0 ? <span className="wp-side-dot attn" /> : liveSideCount > 0 ? <StatusSpinner size={12} /> : <Icon name="sideChat" size={13} />}
                 <span>{t('sideChatsCount', { count: sideChats.length })}</span>
                 <Icon name="down" size={11} />
               </button>
