@@ -12,20 +12,28 @@ AI coding tools like Claude Code and Codex live in the terminal. Several session
 
 Yi Console brings them together:
 
-- **Many tools, one interface**: Claude Code, Codex, Cursor, Kiro, Qoder, CodeBuddy, Antigravity, plus a plain terminal.
-- **Sessions that don't die**: a background service on each machine hosts every session. Close the window, put the computer to sleep, or send the phone app to the background, and the tools keep working; come back and pick up where you left off.
-- **Two views, switch any time**: a chat view (messages, tool calls, file changes, approval buttons) or the tool's own terminal UI. Switch the same session back and forth without losing context.
-- **Remote machines**: connect to servers over SSH, with automatic deployment on first connect and nothing to install by hand. Reach computers on a home or office network from your phone or another computer through a relay, end-to-end encrypted.
-- **A handy workspace**: file browsing and editing, git changes and diffs, full-text search, built-in browser tabs (on Windows the page is embedded natively, so sites that refuse to be framed still open), port forwarding, and a bottom terminal panel.
-- **AI browser**: the AI opens pages in its own Chrome / Edge, clicks, fills forms, and reads requests and the console, for example to test the app you're developing. The page shows live in the file panel, and you can take over or stop it at any time.
-- **Computer use**: the AI operates the signed-in Windows or macOS desktop of a host: opens apps, clicks, types, and brings screenshots back to the chat.
-- **External MCP servers**: configure them once in host settings and choose which tools get them; every tool's chat view can use them.
-- **Bots** (desktop app): always-on AI sessions that take messages from plugins such as GitHub and Feishu, answer themselves or send out task sessions to do the work, and only call you when a person is needed. Phones can view and manage them remotely.
-- **Multiple accounts**: save several sign-ins and API keys per tool, switch them inside a session, and move on to the next account in order when quota runs out; after a quota resets, "continue" is sent automatically.
-- **Usage at a glance**: tokens, cost and account quotas per tool; system notifications when a reply finishes or needs approval.
-- **Continue earlier work**: import each tool's own history sessions and keep chatting, or hand a session over to a different tool.
+### Multi-tool sessions & chat
+- **Many tools, one interface**: Claude Code, Codex, Cursor, Kiro, Qoder, CodeBuddy, Antigravity, plus plain terminals, standalone file workspaces, and standalone Web Browser sessions.
+- **Sessions that don't die**: a background service on each machine hosts every session. Close the window, put the computer to sleep, or send the phone app to the background, and the tools keep working; come back and pick up where you left off. Android also includes a dual-process background service for persistent connections and native notifications.
+- **Seamless chat & terminal workflow**: switch any session between the chat view (messages, tool calls, file changes, approval buttons) and the tool's own terminal UI without losing context. Steer active turns mid-flight (Claude Code, Codex, Antigravity, Qoder, CodeBuddy, Kiro), queue messages durably across daemon restarts, invoke `/<skill>` commands uniformly across tools, render Mermaid diagrams and KaTeX math, and jump around with the prompt outline and history bar.
+- **Continue earlier work**: batch-import external CLI history grouped by project (without spawning processes), `@`-reference other sessions, or hand a session over to another AI tool via `yi_console`.
 
-Runs on Windows, macOS and Linux desktops, and on Android phones (you can build an iOS development package yourself). The desktop and Android apps update themselves in the app. The UI is available in English and Chinese.
+### Workspace, Git worktrees & AI code review
+- **A handy code workspace**: file tree and CodeMirror editor, `Ctrl/Cmd+Click` Go to Definition and Peek References (20+ built-in languages plus Universal Ctags fallback), independent diff tabs with a VS Code-style overview ruler, regex search and replace, port forwarding, and a bottom terminal panel.
+- **Git worktree isolation & per-turn checkpoints**: new sessions in Git repos default to an isolated worktree with automatic semantic session/branch naming, live branch renaming, and a branch/worktree manager. Hidden per-turn git checkpoints let you inspect and edit Uncommitted, Branch, or single-Turn diffs.
+- **Cross-tool read-only AI review & side chats**: open parallel read-only AI code reviews or helper side chats right inside the workspace panel, view inline diff review cards, filter by severity, and adopt findings into the main session in one click.
+
+### Browsers, computer use & AI extensions
+- **Standalone Web Browser & AI browser**: browse across multiple tabs with persistent cookie/cache containers, global shared bookmarks, a downloads manager, F12 DevTools, and a built-in Ask AI copilot (natively embedded via WebView2 on Windows, with one-click switch to host Chrome CDP). You can also enable the AI browser inside any chat session so the AI operates an isolated Chrome / Edge, inspects network requests and the console, and streams live in the panel where you can take over or stop it at any time.
+- **Computer use**: the AI operates the signed-in Windows or macOS desktop of a host — opens apps, clicks, types, and brings screenshots back to the chat.
+- **Cross-tool long-term memory & external MCP**: host-wide and per-project personal Markdown memory (stored outside git repositories) delivered progressively to all 7 AI tools, with confirm/undo controls and import from `.cursor/rules`, `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, etc. External MCP servers are configured once per host and assigned per tool.
+- **Bots & connectors** (desktop app): always-on AI sessions connected to sandboxed WASM connectors such as GitHub and Feishu, with SOPs, scheduled routines, draft approvals, tiered memory, and automated task spawning — only calling you when a person is needed. Phones can view and manage them remotely.
+
+### Overview, accounts & remote access
+- **Overview board, multi-account & usage insights**: a four-column status board (Needs You, Running, To Review, Idle / Ended), a collapsible New Session insights card (tokens, cost, 365-day activity heatmap, multi-host and custom date filters), and a parallel multi-account Quota view. Save multiple logins and API keys per tool, switch accounts in-session, fail over automatically when quota runs out, and auto-continue once quota resets.
+- **Remote machines**: connect to servers over SSH with automatic background service deployment on first connect — nothing to install by hand and no ports opened. Reach computers on a home or office network from your phone or another computer via QR pairing through an end-to-end encrypted relay.
+
+Runs on Windows, macOS and Linux desktops, and on Android phones (with a dual-process background service and native in-app browser; you can also build an iOS development package yourself). The desktop and Android apps update themselves in the app. The UI is available in English and Chinese.
 
 ## Install
 
@@ -36,7 +44,7 @@ Runs on Windows, macOS and Linux desktops, and on Android phones (you can build 
    | Windows | `*-setup.exe` or `.msi` |
    | macOS | `.dmg` |
    | Linux | `.deb`, `.rpm` or `.AppImage` |
-   | Android | `yi-console.apk` |
+   | Android | `.apk` |
 
    The packages aren't code-signed yet: on Windows, SmartScreen may warn you; click "More info → Run anyway". On macOS, the first time, right-click the app in Finder and choose "Open".
 
@@ -52,22 +60,22 @@ Runs on Windows, macOS and Linux desktops, and on Android phones (you can build 
    | CodeBuddy Code | `npm i -g @tencent-ai/codebuddy-code`, run `codebuddy` and type `/login` |
    | Antigravity CLI | Install `agy` and run it once to sign in (`agy acp --login` on a remote host) |
 
-   You can also skip the AI tools and use it just as a terminal.
+   You can also skip the AI tools and use it just as a terminal, file workspace, or browser.
 
 ## Quick start
 
-1. Open Yi Console. "Local" appears on the left, and the background service starts automatically; there's nothing else to install.
-2. Click "New Session", pick a tool and a working directory, and choose the chat or terminal view.
-3. Describe what you want in the input box. When the AI wants to edit files or run commands, an approval card appears; you can also switch to "Accept Edits" or "Bypass All" at the bottom left of the input box.
-4. The folder button at the top right opens the workspace: browse files and review changes and diffs.
-5. Closing the window is fine; the tool keeps working in the background. You'll get a system notification when it's done, and the result is there when you open the app again.
+1. Open Yi Console — it opens directly onto the New Session page. "Local" starts and connects to the background service automatically, with nothing else to install.
+2. Pick a host, working directory (Git repos default to an isolated worktree so parallel sessions don't collide), tool, and chat or terminal view.
+3. Describe what you want in the input box. When the AI wants to edit files or run commands, an approval card appears; you can also change permission mode ("Accept Edits" or "Bypass All") at the bottom left of the input box, and steer mid-turn or queue follow-up messages while the AI is working.
+4. Click the workspace button at the top right to browse and edit files, `Ctrl/Cmd+Click` to jump to definitions, inspect Uncommitted / Branch / Turn diffs, or start a read-only AI code review or side chat.
+5. Closing the desktop window won't interrupt AI sessions — the background service keeps them running so you can pick up where you left off when you reopen the app. While the app is running (or in the background on Android), you'll also receive system notifications when a turn finishes or needs approval.
 
 See the [user guide](docs/guide.en.md) for more.
 
 ## Connecting to other machines
 
-- **SSH servers**: add a host under "Add / Manage Hosts", or import from `~/.ssh/config`. On first connect, Yi Console uploads and starts the background service on the server automatically. Nothing needs to be installed on the server by hand, and no ports are opened there.
-- **Reaching this computer from a phone or another computer**: when the computer is on an internal network that can't be reached from outside, go through a relay. First deploy the relay (a small standalone program) on a server with a public address, then generate a QR code on the computer and scan it with your phone to pair. Data is end-to-end encrypted; the relay can't see the content.
+- **SSH servers**: click "Add / Manage Hosts" in the sidebar (or open Settings via the bottom-left gear → Connection & Remote) to add a host, or import from `~/.ssh/config`. On first connect, Yi Console uploads and starts the background service on the server automatically. Nothing needs to be installed on the server by hand, and no ports are opened there.
+- **Reaching this computer from a phone or another computer**: when the computer is on an internal network that can't be reached from outside, go through a relay. First deploy the relay (a small standalone program) on a server with a public address, then generate a QR code under Connection & Remote on the computer and scan it with your phone to pair. Data is end-to-end encrypted; the relay can't see the content.
 
 See [Remote access and relay](docs/remote.en.md) for step-by-step instructions.
 
@@ -76,7 +84,7 @@ See [Remote access and relay](docs/remote.en.md) for step-by-step instructions.
 ```
   Desktop / mobile app                     Browser (yi-web, for development)
         │
-        ├── local ───────────────── yi-agentd ── Claude Code / Codex / Cursor / Kiro / Qoder / CodeBuddy / Antigravity / terminal
+        ├── local ───────────────── yi-agentd ── Claude Code / Codex / Cursor / Kiro / Qoder / CodeBuddy / Antigravity / terminal / files / browser
         ├── SSH ─────────────────── yi-agentd ── …
         └── relay (end-to-end) ──── yi-agentd ── …
 ```
@@ -89,7 +97,7 @@ Each machine runs a background service, `yi-agentd`, which starts and hosts the 
 - [Remote access and relay](docs/remote.en.md): SSH hosts, connecting through a relay, deploying a relay server, network proxies
 - [Computer use](docs/computer-use.en.md): what is supported, permissions, how to use it
 - [External MCP servers](docs/mcp.en.md)
-- [Writing Bot plugins](docs/connectors.en.md)
+- [Writing Bot connectors](docs/connectors.en.md)
 - [Development guide](docs/development.en.md): building from source, project layout, packaging and releases
 - [Relay security design](docs/relay-security.en.md)
 - [Adding a new AI tool](docs/adding-a-tool.en.md)
