@@ -844,7 +844,10 @@ async fn read_grants_follow_queued_messages_through_hand_over() {
 #[tokio::test]
 async fn mid_turn_steer_rules_across_tools() {
     use base64::Engine;
-    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let hub = Hub::new(
+        crate::store::Store::open_memory().unwrap(),
+        DaemonSettings { session_auto_rename: Some(false), ..Default::default() },
+    );
     let png = IncomingImage {
         mime_type: "image/png".into(),
         data: base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\n"),
