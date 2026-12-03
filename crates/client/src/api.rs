@@ -879,6 +879,7 @@ impl ClientHub {
                 for x in via.iter().chain(std::iter::once(&id)) {
                     self.disconnect(x).await;
                     self.conns.lock().unwrap().remove(x);
+                    self.auto_tried.lock().unwrap().remove(x);
                 }
                 {
                     let mut st = self.store.lock().unwrap();
@@ -1294,7 +1295,9 @@ impl ClientHub {
                 Value::Null
             }
             "hosts.cancelUpgrade" => {
-                self.cancel_upgrade(&id()?);
+                let hid = id()?;
+                self.auto_tried.lock().unwrap().insert(hid.clone());
+                self.cancel_upgrade(&hid);
                 Value::Null
             }
             "client.getSettings" => {
@@ -2298,12 +2301,18 @@ impl ClientHub {
         if self.is_attempt_aborted(c) {
             let _ = Self::teardown_if_same(c, &rpc).await;
             rpc.close();
+            if !self.has_newer_live_conn(c, conn_id, config_ver) {
+                self.clear_stale_waiting_upgrade(id);
+            }
             return Ok(AttemptOutcome::Aborted);
         }
         self.client_hello(&rpc).await;
         if self.is_attempt_aborted(c) {
             let _ = Self::teardown_if_same(c, &rpc).await;
             rpc.close();
+            if !self.has_newer_live_conn(c, conn_id, config_ver) {
+                self.clear_stale_waiting_upgrade(id);
+            }
             return Ok(AttemptOutcome::Aborted);
         }
         let fg = self.lifecycle.lock().unwrap().foreground;
@@ -2312,12 +2321,32 @@ impl ClientHub {
             if self.is_attempt_aborted(c) {
                 let _ = Self::teardown_if_same(c, &rpc).await;
                 rpc.close();
+                if !self.has_newer_live_conn(c, conn_id, config_ver) {
+                    self.clear_stale_waiting_upgrade(id);
+                }
                 return Ok(AttemptOutcome::Aborted);
             }
         }
         // The same version string can still be two different builds (builds from copied sources are all +dev, and uncommitted changes keep the commit hash), so compare the build time too
         let mismatch = hello["daemonVersion"].as_str() != Some(DAEMON_VERSION)
             || hello["buildTime"].as_u64().unwrap_or(0) != yi_proto::build_time();
+        if self.is_attempt_aborted(c) {
+            let _ = Self::teardown_if_same(c, &rpc).await;
+            rpc.close();
+            if !self.has_newer_live_conn(c, conn_id, config_ver) {
+                self.clear_stale_waiting_upgrade(id);
+            }
+            return Ok(AttemptOutcome::Aborted);
+        }
+        let status = json!({
+            "status": "connected",
+            "hello": hello,
+            "versionMismatch": mismatch,
+            "clientVersion": DAEMON_VERSION,
+        });
+        // Publish connected status before evaluating/spawning auto_upgrade so auto_upgrade's
+        // still_valid check never races against the prior "connecting" status.
+        self.set_status(id, status.clone());
         match h.kind {
             HostKind::Local => {
                 tokio::spawn(self.clone().sync_proxy_hosts());
@@ -2328,14 +2357,17 @@ impl ClientHub {
             _ => {}
         }
         match self.evaluate_reconnect_upgrade(id, conn_id, config_ver, mismatch) {
-            ReconnectOutcome::Done(seq) => self.upgrade_event(
-                id,
-                "done",
-                "Upgrade complete",
-                Some(&ErrorDetail::new("upgrade.done")),
-                None,
-                seq,
-            ),
+            ReconnectOutcome::Done(seq) => {
+                self.auto_tried.lock().unwrap().remove(id);
+                self.upgrade_event(
+                    id,
+                    "done",
+                    "Upgrade complete",
+                    Some(&ErrorDetail::new("upgrade.done")),
+                    None,
+                    seq,
+                );
+            }
             ReconnectOutcome::Error(m, key, seq) => {
                 self.upgrade_event(id, "error", m, Some(&ErrorDetail::new(key)), None, seq)
             }
@@ -2350,25 +2382,32 @@ impl ClientHub {
                 });
             }
             ReconnectOutcome::None => {
-                if mismatch
+                let can_auto = mismatch
                     && config_ver == c.config_ver.load(Ordering::SeqCst)
-                    && self.should_auto_upgrade(h, &hello)
-                    && self.auto_tried.lock().unwrap().insert(id.to_string())
-                {
-                    tokio::spawn(self.clone().auto_upgrade(id.to_string(), conn_id, config_ver));
+                    && self.should_auto_upgrade(h, &hello);
+                if can_auto {
+                    if let Some((wait_gen, cancel_rx)) = self.arm_waiting_upgrade(id, c, conn_id, config_ver) {
+                        tokio::spawn(self.clone().auto_upgrade(
+                            id.to_string(),
+                            conn_id,
+                            config_ver,
+                            wait_gen,
+                            cancel_rx,
+                        ));
+                    } else if !self.has_newer_live_conn(c, conn_id, config_ver) {
+                        self.clear_stale_waiting_upgrade(id);
+                    }
+                } else if !self.has_newer_live_conn(c, conn_id, config_ver) {
+                    self.clear_stale_waiting_upgrade(id);
                 }
             }
         }
-        let status = json!({
-            "status": "connected",
-            "hello": hello,
-            "versionMismatch": mismatch,
-            "clientVersion": DAEMON_VERSION,
-        });
-        self.set_status(id, status.clone());
         if self.is_attempt_aborted(c) {
             let _ = Self::teardown_if_same(c, &rpc).await;
             rpc.close();
+            if !self.has_newer_live_conn(c, conn_id, config_ver) {
+                self.clear_stale_waiting_upgrade(id);
+            }
             return Ok(AttemptOutcome::Aborted);
         }
         let fg_now = self.lifecycle.lock().unwrap().foreground;
@@ -2380,6 +2419,9 @@ impl ClientHub {
         if self.is_attempt_aborted(c) {
             let _ = Self::teardown_if_same(c, &rpc).await;
             rpc.close();
+            if !self.has_newer_live_conn(c, conn_id, config_ver) {
+                self.clear_stale_waiting_upgrade(id);
+            }
             return Ok(AttemptOutcome::Aborted);
         }
         Ok(AttemptOutcome::Connected(rpc, status))
@@ -2677,7 +2719,11 @@ impl ClientHub {
             Some(u) if u.in_progress => ReconnectOutcome::KeepInProgress,
             Some(u) if !u.in_progress && !mismatch => {
                 let had_seq = u.seq > 0;
-                tracker.active.remove(id);
+                if let Some(old) = tracker.active.remove(id) {
+                    if let Some(tx) = old.cancel {
+                        let _ = tx.send(true);
+                    }
+                }
                 let seq = had_seq.then(|| tracker.next_seq());
                 ReconnectOutcome::ClearWaiting(seq)
             }
@@ -2735,67 +2781,151 @@ impl ClientHub {
         }
     }
 
-    /// Auto-upgrade: if turns are running, wait for them to finish (usable as normal meanwhile), then upgrade
-    async fn auto_upgrade(self: Arc<Self>, id: String, conn_id: u64, config_ver: u64) {
-        let c = self.conn(&id);
-        let (wait_gen, mut cancel_rx) = {
-            let mut tracker = self.upgrading.lock().unwrap();
-            if tracker.active.contains_key(&id) {
-                return;
-            }
-            if c.stop.load(Ordering::SeqCst)
-                || c.config_ver.load(Ordering::SeqCst) != config_ver
-                || !c.bound_rpc().is_some_and(|b| b.conn_id == conn_id)
-            {
-                return;
-            }
-            let wait_gen = tracker.next_gen();
-            let (tx, rx) = tokio::sync::watch::channel(false);
-            tracker.active.insert(
-                id.clone(),
-                ActiveUpgrade {
-                    gen: wait_gen,
-                    seq: 0,
-                    phase: "waiting".into(),
-                    message: String::new(),
-                    detail: None,
-                    progress: None,
-                    in_progress: false,
-                    restarting: false,
-                    restart_fails: 0,
-                    target_config_ver: config_ver,
-                    restart_after_conn_id: 0,
-                    cancel: Some(tx),
-                },
-            );
-            (wait_gen, rx)
+    fn arm_waiting_upgrade(
+        &self,
+        id: &str,
+        c: &HostConn,
+        conn_id: u64,
+        config_ver: u64,
+    ) -> Option<(u64, tokio::sync::watch::Receiver<bool>)> {
+        let mut tracker = self.upgrading.lock().unwrap();
+        if self.auto_tried.lock().unwrap().contains(id) {
+            return None;
+        }
+        if c.stop.load(Ordering::SeqCst)
+            || c.config_ver.load(Ordering::SeqCst) != config_ver
+            || !c.bound_rpc().is_some_and(|b| b.conn_id == conn_id && !b.rpc.is_closed())
+        {
+            return None;
+        }
+        // Never overwrite an active upload/restart (`in_progress`).
+        // If a stale `waiting` entry remains from a prior connection (e.g. fast SSH reconnect
+        // before the previous watcher exited), supersede it seamlessly without emitting a
+        // spurious `cancelled` flash, preserving its visible state until the new poll updates it.
+        let prev = match tracker.active.get(id) {
+            Some(u) if u.in_progress => return None,
+            Some(_) => tracker.active.remove(id),
+            None => None,
         };
-
-        let still_valid = |cancelled: bool| -> bool {
-            if cancelled || c.stop.load(Ordering::SeqCst) || c.config_ver.load(Ordering::SeqCst) != config_ver {
-                return false;
+        let (carry_seq, carry_msg, carry_detail) = if let Some(old) = prev {
+            if let Some(tx) = old.cancel {
+                let _ = tx.send(true);
             }
-            if !c.bound_rpc().is_some_and(|b| b.conn_id == conn_id) {
-                return false;
+            (old.seq, old.message, old.detail)
+        } else {
+            (0, String::new(), None)
+        };
+        let wait_gen = tracker.next_gen();
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tracker.active.insert(
+            id.to_string(),
+            ActiveUpgrade {
+                gen: wait_gen,
+                seq: carry_seq,
+                phase: "waiting".into(),
+                message: carry_msg,
+                detail: carry_detail,
+                progress: None,
+                in_progress: false,
+                restarting: false,
+                restart_fails: 0,
+                target_config_ver: config_ver,
+                restart_after_conn_id: 0,
+                cancel: Some(tx),
+            },
+        );
+        Some((wait_gen, rx))
+    }
+
+    fn has_newer_live_conn(&self, c: &HostConn, conn_id: u64, config_ver: u64) -> bool {
+        !c.stop.load(Ordering::SeqCst)
+            && c.config_ver.load(Ordering::SeqCst) == config_ver
+            && c.bound_rpc()
+                .is_some_and(|b| b.conn_id > conn_id && b.config_ver == config_ver && !b.rpc.is_closed())
+    }
+
+    fn clear_stale_waiting_upgrade(&self, id: &str) {
+        let ev_seq = {
+            let mut tracker = self.upgrading.lock().unwrap();
+            let Some(u) = tracker.active.get(id) else {
+                return;
+            };
+            if u.in_progress {
+                return;
+            }
+            let had_seq = u.seq > 0;
+            if let Some(old) = tracker.active.remove(id) {
+                if let Some(tx) = old.cancel {
+                    let _ = tx.send(true);
+                }
+            }
+            had_seq.then(|| tracker.next_seq())
+        };
+        if let Some(seq) = ev_seq {
+            self.upgrade_event(id, "cancelled", "", None, None, seq);
+        }
+    }
+
+    /// Auto-upgrade: if turns are running, wait for them to finish (usable as normal meanwhile), then upgrade
+    async fn auto_upgrade(
+        self: Arc<Self>,
+        id: String,
+        conn_id: u64,
+        config_ver: u64,
+        wait_gen: u64,
+        mut cancel_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let c = self.conn(&id);
+        let still_valid = |cancelled: bool| -> Option<Arc<RpcConn>> {
+            if cancelled || c.stop.load(Ordering::SeqCst) || c.config_ver.load(Ordering::SeqCst) != config_ver {
+                return None;
+            }
+            let bound = c.bound_rpc()?;
+            if bound.conn_id != conn_id || bound.rpc.is_closed() {
+                return None;
             }
             let st = c.status.lock().unwrap().clone();
             if st["status"] != "connected" || st["versionMismatch"] != json!(true) {
-                return false;
+                return None;
             }
-            self.upgrading.lock().unwrap().active.get(&id).is_some_and(|u| u.gen == wait_gen)
+            if !self
+                .upgrading
+                .lock()
+                .unwrap()
+                .active
+                .get(&id)
+                .is_some_and(|u| u.gen == wait_gen)
+            {
+                return None;
+            }
+            Some(bound.rpc)
+        };
+
+        // Copy the bool inside a tiny scope so the `watch::Ref` read-lock guard is always
+        // dropped before any subsequent `clear_waiting_upgrade_gen` -> `tx.send(true)` write lock.
+        let is_cancelled = |rx: &tokio::sync::watch::Receiver<bool>| -> bool { *rx.borrow() };
+
+        let exit_waiting = |cancelled: bool| {
+            // If a newer live connection has already replaced `c.rpc` (e.g. fast reconnect
+            // inside `finish_attempt` between `c.rpc.replace(...)` and `arm_waiting_upgrade`),
+            // let that connection's `finish_attempt` supersede or clear the waiting state
+            // rather than racing ahead and emitting a spurious `cancelled` flash.
+            if cancelled || !self.has_newer_live_conn(&c, conn_id, config_ver) {
+                self.clear_waiting_upgrade_gen(&id, wait_gen);
+            }
         };
 
         loop {
-            if !still_valid(*cancel_rx.borrow()) {
-                self.clear_waiting_upgrade_gen(&id, wait_gen);
+            let Some(rpc) = still_valid(is_cancelled(&cancel_rx)) else {
+                exit_waiting(is_cancelled(&cancel_rx));
                 return;
-            }
+            };
             let busy_res = tokio::select! {
                 _ = wait_cancelled(&mut cancel_rx) => {
-                    self.clear_waiting_upgrade_gen(&id, wait_gen);
+                    exit_waiting(true);
                     return;
                 }
-                r = self.rpc(&id, "session.list", json!({})) => r,
+                r = rpc.call("session.list", json!({})) => r,
             };
             let busy = match busy_res {
                 Ok(v) => v
@@ -2803,12 +2933,25 @@ impl ClientHub {
                     .map(|a| a.iter().filter(|s| matches!(s["status"].as_str(), Some("running" | "waiting-permission"))).count())
                     .unwrap_or(0),
                 Err(_) => {
-                    self.clear_waiting_upgrade_gen(&id, wait_gen);
-                    return;
+                    if still_valid(is_cancelled(&cancel_rx)).is_none() {
+                        exit_waiting(is_cancelled(&cancel_rx));
+                        return;
+                    }
+                    tokio::select! {
+                        _ = wait_cancelled(&mut cancel_rx) => {
+                            exit_waiting(true);
+                            return;
+                        }
+                        _ = rpc.wait_closed() => {
+                            exit_waiting(is_cancelled(&cancel_rx));
+                            return;
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => continue,
+                    }
                 }
             };
-            if !still_valid(*cancel_rx.borrow()) {
-                self.clear_waiting_upgrade_gen(&id, wait_gen);
+            if still_valid(is_cancelled(&cancel_rx)).is_none() {
+                exit_waiting(is_cancelled(&cancel_rx));
                 return;
             }
             if busy == 0 {
@@ -2821,14 +2964,18 @@ impl ClientHub {
             }
             tokio::select! {
                 _ = wait_cancelled(&mut cancel_rx) => {
-                    self.clear_waiting_upgrade_gen(&id, wait_gen);
+                    exit_waiting(true);
+                    return;
+                }
+                _ = rpc.wait_closed() => {
+                    exit_waiting(is_cancelled(&cancel_rx));
                     return;
                 }
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {}
             }
         }
         let _ = self.upgrade_inner(&id, Some(wait_gen), Some(config_ver)).await;
-        self.clear_waiting_upgrade_gen(&id, wait_gen);
+        exit_waiting(is_cancelled(&cancel_rx));
     }
 
     /// Swap in the new yi-agentd and make the old process exit; bridge / the system service restart it with the new binary, and attempt confirms the version after reconnecting
@@ -2912,6 +3059,10 @@ impl ClientHub {
                     cancel: Some(tx),
                 },
             );
+            // Record the host as tried only once an actual upgrade starts (not while merely waiting
+            // for busy sessions), so transient disconnects during `waiting` can re-arm cleanly while
+            // failed upload/restart attempts never retry in an infinite loop.
+            self.auto_tried.lock().unwrap().insert(id.to_string());
             (gen, rx)
         };
 
@@ -5638,5 +5789,581 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         t_ok.abort();
         ssh_sess.close().await;
         server_task.abort();
+    }
+
+    fn spawn_mock_daemon_rpc(
+        daemon_version: &'static str,
+        build_time: u64,
+        busy_sessions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        super::BoxR,
+        super::BoxW,
+    ) {
+        spawn_mock_daemon_rpc_with_delay(
+            daemon_version,
+            build_time,
+            busy_sessions,
+            std::time::Duration::ZERO,
+            None,
+        )
+    }
+
+    fn spawn_mock_daemon_rpc_with_delay(
+        daemon_version: &'static str,
+        build_time: u64,
+        busy_sessions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        client_state_delay: std::time::Duration,
+        on_client_state: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> (
+        tokio::task::JoinHandle<()>,
+        super::BoxR,
+        super::BoxW,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (client_s, server_s) = tokio::io::duplex(16384);
+        let peer = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                let method = v["method"].as_str().unwrap_or("");
+                if method == yi_proto::methods::CLIENT_STATE {
+                    if let Some(ref flag) = on_client_state {
+                        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if !client_state_delay.is_zero() {
+                        tokio::time::sleep(client_state_delay).await;
+                    }
+                }
+                let result = match method {
+                    "hello" => serde_json::json!({
+                        "daemonVersion": daemon_version,
+                        "buildTime": build_time,
+                    }),
+                    "session.list" => {
+                        let n = busy_sessions.load(std::sync::atomic::Ordering::SeqCst);
+                        let list: Vec<serde_json::Value> = (0..n)
+                            .map(|i| {
+                                serde_json::json!({
+                                    "id": format!("s-{i}"),
+                                    "status": if i % 2 == 0 { "running" } else { "waiting-permission" },
+                                })
+                            })
+                            .collect();
+                        serde_json::Value::Array(list)
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let resp = serde_json::json!({
+                    "id": v["id"],
+                    "result": result,
+                });
+                if sw.write_all(format!("{resp}\n").as_bytes()).await.is_err() {
+                    break;
+                }
+                if sw.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+        let (cr, cw) = tokio::io::split(client_s);
+        (peer, Box::new(cr), Box::new(cw))
+    }
+
+    async fn wait_for_condition(mut pred: impl FnMut() -> bool, desc: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !pred() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for condition: {desc}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_upgrade_arms_waiting_reliably_on_initial_connect_without_status_race() {
+        for iter in 0..10 {
+            let (_dir, hub, _events) = test_hub();
+            let id = format!("ssh-race-{iter}");
+            add_ssh_host(&hub, &id, 22).await;
+            let h = hub.host(&id).unwrap();
+            let conn = hub.conn(&id);
+            // Match ensure_loop's pre-attempt state where status is still "connecting"
+            hub.set_status(&id, serde_json::json!({"status": "connecting"}));
+
+            let busy = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
+            let (peer, cr, cw) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy);
+            let outcome = hub
+                .finish_attempt(&id, &h, &conn, 1, 0, cr, cw)
+                .await
+                .unwrap();
+            let rpc = match outcome {
+                super::AttemptOutcome::Connected(rpc, _) => rpc,
+                super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+            };
+
+            wait_for_condition(
+                || {
+                    hub.upgrading
+                        .lock()
+                        .unwrap()
+                        .active
+                        .get(&id)
+                        .is_some_and(|u| u.phase == "waiting" && u.seq > 0)
+                },
+                "waiting upgrade visible after initial connect",
+            )
+            .await;
+
+            let list = hub.call("hosts.list", serde_json::json!({})).await.unwrap();
+            assert_eq!(list["upgrades"][&id]["phase"], "waiting", "{list:?}");
+            assert_eq!(list["upgrades"][&id]["detail"]["key"], "upgrade.waitingBusy");
+            assert_eq!(list["upgrades"][&id]["detail"]["params"]["count"], 2);
+            // Waiting alone must not permanently mark auto_tried
+            assert!(!hub.auto_tried.lock().unwrap().contains(&id));
+
+            rpc.close();
+            peer.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_upgrade_rearms_after_transient_disconnect_and_fast_reconnect() {
+        let (_dir, hub, events) = test_hub();
+        add_ssh_host(&hub, "ssh-1", 22).await;
+        let h = hub.host("ssh-1").unwrap();
+        let conn = hub.conn("ssh-1");
+
+        // 1) Initial connect with 1 busy session -> enters waiting
+        hub.set_status("ssh-1", serde_json::json!({"status": "connecting"}));
+        let busy1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let (peer1, cr1, cw1) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy1);
+        let rpc1 = match hub
+            .finish_attempt("ssh-1", &h, &conn, 1, 0, cr1, cw1)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        wait_for_condition(
+            || {
+                hub.upgrading
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get("ssh-1")
+                    .is_some_and(|u| u.phase == "waiting" && u.seq > 0)
+            },
+            "initial waiting state",
+        )
+        .await;
+
+        // 2) Transient disconnect: old watcher wakes on rpc.wait_closed(), clears waiting, does NOT burn auto_tried
+        rpc1.close();
+        super::ClientHub::teardown_conn(&conn).await;
+        hub.set_status("ssh-1", serde_json::json!({"status": "disconnected"}));
+        peer1.abort();
+        wait_for_condition(
+            || !hub.upgrading.lock().unwrap().active.contains_key("ssh-1"),
+            "waiting cleared after disconnect",
+        )
+        .await;
+        assert!(!hub.auto_tried.lock().unwrap().contains("ssh-1"));
+
+        // 3) Reconnect with conn_id = 2 and 2 busy sessions -> re-arms waiting cleanly!
+        hub.set_status("ssh-1", serde_json::json!({"status": "connecting"}));
+        let busy2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let (peer2, cr2, cw2) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy2);
+        let rpc2 = match hub
+            .finish_attempt("ssh-1", &h, &conn, 2, 0, cr2, cw2)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        wait_for_condition(
+            || {
+                hub.upgrading
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get("ssh-1")
+                    .is_some_and(|u| {
+                        u.phase == "waiting"
+                            && u.detail
+                                .as_ref()
+                                .and_then(|d| d.params.get("count"))
+                                .and_then(|v| v.as_u64())
+                                == Some(2)
+                    })
+            },
+            "re-armed waiting after disconnect",
+        )
+        .await;
+
+        // 4) Fast reconnect (conn_id = 3) BEFORE conn_id = 2's watcher exits:
+        //    must supersede waiting seamlessly with no spurious `cancelled` event
+        let ev_idx_before_fast = events.lock().unwrap().len();
+        let busy3 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(3));
+        let (peer3, cr3, cw3) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy3);
+        let rpc3 = match hub
+            .finish_attempt("ssh-1", &h, &conn, 3, 0, cr3, cw3)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        wait_for_condition(
+            || {
+                hub.upgrading
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get("ssh-1")
+                    .is_some_and(|u| {
+                        u.phase == "waiting"
+                            && u.detail
+                                .as_ref()
+                                .and_then(|d| d.params.get("count"))
+                                .and_then(|v| v.as_u64())
+                                == Some(3)
+                    })
+            },
+            "fast reconnect superseded waiting with count=3",
+        )
+        .await;
+
+        // Give the old conn_id=2 task time to unwind and verify it did not emit cancelled or clear active waiting
+        rpc2.close();
+        peer2.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let list = hub.call("hosts.list", serde_json::json!({})).await.unwrap();
+        assert_eq!(list["upgrades"]["ssh-1"]["phase"], "waiting", "{list:?}");
+        assert_eq!(list["upgrades"]["ssh-1"]["detail"]["params"]["count"], 3);
+
+        let fast_evs: Vec<serde_json::Value> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(ev_idx_before_fast)
+            .filter(|e| e["type"] == "upgrade" && e["hostId"] == "ssh-1")
+            .cloned()
+            .collect();
+        assert!(
+            !fast_evs.iter().any(|e| e["phase"] == "cancelled"),
+            "fast reconnect must not emit spurious cancelled: {fast_evs:?}"
+        );
+
+        rpc3.close();
+        peer3.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_upgrade_respects_explicit_cancel_across_reconnect_and_resets_on_config_save() {
+        let (_dir, hub, _events) = test_hub();
+        add_ssh_host(&hub, "ssh-1", 22).await;
+        let h = hub.host("ssh-1").unwrap();
+        let conn = hub.conn("ssh-1");
+
+        // 1) Initial connect -> enters waiting
+        let busy1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let (peer1, cr1, cw1) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy1);
+        let rpc1 = match hub
+            .finish_attempt("ssh-1", &h, &conn, 1, 0, cr1, cw1)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        wait_for_condition(
+            || {
+                hub.upgrading
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get("ssh-1")
+                    .is_some_and(|u| u.phase == "waiting" && u.seq > 0)
+            },
+            "initial waiting before explicit cancel",
+        )
+        .await;
+
+        // 2) User explicitly cancels -> marks auto_tried and clears waiting
+        hub.call("hosts.cancelUpgrade", serde_json::json!({ "id": "ssh-1" }))
+            .await
+            .unwrap();
+        assert!(hub.auto_tried.lock().unwrap().contains("ssh-1"));
+        assert!(!hub.upgrading.lock().unwrap().active.contains_key("ssh-1"));
+
+        rpc1.close();
+        super::ClientHub::teardown_conn(&conn).await;
+        peer1.abort();
+
+        // 3) Subsequent reconnect must respect explicit cancel and NOT re-arm
+        let busy2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let (peer2, cr2, cw2) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy2);
+        let rpc2 = match hub
+            .finish_attempt("ssh-1", &h, &conn, 2, 0, cr2, cw2)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(!hub.upgrading.lock().unwrap().active.contains_key("ssh-1"));
+
+        rpc2.close();
+        super::ClientHub::teardown_conn(&conn).await;
+        peer2.abort();
+
+        // 4) Updating host config via hosts.save clears auto_tried -> reconnect arms waiting again
+        add_ssh_host(&hub, "ssh-1", 2222).await;
+        assert!(!hub.auto_tried.lock().unwrap().contains("ssh-1"));
+        let h2 = hub.host("ssh-1").unwrap();
+        let ver = conn.config_ver.load(std::sync::atomic::Ordering::SeqCst);
+        let busy3 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let (peer3, cr3, cw3) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy3);
+        let rpc3 = match hub
+            .finish_attempt("ssh-1", &h2, &conn, 3, ver, cr3, cw3)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        wait_for_condition(
+            || {
+                hub.upgrading
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get("ssh-1")
+                    .is_some_and(|u| u.phase == "waiting" && u.seq > 0)
+            },
+            "waiting armed again after hosts.save config change",
+        )
+        .await;
+
+        rpc3.close();
+        peer3.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_upgrade_promotes_when_idle_and_does_not_loop_after_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let (_dir, hub, events) = test_hub();
+        add_ssh_host(&hub, "ssh-1", closed_port).await;
+        let h = hub.host("ssh-1").unwrap();
+        let conn = hub.conn("ssh-1");
+
+        // 1) Connect with 0 busy sessions -> auto_upgrade promotes to upgrade_inner, burns auto_tried, and fails cleanly
+        let busy0 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (peer1, cr1, cw1) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy0.clone());
+        let rpc1 = match hub
+            .finish_attempt("ssh-1", &h, &conn, 1, 0, cr1, cw1)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        wait_for_condition(
+            || {
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["type"] == "upgrade" && e["hostId"] == "ssh-1" && e["phase"] == "error")
+            },
+            "upgrade_inner emitted error on unreachable SSH port",
+        )
+        .await;
+        assert!(hub.auto_tried.lock().unwrap().contains("ssh-1"));
+
+        rpc1.close();
+        super::ClientHub::teardown_conn(&conn).await;
+        peer1.abort();
+
+        // 2) Reconnect with 0 busy sessions -> must NOT retry automatically
+        let ev_count = events.lock().unwrap().len();
+        let (peer2, cr2, cw2) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy0);
+        let rpc2 = match hub
+            .finish_attempt("ssh-1", &h, &conn, 2, 0, cr2, cw2)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let new_up_evs: Vec<serde_json::Value> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(ev_count)
+            .filter(|e| e["type"] == "upgrade" && e["hostId"] == "ssh-1")
+            .cloned()
+            .collect();
+        assert!(
+            new_up_evs.is_empty(),
+            "failed auto-upgrade must not retry on reconnect: {new_up_evs:?}"
+        );
+
+        rpc2.close();
+        peer2.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auto_upgrade_fast_reconnect_handoff_avoids_cancelled_flash_and_clears_on_abort() {
+        let (_dir, hub, events) = test_hub();
+        hub.enable_mobile_mode();
+        add_ssh_host(&hub, "ssh-1", 22).await;
+        let h = hub.host("ssh-1").unwrap();
+        let conn = hub.conn("ssh-1");
+
+        // 1) Initial connect in foreground -> enters waiting with count = 1
+        let busy1 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(1));
+        let (peer1, cr1, cw1) = spawn_mock_daemon_rpc("0.0.1+old", 1, busy1);
+        let rpc1 = match hub
+            .finish_attempt("ssh-1", &h, &conn, 1, 0, cr1, cw1)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        wait_for_condition(
+            || {
+                hub.upgrading
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get("ssh-1")
+                    .is_some_and(|u| u.phase == "waiting" && u.seq > 0)
+            },
+            "initial waiting state before delayed handoff",
+        )
+        .await;
+
+        // 2) Case A: Move to background so conn_id = 2 pauses for 80ms inside sync_rpc_lifecycle
+        //    AFTER replacing c.rpc and closing rpc1, BEFORE reaching arm_waiting_upgrade.
+        //    Old watcher wakes immediately on rpc1.wait_closed() and must hand off without emitting cancelled.
+        hub.set_lifecycle(false, None);
+        let ev_idx_before_handoff = events.lock().unwrap().len();
+        let busy2 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(3));
+        let (peer2, cr2, cw2) = spawn_mock_daemon_rpc_with_delay(
+            "0.0.1+old",
+            1,
+            busy2,
+            std::time::Duration::from_millis(80),
+            None,
+        );
+        let rpc2 = match hub
+            .finish_attempt("ssh-1", &h, &conn, 2, 0, cr2, cw2)
+            .await
+            .unwrap()
+        {
+            super::AttemptOutcome::Connected(rpc, _) => rpc,
+            super::AttemptOutcome::Aborted => panic!("expected Connected, got Aborted"),
+        };
+        assert!(rpc1.is_closed());
+        wait_for_condition(
+            || {
+                hub.upgrading
+                    .lock()
+                    .unwrap()
+                    .active
+                    .get("ssh-1")
+                    .is_some_and(|u| {
+                        u.phase == "waiting"
+                            && u.detail
+                                .as_ref()
+                                .and_then(|d| d.params.get("count"))
+                                .and_then(|v| v.as_u64())
+                                == Some(3)
+                    })
+            },
+            "delayed fast reconnect updated waiting to count=3",
+        )
+        .await;
+        let handoff_evs: Vec<serde_json::Value> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(ev_idx_before_handoff)
+            .filter(|e| e["type"] == "upgrade" && e["hostId"] == "ssh-1")
+            .cloned()
+            .collect();
+        assert!(
+            !handoff_evs.iter().any(|e| e["phase"] == "cancelled"),
+            "delayed fast reconnect must not emit spurious cancelled: {handoff_evs:?}"
+        );
+        peer1.abort();
+
+        // 3) Case B: Start conn_id = 3 holding CLIENT_STATE for 5s inside sync_rpc_lifecycle (closing rpc2
+        //    so old watcher exits via handoff), wait until peer3 actually receives CLIENT_STATE, then suspend
+        //    mid-handshake -> suspend_and_disconnect closes rpc3 immediately and abort fallback clears waiting!
+        let ev_idx_before_abort = events.lock().unwrap().len();
+        let busy3 = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(2));
+        let state_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (peer3, cr3, cw3) = spawn_mock_daemon_rpc_with_delay(
+            "0.0.1+old",
+            1,
+            busy3,
+            std::time::Duration::from_secs(5),
+            Some(state_seen.clone()),
+        );
+        let attempt_task = tokio::spawn({
+            let hub = hub.clone();
+            let h = h.clone();
+            let conn = conn.clone();
+            async move { hub.finish_attempt("ssh-1", &h, &conn, 3, 0, cr3, cw3).await }
+        });
+        // Wait until conn_id = 3 has installed c.rpc, closed rpc2, and entered CLIENT_STATE
+        wait_for_condition(
+            || rpc2.is_closed() && state_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "conn_id=3 replaced c.rpc, closed rpc2, and entered CLIENT_STATE",
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        // Waiting must still be present during handoff before abort
+        assert!(hub.upgrading.lock().unwrap().active.contains_key("ssh-1"));
+
+        // Abort mid-handshake before conn_id = 3 reaches arm_waiting_upgrade
+        hub.suspend_and_disconnect();
+        let res = attempt_task.await.unwrap();
+        assert!(matches!(res, Ok(super::AttemptOutcome::Aborted)));
+        assert!(
+            !hub.upgrading.lock().unwrap().active.contains_key("ssh-1"),
+            "abort after handoff must not leave stale waiting entry"
+        );
+        let abort_evs: Vec<serde_json::Value> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(ev_idx_before_abort)
+            .filter(|e| e["type"] == "upgrade" && e["hostId"] == "ssh-1")
+            .cloned()
+            .collect();
+        assert!(
+            abort_evs.iter().any(|e| e["phase"] == "cancelled"),
+            "abort after handoff must emit cancelled: {abort_evs:?}"
+        );
+
+        peer2.abort();
+        peer3.abort();
     }
 }
