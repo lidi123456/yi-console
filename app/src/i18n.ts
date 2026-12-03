@@ -3,7 +3,7 @@ import i18next from 'i18next';
 import { lsGet, lsSet } from './util';
 import { resources } from './locales';
 import { isErrorDetail, RPC_ERR, rpcErrorCode, rpcErrorDetail, rpcErrorMessage, type ErrorDetail } from './rpcError';
-import { registerToolLabelResolver } from './types';
+import { registerLocalHostLabelResolver, registerToolLabelResolver } from './types';
 
 // UI language: follow system / Chinese / English, stored in local localStorage.
 
@@ -45,6 +45,8 @@ registerToolLabelResolver((tool) => {
   if (tool === 'browser') return String(i18next.t('toolBrowser', { ns: 'util' }));
   return undefined;
 });
+
+registerLocalHostLabelResolver(() => String(i18next.t('localHost', { ns: 'util' })));
 
 /** Translator for one namespace (one JSON file per language), usable outside components:
  *    const t = getT('palette');  t('host.files', { name })

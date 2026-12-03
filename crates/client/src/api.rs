@@ -462,6 +462,14 @@ impl ClientHub {
             eprintln!("invalid client settings, ignored: {e:#}");
         }
         let mut store = HostStore::load(&data_dir);
+        let mut store_dirty = false;
+        // Local hosts are built-in and non-editable; normalize any legacy localized name persisted in hosts.json.
+        for h in &mut store.hosts {
+            if h.kind == HostKind::Local && h.name != "Local" {
+                h.name = "Local".into();
+                store_dirty = true;
+            }
+        }
         if local_supported && !store.hosts.iter().any(|h| h.kind == HostKind::Local) {
             store.upsert(HostConfig {
                 id: "local".into(),
@@ -477,6 +485,9 @@ impl ClientHub {
                 via_host_id: None,
                 target_id: None,
             });
+            store_dirty = true;
+        }
+        if store_dirty {
             let _ = store.save();
         }
         let lc = LifecycleState {
@@ -791,6 +802,9 @@ impl ClientHub {
             }
             "hosts.save" => {
                 let mut h: HostConfig = serde_json::from_value(args["host"].clone())?;
+                if h.kind == HostKind::Local {
+                    h.name = "Local".into();
+                }
                 // The frontend gets a redacted config; if the password wasn't changed, keep the old value
                 if let Ok(old) = self.host(&h.id) {
                     if let (Some(new), Some(old)) = (h.ssh.as_mut(), old.ssh.as_ref()) {
@@ -6365,5 +6379,64 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
 
         peer2.abort();
         peer3.abort();
+    }
+
+    #[tokio::test]
+    async fn local_host_name_is_normalized_on_load_and_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_hosts = serde_json::json!([
+            {
+                "id": "local",
+                "name": "\u{672c}\u{673a}",
+                "kind": "local",
+                "autoConnect": false,
+                "installService": false
+            },
+            {
+                "id": "ssh-1",
+                "name": "Dev Box",
+                "kind": "ssh",
+                "autoConnect": false,
+                "installService": false
+            }
+        ]);
+        std::fs::write(
+            dir.path().join("hosts.json"),
+            serde_json::to_string_pretty(&legacy_hosts).unwrap(),
+        )
+        .unwrap();
+
+        let hub = super::ClientHub::new(
+            dir.path().to_path_buf(),
+            None,
+            true,
+            std::sync::Arc::new(|_| {}),
+        );
+
+        let names = hub.host_names();
+        assert_eq!(names.get("local").map(String::as_str), Some("Local"));
+        assert_eq!(names.get("ssh-1").map(String::as_str), Some("Dev Box"));
+
+        let saved_store = super::HostStore::load(dir.path());
+        assert_eq!(saved_store.get("local").unwrap().name, "Local");
+        assert_eq!(saved_store.get("ssh-1").unwrap().name, "Dev Box");
+
+        let saved = hub
+            .call(
+                "hosts.save",
+                serde_json::json!({
+                    "host": {
+                        "id": "local",
+                        "name": "\u{672c}\u{673a}",
+                        "kind": "local",
+                        "autoConnect": false,
+                        "installService": false
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved["name"].as_str(), Some("Local"));
+        assert_eq!(hub.host_names().get("local").map(String::as_str), Some("Local"));
     }
 }

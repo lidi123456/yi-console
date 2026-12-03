@@ -8,6 +8,7 @@
   "toolShell": "Terminal",
   "toolFiles": "Files",
   "toolBrowser": "Web Browser",
+  "localHost": "Local",
   "statusStarting": "Starting",
   "statusIdle": "Idle",
   "statusRunning": "Running",

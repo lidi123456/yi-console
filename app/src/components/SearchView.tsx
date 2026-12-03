@@ -119,7 +119,7 @@ export function SearchView({ initial }: { initial?: string }) {
             <ToolBadge tool={g.tool} size={18} />
             <span className="truncate">{g.title || t('newSession')}</span>
             <span className="muted small truncate">
-              {TOOL_LABEL[g.tool]} · {g.hostName} · {basename(g.cwd)}
+              {TOOL_LABEL[g.tool]} · {hosts.find((h) => h.config.id === g.hostId)?.config.name ?? g.hostName} · {basename(g.cwd)}
             </span>
           </button>
           {g.hits.slice(0, 5).map((h) => (

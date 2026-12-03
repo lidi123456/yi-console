@@ -904,7 +904,7 @@ export function HostsView({ editId }: { editId?: string }) {
     if (editId) {
       // If a host key needs confirming, handle it on the card; other errors (auth failed, private key unreadable, etc.) open the editor directly
       const h = hosts.find((x) => x.config.id === editId);
-      if (h && !h.status.code?.startsWith('HOSTKEY')) setEditing(h.config);
+      if (h && h.config.kind !== 'local' && h.config.kind !== 'proxy' && !h.status.code?.startsWith('HOSTKEY')) setEditing(h.config);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editId]);

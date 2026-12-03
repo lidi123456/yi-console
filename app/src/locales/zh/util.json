@@ -8,6 +8,7 @@
   "toolShell": "终端",
   "toolFiles": "文件",
   "toolBrowser": "Web 浏览器",
+  "localHost": "本机",
   "statusStarting": "启动中",
   "statusIdle": "空闲",
   "statusRunning": "运行中",

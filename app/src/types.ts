@@ -1095,6 +1095,37 @@ export const TOOL_LABEL: Record<ToolKind, string> = new Proxy(TOOL_LABEL_BASE, {
   },
 });
 
+type LocalHostLabelResolver = () => string | undefined;
+let localHostLabelResolver: LocalHostLabelResolver | null = null;
+
+/** Registered by i18n.ts at startup so types.ts stays free of runtime i18next/JSON imports for Node unit tests. */
+export function registerLocalHostLabelResolver(fn: LocalHostLabelResolver) {
+  localHostLabelResolver = fn;
+}
+
+/** Display name for a host: local hosts always follow the active UI language rather than persisted config text. */
+export function hostDisplayName(host: HostConfig | { config: HostConfig } | null | undefined, fallback = ''): string {
+  if (!host) return fallback;
+  const cfg = 'config' in host ? host.config : host;
+  if (cfg.kind === 'local') {
+    return localHostLabelResolver?.() || 'Local';
+  }
+  return cfg.name || fallback;
+}
+
+/** Return a host list with every local host's config name resolved to the active UI language, preserving the array reference when unchanged. */
+export function localizeHostEntries<T extends { config: HostConfig }>(hosts: T[]): T[] {
+  let changed = false;
+  const next = hosts.map((h) => {
+    if (h.config.kind !== 'local') return h;
+    const name = hostDisplayName(h.config);
+    if (h.config.name === name) return h;
+    changed = true;
+    return { ...h, config: { ...h.config, name } };
+  });
+  return changed ? next : hosts;
+}
+
 export interface NotifyPrefs {
   enabled: boolean;
   onTurnEnd: boolean;

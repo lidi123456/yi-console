@@ -4882,6 +4882,7 @@ export default interface Resources {
     "justNow": "Just now",
     "langNameZh": "Chinese (Simplified)",
     "listSep": ", ",
+    "localHost": "Local",
     "mdDir": "- Directory: `{{cwd}}`",
     "mdImagesAttached_one": "*({{count}} image attached)*",
     "mdImagesAttached_other": "*({{count}} images attached)*",

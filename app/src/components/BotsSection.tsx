@@ -3,7 +3,7 @@
 // never under their host (`isHostSession`). Host ids in a remote desktop's data are its own; `openOn` maps them to
 // this client's hosts.
 
-import { createContext, useEffect, useState } from 'react';
+import { createContext, useEffect, useMemo, useState } from 'react';
 import { getT, isEn, useLang } from '../i18n';
 import { errorToast, navigate, openNewSession, toast, useStore, getState, type HostEntry } from '../store';
 import { fuzzyScore, lsGet, lsSet } from '../util';
@@ -13,7 +13,7 @@ import { fmtTime } from './BotActivity';
 import { askConfirm, openMenu, type MenuItem } from './Overlay';
 import { showChanges } from './SessionActions';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
-import type { SessionInfo } from '../types';
+import { localizeHostEntries, type SessionInfo } from '../types';
 
 const t = getT('bots');
 
@@ -132,17 +132,31 @@ const run = (p: Promise<unknown>) => p.catch(errorToast);
 export const SourceHosts = createContext<HostEntry[]>([]);
 
 export function useSourceHosts(src: string): HostEntry[] {
+  const [, lang] = useLang();
   const own = useStore((s) => s.hosts);
   const call = useBotCall();
   const [remote, setRemote] = useState<HostEntry[]>([]);
   useEffect(() => {
-    if (!src) return;
+    if (!src) {
+      setRemote([]);
+      return;
+    }
+    let cancelled = false;
     call<{ hosts: HostEntry[] }>('bots.hosts')
-      .then((r) => setRemote(r.hosts))
+      .then((r) => {
+        if (!cancelled) setRemote(r.hosts);
+      })
       .catch(errorToast);
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src]);
-  return src ? remote : own;
+  const localizedRemote = useMemo(() => {
+    void lang;
+    return localizeHostEntries(remote);
+  }, [remote, lang]);
+  return src ? localizedRemote : own;
 }
 
 export function openOn(src: string, host: string, sessionId: string) {

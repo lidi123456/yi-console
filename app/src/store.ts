@@ -31,7 +31,7 @@ import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { markSeen, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
 import { dropRemoteHost, findBot, mapHost, refreshBots, refreshRemote, refreshRemoteHost, remoteKey, sourceOf } from './bots';
 import { recordSessionVisit, resolveAfterSessionRemoval, type SessionRef } from './sessionNav';
-import { isHostSession, isSideChatSession, type AccountLoginUpdate, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type NotifyPrefs, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
+import { isHostSession, isSideChatSession, localizeHostEntries, type AccountLoginUpdate, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type NotifyPrefs, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
 import { getAndroidBridge, hasAndroidBg } from './androidBridge';
 
 const t = getT('store');
@@ -172,8 +172,16 @@ export function getState() {
 
 export function setState(patch: Partial<State> | ((s: State) => Partial<State>)) {
   const p = typeof patch === 'function' ? patch(state) : patch;
-  state = { ...state, ...p };
+  const next = p.hosts ? { ...p, hosts: localizeHostEntries(p.hosts) } : p;
+  state = { ...state, ...next };
   for (const f of subs) f();
+}
+
+if (typeof window !== 'undefined') {
+  onLangChange(() => {
+    const next = localizeHostEntries(state.hosts);
+    if (next !== state.hosts) setState({ hosts: next });
+  });
 }
 
 export function useStore<T>(sel: (s: State) => T): T {
@@ -735,7 +743,7 @@ export async function refreshHosts() {
     upgrades?: Record<string, { phase: Upgrade['phase']; message: string; detail?: ErrorDetail | null; progress?: number | null; seq?: number }>;
     upgradeSeq?: number;
   }>('hosts.list');
-  const hosts = r.hosts.map((h) => ({ ...h, status: h.status ?? { status: 'disconnected' as const } }));
+  const hosts = localizeHostEntries(r.hosts.map((h) => ({ ...h, status: h.status ?? { status: 'disconnected' as const } })));
   const nextIds = new Set(hosts.map((h) => h.config.id));
   for (const id of prevIds) {
     if (!nextIds.has(id)) evictHost(id);

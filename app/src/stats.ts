@@ -168,7 +168,9 @@ export function useMultiHostStats({
   const allProjects: ProjectOption[] = [];
   for (const h of connected) {
     const cachedList = projectsCache.get(`${h.config.id}::${rangeKey}::${today}`);
-    if (cachedList) allProjects.push(...cachedList);
+    if (cachedList) {
+      allProjects.push(...cachedList.map((p) => (p.hostName === h.config.name ? p : { ...p, hostName: h.config.name })));
+    }
   }
   allProjects.sort((a, b) => b.weight - a.weight || a.cwd.localeCompare(b.cwd));
 
