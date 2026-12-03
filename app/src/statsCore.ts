@@ -3,7 +3,7 @@
 
 import type { Usage } from './types';
 
-export type StatsRangePreset = '7d' | '30d' | '90d' | '365d' | 'all' | 'custom';
+export type StatsRangePreset = 'today' | '7d' | '30d' | '90d' | '365d' | 'all' | 'custom';
 
 export const HEATMAP_DAYS = 365;
 export const HEATMAP_WEEKS = 53;
@@ -204,6 +204,9 @@ export function resolveRangeBounds(
   if (range.preset === 'all') {
     return { from: null, to: today, all: true, spanDays: null, key: 'all' };
   }
+  if (range.preset === 'today') {
+    return { from: today, to: today, all: false, spanDays: 1, key: 'today' };
+  }
   if (range.preset === '7d') {
     const from = shiftDay(today, -6);
     return { from, to: today, all: false, spanDays: 7, key: '7d' };
@@ -270,6 +273,7 @@ export function buildStatsRpcParams(
 ): Record<string, unknown> {
   const base: Record<string, unknown> = { tzOffset };
   if (cwd) base.cwd = cwd;
+  if (range.preset === 'today') return { ...base, days: 1 };
   if (range.preset === '7d') return { ...base, days: 7 };
   if (range.preset === '30d') return { ...base, days: 30 };
   if (range.preset === '90d') return { ...base, days: 90 };
@@ -305,6 +309,67 @@ function shortPathSimple(p: string, home?: string): string {
 function baseNameSimple(p: string): string {
   const parts = p.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? p;
+}
+
+export function filterStatsHosts<T extends { config: { id: string } }>(
+  hosts: readonly T[],
+  hostFilterId: string | null,
+): T[] {
+  if (!hostFilterId) return [...hosts];
+  const match = hosts.filter((h) => h.config.id === hostFilterId);
+  return match.length > 0 ? match : [...hosts];
+}
+
+export function projectHostId(projectKey: string | null): string | null {
+  if (!projectKey) return null;
+  const sep = projectKey.indexOf('::');
+  return sep > 0 ? projectKey.slice(0, sep) : null;
+}
+
+export function nextProjectKeyOnHostChange(
+  projectKey: string | null,
+  nextHostId: string | null,
+): string | null {
+  if (!projectKey || nextHostId === null) return null;
+  return projectHostId(projectKey) === nextHostId ? projectKey : null;
+}
+
+export function reconcileProjectKeyForHost(
+  projectKey: string | null,
+  hostFilterId: string | null,
+  connectedHostIds: readonly string[],
+): string | null {
+  const hid = projectHostId(projectKey);
+  if (!hid) return null;
+  if (!connectedHostIds.includes(hid)) return null;
+  if (hostFilterId && hid !== hostFilterId) return null;
+  return projectKey;
+}
+
+export function resolveSelectedProject(
+  projectKey: string | null,
+  projects: readonly ProjectOption[],
+  hosts: ReadonlyArray<{ config: { id: string; name: string }; status: { hello?: { home?: string } } }>,
+): ProjectOption | null {
+  if (!projectKey) return null;
+  const existing = projects.find((p) => p.key === projectKey);
+  if (existing) return existing;
+  const sep = projectKey.indexOf('::');
+  if (sep <= 0) return null;
+  const hostId = projectKey.slice(0, sep);
+  const cwd = projectKey.slice(sep + 2);
+  if (!cwd) return null;
+  const host = hosts.find((h) => h.config.id === hostId);
+  const home = host?.status.hello?.home;
+  return {
+    key: projectKey,
+    hostId,
+    hostName: host?.config.name ?? hostId,
+    cwd,
+    label: shortPathSimple(cwd, home),
+    baseName: baseNameSimple(cwd) || cwd,
+    weight: 0,
+  };
 }
 
 export function mergeHostStats(

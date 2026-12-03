@@ -4,13 +4,18 @@ import {
   buildChartBuckets,
   buildHeatmapGrid,
   buildStatsRpcParams,
+  filterStatsHosts,
   fmtTokens,
   formatRangeShort,
   HEATMAP_DAYS,
   mergeHostStats,
+  nextProjectKeyOnHostChange,
   normalizeHostStats,
+  projectHostId,
   quickCustomRange,
+  reconcileProjectKeyForHost,
   resolveRangeBounds,
+  resolveSelectedProject,
 } from '../src/statsCore.ts';
 
 describe('fmtTokens', () => {
@@ -33,6 +38,13 @@ describe('fmtTokens', () => {
 describe('date range & RPC params', () => {
   test('resolveRangeBounds and quickCustomRange normalize bounds and presets', () => {
     const today = '2026-11-27'; // Friday
+    assert.deepEqual(resolveRangeBounds({ preset: 'today' }, today), {
+      from: '2026-11-27',
+      to: '2026-11-27',
+      all: false,
+      spanDays: 1,
+      key: 'today',
+    });
     assert.deepEqual(resolveRangeBounds({ preset: '7d' }, today), {
       from: '2026-11-21',
       to: '2026-11-27',
@@ -99,6 +111,9 @@ describe('date range & RPC params', () => {
     const yearParams = buildStatsRpcParams({ preset: '365d' }, undefined, today, 480);
     assert.equal(yearParams.days, 365);
     assert.equal(yearParams.tzOffset, 480);
+
+    const todayParams = buildStatsRpcParams({ preset: 'today' }, '/repo/a', today, 480);
+    assert.deepEqual(todayParams, { tzOffset: 480, cwd: '/repo/a', days: 1 });
   });
 
   test('normalizeHostStats slices daily and recomputes totals for legacy daemons without range field', () => {
@@ -129,6 +144,12 @@ describe('date range & RPC params', () => {
     assert.equal(sliced.totals.claude.inputTokens, 150);
     assert.equal(sliced.totals.claude.cacheReadTokens, 1200);
     assert.equal(sliced.totals.claude.costUsd, 0.75);
+
+    const todaySliced = normalizeHostStats(legacy, { preset: 'today' }, '2026-11-25');
+    assert.equal(todaySliced.daily.length, 1);
+    assert.equal(todaySliced.daily[0].day, '2026-11-25');
+    assert.equal(todaySliced.totals.claude.inputTokens, 999);
+    assert.equal(todaySliced.totals.claude.costUsd, 9.0);
   });
 });
 
@@ -377,5 +398,86 @@ describe('multi-host merge, chart buckets & heatmap', () => {
     assert.equal(sonus?.unit, 'credits');
     assert.equal(sonus?.value, 1.5);
     assert.equal(merged.topModel, 'custom-byok');
+  });
+
+  test('filterStatsHosts and reconcileProjectKeyForHost keep host/project filters consistent', () => {
+    const hosts = [
+      { config: { id: 'h1', name: 'Local' } },
+      { config: { id: 'h2', name: 'Cloud' } },
+    ];
+    assert.deepEqual(
+      filterStatsHosts(hosts, null).map((h) => h.config.id),
+      ['h1', 'h2'],
+    );
+    assert.deepEqual(
+      filterStatsHosts(hosts, 'h2').map((h) => h.config.id),
+      ['h2'],
+    );
+    // Falls back to all connected hosts when filtered host disconnects
+    assert.deepEqual(
+      filterStatsHosts(hosts, 'h-gone').map((h) => h.config.id),
+      ['h1', 'h2'],
+    );
+
+    assert.equal(projectHostId('h1::/repo/a'), 'h1');
+    assert.equal(projectHostId(null), null);
+    assert.equal(projectHostId('invalid'), null);
+
+    // Project survives when All hosts or matching host is selected
+    assert.equal(reconcileProjectKeyForHost('h1::/repo/a', null, ['h1', 'h2']), 'h1::/repo/a');
+    assert.equal(reconcileProjectKeyForHost('h1::/repo/a', 'h1', ['h1', 'h2']), 'h1::/repo/a');
+    // Cleared when switching to another host or when project host disconnects
+    assert.equal(reconcileProjectKeyForHost('h1::/repo/a', 'h2', ['h1', 'h2']), null);
+    assert.equal(reconcileProjectKeyForHost('h1::/repo/a', null, ['h2']), null);
+
+    // Explicit host change clears project when returning to All hosts or switching to another host
+    assert.equal(nextProjectKeyOnHostChange('h1::/repo/a', null), null);
+    assert.equal(nextProjectKeyOnHostChange('h1::/repo/a', 'h2'), null);
+    assert.equal(nextProjectKeyOnHostChange('h1::/repo/a', 'h1'), 'h1::/repo/a');
+    assert.equal(nextProjectKeyOnHostChange(null, 'h1'), null);
+  });
+
+  test('resolveSelectedProject falls back to parsed hostId::cwd when missing from current range projects', () => {
+    const hosts = [
+      { config: { id: 'h1', name: 'Local' }, status: { hello: { home: '/home/u' } } },
+      { config: { id: 'h2', name: 'Win' }, status: { hello: { home: 'C:\\Users\\dev' } } },
+    ];
+    const inRange = [
+      {
+        key: 'h1::/home/u/active-repo',
+        hostId: 'h1',
+        hostName: 'Local',
+        cwd: '/home/u/active-repo',
+        label: '~/active-repo',
+        baseName: 'active-repo',
+        weight: 500,
+      },
+    ];
+
+    // Exact match returns the existing option
+    assert.equal(resolveSelectedProject('h1::/home/u/active-repo', inRange, hosts), inRange[0]);
+    assert.equal(resolveSelectedProject(null, inRange, hosts), null);
+
+    // Missing from today's projects: derives baseName, home-shortened label, and hostName
+    assert.deepEqual(resolveSelectedProject('h1::/home/u/quiet-repo', inRange, hosts), {
+      key: 'h1::/home/u/quiet-repo',
+      hostId: 'h1',
+      hostName: 'Local',
+      cwd: '/home/u/quiet-repo',
+      label: '~/quiet-repo',
+      baseName: 'quiet-repo',
+      weight: 0,
+    });
+
+    // Handles Windows paths cleanly
+    assert.deepEqual(resolveSelectedProject('h2::C:\\Users\\dev\\my-app', inRange, hosts), {
+      key: 'h2::C:\\Users\\dev\\my-app',
+      hostId: 'h2',
+      hostName: 'Win',
+      cwd: 'C:\\Users\\dev\\my-app',
+      label: '~\\my-app',
+      baseName: 'my-app',
+      weight: 0,
+    });
   });
 });

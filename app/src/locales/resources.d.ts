@@ -4674,6 +4674,7 @@ export default interface Resources {
   },
   "statsWidgets": {
     "activeDays": "Active days",
+    "allHosts": "All hosts",
     "allProjects": "All projects",
     "apply": "Apply",
     "cacheHitRate": "Cache hit rate",
@@ -4701,6 +4702,7 @@ export default interface Resources {
     "preset7d": "7d",
     "presetAll": "All",
     "presetCustom": "Custom",
+    "presetToday": "Today",
     "quickLast90": "Last 90d",
     "quickLastMonth": "Last month",
     "quickLastWeek": "Last week",

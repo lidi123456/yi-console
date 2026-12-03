@@ -1166,7 +1166,7 @@
   align-items: center;
   gap: 5px;
   height: 24px;
-  max-width: 132px;
+  max-width: 116px;
   min-width: 0;
   padding: 0 8px;
   border-radius: 6px;
@@ -1174,6 +1174,10 @@
   background: var(--bg-2);
   font-size: 11.5px;
   color: var(--text-2);
+}
+
+.ns-stats-host {
+  max-width: 120px;
 }
 
 .ns-stats-proj:hover {

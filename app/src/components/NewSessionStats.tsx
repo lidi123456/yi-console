@@ -2,11 +2,15 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../i18n';
 import {
   buildHeatmapGrid,
+  filterStatsHosts,
   fmtTokens,
   formatRangeShort,
   HEATMAP_DAYS,
   HEATMAP_RANGE,
+  nextProjectKeyOnHostChange,
+  reconcileProjectKeyForHost,
   resolveRangeBounds,
+  resolveSelectedProject,
   TOOL_VAR,
   useMultiHostStats,
   type StatsRange,
@@ -28,7 +32,7 @@ type Tab = 'overview' | 'models' | 'quota';
 
 function loadSavedRange(): StatsRange {
   const saved = lsGet<StatsRange | null>(RANGE_LS_KEY, null);
-  if (saved && ['all', '30d', '7d', 'custom'].includes(saved.preset)) return saved;
+  if (saved && ['all', '30d', '7d', 'today', 'custom'].includes(saved.preset)) return saved;
   return { preset: '30d' };
 }
 
@@ -46,6 +50,7 @@ export function NewSessionStats({
   const [, lang] = useLang();
   const [tab, setTab] = useState<Tab>('overview');
   const [range, setRange] = useState<StatsRange>(loadSavedRange);
+  const [hostFilterId, setHostFilterId] = useState<string | null>(null);
   const [projectKey, setProjectKey] = useState<string | null>(null);
   const [force, setForce] = useState(0);
   const [heatForce, setHeatForce] = useState(0);
@@ -70,29 +75,49 @@ export function NewSessionStats({
     });
   }, [currentHostId, hosts]);
 
+  const selectedHost = useMemo(
+    () => (hostFilterId ? hosts.find((h) => h.config.id === hostFilterId) ?? null : null),
+    [hosts, hostFilterId],
+  );
+  const effectiveHostFilterId = selectedHost ? selectedHost.config.id : null;
+  const statsHosts = useMemo(() => filterStatsHosts(hosts, effectiveHostFilterId), [hosts, effectiveHostFilterId]);
+  const effectiveProjectKey = useMemo(
+    () =>
+      reconcileProjectKeyForHost(
+        projectKey,
+        effectiveHostFilterId,
+        hosts.map((h) => h.config.id),
+      ),
+    [projectKey, effectiveHostFilterId, hosts],
+  );
+
   const { merged, projects, loading, errorCount } = useMultiHostStats({
-    hosts,
+    hosts: statsHosts,
     range,
-    projectKey,
+    projectKey: effectiveProjectKey,
     enabled: !collapsed,
     force,
   });
 
   const heatStats = useMultiHostStats({
-    hosts,
+    hosts: statsHosts,
     range: HEATMAP_RANGE,
-    projectKey,
+    projectKey: effectiveProjectKey,
     enabled: !collapsed && tab === 'overview' && range.preset !== 'all',
     force: Math.max(force, heatForce),
   });
 
-  // Clear project filter if its host disconnected
+  // Clear host filter if that host disconnected
   useEffect(() => {
-    if (!projectKey) return;
-    const sep = projectKey.indexOf('::');
-    const hid = sep > 0 ? projectKey.slice(0, sep) : '';
-    if (!hosts.some((h) => h.config.id === hid)) setProjectKey(null);
-  }, [hosts, projectKey]);
+    if (hostFilterId && !hosts.some((h) => h.config.id === hostFilterId)) {
+      setHostFilterId(null);
+    }
+  }, [hosts, hostFilterId]);
+
+  // Clear project filter if its host disconnected or no longer matches the host filter
+  useEffect(() => {
+    if (projectKey !== effectiveProjectKey) setProjectKey(effectiveProjectKey);
+  }, [projectKey, effectiveProjectKey]);
 
   const heatSource = range.preset === 'all' ? (merged ?? heatStats.merged) : heatStats.merged;
   const heatLoading = range.preset === 'all' ? loading : heatStats.loading;
@@ -126,9 +151,18 @@ export function NewSessionStats({
     lsSet(RANGE_LS_KEY, next);
   };
 
+  const selectHostFilter = (nextHostId: string | null) => {
+    setHostFilterId(nextHostId);
+    setProjectKey((prev) => nextProjectKeyOnHostChange(prev, nextHostId));
+  };
+
   const bounds = resolveRangeBounds(range);
   const customShort = formatRangeShort(range);
-  const selectedProj = projectKey ? projects.find((p) => p.key === projectKey) : null;
+  const selectedProj = resolveSelectedProject(effectiveProjectKey, projects, hosts);
+  const menuProjects =
+    selectedProj && !projects.some((p) => p.key === selectedProj.key)
+      ? [selectedProj, ...projects]
+      : projects;
   const multiHost = hosts.length > 1;
   const hasQuotaTools = quotaToolsFor(activeQuotaHost?.status.hello?.tools).length > 0;
 
@@ -158,6 +192,34 @@ export function NewSessionStats({
 
         {tab !== 'quota' && (
           <>
+            {multiHost && (
+              <button
+                type="button"
+                className="ns-stats-proj ns-stats-host"
+                title={selectedHost ? selectedHost.config.name : t('allHosts')}
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  openMenu({ clientX: r.left, clientY: r.bottom + 4 }, [
+                    {
+                      label: t('allHosts'),
+                      active: effectiveHostFilterId === null,
+                      run: () => selectHostFilter(null),
+                    },
+                    '-',
+                    ...hosts.map((h) => ({
+                      label: h.config.name,
+                      icon: h.config.kind === 'local' ? 'laptop' : 'server',
+                      active: effectiveHostFilterId === h.config.id,
+                      run: () => selectHostFilter(h.config.id),
+                    })),
+                  ]);
+                }}
+              >
+                {selectedHost && <Icon name={selectedHost.config.kind === 'local' ? 'laptop' : 'server'} size={11} />}
+                <span className="truncate">{selectedHost ? selectedHost.config.name : t('allHosts')}</span>
+                <Icon name="down" size={11} />
+              </button>
+            )}
             <button
               type="button"
               className="ns-stats-proj"
@@ -167,14 +229,14 @@ export function NewSessionStats({
                 openMenu({ clientX: r.left, clientY: r.bottom + 4 }, [
                   {
                     label: t('allProjects'),
-                    active: projectKey === null,
+                    active: effectiveProjectKey === null,
                     run: () => setProjectKey(null),
                   },
-                  ...(projects.length ? (['-'] as const) : []),
-                  ...projects.map((p) => ({
+                  ...(menuProjects.length ? (['-'] as const) : []),
+                  ...menuProjects.map((p) => ({
                     label: p.baseName,
-                    hint: multiHost ? `${p.hostName} · ${p.label}` : p.label,
-                    active: projectKey === p.key,
+                    hint: !effectiveHostFilterId && multiHost ? `${p.hostName} · ${p.label}` : p.label,
+                    active: effectiveProjectKey === p.key,
                     run: () => setProjectKey(p.key),
                   })),
                 ]);
@@ -194,6 +256,9 @@ export function NewSessionStats({
                 </button>
                 <button type="button" className={range.preset === '7d' ? 'active' : ''} onClick={() => setPreset('7d')}>
                   {t('preset7d')}
+                </button>
+                <button type="button" className={range.preset === 'today' ? 'active' : ''} onClick={() => setPreset('today')}>
+                  {t('presetToday')}
                 </button>
                 <button
                   ref={customBtnRef}
