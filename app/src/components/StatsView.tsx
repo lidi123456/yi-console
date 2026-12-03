@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getT, trErr, useLang } from '../i18n';
+import { useNow } from '../overview';
 import {
   buildChartBuckets,
   buildHeatmapGrid,
@@ -21,10 +22,20 @@ import {
 } from '../stats';
 import { onAccountsUpdated, useStore } from '../store';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type ToolInfo, type ToolKind, type ToolQuotasGroup, type ToolsQuotasResponse } from '../types';
+import {
+  TOOL_LABEL,
+  type AccountQuotaEntry,
+  type Quota,
+  type QuotaWindow,
+  type ToolInfo,
+  type ToolKind,
+  type ToolQuotasGroup,
+  type ToolsQuotasResponse,
+} from '../types';
+import { timeAgo } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { Icon, ToolBadge } from './Icon';
-import { QuotaBody, quotaErrText } from './QuotaBody';
+import { QuotaBody, quotaErrText, quotaSeverity, quotaWindowDetail, quotaWindowLabel, type QuotaSeverity } from './QuotaBody';
 import { DateRangePopover, UsageBarChart, UsageHeatmap } from './StatsWidgets';
 
 export { QuotaBody, TOOL_VAR };
@@ -36,146 +47,498 @@ const tw = getT('statsWidgets');
 const QUOTA_TOOLS: ToolKind[] = ['claude', 'codex', 'cursor', 'kiro', 'qoder', 'codebuddy', 'antigravity'];
 
 export function quotaToolsFor(tools: readonly ToolInfo[] | undefined): ToolKind[] {
-  return QUOTA_TOOLS.filter((tool) => tools?.some((t) => t.kind === tool && (t.available || (t.accountCount ?? 0) > 0)));
+  const present = QUOTA_TOOLS.filter((tool) => tools?.some((t) => t.kind === tool && (t.available || (t.accountCount ?? 0) > 0)));
+  // Deterministically put tools with managed accounts ahead of unconfigured ones without shifting during async loads
+  const configured = new Set(tools?.filter((t) => (t.accountCount ?? 0) > 0).map((t) => t.kind) ?? []);
+  return [...present.filter((t) => configured.has(t)), ...present.filter((t) => !configured.has(t))];
 }
 
-interface ToolQuotaState {
+export interface ToolQuotaState {
   group?: ToolQuotasGroup;
   error?: unknown;
   loading: boolean;
 }
 
-/** Account quotas across all configured accounts per tool */
-export function QuotaCard({ hostId }: { hostId: string }) {
+export interface HostQuotasHandle {
+  tools: ToolKind[];
+  byTool: Partial<Record<ToolKind, ToolQuotaState>>;
+  hasInactiveHost: boolean;
+  anyLoading: boolean;
+  allLoading: boolean;
+  lastUpdatedAt: number | null;
+  refresh: (refreshInactive: boolean) => void;
+}
+
+/** Parallel per-tool quota fetcher shared by NewSessionStats, QuotaDialog, and StatsView */
+export function useHostQuotas(hostId: string | undefined): HostQuotasHandle {
   useLang();
-  const toolNames = useStore((s) => quotaToolsFor(s.hosts.find((h) => h.config.id === hostId)?.status.hello?.tools).join(','));
-  const tools = useMemo(() => (toolNames ? toolNames.split(',') as ToolKind[] : []), [toolNames]);
+  // Display order floats configured tools first; fetch tracking uses canonical order so reordering never re-fetches all tools
+  const displayNames = useStore((s) =>
+    hostId ? quotaToolsFor(s.hosts.find((h) => h.config.id === hostId)?.status.hello?.tools).join(',') : '',
+  );
+  const canonicalNames = useStore((s) => {
+    if (!hostId) return '';
+    const hostTools = s.hosts.find((h) => h.config.id === hostId)?.status.hello?.tools;
+    return QUOTA_TOOLS.filter((tool) => hostTools?.some((t) => t.kind === tool && (t.available || (t.accountCount ?? 0) > 0))).join(',');
+  });
+  const tools = useMemo(() => (displayNames ? (displayNames.split(',') as ToolKind[]) : []), [displayNames]);
+  const canonicalTools = useMemo(() => (canonicalNames ? (canonicalNames.split(',') as ToolKind[]) : []), [canonicalNames]);
+  const canonicalRef = useRef<ToolKind[]>(canonicalTools);
+  canonicalRef.current = canonicalTools;
+
   const [byTool, setByTool] = useState<Partial<Record<ToolKind, ToolQuotaState>>>({});
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
   const pending = useRef(new Map<ToolKind, { reload: boolean }>());
+  const loadedToolsRef = useRef(new Set<ToolKind>());
 
-  const loadTool = useCallback(async function loadTool(tool: ToolKind, refresh: boolean, refreshInactive = false) {
-    const requests = pending.current;
-    if (requests.has(tool)) return;
-    const request = { reload: false };
-    requests.set(tool, request);
-    setByTool((prev) => ({ ...prev, [tool]: { group: prev[tool]?.group, loading: true } }));
-    let group: ToolQuotasGroup | undefined;
-    let error: unknown;
-    try {
-      const result = await rpc<ToolsQuotasResponse>(hostId, 'tools.quotas', { tool, refresh, refreshInactive });
-      group = result.tools?.find((g) => g.tool === tool);
-    } catch (e) {
-      error = e;
-    }
-    if (requests.get(tool) !== request) return;
-    requests.delete(tool);
-    // An account change can invalidate the result and cache of an in-flight probe.
-    if (request.reload) {
-      void loadTool(tool, true);
-      return;
-    }
-    setByTool((prev) => ({ ...prev, [tool]: { group: error === undefined ? group : prev[tool]?.group, error, loading: false } }));
-  }, [hostId]);
+  // Tick every minute while visible so "Updated Xm ago" advances instead of freezing on "just now"
+  useNow(60_000, lastUpdatedAt != null);
+
+  const loadTool = useCallback(
+    async function loadTool(tool: ToolKind, refresh: boolean, refreshInactive = false) {
+      if (!hostId) return;
+      const requests = pending.current;
+      if (requests.has(tool)) return;
+      const request = { reload: false };
+      requests.set(tool, request);
+      setByTool((prev) => ({ ...prev, [tool]: { group: prev[tool]?.group, loading: true } }));
+      let group: ToolQuotasGroup | undefined;
+      let error: unknown;
+      try {
+        const result = await rpc<ToolsQuotasResponse>(hostId, 'tools.quotas', { tool, refresh, refreshInactive });
+        group = result.tools?.find((g) => g.tool === tool);
+      } catch (e) {
+        error = e;
+      }
+      if (requests.get(tool) !== request) return;
+      requests.delete(tool);
+      // An account change can invalidate the result and cache of an in-flight probe.
+      if (request.reload) {
+        void loadTool(tool, true);
+        return;
+      }
+      setByTool((prev) => ({
+        ...prev,
+        [tool]: { group: error === undefined ? group : prev[tool]?.group, error, loading: false },
+      }));
+      if (error === undefined) setLastUpdatedAt(Date.now());
+    },
+    [hostId],
+  );
 
   useEffect(() => {
     const requests = pending.current;
-    return () => requests.clear();
+    const loaded = loadedToolsRef.current;
+    loaded.clear();
+    setByTool({});
+    setLastUpdatedAt(null);
+    return () => {
+      requests.clear();
+      loaded.clear();
+    };
   }, [hostId]);
 
   useEffect(() => {
-    for (const tool of tools) void loadTool(tool, false);
+    if (!hostId) return;
+    for (const tool of canonicalTools) {
+      if (loadedToolsRef.current.has(tool)) continue;
+      loadedToolsRef.current.add(tool);
+      void loadTool(tool, false);
+    }
+  }, [hostId, loadTool, canonicalTools]);
+
+  useEffect(() => {
+    if (!hostId) return;
     return onAccountsUpdated((h, changedTool) => {
       if (h !== hostId) return;
-      for (const tool of tools) {
+      for (const tool of canonicalRef.current) {
         if (changedTool && tool !== changedTool) continue;
+        loadedToolsRef.current.add(tool);
         const request = pending.current.get(tool);
         if (request) request.reload = true;
         else void loadTool(tool, false);
       }
     });
-  }, [hostId, loadTool, tools]);
+  }, [hostId, loadTool]);
 
-  if (!tools.length) return null;
   const hasInactiveHost = tools.some((tool) => {
     const group = byTool[tool]?.group;
     return group?.oauthIsolation === 'hostActive' && group.accounts.length > 1;
   });
   const isLoading = (tool: ToolKind) => byTool[tool]?.loading ?? true;
-  const allLoading = tools.every(isLoading);
-  const refresh = (refreshInactive: boolean) => {
-    for (const tool of tools) void loadTool(tool, true, refreshInactive);
+  const anyLoading = tools.some(isLoading);
+  const allLoading = tools.length > 0 && tools.every(isLoading);
+  const refresh = useCallback(
+    (refreshInactive: boolean) => {
+      for (const tool of canonicalRef.current) {
+        loadedToolsRef.current.add(tool);
+        void loadTool(tool, true, refreshInactive);
+      }
+    },
+    [loadTool],
+  );
+
+  return { tools, byTool, hasInactiveHost, anyLoading, allLoading, lastUpdatedAt, refresh };
+}
+
+type ToolSummary =
+  | { kind: 'loading' }
+  | { kind: 'error' }
+  | { kind: 'window'; label: string; pct: number | null; valueText: string; sev: QuotaSeverity | null }
+  | { kind: 'note'; text: string }
+  | { kind: 'empty' };
+
+function pickPrimaryWindow(windows: readonly QuotaWindow[]): QuotaWindow | null {
+  if (!windows.length) return null;
+  let best: QuotaWindow | null = null;
+  let bestPct = -1;
+  for (const w of windows) {
+    if (w.usedPercent != null && w.usedPercent > bestPct) {
+      bestPct = w.usedPercent;
+      best = w;
+    }
+  }
+  return best ?? windows[0];
+}
+
+function summarizeToolQuota(state: ToolQuotaState | undefined): ToolSummary {
+  const { group, error, loading = true } = state ?? {};
+  if (loading && !group) return { kind: 'loading' };
+  const failure = error !== undefined || !!(group?.error || group?.errorDetail);
+  const accounts = group?.accounts ? sortAccountsActiveFirst(group.accounts) : [];
+  const primaryAcc = accounts[0];
+  const withWinAcc = accounts.find((a) => (a.quota?.windows.length ?? 0) > 0);
+  const primaryQuota: Quota | null | undefined =
+    (primaryAcc?.quota?.windows.length ? primaryAcc.quota : undefined) ??
+    withWinAcc?.quota ??
+    primaryAcc?.quota ??
+    group?.nativeQuota;
+
+  if (primaryQuota && primaryQuota.windows.length > 0) {
+    const win = pickPrimaryWindow(primaryQuota.windows);
+    if (win) {
+      const pct = win.usedPercent != null ? Math.min(100, Math.max(0, win.usedPercent)) : null;
+      const detail = quotaWindowDetail(win);
+      return {
+        kind: 'window',
+        label: quotaWindowLabel(win),
+        pct,
+        valueText: detail ?? (pct != null ? `${Math.round(pct)}%` : ''),
+        sev: quotaSeverity(pct),
+      };
+    }
+  }
+
+  if (failure && !accounts.length && !group?.nativeQuota) return { kind: 'error' };
+  if (primaryAcc && (primaryAcc.error || primaryAcc.errorDetail) && !primaryAcc.quota) return { kind: 'error' };
+
+  const noteSource = primaryQuota ?? group?.nativeQuota;
+  const noteText = noteSource && (noteSource.note || noteSource.noteDetail)
+    ? trErr(noteSource.note ?? '', noteSource.noteDetail)
+    : '';
+  if (noteText) return { kind: 'note', text: noteText };
+  if (accounts.length > 0 && accounts.every((a) => a.authKind === 'apiKey')) {
+    return { kind: 'note', text: tx('apiKeyPayAsYouGo') };
+  }
+  return { kind: 'empty' };
+}
+
+function toolHasWindows(state: ToolQuotaState | undefined): boolean {
+  const group = state?.group;
+  if (!group) return false;
+  if (group.nativeQuota && group.nativeQuota.windows.length > 0) return true;
+  return group.accounts.some((a) => (a.quota?.windows.length ?? 0) > 0);
+}
+
+function toolHasError(state: ToolQuotaState | undefined): boolean {
+  if (!state) return false;
+  if (state.error !== undefined) return true;
+  const g = state.group;
+  if (!g) return false;
+  if (g.error || g.errorDetail) return true;
+  return g.accounts.some((a) => !!(a.error || a.errorDetail));
+}
+
+function sortAccountsActiveFirst(accounts: readonly AccountQuotaEntry[]): AccountQuotaEntry[] {
+  if (accounts.length <= 1) return [...accounts];
+  const rank = (a: AccountQuotaEntry) => {
+    if (a.active) return 0;
+    if ((a.quota?.windows.length ?? 0) > 0) return 1;
+    if (a.authKind !== 'apiKey') return 2;
+    return 3;
   };
+  return [...accounts].sort((a, b) => rank(a) - rank(b));
+}
+
+export interface QuotaExpandHandle {
+  orderedTools: ToolKind[];
+  isToolOpen: (tool: ToolKind) => boolean;
+  allExpanded: boolean;
+  toggleTool: (tool: ToolKind) => void;
+  toggleAll: () => void;
+}
+
+/** Shared accordion expansion state so "Expand all / Collapse all" always reflects real tool open states */
+export function useQuotaExpandState({
+  hostId,
+  tools,
+  byTool,
+  currentTool,
+  defaultExpand = 'current',
+}: {
+  hostId: string | undefined;
+  tools: ToolKind[];
+  byTool: Partial<Record<ToolKind, ToolQuotaState>>;
+  currentTool?: ToolKind;
+  defaultExpand?: 'current' | 'withQuota' | 'all';
+}): QuotaExpandHandle {
+  const [userExpanded, setUserExpanded] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    setUserExpanded({});
+  }, [hostId]);
+
+  const orderedTools = useMemo(() => {
+    if (!currentTool || !tools.includes(currentTool)) return tools;
+    return [currentTool, ...tools.filter((t) => t !== currentTool)];
+  }, [tools, currentTool]);
+
+  const isToolOpen = (tool: ToolKind): boolean => {
+    if (tool in userExpanded) return userExpanded[tool];
+    if (defaultExpand === 'all') return true;
+    if (defaultExpand === 'current') {
+      if (currentTool && orderedTools.includes(currentTool)) return tool === currentTool;
+      return tool === orderedTools[0];
+    }
+    const st = byTool[tool];
+    if (!st || (st.loading && !st.group)) return false;
+    return toolHasWindows(st) || toolHasError(st);
+  };
+
+  const allExpanded = orderedTools.length > 0 && orderedTools.every(isToolOpen);
+
+  const toggleTool = (tool: ToolKind) => {
+    const nextOpen = !isToolOpen(tool);
+    setUserExpanded((prev) => ({ ...prev, [tool]: nextOpen }));
+  };
+
+  const toggleAll = () => {
+    const target = !allExpanded;
+    const next: Record<string, boolean> = {};
+    for (const tool of orderedTools) next[tool] = target;
+    setUserExpanded(next);
+  };
+
+  return { orderedTools, isToolOpen, allExpanded, toggleTool, toggleAll };
+}
+
+/** Accordion quota list (Proposal D): 1-line summary strips when collapsed, adaptive 2-col window grid when expanded */
+export function QuotaAccordion({
+  hostId,
+  tools,
+  byTool,
+  currentTool,
+  defaultExpand = 'current',
+  expand,
+}: {
+  hostId: string;
+  tools: ToolKind[];
+  byTool: Partial<Record<ToolKind, ToolQuotaState>>;
+  currentTool?: ToolKind;
+  defaultExpand?: 'current' | 'withQuota' | 'all';
+  expand?: QuotaExpandHandle;
+}) {
+  useLang();
+  const internalExpand = useQuotaExpandState({ hostId, tools, byTool, currentTool, defaultExpand });
+  const { orderedTools, isToolOpen, toggleTool } = expand ?? internalExpand;
+
   return (
-    <div className="card">
-      <div className="card-title row" style={{ gap: 6 }}>
-        <span>{tx('accountQuota')}</span>
-        <span className="grow" />
-        {hasInactiveHost && (
-          <button className="btn small" disabled={tools.some(isLoading)} onClick={() => refresh(true)}>
-            {tx('probeAll')}
-          </button>
-        )}
-        <button className="btn small" disabled={allLoading} onClick={() => refresh(false)}>
-          {allLoading ? tx('loading') : tx('refresh')}
-        </button>
-      </div>
-      <div className="quota-list">
-        {tools.map((tool) => <ToolQuotaCard key={tool} hostId={hostId} tool={tool} state={byTool[tool]} />)}
-      </div>
+    <div className="qd-list">
+      {orderedTools.map((tool) => {
+        const state = byTool[tool];
+        const open = isToolOpen(tool);
+        const { group, error, loading = true } = state ?? {};
+        const native = group?.nativeQuota;
+        const failure =
+          error !== undefined
+            ? quotaErrText(error)
+            : group?.error || group?.errorDetail
+              ? trErr(group.error ?? '', group.errorDetail)
+              : null;
+        const accounts = group?.accounts ? sortAccountsActiveFirst(group.accounts) : [];
+        const summary = !open ? summarizeToolQuota(state) : null;
+        const isSelected = currentTool === tool;
+        const showNativeFallback = accounts.length === 0 && (!!native || (!loading && failure == null));
+
+        return (
+          <div key={tool} className={`qd-tool${open ? ' open' : ''}`} aria-busy={loading}>
+            <div className="qd-head-row">
+              <button
+                type="button"
+                className="qd-head-btn"
+                aria-expanded={open}
+                onClick={() => toggleTool(tool)}
+              >
+                <span className="qd-chev">
+                  <Icon name="chevron" size={12} />
+                </span>
+                <ToolBadge tool={tool} size={16} />
+                <span className="qd-tname">{TOOL_LABEL[tool]}</span>
+                {isSelected && <span className="qd-pill qd-pill-info">{tx('currentTool')}</span>}
+                {accounts.length > 1 && (
+                  <span className="qd-tcnt">{tx('accountCount', { count: accounts.length })}</span>
+                )}
+                {summary && (
+                  <span className="qd-sum">
+                    {summary.kind === 'loading' && <span className="muted small">{tx('loading')}</span>}
+                    {summary.kind === 'error' && <span className="qd-pill qd-pill-err">{tx('failedShort')}</span>}
+                    {summary.kind === 'window' && (
+                      <span className="qd-mini-chip" title={`${summary.label}: ${summary.valueText}`}>
+                        <span className="qd-mini-lbl truncate">{summary.label}</span>
+                        {summary.pct != null && (
+                          <span className="qd-mini-bar">
+                            <i
+                              style={{ width: summary.pct > 0 ? `${Math.max(4, summary.pct)}%` : '0%' }}
+                              className={summary.sev ?? ''}
+                            />
+                          </span>
+                        )}
+                        <b className={`num${summary.sev ? ` q-${summary.sev}` : ''}`}>{summary.valueText}</b>
+                      </span>
+                    )}
+                    {summary.kind === 'note' && (
+                      <span className="qd-sum-note truncate" title={summary.text}>
+                        {summary.text}
+                      </span>
+                    )}
+                  </span>
+                )}
+              </button>
+              <button
+                type="button"
+                className="qd-mng"
+                onClick={() => openAccountManager({ hostId, tool })}
+              >
+                <span>{tx('manageAccounts')}</span>
+                <Icon name="chevron" size={11} />
+              </button>
+            </div>
+
+            {open && (
+              <div className="qd-body">
+                {loading && !group && <QuotaBody q={undefined} layout="grid" />}
+                {failure != null && <QuotaBody q={failure} layout="grid" />}
+                {accounts.length > 0 ? (
+                  accounts.map((acc) => {
+                    const accErr = acc.error || acc.errorDetail ? trErr(acc.error ?? '', acc.errorDetail) : null;
+                    const q = accErr ?? acc.quota ?? null;
+                    const qObj = typeof q === 'object' && q !== null ? q : null;
+                    const hasWins = !!qObj && qObj.windows.length > 0;
+                    const noteText = qObj && (qObj.note || qObj.noteDetail) ? trErr(qObj.note ?? '', qObj.noteDetail) : '';
+                    const inlineNoteOnly = !accErr && !hasWins && (acc.authKind === 'apiKey' || !!noteText);
+                    const nearLimit = hasWins && qObj!.windows.some((w) => (w.usedPercent ?? 0) >= 90);
+                    const plan = qObj?.account?.plan;
+                    const email = qObj?.account?.email;
+                    const showEmail = !!email && email.toLowerCase() !== acc.label.toLowerCase();
+
+                    return (
+                      <div key={acc.accountId} className={`qd-acc${acc.active ? ' is-active' : ''}`}>
+                        <div className="qd-acc-h">
+                          <span className="qd-acc-nm truncate" title={acc.label}>{acc.label}</span>
+                          {showEmail && <span className="qd-acc-email muted truncate" title={email}>{email}</span>}
+                          {plan && <span className="qd-pill">{plan}</span>}
+                          {acc.authKind === 'apiKey' && <span className="qd-pill">{tx('authApi')}</span>}
+                          {acc.active && <span className="qd-pill qd-pill-dark">{tx('activeAccount')}</span>}
+                          {nearLimit && <span className="qd-pill qd-pill-err">{tx('nearLimit')}</span>}
+                          {inlineNoteOnly && (
+                            <span className="qd-acc-note">{noteText || tx('apiKeyPayAsYouGo')}</span>
+                          )}
+                        </div>
+                        {!inlineNoteOnly && <QuotaBody q={q} layout="grid" />}
+                      </div>
+                    );
+                  })
+                ) : (
+                  showNativeFallback && (
+                    <div className="qd-acc">
+                      {native && (native.account?.plan || native.account?.email) && (
+                        <div className="qd-acc-h">
+                          {native.account.email && <span className="qd-acc-nm truncate">{native.account.email}</span>}
+                          {native.account.plan && <span className="qd-pill">{native.account.plan}</span>}
+                        </div>
+                      )}
+                      <QuotaBody q={native ?? null} layout="grid" />
+                    </div>
+                  )
+                )}
+              </div>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
 
-function ToolQuotaCard({ hostId, tool, state }: { hostId: string; tool: ToolKind; state?: ToolQuotaState }) {
-  const { group, error, loading = true } = state ?? {};
-  const native = group?.nativeQuota;
-  const failure =
-    error !== undefined
-      ? quotaErrText(error)
-      : group?.error || group?.errorDetail
-        ? trErr(group.error ?? '', group.errorDetail)
-        : null;
+/** Account quotas across all configured accounts per tool */
+export function QuotaCard({
+  hostId,
+  currentTool,
+  defaultExpand = 'withQuota',
+}: {
+  hostId: string;
+  currentTool?: ToolKind;
+  defaultExpand?: 'current' | 'withQuota' | 'all';
+}) {
+  useLang();
+  const quotas = useHostQuotas(hostId);
+  const expand = useQuotaExpandState({
+    hostId,
+    tools: quotas.tools,
+    byTool: quotas.byTool,
+    currentTool,
+    defaultExpand,
+  });
+
+  if (!quotas.tools.length) return null;
+
   return (
-    <div className="quota" aria-busy={loading}>
-      <div className="row" style={{ gap: 6 }}>
-        <ToolBadge tool={tool} size={18} />
-        <b>{TOOL_LABEL[tool]}</b>
+    <div className="card qd-card">
+      <div className="card-title row qd-card-h">
+        <span>{tx('accountQuota')}</span>
         <span className="grow" />
-        <button className="link-btn small" onClick={() => openAccountManager({ hostId, tool })}>
-          {tx('manageAccounts')}
+        {quotas.lastUpdatedAt && (
+          <span className="qd-upd">{tx('updatedAgo', { v: timeAgo(quotas.lastUpdatedAt) })}</span>
+        )}
+        {quotas.tools.length > 1 && (
+          <button type="button" className="btn small" onClick={expand.toggleAll}>
+            {expand.allExpanded ? tx('collapseAll') : tx('expandAll')}
+          </button>
+        )}
+        {quotas.hasInactiveHost && (
+          <button type="button" className="btn small" disabled={quotas.anyLoading} onClick={() => quotas.refresh(true)}>
+            {tx('probeAllShort')}
+          </button>
+        )}
+        <button
+          type="button"
+          className="icon-btn"
+          disabled={quotas.allLoading}
+          title={tx('refresh')}
+          aria-label={tx('refresh')}
+          onClick={() => quotas.refresh(false)}
+        >
+          <Icon name="refresh" size={14} />
         </button>
       </div>
-      {loading && <QuotaBody q={undefined} />}
-      {failure != null && <QuotaBody q={failure} />}
-      {group?.accounts.length ? (
-        <div className="quota-accounts">
-          {group.accounts.map((acc) => (
-            <div key={acc.accountId} className={`quota-acc ${acc.active ? 'active' : ''}`}>
-              <div className="row small" style={{ gap: 6, flexWrap: 'wrap' }}>
-                <strong>{acc.label}</strong>
-                <span className="acc-badge">{acc.authKind === 'apiKey' ? 'API' : 'OAuth'}</span>
-                {acc.active && <span className="acc-badge acc-badge-accent">{tx('activeAccount')}</span>}
-                {acc.quota?.account?.email && <span className="muted">{acc.quota.account.email}</span>}
-              </div>
-              <QuotaBody
-                q={
-                  acc.error || acc.errorDetail
-                    ? trErr(acc.error ?? '', acc.errorDetail)
-                    : acc.quota ?? null
-                }
-              />
-            </div>
-          ))}
-        </div>
-      ) : (
-        <>
-          {native && (native.account?.plan || native.account?.email) && (
-            <div className="muted small">{[native.account.plan, native.account.email].filter(Boolean).join(' · ')}</div>
-          )}
-          {native && <QuotaBody q={native} />}
-          {!loading && failure == null && !native && <QuotaBody q={null} />}
-        </>
-      )}
+      <QuotaAccordion
+        hostId={hostId}
+        tools={quotas.tools}
+        byTool={quotas.byTool}
+        currentTool={currentTool}
+        defaultExpand={defaultExpand}
+        expand={expand}
+      />
     </div>
   );
 }

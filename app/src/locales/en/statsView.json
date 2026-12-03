@@ -32,5 +32,16 @@
   "summaryLineBasic": "{{days}} active days · {{cache}} cache hit",
   "resetsInHoursMins": "resets in {{h}}h {{mins}}m",
   "resetsInMins": "resets in {{mins}}m",
-  "resetsAt": "resets {{clock}}"
+  "resetsAt": "resets {{clock}}",
+  "currentTool": "Selected",
+  "nearLimit": "Near limit",
+  "accountCount_one": "{{count}} account",
+  "accountCount_other": "{{count}} accounts",
+  "apiKeyPayAsYouGo": "API key pay-as-you-go",
+  "probeAllShort": "Check all",
+  "updatedAgo": "Updated {{v}}",
+  "expandAll": "Expand all",
+  "collapseAll": "Collapse all",
+  "failedShort": "Failed",
+  "authApi": "API"
 }

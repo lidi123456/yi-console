@@ -203,9 +203,6 @@ export function UsageDialog({ hostId, info, onClose }: { hostId: string; info: S
               )}
               <div className="quota">
                 <QuotaBody q={quota} />
-                {quotaObj && quotaObj.windows.length === 0 && !quotaObj.note && (
-                  <div className="muted small">{t('thisToolDidNotReport')}</div>
-                )}
               </div>
               {otherAccounts.length > 0 && (
                 <div className="usage-all-accounts">

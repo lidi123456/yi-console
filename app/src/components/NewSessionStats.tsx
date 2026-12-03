@@ -14,13 +14,14 @@ import {
 } from '../stats';
 import type { HostEntry } from '../store';
 import { TOOL_LABEL, type ToolKind } from '../types';
-import { lsGet, lsSet } from '../util';
+import { lsGet, lsSet, timeAgo } from '../util';
 import { Icon, ToolBadge } from './Icon';
 import { openMenu } from './Overlay';
-import { QuotaCard, quotaToolsFor } from './StatsView';
+import { QuotaAccordion, quotaToolsFor, useHostQuotas } from './StatsView';
 import { DateRangePopover, UsageHeatmap } from './StatsWidgets';
 
 const t = getT('statsWidgets');
+const ts = getT('statsView');
 const RANGE_LS_KEY = 'ns-stats-range';
 
 type Tab = 'overview' | 'models' | 'quota';
@@ -34,10 +35,12 @@ function loadSavedRange(): StatsRange {
 export function NewSessionStats({
   hosts,
   currentHostId,
+  currentTool,
   collapsed,
 }: {
   hosts: HostEntry[];
   currentHostId: string;
+  currentTool?: ToolKind;
   collapsed: boolean;
 }) {
   const [, lang] = useLang();
@@ -48,12 +51,23 @@ export function NewSessionStats({
   const [heatForce, setHeatForce] = useState(0);
   const [pickerAnchor, setPickerAnchor] = useState<DOMRect | null>(null);
   const [quotaHostId, setQuotaHostId] = useState(currentHostId);
+  const prevCurrentHostRef = useRef(currentHostId);
   const customBtnRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (hosts.some((h) => h.config.id === currentHostId)) {
-      setQuotaHostId(currentHostId);
+    const hostChanged = prevCurrentHostRef.current !== currentHostId;
+    prevCurrentHostRef.current = currentHostId;
+    if (hostChanged) {
+      if (hosts.some((h) => h.config.id === currentHostId)) {
+        setQuotaHostId(currentHostId);
+      }
+      return;
     }
+    // Keep the user's chosen quota host across parent re-renders unless it disconnected
+    setQuotaHostId((prev) => {
+      if (hosts.some((h) => h.config.id === prev)) return prev;
+      return hosts.some((h) => h.config.id === currentHostId) ? currentHostId : hosts[0]?.config.id ?? prev;
+    });
   }, [currentHostId, hosts]);
 
   const { merged, projects, loading, errorCount } = useMultiHostStats({
@@ -90,6 +104,10 @@ export function NewSessionStats({
     [heatSource, heatLoading, lang],
   );
 
+  const activeQuotaHost = hosts.find((h) => h.config.id === quotaHostId) ?? hosts[0];
+  // Lazy-load quotas only when the Quota tab is actually open and expanded
+  const quotas = useHostQuotas(!collapsed && tab === 'quota' ? activeQuotaHost?.config.id : undefined);
+
   if (collapsed || !hosts.length) return null;
 
   const setPreset = (preset: StatsRangePreset) => {
@@ -112,7 +130,6 @@ export function NewSessionStats({
   const customShort = formatRangeShort(range);
   const selectedProj = projectKey ? projects.find((p) => p.key === projectKey) : null;
   const multiHost = hosts.length > 1;
-  const activeQuotaHost = hosts.find((h) => h.config.id === quotaHostId) ?? hosts[0];
   const hasQuotaTools = quotaToolsFor(activeQuotaHost?.status.hello?.tools).length > 0;
 
   const primaryTokenStr = merged
@@ -193,6 +210,58 @@ export function NewSessionStats({
                 title={t('refresh')}
                 aria-label={t('refresh')}
                 onClick={() => setForce(Date.now())}
+              >
+                <Icon name="refresh" size={13} />
+              </button>
+            </div>
+          </>
+        )}
+        {tab === 'quota' && (
+          <>
+            {multiHost && activeQuotaHost && (
+              <button
+                type="button"
+                className="ns-stats-proj"
+                title={activeQuotaHost.config.name}
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  openMenu(
+                    { clientX: r.left, clientY: r.bottom + 4 },
+                    hosts.map((h) => ({
+                      label: h.config.name,
+                      icon: h.config.kind === 'local' ? 'laptop' : 'server',
+                      active: h.config.id === activeQuotaHost.config.id,
+                      run: () => setQuotaHostId(h.config.id),
+                    })),
+                  );
+                }}
+              >
+                <span className="truncate">{activeQuotaHost.config.name}</span>
+                <Icon name="down" size={11} />
+              </button>
+            )}
+            <div className="ns-stats-r">
+              {quotas.hasInactiveHost && (
+                <button
+                  type="button"
+                  className="ns-quota-probe"
+                  disabled={quotas.anyLoading}
+                  title={ts('probeAll')}
+                  onClick={() => quotas.refresh(true)}
+                >
+                  {ts('probeAllShort')}
+                </button>
+              )}
+              {quotas.lastUpdatedAt && (
+                <span className="qd-upd">{ts('updatedAgo', { v: timeAgo(quotas.lastUpdatedAt) })}</span>
+              )}
+              <button
+                type="button"
+                className="ns-stats-ref"
+                disabled={quotas.allLoading || !hasQuotaTools}
+                title={t('refresh')}
+                aria-label={t('refresh')}
+                onClick={() => quotas.refresh(false)}
               >
                 <Icon name="refresh" size={13} />
               </button>
@@ -308,22 +377,14 @@ export function NewSessionStats({
 
       {tab === 'quota' && (
         <div className="ns-stats-body ns-quota-wrap">
-          {hosts.length > 1 && (
-            <div className="ov-seg ns-quota-hosts">
-              {hosts.map((h) => (
-                <button
-                  key={h.config.id}
-                  type="button"
-                  className={h.config.id === activeQuotaHost?.config.id ? 'on' : ''}
-                  onClick={() => setQuotaHostId(h.config.id)}
-                >
-                  {h.config.name}
-                </button>
-              ))}
-            </div>
-          )}
           {activeQuotaHost && hasQuotaTools ? (
-            <QuotaCard key={activeQuotaHost.config.id} hostId={activeQuotaHost.config.id} />
+            <QuotaAccordion
+              hostId={activeQuotaHost.config.id}
+              tools={quotas.tools}
+              byTool={quotas.byTool}
+              currentTool={currentTool}
+              defaultExpand="current"
+            />
           ) : (
             <div className="ns-stats-empty muted small">{t('noQuotaTools')}</div>
           )}

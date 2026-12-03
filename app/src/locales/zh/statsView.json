@@ -32,5 +32,15 @@
   "summaryLineBasic": "活跃 {{days}} 天 · 缓存命中 {{cache}}",
   "resetsInHoursMins": "{{h}} 小时 {{mins}} 分钟后重置",
   "resetsInMins": "{{mins}} 分钟后重置",
-  "resetsAt": "{{clock}} 重置"
+  "resetsAt": "{{clock}} 重置",
+  "currentTool": "当前选用",
+  "nearLimit": "额度将满",
+  "accountCount_other": "{{count}} 个账号",
+  "apiKeyPayAsYouGo": "API Key 按量计费",
+  "probeAllShort": "检查全部",
+  "updatedAgo": "{{v}}更新",
+  "expandAll": "全部展开",
+  "collapseAll": "全部收起",
+  "failedShort": "读取失败",
+  "authApi": "API"
 }

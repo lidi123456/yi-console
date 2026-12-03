@@ -1,4 +1,4 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useMemo, useRef, useState } from 'react';
 import { getT, trErr, useLang } from '../i18n';
 import { fmtAt, fmtLeft, limitName, limitResumeAt } from '../limit';
 import { findSideChatParent, markSeen, needsAttention, projKey, relPath, unseenTurn, useNow, useSeenVersion } from '../overview';
@@ -11,7 +11,15 @@ import { isHostSession, sessionProjectDir, supportsAccountsTool, TOOL_LABEL, typ
 import { basename, fmtTokens, lsGet, lsSet, shortPath, timeAgo } from '../util';
 import { openAccountManager } from './AccountManagerModal';
 import { Icon, ToolBadge } from './Icon';
-import { FeedPanel, ProjectPanel, QuotaDialog, WeekPanel } from './OverviewPanels';
+import {
+  buildOverviewProjects,
+  FeedPanel,
+  ProjectPanel,
+  QuotaDialog,
+  UsageRibbonCell,
+  useVisibleFeedCount,
+  WeekPanel,
+} from './OverviewPanels';
 import { openMenu } from './Overlay';
 import { sessionMenu, showChanges, sideSessionMenu } from './SessionActions';
 import { BotBoard } from './BotBoard';
@@ -19,7 +27,7 @@ import { useBots } from '../bots';
 
 const t = getT('home');
 
-/** One session on the board */
+/** One session on the overview worklist */
 export interface Item {
   hostId: string;
   hostName: string;
@@ -29,25 +37,32 @@ export interface Item {
   parent?: SessionInfo;
 }
 
-type Col = 'attn' | 'run' | 'review' | 'rest';
-const COLS: Col[] = ['attn', 'run', 'review', 'rest'];
-/** Compact rows shown in the last column before "Show all" */
-const REST_SHOWN = 6;
+type Bucket = 'attn' | 'run' | 'review' | 'rest';
+type WorkspaceTab = 'projects' | 'rest' | 'feed' | 'usage';
 
-function colOf(x: Item): Col | null {
+const WS_TAB_LS_KEY = 'ov-ws-tab';
+/** Compact rows shown in the Idle / Ended tab before "Show all" */
+const REST_SHOWN = 10;
+
+function loadWsTab(): WorkspaceTab {
+  const saved = lsGet<string>(WS_TAB_LS_KEY, 'projects');
+  if (saved === 'projects' || saved === 'rest' || saved === 'feed' || saved === 'usage') return saved;
+  return 'projects';
+}
+
+function bucketOf(x: Item): Bucket | null {
   const s = x.s;
   if (s.tool === 'files' || s.tool === 'browser') return x.parent ? null : 'rest';
   if (needsAttention(s)) return 'attn';
-  // Terminal sessions stay "running" as long as their process lives, so they don't get a column of their own
+  // Terminal sessions stay "running" as long as their process lives, so they don't get a running row
   if (s.mode !== 'structured') return x.parent ? null : 'rest';
   if (s.status === 'running' || s.status === 'starting' || s.autoResume) return 'run';
   if (unseenTurn(x.hostId, s)) return 'review';
-  // Idle / already-seen side chats stay out of the "Other" column
+  // Idle / already-seen side chats stay out of the "Idle / Ended" list
   return x.parent ? null : 'rest';
 }
 
 const open = (x: Item) => navigate({ kind: 'session', hostId: x.hostId, sessionId: x.s.id });
-
 
 function minutes(ms: number) {
   return Math.floor(ms / 60000);
@@ -87,21 +102,6 @@ function actLabel(name: string) {
   }
 }
 
-function colTitle(c: Col) {
-  switch (c) {
-    case 'attn':
-      return t('colAttn');
-    case 'run':
-      return t('colRun');
-    case 'review':
-      return t('colReview');
-    default:
-      return t('colRest');
-  }
-}
-
-const COL_DOT: Record<Col, string> = { attn: 'attn', run: 'busy', review: 'ok', rest: 'idle' };
-
 async function answer(x: Item, requestId: string, optionId: string) {
   try {
     await rpc(x.hostId, 'session.permission', { sessionId: x.s.id, requestId, optionId });
@@ -126,63 +126,22 @@ async function autoResumeAct(x: Item, action: 'restore' | 'dismiss') {
   }
 }
 
-/** Card shell: the whole card opens the session; buttons inside stop the click */
-function Card({ x, edge, children, multi }: { x: Item; edge: string; children: React.ReactNode; multi: boolean }) {
+const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+
+/** mm:ss until `at`, ticking every second while visible */
+function Countdown({ at }: { at: number }) {
+  const now = useNow(1000);
+  const left = Math.max(0, Math.round((at - now) / 1000));
+  const h = Math.floor(left / 3600);
+  const m = Math.floor((left % 3600) / 60);
+  const sec = String(left % 60).padStart(2, '0');
+  return <span className="ov-timer">{h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`}</span>;
+}
+
+const AttnRow = memo(function AttnRow({ x, multi }: { x: Item; multi: boolean }) {
   const s = x.s;
   const title = x.parent ? sideChatTitle(s) : s.title || t('newSession');
   const parentTitle = x.parent ? x.parent.title || t('newSession') : '';
-  return (
-    <div
-      className={`ov-card ov-e-${edge}${x.parent ? ' ov-card-side' : ''}`}
-      role="button"
-      tabIndex={0}
-      onClick={() => open(x)}
-      onContextMenu={(e) => openMenu(e, x.parent ? sideSessionMenu(x.hostId, s, x.parent) : sessionMenu(x.hostId, s))}
-      onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(x)}
-    >
-      <div className="ov-card-top">
-        <ToolBadge tool={s.tool} size={22} />
-        <div className="min0 grow">
-          <div className="ov-card-title">
-            {x.parent && (
-              <span className={`ov-side-tag${s.review ? ' is-review' : ''}`}>
-                <Icon name={s.review ? 'sparkles' : 'sideChat'} size={10} />
-                {s.review ? t('reviewBadge') : t('sideChatBadge')}
-              </span>
-            )}
-            {title}
-          </div>
-          <div className="ov-meta">
-            {x.parent && (
-              <>
-                <span className="ov-parent-ref truncate" title={parentTitle}>
-                  ← {parentTitle}
-                </span>
-                <span className="ov-sep">·</span>
-              </>
-            )}
-            {multi && (
-              <>
-                <span className="truncate">{x.hostName}</span>
-                <span className="ov-sep">·</span>
-              </>
-            )}
-            <span className="truncate" title={s.cwd}>
-              {shortPath(s.cwd, x.home)}
-            </span>
-          </div>
-        </div>
-        {edge === 'ok' && <span className="ov-unread" />}
-      </div>
-      {children}
-    </div>
-  );
-}
-
-const stop = (e: React.SyntheticEvent) => e.stopPropagation();
-
-const AttnCard = memo(function AttnCard({ x, multi }: { x: Item; multi: boolean }) {
-  const s = x.s;
   const p = s.pending;
   const paused = !s.pendingPermissions && !s.restartInterrupted ? s.autoResumePaused : undefined;
   const err = s.status === 'error' && !s.pendingPermissions && !s.restartInterrupted && !paused;
@@ -206,38 +165,72 @@ const AttnCard = memo(function AttnCard({ x, multi }: { x: Item; multi: boolean 
     : '';
   const allow = p?.options?.find((o) => o.kind === 'allow_once') ?? p?.options?.find((o) => o.kind.startsWith('allow'));
   const reject = p?.options?.find((o) => o.kind === 'reject_once') ?? p?.options?.find((o) => o.kind.startsWith('reject'));
-  // Answer from the card only when this is the only request, a plain approval, and not a read-only AI review side chat
-  // (AI review approvals must open in the review pane so full arguments and original option labels are visible)
+  // Answer from the row only when this is the only request, a plain approval, and not a read-only AI review side chat
   const inline = !s.review && p && !p.question && s.pendingPermissions === 1 && allow && reject ? { p, allow, reject } : null;
   const more = Math.max(0, s.pendingPermissions - 1);
+
   return (
-    <Card x={x} edge={err ? 'err' : 'attn'} multi={multi}>
-      {s.pendingPermissions > 0 && (
-        <div className="ov-ask">
-          <span className="muted small">
-            {p?.question ? t('asksAQuestion') : p?.detailKind === 'command' ? t('wantsToRun') : p?.detailKind === 'file' ? t('wantsToEdit') : t('wantsApproval')}
-            {p && ` · ${timeAgo(p.at)}`}
-            {more > 0 && ` · ${t('morePending', { n: more })}`}
-          </span>
-          {p && (
-            <code className={p.question ? 'ov-ask-q' : ''}>
-              {p.detailKind === 'file' && p.detail ? relPath(p.detail, s.cwd) : p.detail || trErr(p.title, p.titleDetail)}
-            </code>
+    <div
+      className={`ov-row ov-row-attn ov-e-${err ? 'err' : 'attn'}${x.parent ? ' ov-row-side' : ''}`}
+      role="button"
+      tabIndex={0}
+      onClick={() => open(x)}
+      onContextMenu={(e) => openMenu(e, x.parent ? sideSessionMenu(x.hostId, s, x.parent) : sessionMenu(x.hostId, s))}
+      onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(x)}
+    >
+      <ToolBadge tool={s.tool} size={20} />
+      <div className="ov-row-main">
+        <div className="ov-row-title truncate" title={title}>
+          {x.parent && (
+            <span className={`ov-side-tag${s.review ? ' is-review' : ''}`}>
+              <Icon name={s.review ? 'sparkles' : 'sideChat'} size={10} />
+              {s.review ? t('reviewBadge') : t('sideChatBadge')}
+            </span>
           )}
+          {title}
         </div>
-      )}
-      {s.restartInterrupted && !s.pendingPermissions && <div className="ov-tags"><span className="ov-chip warn">{t('cutOffByRestart')}</span></div>}
-      {paused && (
-        <>
-          <div className="ov-tags">
-            <span className="ov-chip warn">{t('autoResumePaused')}</span>
-            <span className="ov-chip">{t('consecutiveLimitHits', { n: paused.hits })}</span>
+        <div className="ov-row-meta">
+          <span className="ov-row-path truncate" title={s.cwd}>
+            {x.parent && `← ${parentTitle} · `}
+            {multi && `${x.hostName} · `}
+            {shortPath(s.cwd, x.home)}
+          </span>
+          {s.restartInterrupted && !s.pendingPermissions && <span className="ov-rchip warn">{t('cutOffByRestart')}</span>}
+          {paused && (
+            <>
+              <span className="ov-rchip warn">{t('autoResumePaused')}</span>
+              <span className="ov-rchip">{t('consecutiveLimitHits', { n: paused.hits })}</span>
+            </>
+          )}
+          {err && <span className="ov-rchip err">{t('exitedWithError')}</span>}
+        </div>
+      </div>
+
+      <div className="ov-row-mid">
+        {s.pendingPermissions > 0 && (
+          <div className="ov-ask-inline">
+            <span className="ov-ask-lbl">
+              {p?.question
+                ? t('asksAQuestion')
+                : p?.detailKind === 'command'
+                  ? t('wantsToRun')
+                  : p?.detailKind === 'file'
+                    ? t('wantsToEdit')
+                    : t('wantsApproval')}
+              {p && ` · ${timeAgo(p.at)}`}
+              {more > 0 && ` · ${t('morePending', { n: more })}`}
+            </span>
+            {p && (
+              <code className={p.question ? 'ov-ask-q' : ''} title={p.detail || trErr(p.title, p.titleDetail)}>
+                {p.detailKind === 'file' && p.detail ? relPath(p.detail, s.cwd) : p.detail || trErr(p.title, p.titleDetail)}
+              </code>
+            )}
           </div>
-          {pausedSub && <div className="ov-limit-sub">{pausedSub}</div>}
-        </>
-      )}
-      {err && <div className="ov-tags"><span className="ov-chip err">{t('exitedWithError')}</span></div>}
-      <div className="ov-acts" onClick={stop}>
+        )}
+        {paused && pausedSub && <div className="ov-limit-sub truncate" title={pausedSub}>{pausedSub}</div>}
+      </div>
+
+      <div className="ov-row-acts" onClick={stop}>
         {inline ? (
           <>
             <button className="btn small" onClick={() => answer(x, inline.p.requestId, inline.reject.id)}>
@@ -278,22 +271,14 @@ const AttnCard = memo(function AttnCard({ x, multi }: { x: Item; multi: boolean 
           </button>
         )}
       </div>
-    </Card>
+    </div>
   );
 });
 
-/** mm:ss until `at`, ticking every second while visible */
-function Countdown({ at }: { at: number }) {
-  const now = useNow(1000);
-  const left = Math.max(0, Math.round((at - now) / 1000));
-  const h = Math.floor(left / 3600);
-  const m = Math.floor((left % 3600) / 60);
-  const sec = String(left % 60).padStart(2, '0');
-  return <span className="ov-timer">{h > 0 ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`}</span>;
-}
-
-const RunCard = memo(function RunCard({ x, multi, now }: { x: Item; multi: boolean; now: number }) {
+const RunRow = memo(function RunRow({ x, multi, now }: { x: Item; multi: boolean; now: number }) {
   const s = x.s;
+  const title = x.parent ? sideChatTitle(s) : s.title || t('newSession');
+  const parentTitle = x.parent ? x.parent.title || t('newSession') : '';
   const turn = s.turn && !s.turn.endedAt ? s.turn : undefined;
   const a = turn?.activity;
   const files = turn?.filesChanged ?? 0;
@@ -301,74 +286,144 @@ const RunCard = memo(function RunCard({ x, multi, now }: { x: Item; multi: boole
   const tokens = s.usage.inputTokens + s.usage.outputTokens + s.usage.cacheReadTokens + s.usage.cacheWriteTokens;
   const bg = s.backgroundTasks?.length ?? 0;
   const queued = s.queued?.length ?? 0;
+  const elapsed = turn
+    ? minutes(now - turn.startedAt)
+      ? t('runningFor', { n: minutes(now - turn.startedAt) })
+      : t('justStarted')
+    : s.status === 'starting'
+      ? t('starting')
+      : '';
+  const fileInfo = turn ? (files ? t('filesChanged', { count: files }) : t('noFilesChanged')) : '';
+
   return (
-    <Card x={x} edge={s.autoResume ? 'attn' : 'busy'} multi={multi}>
-      {a && (
-        <div className="ov-act">
-          <span className="ov-act-k">{actLabel(a.name)}</span>
-          <code title={a.title}>{actKind(a.name) === 'edit' || actKind(a.name) === 'read' ? relPath(a.title, s.cwd) : a.title}</code>
-        </div>
-      )}
-      <div className="ov-tags">
-        {s.autoResume && <span className="ov-chip warn">{t('usageLimitReached')}</span>}
-        {s.model && <span className="ov-chip">{s.effort ? `${s.model} · ${s.effort}` : s.model}</span>}
-        {s.permissionMode && s.permissionMode !== 'default' && <span className="ov-chip">{permLabel(s.permissionMode)}</span>}
-        {bg > 0 && <span className="ov-chip busy">{t('backgroundTasks', { n: bg })}</span>}
-        {queued > 0 && <span className="ov-chip">{t('queued', { n: queued })}</span>}
-      </div>
-      {s.contextPercent != null && !s.autoResume && (
-        <div className="ov-ctx">
-          <span>{t('context')}</span>
-          <div className="ov-bar">
-            <i style={{ width: `${Math.min(100, Math.max(0, s.contextPercent))}%` }} />
-          </div>
-          <span>{Math.round(s.contextPercent)}%</span>
-        </div>
-      )}
-      <div className="ov-foot">
-        {s.autoResume ? (
-          <>
-            <span>{t('continuesIn')}</span>
-            <span className="grow" />
-            <Countdown at={s.autoResume.at} />
-          </>
-        ) : (
-          <>
-            <span>
-              {turn ? (minutes(now - turn.startedAt) ? t('runningFor', { n: minutes(now - turn.startedAt) }) : t('justStarted')) : s.status === 'starting' ? t('starting') : ''}
-              {turn && ` · ${files ? t('filesChanged', { count: files }) : t('noFilesChanged')}`}
+    <div
+      className={`ov-row ov-row-run ov-e-${s.autoResume ? 'attn' : 'busy'}${x.parent ? ' ov-row-side' : ''}`}
+      role="button"
+      tabIndex={0}
+      onClick={() => open(x)}
+      onContextMenu={(e) => openMenu(e, x.parent ? sideSessionMenu(x.hostId, s, x.parent) : sessionMenu(x.hostId, s))}
+      onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(x)}
+    >
+      <ToolBadge tool={s.tool} size={20} />
+      <div className="ov-row-main">
+        <div className="ov-row-title truncate" title={title}>
+          {x.parent && (
+            <span className={`ov-side-tag${s.review ? ' is-review' : ''}`}>
+              <Icon name={s.review ? 'sparkles' : 'sideChat'} size={10} />
+              {s.review ? t('reviewBadge') : t('sideChatBadge')}
             </span>
-            <span className="grow" />
-            <span>{cost || (tokens ? `${fmtTokens(tokens)} tok` : '')}</span>
-          </>
+          )}
+          {title}
+        </div>
+        <div className="ov-row-meta">
+          <span className="ov-row-path truncate" title={s.cwd}>
+            {x.parent && `← ${parentTitle} · `}
+            {multi && `${x.hostName} · `}
+            {shortPath(s.cwd, x.home)}
+          </span>
+          {s.autoResume && <span className="ov-rchip warn">{t('usageLimitReached')}</span>}
+          {s.model && <span className="ov-rchip">{s.effort ? `${s.model} · ${s.effort}` : s.model}</span>}
+          {s.permissionMode && s.permissionMode !== 'default' && (
+            <span className="ov-rchip hide-narrow">{permLabel(s.permissionMode)}</span>
+          )}
+          {bg > 0 && <span className="ov-rchip busy">{t('backgroundTasks', { n: bg })}</span>}
+          {queued > 0 && <span className="ov-rchip">{t('queued', { n: queued })}</span>}
+        </div>
+      </div>
+
+      <div className="ov-row-mid">
+        {s.autoResume ? (
+          <div className="ov-row-resume">
+            <span className="muted small">{t('continuesIn')}</span>
+            <Countdown at={s.autoResume.at} />
+          </div>
+        ) : a ? (
+          <div className="ov-act">
+            <span className="ov-act-k">{actLabel(a.name)}</span>
+            <code title={a.title}>{actKind(a.name) === 'edit' || actKind(a.name) === 'read' ? relPath(a.title, s.cwd) : a.title}</code>
+          </div>
+        ) : (
+          <span className="muted small truncate">{fileInfo}</span>
         )}
       </div>
-    </Card>
+
+      <div className="ov-row-ctx">
+        {s.contextPercent != null && !s.autoResume ? (
+          <>
+            <div className="ov-ctx-lbl">
+              <span>{t('context')}</span>
+              <b className="num">{Math.round(s.contextPercent)}%</b>
+            </div>
+            <div className="ov-bar">
+              <i style={{ width: `${Math.min(100, Math.max(0, s.contextPercent))}%` }} />
+            </div>
+          </>
+        ) : (
+          <span className="muted small num">{cost || (tokens ? `${fmtTokens(tokens)} tok` : '')}</span>
+        )}
+      </div>
+
+      <div className="ov-row-tm" title={[fileInfo, cost || (tokens ? `${fmtTokens(tokens)} tok` : '')].filter(Boolean).join(' · ')}>
+        <span>{elapsed}</span>
+        {files > 0 && <span className="ov-row-tm-sub">{t('filesChanged', { count: files })}</span>}
+      </div>
+    </div>
   );
 });
 
-const ReviewCard = memo(function ReviewCard({ x, multi }: { x: Item; multi: boolean }) {
+const ReviewRow = memo(function ReviewRow({ x, multi }: { x: Item; multi: boolean }) {
   const s = x.s;
+  const title = x.parent ? sideChatTitle(s) : s.title || t('newSession');
+  const parentTitle = x.parent ? x.parent.title || t('newSession') : '';
   const turn = s.turn!;
   const files = turn.filesChanged ?? 0;
   const read = () => markSeen([{ hostId: x.hostId, sessionId: s.id, endedAt: turn.endedAt }]);
+  const summary = [
+    t('finishedAgo', { v: timeAgo(turn.endedAt!) }),
+    minutes(turn.endedAt! - turn.startedAt) ? t('took', { n: minutes(turn.endedAt! - turn.startedAt) }) : t('tookUnderAMinute'),
+    files ? t('filesChanged', { count: files }) : t('noFilesChanged'),
+  ].join(' · ');
+
   return (
-    <Card x={x} edge="ok" multi={multi}>
-      {turn.rejected && (
-        <div className="ov-tags">
-          <span className="ov-chip err" title={turn.rejected}>
-            {t('rejected', { v: relPath(turn.rejected, s.cwd) })}
-          </span>
+    <div
+      className={`ov-row ov-row-rev ov-e-ok${x.parent ? ' ov-row-side' : ''}`}
+      role="button"
+      tabIndex={0}
+      onClick={() => open(x)}
+      onContextMenu={(e) => openMenu(e, x.parent ? sideSessionMenu(x.hostId, s, x.parent) : sessionMenu(x.hostId, s))}
+      onKeyDown={(e) => e.key === 'Enter' && e.target === e.currentTarget && open(x)}
+    >
+      <ToolBadge tool={s.tool} size={20} />
+      <div className="ov-row-main">
+        <div className="ov-row-title truncate" title={title}>
+          {x.parent && (
+            <span className={`ov-side-tag${s.review ? ' is-review' : ''}`}>
+              <Icon name={s.review ? 'sparkles' : 'sideChat'} size={10} />
+              {s.review ? t('reviewBadge') : t('sideChatBadge')}
+            </span>
+          )}
+          {title}
         </div>
-      )}
-      <div className="ov-foot">
-        <span>
-          {t('finishedAgo', { v: timeAgo(turn.endedAt!) })}
-          {` · ${minutes(turn.endedAt! - turn.startedAt) ? t('took', { n: minutes(turn.endedAt! - turn.startedAt) }) : t('tookUnderAMinute')}`}
-          {` · ${files ? t('filesChanged', { count: files }) : t('noFilesChanged')}`}
-        </span>
+        <div className="ov-row-meta">
+          <span className="ov-row-path truncate" title={s.cwd}>
+            {x.parent && `← ${parentTitle} · `}
+            {multi && `${x.hostName} · `}
+            {shortPath(s.cwd, x.home)}
+          </span>
+          {turn.rejected && (
+            <span className="ov-rchip err" title={turn.rejected}>
+              {t('rejected', { v: relPath(turn.rejected, s.cwd) })}
+            </span>
+          )}
+        </div>
       </div>
-      <div className="ov-acts" onClick={stop}>
+
+      <div className="ov-row-mid">
+        <span className="ov-rev-summary truncate" title={summary}>{summary}</span>
+      </div>
+
+      <div className="ov-row-acts" onClick={stop}>
+        <span className="ov-unread" />
         <button className="btn small" onClick={read}>
           {t('markRead')}
         </button>
@@ -382,87 +437,34 @@ const ReviewCard = memo(function ReviewCard({ x, multi }: { x: Item; multi: bool
           </button>
         )}
       </div>
-    </Card>
+    </div>
   );
 });
 
-const MiniRow = memo(function MiniRow({ x }: { x: Item }) {
+const IdleRow = memo(function IdleRow({ x, multi }: { x: Item; multi: boolean }) {
   const s = x.s;
   const live = s.tool !== 'files' && s.tool !== 'browser' && (s.status === 'running' || s.status === 'starting');
+  const location = s.tool === 'browser' ? s.browser?.profileName || '' : shortPath(s.cwd, x.home);
   return (
     <button
-      className="ov-mini"
+      className="ov-mini ov-mini-wide"
       onClick={() => open(x)}
       onContextMenu={(e) => openMenu(e, sessionMenu(x.hostId, s))}
-      title={`${s.title || t('newSession')}\n${s.tool === 'browser' ? (s.browser?.profileName || '') : s.cwd}`}
+      title={`${s.title || t('newSession')}\n${s.tool === 'browser' ? s.browser?.profileName || '' : s.cwd}`}
     >
       <ToolBadge tool={s.tool} size={16} />
       <span className="ov-mini-t truncate">
-        {s.title || `${t('newSession')} · ${s.tool === 'browser' ? (s.browser?.profileName || '') : basename(s.cwd)}`}
+        {s.title || `${t('newSession')} · ${s.tool === 'browser' ? s.browser?.profileName || '' : basename(s.cwd)}`}
+      </span>
+      <span className="ov-mini-loc truncate">
+        {multi && `${x.hostName} · `}
+        {location}
       </span>
       {live && <span className="sdot sdot-busy" />}
       <span className="ov-mini-w">{timeAgo(s.updatedAt)}</span>
     </button>
   );
 });
-
-function Column({
-  col,
-  items,
-  multi,
-  now,
-  shown,
-}: {
-  col: Col;
-  items: Item[];
-  multi: boolean;
-  now: number;
-  shown: boolean;
-}) {
-  const [all, setAll] = useState(false);
-  const rest = col === 'rest';
-  const list = rest && !all ? items.slice(0, REST_SHOWN) : items;
-  return (
-    <section className={`ov-col ov-col-${col}${shown ? ' ov-show' : ''}`}>
-      <div className="ov-col-h">
-        <span className={`sdot sdot-${COL_DOT[col]}`} />
-        {colTitle(col)}
-        <span className="ov-n">{items.length}</span>
-        {col === 'review' && items.length > 0 && (
-          <button className="ov-col-act" onClick={() => markSeen(items.map((x) => ({ hostId: x.hostId, sessionId: x.s.id, endedAt: x.s.turn?.endedAt })))}>
-            {t('markAllRead')}
-          </button>
-        )}
-      </div>
-      {items.length === 0 && (
-        <div className="ov-empty">
-          {col === 'attn' ? t('emptyAttn') : col === 'run' ? t('emptyRun') : col === 'review' ? t('emptyReview') : t('emptyRest')}
-        </div>
-      )}
-      {list.length > 0 && (
-        <div className={`ov-col-list${rest && all ? ' ov-col-list-all' : ''}`}>
-          {list.map((x) =>
-            col === 'attn' ? (
-              <AttnCard key={x.hostId + x.s.id} x={x} multi={multi} />
-            ) : col === 'run' ? (
-              <RunCard key={x.hostId + x.s.id} x={x} multi={multi} now={now} />
-            ) : col === 'review' ? (
-              <ReviewCard key={x.hostId + x.s.id} x={x} multi={multi} />
-            ) : (
-              <MiniRow key={x.hostId + x.s.id} x={x} />
-            ),
-          )}
-        </div>
-      )}
-      {/* Outside the list so it stays in view while the expanded list scrolls */}
-      {rest && items.length > REST_SHOWN && (
-        <button className="ov-more" onClick={() => setAll(!all)}>
-          {all ? t('showLess') : t('showAll', { n: items.length })}
-        </button>
-      )}
-    </section>
-  );
-}
 
 function HostLine({ hosts, counts }: { hosts: HostEntry[]; counts: Record<string, number> }) {
   return (
@@ -501,14 +503,25 @@ export function Home() {
   const seenV = useSeenVersion();
   const [filter, setFilter] = useState<string | null>(null);
   const [quota, setQuota] = useState(false);
-  const [tab, setTab] = useState<Col | null>(null);
-  // The board by session or by Bot; the Bot view is offered once there is a Bot (here or on a remote desktop)
+  const [wsTab, setWsTab] = useState<WorkspaceTab>(loadWsTab);
+  const [showAllRest, setShowAllRest] = useState(false);
+  const [projRefreshSeq, setProjRefreshSeq] = useState(0);
+  const attnRef = useRef<HTMLDivElement>(null);
+  const runRef = useRef<HTMLDivElement>(null);
+  const reviewRef = useRef<HTMLDivElement>(null);
+  const wsRef = useRef<HTMLElement>(null);
+
+  // The view by session or by Bot; the Bot view is offered once there is a Bot (here or on a remote desktop)
   const hasBots = useBots((s) => (s.list?.length ?? 0) > 0 || s.remotes.some((r) => (r.list?.length ?? 0) > 0));
   const [byBot, setByBot] = useState(() => lsGet('yi-console-ov-bots', false));
   const botView = hasBots && byBot;
   const pickView = (v: boolean) => {
     setByBot(v);
     lsSet('yi-console-ov-bots', v);
+  };
+  const pickWsTab = (next: WorkspaceTab) => {
+    setWsTab(next);
+    lsSet(WS_TAB_LS_KEY, next);
   };
 
   const { hostItems, all } = useMemo(() => {
@@ -539,29 +552,42 @@ export function Home() {
     return c;
   }, [hostItems]);
 
-  const cols = useMemo(() => {
-    const by: Record<Col, Item[]> = { attn: [], run: [], review: [], rest: [] };
+  const buckets = useMemo(() => {
+    const by: Record<Bucket, Item[]> = { attn: [], run: [], review: [], rest: [] };
     for (const x of all) {
       const dir = sessionProjectDir(x.parent ?? x.s);
       if (filter && projKey(x.hostId, dir) !== filter) continue;
-      const c = colOf(x);
-      if (c) by[c].push(x);
+      const b = bucketOf(x);
+      if (b) by[b].push(x);
     }
-    // Oldest request first: it has waited longest. The rest newest first (the list arrives sorted that way)
+    // Oldest request first: it has waited longest. The rest newest first
     by.attn.sort((a, b) => (a.s.pending?.at ?? a.s.updatedAt) - (b.s.pending?.at ?? b.s.updatedAt));
     by.review.sort((a, b) => (b.s.turn?.endedAt ?? 0) - (a.s.turn?.endedAt ?? 0));
-    for (const c of COLS) if (c !== 'attn' && c !== 'review') by[c].sort((a, b) => b.s.updatedAt - a.s.updatedAt);
+    by.run.sort((a, b) => b.s.updatedAt - a.s.updatedAt);
+    by.rest.sort((a, b) => b.s.updatedAt - a.s.updatedAt);
     return by;
     // seenV: unseenTurn reads the seen marks
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [all, filter, seenV]);
 
-  // Elapsed minutes on running cards and "x ago" texts: every 30 s while something runs, else every 5 minutes
-  const now = useNow(cols.run.length ? 30_000 : 300_000);
+  // Elapsed minutes on running rows and "x ago" texts: every 30 s while something runs, else every 5 minutes
+  const now = useNow(buckets.run.length ? 30_000 : 300_000);
   const connected = useMemo(() => hosts.filter((h) => h.status.status === 'connected'), [hosts]);
   const multi = hosts.length > 1;
   const limited = all.some((x) => x.s.autoResume || x.s.autoResumePaused || (x.s.limitHits ?? 0) > 0);
-  const shownTab = tab ?? COLS.find((c) => cols[c].length > 0) ?? 'attn';
+  const projectCount = useMemo(() => buildOverviewProjects(hostItems).length, [hostItems]);
+  const feedCount = useVisibleFeedCount(all);
+
+  const longestRunMin = useMemo(() => {
+    let oldest = Infinity;
+    for (const x of buckets.run) {
+      const start = x.s.turn && !x.s.turn.endedAt ? x.s.turn.startedAt : undefined;
+      if (start && start < oldest) oldest = start;
+    }
+    if (!Number.isFinite(oldest)) return null;
+    return minutes(Math.max(0, now - oldest));
+  }, [buckets.run, now]);
+
   const accountStats = useMemo(() => {
     void lang;
     let total = 0;
@@ -606,98 +632,321 @@ export function Home() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filter, hostItems, multi, lang]);
 
+  const restList = showAllRest ? buckets.rest : buckets.rest.slice(0, REST_SHOWN);
+
+  const jumpToUsage = () => {
+    pickWsTab('usage');
+    wsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
+
+  const scrollToRef = (ref: React.RefObject<HTMLElement | null>) => {
+    ref.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  };
+
+  const headParts: React.ReactNode[] = [];
+  if (buckets.run.length > 0) headParts.push(<span key="run">{t('runningCount', { n: buckets.run.length })}</span>);
+  if (buckets.attn.length > 0) headParts.push(<b key="attn">{t('attnCount', { n: buckets.attn.length })}</b>);
+  if (buckets.review.length > 0) headParts.push(<span key="rev">{t('reviewCount', { n: buckets.review.length })}</span>);
+
   return (
     <>
-    <div className="page ov-page">
-      <div className="ov-head">
-        <h2>{t('overview')}</h2>
-        {(cols.run.length > 0 || cols.attn.length > 0) && (
-          <span className="ov-sub">
-            {cols.run.length > 0 && t('runningCount', { n: cols.run.length })}
-            {cols.run.length > 0 && cols.attn.length > 0 && ' · '}
-            {cols.attn.length > 0 && <b>{t('attnCount', { n: cols.attn.length })}</b>}
-          </span>
-        )}
-        <span className="grow" />
-        {hasBots && (
-          <div className="seg">
-            <button className={botView ? '' : 'active'} onClick={() => pickView(false)}>
-              {t('viewSessions')}
+      <div className="page ov-page">
+        <div className="ov-head">
+          <h2>{t('overview')}</h2>
+          {headParts.length > 0 && (
+            <span className="ov-sub">
+              {headParts.map((part, idx) => (
+                <span key={idx}>
+                  {idx > 0 && ' · '}
+                  {part}
+                </span>
+              ))}
+            </span>
+          )}
+          <span className="grow" />
+          {hasBots && (
+            <div className="seg">
+              <button className={botView ? '' : 'active'} onClick={() => pickView(false)}>
+                {t('viewSessions')}
+              </button>
+              <button className={botView ? 'active' : ''} onClick={() => pickView(true)}>
+                {t('viewBots')}
+              </button>
+            </div>
+          )}
+          {connected.length > 0 && (
+            <button className="btn" onClick={openAccounts} title={accountStats.tip}>
+              <Icon name="key" size={13} />
+              <span>{t('accounts')}</span>
+              {accountStats.total > 0 && <span className="ov-acc-cnt">{accountStats.total}</span>}
             </button>
-            <button className={botView ? 'active' : ''} onClick={() => pickView(true)}>
-              {t('viewBots')}
+          )}
+          {connected.length > 0 && (
+            <button className="btn" onClick={() => setQuota(true)} title={limited ? t('aToolHitItsLimit') : undefined}>
+              {limited && <span className="ov-warn-dot" />}
+              {t('quota')}
+            </button>
+          )}
+          {connected.length > 0 && (
+            <button className="btn primary" onClick={() => openNewSession({ hostId: connected[0].config.id })}>
+              <Icon name="plus" size={14} /> {t('newSession2')}
+            </button>
+          )}
+        </div>
+
+        {hosts.length > 0 && <HostLine hosts={hosts} counts={counts} />}
+        {hosts.length === 0 && <div className="muted">{t('loading')}</div>}
+        {hosts.length > 0 && connected.length === 0 && (
+          <div className="card">
+            <div className="card-title">{t('noHostsConnected')}</div>
+            <p className="muted small">{t('addAnSshHostOr')}</p>
+            <button className="btn primary" onClick={() => navigate({ kind: 'hosts' })}>
+              {t('manageHosts')}
             </button>
           </div>
         )}
-        {connected.length > 0 && (
-          <button className="btn" onClick={openAccounts} title={accountStats.tip}>
-            <Icon name="key" size={13} />
-            <span>{t('accounts')}</span>
-            {accountStats.total > 0 && <span className="ov-acc-cnt">{accountStats.total}</span>}
-          </button>
-        )}
-        {connected.length > 0 && (
-          <button className="btn" onClick={() => setQuota(true)} title={limited ? t('aToolHitItsLimit') : undefined}>
-            {limited && <span className="ov-warn-dot" />}
-            {t('quota')}
-          </button>
-        )}
-        {connected.length > 0 && (
-          <button className="btn primary" onClick={() => openNewSession({ hostId: connected[0].config.id })}>
-            <Icon name="plus" size={14} /> {t('newSession2')}
-          </button>
-        )}
-      </div>
-      {hosts.length > 0 && <HostLine hosts={hosts} counts={counts} />}
-      {hosts.length === 0 && <div className="muted">{t('loading')}</div>}
-      {hosts.length > 0 && connected.length === 0 && (
-        <div className="card">
-          <div className="card-title">{t('noHostsConnected')}</div>
-          <p className="muted small">{t('addAnSshHostOr')}</p>
-          <button className="btn primary" onClick={() => navigate({ kind: 'hosts' })}>
-            {t('manageHosts')}
-          </button>
-        </div>
-      )}
 
-      {botView && <BotBoard />}
-      {!botView && (
-      <>
-      <div className="ov-tabs">
-        {COLS.map((c) => (
-          <button key={c} className={`${c === shownTab ? 'on' : ''}${c === 'attn' && cols.attn.length ? ' attn' : ''}`} onClick={() => setTab(c)}>
-            {c === 'rest' ? t('tabRest') : colTitle(c)}
-            <span className="ov-n">{cols[c].length}</span>
-          </button>
-        ))}
-      </div>
-      {filter && (
-        <div className="ov-filterbar">
-          <span>{t('onlyProject', { name: filterName })}</span>
-          <button onClick={() => setFilter(null)}>
-            {t('showEverything')} <Icon name="x" size={12} />
-          </button>
-        </div>
-      )}
-      <div className="ov-board">
-        {COLS.map((c) => (
-          <Column key={c} col={c} items={cols[c]} multi={multi} now={now} shown={c === shownTab} />
-        ))}
-      </div>
-      </>
-      )}
+        {botView && <BotBoard />}
 
-      {hostItems.length > 0 && (
-        <div className="ov-lower">
-          <ProjectPanel items={hostItems} filter={filter} setFilter={setFilter} multi={multi} />
-          <div className="ov-lower-r">
-            <FeedPanel items={all} now={now} />
-            <WeekPanel hosts={connected} />
-          </div>
-        </div>
-      )}
-    </div>
-    {quota && <QuotaDialog hosts={connected} onClose={() => setQuota(false)} />}
+        {!botView && connected.length > 0 && (
+          <>
+            <div className="ov-ribbon">
+              {buckets.attn.length > 0 ? (
+                <button type="button" className="ov-ribbon-cell is-clickable" onClick={() => scrollToRef(attnRef)}>
+                  <div className="ov-ribbon-lbl">
+                    <span className="sdot sdot-attn" />
+                    <span>{t('colAttn')}</span>
+                  </div>
+                  <div className="ov-ribbon-val is-warn">{buckets.attn.length}</div>
+                  <div className="ov-ribbon-sub truncate">{t('waitingAction')}</div>
+                </button>
+              ) : (
+                <div className="ov-ribbon-cell">
+                  <div className="ov-ribbon-lbl">
+                    <span className="sdot sdot-attn" />
+                    <span>{t('colAttn')}</span>
+                  </div>
+                  <div className="ov-ribbon-val is-ok">0</div>
+                  <div className="ov-ribbon-sub truncate">{t('allClear')}</div>
+                </div>
+              )}
+
+              {buckets.run.length > 0 ? (
+                <button type="button" className="ov-ribbon-cell is-clickable" onClick={() => scrollToRef(runRef)}>
+                  <div className="ov-ribbon-lbl">
+                    <span className="sdot sdot-busy" />
+                    <span>{t('colRun')}</span>
+                  </div>
+                  <div className="ov-ribbon-val">{buckets.run.length}</div>
+                  <div className="ov-ribbon-sub truncate">
+                    {longestRunMin != null && longestRunMin > 0
+                      ? t('longestRunning', { n: longestRunMin })
+                      : t('justStarted')}
+                  </div>
+                </button>
+              ) : (
+                <div className="ov-ribbon-cell">
+                  <div className="ov-ribbon-lbl">
+                    <span className="sdot sdot-busy" />
+                    <span>{t('colRun')}</span>
+                  </div>
+                  <div className="ov-ribbon-val">0</div>
+                  <div className="ov-ribbon-sub truncate">{t('emptyRun')}</div>
+                </div>
+              )}
+
+              {buckets.review.length > 0 ? (
+                <button type="button" className="ov-ribbon-cell is-clickable" onClick={() => scrollToRef(reviewRef)}>
+                  <div className="ov-ribbon-lbl">
+                    <span className="sdot sdot-ok" />
+                    <span>{t('colReview')}</span>
+                  </div>
+                  <div className="ov-ribbon-val">{buckets.review.length}</div>
+                  <div className="ov-ribbon-sub truncate">{t('unreadFinished', { count: buckets.review.length })}</div>
+                </button>
+              ) : (
+                <div className="ov-ribbon-cell">
+                  <div className="ov-ribbon-lbl">
+                    <span className="sdot sdot-ok" />
+                    <span>{t('colReview')}</span>
+                  </div>
+                  <div className="ov-ribbon-val">0</div>
+                  <div className="ov-ribbon-sub truncate">{t('emptyReview')}</div>
+                </div>
+              )}
+
+              <UsageRibbonCell hosts={connected} onClick={jumpToUsage} />
+            </div>
+
+            {filter && (
+              <div className="ov-filterbar">
+                <span>{t('onlyProject', { name: filterName })}</span>
+                <button onClick={() => setFilter(null)}>
+                  {t('showEverything')} <Icon name="x" size={12} />
+                </button>
+              </div>
+            )}
+
+            <section className="ov-work">
+              {buckets.attn.length > 0 && (
+                <>
+                  <div className="ov-sec-h is-attn" ref={attnRef}>
+                    <span className="sdot sdot-attn" />
+                    <span>{t('colAttn')}</span>
+                    <span className="ov-cnt">{buckets.attn.length}</span>
+                  </div>
+                  <div className="ov-work-list">
+                    {buckets.attn.map((x) => (
+                      <AttnRow key={x.hostId + x.s.id} x={x} multi={multi} />
+                    ))}
+                  </div>
+                </>
+              )}
+
+              <div className={`ov-sec-h${buckets.attn.length > 0 ? ' is-mid' : ''}`} ref={runRef}>
+                <span className="sdot sdot-busy" />
+                <span>{t('colRun')}</span>
+                <span className="ov-cnt">{buckets.run.length}</span>
+                {buckets.attn.length === 0 && <span className="ov-sec-hint">{t('attnPinsHereHint')}</span>}
+              </div>
+              {buckets.run.length === 0 ? (
+                <div className="ov-work-empty">{t('emptyRun')}</div>
+              ) : (
+                <div className="ov-work-list">
+                  {buckets.run.map((x) => (
+                    <RunRow key={x.hostId + x.s.id} x={x} multi={multi} now={now} />
+                  ))}
+                </div>
+              )}
+
+              <div className="ov-sec-h is-mid" ref={reviewRef}>
+                <span className="sdot sdot-ok" />
+                <span>{t('colReview')}</span>
+                <span className="ov-cnt">{buckets.review.length}</span>
+                {buckets.review.length > 0 && (
+                  <button
+                    className="ov-col-act"
+                    onClick={() =>
+                      markSeen(buckets.review.map((x) => ({ hostId: x.hostId, sessionId: x.s.id, endedAt: x.s.turn?.endedAt })))
+                    }
+                  >
+                    {t('markAllRead')}
+                  </button>
+                )}
+              </div>
+              {buckets.review.length === 0 ? (
+                <div className="ov-work-empty">{t('emptyReview')}</div>
+              ) : (
+                <div className="ov-work-list">
+                  {buckets.review.map((x) => (
+                    <ReviewRow key={x.hostId + x.s.id} x={x} multi={multi} />
+                  ))}
+                </div>
+              )}
+            </section>
+          </>
+        )}
+
+        {(hostItems.length > 0 || connected.length > 0) && (
+          <section className="ov-panel ov-workspace" ref={wsRef}>
+            <div className="ov-panel-h ov-ws-h">
+              <div className="ov-ws-tabs" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={wsTab === 'projects'}
+                  className={`ov-ws-tab${wsTab === 'projects' ? ' active' : ''}`}
+                  onClick={() => pickWsTab('projects')}
+                >
+                  <span>{t('projects')}</span>
+                  {projectCount > 0 && <span className="ov-cnt">{projectCount}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={wsTab === 'rest'}
+                  className={`ov-ws-tab${wsTab === 'rest' ? ' active' : ''}`}
+                  onClick={() => pickWsTab('rest')}
+                >
+                  <span>{t('colRest')}</span>
+                  <span className="ov-cnt">{buckets.rest.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={wsTab === 'feed'}
+                  className={`ov-ws-tab${wsTab === 'feed' ? ' active' : ''}`}
+                  onClick={() => pickWsTab('feed')}
+                >
+                  <span>{t('activity')}</span>
+                  {feedCount > 0 && <span className="ov-cnt">{feedCount}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={wsTab === 'usage'}
+                  className={`ov-ws-tab${wsTab === 'usage' ? ' active' : ''}`}
+                  onClick={() => pickWsTab('usage')}
+                >
+                  <span>{t('usageStats')}</span>
+                </button>
+              </div>
+              <div className="ov-ws-r">
+                {wsTab === 'projects' && (
+                  <>
+                    <span className="ov-ws-hint muted">{t('clickProjectToFilter')}</span>
+                    <button
+                      type="button"
+                      className="ov-panel-lnk"
+                      onClick={() => setProjRefreshSeq(Date.now())}
+                      title={t('refresh')}
+                      aria-label={t('refresh')}
+                    >
+                      <Icon name="refresh" size={13} />
+                    </button>
+                  </>
+                )}
+                {wsTab === 'rest' && buckets.rest.length > REST_SHOWN && (
+                  <button type="button" className="ov-panel-lnk" onClick={() => setShowAllRest(!showAllRest)}>
+                    {showAllRest ? t('showLess') : t('showAll', { n: buckets.rest.length })}
+                  </button>
+                )}
+                {wsTab === 'feed' && <span className="ov-ws-hint muted">{t('sinceAppOpened')}</span>}
+              </div>
+            </div>
+
+            {wsTab === 'projects' && (
+              <ProjectPanel
+                items={hostItems}
+                filter={filter}
+                setFilter={setFilter}
+                multi={multi}
+                embedded
+                refreshSeq={projRefreshSeq}
+              />
+            )}
+            {wsTab === 'rest' && (
+              <div className="ov-rest-list">
+                {restList.length === 0 ? (
+                  <div className="ov-feed-empty muted small">{t('emptyRest')}</div>
+                ) : (
+                  restList.map((x) => <IdleRow key={x.hostId + x.s.id} x={x} multi={multi} />)
+                )}
+                {buckets.rest.length > REST_SHOWN && (
+                  <div className="ov-rest-foot">
+                    <button type="button" className="ov-more" onClick={() => setShowAllRest(!showAllRest)}>
+                      {showAllRest ? t('showLess') : t('showAll', { n: buckets.rest.length })}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+            {wsTab === 'feed' && <FeedPanel items={all} now={now} embedded />}
+            {wsTab === 'usage' && <WeekPanel hosts={connected} embedded />}
+          </section>
+        )}
+      </div>
+      {quota && <QuotaDialog hosts={connected} onClose={() => setQuota(false)} />}
     </>
   );
 }

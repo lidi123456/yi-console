@@ -351,7 +351,11 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const home = st.hello?.home;
   // A new Bot: the first message is its role; it runs in chat mode on a host its desktop app reaches
   const bot = ns.bot;
-  const connectedHosts = hosts.filter((h) => h.status.status === 'connected' && (!bot || unmapHost(bot.src, h.config.id) !== null));
+  const botSrc = bot?.src;
+  const connectedHosts = useMemo(
+    () => hosts.filter((h) => h.status.status === 'connected' && (!botSrc || unmapHost(botSrc, h.config.id) !== null)),
+    [hosts, botSrc],
+  );
   const ctx = useMemo(() => toolContext(ns), [ns]);
   const visibleTools = useMemo(() => selectableTools(tools, ctx), [tools, ctx]);
   const noUsableTool = !ns.resumeId && tools.length > 0 && visibleTools.length === 0;
@@ -880,7 +884,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
           ) : (
             <h2 className="ns-title">{title}</h2>
           )}
-          {showStats && <NewSessionStats hosts={connectedHosts} currentHostId={hostId} collapsed={!statsOpen} />}
+          {showStats && (
+            <NewSessionStats
+              hosts={connectedHosts}
+              currentHostId={hostId}
+              currentTool={tool}
+              collapsed={!statsOpen}
+            />
+          )}
         </div>
         <div className="ns-bottom">
           <div className="ns-chips">
