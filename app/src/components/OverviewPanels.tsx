@@ -1,7 +1,6 @@
-// The parts of the overview page around the active worklist: projects, activity, usage stats,
-// the telemetry usage ribbon cell, and the quota dialog. Everything that asks a host for data
-// does so only while the page is visible and the panel is on screen, and caches the answer
-// (see docs/internals/frontend-ui.md, "Overview").
+// The parts of the overview page below the four columns: projects, activity, usage stats,
+// and the quota dialog. Everything that asks a host for data does so only while the page
+// is visible and the panel is on screen, and caches the answer (see docs/internals/frontend-ui.md, "Overview").
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
@@ -89,7 +88,7 @@ interface Project {
 const gitCache = new Map<string, { at: number; lastEnd: number; v: GitStatus | null }>();
 const gitInflight = new Set<string>();
 
-export function buildOverviewProjects(items: readonly Item[]): Project[] {
+function buildOverviewProjects(items: readonly Item[]): Project[] {
   const by = new Map<string, Project>();
   for (const x of items) {
     if (x.s.tool === 'browser') continue;
@@ -118,15 +117,11 @@ export function ProjectPanel({
   filter,
   setFilter,
   multi,
-  embedded = false,
-  refreshSeq = 0,
 }: {
   items: Item[];
   filter: string | null;
   setFilter: (k: string | null) => void;
   multi: boolean;
-  embedded?: boolean;
-  refreshSeq?: number;
 }) {
   const hosts = useStore((s) => s.hosts);
   const projects = useMemo(() => buildOverviewProjects(items), [items]);
@@ -134,8 +129,7 @@ export function ProjectPanel({
   const inView = useInView(ref);
   const visible = usePageVisible();
   const [, setTick] = useState(0);
-  const [localForce, setLocalForce] = useState(0);
-  const force = Math.max(localForce, refreshSeq);
+  const [force, setForce] = useState(0);
   const up = (hostId: string) => hosts.some((h) => h.config.id === hostId && isConnected(h));
 
   useEffect(() => {
@@ -225,14 +219,12 @@ export function ProjectPanel({
     </div>
   );
 
-  if (embedded) return rows;
-
   return (
     <section className="ov-panel">
       <div className="ov-panel-h">
         {t('projects')}
         <span className="muted">{t('clickToFilter')}</span>
-        <button className="ov-panel-lnk" onClick={() => setLocalForce(Date.now())} title={t('refresh')}>
+        <button className="ov-panel-lnk" onClick={() => setForce(Date.now())} title={t('refresh')}>
           <Icon name="refresh" size={13} />
         </button>
       </div>
@@ -269,14 +261,8 @@ const FEED_ICON: Record<FeedItem['kind'], [string, string]> = {
   limit: ['info', 'clock'],
 };
 
-export function useVisibleFeedCount(items: readonly Item[]): number {
-  const feed = useFeed();
-  const keys = useMemo(() => new Set(items.map((x) => `${x.hostId}::${x.s.id}`)), [items]);
-  return useMemo(() => feed.filter((f) => keys.has(`${f.hostId}::${f.sessionId}`)).length, [feed, keys]);
-}
-
 // `now` only re-renders the "x ago" texts
-export function FeedPanel({ items, embedded = false }: { items: Item[]; now: number; embedded?: boolean }) {
+export function FeedPanel({ items }: { items: Item[]; now: number }) {
   const feed = useFeed();
   const byKey = useMemo(() => new Map(items.map((x) => [`${x.hostId}::${x.s.id}`, x])), [items]);
   const list = feed.filter((f) => byKey.has(`${f.hostId}::${f.sessionId}`)).slice(0, FEED_SHOWN);
@@ -318,8 +304,6 @@ export function FeedPanel({ items, embedded = false }: { items: Item[]; now: num
       </ul>
     );
 
-  if (embedded) return body;
-
   return (
     <section className="ov-panel">
       <div className="ov-panel-h">
@@ -328,74 +312,6 @@ export function FeedPanel({ items, embedded = false }: { items: Item[]; now: num
       </div>
       {body}
     </section>
-  );
-}
-
-// ---------- Telemetry ribbon usage cell (reuses the 7d multi-host stats cache) ----------
-
-const RIBBON_RANGE: StatsRange = { preset: '7d' };
-
-export function UsageRibbonCell({ hosts, onClick }: { hosts: HostEntry[]; onClick: () => void }) {
-  const [, lang] = useLang();
-  const visible = usePageVisible();
-  const { merged, loading } = useMultiHostStats({
-    hosts,
-    range: RIBBON_RANGE,
-    projectKey: null,
-    enabled: visible && hosts.length > 0,
-    force: 0,
-  });
-
-  const useCost =
-    !!merged &&
-    merged.daily.some((r) => r.usage.costUsd > 0) &&
-    merged.daily.every((r) => r.usage.costUsd > 0 || !tokensOf(r.usage));
-  const useCreditsOnly = !!merged && !useCost && merged.totalTokens === 0 && merged.totalCredits > 0;
-  const metric: 'tokens' | 'credits' | 'cost' = useCost ? 'cost' : useCreditsOnly ? 'credits' : 'tokens';
-
-  const chart = useMemo(
-    () => (merged ? buildChartBuckets(merged, RIBBON_RANGE, metric) : null),
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [merged, metric, lang],
-  );
-
-  const todayStr = dayKey(new Date());
-  const todaySum = Object.values(merged?.byDayTool[todayStr] ?? {}).reduce(
-    (a, u) => a + (useCost ? u.costUsd : useCreditsOnly ? u.credits : tokensOf(u)),
-    0,
-  );
-  const totalVal = merged ? (useCost ? merged.totalCostUsd : useCreditsOnly ? merged.totalCredits : merged.totalTokens) : 0;
-  const fmt = (v: number) =>
-    useCost ? `$${v.toFixed(2)}` : useCreditsOnly ? tw('creditsVal', { v: v.toFixed(2) }) : fmtTokens(v);
-
-  const subText = merged
-    ? merged.cacheHitRate != null
-      ? t('usageRibbonSub', { total: fmt(totalVal), cache: `${(merged.cacheHitRate * 100).toFixed(1)}%` })
-      : t('usageRibbonSubNoCache', { total: fmt(totalVal) })
-    : loading
-      ? t('loading')
-      : t('noUsage');
-
-  const sparkBuckets = chart?.buckets.slice(-7) ?? [];
-  const sparkMax = chart?.max || 1;
-
-  return (
-    <button type="button" className="ov-ribbon-cell ov-ribbon-usage" onClick={onClick}>
-      <div className="ov-ribbon-copy">
-        <div className="ov-ribbon-lbl">{t('todayUsage')}</div>
-        <div className="ov-ribbon-val">{merged ? fmt(todaySum) : '—'}</div>
-        <div className="ov-ribbon-sub truncate">{subText}</div>
-      </div>
-      {sparkBuckets.length > 0 && (
-        <div className="ov-ribbon-spark" aria-hidden="true">
-          {sparkBuckets.map((b, i) => {
-            const pct = b.total > 0 ? Math.max(10, Math.round((b.total / sparkMax) * 100)) : 6;
-            const isLast = i === sparkBuckets.length - 1;
-            return <i key={b.key} style={{ height: `${pct}%` }} className={isLast ? 'is-today' : ''} />;
-          })}
-        </div>
-      )}
-    </button>
   );
 }
 
@@ -410,7 +326,7 @@ function loadOvRange(): StatsRange {
   return { preset: '7d' };
 }
 
-export function WeekPanel({ hosts, embedded = false }: { hosts: HostEntry[]; embedded?: boolean }) {
+export function WeekPanel({ hosts }: { hosts: HostEntry[] }) {
   const [, lang] = useLang();
   const ref = useRef<HTMLDivElement>(null);
   const inView = useInView(ref);
@@ -553,24 +469,6 @@ export function WeekPanel({ hosts, embedded = false }: { hosts: HostEntry[]; emb
 
   const content = (
     <div className="ov-week" ref={ref}>
-      {embedded && (
-        <div className="ov-week-toolbar">
-          <div className="ov-week-top">
-            <span className="ov-big">{merged ? fmtTotal(totalVal) : '—'}</span>
-            {merged && (
-              <div className="ov-week-meta muted small">
-                {useCost && merged.totalTokens > 0 && <span>{`${fmtTokens(merged.totalTokens)} tokens`}</span>}
-                <span>{t('activeDaysShort', { n: merged.activeDays })}</span>
-                {merged.cacheHitRate != null && (
-                  <span>{t('cacheHitShort', { v: (merged.cacheHitRate * 100).toFixed(1) })}</span>
-                )}
-                {todayInRange && <span>{t('today', { v: fmt(todaySum) })}</span>}
-              </div>
-            )}
-          </div>
-          {controls}
-        </div>
-      )}
       {range.preset === 'custom' && customShort && (
         <button
           type="button"
@@ -585,26 +483,24 @@ export function WeekPanel({ hosts, embedded = false }: { hosts: HostEntry[]; emb
         <div className="muted small">{loading ? t('loading') : t('noUsage')}</div>
       ) : (
         <>
-          {!embedded && (
-            <div className="ov-week-top">
-              <span className="ov-big">{merged ? fmtTotal(totalVal) : '—'}</span>
-              {merged && (
-                <div className="ov-week-meta muted small">
-                  {useCost && merged.totalTokens > 0 && <span>{`${fmtTokens(merged.totalTokens)} tokens`}</span>}
-                  <span>{t('activeDaysShort', { n: merged.activeDays })}</span>
-                  {merged.cacheHitRate != null && (
-                    <span>{t('cacheHitShort', { v: (merged.cacheHitRate * 100).toFixed(1) })}</span>
-                  )}
-                  {todayInRange && <span>{t('today', { v: fmt(todaySum) })}</span>}
-                </div>
-              )}
-            </div>
-          )}
+          <div className="ov-week-top">
+            <span className="ov-big">{merged ? fmtTotal(totalVal) : '—'}</span>
+            {merged && (
+              <div className="ov-week-meta muted small">
+                {useCost && merged.totalTokens > 0 && <span>{`${fmtTokens(merged.totalTokens)} tokens`}</span>}
+                <span>{t('activeDaysShort', { n: merged.activeDays })}</span>
+                {merged.cacheHitRate != null && (
+                  <span>{t('cacheHitShort', { v: (merged.cacheHitRate * 100).toFixed(1) })}</span>
+                )}
+                {todayInRange && <span>{t('today', { v: fmt(todaySum) })}</span>}
+              </div>
+            )}
+          </div>
           {view === 'bars' ? (
             !merged || merged.tools.length === 0 ? (
               <div className="muted small">{loading && !merged ? t('loading') : t('noUsage')}</div>
             ) : chart ? (
-              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={merged.tools} metric={metric} compact={!embedded} />
+              <UsageBarChart buckets={chart.buckets} max={chart.max} tools={merged.tools} metric={metric} compact />
             ) : null
           ) : heatFailed ? (
             <div className="hm-err muted small">
@@ -614,9 +510,9 @@ export function WeekPanel({ hosts, embedded = false }: { hosts: HostEntry[]; emb
               </button>
             </div>
           ) : heatLoading && !heatSource ? (
-            heatGrid && <UsageHeatmap grid={heatGrid} compact={!embedded} useCost={heatUseCost} />
+            heatGrid && <UsageHeatmap grid={heatGrid} compact useCost={heatUseCost} />
           ) : heatSource && heatSource.tools.length > 0 && heatGrid ? (
-            <UsageHeatmap grid={heatGrid} compact={!embedded} useCost={heatUseCost} />
+            <UsageHeatmap grid={heatGrid} compact useCost={heatUseCost} />
           ) : (
             <div className="muted small">{t('noUsage')}</div>
           )}
@@ -632,8 +528,6 @@ export function WeekPanel({ hosts, embedded = false }: { hosts: HostEntry[]; emb
       />
     </div>
   );
-
-  if (embedded) return content;
 
   return (
     <section className="ov-panel">

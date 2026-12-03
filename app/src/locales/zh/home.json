@@ -106,15 +106,5 @@
   "restoreAndContinue": "恢复并继续",
   "pausedResetsAtIn": "预计 {{v}} 恢复（还有 {{v2}}）",
   "pausedShouldBeReady": "原定 {{v}} 恢复，额度应已可用",
-  "allClear": "全部处理完毕",
-  "waitingAction": "有会话等你处理",
-  "longestRunning": "最长已跑 {{n}} 分钟",
-  "unreadFinished_other": "{{count}} 条未读完成",
-  "todayUsage": "今日用量",
-  "usageRibbonSub": "7 天 {{total}} · 缓存 {{cache}}",
-  "usageRibbonSubNoCache": "7 天 {{total}}",
-  "attnPinsHereHint": "有待审批或提问时，会自动置顶出现在这里",
-  "reviewCount": "{{n}} 个待查看",
-  "clickProjectToFilter": "点一个目录，上方只显示它的会话",
   "quotaHostSelect": "选择主机"
 }

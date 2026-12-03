@@ -101,7 +101,7 @@ try {
     await page.evaluate(() => window.setTheme('dark'));
     await page.waitForTimeout(150);
     const darkBubbleBg = await page.locator('.msg-user .bubble').first().evaluate((el) => getComputedStyle(el).backgroundColor);
-    assert.equal(darkBubbleBg, 'rgb(43, 45, 49)');
+    assert.equal(darkBubbleBg, 'rgb(31, 38, 54)');
 
     assert.deepEqual(errors, []);
     await ctx.close();

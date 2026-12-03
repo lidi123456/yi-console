@@ -5,53 +5,29 @@
    ====================================================================== */
 
 :root {
-  --ss-surface: #f7f8fa;
-  --ss-surface-2: #eff1f5;
-  --ss-surface-3: #e4e7ee;
-  --ss-elevated: #ffffff;
-  --ss-hairline: rgba(15, 23, 42, 0.065);
-  --ss-hairline-strong: rgba(15, 23, 42, 0.12);
-  --ss-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --ss-surface: var(--surface);
+  --ss-surface-2: var(--surface-2);
+  --ss-surface-3: var(--surface-3);
+  --ss-elevated: var(--elevated);
+  --ss-hairline: var(--hairline);
+  --ss-hairline-strong: var(--hairline-strong);
+  --ss-card-shadow: var(--card-shadow);
   --ss-pop-shadow: 0 14px 36px rgba(15, 23, 42, 0.16), 0 0 0 1px rgba(15, 23, 42, 0.08);
-  --ss-ok-bg: rgba(26, 127, 55, 0.1);
-  --ss-warn-bg: rgba(180, 120, 0, 0.11);
-  --ss-err-bg: rgba(207, 34, 46, 0.09);
-  --ss-info-bg: rgba(9, 105, 218, 0.09);
-  --ss-switch-off: rgba(15, 23, 42, 0.16);
+  --ss-ok-bg: var(--ok-bg);
+  --ss-warn-bg: var(--warn-bg);
+  --ss-err-bg: var(--err-bg);
+  --ss-info-bg: var(--info-bg);
+  --ss-switch-off: var(--switch-off);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme='light']) {
-    --ss-surface: #212225;
-    --ss-surface-2: #292b2f;
-    --ss-surface-3: #33363b;
-    --ss-elevated: #26282c;
-    --ss-hairline: rgba(255, 255, 255, 0.065);
-    --ss-hairline-strong: rgba(255, 255, 255, 0.13);
-    --ss-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
-    --ss-pop-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.09);
-    --ss-ok-bg: rgba(63, 185, 80, 0.14);
-    --ss-warn-bg: rgba(210, 153, 34, 0.15);
-    --ss-err-bg: rgba(248, 81, 73, 0.14);
-    --ss-info-bg: rgba(68, 147, 248, 0.15);
-    --ss-switch-off: rgba(255, 255, 255, 0.2);
+    --ss-pop-shadow: 0 16px 40px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.09);
   }
 }
 
 :root[data-theme='dark'] {
-  --ss-surface: #212225;
-  --ss-surface-2: #292b2f;
-  --ss-surface-3: #33363b;
-  --ss-elevated: #26282c;
-  --ss-hairline: rgba(255, 255, 255, 0.065);
-  --ss-hairline-strong: rgba(255, 255, 255, 0.13);
-  --ss-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
-  --ss-pop-shadow: 0 16px 40px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.09);
-  --ss-ok-bg: rgba(63, 185, 80, 0.14);
-  --ss-warn-bg: rgba(210, 153, 34, 0.15);
-  --ss-err-bg: rgba(248, 81, 73, 0.14);
-  --ss-info-bg: rgba(68, 147, 248, 0.15);
-  --ss-switch-off: rgba(255, 255, 255, 0.2);
+  --ss-pop-shadow: 0 16px 40px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.09);
 }
 
 /* ---- Settings Sidebar pane (reuses Sidebar.css .side-top / .nav-item / .side-search / .host-head) ---- */

@@ -7,9 +7,40 @@
   border-bottom: 1px solid var(--chat-head-sep);
 }
 
+@media (min-width: 761px) {
+  .session-head {
+    min-height: 52px;
+    padding: 7px 14px 7px 20px;
+  }
+}
+
+.session-head .session-meta {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.session-head .session-meta > .muted.small {
+  display: block;
+  max-width: 100%;
+  line-height: 1.35;
+}
+
+.session-head .session-title-row {
+  max-width: 100%;
+}
+
+.session-head .session-name {
+  max-width: 100%;
+  font-size: var(--ts-title);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+}
+
 .session-head .icon-btn,
 .session-head .btn.small {
-  border-radius: 7px;
+  border-radius: var(--r-md);
 }
 
 /* ---- Modern chat rhythm & compact typography ---- */
@@ -50,6 +81,11 @@
   --m-lh: calc(var(--m-fs) * 1.78);
   --m-gap: 13px;
   color: var(--chat-prose);
+}
+
+/* Comfortable ~66ch reading measure for prose while letting code blocks, tables, and diagrams use full width */
+.chat.modern .msg-assistant .md > :is(p, ul, ol, blockquote) {
+  max-width: 66ch;
 }
 
 /* Headings: generous space above, tight space below so each heading clearly binds to its section */
@@ -322,16 +358,17 @@
 .composer {
   position: relative;
   z-index: 2;
-  border-radius: 16px;
+  border-radius: var(--r-xl);
   background: var(--chat-comp-bg);
   border-color: var(--chat-comp-border);
   box-shadow: var(--chat-comp-shadow);
   padding: 11px 11px 8px 15px;
+  transition: border-color 160ms var(--ease-out), box-shadow 160ms var(--ease-out);
 }
 
 .composer:focus-within {
-  border-color: var(--text-3);
-  box-shadow: var(--chat-comp-shadow);
+  border-color: color-mix(in srgb, var(--brand-accent) 55%, var(--chat-comp-border));
+  box-shadow: 0 0 0 3px var(--focus), var(--chat-comp-shadow);
 }
 
 .composer textarea {
@@ -357,7 +394,17 @@
 }
 
 .composer-tools .send-btn {
-  border-radius: 9px;
+  border-radius: var(--r-pill);
+  transition: background 150ms var(--ease-out), color 150ms var(--ease-out), transform 140ms var(--ease-out);
+}
+
+.composer-tools .send-btn:not(:disabled):not(.stop):not(.queue-send) {
+  background: var(--brand-accent);
+  color: #ffffff;
+}
+
+.composer-tools .send-btn:not(:disabled):not(.stop):not(.queue-send):hover {
+  background: var(--brand-accent-hover);
 }
 
 .status-line {
@@ -434,7 +481,7 @@
     border-radius: 7px;
   }
   .composer-tools .send-btn {
-    border-radius: 9px;
+    border-radius: var(--r-pill);
   }
   .m-actions {
     flex-wrap: wrap;

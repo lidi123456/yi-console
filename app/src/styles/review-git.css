@@ -2027,14 +2027,14 @@
   gap: 5px;
   height: 28px;
   padding: 0 8px;
-  border-radius: 7px;
+  border-radius: var(--r-md);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-2);
-  font-size: 12px;
+  font-size: var(--ts-meta);
   font-weight: 500;
   white-space: nowrap;
-  transition: background 0.12s, color 0.12s;
+  transition: background 150ms var(--ease-out), color 150ms var(--ease-out);
 }
 .head-ghost-btn:hover:not(:disabled) {
   background: var(--bg-2);
@@ -2052,19 +2052,23 @@
   width: 28px;
   height: 28px;
   padding: 0;
-  border-radius: 7px;
+  border-radius: var(--r-md);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-2);
-  transition: background 0.12s, color 0.12s;
+  transition: background 150ms var(--ease-out), color 150ms var(--ease-out);
 }
 .head-toggle-btn:hover {
   background: var(--bg-2);
   color: var(--text);
 }
 .head-toggle-btn.active {
-  background: var(--bg-3);
-  color: var(--text);
+  background: var(--brand-accent);
+  color: #ffffff;
+}
+.head-toggle-btn.active:hover {
+  background: var(--brand-accent-hover);
+  color: #ffffff;
 }
 .head-toggle-btn.show-mobile {
   display: none;
@@ -2086,6 +2090,14 @@
 }
 .head-live-badge.attn {
   background: var(--warn);
+}
+.head-toggle-btn.active .head-live-badge:not(.attn) {
+  background: #ffffff;
+  color: #1d4ed8;
+  box-shadow: 0 0 0 1.5px var(--brand-accent);
+}
+.head-toggle-btn.active .head-live-badge.attn {
+  box-shadow: 0 0 0 1.5px var(--brand-accent);
 }
 .head-side-btn {
   display: inline-flex;
@@ -2834,16 +2846,15 @@
 }
 
 .ns-wt-chip.active {
-  background: color-mix(in srgb, var(--ok) 12%, var(--panel));
-  border: 1px solid color-mix(in srgb, var(--ok) 36%, transparent);
+  background: var(--ok-bg);
   color: var(--ok);
-  font-weight: 500;
+  font-weight: 600;
 }
 .ns-wt-chip[aria-expanded='true'] {
   box-shadow: 0 0 0 2px var(--focus);
 }
 .ns-wt-chip.active[aria-expanded='true'] {
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 22%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 25%, transparent);
 }
 
 .wt-head-pill {

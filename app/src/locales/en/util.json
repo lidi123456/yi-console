@@ -27,7 +27,7 @@
   "mdTool": "- Tool: {{tool}}",
   "mdToolWithModel": "- Tool: {{tool}} ({{model}})",
   "mdDir": "- Directory: `{{cwd}}`",
-  "mdTime": "- Time: {{from}} – {{to}}",
+  "mdTime": "- Time: {{from}} to {{to}}",
   "mdUsage": "- Usage: {{usage}}",
   "mdImagesAttached_one": "*({{count}} image attached)*",
   "mdImagesAttached_other": "*({{count}} images attached)*",

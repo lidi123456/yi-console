@@ -1,4 +1,4 @@
-// Playwright E2E regression & visual verification for Overview D & Quota D (New Session + QuotaDialog).
+// Playwright E2E regression & visual verification for Overview vertical board & Quota D (New Session + QuotaDialog).
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -43,7 +43,7 @@ try {
   await waitServer(BASE);
   const browser = await chromium.launch({ channel: 'chrome', headless: true });
   try {
-    // 1. Overview D Wide (1440x900, Light)
+    // 1. Overview 4-column vertical board Wide (1440x900, Light)
     const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1.5, locale: 'zh-CN' });
     page.on('pageerror', (e) => errors.push(`pageerror: ${e}`));
     page.on('console', (m) => {
@@ -51,24 +51,27 @@ try {
     });
 
     await page.goto(`${BASE}?page=home`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('.ov-ribbon');
-    await page.waitForSelector('.ov-work .ov-row-run');
-    await page.waitForSelector('.ov-workspace .ov-proj');
-    assert.equal(await page.locator('.ov-ribbon-cell').count(), 4, 'Overview D ribbon must have 4 cells');
-    assert.equal(await page.locator('.ov-row-attn').count(), 0, 'Needs You section must stay hidden when empty');
-    // ri-8: empty ribbon cell must be a non-interactive div, not a button
-    const firstCellTag = await page.locator('.ov-ribbon-cell').first().evaluate((el) => el.tagName);
-    assert.equal(firstCellTag, 'DIV', 'Empty ribbon cell must not render as an inert button');
+    await page.waitForSelector('.ov-board');
+    await page.waitForSelector('.ov-col-run .ov-card');
+    await page.waitForSelector('.ov-lower .ov-proj');
+    await page.waitForSelector('.ov-lower .ov-week');
+    assert.equal(await page.locator('.ov-board > .ov-col').count(), 4, 'Overview board must have 4 vertical columns');
+    assert.equal(await page.locator('.ov-col-attn .ov-card').count(), 0, 'Needs You column must have no cards when empty');
+    const wideCols = await page.evaluate(() => {
+      const el = document.querySelector('.ov-board');
+      return el ? getComputedStyle(el).gridTemplateColumns.split(' ').length : 0;
+    });
+    assert.equal(wideCols, 4, 'Wide desktop overview should render 4 columns');
     await shot(page, 'E2E-1-overview-d-wide-light');
 
-    // Verify zero horizontal overflow on wide and narrow desktop resize (no layout jump!)
+    // Verify zero horizontal overflow on wide and narrow desktop resize
     const wideScrollOverflow = await page.evaluate(() => {
       const el = document.querySelector('.ov-page');
       return el ? el.scrollWidth - el.clientWidth : 0;
     });
     assert.ok(wideScrollOverflow <= 1, `Wide overview overflow: ${wideScrollOverflow}`);
 
-    // 2. Shrink window to 1060px (main panel ~816px) — verify layout stays single-spine without jumping
+    // 2. Shrink window to 1060px (main panel ~816px) — board folds cleanly to 2 columns without horizontal overflow
     await page.setViewportSize({ width: 1060, height: 900 });
     await page.waitForTimeout(250);
     const narrowOverflow = await page.evaluate(() => {
@@ -76,24 +79,18 @@ try {
       return el ? el.scrollWidth - el.clientWidth : 0;
     });
     assert.ok(narrowOverflow <= 1, `Narrow overview overflow: ${narrowOverflow}`);
-    const ribbonCols = await page.evaluate(() => {
-      const el = document.querySelector('.ov-ribbon');
+    const narrowCols = await page.evaluate(() => {
+      const el = document.querySelector('.ov-board');
       return el ? getComputedStyle(el).gridTemplateColumns.split(' ').length : 0;
     });
-    assert.equal(ribbonCols, 4, 'Ribbon should remain 4 columns at 816px desktop narrow width');
+    assert.equal(narrowCols, 2, 'Overview board should fold to 2 columns at narrow desktop width');
     await shot(page, 'E2E-2-overview-d-narrow-light');
 
-    // 3. Click Ribbon Cell 4 ("Today's usage") -> switches workspace to Usage tab
+    // 3. Lower panels render Projects, Activity feed, and Usage stats simultaneously on wide desktop
     await page.setViewportSize({ width: 1440, height: 900 });
-    await page.locator('.ov-ribbon-usage').click();
-    await page.waitForSelector('.ov-week');
+    await page.waitForSelector('.ov-lower .ov-feed li');
+    await page.waitForSelector('.ov-lower .ov-week');
     await shot(page, 'E2E-3-overview-d-usage-tab');
-
-    // Switch to Idle/Ended tab and Activity tab
-    await page.locator('.ov-ws-tab', { hasText: '空闲' }).click();
-    await page.waitForSelector('.ov-rest-list .ov-mini');
-    await page.locator('.ov-ws-tab', { hasText: '动态' }).click();
-    await page.waitForSelector('.ov-feed li');
 
     // 4. Open QuotaDialog from Overview header -> verify Proposal D accordion, Escape stacking (ri-1), Expand all (ri-3)
     await page.locator('.ov-head button', { hasText: '额度' }).click();
@@ -139,11 +136,11 @@ try {
     await page.waitForTimeout(150);
     assert.equal(await page.locator('.modal.ov-quota').count(), 0, 'Escape should close QuotaDialog when AccountManagerModal is closed');
 
-    // 5. Overview D with Needs-You pending approval pinned on top + inline Allow RPC
+    // 5. Overview with Needs-You pending approval card + inline amber Allow RPC
     await page.goto(`${BASE}?page=home&attn=1`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('.ov-row-attn');
+    await page.waitForSelector('.ov-col-attn.has-items .ov-card');
     await shot(page, 'E2E-5-overview-d-attn-pinned');
-    await page.locator('.ov-row-attn button', { hasText: '允许' }).click();
+    await page.locator('.ov-col-attn .ov-allow-btn', { hasText: '允许' }).click();
     await page.waitForTimeout(150);
     const permSent = await page.evaluate(() => window.__RPC_LOG__.some((x) => x.method === 'session.permission'));
     assert.equal(permSent, true, 'Inline Allow button should send session.permission RPC');
@@ -186,8 +183,8 @@ try {
     await shot(page, 'E2E-7-new-session-quota-d-dark');
 
     await page.goto(`${BASE}?page=home&dark=1`, { waitUntil: 'networkidle' });
-    await page.waitForSelector('.ov-ribbon');
-    await page.waitForSelector('.ov-work .ov-row-run');
+    await page.waitForSelector('.ov-board');
+    await page.waitForSelector('.ov-col-run .ov-card');
     await shot(page, 'E2E-8-overview-d-dark');
 
     assert.deepEqual(errors, [], `Unexpected console/page errors: ${errors.join('\n')}`);

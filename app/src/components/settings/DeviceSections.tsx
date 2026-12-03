@@ -94,9 +94,9 @@ export function AppearanceSection() {
         <div className="ss-themes" role="radiogroup" aria-label={tx('theme')}>
           {(
             [
-              ['auto', tx('system'), 'linear-gradient(#e6e6b6,#4a4616)', 'linear-gradient(90deg,#ffffff 50%,#191a1c 50%)', '#94a3b8', '#cbd5e1'],
-              ['light', tx('light'), 'linear-gradient(#e6e6b6,#c4d0da)', '#ffffff', '#94a3b8', '#e2e8f0'],
-              ['dark', tx('dark'), 'linear-gradient(#4a4616,#0a1423)', '#191a1c', '#4b5563', '#2d3138'],
+              ['auto', tx('system'), 'linear-gradient(#e6e6b6,#4a4616)', 'linear-gradient(90deg,#ffffff 50%,#131720 50%)', '#64748b', '#cbd5e1'],
+              ['light', tx('light'), 'linear-gradient(#e6e6b6,#c4d0da)', '#ffffff', '#64748b', '#e2e8f0'],
+              ['dark', tx('dark'), 'linear-gradient(#4a4616,#0a1423)', '#131720', '#60a5fa', '#252d3d'],
             ] as const
           ).map(([id, label, sideBg, cardBg, l1, l2]) => {
             const active = theme === id;

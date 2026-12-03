@@ -109,16 +109,5 @@
   "restoreAndContinue": "Restore & continue",
   "pausedResetsAtIn": "Resets around {{v}} (in {{v2}})",
   "pausedShouldBeReady": "Reset at {{v}} passed, quota should be ready",
-  "allClear": "All clear",
-  "waitingAction": "Waiting for your action",
-  "longestRunning": "Longest: {{n}} min",
-  "unreadFinished_one": "{{count}} unread",
-  "unreadFinished_other": "{{count}} unread",
-  "todayUsage": "Today's usage",
-  "usageRibbonSub": "7d {{total}} · Cache {{cache}}",
-  "usageRibbonSubNoCache": "7d {{total}}",
-  "attnPinsHereHint": "Pending approvals pin above automatically",
-  "reviewCount": "{{n}} to review",
-  "clickProjectToFilter": "Click a directory to filter sessions above",
   "quotaHostSelect": "Select host"
 }
