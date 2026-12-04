@@ -30,6 +30,7 @@ import { isUnknownMethod, rpcErrorDetail, type ErrorDetail } from './rpcError';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { markSeen, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
 import { dropRemoteHost, findBot, mapHost, refreshBots, refreshRemote, refreshRemoteHost, remoteKey, sourceOf } from './bots';
+import { onNotesActivity, onNotesChanged, onNotesRemoteHostDisconnected, refreshNotesBootstrap } from './notes';
 import { recordSessionVisit, resolveAfterSessionRemoval, type SessionRef } from './sessionNav';
 import { isHostSession, isSideChatSession, localizeHostEntries, type AccountLoginUpdate, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type NotifyPrefs, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
 import { getAndroidBridge, hasAndroidBg } from './androidBridge';
@@ -67,6 +68,8 @@ export type View =
   | { kind: 'connectors'; src?: string; review?: string }
   /** Every event a Bot received */
   | { kind: 'botEvents'; botId: string; src?: string }
+  /** Unified Notes & Requirements workspace */
+  | { kind: 'notes'; vaultId?: string; path?: string; src?: string }
   /** New session page (`NewSession.tsx`) */
   | ({ kind: 'new' } & NewSessionParams);
 
@@ -83,6 +86,16 @@ export interface NewSessionParams {
   handoff?: { from: ToolKind; prompt: string; fromId?: string; perm?: string | null; avoid?: ToolKind[] };
   /** Create a Bot of this Bots source ('' for this app) instead of a session: the first message is its role */
   bot?: { src: string };
+  /** Dispatched note context from the Notes workspace */
+  noteRef?: {
+    vaultId: string;
+    path: string;
+    title: string;
+    body: string;
+    planMode?: boolean;
+    src?: string;
+    role?: string;
+  };
 }
 
 export interface HostEntry {
@@ -790,7 +803,9 @@ export async function refreshHosts() {
   for (const h of hosts) if (h.status.status === 'connected') {
     refreshSessions(h.config.id);
     reportLang(h.config.id);
-    refreshRemoteHost(h.config.id);
+    void refreshRemoteHost(h.config.id).then(() => {
+      void refreshNotesBootstrap();
+    });
   }
   return hosts;
 }
@@ -814,7 +829,8 @@ export async function refreshSessions(hostId: string) {
     const seenNow: { hostId: string; sessionId: string; endedAt: number }[] = [];
     for (const x of list) {
       recordChange(hostId, before.get(x.id), x, list);
-      const visible = isSideChatSession(x) ? isChildSessionVisible(hostId, x.id) : isMainSessionVisible(hostId, x.id);
+      const embeddedSide = isSideChatSession(x) || (!!x.sideChat && !x.bot);
+      const visible = embeddedSide ? isChildSessionVisible(hostId, x.id) : isMainSessionVisible(hostId, x.id);
       if (visible && x.turn?.endedAt && unseenTurn(hostId, x)) {
         seenNow.push({ hostId, sessionId: x.id, endedAt: x.turn.endedAt });
       }
@@ -829,7 +845,8 @@ export async function refreshSessions(hostId: string) {
 function upsertSession(hostId: string, info: SessionInfo) {
   const curList = state.sessions[hostId] ?? [];
   recordChange(hostId, curList.find((x) => x.id === info.id), info, curList);
-  const visible = isSideChatSession(info) ? isChildSessionVisible(hostId, info.id) : isMainSessionVisible(hostId, info.id);
+  const embeddedSide = isSideChatSession(info) || (!!info.sideChat && !info.bot);
+  const visible = embeddedSide ? isChildSessionVisible(hostId, info.id) : isMainSessionVisible(hostId, info.id);
   if (visible && info.turn?.endedAt && unseenTurn(hostId, info)) {
     markSeen([{ hostId, sessionId: info.id, endedAt: info.turn.endedAt }]);
   }
@@ -1633,6 +1650,7 @@ export function startEventLoop() {
             .catch(() => {});
           loadClientSettings();
           refreshBots();
+          void refreshNotesBootstrap();
         }
         break;
       case 'host.status': {
@@ -1644,8 +1662,13 @@ export function startEventLoop() {
           refreshSessions(hostId);
           catchUpHost(hostId);
           reportLang(hostId);
-          refreshRemoteHost(hostId);
-        } else dropRemoteHost(hostId);
+          void refreshRemoteHost(hostId).then(() => {
+            void refreshNotesBootstrap();
+          });
+        } else {
+          dropRemoteHost(hostId);
+          onNotesRemoteHostDisconnected(hostId);
+        }
         break;
       }
       case 'hosts.changed':
@@ -1715,6 +1738,12 @@ export function startEventLoop() {
         if (ev.type === 'bots.attention') refreshBots();
         break;
       }
+      case 'notes.changed':
+        onNotesChanged('');
+        break;
+      case 'notes.activity':
+        onNotesActivity(ev, '');
+        break;
     }
   });
 }
@@ -1794,7 +1823,9 @@ function onNotification(hostId: string, method: string, p: any) {
   switch (method) {
     // Desktop apps registered with this daemon: their Bots are listed and controlled from here
     case 'clients.changed':
-      refreshRemoteHost(hostId);
+      void refreshRemoteHost(hostId).then(() => {
+        void refreshNotesBootstrap();
+      });
       break;
     case 'client.event': {
       const ev = p?.event;
@@ -1807,6 +1838,8 @@ function onNotification(hostId: string, method: string, p: any) {
       if (ev.type === 'bots.confirm') confirmNeeded(ev, key);
       if (ev.type === 'bots.connectorProposal') connectorProposal(ev, key);
       if (ev.type === 'bots.taskUpgraded') taskUpgraded(ev, key);
+      if (ev.type === 'notes.changed') onNotesChanged(key);
+      if (ev.type === 'notes.activity') onNotesActivity(ev, key);
       break;
     }
     case 'tools.updating':
@@ -1911,10 +1944,12 @@ function onNotification(hostId: string, method: string, p: any) {
       const isReview = !!(sess?.review ?? p.review);
       const sideChat = !!(sess?.sideChat ?? p.sideChat ?? isReview);
       const viewingParent = v.kind === 'session' && v.hostId === hostId && !!parentId && v.sessionId === parentId;
+      const viewingStandaloneSide = sideChat && !parentId && isChildSessionVisible(hostId, p.sessionId);
       const viewing =
-        v.kind === 'session' &&
-        v.hostId === hostId &&
-        (v.sessionId === p.sessionId || (viewingParent && isChildSessionVisible(hostId, p.sessionId)));
+        viewingStandaloneSide ||
+        (v.kind === 'session' &&
+          v.hostId === hostId &&
+          (v.sessionId === p.sessionId || (viewingParent && isChildSessionVisible(hostId, p.sessionId))));
       // A window behind others (covered, minimized) also counts as not watching, hence hasFocus rather than just hidden
       const away = document.hidden || !document.hasFocus() || !viewing;
       const want = p.kind === 'permission' ? prefs.onPermission : prefs.onTurnEnd;

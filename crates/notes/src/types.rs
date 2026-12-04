@@ -1,0 +1,210 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultConfig {
+    pub id: String,
+    pub name: String,
+    pub root_path: String,
+    pub is_default: bool,
+    pub daily_folder: String,
+    pub daily_format: String,
+    pub attachment_folder: String,
+    pub created_at: i64,
+    /// True if a `.obsidian` directory was detected inside `root_path`
+    #[serde(default)]
+    pub is_obsidian: bool,
+    /// True if the vault root directory currently exists and is readable
+    #[serde(default = "yes")]
+    pub available: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotesSettings {
+    #[serde(default = "yes")]
+    pub mcp_enabled: bool,
+    /// "direct" | "confirm" | "readonly"
+    #[serde(default = "default_write_policy")]
+    pub write_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_vault_id: Option<String>,
+}
+
+fn default_write_policy() -> String {
+    "direct".into()
+}
+
+impl Default for NotesSettings {
+    fn default() -> Self {
+        Self {
+            mcp_enabled: true,
+            write_policy: default_write_policy(),
+            active_vault_id: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteSessionLink {
+    pub id: String,
+    pub vault_id: String,
+    pub rel_path: String,
+    pub host_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub title_snapshot: String,
+    #[serde(default)]
+    pub tool_snapshot: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlineHeading {
+    pub level: u8,
+    pub text: String,
+    /// 1-based line number in the full file (including frontmatter)
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutlinkRef {
+    pub raw: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heading: Option<String>,
+    /// Resolved vault-relative `.md` path when target exists in this vault
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    /// 1-based line number in the full file
+    pub line: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BacklinkHit {
+    pub source_path: String,
+    pub source_title: String,
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteMeta {
+    pub vault_id: String,
+    pub path: String,
+    pub folder: String,
+    pub title: String,
+    pub excerpt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub checks_done: usize,
+    pub checks_total: usize,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub size_bytes: u64,
+    pub etag: String,
+    #[serde(default)]
+    pub sessions: Vec<NoteSessionLink>,
+    #[serde(default)]
+    pub in_trash: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteDetail {
+    pub meta: NoteMeta,
+    pub raw: String,
+    pub body: String,
+    pub properties: Map<String, Value>,
+    pub outline: Vec<OutlineHeading>,
+    pub outlinks: Vec<OutlinkRef>,
+    pub backlinks: Vec<BacklinkHit>,
+    pub frontmatter_lines: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderNode {
+    pub path: String,
+    pub name: String,
+    pub note_count: usize,
+    #[serde(default)]
+    pub children: Vec<FolderNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagCount {
+    pub tag: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectCount {
+    pub project: String,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingWrite {
+    pub pending_id: String,
+    pub vault_id: String,
+    pub op: String,
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_etag: Option<String>,
+    pub summary: String,
+    pub host_id: String,
+    pub session_id: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub meta: NoteMeta,
+    pub score: i64,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub undo_id: String,
+    pub vault_id: String,
+    pub kind: String,
+    pub rel_path: String,
+    pub from_path: Option<String>,
+    pub before_raw: Option<String>,
+    pub after_raw: Option<String>,
+    pub actor: String,
+    pub created_at: i64,
+}

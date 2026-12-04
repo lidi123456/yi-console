@@ -24,6 +24,8 @@ import {
   type ChatScrollSnapshot,
 } from '../chatScrollState';
 import { errorToast, navigate, skey, toast, useStore } from '../store';
+import { unmapHost } from '../bots';
+import { effectiveNotesSrc, openQuickCapture } from '../notes';
 import { handoffSession } from './SessionActions';
 import { MemoryEditorModal, type MemoryEditorInit } from './MemoryView';
 import { DiffView, diffLines } from './DiffView';
@@ -1677,9 +1679,9 @@ function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string; 
   let tool: string | null = null;
   for (const s of [it.name, typeof wrapped === 'string' ? wrapped : '', it.title]) {
     const m =
-      /^(?:mcp__(?:yi_browser|yi_computer_use|yi_bot|yi_task)__|(?:yi_browser|yi_computer_use|yi_bot|yi_task)[./]|mcp_(?:yi_browser|yi_computer_use|yi_bot|yi_task)_|@(?:yi_browser|yi_computer_use|yi_bot|yi_task)\/)?(browser_guide|desktop_guide|bot_guide|bot_call|task_guide|task_call|sop_get)$/.exec(
+      /^(?:mcp__(?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)__|(?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)[./]|mcp_(?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)_|@(?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)\/)?(browser_guide|desktop_guide|bot_guide|bot_call|task_guide|task_call|notes_guide|notes_call|sop_get)$/.exec(
         s ?? '',
-      ) ?? /^(browser_guide|desktop_guide|bot_guide|bot_call|task_guide|task_call|sop_get) \((?:yi_browser|yi_computer_use|yi_bot|yi_task)\)$/.exec(s ?? '');
+      ) ?? /^(browser_guide|desktop_guide|bot_guide|bot_call|task_guide|task_call|notes_guide|notes_call|sop_get) \((?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)\)$/.exec(s ?? '');
     if (m) {
       tool = m[1];
       break;
@@ -1715,6 +1717,20 @@ function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string; 
       const id = str(inner, 'id');
       const reference = str(inner, 'reference');
       return { label: t('guideToolSop'), arg: [id, reference].filter(Boolean).join(' · '), kind: 'read' };
+    }
+    case 'notes_guide': {
+      return { label: getT('notes')('notes'), arg: str(inner, 'action') || topic || 'overview', kind: 'read' };
+    }
+    case 'notes_call': {
+      const action = str(inner, 'action');
+      const args = inner.args && typeof inner.args === 'object' ? (inner.args as Record<string, unknown>) : inner;
+      const target = str(args, 'path') || str(args, 'title') || str(args, 'query') || str(args, 'folder');
+      const editOps = ['create', 'patch_text', 'update', 'append', 'patch_props', 'rename', 'delete', 'toggle_check', 'set_status'];
+      return {
+        label: getT('notes')('notes'),
+        arg: [action, target].filter(Boolean).join(' · '),
+        kind: editOps.includes(action) ? 'edit' : 'read',
+      };
     }
     default:
       return null;
@@ -1995,6 +2011,7 @@ function ModernTurnFooter({
   onOpenTurnDiff,
   onBringBack,
   onSelectText,
+  onSaveNote,
 }: {
   it: Item & { k: 'turn' };
   latest: boolean;
@@ -2002,6 +2019,7 @@ function ModernTurnFooter({
   onOpenTurnDiff?: (turn: number) => void;
   onBringBack?: (text: string) => void;
   onSelectText?: (text: string) => void;
+  onSaveNote?: (text: string) => void;
 }) {
   useLang();
   const u = it.usage;
@@ -2049,6 +2067,17 @@ function ModernTurnFooter({
           >
             <Icon name="copy" size={14} />
           </button>
+          {onSaveNote && (
+            <button
+              type="button"
+              className="m-act-btn"
+              title={getT('notes')('saveAsNote')}
+              aria-label={getT('notes')('saveAsNote')}
+              onClick={() => onSaveNote(it.text)}
+            >
+              <Icon name="note" size={14} />
+            </button>
+          )}
           {onSelectText && (
             <button
               type="button"
@@ -2734,6 +2763,18 @@ export const ChatView = memo(function ChatView({
                   onOpenTurnDiff={onOpenTurnDiff}
                   onBringBack={onBringBack}
                   onSelectText={setSelectingText}
+                  onSaveNote={(replyText) => {
+                    const src = effectiveNotesSrc() ?? '';
+                    const linkHost = hostId ? (src ? unmapHost(src, hostId) ?? hostId : hostId) : undefined;
+                    const project = info?.cwd?.split(/[\\/]/).filter(Boolean).pop();
+                    openQuickCapture({
+                      title: info?.title ? `${info.title} — Note` : undefined,
+                      body: replyText,
+                      project,
+                      linkHostId: linkHost,
+                      linkSessionId: info?.id,
+                    });
+                  }}
                 />
               );
             }

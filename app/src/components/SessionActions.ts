@@ -551,6 +551,7 @@ export function sessionMenu(
   opts: {
     inSession?: boolean;
     onMemory?: () => void;
+    onNotes?: () => void;
     /** Desktop exposes "New Side Chat" in the top bar, so this entry only appears in the menu on mobile */
     onNewSideChat?: () => void;
     onPromptOutline?: () => void;
@@ -651,6 +652,7 @@ export function sessionMenu(
       : []),
     { label: tx('viewChanges'), icon: 'diff', run: () => showChanges(hostId, sid) },
     ...(opts.onMemory && info.tool !== 'shell' && info.mode === 'structured' ? [{ label: tx('memory'), icon: 'book', run: opts.onMemory }] : []),
+    ...(opts.onNotes && info.tool !== 'shell' && info.mode === 'structured' ? [{ label: getT('notes')('notes'), icon: 'note', run: opts.onNotes }] : []),
     ...(canReferenceSessions(info) ? [{ label: tx('readableSessions'), icon: 'eye', run: () => void readableSessionsMenu(hostId, info) }] : []),
     ...(opts.onPromptOutline && info.tool !== 'shell' && info.mode === 'structured'
       ? [

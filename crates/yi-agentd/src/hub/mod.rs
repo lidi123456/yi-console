@@ -1307,18 +1307,15 @@ impl Hub {
             if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell {
                 return Err(AppError::unsupported("session.sideChatAiOnly", "Side chat is only supported in AI chat mode").into());
             }
-            let pid = p
-                .parent_id
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| AppError::coded(error_codes::INVALID_PARAMS, "session.sideChatMissingParent", "Side chat requires a parent session"))?;
-            let parent = self
-                .info(pid)
-                .map_err(|_| AppError::coded(error_codes::NOT_FOUND, "session.parentNotFound", "Parent session not found"))?;
-            if parent.side_chat {
-                return Err(AppError::unsupported("session.sideChatNoNesting", "Cannot create a nested side chat inside another side chat").into());
+            if let Some(pid) = p.parent_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                let parent = self
+                    .info(pid)
+                    .map_err(|_| AppError::coded(error_codes::NOT_FOUND, "session.parentNotFound", "Parent session not found"))?;
+                if parent.side_chat {
+                    return Err(AppError::unsupported("session.sideChatNoNesting", "Cannot create a nested side chat inside another side chat").into());
+                }
+                side_parent = Some(parent);
             }
-            side_parent = Some(parent);
         }
         if p.worktree {
             if mode != SessionMode::Structured || !tool.has_process() || tool == ToolKind::Shell || side_chat || p.review.is_some() || p.parent_id.is_some() {
@@ -1636,7 +1633,7 @@ impl Hub {
                 crate::warn!("failed to transfer session read access {fid} -> {}: {e}", info.id);
             }
         }
-        if info.side_chat && info.review.is_none() {
+        if info.side_chat && info.review.is_none() && info.parent_id.is_some() {
             rt.turn.lock().unwrap().side_context_pending = true;
         }
         let images = if mode == SessionMode::Structured { p.images } else { vec![] };

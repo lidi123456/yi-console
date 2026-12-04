@@ -6,6 +6,8 @@ import { errorToast, getState, hostStatus, navigate, onAccountsUpdated, redetect
 import { setComposerText } from '../composerState';
 import { rpc } from '../transport';
 import { botCall, unmapHost } from '../bots';
+import { nextContextRefId, serializeContextMessage, type ContextRef } from '../contextRefs';
+import { getNotesClientMcpSpec, notesCall } from '../notes';
 import { localHost } from './BotsSection';
 import { openAccountManager } from './AccountManagerModal';
 import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type BrowserProfileView, type DirEntry, type ModelConfigOption, type ModelOption, type SessionInfo, type SessionMode, type ToolAccountsSummary, type ToolKind } from '../types';
@@ -316,6 +318,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [cfgOptions, setCfgOptions] = useState<ModelConfigOption[] | null>(null);
   const [config, setConfig] = useState<Record<string, string>>({});
   const [text, setText] = useState(ns.handoff?.prompt ?? '');
+  const [attachedNote, setAttachedNote] = useState(() => ns.noteRef ?? null);
   const [items, setItems] = useState<Pending[]>([]);
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -468,10 +471,10 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   useEffect(() => {
     const p = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {})[tool] ?? {};
     // Continue with another tool only uses chat mode: the first message has to be sent through chat mode
-    const m = ns.handoff || ns.bot ? 'structured' : (p.mode ?? lsGet<'structured' | 'terminal'>('last-mode', 'structured'));
+    const m = ns.handoff || ns.bot || ns.noteRef ? 'structured' : (p.mode ?? lsGet<'structured' | 'terminal'>('last-mode', 'structured'));
     setMode(m);
     // Continue with another tool keeps the original session's permission mode when this tool has it, else default
-    const want = ns.handoff ? ns.handoff.perm || 'default' : p.perm;
+    const want = ns.handoff ? ns.handoff.perm || 'default' : ns.noteRef?.planMode ? 'plan' : p.perm;
     setPerm(want && permModes(tool, m).some((x) => x[0] === want) ? want : 'default');
     setModel(prefModel(p));
     setEffort(p.effort ?? '');
@@ -720,7 +723,22 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     if (busy || !cwd.trim() || handoffBlocked || !toolReady || !connected) return;
     setBusy(true);
     const chat = aiTool && effectiveMode === 'structured';
-    const prompt = hasInput && aiTool ? text.trim() : '';
+    const rawPrompt = hasInput && aiTool ? text.trim() : '';
+    const noteRefPayload: ContextRef | null =
+      chat && attachedNote
+        ? {
+            id: nextContextRefId(),
+            kind: 'note',
+            vaultId: attachedNote.vaultId,
+            path: attachedNote.path,
+            label: attachedNote.title,
+            fromLine: 1,
+            toLine: Math.max(1, attachedNote.body.split(/\r?\n/).length),
+            content: attachedNote.body,
+          }
+        : null;
+    const prompt = noteRefPayload ? serializeContextMessage(rawPrompt, [noteRefPayload]) : rawPrompt;
+    const notesMcp = chat && !bot ? getNotesClientMcpSpec() : null;
     // Chat mode sends images with the message; files (and images in terminal mode) are uploaded into the new session
     // first and referenced as @paths, so then the message goes out with session.send once they are there
     const images = chat ? items.filter((i) => i.img).map((i) => ({ mimeType: i.img!.mimeType, data: i.img!.data })) : [];
@@ -752,7 +770,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         command: isShellMode ? text.trim() || undefined : undefined,
         resumeId: ns.resumeId,
         handoffFrom: ns.handoff?.fromId,
-        title: ns.title,
+        title: ns.title ?? attachedNote?.title,
+        clientMcp: notesMcp ? [notesMcp] : undefined,
         worktree: resolved && resolved.choice.kind === 'new' ? true : undefined,
         worktreeBranch:
           resolved && resolved.choice.kind === 'new' && resolved.choice.branch ? resolved.choice.branch : undefined,
@@ -763,6 +782,22 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         cols: 120,
         rows: 32,
       });
+      if (attachedNote && info) {
+        const linkHost = attachedNote.src ? unmapHost(attachedNote.src, hostId) ?? hostId : hostId;
+        void notesCall(
+          'notes.links.add',
+          {
+            vaultId: attachedNote.vaultId,
+            path: attachedNote.path,
+            hostId: linkHost,
+            sessionId: info.id,
+            role: attachedNote.role ?? 'implement',
+            title: info.title || attachedNote.title,
+            tool: info.tool,
+          },
+          attachedNote.src,
+        ).catch(() => {});
+      }
       lsSet(LAST_HOST_KEY, hostId);
       rememberDir(hostId, info.worktree?.repoRoot ?? info.cwd);
       lsSet('last-tool', tool);
@@ -1228,6 +1263,23 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               if (canAttach) addFiles(Array.from(e.dataTransfer.files));
             }}
           >
+            {attachedNote && (
+              <div className="upload-row">
+                <span className="upload-chip notes-attached-chip" title={attachedNote.path}>
+                  <Icon name="note" size={13} />
+                  <span className="truncate">{attachedNote.title}</span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 18, height: 18 }}
+                    onClick={() => setAttachedNote(null)}
+                    aria-label={getT('notes')('close')}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                </span>
+              </div>
+            )}
             {progress && (
               <div className="upload-row" aria-live="polite">
                 <span className="upload-chip" title={progress.name}>

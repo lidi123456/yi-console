@@ -322,6 +322,10 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
                 rules.extend(crate::console_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::CONSOLE_SERVER)));
             }
         }
+        if spec.allow_mcp.iter().any(|m| m == "yi_notes") {
+            rules.push("@yi_notes/notes_guide".into());
+            rules.push("@yi_notes/notes_call".into());
+        }
         if !rules.is_empty() {
             let rules = rules.join(",");
             if let Some(index) = a.iter().rposition(|arg| arg == "--trust-tools" || arg.starts_with("--trust-tools=")) {
@@ -1148,6 +1152,7 @@ fn gateway_tool(name: &str, kind: Option<&str>, title: &str, input: &Value) -> O
     crate::mcp::BUILTIN_SERVERS
         .iter()
         .find_map(|s| check_server(s.name, &s.is_known_tool))
+        .or_else(|| check_server("yi_notes", &|t| matches!(t, "notes_guide" | "notes_call")))
 }
 
 fn new_or_load(st: &mut State, spec: &StartSpec) -> Value {

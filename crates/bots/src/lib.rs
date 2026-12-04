@@ -25,16 +25,7 @@ pub struct Bots {
 
 /// This client's id, kept in the app data directory so hosts recognize it across restarts
 fn client_id(data_dir: &Path) -> String {
-    let path = data_dir.join("client-id");
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        let s = s.trim().to_string();
-        if !s.is_empty() {
-            return s;
-        }
-    }
-    let id = uuid::Uuid::new_v4().to_string();
-    let _ = std::fs::write(&path, &id);
-    id
+    yi_client::ext::ensure_client_id(data_dir)
 }
 
 /// Open the Bots database, plug the engine into the hub and start the enabled Bots. `bundled_connectors`: the WASM
@@ -56,6 +47,10 @@ impl Extension for Bots {
 
     fn handles(&self, cmd: &str) -> bool {
         cmd.starts_with("bots.") || cmd.starts_with("tasks.") || cmd.starts_with("connectors.")
+    }
+
+    fn handles_mcp(&self, server: &str) -> bool {
+        server == tools::BOT_SERVER || server == tools::TASK_SERVER
     }
 
     fn call<'a>(&'a self, cmd: &'a str, args: Value) -> BoxFut<'a, Result<Value>> {

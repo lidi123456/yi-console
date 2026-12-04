@@ -1,0 +1,534 @@
+//! Sidecar SQLite store (`<app data>/notes.db`) for vault registry, note <-> session links,
+//! undo history, AI pending writes, and lightweight preferences. Never pollutes `.md` files.
+
+use crate::types::{HistoryEntry, NoteSessionLink, NotesSettings, PendingWrite, VaultConfig};
+use anyhow::{Context, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+const MAX_HISTORY: usize = 200;
+const MAX_PENDING: usize = 100;
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS vaults (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                root_path TEXT NOT NULL UNIQUE,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                daily_folder TEXT NOT NULL DEFAULT 'Daily',
+                daily_format TEXT NOT NULL DEFAULT 'YYYY-MM-DD',
+                attachment_folder TEXT NOT NULL DEFAULT 'attachments',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS note_sessions (
+                id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                host_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT '',
+                title_snapshot TEXT NOT NULL DEFAULT '',
+                tool_snapshot TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                UNIQUE(vault_id, rel_path, host_id, session_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_ns_note ON note_sessions(vault_id, rel_path);
+            CREATE INDEX IF NOT EXISTS idx_ns_session ON note_sessions(host_id, session_id);
+
+            CREATE TABLE IF NOT EXISTS history (
+                undo_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                from_path TEXT,
+                before_raw TEXT,
+                after_raw TEXT,
+                actor TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_hist_ts ON history(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS pending_writes (
+                pending_id TEXT PRIMARY KEY,
+                vault_id TEXT NOT NULL,
+                op TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                proposed_raw TEXT,
+                base_etag TEXT,
+                summary TEXT NOT NULL,
+                host_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_pw_ts ON pending_writes(created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS kv (
+                k TEXT PRIMARY KEY,
+                v TEXT NOT NULL
+            );
+            ",
+        )?;
+        // Lightweight forward migration for existing notes.db files created before `base_etag` existed
+        let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN base_etag TEXT", []);
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub fn ensure_default_vault(&self, default_dir: &Path) -> Result<VaultConfig> {
+        std::fs::create_dir_all(default_dir)?;
+        let vaults = self.list_vaults()?;
+        if let Some(def) = vaults.into_iter().find(|v| v.is_default) {
+            return Ok(def);
+        }
+        let canon = canonical_display(default_dir);
+        let (daily_folder, daily_format, attachment_folder) = sniff_obsidian_prefs(default_dir);
+        let v = VaultConfig {
+            id: "default".into(),
+            name: "Notes".into(),
+            root_path: canon,
+            is_default: true,
+            daily_folder,
+            daily_format,
+            attachment_folder,
+            created_at: now_ms(),
+            is_obsidian: default_dir.join(".obsidian").is_dir(),
+            available: true,
+        };
+        self.insert_vault(&v)?;
+        Ok(v)
+    }
+
+    pub fn insert_vault(&self, v: &VaultConfig) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        g.execute(
+            "INSERT INTO vaults (id, name, root_path, is_default, daily_folder, daily_format, attachment_folder, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                v.id,
+                v.name,
+                v.root_path,
+                if v.is_default { 1i64 } else { 0i64 },
+                v.daily_folder,
+                v.daily_format,
+                v.attachment_folder,
+                v.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_vaults(&self) -> Result<Vec<VaultConfig>> {
+        let g = self.conn.lock().unwrap();
+        let mut stmt = g.prepare(
+            "SELECT id, name, root_path, is_default, daily_folder, daily_format, attachment_folder, created_at
+             FROM vaults ORDER BY is_default DESC, created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let root: String = r.get(2)?;
+            let p = Path::new(&root);
+            Ok(VaultConfig {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                is_obsidian: p.join(".obsidian").is_dir(),
+                available: p.is_dir(),
+                root_path: root,
+                is_default: r.get::<_, i64>(3)? != 0,
+                daily_folder: r.get(4)?,
+                daily_format: r.get(5)?,
+                attachment_folder: r.get(6)?,
+                created_at: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_vault(&self, id: &str) -> Result<Option<VaultConfig>> {
+        Ok(self.list_vaults()?.into_iter().find(|v| v.id == id))
+    }
+
+    pub fn remove_vault(&self, id: &str) -> Result<bool> {
+        let g = self.conn.lock().unwrap();
+        let n = g.execute("DELETE FROM vaults WHERE id = ?1 AND is_default = 0", params![id])?;
+        if n > 0 {
+            let _ = g.execute("DELETE FROM note_sessions WHERE vault_id = ?1", params![id]);
+            let _ = g.execute("DELETE FROM history WHERE vault_id = ?1", params![id]);
+            let _ = g.execute("DELETE FROM pending_writes WHERE vault_id = ?1", params![id]);
+        }
+        Ok(n > 0)
+    }
+
+    pub fn get_settings(&self) -> Result<NotesSettings> {
+        let g = self.conn.lock().unwrap();
+        let raw: Option<String> = g
+            .query_row("SELECT v FROM kv WHERE k = 'settings'", [], |r| r.get(0))
+            .optional()?;
+        match raw {
+            Some(s) => Ok(serde_json::from_str(&s).unwrap_or_default()),
+            None => Ok(NotesSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, s: &NotesSettings) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        let raw = serde_json::to_string(s)?;
+        g.execute(
+            "INSERT INTO kv (k, v) VALUES ('settings', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            params![raw],
+        )?;
+        Ok(())
+    }
+
+    // ---- Note <-> Session sidecar links ----
+
+    pub fn upsert_link(&self, link: &NoteSessionLink) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        g.execute(
+            "INSERT INTO note_sessions (id, vault_id, rel_path, host_id, session_id, role, title_snapshot, tool_snapshot, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(vault_id, rel_path, host_id, session_id) DO UPDATE SET
+               role = CASE WHEN excluded.role != '' THEN excluded.role ELSE note_sessions.role END,
+               title_snapshot = CASE WHEN excluded.title_snapshot != '' THEN excluded.title_snapshot ELSE note_sessions.title_snapshot END,
+               tool_snapshot = CASE WHEN excluded.tool_snapshot != '' THEN excluded.tool_snapshot ELSE note_sessions.tool_snapshot END",
+            params![
+                link.id,
+                link.vault_id,
+                link.rel_path,
+                link.host_id,
+                link.session_id,
+                link.role,
+                link.title_snapshot,
+                link.tool_snapshot,
+                link.created_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_link(&self, vault_id: &str, rel_path: &str, host_id: &str, session_id: &str) -> Result<bool> {
+        let g = self.conn.lock().unwrap();
+        let n = g.execute(
+            "DELETE FROM note_sessions WHERE vault_id = ?1 AND rel_path = ?2 AND host_id = ?3 AND session_id = ?4",
+            params![vault_id, rel_path, host_id, session_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn remove_link_by_id(&self, id: &str) -> Result<Option<(String, String)>> {
+        let g = self.conn.lock().unwrap();
+        let found: Option<(String, String)> = g
+            .query_row(
+                "SELECT vault_id, rel_path FROM note_sessions WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if found.is_some() {
+            g.execute("DELETE FROM note_sessions WHERE id = ?1", params![id])?;
+        }
+        Ok(found)
+    }
+
+    pub fn remove_links_for_session(&self, host_id: &str, session_id: &str) -> Result<usize> {
+        let g = self.conn.lock().unwrap();
+        let n = g.execute(
+            "DELETE FROM note_sessions WHERE host_id = ?1 AND session_id = ?2",
+            params![host_id, session_id],
+        )?;
+        Ok(n)
+    }
+
+    pub fn update_session_snapshot(&self, host_id: &str, session_id: &str, title: &str, tool: &str) -> Result<usize> {
+        let g = self.conn.lock().unwrap();
+        let n = g.execute(
+            "UPDATE note_sessions
+             SET title_snapshot = CASE WHEN ?3 != '' THEN ?3 ELSE title_snapshot END,
+                 tool_snapshot = CASE WHEN ?4 != '' THEN ?4 ELSE tool_snapshot END
+             WHERE host_id = ?1 AND session_id = ?2",
+            params![host_id, session_id, title, tool],
+        )?;
+        Ok(n)
+    }
+
+    pub fn rename_note_links(&self, vault_id: &str, from_path: &str, to_path: &str) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        g.execute(
+            "UPDATE OR REPLACE note_sessions SET rel_path = ?3 WHERE vault_id = ?1 AND rel_path = ?2",
+            params![vault_id, from_path, to_path],
+        )?;
+        g.execute(
+            "UPDATE pending_writes SET rel_path = ?3 WHERE vault_id = ?1 AND rel_path = ?2",
+            params![vault_id, from_path, to_path],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_note_metadata(&self, vault_id: &str, rel_path: &str) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        let clean = rel_path.strip_prefix(".trash/").unwrap_or(rel_path);
+        g.execute(
+            "DELETE FROM note_sessions WHERE vault_id = ?1 AND (rel_path = ?2 OR rel_path = ?3)",
+            params![vault_id, rel_path, clean],
+        )?;
+        g.execute(
+            "DELETE FROM pending_writes WHERE vault_id = ?1 AND (rel_path = ?2 OR rel_path = ?3)",
+            params![vault_id, rel_path, clean],
+        )?;
+        Ok(())
+    }
+
+    pub fn links_for_vault(&self, vault_id: &str) -> Result<Vec<NoteSessionLink>> {
+        let g = self.conn.lock().unwrap();
+        let mut stmt = g.prepare(
+            "SELECT id, vault_id, rel_path, host_id, session_id, role, title_snapshot, tool_snapshot, created_at
+             FROM note_sessions WHERE vault_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![vault_id], row_to_link)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn links_for_note(&self, vault_id: &str, rel_path: &str) -> Result<Vec<NoteSessionLink>> {
+        let g = self.conn.lock().unwrap();
+        let mut stmt = g.prepare(
+            "SELECT id, vault_id, rel_path, host_id, session_id, role, title_snapshot, tool_snapshot, created_at
+             FROM note_sessions WHERE vault_id = ?1 AND rel_path = ?2 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![vault_id, rel_path], row_to_link)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn links_for_session(&self, host_id: &str, session_id: &str) -> Result<Vec<NoteSessionLink>> {
+        let g = self.conn.lock().unwrap();
+        let mut stmt = g.prepare(
+            "SELECT id, vault_id, rel_path, host_id, session_id, role, title_snapshot, tool_snapshot, created_at
+             FROM note_sessions WHERE host_id = ?1 AND session_id = ?2 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![host_id, session_id], row_to_link)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ---- Undo history ----
+
+    pub fn push_history(&self, entry: &HistoryEntry) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        g.execute(
+            "INSERT INTO history (undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, actor, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry.undo_id,
+                entry.vault_id,
+                entry.kind,
+                entry.rel_path,
+                entry.from_path,
+                entry.before_raw,
+                entry.after_raw,
+                entry.actor,
+                entry.created_at
+            ],
+        )?;
+        // Trim oldest entries beyond MAX_HISTORY
+        let _ = g.execute(
+            "DELETE FROM history WHERE undo_id NOT IN (SELECT undo_id FROM history ORDER BY created_at DESC LIMIT ?1)",
+            params![MAX_HISTORY as i64],
+        );
+        Ok(())
+    }
+
+    pub fn get_history(&self, undo_id: &str) -> Result<Option<HistoryEntry>> {
+        let g = self.conn.lock().unwrap();
+        g.query_row(
+            "SELECT undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, actor, created_at
+             FROM history WHERE undo_id = ?1",
+            params![undo_id],
+            |r| {
+                Ok(HistoryEntry {
+                    undo_id: r.get(0)?,
+                    vault_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    rel_path: r.get(3)?,
+                    from_path: r.get(4)?,
+                    before_raw: r.get(5)?,
+                    after_raw: r.get(6)?,
+                    actor: r.get(7)?,
+                    created_at: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn delete_history(&self, undo_id: &str) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        g.execute("DELETE FROM history WHERE undo_id = ?1", params![undo_id])?;
+        Ok(())
+    }
+
+    // ---- Pending AI writes ----
+
+    pub fn push_pending(&self, pw: &PendingWrite) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        g.execute(
+            "INSERT OR REPLACE INTO pending_writes (pending_id, vault_id, op, rel_path, proposed_raw, base_etag, summary, host_id, session_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                pw.pending_id,
+                pw.vault_id,
+                pw.op,
+                pw.rel_path,
+                pw.proposed_raw,
+                pw.base_etag,
+                pw.summary,
+                pw.host_id,
+                pw.session_id,
+                pw.created_at
+            ],
+        )?;
+        let _ = g.execute(
+            "DELETE FROM pending_writes WHERE pending_id NOT IN (SELECT pending_id FROM pending_writes ORDER BY created_at DESC LIMIT ?1)",
+            params![MAX_PENDING as i64],
+        );
+        Ok(())
+    }
+
+    pub fn list_pending(&self) -> Result<Vec<PendingWrite>> {
+        let g = self.conn.lock().unwrap();
+        let mut stmt = g.prepare(
+            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, summary, host_id, session_id, created_at
+             FROM pending_writes ORDER BY created_at DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_pending)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_pending(&self, pending_id: &str) -> Result<Option<PendingWrite>> {
+        let g = self.conn.lock().unwrap();
+        g.query_row(
+            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, summary, host_id, session_id, created_at
+             FROM pending_writes WHERE pending_id = ?1",
+            params![pending_id],
+            row_to_pending,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    pub fn delete_pending(&self, pending_id: &str) -> Result<bool> {
+        let g = self.conn.lock().unwrap();
+        let n = g.execute("DELETE FROM pending_writes WHERE pending_id = ?1", params![pending_id])?;
+        Ok(n > 0)
+    }
+}
+
+fn row_to_pending(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingWrite> {
+    Ok(PendingWrite {
+        pending_id: r.get(0)?,
+        vault_id: r.get(1)?,
+        op: r.get(2)?,
+        rel_path: r.get(3)?,
+        proposed_raw: r.get(4)?,
+        base_etag: r.get(5)?,
+        summary: r.get(6)?,
+        host_id: r.get(7)?,
+        session_id: r.get(8)?,
+        created_at: r.get(9)?,
+    })
+}
+
+fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSessionLink> {
+    Ok(NoteSessionLink {
+        id: r.get(0)?,
+        vault_id: r.get(1)?,
+        rel_path: r.get(2)?,
+        host_id: r.get(3)?,
+        session_id: r.get(4)?,
+        role: r.get(5)?,
+        title_snapshot: r.get(6)?,
+        tool_snapshot: r.get(7)?,
+        created_at: r.get(8)?,
+    })
+}
+
+pub fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// Canonicalize a directory path for storage (stripping Windows `\\?\` extended prefix for readability).
+pub fn canonical_display(p: &Path) -> String {
+    let resolved: PathBuf = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = resolved.to_string_lossy().to_string();
+    #[cfg(windows)]
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    s
+}
+
+/// Read-only inspection of `.obsidian/app.json` and `.obsidian/daily-notes.json` when mounting an Obsidian vault.
+pub fn sniff_obsidian_prefs(root: &Path) -> (String, String, String) {
+    let mut daily_folder = "Daily".to_string();
+    let mut daily_format = "YYYY-MM-DD".to_string();
+    let mut attachment_folder = "attachments".to_string();
+
+    if let Ok(raw) = std::fs::read_to_string(root.join(".obsidian").join("app.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(af) = v["attachmentFolderPath"].as_str() {
+                let clean = af.trim().trim_start_matches("./").trim_matches('/');
+                if !clean.is_empty() && !clean.contains("..") {
+                    attachment_folder = clean.to_string();
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(root.join(".obsidian").join("daily-notes.json")) {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            if let Some(df) = v["folder"].as_str() {
+                let clean = df.trim().trim_matches('/');
+                if !clean.contains("..") {
+                    daily_folder = clean.to_string();
+                }
+            }
+            if let Some(fmt) = v["format"].as_str() {
+                let clean = fmt.trim();
+                if !clean.is_empty() && !clean.contains("..") {
+                    daily_format = clean.to_string();
+                }
+            }
+        }
+    }
+    (daily_folder, daily_format, attachment_folder)
+}

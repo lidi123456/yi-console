@@ -47,6 +47,16 @@ import {
   type ContextRef,
   type ContextRefInput,
 } from '../contextRefs';
+import { unmapHost } from '../bots';
+import {
+  effectiveNotesSrc,
+  notesCall,
+  useNotesState,
+  type NoteDetail,
+  type NoteMeta,
+  type NotesListResult,
+  type SearchHit,
+} from '../notes';
 import { ContextRefBar } from './ContextRefBar';
 import { parseFindingFollowUp, unadoptFindingByRef } from '../reviewState';
 import { loadSessionImageData } from './ChatView';
@@ -335,6 +345,8 @@ export function Composer({
   const [commands, setCommands] = useState<SlashCommand[]>([]);
   const [snippets, setSnippets] = useState<Snippet[]>([]);
   const [files, setFiles] = useState<{ path: string; isDir: boolean }[] | null>(null);
+  const [noteHits, setNoteHits] = useState<NoteMeta[]>([]);
+  const notesBoot = useNotesState((s) => s.bootstrap);
   const ta = useRef<HTMLTextAreaElement>(null);
   const popNavMode = useRef<'key' | 'mouse'>('key');
   const fileInput = useRef<HTMLInputElement>(null);
@@ -457,7 +469,7 @@ export function Composer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [!!slash, hostId, info.id, info.status, info.cwd, info.accountId]);
 
-  // @ files: search the session directory after a debounce
+  // @ files and notes: search the session directory and Notes vault after a debounce
   const atQuery = at?.[1];
   useEffect(() => {
     if (atQuery === undefined) return;
@@ -466,12 +478,26 @@ export function Composer({
       rpc<{ path: string; isDir: boolean }[]>(hostId, 'fs.search', { root: info.cwd, query: atQuery, limit: 30 })
         .then((r) => alive && setFiles(r))
         .catch(() => alive && setFiles([]));
+      if (notesBoot) {
+        const q = atQuery.trim();
+        if (q) {
+          notesCall<{ hits: SearchHit[] }>('notes.search', { vaultId: notesBoot.activeVaultId, query: q, limit: 8 })
+            .then((r) => alive && setNoteHits((r.hits ?? []).map((h) => h.meta)))
+            .catch(() => alive && setNoteHits([]));
+        } else {
+          notesCall<NotesListResult>('notes.list', { vaultId: notesBoot.activeVaultId, sort: 'updated' })
+            .then((r) => alive && setNoteHits((r.notes ?? []).slice(0, 6)))
+            .catch(() => alive && setNoteHits([]));
+        }
+      } else {
+        setNoteHits([]);
+      }
     }, 120);
     return () => {
       alive = false;
       clearTimeout(t);
     };
-  }, [atQuery, hostId, info.cwd]);
+  }, [atQuery, hostId, info.cwd, notesBoot]);
 
   /** Replace the trigger word before the cursor with rep */
   const replaceTrigger = (rep: string, keepOpen = false) => {
@@ -539,6 +565,45 @@ export function Composer({
             referenceSession(hostId, info.id, rs);
           },
         }));
+      const tn = getT('notes');
+      const noteItems: PopItem[] = noteHits.map((n) => ({
+        key: `note-${n.vaultId}-${n.path}`,
+        label: n.title,
+        desc: [n.project, n.folder || n.path].filter(Boolean).join(' · '),
+        group: tn('notes'),
+        icon: 'note',
+        apply: () => {
+          replaceTrigger('');
+          void (async () => {
+            try {
+              const detail = await notesCall<NoteDetail>('notes.get', { vaultId: n.vaultId, path: n.path });
+              const refInput: ContextRefInput = {
+                kind: 'note',
+                vaultId: detail.meta.vaultId,
+                path: detail.meta.path,
+                label: detail.meta.title,
+                fromLine: 1,
+                toLine: Math.max(1, detail.body.split(/\r?\n/).length),
+                content: detail.body,
+              };
+              setRefs((cur) => (cur.some((x) => sameContextRef(x, refInput)) ? cur : [...cur, { ...refInput, id: nextContextRefId() }]));
+              const src = effectiveNotesSrc() ?? '';
+              const linkHost = src ? unmapHost(src, hostId) ?? hostId : hostId;
+              void notesCall('notes.links.add', {
+                vaultId: detail.meta.vaultId,
+                path: detail.meta.path,
+                hostId: linkHost,
+                sessionId: info.id,
+                role: 'ref',
+                title: info.title,
+                tool: info.tool,
+              }).catch(() => {});
+            } catch (err) {
+              errorToast(err);
+            }
+          })();
+        },
+      }));
       const fileItems: PopItem[] = (files ?? []).map((f) => ({
         key: f.path,
         label: f.path + (f.isDir ? '/' : ''),
@@ -546,7 +611,7 @@ export function Composer({
         icon: f.isDir ? 'folder' : 'file',
         apply: () => (f.isDir ? replaceTrigger(`@${f.path}/`, true) : replaceTrigger(`@${f.path} `)),
       }));
-      return [...sideItems, ...sessionItems, ...fileItems];
+      return [...sideItems, ...sessionItems, ...noteItems, ...fileItems];
     }
     const q = slash![1];
     const builtin: PopItem[] = [
@@ -652,7 +717,7 @@ export function Composer({
       .sort((a, b) => b.s - a.s)
       .map((x) => x.it);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [popOpen, trigger, files, commands, snippets, info.permissionMode, running, lang, canSideChat, sideChats, refSessions]);
+  }, [popOpen, trigger, files, noteHits, commands, snippets, info.permissionMode, running, lang, canSideChat, sideChats, refSessions]);
 
   useEffect(() => {
     popNavMode.current = 'key';

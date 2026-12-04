@@ -338,8 +338,8 @@ pub struct ClientHub {
     devtools: Mutex<HashMap<String, Arc<DevToolsProxy>>>,
     /// File server for previewing HTML in browser tabs (see preview.rs)
     previews: crate::preview::Previews,
-    /// Local services of the desktop app (Bots), see ext.rs
-    ext: std::sync::OnceLock<Arc<dyn crate::ext::Extension>>,
+    /// Local services of the desktop app (Bots, Notes, ...), see ext.rs
+    exts: Mutex<Vec<Arc<dyn crate::ext::Extension>>>,
     /// Mobile power-saving & native notification behavior enabled
     mobile_mode: AtomicBool,
     /// Platform keeps a persistent background service alive when UI leaves foreground (Android)
@@ -514,7 +514,7 @@ impl ClientHub {
             forwards: Mutex::new(HashMap::new()),
             devtools: Mutex::new(HashMap::new()),
             previews: Default::default(),
-            ext: std::sync::OnceLock::new(),
+            exts: Mutex::new(Vec::new()),
             mobile_mode: AtomicBool::new(mobile_mode),
             has_bg_service: AtomicBool::new(has_bg_service),
             lifecycle: Mutex::new(lc),
@@ -544,11 +544,12 @@ impl ClientHub {
         (self.sink)(v);
     }
 
-    /// Push an event to the frontend (extensions use it for `bots.changed` and the like). The local daemon passes it
-    /// on to phones and yi-web controlling this app (`client.event`)
+    /// Push an event to the frontend (extensions use it for `bots.changed`, `notes.changed` and the like).
+    /// The local daemon passes it on to phones and yi-web controlling this app (`client.event`)
     pub fn emit_event(&self, v: Value) {
         let rpc = self.conns.lock().unwrap().get(LOCAL_ID).and_then(|c| c.rpc());
-        if let (Some(rpc), true, Ok(rt)) = (rpc, self.ext.get().is_some(), tokio::runtime::Handle::try_current()) {
+        let has_ext = !self.exts.lock().unwrap().is_empty();
+        if let (Some(rpc), true, Ok(rt)) = (rpc, has_ext, tokio::runtime::Handle::try_current()) {
             let ev = v.clone();
             rt.spawn(async move {
                 let _ = rpc.call("client.event", json!({"event": ev})).await;
@@ -557,9 +558,16 @@ impl ClientHub {
         self.emit(v);
     }
 
-    /// Plug in the desktop app's local services. Hosts already connected learn this client's identity at once
-    pub fn set_extension(self: &Arc<Self>, ext: Arc<dyn crate::ext::Extension>) {
-        if self.ext.set(ext).is_err() {
+    /// Plug in a local service of the desktop app. Multiple extensions share one desktop identity; hosts already
+    /// connected learn this client's identity as soon as the first extension registers.
+    pub fn add_extension(self: &Arc<Self>, ext: Arc<dyn crate::ext::Extension>) {
+        let first = {
+            let mut g = self.exts.lock().unwrap();
+            let was_empty = g.is_empty();
+            g.push(ext);
+            was_empty
+        };
+        if !first {
             return;
         }
         let rpcs: Vec<(String, Arc<RpcConn>)> = self
@@ -575,14 +583,22 @@ impl ClientHub {
         }
     }
 
+    /// Backwards-compatible alias for [`Self::add_extension`].
+    pub fn set_extension(self: &Arc<Self>, ext: Arc<dyn crate::ext::Extension>) {
+        self.add_extension(ext);
+    }
+
     pub fn extension(&self) -> Option<Arc<dyn crate::ext::Extension>> {
-        self.ext.get().cloned()
+        self.exts.lock().unwrap().first().cloned()
+    }
+
+    pub fn client_identity(&self) -> Option<crate::ext::Identity> {
+        self.exts.lock().unwrap().first().map(|e| e.identity())
     }
 
     /// Tell a host who we are, so it can relay client MCP calls here. Older daemons don't know the method
     async fn client_hello(&self, rpc: &RpcConn) {
-        if let Some(ext) = self.ext.get() {
-            let me = ext.identity();
+        if let Some(me) = self.client_identity() {
             let _ = rpc
                 .call("client.hello", json!({"clientId": me.client_id, "kind": me.kind, "name": me.name}))
                 .await;
@@ -721,7 +737,8 @@ impl ClientHub {
         v["type"] = json!("host.status");
         v["hostId"] = json!(id);
         *self.conn(id).status.lock().unwrap() = v.clone();
-        if let Some(ext) = self.ext.get() {
+        let exts: Vec<Arc<dyn crate::ext::Extension>> = self.exts.lock().unwrap().clone();
+        for ext in exts {
             ext.host_status(id, &v);
         }
         self.emit(v);
@@ -1393,10 +1410,19 @@ impl ClientHub {
                 let params = args["params"].clone();
                 self.rpc(&id, method, params).await?
             }
-            _ => match self.ext.get().filter(|e| e.handles(cmd)).cloned() {
-                Some(ext) => ext.call(cmd, args).await?,
-                None => return Err(AppError::method_not_found(cmd).into()),
-            },
+            _ => {
+                let target = self
+                    .exts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e.handles(cmd))
+                    .cloned();
+                match target {
+                    Some(ext) => ext.call(cmd, args).await?,
+                    None => return Err(AppError::method_not_found(cmd).into()),
+                }
+            }
         })
     }
 
@@ -3380,7 +3406,12 @@ impl ClientHub {
             tokio::spawn(async move {
                 let call_id = n.params["callId"].clone();
                 let cmd = n.params["cmd"].as_str().unwrap_or("").to_string();
-                let r = match me.ext.get().cloned().filter(|e| local && e.handles(&cmd)) {
+                let target = if local {
+                    me.exts.lock().unwrap().iter().find(|e| e.handles(&cmd)).cloned()
+                } else {
+                    None
+                };
+                let r = match target {
                     Some(ext) => ext.call(&cmd, n.params["args"].clone()).await,
                     None => Err(AppError::unsupported(
                         "client.commandUnsupported",
@@ -3413,7 +3444,15 @@ impl ClientHub {
             let id = id.to_string();
             tokio::spawn(async move {
                 let call_id = n.params["callId"].clone();
-                let r = match me.ext.get().cloned() {
+                let server = n.params["server"].as_str().unwrap_or("");
+                let target = me
+                    .exts
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|e| e.handles_mcp(server))
+                    .cloned();
+                let r = match target {
                     Some(ext) => ext.client_mcp(&id, n.params).await,
                     None => Err(AppError::unsupported(
                         "clientMcp.unavailable",
@@ -3438,7 +3477,8 @@ impl ClientHub {
             });
             return;
         }
-        if let Some(ext) = self.ext.get() {
+        let exts: Vec<Arc<dyn crate::ext::Extension>> = self.exts.lock().unwrap().clone();
+        for ext in exts {
             ext.observe(id, &n.method, &n.params);
         }
         if n.method == "resync" {

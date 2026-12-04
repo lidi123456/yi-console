@@ -1756,10 +1756,20 @@ async fn side_chat_inherits_parent_context_and_cascades_delete() {
     let dir = tempfile::tempdir().unwrap();
     let cwd = dir.path().display().to_string();
 
-    // Reject invalid side chat configurations (missing parent, non-chat tool, nested side chat)
+    // Reject invalid side chat configurations (non-existent parent, non-chat tool, nested side chat).
+    // Standalone side chats without `parent_id` (used by Notes AI Side-Chat) are allowed for AI chat tools.
     assert!(hub
         .create(CreateParams {
             tool: "claude".into(),
+            cwd: cwd.clone(),
+            parent_id: Some("missing-parent".into()),
+            side_chat: true,
+            ..Default::default()
+        })
+        .is_err());
+    assert!(hub
+        .create(CreateParams {
+            tool: "files".into(),
             cwd: cwd.clone(),
             side_chat: true,
             ..Default::default()

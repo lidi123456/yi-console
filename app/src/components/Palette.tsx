@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../i18n';
 import { getState, goBack, goForward, navigate, openCliImportModal, orderedSessions, openNewSession, setState, toggleSidebar, useStore } from '../store';
+import { openQuickCapture, openQuickSwitcher } from '../notes';
 import { renameSession } from './SessionActions';
 import { TOOL_LABEL } from '../types';
 import { basename, fuzzyScore, timeAgo } from '../util';
@@ -78,6 +79,9 @@ export function useShortcuts() {
       } else if (mod && e.shiftKey && k === 'f') {
         e.preventDefault();
         navigate({ kind: 'search' });
+      } else if (mod && e.shiftKey && !e.altKey && k === 'n') {
+        e.preventDefault();
+        openQuickCapture();
       } else if ((mod && !e.shiftKey && !e.altKey && k === 'n') || (e.altKey && !mod && !e.shiftKey && k === 'n')) {
         e.preventDefault();
         newSession();
@@ -194,6 +198,9 @@ export function Palette() {
           ]
         : []),
       { key: 'a-home', label: t('actions.overview'), icon: 'home', run: () => navigate({ kind: 'home' }) },
+      { key: 'a-notes', label: getT('notes')('notes'), icon: 'note', run: () => navigate({ kind: 'notes' }) },
+      { key: 'a-quick-note', label: getT('notes')('quickCaptureTitle'), icon: 'plus', run: () => openQuickCapture() },
+      { key: 'a-note-jump', label: getT('notes')('quickSwitcherPh'), icon: 'search', run: () => openQuickSwitcher() },
       { key: 'a-hosts', label: t('actions.hosts'), icon: 'server', run: () => navigate({ kind: 'hosts' }) },
       { key: 'a-prefs', label: t('actions.prefs'), icon: 'settings', sub: t('actions.prefsSub'), run: () => navigate({ kind: 'prefs' }) },
     ];

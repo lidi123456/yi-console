@@ -4291,6 +4291,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "yi-notes"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "regex",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "yi-client",
+ "yi-proto",
+]
+
+[[package]]
 name = "yi-proto"
 version = "0.9.1"
 dependencies = [
@@ -4327,6 +4346,7 @@ dependencies = [
  "yi-bots",
  "yi-client",
  "yi-link",
+ "yi-notes",
 ]
 
 [[package]]

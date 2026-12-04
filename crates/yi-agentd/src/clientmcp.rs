@@ -229,7 +229,7 @@ impl Clients {
             )
             .param("param", "cmd")
         })?;
-        if !["bots.", "tasks.", "connectors."].iter().any(|x| cmd.starts_with(x)) {
+        if !["bots.", "tasks.", "connectors.", "notes."].iter().any(|x| cmd.starts_with(x)) {
             bail!(
                 AppError::forbidden(
                     "clientMcp.commandNotAllowed",
@@ -457,6 +457,8 @@ impl Clients {
                     "server": server,
                     "tool": tool,
                     "arguments": arguments,
+                    "permissionMode": info.permission_mode,
+                    "readOnlyReview": info.review.is_some(),
                 });
                 match self.call(&entry.client_id, methods::EV_CLIENT_MCP_CALL, params).await {
                     Ok(v) => call_result(v),

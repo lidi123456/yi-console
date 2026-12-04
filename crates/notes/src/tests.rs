@@ -1,0 +1,616 @@
+use crate::markdown::{
+    apply_properties, count_checks, detect_secret, parse_doc, parse_inline_tags, parse_outline,
+    parse_wikilinks, rewrite_wikilinks, toggle_check_at_line, toggle_check_by_text,
+};
+use crate::vault::{resolve_in_vault, VaultIndex};
+use serde_json::{json, Map, Value};
+use std::sync::Arc;
+use tempfile::TempDir;
+use yi_client::ClientHub;
+
+#[test]
+fn lossless_frontmatter_preserves_custom_keys_and_comments() {
+    let raw = "---\n# Obsidian custom metadata\ncssclasses:\n  - wide\nstatus: todo\nauthor: alice\ntags:\n  - feat\n---\n# Title\n\nBody text.\n";
+    let mut patch = Map::new();
+    patch.insert("status".into(), json!("in_progress"));
+    patch.insert("priority".into(), json!("high"));
+    let updated = apply_properties(raw, &patch, false);
+
+    assert!(updated.contains("# Obsidian custom metadata"));
+    assert!(updated.contains("cssclasses:\n  - wide"));
+    assert!(updated.contains("author: alice"));
+    assert!(updated.contains("status: in_progress"));
+    assert!(updated.contains("priority: high"));
+    assert!(updated.ends_with("# Title\n\nBody text.\n"));
+
+    // Deleting a key via Null removes only that key
+    let mut del = Map::new();
+    del.insert("priority".into(), Value::Null);
+    let after_del = apply_properties(&updated, &del, false);
+    assert!(!after_del.contains("priority:"));
+    assert!(after_del.contains("author: alice"));
+}
+
+#[test]
+fn parses_wikilinks_outline_tags_and_checkboxes_ignoring_code_blocks() {
+    let raw = "---\ntags: [spec]\n---\n# Heading One\n\nSee [[Target Note]] and [[Sub/Doc|Alias]] and [[Other#Sec]].\nInline #bug and #\u{8bbe}\u{8ba1} but not #2563eb.\n\n```md\n# Fake Heading\n[[Fake Link]]\n- [ ] Fake checkbox\n#faketag\n```\n\n## Checklist\n- [x] Done item\n- [ ] Open item\n";
+    let doc = parse_doc(raw);
+    assert_eq!(doc.frontmatter_lines, 3);
+
+    let outline = parse_outline(&doc.body, doc.frontmatter_lines);
+    assert_eq!(outline.len(), 2);
+    assert_eq!(outline[0].text, "Heading One");
+    assert_eq!(outline[0].line, 4);
+    assert_eq!(outline[1].text, "Checklist");
+
+    let links = parse_wikilinks(&doc.body, doc.frontmatter_lines);
+    assert_eq!(links.len(), 3);
+    assert_eq!(links[0].target, "Target Note");
+    assert_eq!(links[1].alias.as_deref(), Some("Alias"));
+    assert_eq!(links[2].heading.as_deref(), Some("Sec"));
+
+    let tags = parse_inline_tags(&doc.body);
+    assert_eq!(tags, vec!["bug", "\u{8bbe}\u{8ba1}"]);
+
+    assert_eq!(count_checks(&doc.body), (1, 2));
+
+    let (toggled, line_no) = toggle_check_by_text(raw, "Open item", true).unwrap();
+    assert!(toggled.contains("- [x] Open item"));
+    let untoggled = toggle_check_at_line(&toggled, line_no, false).unwrap();
+    assert!(untoggled.contains("- [ ] Open item"));
+}
+
+#[test]
+fn rewrites_wikilinks_on_rename() {
+    let raw = "Link [[Old Name]] and [[Old Name|My Alias]] and [[Old Name#Part 1]] and `[[Old Name]]`.\n";
+    let res = rewrite_wikilinks(raw, "Old Name.md", "New Name.md").unwrap();
+    assert_eq!(
+        res,
+        "Link [[New Name]] and [[New Name|My Alias]] and [[New Name#Part 1]] and `[[Old Name]]`.\n"
+    );
+}
+
+#[test]
+fn rejects_path_escape_and_secrets() {
+    let tmp = TempDir::new().unwrap();
+    assert!(resolve_in_vault(tmp.path(), "../escape.md", false).is_err());
+    assert!(resolve_in_vault(tmp.path(), "/etc/passwd", false).is_err());
+    assert!(resolve_in_vault(tmp.path(), ".obsidian/app.json", false).is_err());
+    assert!(resolve_in_vault(tmp.path(), "ok/note.md", false).is_ok());
+
+    assert!(detect_secret("api_key = sk-ant-1234567890abcdefghij").is_some());
+    assert!(detect_secret("api_key = your_api_key_here").is_none());
+}
+
+#[tokio::test]
+async fn end_to_end_vault_sidecar_links_conflicts_and_mcp() {
+    let tmp = TempDir::new().unwrap();
+    let obs_dir = tmp.path().join("my-obsidian");
+    std::fs::create_dir_all(obs_dir.join(".obsidian")).unwrap();
+    std::fs::write(
+        obs_dir.join(".obsidian/app.json"),
+        r#"{"attachmentFolderPath": "assets"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        obs_dir.join("Existing.md"),
+        "---\ncustom_field: keep_me\n---\n# Existing\n\nLinks to [[Design Spec]].\n",
+    )
+    .unwrap();
+
+    let hub = ClientHub::new(
+        tmp.path().join("client"),
+        None,
+        false,
+        Arc::new(|_| {}),
+    );
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // Mount external Obsidian vault
+    let added = notes
+        .engine
+        .command(
+            "notes.vaults.add",
+            json!({ "name": "Obsidian", "rootPath": obs_dir.to_string_lossy() }),
+        )
+        .await
+        .unwrap();
+    let vid = added["id"].as_str().unwrap().to_string();
+    assert_eq!(added["isObsidian"], true);
+    assert_eq!(added["attachmentFolder"], "assets");
+
+    // Create a note linked by Existing.md
+    let created = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "vaultId": vid,
+                "title": "Design Spec",
+                "body": "# Design Spec\n\n- [ ] Ship live preview\n",
+                "properties": { "status": "todo", "tags": ["\u{9700}\u{6c42}"] }
+            }),
+        )
+        .await
+        .unwrap();
+    let path = created["note"]["meta"]["path"].as_str().unwrap().to_string();
+    let etag = created["note"]["meta"]["etag"].as_str().unwrap().to_string();
+
+    // Verify backlink from Existing.md -> Design Spec.md
+    let detail = notes
+        .engine
+        .command("notes.get", json!({ "vaultId": vid, "path": path }))
+        .await
+        .unwrap();
+    assert_eq!(detail["backlinks"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["backlinks"][0]["sourcePath"], "Existing.md");
+
+    // Verify sidecar session link does NOT pollute .md file
+    notes
+        .engine
+        .command(
+            "notes.links.add",
+            json!({ "vaultId": vid, "path": path, "hostId": "local", "sessionId": "s-123", "role": "implement" }),
+        )
+        .await
+        .unwrap();
+    let disk_content = std::fs::read_to_string(obs_dir.join(&path)).unwrap();
+    assert!(!disk_content.contains("s-123"));
+
+    // Verify optimistic concurrency conflict detection
+    let conflict = notes
+        .engine
+        .command(
+            "notes.save",
+            json!({ "vaultId": vid, "path": path, "body": "stale", "expectedEtag": "0:deadbeef" }),
+        )
+        .await;
+    assert!(conflict.is_err());
+
+    // Valid save updates cleanly
+    let saved = notes
+        .engine
+        .command(
+            "notes.save",
+            json!({ "vaultId": vid, "path": path, "expectedEtag": etag, "properties": { "status": "in_progress" } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["note"]["meta"]["status"], "in_progress");
+
+    // Verify CJK search
+    let search = notes
+        .engine
+        .command("notes.search", json!({ "vaultId": vid, "query": "\u{9700}\u{6c42}" }))
+        .await
+        .unwrap();
+    assert_eq!(search["hits"].as_array().unwrap().len(), 1);
+
+    // Verify yi_notes MCP: direct append + checkbox toggle + secret rejection
+    let mcp_res = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-123",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "toggle_check",
+                "args": { "vaultId": vid, "path": path, "matchText": "live preview", "checked": true }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_res["isError"], false);
+    assert!(std::fs::read_to_string(obs_dir.join(&path)).unwrap().contains("- [x] Ship live preview"));
+
+    // Secret blocked via MCP
+    let secret_res = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-123",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "append",
+                "args": { "vaultId": vid, "path": path, "text": "ghp_1234567890abcdefghijklmnop" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(secret_res["isError"], true);
+
+    // Confirm policy queues pending write instead of mutating disk immediately
+    notes
+        .engine
+        .command("notes.settings.set", json!({ "writePolicy": "confirm" }))
+        .await
+        .unwrap();
+    let pending_res = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-123",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "append",
+                "args": { "vaultId": vid, "path": path, "text": "Pending paragraph" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending_res["isError"], false);
+    assert!(!std::fs::read_to_string(obs_dir.join(&path)).unwrap().contains("Pending paragraph"));
+    let boot = notes.engine.command("notes.bootstrap", json!({})).await.unwrap();
+    let pid = boot["pending"][0]["pendingId"].as_str().unwrap().to_string();
+    notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": pid, "approve": true }))
+        .await
+        .unwrap();
+    assert!(std::fs::read_to_string(obs_dir.join(&path)).unwrap().contains("Pending paragraph"));
+
+    // Per-session policy override + surgical patch_text (confirm stacks cleanly, direct applies immediately)
+    notes
+        .engine
+        .command(
+            "notes.sessionPolicy.set",
+            json!({ "hostId": "local", "sessionId": "s-copilot", "policy": "confirm" }),
+        )
+        .await
+        .unwrap();
+    let patch_res = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-copilot",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_text",
+                "args": {
+                    "vaultId": vid,
+                    "path": path,
+                    "edits": [{ "oldText": "Pending paragraph", "newText": "Refined paragraph" }],
+                    "summary": "Refine paragraph via copilot"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(patch_res["isError"], false);
+    assert!(std::fs::read_to_string(obs_dir.join(&path)).unwrap().contains("Pending paragraph"));
+    let pend = notes.engine.command("notes.pending.list", json!({ "vaultId": vid, "path": path })).await.unwrap();
+    let pid2 = pend["pending"][0]["pendingId"].as_str().unwrap().to_string();
+    notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": pid2, "approve": true }))
+        .await
+        .unwrap();
+    assert!(std::fs::read_to_string(obs_dir.join(&path)).unwrap().contains("Refined paragraph"));
+
+    // External index fingerprint helper works cleanly
+    let fp = VaultIndex::disk_fingerprint(&serde_json::from_value(added).unwrap());
+    assert!(fp.contains_key("Existing.md"));
+}
+
+#[tokio::test]
+async fn excalidraw_png_upload_and_inplace_overwrite() {
+    use base64::Engine as _;
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(
+        tmp.path().join("client"),
+        None,
+        false,
+        Arc::new(|_| {}),
+    );
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // Minimal valid PNG header + distinct payload bytes for v1 and v2
+    let mut png_v1 = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x01];
+    png_v1.extend_from_slice(b"v1-excalidraw-scene");
+    let mut png_v2 = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x02];
+    png_v2.extend_from_slice(b"v2-excalidraw-updated");
+
+    let b64_v1 = base64::engine::general_purpose::STANDARD.encode(&png_v1);
+    let b64_v2 = base64::engine::general_purpose::STANDARD.encode(&png_v2);
+
+    // 1. Create a new .excalidraw.png asset
+    let up1 = notes
+        .engine
+        .command(
+            "notes.uploadAsset",
+            json!({
+                "vaultId": "default",
+                "filename": "architecture.excalidraw.png",
+                "dataBase64": b64_v1,
+            }),
+        )
+        .await
+        .unwrap();
+    let rel = up1["relPath"].as_str().unwrap().to_string();
+    assert!(rel.starts_with("attachments/architecture-"), "unexpected relPath: {rel}");
+    assert!(rel.ends_with(".excalidraw.png"), "must preserve .excalidraw.png suffix: {rel}");
+    assert_eq!(up1["mimeType"], "image/png");
+    assert_eq!(up1["overwritten"], false);
+    assert_eq!(up1["markdown"], format!("![Whiteboard]({rel})"));
+
+    // 2. Read back v1 bytes via notes.asset
+    let read1 = notes
+        .engine
+        .command("notes.asset", json!({ "vaultId": "default", "relPath": rel }))
+        .await
+        .unwrap();
+    assert_eq!(read1["mimeType"], "image/png");
+    assert_eq!(read1["dataBase64"], b64_v1);
+
+    // 3. Overwrite the same .excalidraw.png file in place
+    let up2 = notes
+        .engine
+        .command(
+            "notes.uploadAsset",
+            json!({
+                "vaultId": "default",
+                "overwritePath": rel,
+                "dataBase64": b64_v2,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up2["relPath"], rel);
+    assert_eq!(up2["overwritten"], true);
+
+    let read2 = notes
+        .engine
+        .command("notes.asset", json!({ "vaultId": "default", "relPath": rel }))
+        .await
+        .unwrap();
+    assert_eq!(read2["dataBase64"], b64_v2);
+
+    // 4. Reject path traversal on overwritePath
+    let escape = notes
+        .engine
+        .command(
+            "notes.uploadAsset",
+            json!({
+                "vaultId": "default",
+                "overwritePath": "../escape.excalidraw.png",
+                "dataBase64": b64_v2,
+            }),
+        )
+        .await;
+    assert!(escape.is_err());
+
+    // 5. Reject overwriting a non-image `.md` file with PNG bytes
+    let md_overwrite = notes
+        .engine
+        .command(
+            "notes.uploadAsset",
+            json!({
+                "vaultId": "default",
+                "overwritePath": "Welcome.md",
+                "dataBase64": b64_v2,
+            }),
+        )
+        .await;
+    assert!(md_overwrite.is_err());
+
+    // 6. Subfolder note referencing `../attachments/...` reads and overwrites cleanly
+    let rel_from_sub = format!("../{rel}");
+    let read_sub = notes
+        .engine
+        .command(
+            "notes.asset",
+            json!({ "vaultId": "default", "notePath": "Folder/SubNote.md", "relPath": rel_from_sub }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read_sub["dataBase64"], b64_v2);
+
+    let mut png_v3 = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x03];
+    png_v3.extend_from_slice(b"v3-from-subfolder");
+    let b64_v3 = base64::engine::general_purpose::STANDARD.encode(&png_v3);
+    let up3 = notes
+        .engine
+        .command(
+            "notes.uploadAsset",
+            json!({
+                "vaultId": "default",
+                "notePath": "Folder/SubNote.md",
+                "overwritePath": rel_from_sub,
+                "dataBase64": b64_v3,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up3["relPath"], rel);
+    assert_eq!(up3["overwritten"], true);
+    let read3 = notes
+        .engine
+        .command("notes.asset", json!({ "vaultId": "default", "relPath": rel }))
+        .await
+        .unwrap();
+    assert_eq!(read3["dataBase64"], b64_v3);
+}
+
+#[test]
+fn yaml_escapes_block_scalars_keys_and_wikilink_edge_cases() {
+    // 1. Literal `\n` (encoded as `\\n`) roundtrips cleanly without turning into a newline
+    let mut patch = Map::new();
+    patch.insert("pattern".into(), json!(r"foo\nbar"));
+    patch.insert("num_str".into(), json!("123"));
+    patch.insert("bool_str".into(), json!("True"));
+    let patched = apply_properties("# Body\n", &patch, false);
+    let doc = parse_doc(&patched);
+    assert_eq!(doc.properties["pattern"], json!(r"foo\nbar"));
+    assert_eq!(doc.properties["num_str"], json!("123"));
+    assert_eq!(doc.properties["bool_str"], json!("True"));
+
+    // 2. Invalid YAML keys are rejected
+    assert!(!crate::markdown::is_valid_yaml_key("bad\nkey"));
+    assert!(!crate::markdown::is_valid_yaml_key("---"));
+    assert!(!crate::markdown::is_valid_yaml_key("a:b"));
+    assert!(crate::markdown::is_valid_yaml_key("custom_key-1"));
+
+    // 3. Block scalar deletion removes indented body lines, and list updates preserve trailing comments
+    let src = "---\ndesc: |\n  line one\n  line two\ntags:\n  - alpha\n# comment before next key\nauthor: alice\n---\n# Title\n";
+    let mut upd = Map::new();
+    upd.insert("desc".into(), Value::Null);
+    upd.insert("tags".into(), json!(["alpha", "beta"]));
+    let out = apply_properties(src, &upd, false);
+    assert!(!out.contains("line one"), "orphaned block scalar line left behind:\n{out}");
+    assert!(out.contains("# comment before next key"), "trailing comment lost:\n{out}");
+    assert!(out.contains("author: alice"), "subsequent key lost:\n{out}");
+
+    // 4. Moving across folders with same basename does NOT rewrite `[[Spec]]`; multi-backticks & frontmatter untouched
+    let same_base = "---\nref: \"[[Spec]]\"\n---\nSee [[Spec]] and ``[[A/Spec]]``.\n";
+    assert!(rewrite_wikilinks(same_base, "A/Spec.md", "B/Spec.md").is_none());
+    let renamed = rewrite_wikilinks(same_base, "A/Spec.md", "A/SpecV2.md").unwrap();
+    assert!(renamed.contains("ref: \"[[Spec]]\""), "frontmatter should stay untouched:\n{renamed}");
+    assert!(renamed.contains("See [[SpecV2]]"), "body wikilink should update:\n{renamed}");
+    assert!(renamed.contains("``[[A/Spec]]``"), "multi-backtick inline code should stay untouched:\n{renamed}");
+}
+
+#[tokio::test]
+async fn security_mcp_confirm_stacking_etag_undo_and_todos_consistency() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+    let def_vault = notes.engine.resolve_vault(None).unwrap();
+    let root = std::path::Path::new(&def_vault.root_path);
+
+    // 1. Non-.md files (e.g. .env) cannot be read, saved, or deleted through notes API
+    std::fs::write(root.join(".env"), "SECRET=abc").unwrap();
+    assert!(notes.engine.command("notes.get", json!({ "path": ".env" })).await.is_err());
+    assert!(notes.engine.command("notes.save", json!({ "path": ".env", "raw": "x" })).await.is_err());
+    assert!(notes.engine.command("notes.delete", json!({ "path": ".env" })).await.is_err());
+
+    // 2. Create active & done notes; verify `todosOnly` matches `counts.todos`
+    let n1 = notes
+        .engine
+        .command("notes.create", json!({ "title": "Task Active", "body": "# Task Active\n\n- [ ] step 1\n", "properties": { "status": "todo" } }))
+        .await
+        .unwrap();
+    let _n2 = notes
+        .engine
+        .command("notes.create", json!({ "title": "Task Done", "body": "# Task Done\n", "properties": { "status": "done" } }))
+        .await
+        .unwrap();
+    let listed = notes.engine.command("notes.list", json!({ "todosOnly": true })).await.unwrap();
+    assert_eq!(listed["counts"]["todos"], 1);
+    assert_eq!(listed["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["notes"][0]["title"], "Task Active");
+
+    let path = n1["note"]["meta"]["path"].as_str().unwrap().to_string();
+
+    // 3. Link & unlink by id works cleanly, and empty title snapshot does not clobber existing title
+    let link = notes
+        .engine
+        .command("notes.links.add", json!({ "path": path, "hostId": "local", "sessionId": "s-1", "title": "Initial Title", "tool": "claude" }))
+        .await
+        .unwrap();
+    notes.engine.observe("local", "session.updated", &json!({ "session": { "id": "s-1", "title": "", "tool": "claude" } }));
+    let links_after = notes.engine.command("notes.links.list", json!({ "path": path })).await.unwrap();
+    assert_eq!(links_after["links"][0]["titleSnapshot"], "Initial Title");
+    let unlinked = notes.engine.command("notes.links.remove", json!({ "id": link["id"] })).await.unwrap();
+    assert_eq!(unlinked["removed"], true);
+
+    // 4. Confirm mode: daily queues pending, property secrets blocked, patch+append+toggle_check stack,
+    //    Etag conflict preserves pending write, and AI cannot delete `.trash/`
+    notes.engine.command("notes.settings.set", json!({ "writePolicy": "confirm" })).await.unwrap();
+    let daily_mcp = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({ "sessionId": "s-2", "tool": "notes_call", "arguments": { "action": "daily", "args": { "date": "2026-12-04" } } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(daily_mcp["isError"], false);
+    assert!(daily_mcp["content"][0]["text"].as_str().unwrap().contains("pending_confirmation"));
+    assert!(!root.join("Daily/2026-12-04.md").exists());
+
+    let prop_secret = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-2",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create",
+                "args": { "title": "Leaky", "body": "clean", "properties": { "token": "ghp_1234567890abcdefghijklmno" } }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(prop_secret["isError"], true);
+
+    // Stack patch_text -> append -> toggle_check -> update(properties-only) in confirm mode
+    let r1 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({ "sessionId": "s-2", "tool": "notes_call", "arguments": { "action": "patch_text", "args": { "path": path, "oldText": "step 1", "newText": "step 1 refined" } } }),
+    ).await.unwrap();
+    assert_eq!(r1["isError"], false);
+    let r2 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({ "sessionId": "s-2", "tool": "notes_call", "arguments": { "action": "append", "args": { "path": path, "text": "Appended note" } } }),
+    ).await.unwrap();
+    assert_eq!(r2["isError"], false);
+    let r3 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({ "sessionId": "s-2", "tool": "notes_call", "arguments": { "action": "toggle_check", "args": { "path": path, "matchText": "step 1 refined", "checked": true } } }),
+    ).await.unwrap();
+    assert_eq!(r3["isError"], false);
+    let r4 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({ "sessionId": "s-2", "tool": "notes_call", "arguments": { "action": "update", "args": { "path": path, "properties": { "priority": "high" } } } }),
+    ).await.unwrap();
+    assert_eq!(r4["isError"], false);
+
+    let pends = notes.engine.command("notes.pending.list", json!({ "path": path })).await.unwrap();
+    let pw = &pends["pending"][0];
+    let pid = pw["pendingId"].as_str().unwrap().to_string();
+    let staged = pw["proposedRaw"].as_str().unwrap();
+    assert!(staged.contains("priority: high"), "stacked update(properties) missing:\n{staged}");
+    assert!(staged.contains("- [x] step 1 refined"), "stacked patch+toggle missing after update(properties):\n{staged}");
+    assert!(staged.contains("Appended note"), "stacked append missing after update(properties):\n{staged}");
+
+    // External edit creates Etag conflict on resolvePending without deleting the pending proposal
+    let cur_disk = std::fs::read_to_string(root.join(&path)).unwrap();
+    std::fs::write(root.join(&path), format!("{cur_disk}\nExternal edit\n")).unwrap();
+    let conflict_res = notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": pid, "approve": true }))
+        .await;
+    assert!(conflict_res.is_err());
+    // Pending proposal MUST still exist after failed resolve
+    let still_there = notes.engine.command("notes.pending.list", json!({ "path": path })).await.unwrap();
+    assert_eq!(still_there["pending"].as_array().unwrap().len(), 1);
+    // Resolving with explicit editedRaw + force succeeds and clears pending
+    notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": pid, "approve": true, "editedRaw": staged, "force": true }))
+        .await
+        .unwrap();
+    assert_eq!(notes.engine.command("notes.pending.list", json!({ "path": path })).await.unwrap()["pending"].as_array().unwrap().len(), 0);
+
+    // 5. Soft-delete then undo cleans up the `.trash/` copy; AI delete of `.trash/` is blocked
+    let del = notes.engine.command("notes.delete", json!({ "path": path })).await.unwrap();
+    let uid = del["undoId"].as_str().unwrap().to_string();
+    assert!(root.join(".trash").join(&path).exists());
+    let ai_trash_del = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({ "sessionId": "s-2", "tool": "notes_call", "arguments": { "action": "delete", "args": { "path": format!(".trash/{path}") } } }),
+    ).await.unwrap();
+    assert_eq!(ai_trash_del["isError"], true);
+    notes.engine.command("notes.undo", json!({ "undoId": uid })).await.unwrap();
+    assert!(root.join(&path).exists());
+    assert!(!root.join(".trash").join(&path).exists(), "trash backup should be cleaned on undo");
+}

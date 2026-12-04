@@ -11,8 +11,13 @@ import { openMenu, type MenuItem } from './Overlay';
 import { openFileInPanel } from './SessionActions';
 
 const t = getT('composer');
+const tn = getT('notes');
 
 function openRef(r: ContextRef, hostId?: string, sessionId?: string, cwd?: string) {
+  if (r.kind === 'note') {
+    navigate({ kind: 'notes', vaultId: r.vaultId, path: r.path });
+    return;
+  }
   if (!hostId || !sessionId || r.untitled || r.kind === 'terminal') return;
   if (r.kind === 'side') {
     if (r.sideSessionId) openFileInPanel(hostId, sessionId, `side:${r.sideSessionId}`);
@@ -91,11 +96,11 @@ export function ContextRefBar({
     e.stopPropagation();
     const lines = formatLineRange(r.fromLine, r.toLine);
     const items: (MenuItem | '-')[] = [
-      ...(canOpen && !r.untitled && r.kind !== 'terminal' && ((r.kind !== 'side' && r.kind !== 'session') || !!r.sideSessionId)
+      ...(r.kind === 'note' || (canOpen && !r.untitled && r.kind !== 'terminal' && ((r.kind !== 'side' && r.kind !== 'session') || !!r.sideSessionId))
         ? [
             {
-              label: r.kind === 'side' ? t('openSideChat') : r.kind === 'session' ? t('openReferencedSession') : t('openInFilePanel'),
-              icon: r.kind === 'side' ? 'sideChat' : r.kind === 'session' ? 'chat' : 'file',
+              label: r.kind === 'note' ? tn('openFullNote') : r.kind === 'side' ? t('openSideChat') : r.kind === 'session' ? t('openReferencedSession') : t('openInFilePanel'),
+              icon: r.kind === 'note' ? 'note' : r.kind === 'side' ? 'sideChat' : r.kind === 'session' ? 'chat' : 'file',
               run: () => openRef(r, hostId, sessionId, cwd),
             },
           ]
@@ -152,10 +157,13 @@ export function ContextRefBar({
           const isReview = r.kind === 'review';
           const isSide = r.kind === 'side';
           const isSession = r.kind === 'session';
-          const name = isTerm || isSide || isSession ? r.path : basename(r.path);
-          const clickable = canOpen && !r.untitled && !isTerm && ((!isSide && !isSession) || !!r.sideSessionId);
+          const isNote = r.kind === 'note';
+          const name = isNote ? (r.label || basename(r.path)) : isTerm || isSide || isSession ? r.path : basename(r.path);
+          const clickable = isNote || (canOpen && !r.untitled && !isTerm && ((!isSide && !isSession) || !!r.sideSessionId));
           const lineCount = Math.max(1, r.toLine - r.fromLine + 1);
-          const fullLoc = isSide
+          const fullLoc = isNote
+            ? `${tn('notes')} · ${r.path}`
+            : isSide
             ? `${t('sideChatRefBadge')} · ${r.path}`
             : isSession
               ? t('sessionRefLoc', { tool: r.comment ?? '', title: r.path })
@@ -178,7 +186,9 @@ export function ContextRefBar({
               }}
               onContextMenu={(e) => menu(e, r)}
             >
-              {isSide ? (
+              {isNote ? (
+                <Icon name="note" size={13} />
+              ) : isSide ? (
                 <Icon name="sideChat" size={13} />
               ) : isSession ? (
                 <Icon name="chat" size={13} />
@@ -192,7 +202,9 @@ export function ContextRefBar({
                 <FileIcon name={name} size={13} />
               )}
               <span className="cref-name truncate">{name}</span>
-              {isSide ? (
+              {isNote ? (
+                <span className="cref-lines">{tn('notes')}</span>
+              ) : isSide ? (
                 r.comment ? <span className="cref-comment truncate">{r.comment}</span> : <span className="cref-lines">{t('sideChatRefBadge')}</span>
               ) : isSession ? (
                 <span className="cref-lines">{r.comment || t('sessionRefBadge')}</span>

@@ -1,0 +1,959 @@
+// Notes AI Side-Chat Pane (Desktop right panel + Mobile bottom sheet).
+// Runs a real standalone Yi Console AI session (`sideChat: true`, hidden from main sidebar)
+// with `yi_notes` Client MCP mounted, codebase-aware host/cwd selection, selection context pills,
+// and live toggle between Confirm-Diff review mode (default) and Direct-Write + 1-click Undo mode.
+
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useBack } from '../../back';
+import { mapHost, unmapHost } from '../../bots';
+import { getT, useLang } from '../../i18n';
+import {
+  dismissNoteActivity,
+  getNotesClientMcpSpec,
+  notesCall,
+  useNotesState,
+  type NoteDetail,
+  type PendingWrite,
+} from '../../notes';
+import { permModes } from '../../perm';
+import { defaultSidePerm, deriveSideTitle, sideChatTools } from '../../sideChat';
+import {
+  errorToast,
+  loadOlder,
+  loadSession,
+  onAccountsUpdated,
+  openNewSession,
+  registerVisibleChildSession,
+  skey,
+  toast,
+  useSessionData,
+  useStore,
+} from '../../store';
+import { rpc } from '../../transport';
+import {
+  isHostSession,
+  supportsAccountsTool,
+  TOOL_LABEL,
+  type ModelConfigOption,
+  type ModelOption,
+  type QuestionAnswer,
+  type SessionInfo,
+  type ToolAccountsSummary,
+  type ToolKind,
+} from '../../types';
+import { lsGet, lsSet } from '../../util';
+import { openAccountManager } from '../AccountManagerModal';
+import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from '../ChatView';
+import { Composer, startReeditToComposer } from '../Composer';
+import { Icon, ToolBadge } from '../Icon';
+import { LimitDock } from '../LimitDock';
+import { ModelMenu } from '../ModelPicker';
+import { pickConfig, prefModel, PREFS_KEY, type ToolPrefs } from '../NewSession';
+import { askText, openMenu } from '../Overlay';
+import { nextPerm, PermPicker } from '../PermPicker';
+import { StatusLine } from '../StatusLine';
+import { computeNoteDiff } from './noteDiff';
+import type { NoteSelectionContext } from './NoteEditor';
+
+const t = getT('notes');
+const txNs = getT('newSession');
+const txSv = getT('sessionView');
+
+export type NoteCopilotPolicy = 'confirm' | 'direct';
+
+export interface NoteAiSidePaneProps {
+  detail: NoteDetail;
+  src: string;
+  mobile?: boolean;
+  selection: NoteSelectionContext | null;
+  onClearSelection: () => void;
+  pendingWrite: PendingWrite | null;
+  pendingProposedRaw: string | null;
+  onAcceptPending: () => void;
+  onRejectPending: () => void;
+  onUndoActivity: (undoId: string, actId: string) => void;
+  onClose: () => void;
+}
+
+function buildCopilotSystemPrompt(detail: NoteDetail, policy: NoteCopilotPolicy): string {
+  const modeHint =
+    policy === 'confirm'
+      ? 'Write policy is CONFIRM: every edit you make with yi_notes is staged as a live Diff preview for the user to review and accept/reject.'
+      : 'Write policy is DIRECT: edits apply immediately to the note with a 1-click Undo snapshot.';
+  return [
+    'You are an inline AI writing and editing assistant inside Yi Console Notes.',
+    `Active note: vaultId="${detail.meta.vaultId}", path="${detail.meta.path}", title="${detail.meta.title}".`,
+    modeHint,
+    'Rules:',
+    '- Always use `yi_notes` (`notes_call`) to inspect or modify notes. Prefer `patch_text` with surgical `{ oldText, newText }` edits rather than rewriting the whole file.',
+    '- Call `notes_call(action="get", args={ vaultId, path })` first if you need exact current text or line numbers before patching.',
+    '- You also have read access to the selected project workspace if the user asks to verify documentation against real code.',
+    '- Keep replies concise and summarize exactly what you changed in the note.',
+  ].join('\n');
+}
+
+export function NoteAiSidePane({
+  detail,
+  src,
+  mobile = false,
+  selection,
+  onClearSelection,
+  pendingWrite,
+  pendingProposedRaw,
+  onAcceptPending,
+  onRejectPending,
+  onUndoActivity,
+  onClose,
+}: NoteAiSidePaneProps) {
+  const [, lang] = useLang();
+  useBack(mobile, onClose);
+
+  const hosts = useStore((s) => s.hosts);
+  const sessionsByHost = useStore((s) => s.sessions);
+  const activities = useNotesState((s) => s.activities);
+
+  const [policy, setPolicy] = useState<NoteCopilotPolicy>(() =>
+    (lsGet<string>('notes-copilot-policy', 'confirm') === 'direct' ? 'direct' : 'confirm'),
+  );
+  const [sheetExpanded, setSheetExpanded] = useState(false);
+  const [draftPrompt, setDraftPrompt] = useState('');
+  const [creating, setCreating] = useState(false);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  const connectedHosts = useMemo(
+    () => hosts.filter((h) => h.status.status === 'connected'),
+    [hosts],
+  );
+
+  // Guess best host + cwd from note's `project` property or most recent connected host
+  const defaultTarget = useMemo(() => {
+    const proj = detail.meta.project?.toLowerCase();
+    if (proj) {
+      for (const h of connectedHosts) {
+        const list = sessionsByHost[h.config.id] ?? [];
+        const hit = list.find(
+          (s) =>
+            isHostSession(s) &&
+            (s.cwd.toLowerCase() === proj || s.cwd.replace(/\\/g, '/').split('/').pop()?.toLowerCase() === proj),
+        );
+        if (hit) return { hostId: h.config.id, cwd: hit.cwd };
+      }
+    }
+    const first = connectedHosts[0];
+    if (!first) return { hostId: '', cwd: '~' };
+    const recent = (sessionsByHost[first.config.id] ?? []).find((s) => isHostSession(s) && s.cwd);
+    return { hostId: first.config.id, cwd: recent?.cwd || first.status.hello?.home || '~' };
+  }, [connectedHosts, sessionsByHost, detail.meta.project]);
+
+  const [pickedHostId, setPickedHostId] = useState<string>('');
+  const [pickedTool, setPickedTool] = useState<ToolKind | ''>('');
+  const [pickedCwd, setPickedCwd] = useState<string>('');
+  const [activeRef, setActiveRef] = useState<{ hostId: string; sessionId: string } | null>(null);
+
+  const hostId = pickedHostId && connectedHosts.some((h) => h.config.id === pickedHostId)
+    ? pickedHostId
+    : defaultTarget.hostId;
+  const availableTools = useMemo(() => (hostId ? sideChatTools(hostId) : []), [hostId, hosts]);
+  const tool: ToolKind | '' = pickedTool && availableTools.includes(pickedTool)
+    ? pickedTool
+    : (availableTools.includes(lsGet<ToolKind>('last-tool', 'claude')) ? lsGet<ToolKind>('last-tool', 'claude') : availableTools[0] ?? '');
+  const cwd = pickedCwd || defaultTarget.cwd;
+
+  // Pre-session & live session AI tool configuration: approval mode, model/effort, Cursor config, and account
+  const [accountSummary, setAccountSummary] = useState<ToolAccountsSummary | null>(null);
+  const [accountId, setAccountId] = useState<string>('');
+  const [perm, setPerm] = useState<string>(() => (tool ? defaultSidePerm(tool) : 'default'));
+  const [permOpen, setPermOpen] = useState(false);
+  const [model, setModel] = useState<string>('');
+  const [effort, setEffort] = useState<string>('');
+  const [models, setModels] = useState<ModelOption[] | null>(null);
+  const [cfgOptions, setCfgOptions] = useState<ModelConfigOption[] | null>(null);
+  const [config, setConfig] = useState<Record<string, string>>({});
+
+  // Sync per-tool remembered model/effort/config and default side-chat permission mode when tool changes
+  useEffect(() => {
+    if (!tool) return;
+    const p = lsGet<Record<string, ToolPrefs>>(PREFS_KEY, {})[tool] ?? {};
+    setPerm(defaultSidePerm(tool));
+    setModel(prefModel(p));
+    setEffort(p.effort ?? '');
+    setConfig(p.config ?? {});
+  }, [tool]);
+
+  const noteKeyRef = useRef(`${detail.meta.vaultId}::${detail.meta.path}`);
+  noteKeyRef.current = `${detail.meta.vaultId}::${detail.meta.path}`;
+  const manualNewThreadRef = useRef(false);
+
+  // Reset per-note state when switching notes
+  useEffect(() => {
+    manualNewThreadRef.current = false;
+    setActiveRef(null);
+    setPickedCwd('');
+  }, [detail.meta.vaultId, detail.meta.path]);
+
+  // Auto-bind to an existing live `copilot` side-chat linked to this note (also catches late-arriving `sessionsByHost`)
+  useEffect(() => {
+    if (activeRef || manualNewThreadRef.current) return;
+    const knownHost = (id: string) => hosts.some((h) => h.config.id === id);
+    const links = detail.meta.sessions.filter((l) => l.role === 'copilot');
+    for (const l of links) {
+      const localHost = src ? mapHost(src, l.hostId, knownHost) ?? l.hostId : l.hostId;
+      const exists = (sessionsByHost[localHost] ?? []).some((s) => s.id === l.sessionId);
+      if (exists) {
+        setActiveRef({ hostId: localHost, sessionId: l.sessionId });
+        return;
+      }
+    }
+  }, [detail.meta.vaultId, detail.meta.path, detail.meta.sessions, sessionsByHost, hosts, src, activeRef]);
+
+  // Keep per-session policy synced to backend whenever copilot session or toggle changes
+  useEffect(() => {
+    if (!activeRef) return;
+    const desktopHost = src ? unmapHost(src, activeRef.hostId) ?? activeRef.hostId : activeRef.hostId;
+    void notesCall(
+      'notes.sessionPolicy.set',
+      { hostId: desktopHost, sessionId: activeRef.sessionId, policy },
+      src,
+    ).catch(() => {});
+  }, [activeRef, policy, src]);
+
+  const activeInfo: SessionInfo | undefined = activeRef
+    ? (sessionsByHost[activeRef.hostId] ?? []).find((s) => s.id === activeRef.sessionId)
+    : undefined;
+
+  const activeKey = activeRef ? skey(activeRef.hostId, activeRef.sessionId) : '__none__';
+  const data = useSessionData(activeKey, !!activeInfo);
+  const connected = activeRef
+    ? hosts.some((h) => h.config.id === activeRef.hostId && h.status.status === 'connected')
+    : connectedHosts.length > 0;
+
+  const effectiveHostId = activeRef ? activeRef.hostId : hostId;
+  const effectiveTool: ToolKind | '' = activeInfo ? activeInfo.tool : tool;
+  const canPickAccount = !!effectiveHostId && !!effectiveTool && supportsAccountsTool(effectiveTool);
+
+  // Load tool accounts (matches NewSession & SessionView) and stay synced on account manager changes
+  useEffect(() => {
+    setAccountSummary(null);
+    setAccountId('');
+    if (!effectiveHostId || !connected || !effectiveTool || !supportsAccountsTool(effectiveTool)) return;
+    let alive = true;
+    const loadAccs = () => {
+      rpc<{ tools: ToolAccountsSummary[] }>(effectiveHostId, 'tools.accounts.list', {
+        tool: effectiveTool,
+        checkNative: false,
+      })
+        .then((r) => {
+          if (!alive) return;
+          const sum = r.tools?.[0] ?? null;
+          setAccountSummary(sum);
+          setAccountId((cur) => {
+            if (cur && sum?.accounts.some((a) => a.id === cur)) return cur;
+            return sum?.activeAccountId ?? '';
+          });
+        })
+        .catch(() => alive && setAccountSummary(null));
+    };
+    loadAccs();
+    const off = onAccountsUpdated((h, updatedTool) => {
+      if (h === effectiveHostId && (!updatedTool || updatedTool === effectiveTool)) loadAccs();
+    });
+    return () => {
+      alive = false;
+      off();
+    };
+  }, [effectiveHostId, effectiveTool, connected]);
+
+  // Pre-session available models for the chosen tool & account
+  const modelAccount = accountId || undefined;
+  useEffect(() => {
+    setModels(null);
+    if (activeInfo || !hostId || !tool || !connected) return;
+    let alive = true;
+    rpc<ModelOption[]>(hostId, 'tools.models', { tool, accountId: modelAccount })
+      .then((m) => alive && setModels(m))
+      .catch(() => alive && setModels([]));
+    return () => {
+      alive = false;
+    };
+  }, [activeInfo, hostId, tool, connected, modelAccount]);
+
+  // Pre-session Cursor model parameters (matches NewSession)
+  const cwdRef = useRef(cwd);
+  cwdRef.current = cwd;
+  const cursorModel = !activeInfo && tool === 'cursor' && connected ? model : '';
+  useEffect(() => {
+    setCfgOptions(null);
+    if (!hostId || !cursorModel) return;
+    let alive = true;
+    rpc<ModelConfigOption[]>(hostId, 'tools.modelConfig', {
+      model: cursorModel,
+      cwd: cwdRef.current.trim(),
+      accountId: accountId || undefined,
+    })
+      .then((o) => alive && setCfgOptions(o))
+      .catch(() => alive && setCfgOptions([]));
+    return () => {
+      alive = false;
+    };
+  }, [hostId, cursorModel, accountId]);
+
+  const shownConfig = useMemo(() => {
+    if (!cursorModel || !cfgOptions) return undefined;
+    const chosen = pickConfig(cfgOptions, config);
+    return cfgOptions.map((o) => (chosen[o.id] ? { ...o, currentValue: chosen[o.id] } : o));
+  }, [cursorModel, cfgOptions, config]);
+
+  const modelList = useMemo(() => {
+    if (!models) return null;
+    if (models.some((m) => m.id === 'default')) return models;
+    return [{ id: '', name: txNs('toolDefault'), efforts: models[0]?.efforts, defaultEffort: models[0]?.defaultEffort }, ...models];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [models, lang]);
+  const curModel = modelList?.find((x) => x.id === model) ?? (!model ? modelList?.[0] : undefined);
+  const effortList = curModel?.efforts ?? [];
+  const sendEffort = effort && (models === null || effortList.includes(effort)) ? effort : '';
+
+  useEffect(() => {
+    if (activeRef && connected && activeInfo) {
+      loadSession(activeRef.hostId, activeRef.sessionId).catch(errorToast);
+    }
+  }, [activeRef, connected, activeInfo, data.loaded, data.subscribed]);
+
+  useEffect(() => {
+    if (activeRef && activeInfo) {
+      return registerVisibleChildSession(activeRef.hostId, activeRef.sessionId);
+    }
+  }, [activeRef, activeInfo]);
+
+  const pendingPerms = useMemo(() => {
+    const open = new Map<string, any>();
+    for (const e of data.events) {
+      if (e.kind === 'permission_request') open.set(e.requestId, e);
+      if (e.kind === 'permission_resolved') open.delete(e.requestId);
+    }
+    return [...open.values()];
+  }, [data.events, data.events.length]);
+
+  const rawAsk = useMemo(() => openAsyncAsk(data.events), [data.events, data.events.length]);
+  const skipKey = activeRef ? `asyncAskSkipped:${activeRef.hostId}:${activeRef.sessionId}` : '';
+  const [skippedAsks, setSkippedAsks] = useState<string[]>(() => (skipKey ? lsGet<string[]>(skipKey, []) : []));
+  useEffect(() => {
+    setSkippedAsks(skipKey ? lsGet<string[]>(skipKey, []) : []);
+  }, [skipKey]);
+  const skipAsk = (id: string) => {
+    if (!skipKey) return;
+    const next = [...skippedAsks.filter((x) => x !== id), id].slice(-50);
+    setSkippedAsks(next);
+    lsSet(skipKey, next);
+  };
+  const openAsk = rawAsk && !skippedAsks.includes(rawAsk.id) ? rawAsk : null;
+
+  const diffSummary = useMemo(() => {
+    const proposed = pendingProposedRaw ?? pendingWrite?.proposedRaw;
+    if (!pendingWrite || !proposed) return null;
+    return computeNoteDiff(detail.raw, proposed);
+  }, [detail.raw, pendingWrite, pendingProposedRaw]);
+
+  const recentUndoActivity = useMemo(() => {
+    return activities.find(
+      (a) =>
+        !a.dismissed &&
+        a.undoId &&
+        a.vaultId === detail.meta.vaultId &&
+        a.path === detail.meta.path &&
+        (!activeRef || a.sessionId === activeRef.sessionId),
+    ) ?? null;
+  }, [activities, detail.meta.vaultId, detail.meta.path, activeRef]);
+
+  const formatPromptWithSelection = (rawText: string): string => {
+    const clean = rawText.trim();
+    if (!selection) {
+      return `[Note: ${detail.meta.path}]\n${clean}`;
+    }
+    return [
+      `[Note: ${detail.meta.path}, Lines ${selection.fromLine}-${selection.toLine}]`,
+      'Selected excerpt:',
+      '```markdown',
+      selection.text,
+      '```',
+      '',
+      clean,
+    ].join('\n');
+  };
+
+  const startAndSend = async (promptText: string) => {
+    const clean = promptText.trim();
+    if (!clean || creating) return;
+    if (!hostId || !tool) {
+      toast(t('aiSideNoHost'), 'error');
+      return;
+    }
+    const originKey = `${detail.meta.vaultId}::${detail.meta.path}`;
+    const originVaultId = detail.meta.vaultId;
+    const originPath = detail.meta.path;
+    const originTitle = detail.meta.title;
+    const targetHost = hostId;
+    const targetSrc = src;
+    setCreating(true);
+    try {
+      const mcpSpec = getNotesClientMcpSpec();
+      const fullPrompt = formatPromptWithSelection(clean);
+      const created = await rpc<SessionInfo>(targetHost, 'session.create', {
+        tool,
+        mode: 'structured',
+        cwd,
+        sideChat: true,
+        accountId: accountId || undefined,
+        permissionMode: permModes(tool, 'structured').some((m) => m[0] === perm) ? perm : defaultSidePerm(tool),
+        model: model || undefined,
+        effort: sendEffort || undefined,
+        modelConfig: cursorModel ? pickConfig(cfgOptions, config) : undefined,
+        clientMcp: mcpSpec ? [mcpSpec] : undefined,
+        appendSystemPrompt: buildCopilotSystemPrompt(detail, policy),
+        title: deriveSideTitle(`Notes · ${originTitle}`),
+      });
+      const desktopHost = targetSrc ? unmapHost(targetSrc, targetHost) ?? targetHost : targetHost;
+      await notesCall(
+        'notes.sessionPolicy.set',
+        { hostId: desktopHost, sessionId: created.id, policy },
+        targetSrc,
+      ).catch(() => {});
+      await notesCall(
+        'notes.links.add',
+        {
+          vaultId: originVaultId,
+          path: originPath,
+          hostId: desktopHost,
+          sessionId: created.id,
+          role: 'copilot',
+          title: created.title || originTitle,
+          tool: created.tool,
+        },
+        targetSrc,
+      ).catch(() => {});
+
+      if (noteKeyRef.current === originKey) {
+        manualNewThreadRef.current = false;
+        setActiveRef({ hostId: targetHost, sessionId: created.id });
+        setDraftPrompt('');
+        onClearSelection();
+      }
+      await rpc(targetHost, 'session.send', { sessionId: created.id, text: fullPrompt });
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const sendQuickIntent = async (instruction: string) => {
+    if (activeRef && activeInfo) {
+      const fullPrompt = formatPromptWithSelection(instruction);
+      onClearSelection();
+      try {
+        await rpc(activeRef.hostId, 'session.send', { sessionId: activeRef.sessionId, text: fullPrompt });
+      } catch (e) {
+        errorToast(e);
+      }
+      return;
+    }
+    await startAndSend(instruction);
+  };
+
+  const quickIntents = selection
+    ? [
+        { label: t('quickPolishSel'), prompt: t('quickPolishSelPrompt') },
+        { label: t('quickShortenSel'), prompt: t('quickShortenSelPrompt') },
+        { label: t('quickTranslateEn'), prompt: t('quickTranslateEnPrompt') },
+      ]
+    : [
+        { label: t('quickPolish'), prompt: t('quickPolishPrompt') },
+        { label: t('quickShorten'), prompt: t('quickShortenPrompt') },
+        { label: t('quickCheckCode'), prompt: t('quickCheckCodePrompt') },
+        { label: t('quickMakeTodos'), prompt: t('quickMakeTodosPrompt') },
+      ];
+
+  const promoteToFullSession = () => {
+    openNewSession({
+      hostId: hostId || undefined,
+      cwd: cwd !== '~' ? cwd : undefined,
+      noteRef: {
+        vaultId: detail.meta.vaultId,
+        path: detail.meta.path,
+        title: detail.meta.title,
+        body: detail.body,
+        src: src || undefined,
+        role: 'implement',
+      },
+    });
+  };
+
+  const startNewThread = () => {
+    manualNewThreadRef.current = true;
+    setActiveRef(null);
+    setDraftPrompt('');
+    requestAnimationFrame(() => inputRef.current?.focus());
+  };
+
+  const togglePolicy = () => {
+    const next: NoteCopilotPolicy = policy === 'confirm' ? 'direct' : 'confirm';
+    setPolicy(next);
+    lsSet('notes-copilot-policy', next);
+  };
+
+  const cwdShort = cwd.replace(/\\/g, '/').split('/').filter(Boolean).pop() || cwd;
+  const activeToolLabel = activeInfo ? TOOL_LABEL[activeInfo.tool] : tool ? TOOL_LABEL[tool] : t('aiSideNoTool');
+
+  const innerContent = (
+    <>
+      {mobile && (
+        <button
+          type="button"
+          className="nai-sheet-handle-btn"
+          onClick={() => setSheetExpanded((v) => !v)}
+          aria-label={t('aiSideToggleHeight')}
+        >
+          <span className="nai-sheet-handle" />
+        </button>
+      )}
+
+      <div className="nai-hd">
+        <span className="nai-hd-title">
+          <Icon name="spark" size={14} />
+          <span>{t('aiSideTitle')}</span>
+        </span>
+        <div className="nai-hd-acts">
+          {activeRef && (
+            <button
+              type="button"
+              className="icon-btn"
+              title={t('aiSideNewThread')}
+              onClick={startNewThread}
+            >
+              <Icon name="plus" size={14} />
+            </button>
+          )}
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('aiSidePromote')}
+            onClick={promoteToFullSession}
+          >
+            <Icon name="external" size={13} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('close')}
+            onClick={onClose}
+          >
+            <Icon name="x" size={14} />
+          </button>
+        </div>
+      </div>
+
+      {/* Compact Tool / Account / Project Directory / Policy Chips */}
+      <div className="nai-subbar">
+        <button
+          type="button"
+          className="nai-chip"
+          disabled={!!activeInfo || availableTools.length === 0}
+          onClick={(e) => {
+            openMenu(
+              e,
+              availableTools.map((tk) => ({
+                label: TOOL_LABEL[tk],
+                tool: tk,
+                active: tk === tool,
+                run: () => setPickedTool(tk),
+              })),
+            );
+          }}
+        >
+          {activeInfo ? <ToolBadge tool={activeInfo.tool} size={12} /> : tool ? <ToolBadge tool={tool} size={12} /> : null}
+          <span className="truncate">{activeToolLabel}</span>
+          {!activeInfo && availableTools.length > 1 && <Icon name="down" size={10} />}
+        </button>
+
+        {canPickAccount && effectiveTool && (
+          <button
+            type="button"
+            className="nai-chip nai-account-chip"
+            disabled={!connected}
+            title={activeInfo ? txSv('switchAccountTitle') : txNs('account')}
+            onClick={(e) => {
+              const list = accountSummary?.accounts ?? [];
+              const curAccId = activeInfo ? activeInfo.accountId : accountId;
+              openMenu(e, [
+                ...list.map((acc) => ({
+                  label: acc.label,
+                  hint: [acc.authKind === 'apiKey' ? 'API' : 'OAuth', acc.identity.email].filter(Boolean).join(' · '),
+                  active: acc.id === curAccId,
+                  run: async () => {
+                    if (activeRef && activeInfo) {
+                      try {
+                        await rpc(activeRef.hostId, 'session.switchAccount', {
+                          sessionId: activeRef.sessionId,
+                          accountId: acc.id,
+                        });
+                        toast(txSv('switchedAccount', { label: acc.label }), 'info');
+                      } catch (err) {
+                        errorToast(err);
+                      }
+                    } else {
+                      setAccountId(acc.id);
+                    }
+                  },
+                })),
+                ...(list.length > 0 ? (['-'] as const) : []),
+                {
+                  label: txNs('manageAccounts'),
+                  icon: 'key',
+                  run: () =>
+                    openAccountManager({
+                      hostId: effectiveHostId,
+                      tool: effectiveTool,
+                      ...(activeRef && activeInfo
+                        ? { sessionId: activeRef.sessionId, accountId: activeInfo.accountId }
+                        : {}),
+                    }),
+                },
+              ]);
+            }}
+          >
+            <Icon name="key" size={11} />
+            <span className="truncate">
+              {activeInfo
+                ? (activeInfo.accountLabel ??
+                  accountSummary?.accounts.find((a) => a.id === activeInfo.accountId)?.label ??
+                  txNs('defaultAccount'))
+                : (accountSummary?.accounts.find((a) => a.id === accountId)?.label ?? txNs('defaultAccount'))}
+            </span>
+            <Icon name="down" size={10} />
+          </button>
+        )}
+
+        {!mobile && (
+          <button
+            type="button"
+            className="nai-chip"
+            disabled={!!activeInfo}
+            title={cwd}
+            onClick={async (e) => {
+              const recentCwds = Array.from(
+                new Set(
+                  (sessionsByHost[hostId] ?? [])
+                    .filter((s) => isHostSession(s) && s.cwd)
+                    .map((s) => s.cwd),
+                ),
+              ).slice(0, 6);
+              openMenu(e, [
+                ...recentCwds.map((dir) => ({
+                  label: dir.replace(/\\/g, '/').split('/').filter(Boolean).pop() || dir,
+                  icon: 'folder',
+                  active: dir === cwd,
+                  run: () => setPickedCwd(dir),
+                })),
+                ...(recentCwds.length ? (['-'] as const) : []),
+                {
+                  label: t('aiSidePickDir'),
+                  icon: 'edit',
+                  run: async () => {
+                    const next = (await askText({ title: t('aiSidePickDir'), value: cwd }))?.trim();
+                    if (next) setPickedCwd(next);
+                  },
+                },
+                ...(connectedHosts.length > 1
+                  ? [
+                      '-' as const,
+                      ...connectedHosts.map((h) => ({
+                        label: h.config.name,
+                        icon: h.config.kind === 'local' ? 'laptop' : 'server',
+                        active: h.config.id === hostId,
+                        run: () => setPickedHostId(h.config.id),
+                      })),
+                    ]
+                  : []),
+              ]);
+            }}
+          >
+            <Icon name="folder" size={11} />
+            <span className="truncate">{cwdShort}</span>
+            {!activeInfo && <Icon name="down" size={10} />}
+          </button>
+        )}
+
+        <button
+          type="button"
+          className={`nai-chip ${policy === 'confirm' ? 'accent' : 'direct'}`}
+          title={t('aiSidePolicyHint')}
+          onClick={togglePolicy}
+        >
+          <span>{policy === 'confirm' ? t('aiSidePolicyConfirm') : t('aiSidePolicyDirect')}</span>
+        </button>
+      </div>
+
+      {/* Main Message Stream or Empty Onboarding */}
+      <div className="nai-body">
+        {activeRef && activeInfo ? (
+          <ChatView
+            events={data.events}
+            live={data.live}
+            liveThinking={data.liveThinking}
+            info={activeInfo}
+            hostId={activeRef.hostId}
+            onAnswer={(requestId, optionId, answers) =>
+              rpc(activeRef.hostId, 'session.permission', {
+                sessionId: activeRef.sessionId,
+                requestId,
+                optionId,
+                answers,
+              }).catch(errorToast)
+            }
+            hasMore={data.hasMore}
+            loadingOlder={data.loadingOlder}
+            loading={data.loading}
+            onLoadOlder={(seq) => loadOlder(activeRef.hostId, activeRef.sessionId, seq).catch(errorToast)}
+            pendingOutside
+            onReedit={(msg) => startReeditToComposer(activeRef.hostId, activeRef.sessionId, msg)}
+          />
+        ) : (
+          <div className="nai-empty">
+            <div className="nai-empty-ic">
+              <Icon name="spark" size={18} />
+            </div>
+            <div className="nai-empty-title">{t('aiSideEmptyTitle')}</div>
+            <p className="nai-empty-desc">{t('aiSideEmptyDesc')}</p>
+          </div>
+        )}
+
+        {/* Live Pending Diff Card (Confirm Mode) */}
+        {pendingWrite && diffSummary && (
+          <div className="nai-patch-card">
+            <div className="nai-patch-hd">
+              <span className="truncate">{detail.meta.path}</span>
+              <span className="nai-patch-stat">
+                <span className="diff-add">{`+${diffSummary.totalAdded}`}</span>
+                <span className="diff-del">{`-${diffSummary.totalRemoved}`}</span>
+              </span>
+            </div>
+            <div className="nai-patch-bd">{pendingWrite.summary}</div>
+            <div className="nai-patch-ft">
+              <button type="button" className="btn xs" onClick={onRejectPending}>
+                {t('reject')}
+              </button>
+              <button type="button" className="btn xs note-btn-accept" onClick={onAcceptPending}>
+                <Icon name="check" size={11} /> {t('aiSideApplyDiff')}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Direct Write Undo Card */}
+        {!pendingWrite && recentUndoActivity && recentUndoActivity.undoId && (
+          <div className="nai-patch-card">
+            <div className="nai-patch-hd">
+              <span className="nai-ok-lbl">
+                <Icon name="check" size={12} /> {t('aiSideAppliedDirect')}
+              </span>
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 20, height: 20 }}
+                onClick={() => dismissNoteActivity(recentUndoActivity.id)}
+                aria-label={t('close')}
+              >
+                <Icon name="x" size={11} />
+              </button>
+            </div>
+            <div className="nai-patch-ft">
+              <span className="muted small truncate">{recentUndoActivity.summary}</span>
+              <button
+                type="button"
+                className="btn xs"
+                onClick={() => onUndoActivity(recentUndoActivity.undoId!, recentUndoActivity.id)}
+              >
+                <Icon name="undo" size={11} /> {t('undo')}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Pending Permissions / Questions for active copilot session */}
+      {activeRef && activeInfo && (pendingPerms.length > 0 || openAsk) && (
+        <div className="nai-perms">
+          {pendingPerms.map((p) => (
+            <PermissionCard
+              key={p.requestId}
+              it={p}
+              compact
+              onAnswer={(requestId, optionId, answers?: QuestionAnswer[]) =>
+                rpc(activeRef.hostId, 'session.permission', {
+                  sessionId: activeRef.sessionId,
+                  requestId,
+                  optionId,
+                  answers,
+                }).catch(errorToast)
+              }
+            />
+          ))}
+          {openAsk && (
+            <AsyncAskCard
+              key={openAsk.id}
+              ask={openAsk}
+              tool={activeInfo.tool}
+              compact
+              onSend={(txt) =>
+                rpc(activeRef.hostId, 'session.send', { sessionId: activeRef.sessionId, text: txt }).catch(errorToast)
+              }
+              onSkip={() => skipAsk(openAsk.id)}
+            />
+          )}
+        </div>
+      )}
+
+      {/* Selection Reference Chip + Quick Intents + Composer */}
+      <div className="nai-comp-wrap">
+        {selection && (
+          <div className="nai-sel-pill">
+            <Icon name="spark" size={11} />
+            <span className="truncate">
+              {t('aiSideSelectionRef', {
+                from: selection.fromLine,
+                to: selection.toLine,
+                preview: selection.text.replace(/\s+/g, ' ').slice(0, 34),
+              })}
+            </span>
+            <button type="button" className="icon-btn" style={{ width: 18, height: 18 }} onClick={onClearSelection} aria-label={t('close')}>
+              <Icon name="x" size={10} />
+            </button>
+          </div>
+        )}
+
+        <div className="nai-quick-pills">
+          {quickIntents.map((q) => (
+            <button
+              key={q.label}
+              type="button"
+              className="nai-qpill"
+              disabled={creating || !hostId || !tool}
+              onClick={() => void sendQuickIntent(q.prompt)}
+            >
+              {q.label}
+            </button>
+          ))}
+        </div>
+
+        {activeRef && activeInfo ? (
+          <div className="nai-live-composer">
+            <LimitDock hostId={activeRef.hostId} info={activeInfo} connected={connected} />
+            <Composer
+              hostId={activeRef.hostId}
+              info={activeInfo}
+              connected={connected}
+              compact
+              placeholder={t('aiSidePlaceholder')}
+              onInterrupt={() =>
+                rpc(activeRef.hostId, 'session.interrupt', { sessionId: activeRef.sessionId }).catch(errorToast)
+              }
+              transformSend={(txt) => formatPromptWithSelection(txt)}
+              onAfterSend={() => onClearSelection()}
+            />
+            {!mobile && <StatusLine hostId={activeRef.hostId} info={activeInfo} events={data.events} compact />}
+          </div>
+        ) : (
+          <div className="composer nai-draft-box">
+            <textarea
+              ref={inputRef}
+              rows={mobile ? 2 : 3}
+              value={draftPrompt}
+              placeholder={hostId && tool ? t('aiSidePlaceholder') : t('aiSideNoHost')}
+              disabled={creating || !hostId || !tool}
+              onChange={(e) => setDraftPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Tab' && e.shiftKey && tool) {
+                  e.preventDefault();
+                  setPerm(nextPerm(tool, 'structured', perm));
+                  return;
+                }
+                if (e.key === 'Enter' && !e.shiftKey && !mobile) {
+                  e.preventDefault();
+                  void startAndSend(draftPrompt);
+                }
+              }}
+            />
+            <div className="composer-tools nai-draft-tools">
+              {tool && (
+                <PermPicker
+                  tool={tool}
+                  mode="structured"
+                  value={perm}
+                  onChange={setPerm}
+                  open={permOpen}
+                  setOpen={setPermOpen}
+                />
+              )}
+              <span className="composer-spacer" />
+              {tool && (
+                <ModelMenu
+                  tool={tool}
+                  model={model}
+                  effort={sendEffort}
+                  models={modelList}
+                  portal
+                  resetKey={`${hostId}/${tool}`}
+                  configOptions={shownConfig}
+                  configPending={!!cursorModel && cfgOptions === null}
+                  onModel={(id) => {
+                    setModel(id);
+                    const m = modelList?.find((x) => x.id === id);
+                    if (effort && m && !(m.efforts ?? []).includes(effort)) setEffort('');
+                  }}
+                  onEffort={setEffort}
+                  onConfig={(id, value) => setConfig((c) => ({ ...c, [id]: value }))}
+                  onCustom={async () => {
+                    const v = (
+                      await askText({
+                        title: txNs('model'),
+                        value: model,
+                        placeholder: txNs('leaveEmptyForToolDefault'),
+                      })
+                    )?.trim();
+                    if (v !== undefined) setModel(v);
+                  }}
+                />
+              )}
+              <button
+                type="button"
+                className={`send-btn ${creating ? 'loading' : ''}`}
+                disabled={creating || !draftPrompt.trim() || !hostId || !tool}
+                onClick={() => void startAndSend(draftPrompt)}
+                aria-label={t('aiSideSend')}
+                title={t('aiSideSend')}
+              >
+                {creating ? <span className="spinner send-spin" /> : <Icon name="arrowUp" size={16} />}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </>
+  );
+
+  if (mobile) {
+    return (
+      <div className="nai-sheet-scrim" onClick={onClose}>
+        <section
+          className={`nai-sheet ${sheetExpanded ? 'expanded' : ''}`}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {innerContent}
+        </section>
+      </div>
+    );
+  }
+
+  return <aside className="nai-pane">{innerContent}</aside>;
+}

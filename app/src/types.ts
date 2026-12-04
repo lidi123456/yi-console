@@ -199,7 +199,7 @@ export interface BotLink {
 
 /** Ordinary top-level host session: neither a bottom-panel terminal (`parentId`) nor a Bot / Bot-task session (`bot`) */
 export function isHostSession(s: SessionInfo): boolean {
-  return !s.parentId && !s.bot;
+  return !s.parentId && !s.bot && !s.sideChat;
 }
 
 /** Hidden child side chat or AI code review session attached to a parent session */

@@ -4,7 +4,7 @@
 //   code / unified diff / inline review comment / terminal output, while ChatView and QueueList strip the blocks and
 //   render only compact clickable pills above the user bubble.
 
-export type ContextRefKind = 'diff' | 'code' | 'review' | 'terminal' | 'side' | 'session';
+export type ContextRefKind = 'diff' | 'code' | 'review' | 'terminal' | 'side' | 'session' | 'note';
 
 export interface ContextRef {
   id: string;
@@ -32,8 +32,12 @@ export interface ContextRef {
   reviewSource?: string;
   /** Stable finding id ('ri-0', etc.) when kind === 'review' comes from an AI review */
   reviewFindingId?: string;
+  /** Vault id when kind === 'note' */
+  vaultId?: string;
+  /** Display title when kind === 'note' */
+  label?: string;
   /** Unified diff hunk (for 'diff' / 'review'), raw selected lines (for 'code' / 'terminal'), side chat conclusion markdown, or
-   *  the daemon's budgeted session digest (for 'session') */
+   *  the daemon's budgeted session digest (for 'session'), or note markdown (for 'note') */
   content: string;
 }
 
@@ -76,6 +80,7 @@ export function sameContextRef(a: ContextRefInput, b: ContextRefInput): boolean 
     (a.sideSessionId ?? '') === (b.sideSessionId ?? '') &&
     (a.reviewSource ?? '') === (b.reviewSource ?? '') &&
     (a.reviewFindingId ?? '') === (b.reviewFindingId ?? '') &&
+    (a.vaultId ?? '') === (b.vaultId ?? '') &&
     a.content === b.content
   );
 }
@@ -134,7 +139,7 @@ export function serializeContextRef(r: ContextRefInput): string {
       ? 'diff'
       : r.kind === 'terminal'
         ? 'text'
-        : r.kind === 'side' || r.kind === 'session'
+        : r.kind === 'side' || r.kind === 'session' || r.kind === 'note'
           ? 'markdown'
           : extLang(r.path);
   const codeBlock = `${fence}${lang}\n${normContent}\n${fence}`;
@@ -149,7 +154,9 @@ export function serializeContextRef(r: ContextRefInput): string {
           : `Side chat notes (${r.path}):\n${normContent}`
         : r.kind === 'session'
           ? `${sessionRefLead(r.sideSessionId ?? '')}\n${normContent}`
-          : codeBlock;
+          : r.kind === 'note'
+            ? `Referenced Note (${r.label || r.path}; vault=${r.vaultId || 'default'}; path=${r.path}):\n${normContent}`
+            : codeBlock;
   const tag = pickTag(inner);
   const attrs = [
     `kind="${r.kind}"`,
@@ -176,6 +183,12 @@ export function serializeContextRef(r: ContextRefInput): string {
   }
   if (r.kind === 'review' && r.reviewFindingId) {
     attrs.push(`fid="${escAttr(r.reviewFindingId)}"`);
+  }
+  if (r.kind === 'note' && r.vaultId) {
+    attrs.push(`vault="${escAttr(r.vaultId)}"`);
+  }
+  if (r.kind === 'note' && r.label) {
+    attrs.push(`label="${escAttr(r.label)}"`);
   }
   return `<${tag} ${attrs.join(' ')}>\n${inner}\n</${tag}>`;
 }
@@ -204,7 +217,7 @@ export function parseContextMessage(raw: string): { text: string; refs: ContextR
     const attrs: Record<string, string> = {};
     for (const m of attrStr.matchAll(ATTR_RE)) attrs[m[1]] = unescAttr(m[2]);
     const kind: ContextRefKind =
-      attrs.kind === 'diff' || attrs.kind === 'review' || attrs.kind === 'terminal' || attrs.kind === 'side' || attrs.kind === 'session'
+      attrs.kind === 'diff' || attrs.kind === 'review' || attrs.kind === 'terminal' || attrs.kind === 'side' || attrs.kind === 'session' || attrs.kind === 'note'
         ? attrs.kind
         : 'code';
     const path = attrs.path || 'snippet';
@@ -224,7 +237,7 @@ export function parseContextMessage(raw: string): { text: string; refs: ContextR
         trimmed = trimmed.slice(nl + 1).trim();
       }
     }
-    if ((kind === 'side' && trimmed.startsWith('Side chat notes (')) || (kind === 'session' && trimmed.startsWith(SESSION_LEAD))) {
+    if ((kind === 'side' && trimmed.startsWith('Side chat notes (')) || (kind === 'session' && trimmed.startsWith(SESSION_LEAD)) || (kind === 'note' && trimmed.startsWith('Referenced Note ('))) {
       const nl = trimmed.indexOf('\n');
       if (nl > 0) trimmed = trimmed.slice(nl + 1).trim();
     }
@@ -248,6 +261,8 @@ export function parseContextMessage(raw: string): { text: string; refs: ContextR
       sideSessionId: attrs.sid || undefined,
       reviewSource: attrs.source || undefined,
       reviewFindingId: attrs.fid || undefined,
+      vaultId: attrs.vault || undefined,
+      label: attrs.label || undefined,
       content,
     });
     return '';

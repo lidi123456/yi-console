@@ -360,7 +360,8 @@ export function refreshBots(): Promise<void> {
   inflight = hubCall<{ bots: BotEntry[]; clientId: string }>('bots.list', {})
     // A remote listed before the id was known may be this app itself
     .then((r) => set({ ...st, list: r.bots, clientId: r.clientId, remotes: st.remotes.filter((x) => x.clientId !== r.clientId) }))
-    .catch(() => set({ ...st, list: null, clientId: null }))
+    // Preserve any `clientId` registered by another extension (e.g. Notes when `--bots` is off)
+    .catch(() => set({ ...st, list: null }))
     .finally(() => {
       inflight = null;
       if (again) {
@@ -447,11 +448,30 @@ export function refreshRemoteHost(hostId: string): Promise<void> {
   return p;
 }
 
+/** Register this app's own clientId (e.g. from Notes when Bots is not loaded) so it is never listed as a remote */
+export function registerOwnClientId(clientId: string) {
+  if (!clientId) return;
+  if (st.clientId === clientId && !st.remotes.some((x) => x.clientId === clientId)) return;
+  set({
+    ...st,
+    clientId: st.clientId ?? clientId,
+    remotes: st.remotes.filter((x) => x.clientId !== clientId),
+  });
+}
+
 /** Refetch one remote desktop's Bots */
 export function refreshRemote(key: string): Promise<void> {
   return botCall<{ bots: BotEntry[] }>('bots.list', {}, key)
     .then((r) => patchRemote(key, { list: r.bots, error: undefined }))
-    .catch((e) => patchRemote(key, { list: null, error: String(e?.message ?? e) }));
+    .catch((e) => {
+      const msg = String(e?.message ?? e);
+      // A paired client that only exposes Notes (e.g. yi-web without --bots) rejects bots.list; keep it silent in Bots sidebar
+      if (msg.includes('bots.list') || msg.includes('commandNotAllowed')) {
+        patchRemote(key, { list: null, error: undefined });
+        return;
+      }
+      patchRemote(key, { list: null, error: msg });
+    });
 }
 
 function patchRemote(key: string, p: Partial<RemoteBots>) {

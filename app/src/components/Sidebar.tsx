@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useBack } from '../back';
-import { getT, trErr } from '../i18n';
+import { getT, trErr, useLang } from '../i18n';
 import { hubCall, rpc } from '../transport';
 import { errorToast, isSettingsView, leaveSettings, navigate, openCliImportModal, openNewSession, openSettings, setState, toast, useStore, type HostEntry } from '../store';
+import { useNotesState } from '../notes';
 import { isHostSession, isSideChatSession, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
@@ -772,6 +773,21 @@ function HostBlock({ h, filter }: { h: HostEntry; filter: string }) {
   );
 }
 
+function SidebarNotesNav({ active }: { active: boolean }) {
+  useLang();
+  const tn = getT('notes');
+  const activeTodos = useNotesState((s) => s.bootstrap?.activeTodos ?? 0);
+  return (
+    <button
+      className={`nav-item ${active ? 'active' : ''}`}
+      onClick={() => navigate({ kind: 'notes' })}
+    >
+      <Icon name="note" size={15} /> <span className="nav-label">{tn('notes')}</span>
+      {activeTodos > 0 && <span className="pill nav-count">{activeTodos}</span>}
+    </button>
+  );
+}
+
 export function Sidebar() {
   const hosts = useStore((s) => s.hosts);
   const view = useStore((s) => s.view);
@@ -840,6 +856,7 @@ export function Sidebar() {
                 <Icon name="home" size={15} /> <span className="nav-label">{tx('overview')}</span>
                 {attn > 0 && <span className="pill pill-attn nav-count">{attn}</span>}
               </button>
+              <SidebarNotesNav active={view.kind === 'notes'} />
             </div>
             <div className="side-search">
               <Icon name="search" size={14} />

@@ -231,6 +231,30 @@ async fn hub_call(hub: State<'_, Hub>, cmd: String, args: Value) -> Result<Value
     hub.call(&cmd, args).await
 }
 
+/// Open the native OS folder picker (used to mount local Markdown / Obsidian vaults); returns null on cancel
+#[tauri::command]
+async fn pick_folder(app: tauri::AppHandle) -> Result<Option<String>, HubCallError> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let picked = tauri::async_runtime::spawn_blocking(move || -> Result<Option<String>, HubCallError> {
+            let Some(path) = app.dialog().file().blocking_pick_folder() else {
+                return Ok(None);
+            };
+            let path = path.into_path().map_err(|e| HubCallError::from(format!("{e}")))?;
+            Ok(Some(path.to_string_lossy().to_string()))
+        })
+        .await
+        .map_err(|e| HubCallError::from(format!("{e}")))??;
+        Ok(picked)
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+        Ok(None)
+    }
+}
+
 /// Show the system "Save as" dialog and write the base64 content to the chosen location; returns false if the user cancels
 #[tauri::command]
 async fn save_file(app: tauri::AppHandle, name: String, data: String) -> Result<bool, HubCallError> {
@@ -411,16 +435,24 @@ pub fn run() {
                 }
                 #[cfg(desktop)]
                 {
-                    // Bots run only in the desktop app; phones and yi-web will reach them through the desktop
+                    // Bots and Notes run in the desktop app; phones and yi-web reach them through the desktop
                     let h = hub.clone();
+                    let h_notes = hub.clone();
+                    let notes_dir = data_dir.clone();
                     // Feishu / GitHub ship with the app (scripts/bundle-connectors.py fills resources/connectors)
                     let bundled = app.path().resource_dir().ok().map(|d| d.join("connectors"));
-                    // On success the ClientHub keeps the Bots alive as its extension
-                    let bots = tauri::async_runtime::block_on(async move {
-                        yi_bots::start(&h, &data_dir, &yi_client::api::device_name(), bundled.as_deref())
+                    // On success ClientHub keeps both extensions alive
+                    let (bots, notes) = tauri::async_runtime::block_on(async move {
+                        let dev = yi_client::api::device_name();
+                        let b = yi_bots::start(&h, &data_dir, &dev, bundled.as_deref());
+                        let n = yi_notes::start(&h_notes, &notes_dir, &dev);
+                        (b, n)
                     });
                     if let Err(e) = bots {
                         eprintln!("failed to start Bots: {e:#}");
+                    }
+                    if let Err(e) = notes {
+                        eprintln!("failed to start Notes: {e:#}");
                     }
                 }
                 #[cfg(mobile)]
@@ -432,6 +464,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             hub_call,
             save_file,
+            pick_folder,
             clipfiles::clipboard_files,
             updater::update_check,
             updater::update_install,

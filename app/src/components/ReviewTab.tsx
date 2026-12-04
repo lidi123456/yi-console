@@ -29,6 +29,8 @@ import {
 } from '../reviewState';
 import { deriveSideTitle, sideChatTitle } from '../sideChat';
 import { errorToast, hostStatus, loadOlder, loadSession, registerVisibleChildSession, skey, toast, useSessionData, useStore } from '../store';
+import { unmapHost } from '../bots';
+import { effectiveNotesSrc, openQuickCapture } from '../notes';
 import { rpc } from '../transport';
 import {
   TOOL_LABEL,
@@ -2211,6 +2213,35 @@ export function ReviewSidePane({
                                 <Icon name="chat" size={12} />
                                 <span>{tx('reviewAskThisBtn')}</span>
                                 {threadCount > 0 && <span className="wp-review-act-cnt">{threadCount}</span>}
+                              </button>
+                              <button
+                                type="button"
+                                className="wp-review-act-btn"
+                                onClick={() => {
+                                  const src = effectiveNotesSrc() ?? '';
+                                  const linkHost = src ? unmapHost(src, hostId) ?? hostId : hostId;
+                                  const loc = it.file ? (it.line ? `${it.file}:${it.line}` : it.file) : '';
+                                  const lines = [
+                                    loc ? `- **Location**: \`${loc}\`` : '',
+                                    `- **Severity**: ${it.severity.toUpperCase()}`,
+                                    it.summary ? `\n## Summary\n${it.summary}` : '',
+                                    it.suggestion ? `\n## Suggestion\n${it.suggestion}` : '',
+                                    '\n## Checklist\n- [ ] Fix finding and verify',
+                                  ].filter(Boolean);
+                                  const cwd = info?.cwd;
+                                  openQuickCapture({
+                                    title: it.title,
+                                    body: lines.join('\n'),
+                                    project: cwd ? cwd.split(/[\\/]/).filter(Boolean).pop() : undefined,
+                                    asTodo: true,
+                                    tags: ['review'],
+                                    linkHostId: linkHost,
+                                    linkSessionId: parentSessionId,
+                                  });
+                                }}
+                              >
+                                <Icon name="note" size={12} />
+                                <span>{getT('notes')('reviewSaveTodo')}</span>
                               </button>
                               {disp === 'adopted' ? (
                                 <button

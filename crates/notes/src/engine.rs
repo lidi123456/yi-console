@@ -1,0 +1,1574 @@
+//! Core Notes engine: coordinates Vault disk operations, in-memory indexes, sidecar SQLite,
+//! external filesystem change polling, and `ClientHub` event broadcasts.
+
+use crate::markdown::{
+    apply_properties, make_etag, rewrite_wikilinks, split_frontmatter, toggle_check_at_line,
+    validate_property_keys,
+};
+use crate::mcp;
+use crate::store::{canonical_display, now_ms, sniff_obsidian_prefs, Store};
+use crate::types::{
+    HistoryEntry, NoteDetail, NoteMeta, NoteSessionLink, PendingWrite, VaultConfig,
+};
+use crate::vault::{
+    atomic_write, ensure_markdown_path, index_from_raw, normalize_folder, normalize_rel_path,
+    overwrite_image_asset, read_image_asset, resolve_in_vault, sanitize_filename,
+    save_image_asset, VaultIndex, MAX_NOTE_BYTES,
+};
+use anyhow::{bail, Result};
+use base64::Engine as _;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use yi_client::ext::Identity;
+use yi_client::ClientHub;
+use yi_proto::{error_codes, AppError};
+
+const WELCOME_NOTE: &str = "\
+---
+tags:
+  - guide
+pinned: true
+---
+# Welcome to Yi Console Notes
+
+A universal local Markdown workspace — compatible with **Obsidian** vaults and tightly integrated with your AI coding sessions.
+
+## Quick Tips
+
+- **Live Preview**: Click any line to edit raw Markdown; move away to see formatted headings, checkboxes, `[[wikilinks]]`, and diagrams.
+- **Opt-in Task Tracking**: Add a `status` property (`todo`, `in_progress`, `in_review`, `done`) to include a note in the Kanban board.
+- **Mount Obsidian Vault**: Open the vault switcher in the top-left to mount any existing local Markdown or Obsidian folder.
+- **AI Loop**: Click **Send to AI** at the top, type `@` in any chat composer to cite a note, or press `Ctrl/Cmd+Shift+N` anywhere for Quick Capture.
+
+## Checklist
+
+- [ ] Try checking off this item directly in Live Preview
+- [ ] Press `Ctrl/Cmd+O` to jump to or create another note
+";
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ObservedSession {
+    pub title: String,
+    pub tool: String,
+    pub permission_mode: String,
+    pub read_only_review: bool,
+}
+
+pub struct Engine {
+    pub(crate) hub: Arc<ClientHub>,
+    pub(crate) store: Store,
+    pub(crate) identity: Identity,
+    indexes: RwLock<HashMap<String, VaultIndex>>,
+    sessions: Mutex<HashMap<(String, String), ObservedSession>>,
+    session_policies: Mutex<HashMap<(String, String), String>>,
+    connected_hosts: Mutex<HashSet<String>>,
+    vault_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+impl Engine {
+    pub fn new(hub: &Arc<ClientHub>, store: Store, identity: Identity, default_vault_dir: &Path) -> Result<Arc<Self>> {
+        let def = store.ensure_default_vault(default_vault_dir)?;
+        // Seed a helpful welcome note only if the default vault is brand-new and completely empty
+        let def_root = Path::new(&def.root_path);
+        if is_dir_empty(def_root) {
+            let _ = atomic_write(&def_root.join("Welcome.md"), WELCOME_NOTE.as_bytes());
+        }
+
+        let engine = Arc::new(Self {
+            hub: hub.clone(),
+            store,
+            identity,
+            indexes: RwLock::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            session_policies: Mutex::new(HashMap::new()),
+            connected_hosts: Mutex::new(HashSet::new()),
+            vault_locks: Mutex::new(HashMap::new()),
+        });
+        engine.refresh_all_indexes()?;
+        Ok(engine)
+    }
+
+    fn vault_write_lock(&self, vault_id: &str) -> Arc<Mutex<()>> {
+        let mut map = self.vault_locks.lock().unwrap();
+        map.entry(vault_id.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    pub fn identity(&self) -> Identity {
+        self.identity.clone()
+    }
+
+    pub fn start_watcher(self: &Arc<Self>) {
+        let me = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(2));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                let Some(engine) = me.upgrade() else {
+                    break;
+                };
+                let eng = engine.clone();
+                let changed_vaults = tokio::task::spawn_blocking(move || eng.poll_external_changes())
+                    .await
+                    .unwrap_or_default();
+                for vid in changed_vaults {
+                    engine.emit_changed("note", Some(&vid), None);
+                }
+            }
+        });
+    }
+
+    /// Compare lightweight `(len, mtime)` fingerprints on disk against the cached index without holding directory locks.
+    fn poll_external_changes(&self) -> Vec<String> {
+        let Ok(vaults) = self.store.list_vaults() else {
+            return vec![];
+        };
+        let mut changed = Vec::new();
+        for v in vaults {
+            if !v.available {
+                continue;
+            }
+            let disk_fp = VaultIndex::disk_fingerprint(&v);
+            let same = {
+                let g = self.indexes.read().unwrap();
+                g.get(&v.id).is_some_and(|idx| idx.fingerprint == disk_fp)
+            };
+            if !same {
+                if let Ok(fresh) = VaultIndex::scan(&v) {
+                    self.indexes.write().unwrap().insert(v.id.clone(), fresh);
+                    changed.push(v.id);
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn refresh_all_indexes(&self) -> Result<()> {
+        let vaults = self.store.list_vaults()?;
+        let mut map = HashMap::new();
+        for v in vaults {
+            if v.available {
+                if let Ok(idx) = VaultIndex::scan(&v) {
+                    map.insert(v.id, idx);
+                }
+            }
+        }
+        *self.indexes.write().unwrap() = map;
+        Ok(())
+    }
+
+    pub(crate) fn refresh_vault(&self, vault: &VaultConfig) -> Result<()> {
+        let idx = VaultIndex::scan(vault)?;
+        self.indexes.write().unwrap().insert(vault.id.clone(), idx);
+        Ok(())
+    }
+
+    pub(crate) fn resolve_vault(&self, vault_id: Option<&str>) -> Result<VaultConfig> {
+        let vaults = self.store.list_vaults()?;
+        if let Some(id) = vault_id.filter(|s| !s.trim().is_empty()) {
+            if let Some(v) = vaults.into_iter().find(|v| v.id == id) {
+                return Ok(v);
+            }
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.vaultNotFound",
+                format!("Vault not found: {id}"),
+            ));
+        }
+        let settings = self.store.get_settings()?;
+        if let Some(active) = settings.active_vault_id {
+            if let Some(v) = vaults.iter().find(|v| v.id == active) {
+                return Ok(v.clone());
+            }
+        }
+        vaults
+            .into_iter()
+            .next()
+            .ok_or_else(|| AppError::coded(error_codes::NOT_FOUND, "notes.vaultNotFound", "No vault configured").into())
+    }
+
+    pub(crate) fn emit_changed(&self, kind: &str, vault_id: Option<&str>, path: Option<&str>) {
+        self.hub.emit_event(json!({
+            "type": "notes.changed",
+            "kind": kind,
+            "vaultId": vault_id,
+            "path": path,
+        }));
+    }
+
+    pub(crate) fn emit_activity(
+        &self,
+        host_id: &str,
+        session_id: &str,
+        action: &str,
+        vault_id: &str,
+        path: &str,
+        title: &str,
+        summary: &str,
+        undo_id: Option<&str>,
+        pending_id: Option<&str>,
+    ) {
+        self.hub.emit_event(json!({
+            "type": "notes.activity",
+            "hostId": host_id,
+            "sessionId": session_id,
+            "action": action,
+            "vaultId": vault_id,
+            "path": path,
+            "title": title,
+            "summary": summary,
+            "undoId": undo_id,
+            "pendingId": pending_id,
+            "ts": now_ms(),
+        }));
+    }
+
+    pub(crate) fn has_observed_session(&self, host: &str, sid: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .contains_key(&(host.to_string(), sid.to_string()))
+    }
+
+    pub(crate) fn session_is_readonly(
+        &self,
+        host: &str,
+        sid: &str,
+        hint_perm: Option<&str>,
+        hint_review: Option<bool>,
+    ) -> bool {
+        if hint_review == Some(true) || hint_perm.is_some_and(|p| p.eq_ignore_ascii_case("plan")) {
+            return true;
+        }
+        if hint_review.is_some() || hint_perm.is_some() {
+            return false;
+        }
+        if let Some(s) = self.sessions.lock().unwrap().get(&(host.to_string(), sid.to_string())) {
+            return s.read_only_review || s.permission_mode.eq_ignore_ascii_case("plan");
+        }
+        // Fail closed for unknown sessions on a live connected host until session state is hydrated
+        !sid.is_empty() && (self.connected_hosts.lock().unwrap().contains(host) || self.hub.connected(host))
+    }
+
+    /// Fetch `session.list` from a connected host to hydrate session permission/review metadata.
+    pub async fn sync_host_sessions(&self, host: &str) -> bool {
+        let Ok(list) = self.hub.host_rpc(host, "session.list", json!({})).await else {
+            return false;
+        };
+        let mut sessions = self.sessions.lock().unwrap();
+        for s in list.as_array().into_iter().flatten() {
+            if let Some(sid) = s["id"].as_str() {
+                let title = s["title"].as_str().unwrap_or("").to_string();
+                let tool = s["tool"].as_str().unwrap_or("").to_string();
+                let perm = s["permissionMode"].as_str().unwrap_or("").to_string();
+                let read_only_review = s["review"].is_object();
+                sessions.insert(
+                    (host.to_string(), sid.to_string()),
+                    ObservedSession {
+                        title: title.clone(),
+                        tool: tool.clone(),
+                        permission_mode: perm,
+                        read_only_review,
+                    },
+                );
+                if !title.is_empty() || !tool.is_empty() {
+                    let _ = self.store.update_session_snapshot(host, sid, &title, &tool);
+                }
+            }
+        }
+        true
+    }
+
+    /// Explicit per-session write policy override (e.g. Notes AI side chat using "confirm" or "direct").
+    pub(crate) fn session_write_policy(&self, host: &str, sid: &str) -> Option<String> {
+        self.session_policies
+            .lock()
+            .unwrap()
+            .get(&(host.to_string(), sid.to_string()))
+            .cloned()
+    }
+
+    pub fn observe(&self, host: &str, method: &str, params: &Value) {
+        if method == "session.removed" {
+            if let Some(sid) = params["sessionId"].as_str() {
+                self.sessions.lock().unwrap().remove(&(host.to_string(), sid.to_string()));
+                self.session_policies.lock().unwrap().remove(&(host.to_string(), sid.to_string()));
+                if let Ok(n) = self.store.remove_links_for_session(host, sid) {
+                    if n > 0 {
+                        self.emit_changed("links", None, None);
+                    }
+                }
+            }
+        } else if method == "session.updated" {
+            let s = &params["session"];
+            if let Some(sid) = s["id"].as_str() {
+                let title = s["title"].as_str().unwrap_or("").to_string();
+                let tool = s["tool"].as_str().unwrap_or("").to_string();
+                let perm = s["permissionMode"].as_str().unwrap_or("").to_string();
+                let read_only_review = s["review"].is_object();
+                self.sessions.lock().unwrap().insert(
+                    (host.to_string(), sid.to_string()),
+                    ObservedSession {
+                        title: title.clone(),
+                        tool: tool.clone(),
+                        permission_mode: perm,
+                        read_only_review,
+                    },
+                );
+                if !title.is_empty() || !tool.is_empty() {
+                    let _ = self.store.update_session_snapshot(host, sid, &title, &tool);
+                }
+            }
+        }
+    }
+
+    pub fn host_status(self: &Arc<Self>, host: &str, status: &Value) {
+        let st = status["status"].as_str().unwrap_or("");
+        if st == "connected" {
+            self.connected_hosts.lock().unwrap().insert(host.to_string());
+            let me = self.clone();
+            let host_owned = host.to_string();
+            tokio::spawn(async move {
+                let _ = me.sync_host_sessions(&host_owned).await;
+            });
+        } else if matches!(st, "disconnected" | "error" | "removed") {
+            self.connected_hosts.lock().unwrap().remove(host);
+            self.sessions.lock().unwrap().retain(|(h, _), _| h != host);
+        }
+    }
+
+    // ---- Command dispatch ----
+
+    pub async fn command(self: &Arc<Self>, cmd: &str, args: Value) -> Result<Value> {
+        let me = self.clone();
+        let cmd_owned = cmd.to_string();
+        tokio::task::spawn_blocking(move || me.command_sync(&cmd_owned, args)).await?
+    }
+
+    fn command_sync(&self, cmd: &str, args: Value) -> Result<Value> {
+        match cmd {
+            "notes.bootstrap" => self.cmd_bootstrap(),
+            "notes.vaults.add" => self.cmd_vault_add(&args),
+            "notes.vaults.remove" => self.cmd_vault_remove(&args),
+            "notes.list" => self.cmd_list(&args),
+            "notes.get" => self.cmd_get(&args),
+            "notes.save" => self.cmd_save(&args, "user"),
+            "notes.create" => self.cmd_create(&args, "user"),
+            "notes.daily" => self.cmd_daily(&args),
+            "notes.rename" => self.cmd_rename(&args),
+            "notes.delete" => self.cmd_delete(&args, "user"),
+            "notes.restore" => self.cmd_restore(&args),
+            "notes.toggleCheck" => self.cmd_toggle_check(&args, "user"),
+            "notes.search" => self.cmd_search(&args),
+            "notes.uploadAsset" => self.cmd_upload_asset(&args),
+            "notes.asset" => self.cmd_read_asset(&args),
+            "notes.links.list" => self.cmd_links_list(&args),
+            "notes.links.add" => self.cmd_links_add(&args),
+            "notes.links.remove" => self.cmd_links_remove(&args),
+            "notes.undo" => self.cmd_undo(&args),
+            "notes.resolvePending" => self.cmd_resolve_pending(&args),
+            "notes.pending.list" => self.cmd_pending_list(&args),
+            "notes.sessionPolicy.set" => self.cmd_session_policy_set(&args),
+            "notes.settings.set" => self.cmd_settings_set(&args),
+            "notes.mcpSpec" => self.cmd_mcp_spec(),
+            _ => Err(AppError::method_not_found(cmd).into()),
+        }
+    }
+
+    fn cmd_bootstrap(&self) -> Result<Value> {
+        let vaults = self.store.list_vaults()?;
+        let mut settings = self.store.get_settings()?;
+        let active_id = settings
+            .active_vault_id
+            .clone()
+            .filter(|id| vaults.iter().any(|v| v.id == *id))
+            .or_else(|| vaults.first().map(|v| v.id.clone()))
+            .unwrap_or_else(|| "default".into());
+        settings.active_vault_id = Some(active_id.clone());
+
+        let pending = self.store.list_pending()?;
+        let (total_notes, active_todos) = {
+            let g = self.indexes.read().unwrap();
+            let mut total = 0usize;
+            let mut todos = 0usize;
+            for idx in g.values() {
+                total += idx.notes.len();
+                todos += idx
+                    .notes
+                    .values()
+                    .filter(|n| matches!(n.meta.status.as_deref(), Some("todo" | "in_progress" | "in_review")))
+                    .count();
+            }
+            (total, todos)
+        };
+        let mcp_spec = if settings.mcp_enabled {
+            Some(mcp::client_mcp_spec(&self.identity.client_id, &settings))
+        } else {
+            None
+        };
+        Ok(json!({
+            "vaults": vaults,
+            "activeVaultId": active_id,
+            "settings": settings,
+            "pending": pending,
+            "totalNotes": total_notes,
+            "activeTodos": active_todos,
+            "clientId": self.identity.client_id,
+            "mcpSpec": mcp_spec,
+        }))
+    }
+
+    fn cmd_mcp_spec(&self) -> Result<Value> {
+        let settings = self.store.get_settings()?;
+        if !settings.mcp_enabled {
+            return Ok(Value::Null);
+        }
+        Ok(serde_json::to_value(mcp::client_mcp_spec(
+            &self.identity.client_id,
+            &settings,
+        ))?)
+    }
+
+    fn cmd_vault_add(&self, args: &Value) -> Result<Value> {
+        let root_raw = req_str(args, "rootPath")?;
+        let root = PathBuf::from(root_raw.trim());
+        if !root.is_dir() {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.vaultDirNotFound",
+                format!("Directory does not exist: {}", root.display()),
+            ));
+        }
+        let canon = canonical_display(&root);
+        let existing = self.store.list_vaults()?;
+        if let Some(found) = existing.iter().find(|v| v.root_path.eq_ignore_ascii_case(&canon)) {
+            return Ok(serde_json::to_value(found)?);
+        }
+        let name = args["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                Path::new(&canon)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("Vault")
+                    .to_string()
+            });
+        let (daily_folder, daily_format, attachment_folder) = sniff_obsidian_prefs(&root);
+        let v = VaultConfig {
+            id: format!("v-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+            name,
+            root_path: canon,
+            is_default: false,
+            daily_folder,
+            daily_format,
+            attachment_folder,
+            created_at: now_ms(),
+            is_obsidian: root.join(".obsidian").is_dir(),
+            available: true,
+        };
+        self.store.insert_vault(&v)?;
+        self.refresh_vault(&v)?;
+        let mut settings = self.store.get_settings()?;
+        settings.active_vault_id = Some(v.id.clone());
+        self.store.save_settings(&settings)?;
+        self.emit_changed("vault", Some(&v.id), None);
+        Ok(serde_json::to_value(v)?)
+    }
+
+    fn cmd_vault_remove(&self, args: &Value) -> Result<Value> {
+        let id = req_str(args, "vaultId")?;
+        let removed = self.store.remove_vault(&id)?;
+        if !removed {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.cannotRemoveDefaultVault",
+                "Default vault cannot be removed",
+            ));
+        }
+        self.indexes.write().unwrap().remove(&id);
+        let mut settings = self.store.get_settings()?;
+        if settings.active_vault_id.as_deref() == Some(id.as_str()) {
+            settings.active_vault_id = Some("default".into());
+            self.store.save_settings(&settings)?;
+        }
+        self.emit_changed("vault", Some(&id), None);
+        Ok(json!({ "removed": true }))
+    }
+
+    pub(crate) fn cmd_list(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        if args["refresh"].as_bool().unwrap_or(false) {
+            self.refresh_vault(&vault)?;
+        }
+        let links = self.store.links_for_vault(&vault.id)?;
+        let mut links_by_path: HashMap<String, Vec<NoteSessionLink>> = HashMap::new();
+        for l in links {
+            links_by_path.entry(l.rel_path.clone()).or_default().push(l);
+        }
+
+        let folder_filter = args["folder"].as_str().map(|s| s.trim().trim_matches('/').to_string());
+        let status_filter = args["status"].as_str().map(|s| s.trim().to_string());
+        let tag_filter = args["tag"].as_str().map(|s| s.trim().trim_start_matches('#').to_string());
+        let project_filter = args["project"].as_str().map(|s| s.trim().to_string());
+        let pinned_only = args["pinnedOnly"].as_bool().unwrap_or(false);
+        let todos_only = args["todosOnly"].as_bool().unwrap_or(false);
+        let inbox_only = args["inboxOnly"].as_bool().unwrap_or(false);
+        let trash = args["trash"].as_bool().unwrap_or(false);
+        let sort = args["sort"].as_str().unwrap_or("updated");
+
+        let g = self.indexes.read().unwrap();
+        let Some(idx) = g.get(&vault.id) else {
+            return Ok(json!({
+                "vault": vault,
+                "notes": [],
+                "folders": [],
+                "tags": [],
+                "projects": [],
+                "counts": { "all": 0, "todos": 0, "pinned": 0, "inbox": 0, "trash": 0 }
+            }));
+        };
+
+        let mut list: Vec<NoteMeta> = if trash {
+            idx.trash.values().cloned().collect()
+        } else {
+            idx.notes
+                .values()
+                .filter_map(|n| {
+                    let m = &n.meta;
+                    if let Some(ref f) = folder_filter {
+                        if !f.is_empty() && m.folder != *f && !m.folder.starts_with(&format!("{f}/")) {
+                            return None;
+                        }
+                    }
+                    if let Some(ref st) = status_filter {
+                        if !st.is_empty() && m.status.as_deref() != Some(st.as_str()) {
+                            return None;
+                        }
+                    }
+                    if let Some(ref tg) = tag_filter {
+                        if !tg.is_empty() && !m.tags.iter().any(|x| x.eq_ignore_ascii_case(tg)) {
+                            return None;
+                        }
+                    }
+                    if let Some(ref pr) = project_filter {
+                        if !pr.is_empty() && m.project.as_deref() != Some(pr.as_str()) {
+                            return None;
+                        }
+                    }
+                    if pinned_only && !m.pinned {
+                        return None;
+                    }
+                    if todos_only && !matches!(m.status.as_deref(), Some("todo" | "in_progress" | "in_review")) {
+                        return None;
+                    }
+                    if inbox_only && (m.project.is_some() || (!m.folder.is_empty() && !m.folder.eq_ignore_ascii_case("Inbox"))) {
+                        return None;
+                    }
+                    let mut cloned = m.clone();
+                    if let Some(s) = links_by_path.get(&cloned.path) {
+                        cloned.sessions = s.clone();
+                    }
+                    Some(cloned)
+                })
+                .collect()
+        };
+
+        match sort {
+            "created" => list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.created_at.cmp(&a.created_at))),
+            "title" => list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(a.title.to_lowercase().cmp(&b.title.to_lowercase()))),
+            _ => list.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.updated_at.cmp(&a.updated_at))),
+        }
+
+        let all_cnt = idx.notes.len();
+        let todos_cnt = idx
+            .notes
+            .values()
+            .filter(|n| matches!(n.meta.status.as_deref(), Some("todo" | "in_progress" | "in_review")))
+            .count();
+        let pinned_cnt = idx.notes.values().filter(|n| n.meta.pinned).count();
+        let inbox_cnt = idx
+            .notes
+            .values()
+            .filter(|n| n.meta.project.is_none() && (n.meta.folder.is_empty() || n.meta.folder.eq_ignore_ascii_case("Inbox")))
+            .count();
+        let trash_cnt = idx.trash.len();
+
+        Ok(json!({
+            "vault": vault,
+            "notes": list,
+            "folders": idx.folder_tree(),
+            "tags": idx.tag_counts(),
+            "projects": idx.project_counts(),
+            "counts": {
+                "all": all_cnt,
+                "todos": todos_cnt,
+                "pinned": pinned_cnt,
+                "inbox": inbox_cnt,
+                "trash": trash_cnt,
+            }
+        }))
+    }
+
+    pub(crate) fn cmd_get(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let sessions = self.store.links_for_note(&vault.id, &path)?;
+        let detail = {
+            let g = self.indexes.read().unwrap();
+            let empty = VaultIndex::default();
+            let idx = g.get(&vault.id).unwrap_or(&empty);
+            idx.detail(&vault, &path, sessions)?
+        };
+        Ok(serde_json::to_value(detail)?)
+    }
+
+    pub(crate) fn cmd_create(&self, args: &Value, actor: &str) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        self.create_locked(&vault, args, actor)
+    }
+
+    fn create_locked(&self, vault: &VaultConfig, args: &Value, actor: &str) -> Result<Value> {
+        let folder = normalize_folder(args["folder"].as_str().unwrap_or(""))?;
+        let title_raw = args["title"].as_str().unwrap_or("Untitled").trim();
+        let stem = sanitize_filename(if title_raw.is_empty() { "Untitled" } else { title_raw });
+        let open_if_exists = args["openIfExists"].as_bool().unwrap_or(false);
+
+        let root = Path::new(&vault.root_path);
+        let mut candidate = if folder.is_empty() {
+            format!("{stem}.md")
+        } else {
+            format!("{folder}/{stem}.md")
+        };
+
+        let full = resolve_in_vault(root, &candidate, false)?;
+        if full.exists() {
+            if open_if_exists {
+                let sessions = self.store.links_for_note(&vault.id, &candidate)?;
+                let detail = self.get_detail_after_refresh(vault, &candidate, sessions)?;
+                return Ok(json!({ "note": detail, "created": false }));
+            }
+            // Avoid overwriting existing note by appending numeric suffix
+            let mut n = 2usize;
+            loop {
+                let next = if folder.is_empty() {
+                    format!("{stem} {n}.md")
+                } else {
+                    format!("{folder}/{stem} {n}.md")
+                };
+                let p = resolve_in_vault(root, &next, false)?;
+                if !p.exists() {
+                    candidate = next;
+                    break;
+                }
+                n += 1;
+            }
+        }
+
+        let target_full = resolve_in_vault(root, &candidate, false)?;
+        let body = args["body"].as_str().unwrap_or("");
+        let mut raw = if let Some(raw_override) = args["raw"].as_str() {
+            raw_override.to_string()
+        } else if body.is_empty() {
+            format!("# {}\n\n", if title_raw.is_empty() { &stem } else { title_raw })
+        } else {
+            body.to_string()
+        };
+
+        if let Some(props_obj) = args["properties"].as_object() {
+            if !props_obj.is_empty() {
+                if let Err(msg) = validate_property_keys(props_obj) {
+                    bail!(AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidPropertyKey", msg));
+                }
+                raw = apply_properties(&raw, props_obj, false);
+            }
+        }
+        if raw.len() > MAX_NOTE_BYTES {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.tooLarge",
+                "Note exceeds 2 MiB size limit",
+            ));
+        }
+
+        atomic_write(&target_full, raw.as_bytes())?;
+        let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        let _ = self.store.push_history(&HistoryEntry {
+            undo_id: undo_id.clone(),
+            vault_id: vault.id.clone(),
+            kind: "create".into(),
+            rel_path: candidate.clone(),
+            from_path: None,
+            before_raw: None,
+            after_raw: Some(raw),
+            actor: actor.to_string(),
+            created_at: now_ms(),
+        });
+
+        let detail = self.get_detail_after_refresh(vault, &candidate, vec![])?;
+        self.emit_changed("note", Some(&vault.id), Some(&candidate));
+        Ok(json!({ "note": detail, "created": true, "undoId": undo_id }))
+    }
+
+    pub(crate) fn cmd_save(&self, args: &Value, actor: &str) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        self.save_locked(&vault, args, actor)
+    }
+
+    fn save_locked(&self, vault: &VaultConfig, args: &Value, actor: &str) -> Result<Value> {
+        let path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let full = resolve_in_vault(Path::new(&vault.root_path), &path, false)?;
+        let disk_md = std::fs::metadata(&full).map_err(|_| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.notFound",
+                format!("Note not found: {path}"),
+            )
+        })?;
+        if !disk_md.is_file() {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.notFound",
+                format!("Note not found: {path}"),
+            ));
+        }
+        if disk_md.len() as usize > MAX_NOTE_BYTES {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.tooLarge",
+                "Note exceeds 2 MiB size limit",
+            ));
+        }
+        let disk_bytes = std::fs::read(&full)?;
+        let disk_raw = String::from_utf8_lossy(&disk_bytes).to_string();
+        let disk_etag = make_etag(crate::vault::meta_mtime_ms(&disk_md), &disk_bytes);
+
+        if let Some(expected) = args["expectedEtag"].as_str().filter(|s| !s.is_empty()) {
+            if expected != disk_etag {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "notes.conflict",
+                    "Note was modified externally on disk",
+                )
+                .param("diskEtag", disk_etag)
+                .into());
+            }
+        }
+
+        if let Some(props) = args["properties"].as_object() {
+            if let Err(msg) = validate_property_keys(props) {
+                bail!(AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidPropertyKey", msg));
+            }
+        }
+
+        let next_raw = if let Some(raw_in) = args["raw"].as_str() {
+            let mut s = raw_in.to_string();
+            if let Some(props) = args["properties"].as_object() {
+                let full_replace = args["replaceProperties"].as_bool().unwrap_or(false);
+                s = apply_properties(&s, props, full_replace);
+            }
+            s
+        } else if let Some(body_in) = args["body"].as_str() {
+            let (yaml, _, _, eol) = split_frontmatter(&disk_raw);
+            let mut combined = match yaml {
+                Some(y) => format!("---{eol}{y}---{eol}{body_in}"),
+                None => body_in.to_string(),
+            };
+            if let Some(props) = args["properties"].as_object() {
+                let full_replace = args["replaceProperties"].as_bool().unwrap_or(false);
+                combined = apply_properties(&combined, props, full_replace);
+            }
+            combined
+        } else if let Some(props) = args["properties"].as_object() {
+            let full_replace = args["replaceProperties"].as_bool().unwrap_or(false);
+            apply_properties(&disk_raw, props, full_replace)
+        } else {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.nothingToSave",
+                "Expected raw, body, or properties to save",
+            ));
+        };
+
+        if next_raw.len() > MAX_NOTE_BYTES {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.tooLarge",
+                "Note exceeds 2 MiB size limit",
+            ));
+        }
+
+        atomic_write(&full, next_raw.as_bytes())?;
+        let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        if disk_raw != next_raw {
+            let _ = self.store.push_history(&HistoryEntry {
+                undo_id: undo_id.clone(),
+                vault_id: vault.id.clone(),
+                kind: "overwrite".into(),
+                rel_path: path.clone(),
+                from_path: None,
+                before_raw: Some(disk_raw),
+                after_raw: Some(next_raw),
+                actor: actor.to_string(),
+                created_at: now_ms(),
+            });
+        }
+
+        let sessions = self.store.links_for_note(&vault.id, &path)?;
+        let detail = self.get_detail_after_refresh(vault, &path, sessions)?;
+        self.emit_changed("note", Some(&vault.id), Some(&path));
+        Ok(json!({ "note": detail, "undoId": undo_id }))
+    }
+
+    pub(crate) fn cmd_daily(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let date_str = args["date"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| chrono::Local::now().format("%Y-%m-%d").to_string());
+        let folder = normalize_folder(&vault.daily_folder).unwrap_or_else(|_| "Daily".into());
+        let stem = sanitize_filename(&date_str);
+        let rel = if folder.is_empty() {
+            format!("{stem}.md")
+        } else {
+            format!("{folder}/{stem}.md")
+        };
+        let full = resolve_in_vault(Path::new(&vault.root_path), &rel, false)?;
+        if full.is_file() {
+            let sessions = self.store.links_for_note(&vault.id, &rel)?;
+            let detail = self.get_detail_after_refresh(&vault, &rel, sessions)?;
+            return Ok(json!({ "note": detail, "created": false }));
+        }
+        let body = format!("# {stem}\n\n## Today\n\n- [ ] \n\n## Notes\n\n");
+        let mut props = Map::new();
+        props.insert("tags".into(), json!(["daily"]));
+        self.create_locked(
+            &vault,
+            &json!({
+                "vaultId": vault.id,
+                "folder": folder,
+                "title": stem,
+                "body": body,
+                "properties": props,
+                "openIfExists": true,
+            }),
+            "user",
+        )
+    }
+
+    fn cmd_rename(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let from_path = ensure_markdown_path(&req_str(args, "fromPath")?)?;
+        let mut to_path = normalize_rel_path(&req_str(args, "toPath")?)?;
+        if !to_path.to_ascii_lowercase().ends_with(".md") {
+            to_path.push_str(".md");
+        }
+        let to_path = ensure_markdown_path(&to_path)?;
+        let update_links = args["updateLinks"].as_bool().unwrap_or(true);
+        if from_path == to_path {
+            let sessions = self.store.links_for_note(&vault.id, &from_path)?;
+            let detail = self.get_detail_after_refresh(&vault, &from_path, sessions)?;
+            return Ok(json!({ "note": detail, "updatedLinks": 0 }));
+        }
+        let root = Path::new(&vault.root_path);
+        let from_full = resolve_in_vault(root, &from_path, false)?;
+        let to_full = resolve_in_vault(root, &to_path, false)?;
+        if !from_full.is_file() {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.notFound",
+                format!("Note not found: {from_path}"),
+            ));
+        }
+        let case_only = from_path.eq_ignore_ascii_case(&to_path);
+        if !case_only && to_full.exists() {
+            bail!(AppError::coded(
+                error_codes::ALREADY_EXISTS,
+                "notes.alreadyExists",
+                format!("A note already exists at: {to_path}"),
+            ));
+        }
+        if let Some(p) = to_full.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        if case_only {
+            let tmp = from_full.with_extension(format!("md.ren-{}", &uuid::Uuid::new_v4().to_string()[..6]));
+            std::fs::rename(&from_full, &tmp)?;
+            std::fs::rename(&tmp, &to_full)?;
+        } else {
+            std::fs::rename(&from_full, &to_full)?;
+        }
+        self.store.rename_note_links(&vault.id, &from_path, &to_path)?;
+
+        let mut updated_links = 0usize;
+        if update_links {
+            let all_paths: Vec<String> = {
+                let g = self.indexes.read().unwrap();
+                g.get(&vault.id)
+                    .map(|idx| idx.notes.keys().cloned().collect())
+                    .unwrap_or_default()
+            };
+            for p in all_paths {
+                let cur_rel = if p == from_path { to_path.clone() } else { p };
+                if let Ok(full_p) = resolve_in_vault(root, &cur_rel, false) {
+                    if let Ok(raw) = std::fs::read_to_string(&full_p) {
+                        if let Some(rewritten) = rewrite_wikilinks(&raw, &from_path, &to_path) {
+                            if atomic_write(&full_p, rewritten.as_bytes()).is_ok() {
+                                updated_links += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let sessions = self.store.links_for_note(&vault.id, &to_path)?;
+        let detail = self.get_detail_after_refresh(&vault, &to_path, sessions)?;
+        self.emit_changed("note", Some(&vault.id), Some(&to_path));
+        Ok(json!({ "note": detail, "updatedLinks": updated_links }))
+    }
+
+    pub(crate) fn cmd_delete(&self, args: &Value, actor: &str) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        self.delete_locked(&vault, args, actor)
+    }
+
+    fn delete_locked(&self, vault: &VaultConfig, args: &Value, actor: &str) -> Result<Value> {
+        let path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let permanent = args["permanent"].as_bool().unwrap_or(false);
+        let root = Path::new(&vault.root_path);
+        let in_trash = path.starts_with(".trash/");
+        let full = resolve_in_vault(root, &path, in_trash)?;
+        let md = std::fs::metadata(&full).map_err(|_| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.notFound",
+                format!("Note not found: {path}"),
+            )
+        })?;
+        if !md.is_file() {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.notFound",
+                format!("Note not found: {path}"),
+            ));
+        }
+        let before_raw = if md.len() as usize <= MAX_NOTE_BYTES {
+            std::fs::read_to_string(&full).ok()
+        } else {
+            None
+        };
+        let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        let mut trashed_rel: Option<String> = None;
+        if permanent || in_trash {
+            std::fs::remove_file(&full)?;
+            let _ = self.store.delete_note_metadata(&vault.id, &path);
+        } else {
+            let mut trash_rel = format!(".trash/{path}");
+            let mut trash_full = resolve_in_vault(root, &trash_rel, true)?;
+            if trash_full.exists() {
+                let stem_rel = path.strip_suffix(".md").unwrap_or(&path);
+                let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+                let short = &uuid::Uuid::new_v4().to_string()[..4];
+                trash_rel = format!(".trash/{stem_rel}-{stamp}-{short}.md");
+                trash_full = resolve_in_vault(root, &trash_rel, true)?;
+            }
+            if let Some(p) = trash_full.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::rename(&full, &trash_full)?;
+            trashed_rel = Some(trash_rel);
+        }
+        let _ = self.store.push_history(&HistoryEntry {
+            undo_id: undo_id.clone(),
+            vault_id: vault.id.clone(),
+            kind: "delete".into(),
+            rel_path: path.clone(),
+            from_path: trashed_rel,
+            before_raw,
+            after_raw: None,
+            actor: actor.to_string(),
+            created_at: now_ms(),
+        });
+        self.refresh_vault(vault)?;
+        self.emit_changed("note", Some(&vault.id), Some(&path));
+        Ok(json!({ "deleted": true, "undoId": undo_id }))
+    }
+
+    fn cmd_restore(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let trash_path = ensure_markdown_path(&req_str(args, "path")?)?;
+        if !trash_path.starts_with(".trash/") {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.notInTrash",
+                "Path is not in trash",
+            ));
+        }
+        let root = Path::new(&vault.root_path);
+        let src = resolve_in_vault(root, &trash_path, true)?;
+        if !src.is_file() {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.notFound",
+                format!("Trashed note not found: {trash_path}"),
+            ));
+        }
+        let mut dst_rel = trash_path.strip_prefix(".trash/").unwrap().to_string();
+        let mut dst = resolve_in_vault(root, &dst_rel, false)?;
+        if dst.exists() {
+            let stem = dst_rel.strip_suffix(".md").unwrap_or(&dst_rel);
+            let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+            dst_rel = format!("{stem}-restored-{stamp}.md");
+            dst = resolve_in_vault(root, &dst_rel, false)?;
+        }
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::rename(&src, &dst)?;
+        let sessions = self.store.links_for_note(&vault.id, &dst_rel)?;
+        let detail = self.get_detail_after_refresh(&vault, &dst_rel, sessions)?;
+        self.emit_changed("note", Some(&vault.id), Some(&dst_rel));
+        Ok(json!({ "note": detail }))
+    }
+
+    pub(crate) fn cmd_toggle_check(&self, args: &Value, actor: &str) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let line = args["line"].as_u64().unwrap_or(0) as usize;
+        let checked = args["checked"].as_bool().unwrap_or(true);
+        let (raw, _) = self.get_raw_file_with_etag(&vault, &path)?;
+        let Some(updated) = toggle_check_at_line(&raw, line, checked) else {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.checkboxNotFound",
+                format!("No checkbox found at line {line}"),
+            ));
+        };
+        self.save_locked(
+            &vault,
+            &json!({
+                "vaultId": vault.id,
+                "path": path,
+                "raw": updated,
+                "expectedEtag": args["expectedEtag"],
+            }),
+            actor,
+        )
+    }
+
+    pub(crate) fn cmd_search(&self, args: &Value) -> Result<Value> {
+        let query = args["query"].as_str().unwrap_or("").trim();
+        let limit = args["limit"].as_u64().unwrap_or(30).min(100) as usize;
+        if query.is_empty() {
+            return Ok(json!({ "hits": [] }));
+        }
+        let target_vaults: Vec<VaultConfig> = if let Some(vid) = args["vaultId"].as_str().filter(|s| !s.is_empty()) {
+            vec![self.resolve_vault(Some(vid))?]
+        } else {
+            self.store.list_vaults()?
+        };
+        let mut all_hits = Vec::new();
+        let g = self.indexes.read().unwrap();
+        for v in target_vaults {
+            if let Some(idx) = g.get(&v.id) {
+                let links = self.store.links_for_vault(&v.id).unwrap_or_default();
+                let mut by_path: HashMap<String, Vec<NoteSessionLink>> = HashMap::new();
+                for l in links {
+                    by_path.entry(l.rel_path.clone()).or_default().push(l);
+                }
+                all_hits.extend(idx.search(query, &by_path, limit));
+            }
+        }
+        all_hits.sort_by(|a, b| b.score.cmp(&a.score).then(b.meta.updated_at.cmp(&a.meta.updated_at)));
+        all_hits.truncate(limit);
+        Ok(json!({ "hits": all_hits }))
+    }
+
+    fn cmd_upload_asset(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let filename = args["filename"].as_str().unwrap_or("image.png");
+        let note_path = args["notePath"].as_str();
+        let overwrite_path = args["overwritePath"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let b64 = req_str(args, "dataBase64")?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidBase64", format!("Invalid base64: {e}")))?;
+        let (rel_path, mime_type, overwritten) = if let Some(existing) = overwrite_path {
+            let (rp, mt) = overwrite_image_asset(&vault, note_path, existing, &bytes)?;
+            (rp, mt, true)
+        } else {
+            let (rp, mt) = save_image_asset(&vault, filename, &bytes)?;
+            (rp, mt, false)
+        };
+        let default_alt = if rel_path.to_ascii_lowercase().ends_with(".excalidraw.png") {
+            "Whiteboard"
+        } else {
+            ""
+        };
+        let alt = args["alt"]
+            .as_str()
+            .unwrap_or(default_alt)
+            .replace(['[', ']', '\r', '\n'], "");
+        if overwritten {
+            self.emit_changed("asset", Some(&vault.id), Some(&rel_path));
+        }
+        Ok(json!({
+            "relPath": rel_path,
+            "mimeType": mime_type,
+            "markdown": format!("![{alt}]({rel_path})"),
+            "overwritten": overwritten,
+        }))
+    }
+
+    fn cmd_read_asset(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let rel = req_str(args, "relPath")?;
+        let note_path = args["notePath"].as_str();
+        let (bytes, mime) = read_image_asset(&vault, note_path, &rel)?;
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok(json!({
+            "mimeType": mime,
+            "dataBase64": data_b64,
+            "dataUrl": format!("data:{mime};base64,{data_b64}"),
+        }))
+    }
+
+    fn cmd_links_list(&self, args: &Value) -> Result<Value> {
+        if let (Some(host_id), Some(session_id)) = (args["hostId"].as_str(), args["sessionId"].as_str()) {
+            let links = self.store.links_for_session(host_id, session_id)?;
+            // Enrich with note metadata when available
+            let g = self.indexes.read().unwrap();
+            let enriched: Vec<Value> = links
+                .into_iter()
+                .map(|l| {
+                    let meta = g
+                        .get(&l.vault_id)
+                        .and_then(|idx| idx.notes.get(&l.rel_path))
+                        .map(|n| n.meta.clone());
+                    json!({ "link": l, "note": meta })
+                })
+                .collect();
+            return Ok(json!({ "items": enriched }));
+        }
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let links = if let Some(path) = args["path"].as_str().filter(|s| !s.is_empty()) {
+            let clean = normalize_rel_path(path)?;
+            self.store.links_for_note(&vault.id, &clean)?
+        } else {
+            self.store.links_for_vault(&vault.id)?
+        };
+        Ok(json!({ "links": links }))
+    }
+
+    pub(crate) fn cmd_links_add(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let rel_path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let host_id = req_str(args, "hostId")?;
+        let session_id = req_str(args, "sessionId")?;
+        let role = args["role"].as_str().unwrap_or("").to_string();
+        let obs = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&(host_id.clone(), session_id.clone()))
+            .cloned();
+        let title_snapshot = args["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| obs.as_ref().map(|o| o.title.clone()))
+            .unwrap_or_default();
+        let tool_snapshot = args["tool"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| obs.as_ref().map(|o| o.tool.clone()))
+            .unwrap_or_default();
+        let link = NoteSessionLink {
+            id: format!("l-{}", &uuid::Uuid::new_v4().to_string()[..10]),
+            vault_id: vault.id.clone(),
+            rel_path: rel_path.clone(),
+            host_id,
+            session_id,
+            role,
+            title_snapshot,
+            tool_snapshot,
+            created_at: now_ms(),
+        };
+        self.store.upsert_link(&link)?;
+        self.emit_changed("links", Some(&vault.id), Some(&rel_path));
+        Ok(serde_json::to_value(link)?)
+    }
+
+    fn cmd_links_remove(&self, args: &Value) -> Result<Value> {
+        if let Some(id) = args["id"].as_str().filter(|s| !s.trim().is_empty()) {
+            let removed = self.store.remove_link_by_id(id)?;
+            if let Some((vid, rp)) = removed {
+                self.emit_changed("links", Some(&vid), Some(&rp));
+                return Ok(json!({ "removed": true }));
+            }
+            return Ok(json!({ "removed": false }));
+        }
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let rel_path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let host_id = req_str(args, "hostId")?;
+        let session_id = req_str(args, "sessionId")?;
+        let removed = self.store.remove_link(&vault.id, &rel_path, &host_id, &session_id)?;
+        if removed {
+            self.emit_changed("links", Some(&vault.id), Some(&rel_path));
+        }
+        Ok(json!({ "removed": removed }))
+    }
+
+    pub(crate) fn cmd_undo(&self, args: &Value) -> Result<Value> {
+        let undo_id = req_str(args, "undoId")?;
+        let Some(entry) = self.store.get_history(&undo_id)? else {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.undoNotFound",
+                "Undo record not found or already applied",
+            ));
+        };
+        let vault = self.resolve_vault(Some(&entry.vault_id))?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let root = Path::new(&vault.root_path);
+        let rel_path = ensure_markdown_path(&entry.rel_path)?;
+        let full = resolve_in_vault(root, &rel_path, false)?;
+        match entry.kind.as_str() {
+            "create" => {
+                if let (Ok(cur), Some(exp)) = (std::fs::read_to_string(&full), entry.after_raw.as_deref()) {
+                    if cur != exp {
+                        bail!(AppError::coded(
+                            error_codes::CONFLICT,
+                            "notes.undoConflict",
+                            "Note was modified after creation; cannot undo automatically",
+                        ));
+                    }
+                    let _ = std::fs::remove_file(&full);
+                }
+            }
+            "overwrite" => {
+                if let (Ok(cur), Some(exp)) = (std::fs::read_to_string(&full), entry.after_raw.as_deref()) {
+                    if cur != exp {
+                        bail!(AppError::coded(
+                            error_codes::CONFLICT,
+                            "notes.undoConflict",
+                            "Note was modified after that edit; cannot undo automatically",
+                        ));
+                    }
+                }
+                if let Some(prev) = entry.before_raw {
+                    atomic_write(&full, prev.as_bytes())?;
+                }
+            }
+            "delete" => {
+                if full.exists() {
+                    bail!(AppError::coded(
+                        error_codes::CONFLICT,
+                        "notes.undoConflict",
+                        "A note already exists at the original path",
+                    ));
+                }
+                if let Some(prev) = entry.before_raw {
+                    atomic_write(&full, prev.as_bytes())?;
+                }
+                // Remove the trashed backup copy so undo does not leave duplicate files in `.trash/`
+                if let Some(trash_rel) = entry.from_path.as_deref().filter(|p| p.starts_with(".trash/")) {
+                    if let Ok(trash_full) = resolve_in_vault(root, trash_rel, true) {
+                        if trash_full.is_file() {
+                            let _ = std::fs::remove_file(&trash_full);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.store.delete_history(&undo_id)?;
+        self.refresh_vault(&vault)?;
+        self.emit_changed("note", Some(&vault.id), Some(&entry.rel_path));
+        Ok(json!({ "undone": true, "vaultId": vault.id, "path": entry.rel_path }))
+    }
+
+    fn cmd_resolve_pending(&self, args: &Value) -> Result<Value> {
+        let pending_id = req_str(args, "pendingId")?;
+        let approve = args["approve"].as_bool().unwrap_or(false);
+        let Some(pw) = self.store.get_pending(&pending_id)? else {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.pendingNotFound",
+                "Pending write not found",
+            ));
+        };
+        if !approve {
+            self.store.delete_pending(&pending_id)?;
+            self.emit_changed("pending", Some(&pw.vault_id), Some(&pw.rel_path));
+            return Ok(json!({ "applied": false }));
+        }
+        let vault = self.resolve_vault(Some(&pw.vault_id))?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let force = args["force"].as_bool().unwrap_or(false);
+        let res = match pw.op.as_str() {
+            "delete" => {
+                if !force {
+                    if let Some(ref base_etag) = pw.base_etag {
+                        let (_, disk_etag) = self.get_raw_file_with_etag(&vault, &pw.rel_path)?;
+                        if &disk_etag != base_etag {
+                            return Err(AppError::coded(
+                                error_codes::CONFLICT,
+                                "notes.conflict",
+                                "Note was modified externally on disk",
+                            )
+                            .param("diskEtag", disk_etag)
+                            .into());
+                        }
+                    }
+                }
+                self.delete_locked(&vault, &json!({ "vaultId": vault.id, "path": pw.rel_path }), "user")?
+            }
+            "create" => {
+                let raw = args["editedRaw"]
+                    .as_str()
+                    .or(pw.proposed_raw.as_deref())
+                    .unwrap_or("");
+                let (folder, stem) = split_folder_stem(&pw.rel_path);
+                self.create_locked(
+                    &vault,
+                    &json!({ "vaultId": vault.id, "folder": folder, "title": stem, "raw": raw, "openIfExists": false }),
+                    "user",
+                )?
+            }
+            _ => {
+                let raw = args["editedRaw"]
+                    .as_str()
+                    .or(pw.proposed_raw.as_deref())
+                    .unwrap_or("");
+                let mut save_args = json!({ "vaultId": vault.id, "path": pw.rel_path, "raw": raw });
+                if !force {
+                    let expected = args["expectedEtag"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .or(pw.base_etag.as_deref());
+                    if let Some(etag) = expected {
+                        save_args["expectedEtag"] = json!(etag);
+                    }
+                }
+                self.save_locked(&vault, &save_args, "user")?
+            }
+        };
+        // Delete pending record only AFTER disk mutation succeeds so failures never lose the staged proposal
+        self.store.delete_pending(&pending_id)?;
+        self.emit_changed("pending", Some(&vault.id), Some(&pw.rel_path));
+        Ok(json!({ "applied": true, "result": res }))
+    }
+
+    fn cmd_pending_list(&self, args: &Value) -> Result<Value> {
+        let vid = args["vaultId"].as_str().filter(|s| !s.is_empty());
+        let path = args["path"].as_str().filter(|s| !s.is_empty());
+        let list: Vec<PendingWrite> = self
+            .store
+            .list_pending()?
+            .into_iter()
+            .filter(|pw| vid.map_or(true, |v| pw.vault_id == v) && path.map_or(true, |p| pw.rel_path == p))
+            .collect();
+        Ok(json!({ "pending": list }))
+    }
+
+    fn cmd_session_policy_set(&self, args: &Value) -> Result<Value> {
+        let host = req_str(args, "hostId")?;
+        let sid = req_str(args, "sessionId")?;
+        let mut map = self.session_policies.lock().unwrap();
+        match args.get("policy").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            Some(wp) if matches!(wp, "direct" | "confirm" | "readonly") => {
+                map.insert((host, sid), wp.to_string());
+                Ok(json!({ "ok": true, "policy": wp }))
+            }
+            Some(other) => bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidWritePolicy",
+                format!("Unsupported writePolicy: {other}"),
+            )),
+            None => {
+                map.remove(&(host, sid));
+                Ok(json!({ "ok": true, "policy": Value::Null }))
+            }
+        }
+    }
+
+    fn cmd_settings_set(&self, args: &Value) -> Result<Value> {
+        let mut s = self.store.get_settings()?;
+        if let Some(v) = args["mcpEnabled"].as_bool() {
+            s.mcp_enabled = v;
+        }
+        if let Some(wp) = args["writePolicy"].as_str() {
+            if matches!(wp, "direct" | "confirm" | "readonly") {
+                s.write_policy = wp.to_string();
+            } else {
+                bail!(AppError::coded(
+                    error_codes::INVALID_PARAMS,
+                    "notes.invalidWritePolicy",
+                    format!("Unsupported writePolicy: {wp}"),
+                ));
+            }
+        }
+        if let Some(vid) = args["activeVaultId"].as_str() {
+            let _ = self.resolve_vault(Some(vid))?;
+            s.active_vault_id = Some(vid.to_string());
+        }
+        self.store.save_settings(&s)?;
+        self.emit_changed("settings", s.active_vault_id.as_deref(), None);
+        Ok(serde_json::to_value(s)?)
+    }
+
+    pub(crate) fn get_detail_after_refresh(
+        &self,
+        vault: &VaultConfig,
+        rel_path: &str,
+        sessions: Vec<NoteSessionLink>,
+    ) -> Result<NoteDetail> {
+        self.refresh_vault(vault)?;
+        let g = self.indexes.read().unwrap();
+        let empty = VaultIndex::default();
+        let idx = g.get(&vault.id).unwrap_or(&empty);
+        idx.detail(vault, rel_path, sessions)
+    }
+
+    pub(crate) fn read_linked_note_summaries(&self, vault: &VaultConfig, outlinks: &[crate::types::OutlinkRef]) -> Vec<Value> {
+        let g = self.indexes.read().unwrap();
+        let Some(idx) = g.get(&vault.id) else {
+            return vec![];
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for l in outlinks {
+            let Some(rp) = &l.resolved_path else { continue };
+            if !seen.insert(rp.clone()) {
+                continue;
+            }
+            if let Some(n) = idx.notes.get(rp) {
+                out.push(json!({
+                    "path": n.meta.path,
+                    "title": n.meta.title,
+                    "status": n.meta.status,
+                    "tags": n.meta.tags,
+                    "excerpt": n.meta.excerpt,
+                }));
+            }
+            if out.len() >= 12 {
+                break;
+            }
+        }
+        out
+    }
+
+    pub(crate) fn queue_pending_write(&self, pw: PendingWrite) -> Result<()> {
+        self.store.push_pending(&pw)?;
+        self.emit_changed("pending", Some(&pw.vault_id), Some(&pw.rel_path));
+        Ok(())
+    }
+
+    pub(crate) fn get_raw_file_with_etag(&self, vault: &VaultConfig, rel_path: &str) -> Result<(String, String)> {
+        let clean = ensure_markdown_path(rel_path)?;
+        let full = resolve_in_vault(Path::new(&vault.root_path), &clean, false)?;
+        let md = std::fs::metadata(&full).map_err(|_| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.notFound",
+                format!("Note not found: {clean}"),
+            )
+        })?;
+        if !md.is_file() {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.notFound",
+                format!("Note not found: {clean}"),
+            ));
+        }
+        if md.len() as usize > MAX_NOTE_BYTES {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.tooLarge",
+                "Note exceeds 2 MiB size limit",
+            ));
+        }
+        let bytes = std::fs::read(&full).map_err(|_| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.notFound",
+                format!("Note not found: {clean}"),
+            )
+        })?;
+        let etag = make_etag(crate::vault::meta_mtime_ms(&md), &bytes);
+        let raw = String::from_utf8_lossy(&bytes).to_string();
+        Ok((raw, etag))
+    }
+
+    pub(crate) fn parse_meta_for_path(&self, vault: &VaultConfig, rel_path: &str) -> Option<NoteMeta> {
+        let clean = ensure_markdown_path(rel_path).ok()?;
+        let full = resolve_in_vault(Path::new(&vault.root_path), &clean, false).ok()?;
+        let md = std::fs::metadata(&full).ok()?;
+        if !md.is_file() || md.len() as usize > MAX_NOTE_BYTES {
+            return None;
+        }
+        let raw = std::fs::read_to_string(&full).ok()?;
+        Some(index_from_raw(&vault.id, &clean, &raw, &md, false).meta)
+    }
+}
+
+fn is_dir_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .ok()
+        .map(|mut it| it.next().is_none())
+        .unwrap_or(false)
+}
+
+fn req_str(v: &Value, key: &str) -> Result<String> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "common.missingParam",
+                format!("Missing parameter: {key}"),
+            )
+            .param("param", key)
+            .into()
+        })
+}
+
+fn split_folder_stem(rel_path: &str) -> (String, String) {
+    let clean = rel_path.strip_suffix(".md").unwrap_or(rel_path);
+    match clean.rsplit_once('/') {
+        Some((f, s)) => (f.to_string(), s.to_string()),
+        None => (String::new(), clean.to_string()),
+    }
+}

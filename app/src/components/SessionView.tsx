@@ -32,6 +32,8 @@ import { StatusLine } from './StatusLine';
 import { BgTasks } from './BgTasks';
 import { UsageDialog } from './UsageDialog';
 import { SessionMemoryDrawer } from './MemoryView';
+import { SessionNotesTab } from './notes/SessionNotesTab';
+import { dismissNoteActivity, notesCall, useNotesState } from '../notes';
 import { SessionBotBar } from './BotsSection';
 import { BrowserSessionView } from './BrowserSessionView';
 import { NATIVE_WEB } from './NativeWeb';
@@ -222,6 +224,13 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const [sideMenuAnchor, setSideMenuAnchor] = useState<{ right: number; bottom: number } | null>(null);
   const [usage, setUsage] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
+  const noteActivities = useNotesState((s) => s.activities);
+  const sessionNoteActivities = useMemo(
+    () => noteActivities.filter((a) => !a.dismissed && a.sessionId === sessionId),
+    [noteActivities, sessionId],
+  );
+  useBack(notesOpen, () => setNotesOpen(false));
   const [recovering, setRecovering] = useState(false);
   const split = useRef<HTMLDivElement>(null);
   const panelDragCleanupRef = useRef<(() => void) | null>(null);
@@ -846,6 +855,18 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 <Icon name="panelBottom" size={16} />
               </button>
             )}
+            {!filesOnly && !browserOnly && isChatMode && (
+              <button
+                type="button"
+                className={`head-toggle-btn ${notesOpen ? 'active' : ''}`}
+                aria-pressed={notesOpen}
+                title={getT('notes')('notes')}
+                aria-label={getT('notes')('notes')}
+                onClick={() => setNotesOpen((v) => !v)}
+              >
+                <Icon name="note" size={16} />
+              </button>
+            )}
             {!filesOnly && !browserOnly && (
               <button
                 type="button"
@@ -875,6 +896,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                   sessionMenu(hostId, info, {
                     inSession: true,
                     onMemory: () => setMemoryOpen(true),
+                    onNotes: () => setNotesOpen(true),
                     onNewSideChat: isChatMode && connected && !info.sideChat ? () => void startSideChat({ hostId, parent: info }).catch(errorToast) : undefined,
                     onPromptOutline: isChatMode ? toggleOutlineBtn : undefined,
                     outlineActive,
@@ -1099,6 +1121,98 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                   )}
                 </div>
               )}
+              {sessionNoteActivities.length > 0 && (
+                <div className="note-activity-bar">
+                  {sessionNoteActivities.slice(0, 3).map((act) => {
+                    const tn = getT('notes');
+                    const label =
+                      act.action === 'created'
+                        ? tn('aiActivityCreated', { title: act.title || act.path })
+                        : act.action === 'deleted'
+                          ? tn('aiActivityDeleted', { title: act.title || act.path })
+                          : act.action === 'pending_write'
+                            ? tn('aiActivityPending', { title: act.title || act.path })
+                            : tn('aiActivityUpdated', { title: act.title || act.path });
+                    return (
+                      <div key={act.id} className="note-activity-card">
+                        <Icon name="note" size={14} />
+                        <span className="note-activity-text truncate">{label}</span>
+                        <div className="note-activity-acts">
+                          {act.path && (
+                            <button
+                              type="button"
+                              className="btn small"
+                              onClick={() => navigate({ kind: 'notes', vaultId: act.vaultId, path: act.path, src: act.src || undefined })}
+                            >
+                              {tn('viewNote')}
+                            </button>
+                          )}
+                          {act.undoId && (
+                            <button
+                              type="button"
+                              className="btn small"
+                              onClick={async () => {
+                                try {
+                                  await notesCall('notes.undo', { undoId: act.undoId }, act.src || undefined);
+                                  dismissNoteActivity(act.id);
+                                  toast(tn('undone'));
+                                } catch (e) {
+                                  errorToast(e);
+                                }
+                              }}
+                            >
+                              <Icon name="undo" size={12} />
+                              <span>{tn('undo')}</span>
+                            </button>
+                          )}
+                          {act.pendingId && (
+                            <>
+                              <button
+                                type="button"
+                                className="btn primary small"
+                                onClick={async () => {
+                                  try {
+                                    await notesCall('notes.resolvePending', { pendingId: act.pendingId, approve: true }, act.src || undefined);
+                                    dismissNoteActivity(act.id);
+                                    toast(tn('saved'));
+                                  } catch (e) {
+                                    errorToast(e);
+                                  }
+                                }}
+                              >
+                                {tn('approve')}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn small"
+                                onClick={async () => {
+                                  try {
+                                    await notesCall('notes.resolvePending', { pendingId: act.pendingId, approve: false }, act.src || undefined);
+                                    dismissNoteActivity(act.id);
+                                  } catch (e) {
+                                    errorToast(e);
+                                  }
+                                }}
+                              >
+                                {tn('reject')}
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 22, height: 22 }}
+                            onClick={() => dismissNoteActivity(act.id)}
+                            aria-label={tn('close')}
+                          >
+                            <Icon name="x" size={12} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
               <Composer
                 hostId={hostId}
                 info={info}
@@ -1172,6 +1286,25 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
       )}
       {usage && <UsageDialog hostId={hostId} info={info} onClose={() => setUsage(false)} />}
       {memoryOpen && connected && <SessionMemoryDrawer hostId={hostId} cwd={info.cwd} onClose={() => setMemoryOpen(false)} />}
+      {notesOpen && (
+        <div className="modal-bg" onClick={() => setNotesOpen(false)}>
+          <div className="modal ui-modal notes-session-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="ui-modal-hd">
+              <h3>{getT('notes')('notes')}</h3>
+              <button type="button" className="icon-btn" onClick={() => setNotesOpen(false)} aria-label={getT('notes')('close')}>
+                <Icon name="x" size={15} />
+              </button>
+            </div>
+            <div className="ui-modal-body" style={{ padding: 0 }}>
+              <SessionNotesTab
+                hostId={hostId}
+                sessionId={sessionId}
+                projectName={shortPath(info.worktree?.repoRoot ?? info.cwd, home).split(/[\\/]/).filter(Boolean).pop()}
+              />
+            </div>
+          </div>
+        </div>
+      )}
       {isChatMode && mobileViewport && (
         <PromptOutlineSheet
           open={outlineMode !== 'none'}

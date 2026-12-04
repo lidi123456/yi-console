@@ -6,6 +6,9 @@ import { Icon } from './components/Icon';
 import { NewSessionPage } from './components/NewSession';
 import { SessionView } from './components/SessionView';
 import { MemoryView } from './components/MemoryView';
+import { NotesView } from './components/notes/NotesView';
+import { QuickCaptureHost } from './components/notes/QuickCaptureModal';
+import { NoteQuickSwitcherHost } from './components/notes/NoteQuickSwitcher';
 import { Sidebar } from './components/Sidebar';
 import { SettingsSpace } from './components/settings/SettingsSpace';
 import { StatsView } from './components/StatsView';
@@ -77,6 +80,8 @@ function Main() {
       return <PortsView key={view.hostId} hostId={view.hostId} />;
     case 'memory':
       return <MemoryView key={view.hostId + (view.cwd ?? '')} hostId={view.hostId} cwd={view.cwd} />;
+    case 'notes':
+      return <NotesView key={`${view.src ?? ''}:${view.vaultId ?? ''}`} vaultId={view.vaultId} path={view.path} src={view.src} />;
     case 'stats':
       return <StatsView key={view.hostId} hostId={view.hostId} />;
     case 'bot':
@@ -143,6 +148,8 @@ export function App() {
       <AccountManagerHost />
       <BrowserProfileModalHost />
       <Palette />
+      <QuickCaptureHost />
+      <NoteQuickSwitcherHost />
       <ContinueCliModalHost />
       <Toasts />
       <Lightbox />

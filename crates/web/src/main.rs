@@ -95,6 +95,8 @@ async fn main() -> Result<()> {
     };
     #[cfg(not(feature = "bots"))]
     let _ = a.bots;
+    std::fs::create_dir_all(&a.data)?;
+    let _notes = yi_notes::start(&hub, &a.data, "yi-web")?;
     let listener = TcpListener::bind(&a.listen).await?;
     println!("Yi Console Web: http://{}/?token={}", a.listen, a.token);
     let dist = Arc::new(a.dist);
