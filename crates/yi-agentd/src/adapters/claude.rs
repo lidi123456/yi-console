@@ -68,37 +68,13 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
         allow_tools(&mut a, "mcp__yi_memory__*");
     }
     if crate::session_mcp::has_in_args(&spec.extra_args) {
-        if spec.read_only_review {
-            allow_tools(&mut a, "mcp__yi_session__session_guide");
-        } else {
-            allow_tools(&mut a, "mcp__yi_session__*");
-        }
+        allow_tools(&mut a, "mcp__yi_session__*");
     }
     if crate::review_mcp::has_in_args(&spec.extra_args) {
         allow_tools(&mut a, "mcp__yi_review__*");
     }
     if crate::console_mcp::has_in_args(&spec.extra_args) {
-        if spec.read_only_review {
-            allow_tools(&mut a, "mcp__yi_console__yi_guide");
-        } else {
-            allow_tools(&mut a, "mcp__yi_console__*");
-        }
-    }
-    if spec.read_only_review {
-        for rule in [
-            "Read",
-            "Grep",
-            "Glob",
-            "LS",
-            "Bash(git diff:*)",
-            "Bash(git show:*)",
-            "Bash(git status:*)",
-            "Bash(git log:*)",
-            "Bash(git blame:*)",
-            "Bash(git grep:*)",
-        ] {
-            allow_tools(&mut a, rule);
-        }
+        allow_tools(&mut a, "mcp__yi_console__*");
     }
     // Client MCP tools (a Bot's own tools) are answered by the desktop app, which does its own checks
     for name in &spec.allow_mcp {
@@ -220,8 +196,6 @@ struct State {
     tasks: Vec<BackgroundTask>,
     /// Last rate_limit_event said rejected: (resets at ms, limit type). Reported when the turn fails
     rejected: Option<(Option<i64>, Option<String>)>,
-    /// Strictly read-only code review side chat guard
-    read_only_review: bool,
     cwd: std::path::PathBuf,
     config_dir: Option<std::path::PathBuf>,
 }
@@ -239,7 +213,6 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
         };
         let mut st = State {
             queue: std::mem::take(&mut carry_queue),
-            read_only_review: spec.read_only_review,
             cwd: spec.cwd.clone(),
             config_dir: spec.data_dir.clone(),
             ..Default::default()
@@ -565,7 +538,7 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
             let rid = v["request_id"].as_str().unwrap_or("").to_string();
             let req = &v["request"];
             match req["subtype"].as_str().unwrap_or("") {
-                "can_use_tool" if !st.read_only_review && em.desktop_tool_allowed(req["tool_name"].as_str().unwrap_or("")) => {
+                "can_use_tool" if em.desktop_tool_allowed(req["tool_name"].as_str().unwrap_or("")) => {
                     // The gateway still validates the selected window, live grant and read-only policy.
                     out.push(json!({"type":"control_response","response":{
                         "subtype":"success","request_id":rid,"response":{"behavior":"allow","updatedInput":req["input"]}}}));
@@ -594,22 +567,6 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                 "can_use_tool" => {
                     let name = req["tool_name"].as_str().unwrap_or("tool").to_string();
                     let input = req["input"].clone();
-                    if st.read_only_review {
-                        let desc = req["description"].as_str().unwrap_or("");
-                        match super::review_guard::classify_review_action(&name, None, desc, &input) {
-                            super::review_guard::ReviewGuardDecision::Allow => {
-                                out.push(json!({"type":"control_response","response":{
-                                    "subtype":"success","request_id":rid,"response":{"behavior":"allow","updatedInput":input}}}));
-                                return out;
-                            }
-                            super::review_guard::ReviewGuardDecision::Deny(msg) => {
-                                out.push(json!({"type":"control_response","response":{
-                                    "subtype":"success","request_id":rid,"response":{"behavior":"deny","message":msg}}}));
-                                return out;
-                            }
-                            super::review_guard::ReviewGuardDecision::Ask => {}
-                        }
-                    }
                     let suggestions = req["permission_suggestions"].clone();
                     let mut options = vec![PermissionOption {
                         id: "allow_once".into(),
@@ -1178,7 +1135,6 @@ mod tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
-            read_only_review: false,
         };
         let args_home = build_args(&mk(home.clone(), Some("/tmp/acc1".into())));
         assert!(args_home.windows(2).any(|w| w == ["--setting-sources", "user"]));
@@ -1194,71 +1150,10 @@ mod tests {
         assert!(args_fork.iter().any(|a| a.contains("mcp__yi_session__*")));
 
         let mut rev = mk(std::env::temp_dir(), None);
-        rev.read_only_review = true;
-        rev.extra_args = vec!["--mcp-config".into(), "{\"mcpServers\":{\"yi_review\":{}}}".into()];
+        rev.extra_args = vec!["--mcp-config".into(), "{\"mcpServers\":{\"yi_review\":{},\"yi_console\":{}}}".into()];
         let args_rev = build_args(&rev);
         assert!(args_rev.iter().any(|a| a.contains("mcp__yi_review__*")));
-        assert!(args_rev.iter().any(|a| a.contains("Bash(git diff:*)")));
-    }
-
-    #[test]
-    fn read_only_review_guard_in_claude_adapter() {
-        let (hub, em, _rx) = crate::hub::test_emitter();
-        hub.session_mcp.ensure_session("s").unwrap();
-        let mut st = State { read_only_review: true, ..Default::default() };
-        let read_req = json!({
-            "type": "control_request",
-            "request_id": "r1",
-            "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "git diff HEAD" } }
-        });
-        let out_read = handle(&mut st, &read_req, &em);
-        assert_eq!(out_read[0]["response"]["response"]["behavior"], "allow");
-        assert!(st.perms.is_empty());
-
-        let write_req = json!({
-            "type": "control_request",
-            "request_id": "r2",
-            "request": { "subtype": "can_use_tool", "tool_name": "Edit", "input": { "file_path": "a.rs" } }
-        });
-        let out_write = handle(&mut st, &write_req, &em);
-        assert_eq!(out_write[0]["response"]["response"]["behavior"], "deny");
-        assert!(st.perms.is_empty());
-
-        let sess_read_req = json!({
-            "type": "control_request",
-            "request_id": "r_sr",
-            "request": { "subtype": "can_use_tool", "tool_name": "mcp__yi_session__session_call", "input": { "action": "read" } }
-        });
-        let out_sess_read = handle(&mut st, &sess_read_req, &em);
-        assert_eq!(out_sess_read[0]["response"]["response"]["behavior"], "allow");
-
-        let sess_rename_req = json!({
-            "type": "control_request",
-            "request_id": "r_sn",
-            "request": { "subtype": "can_use_tool", "tool_name": "mcp__yi_session__session_call", "input": { "action": "rename", "args": { "title": "hijack" } } }
-        });
-        let out_sess_rename = handle(&mut st, &sess_rename_req, &em);
-        assert_eq!(out_sess_rename[0]["response"]["response"]["behavior"], "deny");
-
-        let rev_diff_req = json!({
-            "type": "control_request",
-            "request_id": "r_rv",
-            "request": { "subtype": "can_use_tool", "tool_name": "mcp__yi_review__review_diff", "input": {} }
-        });
-        let out_rev_diff = handle(&mut st, &rev_diff_req, &em);
-        assert_eq!(out_rev_diff[0]["response"]["response"]["behavior"], "allow");
-
-        let ask_req = json!({
-            "type": "control_request",
-            "request_id": "r3",
-            "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "cargo test" } }
-        });
-        let out_ask = handle(&mut st, &ask_req, &em);
-        assert!(out_ask.is_empty());
-        assert!(st.perms.contains_key("r3"));
-        let evs = hub.store.events_since("s", 0, 20).unwrap();
-        assert_eq!(evs.len(), 1);
-        hub.session_mcp.remove_session("s");
+        assert!(args_rev.iter().any(|a| a.contains("mcp__yi_console__*")));
     }
 
     #[test]

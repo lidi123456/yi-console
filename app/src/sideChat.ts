@@ -1,7 +1,7 @@
 import { getComposerSnapshot } from './composerState';
 import { addContextRefToChat, type ContextRefInput } from './contextRefs';
 import { getT } from './i18n';
-import { permModes } from './perm';
+import { inheritPermMode, permModes } from './perm';
 import { getSession, hostStatus, loadSession, skey, toast } from './store';
 import { rpc } from './transport';
 import { TOOL_LABEL, type HubEvent, type SessionInfo, type ToolKind } from './types';
@@ -15,7 +15,7 @@ export const isSideTab = (t: string) => t.startsWith(SIDE_PREFIX);
 export const sideTabSession = (t: string) => t.slice(SIDE_PREFIX.length);
 export const sideTabPath = (sid: string) => SIDE_PREFIX + sid;
 
-/** Read-only default permission mode for a side chat (`plan` where supported, else `default`) */
+/** Fallback permission mode for standalone side chats without a parent session (e.g. Notes AI side chat) */
 export function defaultSidePerm(tool: ToolKind): string {
   return permModes(tool, 'structured').some((m) => m[0] === 'plan') ? 'plan' : 'default';
 }
@@ -46,6 +46,7 @@ export async function startSideChat(opts: {
   parent: SessionInfo;
   prompt?: string;
   tool?: ToolKind;
+  permissionMode?: string;
 }): Promise<SessionInfo | null> {
   const { hostId, parent } = opts;
   const prompt = opts.prompt?.trim() ?? '';
@@ -62,7 +63,7 @@ export async function startSideChat(opts: {
     cwd: parent.cwd,
     parentId: parent.id,
     sideChat: true,
-    permissionMode: defaultSidePerm(tool),
+    permissionMode: inheritPermMode(tool, opts.permissionMode ?? parent.permissionMode, 'structured'),
     ...(sameTool && parent.model ? { model: parent.model } : {}),
     ...(sameTool && parent.effort ? { effort: parent.effort } : {}),
     ...(sameTool && parent.accountId ? { accountId: parent.accountId } : {}),

@@ -636,19 +636,15 @@ export function Composer({
           ]
         : []),
       { key: 'b-model', label: 'model', desc: t('switchModel'), group: 'Yi Console', icon: 'chat', apply: () => (clearSlash(), window.dispatchEvent(new CustomEvent(OPEN_MODEL, { detail: { sessionId: info.id } }))) },
-      ...(info.review
-        ? []
-        : [
-            { key: 'b-mode', label: 'mode', desc: t('permissionModeCurrent', { v: permLabel(info.permissionMode) }), group: 'Yi Console', icon: 'shield', apply: () => (clearSlash(), setPermOpen(true)) },
-            ...permModes(info.tool, info.mode).map(([id, label, desc]) => ({
-              key: `b-mode-${id}`,
-              label: `mode ${id}`,
-              desc: `${label}${tUtil('colonSep')}${desc}`,
-              group: 'Yi Console',
-              icon: 'shield',
-              apply: () => (clearSlash(), setPermMode(hostId, info, id)),
-            })),
-          ]),
+      { key: 'b-mode', label: 'mode', desc: t('permissionModeCurrent', { v: permLabel(info.permissionMode) }), group: 'Yi Console', icon: 'shield', apply: () => (clearSlash(), setPermOpen(true)) },
+      ...permModes(info.tool, info.mode).map(([id, label, desc]) => ({
+        key: `b-mode-${id}`,
+        label: `mode ${id}`,
+        desc: `${label}${tUtil('colonSep')}${desc}`,
+        group: 'Yi Console',
+        icon: 'shield',
+        apply: () => (clearSlash(), setPermMode(hostId, info, id)),
+      })),
       ...(!compact && info.tool === 'codex'
         ? [{ key: 'b-diff', label: 'diff', desc: t('viewWorkspaceChangesSameAs'), group: 'Yi Console', icon: 'edit' as const, apply: () => (clearSlash(), showChanges(hostId, info.id)) }]
         : []),
@@ -669,7 +665,7 @@ export function Composer({
           ]
         : []),
     ];
-    const insertIdx = Math.max(0, builtin.findIndex((b) => b.key === 'b-model') + 1 + (info.review ? 0 : 1 + permModes(info.tool, info.mode).length));
+    const insertIdx = Math.max(0, builtin.findIndex((b) => b.key === 'b-model') + 2 + permModes(info.tool, info.mode).length);
     if (info.mode !== 'terminal')
       builtin.splice(insertIdx, 0, {
         key: 'b-compact',
@@ -1053,7 +1049,6 @@ export function Composer({
   };
 
   const cyclePerm = () => {
-    if (info.review) return;
     setPermMode(hostId, info, nextPerm(info.tool, info.mode, info.permissionMode));
   };
 
@@ -1331,21 +1326,14 @@ export function Composer({
               e.target.value = '';
             }}
           />
-          {info.review ? (
-            <span className="tool-chip readonly-lock" title={t('reviewReadonlyModeLocked')}>
-              <Icon name="shield" size={12} />
-              <span>{t('readonlyLockedLabel')}</span>
-            </span>
-          ) : (
-            <PermPicker
-              tool={info.tool}
-              mode={info.mode}
-              value={info.permissionMode}
-              onChange={(m) => setPermMode(hostId, info, m)}
-              open={permOpen}
-              setOpen={setPermOpen}
-            />
-          )}
+          <PermPicker
+            tool={info.tool}
+            mode={info.mode}
+            value={info.permissionMode}
+            onChange={(m) => setPermMode(hostId, info, m)}
+            open={permOpen}
+            setOpen={setPermOpen}
+          />
           <button
             className="tool-chip"
             title={t('slashCommandsSnippets')}

@@ -5496,6 +5496,7 @@ export function FilePanel({
           cwd={cwd}
           parentSessionId={sessionId}
           currentTool={sessInfo?.tool}
+          parentPermissionMode={sessInfo?.permissionMode}
           currentBranch={git.branch}
           branchesInfo={branchesInfo}
           defaultScope={diffScope === 'branch' ? 'branch' : 'uncommitted'}

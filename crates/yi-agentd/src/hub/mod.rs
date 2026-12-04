@@ -551,6 +551,20 @@ pub fn permission_modes(tool: ToolKind, mode: SessionMode) -> &'static [&'static
     }
 }
 
+/// Resolve an inherited permission mode for a child session (review or side chat):
+/// keep the parent's mode when supported by the target tool, otherwise fall back to `"default"`.
+pub fn inherit_permission_mode(tool: ToolKind, mode: SessionMode, parent_mode: Option<&str>) -> String {
+    let want = parent_mode
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default");
+    if permission_modes(tool, mode).contains(&want) {
+        want.to_string()
+    } else {
+        "default".to_string()
+    }
+}
+
 pub struct Hub {
     pub store: Store,
     sessions: Mutex<HashMap<String, Arc<SessionRt>>>,
@@ -1854,7 +1868,7 @@ impl Hub {
         }
         let system_prompt = info.append_system_prompt.clone().filter(|_| structured_ai);
         // A new tool session has not seen the prompt yet; `launch` also sets this after the prompt changed
-        let system_notice = (system_prompt.is_some() || info.review.is_some()) && resume.is_none();
+        let system_notice = system_prompt.is_some() && resume.is_none();
         let memory_notice = memory_prompt.is_some() && resume.is_none();
         let account_handoff = if info.mode == SessionMode::Structured
             && matches!(info.tool, ToolKind::Codex | ToolKind::Cursor)
@@ -1913,7 +1927,6 @@ impl Hub {
             account_handoff,
             fork_session,
             fork_fallback_handoff,
-            read_only_review: info.review.is_some(),
         })
     }
 
@@ -1958,7 +1971,7 @@ impl Hub {
                 }
             }
             if std::mem::take(&mut proc.prompt_dirty) {
-                spec.system_notice = spec.system_prompt.is_some() || spec.read_only_review;
+                spec.system_notice = spec.system_prompt.is_some();
             }
             proc.generation += 1;
             let gen = proc.generation;
@@ -2445,9 +2458,6 @@ impl Hub {
                         "Approval mode in terminal mode is fixed at startup; start a new session to change it",
                     )
                     .into());
-                }
-                if i.review.is_some() {
-                    return Err(AppError::forbidden("perm.reviewReadOnly", "Code review sessions are locked to read-only mode").into());
                 }
                 if !permission_modes(i.tool, i.mode).contains(&mode) {
                     return Err(AppError::unsupported(

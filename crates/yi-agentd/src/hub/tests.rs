@@ -1637,7 +1637,6 @@ fn launch_if_stopped_preserves_existing_process_when_resume_races_deliver() {
         account_handoff: None,
         fork_session: false,
         fork_fallback_handoff: None,
-        read_only_review: false,
     };
     let before_gen = rt.proc.lock().unwrap().generation;
     let returned_tx = hub.launch_if_stopped(&rt, spec).unwrap();
@@ -2608,7 +2607,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
 }
 
 #[test]
-fn review_side_chat_skips_parent_context_locks_readonly_and_tags_notify() {
+fn review_side_chat_skips_parent_context_allows_perm_switch_and_tags_notify() {
     let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
     let _parent_rx = live(&hub, "parent", SessionMode::Structured, SessionStatus::Idle, 1);
     let _rev_rx = live(&hub, "rev-1", SessionMode::Structured, SessionStatus::Idle, 2);
@@ -2621,7 +2620,7 @@ fn review_side_chat_skips_parent_context_locks_readonly_and_tags_notify() {
 
         let rrt = hub.get("rev-1").unwrap();
         let mut rinfo = rrt.info.lock().unwrap();
-        rinfo.tool = ToolKind::Claude;
+        rinfo.tool = ToolKind::Antigravity;
         rinfo.parent_id = Some("parent".into());
         rinfo.side_chat = true;
         rinfo.external_id = None;
@@ -2638,8 +2637,13 @@ fn review_side_chat_skips_parent_context_locks_readonly_and_tags_notify() {
     let rev_info = hub.info("rev-1").unwrap();
     assert!(hub.can_native_fork_side(&rev_info).is_none());
 
-    // Permission mode is locked to read-only for review sessions
-    assert!(hub.set_permission_mode("rev-1", "bypass").is_err());
+    // Review sessions share normal permission mode switching
+    hub.set_permission_mode("rev-1", "acceptEdits").unwrap();
+    assert_eq!(hub.info("rev-1").unwrap().permission_mode.as_deref(), Some("acceptEdits"));
+    hub.set_permission_mode("rev-1", "default").unwrap();
+    assert_eq!(hub.info("rev-1").unwrap().permission_mode.as_deref(), Some("default"));
+    // Unsupported mode still rejected
+    assert!(hub.set_permission_mode("rev-1", "bogus").is_err());
 
     // Notifications carry parentId, sideChat, and review flags
     let mut rx = hub.bus.subscribe();
@@ -2661,6 +2665,118 @@ fn review_side_chat_skips_parent_context_locks_readonly_and_tags_notify() {
         }
     }
     assert!(saw_notify, "expected EV_NOTIFY with review=true");
+}
+
+#[tokio::test]
+async fn child_sessions_inherit_parent_permission_mode_and_block_elevation() {
+    // 1. Unified inheritance & cross-tool fallback
+    assert_eq!(
+        inherit_permission_mode(ToolKind::Antigravity, SessionMode::Structured, Some("bypass")),
+        "bypass"
+    );
+    assert_eq!(
+        inherit_permission_mode(ToolKind::Codex, SessionMode::Structured, Some("auto")),
+        "auto"
+    );
+    assert_eq!(
+        inherit_permission_mode(ToolKind::Cursor, SessionMode::Structured, Some("auto")),
+        "default"
+    );
+    assert_eq!(
+        inherit_permission_mode(ToolKind::Qoder, SessionMode::Structured, Some("plan")),
+        "default"
+    );
+    assert_eq!(
+        inherit_permission_mode(ToolKind::Claude, SessionMode::Structured, None),
+        "default"
+    );
+
+    // 2. AI child spawn permission validation: allows <= caller, rejects elevation / unsupported / unknown
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx = live(&hub, "p-def", SessionMode::Structured, SessionStatus::Idle, 1);
+    let _rx2 = live(&hub, "p-byp", SessionMode::Structured, SessionStatus::Idle, 2);
+    {
+        let rt = hub.get("p-def").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.permission_mode = Some("default".into());
+        hub.store.save_session(&i).unwrap();
+    }
+    {
+        let rt = hub.get("p-byp").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.permission_mode = Some("bypass".into());
+        hub.store.save_session(&i).unwrap();
+    }
+    let def_caller = hub.info("p-def").unwrap();
+    let byp_caller = hub.info("p-byp").unwrap();
+
+    assert_eq!(
+        crate::console_mcp::domains::session::validate_child_permission_mode(&def_caller, Some(ToolKind::Antigravity), None).unwrap(),
+        None
+    );
+    assert_eq!(
+        crate::console_mcp::domains::session::validate_child_permission_mode(&def_caller, Some(ToolKind::Antigravity), Some("plan")).unwrap(),
+        Some("plan".into())
+    );
+    assert!(
+        crate::console_mcp::domains::session::validate_child_permission_mode(&def_caller, Some(ToolKind::Antigravity), Some("bypass")).is_err()
+    );
+    assert_eq!(
+        crate::console_mcp::domains::session::validate_child_permission_mode(&byp_caller, Some(ToolKind::Antigravity), Some("bypass")).unwrap(),
+        Some("bypass".into())
+    );
+    assert!(
+        crate::console_mcp::domains::session::validate_child_permission_mode(&byp_caller, Some(ToolKind::Cursor), Some("auto")).is_err()
+    );
+    assert!(
+        crate::console_mcp::domains::session::validate_child_permission_mode(&byp_caller, Some(ToolKind::Claude), Some("unknown")).is_err()
+    );
+
+    // 3. yi_console role boundary remains enforced for review side chats even in bypass mode
+    let _rev_rx = live(&hub, "rev-byp", SessionMode::Structured, SessionStatus::Idle, 3);
+    {
+        let rt = hub.get("rev-byp").unwrap();
+        let mut r = rt.info.lock().unwrap();
+        r.parent_id = Some("p-byp".into());
+        r.side_chat = true;
+        r.permission_mode = Some("bypass".into());
+        r.review = Some(yi_proto::ReviewMeta {
+            scope: "uncommitted".into(),
+            ..Default::default()
+        });
+        hub.store.save_session(&r).unwrap();
+    }
+    let rev_caller = hub.info("rev-byp").unwrap();
+    let settings = DaemonSettings::default();
+    let (_, diff_act) = crate::console_mcp::CONSOLE_SPEC.find_action(None, "review.diff").unwrap();
+    let (_, start_act) = crate::console_mcp::CONSOLE_SPEC.find_action(None, "review.start").unwrap();
+    let (_, wt_act) = crate::console_mcp::CONSOLE_SPEC.find_action(None, "worktree.enter").unwrap();
+    assert!(crate::console_mcp::policy::action_allowed(&rev_caller, &settings, "review", diff_act).is_ok());
+    assert!(crate::console_mcp::policy::action_allowed(&rev_caller, &settings, "review", start_act).is_err());
+    assert!(crate::console_mcp::policy::action_allowed(&rev_caller, &settings, "worktree", wt_act).is_err());
+
+    // 4. yi_guide context reports `isReview: true` and actual `permissionMode` (never stale `readOnlyReview`)
+    let td = tempfile::tempdir().unwrap();
+    let cmcp = crate::console_mcp::ConsoleMcp::new(td.path().join("tickets"));
+    cmcp.ensure_session("rev-byp", td.path(), false).unwrap();
+    let ticket_json: Value = serde_json::from_slice(
+        &std::fs::read(td.path().join("tickets").join("rev-byp.json")).unwrap(),
+    )
+    .unwrap();
+    let tok = ticket_json["ticket"].as_str().unwrap();
+    let guide = cmcp
+        .mcp(
+            &hub,
+            "rev-byp",
+            tok,
+            json!({"method": "tools/call", "params": {"name": "yi_guide", "arguments": {}}}),
+        )
+        .await
+        .unwrap();
+    let ctx = &guide["structuredContent"]["context"];
+    assert_eq!(ctx["isReview"], true, "{guide}");
+    assert_eq!(ctx["permissionMode"], "bypass", "{guide}");
+    assert!(ctx.get("readOnlyReview").is_none(), "readOnlyReview must not be emitted: {guide}");
 }
 
 #[tokio::test]

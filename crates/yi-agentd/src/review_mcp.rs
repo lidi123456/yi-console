@@ -1,8 +1,8 @@
-//! Strictly read-only code review MCP gateway (`yi_review`).
+//! Read-only code review MCP gateway (`yi_review`).
 //!
-//! Provides pre-authorized read-only review scope and unified diff access to AI review side chats
-//! across all 7 structured providers, while native read/grep/glob and read-only git/rg commands run
-//! directly via the provider's own tools (`adapters/review_guard.rs`).
+//! Provides read-only review scope and unified diff access to AI review side chats
+//! across all 7 structured providers, while native read/grep/glob and shell commands run
+//! directly via the provider's own tools.
 //!
 //! Security boundary:
 //! - Strictly read-only (`review_scope`, `review_diff`).

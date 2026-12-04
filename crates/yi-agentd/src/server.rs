@@ -983,6 +983,7 @@ pub async fn dispatch(
                 model: p["model"].as_str().map(str::to_string),
                 effort: p["effort"].as_str().map(str::to_string),
                 account_id: p["accountId"].as_str().map(str::to_string),
+                permission_mode: p["permissionMode"].as_str().map(str::to_string),
                 focus: p["focus"].as_str().map(str::to_string),
             };
             let (session, meta) = tokio::task::spawn_blocking(move || {

@@ -81,8 +81,6 @@ struct State {
     /// Subagent threads (multi_agent `spawn_agent`), by thread id. app-server streams their notifications on this
     /// connection with their own threadId. Running ones are the session's background tasks
     subs: HashMap<String, SubThread>,
-    /// Strictly read-only code review side chat guard
-    read_only_review: bool,
 }
 
 /// One subagent thread
@@ -123,15 +121,6 @@ fn policy(mode: &str) -> (&'static str, &'static str) {
         "strict" => ("untrusted", "workspace-write"),
         // Approve on request like default, and hand auto mode to Codex's automatic reviewer (see reviewer)
         _ => ("on-request", "workspace-write"),
-    }
-}
-
-fn policy_for(mode: &str, read_only_review: bool) -> (&'static str, &'static str) {
-    if read_only_review {
-        // Read-only sandbox + on-request avoids prompting on trusted read commands while adapter guard handles the rest
-        ("on-request", "read-only")
-    } else {
-        policy(mode)
     }
 }
 
@@ -197,8 +186,8 @@ fn resolve_stale_approvals(
 }
 
 fn apply_permission_mode(st: &mut State, mode: String, em: &Emitter) -> Vec<Value> {
-    let is_bypass = !st.read_only_review && mode == "bypass";
-    let is_accept_edits = !st.read_only_review && mode == "acceptEdits";
+    let is_bypass = mode == "bypass";
+    let is_accept_edits = mode == "acceptEdits";
     st.perm = Some(mode);
     if !is_bypass && !is_accept_edits {
         return vec![];
@@ -270,7 +259,6 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
     };
     let mut st = State {
         effort: spec.effort.clone().filter(|e| !e.is_empty()),
-        read_only_review: spec.read_only_review,
         ..Default::default()
     };
     let init = st.req(
@@ -748,7 +736,7 @@ fn start_turn_with(st: &mut State, tid: String, prompt: &Prompt) -> Value {
         params["effort"] = json!(e);
     }
     if let Some(mode) = &st.perm {
-        let (approval, sandbox) = policy_for(mode, st.read_only_review);
+        let (approval, sandbox) = policy(mode);
         params["approvalPolicy"] = json!(approval);
         params["sandboxPolicy"] = json!({ "type": sandbox_type(sandbox) });
         params["approvalsReviewer"] = json!(reviewer(mode));
@@ -1007,7 +995,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                 out.push(json!({"method":"initialized"}));
                 out.push(st.req(Pending::Models, "model/list", json!({})));
                 let mode = effective_perm(st, spec);
-                let (approval, sandbox) = policy_for(mode, st.read_only_review || spec.read_only_review);
+                let (approval, sandbox) = policy(mode);
                 let mut params = json!({
                     "cwd": spec.cwd.display().to_string(),
                     "approvalPolicy": approval,
@@ -1125,9 +1113,8 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
     // 2) Requests from the server (with an id)
     if !v["id"].is_null() {
         let rid = v["id"].to_string();
-        let read_only_review = st.read_only_review || spec.read_only_review;
         let perm = effective_perm(st, spec);
-        let auto_accept_all = !read_only_review && perm == "bypass";
+        let auto_accept_all = perm == "bypass";
         match method {
             "item/commandExecution/requestApproval" | "execCommandApproval" => {
                 let cmd = params["command"]
@@ -1142,24 +1129,6 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                         })
                     })
                     .unwrap_or_default();
-                if read_only_review {
-                    match super::review_guard::classify_review_action(
-                        "shell",
-                        Some("execute"),
-                        &cmd,
-                        &json!({ "command": cmd }),
-                    ) {
-                        super::review_guard::ReviewGuardDecision::Allow => {
-                            out.push(quick_approval(v, method, params, "accept"));
-                            return out;
-                        }
-                        super::review_guard::ReviewGuardDecision::Deny(_) => {
-                            out.push(quick_approval(v, method, params, "decline"));
-                            return out;
-                        }
-                        super::review_guard::ReviewGuardDecision::Ask => {}
-                    }
-                }
                 if auto_accept_all {
                     out.push(quick_approval(v, method, params, "accept"));
                     return out;
@@ -1177,11 +1146,6 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     )
                 };
                 ask(st, em, v, method, rid, "shell", title, title_detail, codex_options(true));
-            }
-            "item/fileChange/requestApproval" | "applyPatchApproval"
-                if read_only_review =>
-            {
-                out.push(quick_approval(v, method, params, "decline"));
             }
             "item/fileChange/requestApproval" | "applyPatchApproval"
                 if auto_accept_all || perm == "acceptEdits" =>
@@ -1210,9 +1174,6 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     title_detail,
                     codex_options(true),
                 );
-            }
-            "item/permissions/requestApproval" if read_only_review => {
-                out.push(quick_approval(v, method, params, "decline"));
             }
             "item/permissions/requestApproval" if auto_accept_all => {
                 out.push(quick_approval(v, method, params, "accept"));
@@ -2041,50 +2002,7 @@ mod tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
-            read_only_review: false,
         }
-    }
-
-    #[test]
-    fn read_only_review_guard_in_codex_adapter() {
-        assert_eq!(policy_for("plan", true), ("on-request", "read-only"));
-        let (hub, em, _rx) = crate::hub::test_emitter();
-        let sp = spec();
-        let mut st = State { read_only_review: true, ..Default::default() };
-
-        let out_read = handle(
-            &mut st,
-            &sp,
-            &json!({"id": 1, "method": "item/commandExecution/requestApproval", "params": {"command": ["git", "diff", "HEAD"]}}),
-            &em,
-        );
-        assert_eq!(out_read[0]["result"]["decision"], "accept");
-
-        let out_write = handle(
-            &mut st,
-            &sp,
-            &json!({"id": 2, "method": "item/fileChange/requestApproval", "params": {"reason": "edit"}}),
-            &em,
-        );
-        assert_eq!(out_write[0]["result"]["decision"], "decline");
-
-        let out_mut_cmd = handle(
-            &mut st,
-            &sp,
-            &json!({"id": 3, "method": "item/commandExecution/requestApproval", "params": {"command": "rm -rf foo"}}),
-            &em,
-        );
-        assert_eq!(out_mut_cmd[0]["result"]["decision"], "decline");
-
-        let out_ask = handle(
-            &mut st,
-            &sp,
-            &json!({"id": 4, "method": "item/commandExecution/requestApproval", "params": {"command": "cargo test"}}),
-            &em,
-        );
-        assert!(out_ask.is_empty());
-        assert_eq!(st.approvals.len(), 1);
-        assert_eq!(hub.store.events_since("s", 0, 20).unwrap().len(), 1);
     }
 
     fn note(method: &str, thread: &str, extra: Value) -> Value {
@@ -2288,7 +2206,6 @@ mod tests {
     #[test]
     fn plan_mode_uses_on_request_and_read_only() {
         assert_eq!(policy("plan"), ("on-request", "read-only"));
-        assert_eq!(policy_for("plan", false), ("on-request", "read-only"));
         assert_eq!(policy("bypass"), ("never", "danger-full-access"));
         assert_eq!(policy("strict"), ("untrusted", "workspace-write"));
 
@@ -2380,27 +2297,6 @@ mod tests {
         );
         assert!(ask_out.is_empty());
         assert_eq!(st.approvals.len(), 2);
-
-        // Read-only review guard cannot be bypassed
-        let mut rev_st = State {
-            read_only_review: true,
-            ..Default::default()
-        };
-        assert!(handle(
-            &mut rev_st,
-            &sp,
-            &json!({"id": 9, "method": "item/commandExecution/requestApproval", "params": {"command": "cargo test"}}),
-            &em,
-        ).is_empty());
-        assert!(apply_permission_mode(&mut rev_st, "bypass".into(), &em).is_empty());
-        assert_eq!(rev_st.approvals.len(), 1);
-        let rev_write = handle(
-            &mut rev_st,
-            &sp,
-            &json!({"id": 10, "method": "item/fileChange/requestApproval", "params": {"reason": "edit"}}),
-            &em,
-        );
-        assert_eq!(rev_write[0]["result"]["decision"], "decline");
     }
 
     #[test]

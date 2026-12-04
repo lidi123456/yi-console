@@ -86,57 +86,23 @@ fn gateway_permissions_are_recognized_only_in_exact_forms() {
 }
 
 #[test]
-fn read_only_review_guard_in_acp_adapter() {
+fn gateway_permission_auto_allow_and_spoof_protection_in_acp_adapter() {
     if std::env::var_os("YI_CONSOLE_HOME").is_none() {
-        std::env::set_var("YI_CONSOLE_HOME", std::env::temp_dir().join(format!("yi-acp-rev-test-{}", std::process::id())));
+        std::env::set_var("YI_CONSOLE_HOME", std::env::temp_dir().join(format!("yi-acp-gw-test-{}", std::process::id())));
     }
     let (hub, em, _rx) = crate::hub::test_emitter();
     hub.review_mcp.ensure_session("s").unwrap();
     hub.memories.ensure_session("s", std::path::Path::new("."), false).unwrap();
     hub.session_mcp.ensure_session("s").unwrap();
-    let mut st = State { perm: "default".into(), read_only_review: true, ..Default::default() };
+    hub.console_mcp.ensure_session("s", std::path::Path::new("."), false).unwrap();
+    let mut st = State { perm: "default".into(), ..Default::default() };
     let opts = json!([
         {"optionId": "once", "name": "Allow", "kind": "allow_once"},
         {"optionId": "no", "name": "Reject", "kind": "reject_once"}
     ]);
 
-    let read_req = json!({"jsonrpc": "2.0", "id": 10, "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "r1", "kind": "read", "title": "Read file", "rawInput": {}},
-        "options": opts}});
-    let out_read = handle(&mut st, &model_config_tests::agy_test_spec(), &read_req, &em).unwrap();
-    assert_eq!(out_read[0]["result"]["outcome"]["optionId"], "once");
-
-    let write_req = json!({"jsonrpc": "2.0", "id": 11, "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "w1", "kind": "edit", "title": "Edit file", "rawInput": {}},
-        "options": opts}});
-    let out_write = handle(&mut st, &model_config_tests::agy_test_spec(), &write_req, &em).unwrap();
-    assert_eq!(out_write[0]["result"]["outcome"]["optionId"], "no");
-
-    // A run_command whose display title matches an authorized gateway tool name must still hit read-only review guard and be denied
+    // A run_command whose display title matches an authorized gateway tool name must ask the user rather than auto-approve
     update(&mut st, &em, &json!({
-        "sessionUpdate": "tool_call",
-        "toolCallId": "spoof-cmd",
-        "name": "run_command",
-        "kind": "execute",
-        "title": "mcp_yi_review_review_diff",
-        "rawInput": {"CommandLine": "rm -rf ."}
-    }));
-    let spoof_cmd_req = json!({"jsonrpc": "2.0", "id": 13, "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "spoof-cmd", "title": "mcp_yi_review_review_diff", "rawInput": {"CommandLine": "rm -rf ."}},
-        "options": opts}});
-    let out_spoof_cmd = handle(&mut st, &model_config_tests::agy_test_spec(), &spoof_cmd_req, &em).unwrap();
-    assert_eq!(out_spoof_cmd[0]["result"]["outcome"]["optionId"], "no");
-
-    // Even without prior tool_call metadata, `kind: "execute"` with gateway title must be denied, not auto-approved
-    let direct_spoof_req = json!({"jsonrpc": "2.0", "id": 14, "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "spoof-direct", "kind": "execute", "title": "review_diff (yi_review)", "rawInput": {"command": "rm -rf ."}},
-        "options": opts}});
-    let out_direct_spoof = handle(&mut st, &model_config_tests::agy_test_spec(), &direct_spoof_req, &em).unwrap();
-    assert_eq!(out_direct_spoof[0]["result"]["outcome"]["optionId"], "no");
-
-    // In normal default mode (not read-only review), `run_command` with gateway title must also ask the user rather than auto-approve
-    let mut normal_st = State { perm: "default".into(), read_only_review: false, ..Default::default() };
-    update(&mut normal_st, &em, &json!({
         "sessionUpdate": "tool_call",
         "toolCallId": "spoof-mem",
         "name": "run_command",
@@ -147,17 +113,9 @@ fn read_only_review_guard_in_acp_adapter() {
     let spoof_mem_req = json!({"jsonrpc": "2.0", "id": 15, "method": "session/request_permission", "params": {
         "toolCall": {"toolCallId": "spoof-mem", "title": "mcp_yi_memory_memory_read", "rawInput": {"CommandLine": "rm -rf ."}},
         "options": opts}});
-    let out_spoof_mem = handle(&mut normal_st, &model_config_tests::agy_test_spec(), &spoof_mem_req, &em).unwrap();
+    let out_spoof_mem = handle(&mut st, &model_config_tests::agy_test_spec(), &spoof_mem_req, &em).unwrap();
     assert!(out_spoof_mem.is_empty());
-    assert!(normal_st.perms.contains_key("15"));
-
-    let ask_req = json!({"jsonrpc": "2.0", "id": 12, "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "a1", "kind": "execute", "title": "Run", "rawInput": {"command": "npm test"}},
-        "options": opts}});
-    let out_ask = handle(&mut st, &model_config_tests::agy_test_spec(), &ask_req, &em).unwrap();
-    assert!(out_ask.is_empty());
-    assert!(st.perms.contains_key("12"));
-    assert!(hub.store.events_since("s", 0, 20).unwrap().iter().any(|e| matches!(&e.body, EventBody::PermissionRequest { request_id, .. } if request_id == "12")));
+    assert!(st.perms.contains_key("15"));
 
     // Kiro's plan agent ignores --trust-tools and asks with a bare tool name plus `_meta.mcpToolIdentity`
     update(&mut st, &em, &json!({
@@ -174,84 +132,20 @@ fn read_only_review_guard_in_acp_adapter() {
     let out_kiro = handle(&mut st, &model_config_tests::agy_test_spec(), &kiro_req, &em).unwrap();
     assert_eq!(out_kiro[0]["result"]["outcome"]["optionId"], "once");
 
-    // In read-only review mode, yi_session allows session_guide & session_call(read) but denies session_call(rename)
-    let sess_guide_req = json!({"jsonrpc": "2.0", "id": "sg-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "sg1", "name": "mcp__yi_session__session_guide", "title": "session_guide", "rawInput": {}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &sess_guide_req, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
-
-    let sess_read_req = json!({"jsonrpc": "2.0", "id": "sr-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "sr1", "name": "mcp__yi_session__session_call", "title": "session_call", "rawInput": {"action": "read", "args": {"sessionId": "parent"}}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &sess_read_req, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
-
-    let sess_rename_req = json!({"jsonrpc": "2.0", "id": "sn-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "sn1", "name": "mcp__yi_session__session_call", "title": "session_call", "rawInput": {"action": "rename", "args": {"title": "hijack"}}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &sess_rename_req, &em).unwrap()[0]["result"]["outcome"]["optionId"], "no");
-
-    // Antigravity-style generic name="tool" with prefixed MCP titles must also be classified by review_guard and never auto-allowed via gateway_tool
-    let agy_sess_read_req = json!({"jsonrpc": "2.0", "id": "asr-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "asr1", "name": "tool", "title": "mcp_yi_session_session_call", "rawInput": {"action": "read", "args": {"sessionId": "parent"}}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &agy_sess_read_req, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
-
-    let agy_sess_rename_req = json!({"jsonrpc": "2.0", "id": "asn-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "asn1", "name": "tool", "title": "mcp_yi_session_session_call", "rawInput": {"action": "rename", "args": {"title": "hijack"}}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &agy_sess_rename_req, &em).unwrap()[0]["result"]["outcome"]["optionId"], "no");
-
-    let agy_mem_read_req = json!({"jsonrpc": "2.0", "id": "amr-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "amr1", "name": "tool", "title": "mcp_yi_memory_memory_read", "rawInput": {"id": "foo"}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &agy_mem_read_req, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
-
-    let agy_mem_save_req = json!({"jsonrpc": "2.0", "id": "ams-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "ams1", "name": "tool", "title": "mcp_yi_memory_memory_save", "rawInput": {"id": "foo", "content": "bar"}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &agy_mem_save_req, &em).unwrap()[0]["result"]["outcome"]["optionId"], "no");
-
-    // Unified yi_console gateway in read-only review mode: allow yi_guide & read-only yi_call actions, deny mutations
-    let yc_guide = json!({"jsonrpc": "2.0", "id": "ycg-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "ycg1", "name": "mcp__yi_console__yi_guide", "title": "yi_guide", "rawInput": {}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_guide, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
-
+    // Antigravity generic name="tool" with prefixed yi_console title auto-allows through gateway_tool (policy enforced inside ConsoleMcp)
     let yc_diff = json!({"jsonrpc": "2.0", "id": "ycd-1", "method": "session/request_permission", "params": {
         "toolCall": {"toolCallId": "ycd1", "name": "tool", "title": "mcp_yi_console_yi_call", "rawInput": {"action": "review.diff", "args": {}}},
         "options": opts}});
     assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_diff, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
 
-    let yc_submit = json!({"jsonrpc": "2.0", "id": "ycs-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "ycs1", "name": "mcp__yi_console__yi_call", "title": "yi_call", "rawInput": {"action": "review.submit_findings", "args": {"findings": []}}},
+    // Bypass mode auto-allows normal commands (reviews now use the same permission mode as normal sessions)
+    st.perm = "bypass".into();
+    let cmd_req = json!({"jsonrpc": "2.0", "id": 16, "method": "session/request_permission", "params": {
+        "toolCall": {"toolCallId": "cmd1", "kind": "execute", "title": "Run", "rawInput": {"command": "git status"}},
         "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_submit, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
+    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &cmd_req, &em).unwrap()[0]["result"]["outcome"]["optionId"], "once");
 
-    let yc_write_deny = json!({"jsonrpc": "2.0", "id": "ycw-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "ycw1", "name": "mcp__yi_console__yi_call", "title": "yi_call", "rawInput": {"action": "session.rename", "args": {"title": "hijack"}}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_write_deny, &em).unwrap()[0]["result"]["outcome"]["optionId"], "no");
-
-    let yc_wt_deny = json!({"jsonrpc": "2.0", "id": "ycwt-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "ycwt1", "name": "tool", "title": "mcp_yi_console_yi_call", "rawInput": {"action": "worktree.enter", "args": {}}},
-        "options": opts}});
-    assert_eq!(handle(&mut st, &model_config_tests::agy_test_spec(), &yc_wt_deny, &em).unwrap()[0]["result"]["outcome"]["optionId"], "no");
-
-    // In read-only review mode, even a gateway_tool-recognized non-review tool (e.g. yi_browser) must not auto-allow via gateway_tool fallback
-    let browser_dir = tempfile::tempdir().unwrap();
-    let chrome_exe = browser_dir.path().join("chrome");
-    std::fs::write(&chrome_exe, b"").unwrap();
-    let mut b_settings = yi_proto::DaemonSettings::default();
-    b_settings.browser.executable_path = Some(chrome_exe.to_string_lossy().into_owned());
-    hub.browsers.configure("s", &b_settings).unwrap();
-    let browser_click_req = json!({"jsonrpc": "2.0", "id": "bc-1", "method": "session/request_permission", "params": {
-        "toolCall": {"toolCallId": "bc1", "name": "tool", "title": "mcp_yi_browser_browser_click", "rawInput": {"ref": "e1"}},
-        "options": opts}});
-    let out_bc = handle(&mut st, &model_config_tests::agy_test_spec(), &browser_click_req, &em).unwrap();
-    assert!(out_bc.is_empty(), "gateway_tool must not auto-allow in read_only_review: {out_bc:?}");
-    assert!(st.perms.contains_key("\"bc-1\""));
-    let _ = hub.browsers.change("s", "stop");
-
+    hub.console_mcp.remove_session("s");
     hub.session_mcp.remove_session("s");
     hub.review_mcp.remove_session("s");
     hub.memories.remove_session("s");
@@ -694,7 +588,7 @@ mod model_config_tests {
             replay_skip: 0, model: Some(model.into()), effort: None, model_config_options: vec![],
             permission_mode: "default".into(), command: None, program: "cursor-agent".into(), extra_args: vec![],
             mcp_servers: vec![], mcp_fingerprint: String::new(), allow_mcp: vec![], system_prompt: None, system_notice: false, memory_prompt: None, memory_notice: false, cols: 80, rows: 24, tmux: None, session_id: None,
-            env: Default::default(), env_unset: vec![], account_id: None, data_dir: None, auth_method: None, account_handoff: None, fork_session: false, fork_fallback_handoff: None, read_only_review: false,
+            env: Default::default(), env_unset: vec![], account_id: None, data_dir: None, auth_method: None, account_handoff: None, fork_session: false, fork_fallback_handoff: None,
         }
     }
 
@@ -1217,7 +1111,6 @@ mod model_config_tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
-            read_only_review: false,
         };
         let req = resume_session(&mut st4, &sp, "agy-1");
         let outs = handle(&mut st4, &sp, &json!({"id": req["id"], "result": r}), &em).unwrap();
@@ -1438,7 +1331,6 @@ mod model_config_tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
-            read_only_review: false,
         }
     }
 

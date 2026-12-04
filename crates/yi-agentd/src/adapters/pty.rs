@@ -487,7 +487,6 @@ mod tests {
             account_handoff: None,
             fork_session: false,
             fork_fallback_handoff: None,
-            read_only_review: false,
         };
         assert_eq!(
             super::interactive_args(&spec),

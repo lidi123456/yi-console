@@ -1129,15 +1129,34 @@
   overflow: auto;
   padding-right: 2px;
 }
-.wp-review-readonly {
+.wp-review-row-fields {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.wp-review-field-grow {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.wp-review-perm-row {
   display: flex;
   align-items: center;
-  gap: 6px;
-  padding: 7px 10px;
-  border-radius: 7px;
-  background: color-mix(in srgb, var(--ok) 10%, var(--bg-2));
-  color: var(--ok);
-  font-size: 12px;
+}
+.wp-review-perm-row .perm-btn {
+  height: auto;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-2);
+  background: var(--bg-2);
+  font-size: 12.5px;
+}
+.wp-review-perm-row .perm-btn:hover {
+  background: var(--bg-3);
+}
+.wp-review-perm-row .perm-btn.perm-bypass {
+  background: var(--err-soft);
+  border-color: color-mix(in srgb, var(--err) 35%, transparent);
 }
 .wp-review-field {
   display: flex;
@@ -1723,18 +1742,6 @@
   min-width: 0;
   font-size: 12.5px;
 }
-.wp-review-pill.readonly {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  flex: none;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--ok) 12%, transparent);
-  color: var(--ok);
-  font-size: 11px;
-  font-weight: 500;
-}
 .wp-review-perm {
   display: flex;
   align-items: center;
@@ -2317,25 +2324,7 @@
   color: var(--text);
 }
 
-/* Composer locked read-only chip & finding follow-up pill in user bubbles */
-.tool-chip.readonly-lock {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 24px;
-  padding: 0 7px;
-  border-radius: 6px;
-  background: color-mix(in srgb, var(--ok) 12%, transparent);
-  color: var(--ok);
-  font-size: 11px;
-  font-weight: 500;
-  cursor: default;
-  user-select: none;
-}
-.tool-chip.readonly-lock:hover {
-  background: color-mix(in srgb, var(--ok) 12%, transparent);
-  color: var(--ok);
-}
+/* Finding follow-up pill in user bubbles */
 .msg-review-ref {
   display: inline-flex;
   align-items: center;

@@ -1,4 +1,4 @@
-//! `review` domain for `yi_console` (cross-tool read-only AI code reviews & persisted findings).
+//! `review` domain for `yi_console` (cross-tool AI code reviews & persisted findings).
 
 use super::{blocking_val, latest_assistant_reply_after, CallCtx};
 use crate::hub::Hub;
@@ -11,7 +11,7 @@ use std::sync::Arc;
 use yi_proto::{SessionInfo, SessionStatus, ToolKind};
 
 pub const NAME: &str = "review";
-pub const SUMMARY: &str = "Orchestrate cross-tool read-only AI code reviews, inspect findings, discuss follow-ups, and sync dispositions.";
+pub const SUMMARY: &str = "Orchestrate cross-tool AI code reviews, inspect findings, discuss follow-ups, and sync dispositions.";
 
 pub const ENTRY: DomainEntry = DomainEntry {
     name: NAME,
@@ -221,6 +221,14 @@ async fn call_review_start(
         },
         None => None,
     };
+    let permission_mode = match super::session::validate_child_permission_mode(
+        caller,
+        tool,
+        args["permissionMode"].as_str(),
+    ) {
+        Ok(m) => m,
+        Err(err) => return err,
+    };
     let str_vec = |k: &str| -> Vec<String> {
         args[k]
             .as_array()
@@ -241,6 +249,7 @@ async fn call_review_start(
         model: args["model"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         effort: args["effort"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         account_id: args["accountId"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        permission_mode,
         focus: args["focus"].as_str().map(str::to_string),
     };
     let h_clone = hub.clone();
@@ -276,7 +285,7 @@ async fn call_review_start(
 
     tool_ok(
         &format!(
-            "Started strictly read-only AI code review {} (tool={}, scope={}). Call `yi_call({{\"action\":\"review.findings\",\"args\":{{\"reviewSessionId\":\"{}\"}}}})` to inspect structured findings once complete.",
+            "Started AI code review {} (tool={}, scope={}). Call `yi_call({{\"action\":\"review.findings\",\"args\":{{\"reviewSessionId\":\"{}\"}}}})` to inspect structured findings once complete.",
             info.id,
             info.tool.as_str(),
             meta.scope_label.as_deref().unwrap_or(&meta.scope),
@@ -533,8 +542,8 @@ pub static ACTIONS: &[ActionDef] = &[
         name: "start",
         access: ActionAccess::ScopedWrite,
         roles: ActionRoles::MAIN,
-        summary: "Launch a strictly read-only cross-tool AI code review side chat for uncommitted, branch, commit, or range changes.",
-        notes: "Main sessions only (max 2 concurrent active reviews). Automatically picks a different installed AI tool when `tool` is omitted. Set `wait: true` to wait for the review to complete and return structured findings directly.",
+        summary: "Launch a cross-tool AI code review side chat for uncommitted, branch, commit, or range changes.",
+        notes: "Main sessions only (max 2 concurrent active reviews). Automatically picks a different installed AI tool when `tool` is omitted, and defaults to inheriting the parent session's permission mode (falling back to `default` if unsupported by the reviewer tool); explicit `permissionMode` cannot exceed the parent session's mode. Set `wait: true` to wait for the review to complete and return structured findings directly.",
         input_schema: || json!({
             "type": "object",
             "properties": {
@@ -549,6 +558,7 @@ pub static ACTIONS: &[ActionDef] = &[
                 "tool": {"type": "string", "description": "Optional reviewer AI tool"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
+                "permissionMode": {"type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypass"]},
                 "focus": {"type": "string", "description": "Extra review instructions or areas to focus on"},
                 "wait": {"type": "boolean", "description": "Wait until review finishes and return findings (default false)"},
                 "timeoutSecs": {"type": "integer", "minimum": 5, "maximum": 300}

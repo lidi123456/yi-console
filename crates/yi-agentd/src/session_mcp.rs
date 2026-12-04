@@ -10,7 +10,7 @@
 //!   plus targets in `session_read_grants` (written only by user actions, never inferred by AI).
 //! - `rename` (`SelfMetaWrite`) only updates the caller session's own title and its own managed,
 //!   unpushed worktree branch; refuses main directories, attached worktrees, pushed branches,
-//!   side-chat branches, and read-only review sessions.
+//!   side-chat branches, and review side chats.
 //! - Local IPC only (`session.mcp`), bound to the first proxy PID + parent AI tool (`proxy_access`).
 //! - Bot sessions get no `yi_session` at all; review side chats only get read-only actions.
 
@@ -263,7 +263,7 @@ fn action_allowed(caller: &SessionInfo, settings: &DaemonSettings, action: &Acti
             if caller.bot.is_some() {
                 Err("Bot sessions cannot modify metadata via yi_session".into())
             } else if caller.review.is_some() {
-                Err("Code review side chats are read-only and cannot rename sessions or branches".into())
+                Err("Code review side chats cannot rename sessions or branches via yi_session".into())
             } else if !crate::gitops::effective_allow_ai_session_rename(settings)
                 && !crate::gitops::effective_allow_ai_worktree_rename(settings)
             {
@@ -292,7 +292,7 @@ fn call_guide(hub: &crate::hub::Hub, caller_sid: &str, args: &Value) -> Value {
         "sessionId": caller.id,
         "title": caller.title,
         "sideChat": caller.side_chat,
-        "readOnlyReview": caller.review.is_some(),
+        "isReview": caller.review.is_some(),
         "worktree": wt_ctx,
         "allowAiSessionRename": crate::gitops::effective_allow_ai_session_rename(&settings),
         "allowAiWorktreeRename": crate::gitops::effective_allow_ai_worktree_rename(&settings),
@@ -1196,7 +1196,7 @@ static SESSION_ACTIONS: &[ActionDef] = &[
         access: ActionAccess::SelfMetaWrite,
         roles: ActionRoles::MAIN_AND_SIDE,
         summary: "Update the current session's title and/or its managed Git worktree branch.",
-        notes: "Only updates the current session. Pass `title` (<= 80 chars, in the user's language) and/or `branch` (e.g. `feat/add-oauth`, `fix/login-timeout`). Optional guards `onlyIfAuto`, `expectedBranch`, and `onlyIfTemporary` skip renaming if already changed. Never alters main-directory branches, attached worktrees, switched-out/detached HEAD branches, pushed branches (with upstream), side-chat branches, or read-only review sessions.",
+        notes: "Only updates the current session. Pass `title` (<= 80 chars, in the user's language) and/or `branch` (e.g. `feat/add-oauth`, `fix/login-timeout`). Optional guards `onlyIfAuto`, `expectedBranch`, and `onlyIfTemporary` skip renaming if already changed. Never alters main-directory branches, attached worktrees, switched-out/detached HEAD branches, pushed branches (with upstream), side-chat branches, or review side chats.",
         input_schema: || {
             json!({
                 "type": "object",

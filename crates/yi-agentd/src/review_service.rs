@@ -67,6 +67,7 @@ pub struct StartReviewInput {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub account_id: Option<String>,
+    pub permission_mode: Option<String>,
     pub focus: Option<String>,
 }
 
@@ -692,7 +693,7 @@ pub fn snapshot_to_json(snap: &ReviewSnapshot) -> Value {
     })
 }
 
-/// Submit structured findings from inside a read-only review side chat (`review.submit_findings`).
+/// Submit structured findings from inside a review side chat (`review.submit_findings`).
 pub fn submit_findings(
     hub: &Hub,
     review_sid: &str,
@@ -814,13 +815,28 @@ pub fn broadcast_review_updated(hub: &Hub, review_sid: &str, parent_sid: Option<
 }
 
 /// Choose a default reviewer tool: prefer a different installed structured AI tool than the parent's,
-/// falling back to the parent's tool if it is the only available structured tool.
-fn pick_reviewer_tool(hub: &Hub, parent_tool: ToolKind, requested: Option<ToolKind>) -> Result<ToolKind> {
+/// falling back to the parent's tool if it is the only available structured tool. When an explicit
+/// `permission_mode` is requested and no specific tool was given, prefer tools supporting that mode.
+fn pick_reviewer_tool(
+    hub: &Hub,
+    parent_tool: ToolKind,
+    requested: Option<ToolKind>,
+    explicit_perm: Option<&str>,
+) -> Result<ToolKind> {
     let available: Vec<ToolKind> = crate::server::tools(hub, false)
         .into_iter()
         .filter(|t| t.available && crate::mcp::supported(t.kind))
         .map(|t| t.kind)
         .collect();
+    pick_reviewer_tool_from(&available, parent_tool, requested, explicit_perm)
+}
+
+fn pick_reviewer_tool_from(
+    available: &[ToolKind],
+    parent_tool: ToolKind,
+    requested: Option<ToolKind>,
+    explicit_perm: Option<&str>,
+) -> Result<ToolKind> {
     if let Some(req) = requested {
         if !crate::mcp::supported(req) {
             return Err(AppError::unsupported(
@@ -846,13 +862,28 @@ fn pick_reviewer_tool(hub: &Hub, parent_tool: ToolKind, requested: Option<ToolKi
         }
         return Ok(req);
     }
+    if let Some(mode) = explicit_perm {
+        let supports = |t: ToolKind| crate::hub::permission_modes(t, SessionMode::Structured).contains(&mode);
+        if let Some(&diff) = available.iter().find(|&&t| t != parent_tool && supports(t)) {
+            return Ok(diff);
+        }
+        if (available.is_empty() || available.contains(&parent_tool))
+            && crate::mcp::supported(parent_tool)
+            && supports(parent_tool)
+        {
+            return Ok(parent_tool);
+        }
+        if let Some(&any) = available.iter().find(|&&t| supports(t)) {
+            return Ok(any);
+        }
+    }
     if let Some(&diff) = available.iter().find(|&&t| t != parent_tool) {
         return Ok(diff);
     }
     if crate::mcp::supported(parent_tool) {
         return Ok(parent_tool);
     }
-    available.into_iter().next().ok_or_else(|| {
+    available.iter().copied().next().ok_or_else(|| {
         AppError::coded(
             error_codes::NOT_FOUND,
             "review.noAvailableTool",
@@ -862,7 +893,7 @@ fn pick_reviewer_tool(hub: &Hub, parent_tool: ToolKind, requested: Option<ToolKi
     })
 }
 
-/// Start a cross-tool strictly read-only AI code review side chat under `input.parent_session_id`.
+/// Start a cross-tool AI code review side chat under `input.parent_session_id`.
 pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionInfo, ReviewMeta)> {
     let parent = hub.info(&input.parent_session_id)?;
     if parent.side_chat || parent.review.is_some() {
@@ -910,7 +941,31 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         .into());
     }
 
-    let reviewer_tool = pick_reviewer_tool(hub, parent.tool, input.tool)?;
+    let explicit_perm = input
+        .permission_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let reviewer_tool = pick_reviewer_tool(hub, parent.tool, input.tool, explicit_perm)?;
+    let permission_mode = match explicit_perm {
+        Some(mode) => {
+            if !crate::hub::permission_modes(reviewer_tool, SessionMode::Structured).contains(&mode) {
+                return Err(AppError::unsupported(
+                    "perm.modeUnsupported",
+                    format!("{} does not support approval mode: {mode}", reviewer_tool.as_str()),
+                )
+                .param("tool", reviewer_tool.as_str())
+                .param("mode", mode)
+                .into());
+            }
+            mode.to_string()
+        }
+        None => crate::hub::inherit_permission_mode(
+            reviewer_tool,
+            SessionMode::Structured,
+            parent.permission_mode.as_deref(),
+        ),
+    };
     let scope_mode = match input.scope.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("uncommitted") => "uncommitted",
         Some("branch") => "branch",
@@ -1121,7 +1176,7 @@ pub fn start_review(hub: &Arc<Hub>, input: StartReviewInput) -> Result<(SessionI
         prompt: Some(prompt),
         model: input.model,
         effort: input.effort,
-        permission_mode: Some("plan".into()),
+        permission_mode: Some(permission_mode),
         parent_id: Some(parent.id.clone()),
         side_chat: true,
         account_id: input.account_id,
@@ -1247,10 +1302,10 @@ pub fn build_review_prompt(
             prefed_omitted.len()
         )
     } else if prefed_diff.is_some() {
-        "The complete unified diff for this review is embedded below inside `<yi-review-diff>`. Start reviewing from it directly without re-running `git diff`. If you need surrounding context, definitions, or callers, use your native read/grep/glob tools or read-only shell commands (`rg`, `git show`, ...); they are pre-authorized without prompts.".to_string()
+        "The complete unified diff for this review is embedded below inside `<yi-review-diff>`. Start reviewing from it directly without re-running `git diff`. If you need surrounding context, definitions, or callers, use your native read/grep/glob tools or read-only shell commands (`rg`, `git show`, ...).".to_string()
     } else {
         format!(
-            "Call `yi_console` `yi_call({{\"action\":\"review.scope\"}})` first for the exact filtered file list. Then inspect changes with `yi_call({{\"action\":\"review.diff\",\"args\":{{...}}}})` or read-only git commands such as `{diff_cmd}`, and use your native read/grep/glob tools for surrounding code. All of these are pre-authorized and read-only."
+            "Call `yi_console` `yi_call({{\"action\":\"review.scope\"}})` first for the exact filtered file list. Then inspect changes with `yi_call({{\"action\":\"review.diff\",\"args\":{{...}}}})` or read-only git commands such as `{diff_cmd}`, and use your native read/grep/glob tools for surrounding code."
         )
     };
 
@@ -1261,8 +1316,8 @@ pub fn build_review_prompt(
     };
 
     let mut parts = vec![
-        format!("You are performing a READ-ONLY code review of {scope_desc} ({files_count} changed files)."),
-        format!("DO NOT edit, write, delete, or commit any files, and DO NOT run mutating commands. {tool_guidance}"),
+        format!("You are performing a code review of {scope_desc} ({files_count} changed files)."),
+        format!("Do NOT edit, write, delete, or commit any files unless explicitly asked in a follow-up. {tool_guidance}"),
     ];
     if !file_scope_block.is_empty() {
         parts.push(file_scope_block);
@@ -1437,5 +1492,62 @@ mod tests {
         };
         let prompt = build_review_prompt(&meta, 1, None, &[], None, true);
         assert!(prompt.contains("tag/rés"), "prompt should safely truncate multi-byte UTF-8 commit refs: {prompt}");
+    }
+
+    #[test]
+    fn pick_reviewer_tool_respects_explicit_permission_mode() {
+        // Skips Cursor (no `auto`) and selects another available tool supporting `auto`
+        assert_eq!(
+            pick_reviewer_tool_from(
+                &[ToolKind::Claude, ToolKind::Cursor, ToolKind::Antigravity],
+                ToolKind::Claude,
+                None,
+                Some("auto"),
+            )
+            .unwrap(),
+            ToolKind::Antigravity
+        );
+        // Falls back to parent tool when no other installed tool supports `auto`
+        assert_eq!(
+            pick_reviewer_tool_from(
+                &[ToolKind::Claude, ToolKind::Cursor],
+                ToolKind::Claude,
+                None,
+                Some("auto"),
+            )
+            .unwrap(),
+            ToolKind::Claude
+        );
+        // Skips Qoder (no `plan`) and falls back to Antigravity parent when it supports `plan`
+        assert_eq!(
+            pick_reviewer_tool_from(
+                &[ToolKind::Qoder, ToolKind::Antigravity],
+                ToolKind::Antigravity,
+                None,
+                Some("plan"),
+            )
+            .unwrap(),
+            ToolKind::Antigravity
+        );
+        // When no installed tool supports the explicit mode, falls back so start_review emits perm.modeUnsupported
+        let fallback = pick_reviewer_tool_from(
+            &[ToolKind::Cursor, ToolKind::Qoder],
+            ToolKind::Cursor,
+            None,
+            Some("auto"),
+        )
+        .unwrap();
+        assert!(!crate::hub::permission_modes(fallback, SessionMode::Structured).contains(&"auto"));
+        // Explicit requested tool is preserved (validated downstream by start_review)
+        assert_eq!(
+            pick_reviewer_tool_from(
+                &[ToolKind::Claude, ToolKind::Cursor, ToolKind::Antigravity],
+                ToolKind::Claude,
+                Some(ToolKind::Cursor),
+                Some("auto"),
+            )
+            .unwrap(),
+            ToolKind::Cursor
+        );
     }
 }

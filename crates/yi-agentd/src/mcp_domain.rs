@@ -29,8 +29,7 @@ impl ActionAccess {
 }
 
 /// Session roles permitted to discover and call an action.
-/// Serves as the single source of truth shared by `yi_guide` filtering, `yi_call` enforcement,
-/// and adapter-level read-only review guards (`review_guard::classify_console_mcp_tool`).
+/// Serves as the single source of truth shared by `yi_guide` filtering and `yi_call` enforcement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActionRoles(u8);
 
@@ -39,7 +38,7 @@ impl ActionRoles {
     pub const MAIN: Self = Self(1 << 0);
     /// Normal side chat (`!bot && side_chat && !review`)
     pub const SIDE: Self = Self(1 << 1);
-    /// Strictly read-only AI code review side chat (`!bot && review.is_some()`)
+    /// AI code review side chat (`!bot && review.is_some()`)
     pub const REVIEW: Self = Self(1 << 2);
     /// Bot or Bot-task session (`bot.is_some()`)
     pub const BOT: Self = Self(1 << 3);

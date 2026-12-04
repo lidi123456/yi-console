@@ -430,7 +430,7 @@ pub static ACTIONS: &[ActionDef] = &[
         access: ActionAccess::SelfMetaWrite,
         roles: ActionRoles::MAIN,
         summary: "Rename the current session's managed Git worktree branch.",
-        notes: "Only renames the Git branch of the current session's managed, unpushed worktree (e.g. `feat/custom-naming`, `fix/login-timeout`). Optional guards `expectedBranch` and `onlyIfTemporary` skip renaming if the branch was already changed. Never alters main-directory branches, attached worktrees, switched-out/detached HEAD branches, pushed branches (with upstream), side-chat branches, or read-only review sessions.",
+        notes: "Only renames the Git branch of the current session's managed, unpushed worktree (e.g. `feat/custom-naming`, `fix/login-timeout`). Optional guards `expectedBranch` and `onlyIfTemporary` skip renaming if the branch was already changed. Never alters main-directory branches, attached worktrees, switched-out/detached HEAD branches, pushed branches (with upstream), side-chat branches, or review side chats.",
         input_schema: || json!({
             "type": "object",
             "required": ["branch"],

@@ -8,7 +8,7 @@ import {
 } from '../chatScrollState';
 import { addContextRefToChat, removeReviewContextRef } from '../contextRefs';
 import { getT, isEn, trErr, useLang } from '../i18n';
-import { permModes } from '../perm';
+import { inheritPermMode } from '../perm';
 import {
   emitFocusFinding,
   extractFindingThreads,
@@ -52,6 +52,7 @@ import { Icon, ToolBadge } from './Icon';
 import { INSERT_COMPOSER } from '../composerBridge';
 import { isUnknownMethod, rpcErrorMessage } from '../rpcError';
 import { ModelMenu } from './ModelPicker';
+import { PermPicker } from './PermPicker';
 import { askConfirm, askText } from './Overlay';
 import { bringSideChatToMain } from '../sideChat';
 import { StatusLine } from './StatusLine';
@@ -240,11 +241,6 @@ function statusBadge(status: string): [string, string] {
   return ['M', 'st-m'];
 }
 
-/** Read-only permission mode for a tool (plan for all tools that support it, else default) */
-export function readonlyPermFor(tool: ToolKind): string {
-  return permModes(tool, 'structured').some((m) => m[0] === 'plan') ? 'plan' : 'default';
-}
-
 /** Default reviewer tool: prefer a different installed AI tool than the current session's tool (Claude <-> Codex first) */
 export function pickReviewerTool(hostId: string, currentTool?: ToolKind): ToolKind | null {
   const tools = (hostStatus(hostId).hello?.tools ?? []).filter(
@@ -357,14 +353,14 @@ export function buildReviewPrompt(opts: {
       .map((p) => `\`${p}\``)
       .join(', ');
     const extra = opts.prefedOmittedFiles.length > 25 ? ` (+${opts.prefedOmittedFiles.length - 25} more)` : '';
-    toolGuidance = `A partial unified diff for this review is embedded below inside \`<yi-review-diff>\`. Diff content was omitted for ${opts.prefedOmittedFiles.length} selected file(s) (e.g. >200KB, empty, or mode-only): ${omittedList}${extra}. You MUST inspect those omitted files as well, using your own native read/search tools or read-only git commands, or \`yi_console\`'s \`yi_call({"action":"review.diff","args":{"paths":[...]}})\`. All of these are pre-authorized and read-only.`;
+    toolGuidance = `A partial unified diff for this review is embedded below inside \`<yi-review-diff>\`. Diff content was omitted for ${opts.prefedOmittedFiles.length} selected file(s) (e.g. >200KB, empty, or mode-only): ${omittedList}${extra}. You MUST inspect those omitted files as well, using your own native read/search tools or read-only git commands, or \`yi_console\`'s \`yi_call({"action":"review.diff","args":{"paths":[...]}})\`.`;
   } else if (opts.prefedDiff) {
     toolGuidance =
-      'The complete unified diff for this review is embedded below inside `<yi-review-diff>`. Start reviewing from it directly without re-running `git diff`. If you need surrounding file context, definitions, or callers, use your own native read/grep/glob tools or read-only shell commands (`rg`, `git show`, ...) directly; they are pre-authorized without prompts.';
+      'The complete unified diff for this review is embedded below inside `<yi-review-diff>`. Start reviewing from it directly without re-running `git diff`. If you need surrounding file context, definitions, or callers, use your own native read/grep/glob tools or read-only shell commands (`rg`, `git show`, ...) directly.';
   } else if (opts.legacyDaemon) {
     toolGuidance = `Inspect the changes using read-only commands such as \`${diffCmd}\` and read surrounding code as needed.`;
   } else {
-    toolGuidance = `Call \`yi_console\`'s \`yi_call({"action":"review.scope","args":{}})\` first for the exact user-filtered file list (supports \`path\`/\`glob\` filters and \`offset\` paging). Then inspect the changes with \`yi_call({"action":"review.diff","args":{...}})\` (batch files with \`paths\` or \`fileOffset\`/\`fileLimit\`) or read-only git commands such as \`${diffCmd}\`, and use your own native read/grep/glob tools for surrounding code. All of these are pre-authorized and read-only.`;
+    toolGuidance = `Call \`yi_console\`'s \`yi_call({"action":"review.scope","args":{}})\` first for the exact user-filtered file list (supports \`path\`/\`glob\` filters and \`offset\` paging). Then inspect the changes with \`yi_call({"action":"review.diff","args":{...}})\` (batch files with \`paths\` or \`fileOffset\`/\`fileLimit\`) or read-only git commands such as \`${diffCmd}\`, and use your own native read/grep/glob tools for surrounding code.`;
   }
 
   const langRule = opts.zh ? 'Write all titles, summaries, and suggestions in concise Chinese.' : 'Write all titles, summaries, and suggestions in concise English.';
@@ -372,8 +368,8 @@ export function buildReviewPrompt(opts: {
   const diffBlock = opts.prefedDiff ? `\n<yi-review-diff>\n${opts.prefedDiff.trim()}\n</yi-review-diff>` : '';
 
   return [
-    `You are performing a READ-ONLY code review of ${scopeDesc} (${opts.filesCount} changed files).`,
-    `DO NOT edit, write, delete, or commit any files, and DO NOT run mutating commands. ${toolGuidance}`,
+    `You are performing a code review of ${scopeDesc} (${opts.filesCount} changed files).`,
+    `Do NOT edit, write, delete, or commit any files unless explicitly asked in a follow-up. ${toolGuidance}`,
     fileScopeBlock,
     `Focus on real bugs, logic errors, security/safety issues, race conditions, regressions, and edge cases. Skip trivial style nitpicks unless important.`,
     langRule,
@@ -403,6 +399,7 @@ export function ReviewLaunchDialog({
   cwd,
   parentSessionId,
   currentTool,
+  parentPermissionMode,
   currentBranch,
   branchesInfo,
   defaultScope,
@@ -418,6 +415,7 @@ export function ReviewLaunchDialog({
   cwd: string;
   parentSessionId: string;
   currentTool?: ToolKind;
+  parentPermissionMode?: string | null;
   currentBranch?: string;
   branchesInfo?: BranchesResult | null;
   defaultScope: ReviewScope;
@@ -441,6 +439,9 @@ export function ReviewLaunchDialog({
   const readSavedPref = (t: ToolKind): ReviewModelPref =>
     lsGet<Record<string, ReviewModelPref>>(REVIEW_MODEL_PREFS_KEY, {})[`${hostId}::${t}`] ?? {};
   const [tool, setTool] = useState<ToolKind>(initialTool);
+  const [perm, setPerm] = useState<string>(() => inheritPermMode(initialTool, parentPermissionMode));
+  const [permTouched, setPermTouched] = useState(false);
+  const [permOpen, setPermOpen] = useState(false);
   const [model, setModel] = useState<string>(() => (readSavedPref(initialTool).model ?? '').split('[')[0]);
   const [effort, setEffort] = useState<string>(() => readSavedPref(initialTool).effort ?? '');
   const [config, setConfig] = useState<Record<string, string>>(() => readSavedPref(initialTool).config ?? {});
@@ -508,6 +509,7 @@ export function ReviewLaunchDialog({
     setModel((next.model ?? '').split('[')[0]);
     setEffort(next.effort ?? '');
     setConfig(next.config ?? {});
+    setPerm((cur) => inheritPermMode(nextTool, permTouched ? cur : parentPermissionMode));
   };
 
   // Load available models for the chosen reviewer tool
@@ -826,7 +828,7 @@ export function ReviewLaunchDialog({
           ? 'branch'
           : 'uncommitted'
         : scope;
-      const perm = readonlyPermFor(tool);
+      const effectivePerm = inheritPermMode(tool, perm);
       const resolvedBase = scopeRes?.base || base || branchBase;
       const resolvedTarget = scopeRes?.target || target || headTarget;
       const resolvedCommits = scopeRes?.commits?.length ? scopeRes.commits.map((c) => c.hash) : selectedCommits;
@@ -923,7 +925,7 @@ export function ReviewLaunchDialog({
         mode: 'structured',
         parentId: parentSessionId,
         sideChat: true,
-        permissionMode: perm,
+        permissionMode: effectivePerm,
         model: model || undefined,
         effort: sendEffort || undefined,
         modelConfig: chosenModelConfig,
@@ -1014,11 +1016,6 @@ export function ReviewLaunchDialog({
         </div>
 
         <div className="wp-review-form">
-          <div className="wp-review-readonly">
-            <Icon name="shield" size={13} />
-            <span>{tx('reviewReadonlyNotice')}</span>
-          </div>
-
           <div className="wp-review-field">
             <span>{tx('reviewToolLabel')}</span>
             <div className="wp-review-tools">
@@ -1037,39 +1034,59 @@ export function ReviewLaunchDialog({
             </div>
           </div>
 
-          <div className="wp-review-field">
-            <span>{tx('reviewModelLabel')}</span>
-            <div className="wp-review-model-row">
-              <ModelMenu
-                tool={tool}
-                model={model}
-                effort={sendEffort}
-                models={modelList}
-                resetKey={`${hostId}/${tool}`}
-                portal
-                onOpen={() => {
-                  if (models && models.length === 0) setModelsRetry((n) => n + 1);
-                }}
-                onModel={(id) => {
-                  setModel(id);
-                  const m = modelList?.find((x) => x.id === id);
-                  if (effort && m && !(m.efforts ?? []).includes(effort)) setEffort('');
-                }}
-                onEffort={setEffort}
-                configOptions={shownConfig}
-                configPending={!!cursorModel && cfgOptions === null}
-                onConfig={(id, value) => setConfig((c) => ({ ...c, [id]: value }))}
-                onCustom={async () => {
-                  const v = (await askText({ title: tn('model'), value: model, placeholder: tn('leaveEmptyForToolDefault') }))?.trim();
-                  if (v !== undefined) setModel(v);
-                }}
-              />
-              {models === null && connected && tools.length > 0 && (
-                <span className="wp-review-model-loading muted small">
-                  <span className="spinner mini" />
-                  <span>{tx('reviewLoadingModels')}</span>
-                </span>
-              )}
+          <div className="wp-review-row-fields">
+            <div className="wp-review-field wp-review-field-grow">
+              <span>{tx('reviewModelLabel')}</span>
+              <div className="wp-review-model-row">
+                <ModelMenu
+                  tool={tool}
+                  model={model}
+                  effort={sendEffort}
+                  models={modelList}
+                  resetKey={`${hostId}/${tool}`}
+                  portal
+                  onOpen={() => {
+                    if (models && models.length === 0) setModelsRetry((n) => n + 1);
+                  }}
+                  onModel={(id) => {
+                    setModel(id);
+                    const m = modelList?.find((x) => x.id === id);
+                    if (effort && m && !(m.efforts ?? []).includes(effort)) setEffort('');
+                  }}
+                  onEffort={setEffort}
+                  configOptions={shownConfig}
+                  configPending={!!cursorModel && cfgOptions === null}
+                  onConfig={(id, value) => setConfig((c) => ({ ...c, [id]: value }))}
+                  onCustom={async () => {
+                    const v = (await askText({ title: tn('model'), value: model, placeholder: tn('leaveEmptyForToolDefault') }))?.trim();
+                    if (v !== undefined) setModel(v);
+                  }}
+                />
+                {models === null && connected && tools.length > 0 && (
+                  <span className="wp-review-model-loading muted small">
+                    <span className="spinner mini" />
+                    <span>{tx('reviewLoadingModels')}</span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="wp-review-field">
+              <span>{tx('reviewPermLabel')}</span>
+              <div className="wp-review-perm-row">
+                <PermPicker
+                  tool={tool}
+                  mode="structured"
+                  value={perm}
+                  onChange={(m) => {
+                    setPerm(m);
+                    setPermTouched(true);
+                  }}
+                  open={permOpen}
+                  setOpen={setPermOpen}
+                  portal
+                />
+              </div>
             </div>
           </div>
 
@@ -1947,10 +1964,6 @@ export function ReviewSidePane({
           >
             {headerTitle}
           </button>
-          <span className="wp-review-pill readonly" title={tx('reviewReadonlyNotice')}>
-            <Icon name="shield" size={11} />
-            {tx('readonlyBadge')}
-          </span>
           {meta?.scopeLabel &&
             (!headerTitle.includes(meta.scopeLabel) ||
               (includedCount != null && totalFilesCount != null && includedCount < totalFilesCount)) && (

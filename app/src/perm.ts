@@ -34,3 +34,9 @@ export function permModes(tool: ToolKind, mode: SessionMode) {
 export function permLabel(mode?: string | null) {
   return getPermModesList().find((m) => m[0] === (mode || 'default'))?.[1] ?? mode!;
 }
+
+/** Inherit a parent session's permission mode when the target tool supports it, otherwise fall back to `default` */
+export function inheritPermMode(tool: ToolKind, parentMode?: string | null, mode: SessionMode = 'structured'): string {
+  const want = parentMode?.trim() || 'default';
+  return permModes(tool, mode).some((m) => m[0] === want) ? want : 'default';
+}

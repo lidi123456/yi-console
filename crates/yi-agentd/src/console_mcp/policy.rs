@@ -3,9 +3,7 @@
 //! Role visibility (`ActionDef.roles`) is the single source of truth shared across:
 //! - `yi_guide` progressive discovery filtering
 //! - `yi_call` gateway authorization
-//! - `adapters/review_guard.rs` permission-layer enforcement (`is_review_readonly_action`)
 
-use super::CONSOLE_SPEC;
 use crate::mcp_domain::{ActionAccess, ActionDef, ActionRoles};
 use yi_proto::{DaemonSettings, SessionInfo};
 
@@ -20,15 +18,6 @@ pub fn caller_role(caller: &SessionInfo) -> ActionRoles {
     } else {
         ActionRoles::MAIN
     }
-}
-
-/// Actions allowed inside a strictly read-only code review side chat (`adapters/review_guard.rs`).
-/// Derived directly from `CONSOLE_SPEC` (`ActionRoles::REVIEW`) so the permission guard and the
-/// gateway can never drift out of sync.
-pub fn is_review_readonly_action(action: &str) -> bool {
-    CONSOLE_SPEC
-        .find_action(None, action)
-        .is_some_and(|(_, act)| act.roles.contains(ActionRoles::REVIEW))
 }
 
 /// Evaluate whether `caller` is permitted to discover and call `domain.action` under current settings/mode.
@@ -52,10 +41,10 @@ pub fn action_allowed(
                 }
             }
             ActionRoles::REVIEW => match domain {
-                "memory" => "Code review side chats are read-only and cannot modify long-term memories".into(),
-                "session" => "Code review side chats are read-only and only support session.info / session.list_related / session.read".into(),
+                "memory" => "Code review side chats only have read-only access to long-term memories".into(),
+                "session" => "Code review side chats only support session.info / session.list_related / session.read".into(),
                 "review" => "Review side chats only support review.scope / review.diff / review.submit_findings".into(),
-                "worktree" => "Code review side chats are read-only and cannot operate on worktrees".into(),
+                "worktree" => "Code review side chats cannot operate on worktrees".into(),
                 _ => format!("Code review side chats do not support action: {domain}.{}", action.name),
             },
             ActionRoles::SIDE => match domain {

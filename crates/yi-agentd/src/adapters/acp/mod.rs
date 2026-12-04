@@ -177,8 +177,6 @@ struct State {
     compact_manual: bool,
     /// Tool call ids suppressed during muted `session/load` replay (never re-emit if flushed afterwards)
     muted_tools: HashSet<String>,
-    /// Strictly read-only code review side chat guard
-    read_only_review: bool,
     /// Tool identity, working dir, and optional isolated config dir (for command/skill classification)
     #[allow(dead_code)]
     tool: Option<ToolKind>,
@@ -306,21 +304,13 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
             rules.extend(crate::memory::tool_names().map(|name| format!("@{}/{name}", crate::mcp::MEMORY_SERVER)));
         }
         if has(crate::mcp::SESSION_SERVER) {
-            if spec.read_only_review {
-                rules.push(format!("@{}/session_guide", crate::mcp::SESSION_SERVER));
-            } else {
-                rules.extend(crate::session_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::SESSION_SERVER)));
-            }
+            rules.extend(crate::session_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::SESSION_SERVER)));
         }
         if has(crate::mcp::REVIEW_SERVER) {
             rules.extend(crate::review_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::REVIEW_SERVER)));
         }
         if has(crate::mcp::CONSOLE_SERVER) {
-            if spec.read_only_review {
-                rules.push(format!("@{}/yi_guide", crate::mcp::CONSOLE_SERVER));
-            } else {
-                rules.extend(crate::console_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::CONSOLE_SERVER)));
-            }
+            rules.extend(crate::console_mcp::tool_names().map(|name| format!("@{}/{name}", crate::mcp::CONSOLE_SERVER)));
         }
         if spec.allow_mcp.iter().any(|m| m == "yi_notes") {
             rules.push("@yi_notes/notes_guide".into());
@@ -358,7 +348,6 @@ pub async fn run(spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<A
                 server["name"] == crate::mcp::MEMORY_SERVER
                     || server["name"] == crate::mcp::CONSOLE_SERVER
             }),
-            read_only_review: spec.read_only_review,
             tool: Some(spec.tool),
             cwd: spec.cwd.clone(),
             config_dir: spec.data_dir.clone(),

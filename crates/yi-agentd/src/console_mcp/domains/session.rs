@@ -66,7 +66,7 @@ pub async fn call(ctx: &CallCtx<'_>, act: &'static ActionDef, args: Value) -> Va
     }
 }
 
-fn perm_rank(mode: &str) -> Option<u8> {
+pub(crate) fn perm_rank(mode: &str) -> Option<u8> {
     match mode.trim() {
         "plan" => Some(0),
         "default" => Some(1),
@@ -75,6 +75,42 @@ fn perm_rank(mode: &str) -> Option<u8> {
         "bypass" => Some(4),
         _ => None,
     }
+}
+
+/// Validate an explicit `permissionMode` passed by an AI caller when spawning a child session
+/// (`session.spawn_side_chat` or `review.start`): must be recognized, supported by `target_tool`
+/// when known, and never higher than the caller's own permission mode.
+pub(crate) fn validate_child_permission_mode(
+    caller: &SessionInfo,
+    target_tool: Option<ToolKind>,
+    requested: Option<&str>,
+) -> Result<Option<String>, Value> {
+    let Some(mode) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(req_rank) = perm_rank(mode) else {
+        return Err(tool_error(&format!(
+            "Unsupported permissionMode `{mode}` (expected: plan / default / acceptEdits / auto / bypass)"
+        )));
+    };
+    if let Some(tool) = target_tool {
+        let supported = crate::hub::permission_modes(tool, SessionMode::Structured);
+        if !supported.contains(&mode) {
+            let supported_str = supported.join(" / ");
+            return Err(tool_error(&format!(
+                "Target tool {} does not support permissionMode `{mode}` (supported: {supported_str})",
+                tool.as_str()
+            )));
+        }
+    }
+    let caller_mode = caller.permission_mode.as_deref().unwrap_or("default");
+    let caller_rank = perm_rank(caller_mode).unwrap_or(1);
+    if req_rank > caller_rank {
+        return Err(tool_error(&format!(
+            "Cannot start a child session with higher permissions than the current session ({caller_mode}); requested: {mode}"
+        )));
+    }
+    Ok(Some(mode.to_string()))
 }
 
 /// Resolve and validate `permissionMode` for `session.create`:
@@ -954,12 +990,19 @@ async fn call_session_spawn_side_chat(
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| (tool_kind == caller.tool).then(|| caller.effort.clone()).flatten());
-    let perm = args["permissionMode"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| matches!(*s, "plan" | "default"))
-        .unwrap_or("plan")
-        .to_string();
+    let perm = match validate_child_permission_mode(
+        caller,
+        Some(tool_kind),
+        args["permissionMode"].as_str(),
+    ) {
+        Ok(Some(mode)) => mode,
+        Ok(None) => crate::hub::inherit_permission_mode(
+            tool_kind,
+            SessionMode::Structured,
+            caller.permission_mode.as_deref(),
+        ),
+        Err(err) => return err,
+    };
 
     let created = match hub.create(CreateParams {
         tool: tool_kind.as_str().to_string(),
@@ -1276,7 +1319,7 @@ pub static ACTIONS: &[ActionDef] = &[
         access: ActionAccess::ScopedWrite,
         roles: ActionRoles::MAIN,
         summary: "Launch a hidden side chat (same or different AI tool) under the current main session for a second opinion or parallel research.",
-        notes: "Main sessions only (never nested). Defaults to read-only `plan` permission mode. Set `wait: true` to block until the reply finishes (up to `timeoutSecs`, default 180s).",
+        notes: "Main sessions only (never nested). Defaults to inheriting the parent session's permission mode (falling back to `default` if the target tool does not support it); explicit `permissionMode` cannot exceed the parent session's mode. Set `wait: true` to block until the reply finishes (up to `timeoutSecs`, default 180s).",
         input_schema: || json!({
             "type": "object",
             "properties": {
@@ -1285,7 +1328,7 @@ pub static ACTIONS: &[ActionDef] = &[
                 "tool": {"type": "string", "description": "Optional AI tool (defaults to caller's tool; check `session.info` for available tools)"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
-                "permissionMode": {"type": "string", "enum": ["plan", "default"]},
+                "permissionMode": {"type": "string", "enum": ["plan", "default", "acceptEdits", "auto", "bypass"]},
                 "wait": {"type": "boolean", "description": "Wait for the side chat's reply before returning (default false)"},
                 "timeoutSecs": {"type": "integer", "minimum": 5, "maximum": 300}
             },
