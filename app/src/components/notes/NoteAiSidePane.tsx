@@ -42,9 +42,10 @@ import {
   type ToolKind,
 } from '../../types';
 import { lsGet, lsSet } from '../../util';
+import { extractDroppedEntries, hasExternalFiles, resolveDroppedLocalPaths, supportsLocalDropPaths } from '../../dropFiles';
 import { openAccountManager } from '../AccountManagerModal';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from '../ChatView';
-import { Composer, startReeditToComposer } from '../Composer';
+import { Composer, refOf, startReeditToComposer } from '../Composer';
 import { Icon, ToolBadge } from '../Icon';
 import { LimitDock } from '../LimitDock';
 import { ModelMenu } from '../ModelPicker';
@@ -117,6 +118,7 @@ export function NoteAiSidePane({
   );
   const [sheetExpanded, setSheetExpanded] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState('');
+  const [draftDrag, setDraftDrag] = useState(false);
   const [creating, setCreating] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
@@ -183,13 +185,32 @@ export function NoteAiSidePane({
   const noteKeyRef = useRef(`${detail.meta.vaultId}::${detail.meta.path}`);
   noteKeyRef.current = `${detail.meta.vaultId}::${detail.meta.path}`;
   const manualNewThreadRef = useRef(false);
+  const draftHostIdRef = useRef(hostId);
+  draftHostIdRef.current = hostId;
+  const creatingRef = useRef(creating);
+  creatingRef.current = creating;
+  const activeRefStateRef = useRef(activeRef);
+  activeRefStateRef.current = activeRef;
+  const draftDropGenRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Reset per-note state when switching notes
   useEffect(() => {
     manualNewThreadRef.current = false;
+    draftDropGenRef.current += 1;
     setActiveRef(null);
     setPickedCwd('');
+    setDraftDrag(false);
   }, [detail.meta.vaultId, detail.meta.path]);
+
+  useEffect(() => {
+    if (creating || !hostId || !tool) setDraftDrag(false);
+  }, [creating, hostId, tool]);
 
   // Auto-bind to an existing live `copilot` side-chat linked to this note (also catches late-arriving `sessionsByHost`)
   useEffect(() => {
@@ -394,6 +415,7 @@ export function NoteAiSidePane({
     const originTitle = detail.meta.title;
     const targetHost = hostId;
     const targetSrc = src;
+    draftDropGenRef.current += 1;
     setCreating(true);
     try {
       const mcpSpec = getNotesClientMcpSpec();
@@ -863,7 +885,50 @@ export function NoteAiSidePane({
             {!mobile && <StatusLine hostId={activeRef.hostId} info={activeInfo} events={data.events} compact />}
           </div>
         ) : (
-          <div className="composer nai-draft-box">
+          <div
+            className={`composer nai-draft-box ${draftDrag ? 'drag' : ''}`}
+            onDragOver={(e) => {
+              const isLocalDraftHost = hosts.find((h) => h.config.id === hostId)?.config.kind === 'local';
+              if (supportsLocalDropPaths() && isLocalDraftHost && !creating && hostId && tool && hasExternalFiles(e.dataTransfer)) {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+                setDraftDrag(true);
+              }
+            }}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDraftDrag(false);
+            }}
+            onDrop={(e) => {
+              setDraftDrag(false);
+              if (!hasExternalFiles(e.dataTransfer)) return;
+              const isLocalDraftHost = hosts.find((h) => h.config.id === hostId)?.config.kind === 'local';
+              if (!supportsLocalDropPaths() || !isLocalDraftHost || creating || !hostId || !tool) return;
+              e.preventDefault();
+              const entries = extractDroppedEntries(e.dataTransfer);
+              if (!entries.length) return;
+              const fs = entries.map((x) => x.file);
+              const originNoteKey = noteKeyRef.current;
+              const originHostId = hostId;
+              const originGen = draftDropGenRef.current;
+              void resolveDroppedLocalPaths(fs).then((resolved) => {
+                if (
+                  !resolved ||
+                  !mountedRef.current ||
+                  noteKeyRef.current !== originNoteKey ||
+                  draftHostIdRef.current !== originHostId ||
+                  draftDropGenRef.current !== originGen ||
+                  creatingRef.current ||
+                  activeRefStateRef.current
+                ) {
+                  return;
+                }
+                const refs = resolved.filter((r): r is { path: string; isDir: boolean } => Boolean(r?.path)).map((r) => refOf(r.path));
+                if (refs.length) {
+                  setDraftPrompt((cur) => cur + (cur && !/\s$/.test(cur) ? ' ' : '') + refs.join(''));
+                }
+              });
+            }}
+          >
             <textarea
               ref={inputRef}
               rows={mobile ? 2 : 3}

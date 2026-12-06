@@ -5,7 +5,6 @@
 mod android_bg;
 mod clipfiles;
 mod diagnostics;
-#[cfg(windows)]
 mod dropfiles;
 mod hub_events;
 #[cfg(desktop)]
@@ -466,6 +465,7 @@ pub fn run() {
             save_file,
             pick_folder,
             clipfiles::clipboard_files,
+            dropfiles::dropped_files,
             updater::update_check,
             updater::update_install,
             webtab::webtab_open,

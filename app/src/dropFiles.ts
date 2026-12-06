@@ -22,6 +22,25 @@ export type ChatDropItem =
   | { kind: 'error-dir'; name: string }
   | { kind: 'upload-and-open'; file: File };
 
+/** True on mobile OS webviews (Android / iOS); narrow desktop windows still return false */
+export function isMobilePlatform(): boolean {
+  return typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+}
+
+function isMacPlatform(): boolean {
+  return typeof navigator !== 'undefined' && /Macintosh|Mac OS X/i.test(navigator.userAgent);
+}
+
+/** True when this desktop shell can resolve dropped OS files directly to local disk paths (Windows WebView2 or macOS Tauri) */
+export function supportsLocalDropPaths(): boolean {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window) || isMobilePlatform()) {
+    return false;
+  }
+  return Boolean(getWebView2Bridge()) || isMacPlatform();
+}
+
+const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
+
 /** True when a drag carries OS/external files and is NOT an internal file-panel reference drag */
 export function hasExternalFiles(dt: Pick<DataTransfer, 'types'> | null | undefined): boolean {
   if (!dt?.types) return false;
@@ -51,7 +70,41 @@ export function isOtherSessionUpload(path: string, sessionId: string): boolean {
   return !!m && m[1] !== sessionId;
 }
 
-/** Classify Composer drops: images stay inline attachments only; non-image files use local paths when available and optionally open in FilePanel */
+/**
+ * Match OS drag-pasteboard entries (macOS) against dropped File objects by basename.
+ * Requires an exact 1-to-1 count and name match so stale pasteboard entries never mis-bind.
+ */
+export function matchDroppedEntriesByName<T extends { name: string }>(
+  files: readonly T[],
+  entries: readonly DroppedLocalEntry[],
+): (DroppedLocalEntry | null)[] | null {
+  if (!files.length || entries.length !== files.length) return null;
+  const used = new Array<boolean>(entries.length).fill(false);
+  const out: DroppedLocalEntry[] = [];
+  for (const f of files) {
+    const targetName = f.name.normalize('NFC');
+    let idx = -1;
+    for (let j = 0; j < entries.length; j++) {
+      if (!used[j] && entries[j]?.path && baseName(entries[j].path).normalize('NFC') === targetName) {
+        idx = j;
+        break;
+      }
+    }
+    if (idx < 0) return null;
+    used[idx] = true;
+    out.push(entries[idx]);
+  }
+  return out;
+}
+
+/**
+ * Classify Composer drops:
+ * - In chat mode (`inlineImages: true`, default), images stay inline multimodal attachments.
+ * - On a local host with resolved disk paths, non-image files and local directories (and images when
+ *   `inlineImages: false`, e.g. terminal mode) use their original disk path directly without copying.
+ * - `dirHints[i]` stays true for directories so callers avoid opening external folders in FilePanel
+ *   and still reject unresolved/remote folders.
+ */
 export function planComposerDrop<T extends { name: string; type: string }>(
   files: readonly T[],
   opts: {
@@ -60,8 +113,10 @@ export function planComposerDrop<T extends { name: string; type: string }>(
     dirHints?: readonly boolean[];
     imageTypes: readonly string[];
     openInPanel: boolean;
+    inlineImages?: boolean;
   },
 ): ComposerDropPlan {
+  const inlineImages = opts.inlineImages ?? true;
   const localPaths: (string | undefined)[] = [];
   const dirHints: boolean[] = [];
   for (let i = 0; i < files.length; i++) {
@@ -70,7 +125,7 @@ export function planComposerDrop<T extends { name: string; type: string }>(
     const entry = opts.isLocalHost ? opts.resolved?.[i] ?? null : null;
     const isDir = entry ? entry.isDir : Boolean(opts.dirHints?.[i]);
     dirHints.push(isDir);
-    if (!isImage && entry && !entry.isDir && entry.path) {
+    if (!(inlineImages && isImage) && entry?.path) {
       localPaths.push(entry.path);
     } else {
       localPaths.push(undefined);
@@ -112,11 +167,23 @@ interface DropPathsPayload {
   entries: (DroppedLocalEntry | null)[];
 }
 
+interface WebView2Bridge {
+  postMessageWithAdditionalObjects?: (msg: string, objs: File[]) => void;
+}
+
+function getWebView2Bridge(): WebView2Bridge | null {
+  if (typeof window === 'undefined') return null;
+  const webview = (window as unknown as { chrome?: { webview?: WebView2Bridge } }).chrome?.webview;
+  return typeof webview?.postMessageWithAdditionalObjects === 'function' ? webview : null;
+}
+
 const pendingDrops = new Map<string, (entries: (DroppedLocalEntry | null)[] | null) => void>();
 let dropListenerPromise: Promise<void> | null = null;
+let dropListenerReady = false;
 let dropSeq = 0;
 
 async function ensureDropListener(): Promise<void> {
+  if (dropListenerReady) return;
   if (!dropListenerPromise) {
     dropListenerPromise = import('@tauri-apps/api/event')
       .then(({ listen }) =>
@@ -127,58 +194,136 @@ async function ensureDropListener(): Promise<void> {
           resolve(Array.isArray(ev.payload.entries) ? ev.payload.entries : null);
         }),
       )
-      .then(() => undefined)
+      .then(() => {
+        dropListenerReady = true;
+      })
       .catch((err) => {
         dropListenerPromise = null;
+        dropListenerReady = false;
         throw err;
       });
   }
   return dropListenerPromise;
 }
 
-/**
- * On Windows desktop (Tauri WebView2), resolve real disk paths for dropped File objects using
- * `chrome.webview.postMessageWithAdditionalObjects` without enabling Tauri's native dragDropEnabled handler.
- * Returns null on non-Windows / browser / unsupported environments or timeout.
- */
-export async function resolveDroppedLocalPaths(
+/** Register the Windows WebView2 `"drop-paths"` listener at startup so drops post synchronously */
+export function prewarmDropListener(): void {
+  if (typeof window === 'undefined') return;
+  if (!('__TAURI_INTERNALS__' in window) || isMobilePlatform()) return;
+  if (!getWebView2Bridge()) return;
+  void ensureDropListener().catch(() => {});
+}
+
+type WebView2BatchResult =
+  | { kind: 'ok'; entries: (DroppedLocalEntry | null)[] }
+  | { kind: 'threw' }
+  | { kind: 'timeout' };
+
+function postWebView2Batch(
+  webview: WebView2Bridge,
   files: File[],
-  opts?: { timeoutMs?: number },
-): Promise<(DroppedLocalEntry | null)[] | null> {
-  if (typeof window === 'undefined' || !files.length) return null;
-  if (!('__TAURI_INTERNALS__' in window)) return null;
-  if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 760px)').matches) return null;
-  const webview = (window as unknown as {
-    chrome?: { webview?: { postMessageWithAdditionalObjects?: (msg: unknown, objs: File[]) => void } };
-  }).chrome?.webview;
-  if (typeof webview?.postMessageWithAdditionalObjects !== 'function') return null;
-
-  try {
-    await ensureDropListener();
-  } catch {
-    return null;
-  }
-
+  timeoutMs: number,
+): Promise<WebView2BatchResult> {
   const id = `drop-${++dropSeq}`;
-  const timeoutMs = opts?.timeoutMs ?? 1500;
-  return new Promise<(DroppedLocalEntry | null)[] | null>((resolve) => {
+  return new Promise<WebView2BatchResult>((resolve) => {
     const timer = setTimeout(() => {
       if (!pendingDrops.has(id)) return;
       pendingDrops.delete(id);
-      resolve(null);
+      resolve({ kind: 'timeout' });
     }, timeoutMs);
 
     pendingDrops.set(id, (entries) => {
       clearTimeout(timer);
-      resolve(entries && entries.length === files.length ? entries : null);
+      if (entries && entries.length === files.length) {
+        resolve({ kind: 'ok', entries });
+      } else {
+        resolve({ kind: 'timeout' });
+      }
     });
 
     try {
-      webview.postMessageWithAdditionalObjects!({ __yiDropPaths: id }, files);
+      // Must send a JSON string (not a plain JS object): wry's earlier WebMessageReceived handler calls
+      // TryGetWebMessageAsString()? and returns E_INVALIDARG on non-strings, aborting WebView2 event dispatch.
+      webview.postMessageWithAdditionalObjects!(JSON.stringify({ __yiDropPaths: id }), files);
     } catch {
       clearTimeout(timer);
       pendingDrops.delete(id);
-      resolve(null);
+      resolve({ kind: 'threw' });
     }
   });
+}
+
+async function resolveViaWebView2(
+  webview: WebView2Bridge,
+  files: File[],
+  timeoutMs: number,
+): Promise<(DroppedLocalEntry | null)[] | null> {
+  // Fast path when prewarmed: call postMessageWithAdditionalObjects synchronously before any await
+  if (!dropListenerReady) {
+    try {
+      await ensureDropListener();
+    } catch {
+      return null;
+    }
+  }
+  const batch = await postWebView2Batch(webview, files, timeoutMs);
+  if (batch.kind === 'ok') return batch.entries;
+  // Only fall back per file when WebView2 threw synchronously (e.g. a mixed batch with a non-disk/virtual File),
+  // not on timeout, so real disk files in the batch still resolve to their original paths.
+  if (batch.kind !== 'threw' || files.length <= 1) return null;
+  const singles = await Promise.all(files.map((f) => postWebView2Batch(webview, [f], timeoutMs)));
+  const merged = singles.map((r) => (r.kind === 'ok' ? r.entries[0] ?? null : null));
+  return merged.some(Boolean) ? merged : null;
+}
+
+/**
+ * Resolve real local disk paths for dropped (or picker-selected) File objects in the desktop app:
+ * - Windows (Tauri WebView2): sends the `File` objects via `chrome.webview.postMessageWithAdditionalObjects`
+ *   using a JSON string message and receives `ICoreWebView2File::Path` entries over `"drop-paths"`.
+ * - macOS (Tauri): invokes `dropped_files` to read `NSPasteboardNameDrag` and matches by basename
+ *   (skipped when `fromPicker` is true).
+ * Returns null on browser (`yi-web`), mobile, unsupported environments, or timeout.
+ */
+export function resolveDroppedLocalPaths(
+  files: File[],
+  opts?: {
+    timeoutMs?: number;
+    fromPicker?: boolean;
+    invokeDroppedFiles?: () => Promise<DroppedLocalEntry[]>;
+  },
+): Promise<(DroppedLocalEntry | null)[] | null> {
+  if (typeof window === 'undefined' || !files.length) return Promise.resolve(null);
+  if (!('__TAURI_INTERNALS__' in window) || isMobilePlatform()) return Promise.resolve(null);
+
+  const webview = getWebView2Bridge();
+  if (webview) {
+    return resolveViaWebView2(webview, files, opts?.timeoutMs ?? 1500);
+  }
+
+  if (opts?.fromPicker || !isMacPlatform()) return Promise.resolve(null);
+
+  const fetchEntries =
+    opts?.invokeDroppedFiles ??
+    (async () => {
+      const { invoke } = await import('@tauri-apps/api/core');
+      return invoke<DroppedLocalEntry[]>('dropped_files');
+    });
+
+  return fetchEntries()
+    .then((entries) => (Array.isArray(entries) ? matchDroppedEntriesByName(files, entries) : null))
+    .catch(() => null);
+}
+
+/** Test-only helper to simulate a `"drop-paths"` event in Node unit tests */
+export function _deliverDropPathsForTest(payload: DropPathsPayload): void {
+  const resolve = pendingDrops.get(payload.id);
+  if (!resolve) return;
+  pendingDrops.delete(payload.id);
+  resolve(Array.isArray(payload.entries) ? payload.entries : null);
+}
+
+/** Test-only helper to control listener readiness without importing @tauri-apps/api/event */
+export function _setDropListenerReadyForTest(ready: boolean): void {
+  dropListenerReady = ready;
+  dropListenerPromise = null;
 }

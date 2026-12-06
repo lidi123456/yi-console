@@ -14,6 +14,7 @@ import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, typ
 import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, type NewSessionToolContext } from '../newSessionTools';
 import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
+import { extractDroppedEntries, hasExternalFiles, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
 import { normalizeUrl } from './Browser';
 import { BROWSER_COLORS, BROWSER_PROFILES_UPDATED, openBrowserProfileModal, type BrowserColor } from './BrowserProfileModal';
 import { type Attached, FILE_MAX, IMAGE_TYPES, localPaths, readImage, refOf, uploadChunked } from './Composer';
@@ -322,6 +323,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [items, setItems] = useState<Pending[]>([]);
   const [picking, setPicking] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [resolvingFiles, setResolvingFiles] = useState(0);
   const [progress, setProgress] = useState<{ name: string; sent: number; total: number } | null>(null);
   const [detecting, setDetecting] = useState(false);
   const [models, setModels] = useState<ModelOption[] | null>(null);
@@ -348,6 +350,17 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const wtChipRef = useRef<HTMLButtonElement>(null);
 
   const host = hosts.find((h) => h.config.id === hostId);
+  const resolvingFilesRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const hostKindRef = useRef(host?.config.kind);
+  hostKindRef.current = host?.config.kind;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const st = host?.status ?? {};
   const connected = st.status === 'connected';
   const tools = st.hello?.tools ?? [];
@@ -613,22 +626,45 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     if (!permModes(tool, m).some((x) => x[0] === perm)) setPerm('default');
   };
 
-  const addFiles = async (fs: File[]) => {
-    const local = host?.config.kind === 'local' ? await localPaths(fs.filter((f) => !IMAGE_TYPES.includes(f.type))) : null;
+  const effectiveModeRef = useRef(effectiveMode);
+  effectiveModeRef.current = effectiveMode;
+  const aiToolRef = useRef(aiTool);
+  aiToolRef.current = aiTool;
+  useEffect(() => {
+    if (!connected || busy || !canAttach) setDrag(false);
+  }, [connected, busy, canAttach]);
+
+  const runFileResolve = (fn: () => Promise<void>) => {
+    resolvingFilesRef.current += 1;
+    setResolvingFiles((n) => n + 1);
+    void fn().finally(() => {
+      resolvingFilesRef.current = Math.max(0, resolvingFilesRef.current - 1);
+      if (mountedRef.current) setResolvingFiles((n) => Math.max(0, n - 1));
+    });
+  };
+
+  const addResolvedFiles = async (
+    fs: File[],
+    local: (string | undefined)[] | null,
+    dirHints: boolean[] | undefined,
+    inlineImages: boolean,
+  ) => {
     const refs: string[] = [];
-    for (const f of fs) {
+    for (const [i, f] of fs.entries()) {
       try {
-        if (IMAGE_TYPES.includes(f.type)) {
-          const img = await readImage(f);
-          setItems((l) => [...l, { id: ++pendingSeq, file: f, img }]);
-          continue;
-        }
-        // A local session can use the original file on this machine: reference its path, nothing to upload
-        const at = local?.find((p) => baseName(p) === f.name);
+        // A local session can use the original file or folder on this machine: reference its path, nothing to upload
+        const at = local?.[i];
         if (at) {
           refs.push(refOf(at));
           continue;
         }
+        if (inlineImages && IMAGE_TYPES.includes(f.type)) {
+          const img = await readImage(f);
+          if (!mountedRef.current || busyRef.current) return;
+          setItems((l) => [...l, { id: ++pendingSeq, file: f, img }]);
+          continue;
+        }
+        if (dirHints?.[i]) throw new Error(tc('isAFolderOrEmpty', { name: f.name }));
         if (f.size > FILE_MAX) throw new Error(tc('exceeds50mb', { name: f.name }));
         if (!f.size && !f.type) throw new Error(tc('isAFolderOrEmpty', { name: f.name }));
         setItems((l) => [...l, { id: ++pendingSeq, file: f }]);
@@ -636,7 +672,77 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         errorToast(e);
       }
     }
-    if (refs.length) setText((cur) => cur + (cur && !/\s$/.test(cur) ? ' ' : '') + refs.join(''));
+    if (refs.length && mountedRef.current && !busyRef.current) {
+      setText((cur) => cur + (cur && !/\s$/.test(cur) ? ' ' : '') + refs.join(''));
+    }
+  };
+
+  const dropFiles = (dt: DataTransfer) => {
+    if (!connected || busy || !canAttach) return;
+    const entries = extractDroppedEntries(dt);
+    if (!entries.length) return;
+    const isLocalHost = host?.config.kind === 'local';
+    const inlineImages = aiTool && effectiveMode === 'structured';
+    const fs = entries.map((e) => e.file);
+    const hints = entries.map((e) => e.isDirHint);
+    const needsLocalPaths = isLocalHost && !(inlineImages && fs.every((f) => IMAGE_TYPES.includes(f.type)));
+    const resolvePromise = needsLocalPaths ? resolveDroppedLocalPaths(fs) : Promise.resolve(null);
+    runFileResolve(async () => {
+      const resolved = await resolvePromise;
+      if (!mountedRef.current || busyRef.current) return;
+      const stillLocal = hostKindRef.current === 'local';
+      const curInlineImages = aiToolRef.current && effectiveModeRef.current === 'structured';
+      const plan = planComposerDrop(fs, {
+        isLocalHost: stillLocal,
+        resolved: stillLocal ? resolved : null,
+        dirHints: hints,
+        imageTypes: IMAGE_TYPES,
+        openInPanel: false,
+        inlineImages: curInlineImages,
+      });
+      await addResolvedFiles(fs, plan.localPaths, plan.dirHints, curInlineImages);
+    });
+  };
+
+  const pasteFiles = (fs: File[]) => {
+    if (!fs.length || !connected || busy || !canAttach) return;
+    const isLocalHost = host?.config.kind === 'local';
+    const inlineImages = aiTool && effectiveMode === 'structured';
+    const others = inlineImages ? fs.filter((f) => !IMAGE_TYPES.includes(f.type)) : fs;
+    const pathsPromise = isLocalHost && others.length > 0 ? localPaths(others) : Promise.resolve(null);
+    runFileResolve(async () => {
+      const paths = await pathsPromise;
+      if (!mountedRef.current || busyRef.current) return;
+      const stillLocal = hostKindRef.current === 'local';
+      const curInlineImages = aiToolRef.current && effectiveModeRef.current === 'structured';
+      const local =
+        stillLocal && paths
+          ? fs.map((f) => (curInlineImages && IMAGE_TYPES.includes(f.type) ? undefined : paths[others.indexOf(f)]))
+          : null;
+      await addResolvedFiles(fs, local, undefined, curInlineImages);
+    });
+  };
+
+  const pickFiles = (fs: File[]) => {
+    if (!fs.length || !connected || busy || !canAttach) return;
+    const isLocalHost = host?.config.kind === 'local';
+    const inlineImages = aiTool && effectiveMode === 'structured';
+    const needsLocalPaths = isLocalHost && !(inlineImages && fs.every((f) => IMAGE_TYPES.includes(f.type)));
+    const resolvePromise = needsLocalPaths ? resolveDroppedLocalPaths(fs, { fromPicker: true }) : Promise.resolve(null);
+    runFileResolve(async () => {
+      const resolved = await resolvePromise;
+      if (!mountedRef.current || busyRef.current) return;
+      const stillLocal = hostKindRef.current === 'local';
+      const curInlineImages = aiToolRef.current && effectiveModeRef.current === 'structured';
+      const plan = planComposerDrop(fs, {
+        isLocalHost: stillLocal,
+        resolved: stillLocal ? resolved : null,
+        imageTypes: IMAGE_TYPES,
+        openInPanel: false,
+        inlineImages: curInlineImages,
+      });
+      await addResolvedFiles(fs, plan.localPaths, plan.dirHints, curInlineImages);
+    });
   };
 
   const redetect = async () => {
@@ -655,7 +761,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const createBot = async (src: string) => {
     const role = text.trim();
     const target = unmapHost(src, hostId);
-    if (busy || !role || !cwd.trim() || !connected || !aiTool || !toolReady || !target) return;
+    if (busy || resolvingFilesRef.current > 0 || !role || !cwd.trim() || !connected || !aiTool || !toolReady || !target) return;
     setBusy(true);
     try {
       const r = await botCall<{ botId: string; host: string; sessionId: string }>(
@@ -720,7 +826,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       }
       return;
     }
-    if (busy || !cwd.trim() || handoffBlocked || !toolReady || !connected) return;
+    if (busy || resolvingFilesRef.current > 0 || !cwd.trim() || handoffBlocked || !toolReady || !connected) return;
     setBusy(true);
     const chat = aiTool && effectiveMode === 'structured';
     const rawPrompt = hasInput && aiTool ? text.trim() : '';
@@ -892,7 +998,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       : isFilesMode || isShellMode
         ? tx('open')
         : tx('create');
-  const canGo = !busy && (isBrowserMode || !!cwd.trim()) && !handoffBlocked && !botBlocked && toolReady && connected && (!bot || (aiTool && !!text.trim()));
+  const canGo = !busy && resolvingFiles === 0 && (isBrowserMode || !!cwd.trim()) && !handoffBlocked && !botBlocked && toolReady && connected && (!bot || (aiTool && !!text.trim()));
   const selectedBrowserProf = browserChoice.kind === 'new' ? undefined : browserProfiles.find((p) => p.id === browserChoice.profileId);
   const browserChipLabel =
     browserChoice.kind === 'share'
@@ -1251,16 +1357,21 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
           <div
             className={`composer ns-composer ${drag ? 'drag' : ''}`}
             onDragOver={(e) => {
-              if (canAttach && e.dataTransfer.types.includes('Files')) {
+              if (canAttach && connected && !busy && hasExternalFiles(e.dataTransfer)) {
                 e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
                 setDrag(true);
               }
             }}
-            onDragLeave={() => setDrag(false)}
+            onDragLeave={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDrag(false);
+            }}
             onDrop={(e) => {
-              e.preventDefault();
               setDrag(false);
-              if (canAttach) addFiles(Array.from(e.dataTransfer.files));
+              if (!hasExternalFiles(e.dataTransfer)) return;
+              e.preventDefault();
+              if (!canAttach || !connected || busy) return;
+              dropFiles(e.dataTransfer);
             }}
           >
             {attachedNote && (
@@ -1330,9 +1441,9 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   onKeyDown={onKeyDown}
                   onPaste={(e) => {
                     const fs = Array.from(e.clipboardData.files);
-                    if (fs.length && canAttach) {
+                    if (fs.length && canAttach && connected && !busy) {
                       e.preventDefault();
-                      addFiles(fs);
+                      pasteFiles(fs);
                     }
                   }}
                 />
@@ -1363,7 +1474,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                     multiple
                     hidden
                     onChange={(e) => {
-                      if (e.target.files) addFiles(Array.from(e.target.files));
+                      if (e.target.files) pickFiles(Array.from(e.target.files));
                       e.target.value = '';
                     }}
                   />
@@ -1374,7 +1485,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                     multiple
                     hidden
                     onChange={(e) => {
-                      if (e.target.files) addFiles(Array.from(e.target.files));
+                      if (e.target.files) pickFiles(Array.from(e.target.files));
                       e.target.value = '';
                     }}
                   />

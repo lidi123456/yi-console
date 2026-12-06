@@ -2,6 +2,7 @@ import { createRoot } from 'react-dom/client';
 import { App } from './App';
 import { consumePendingAndroidNav, errorToast, loadClientSettings, refreshHosts, startEventLoop } from './store';
 import { initTransport } from './transport';
+import { prewarmDropListener } from './dropFiles';
 // Inter (variable, latin subsets via unicode-range) is bundled; CJK falls back to the system fonts in --font
 import '@fontsource-variable/inter';
 import './styles.css';
@@ -58,6 +59,7 @@ initFontPrefs();
 initLang();
 startEventLoop();
 startUpdateChecks();
+prewarmDropListener();
 createRoot(document.getElementById('root')!).render(<App />);
 
 initTransport()

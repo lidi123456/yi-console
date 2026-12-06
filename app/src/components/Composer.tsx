@@ -34,7 +34,7 @@ import { clearSession, openFilesInPanel, showChanges } from './SessionActions';
 import { isTauri, rpc } from '../transport';
 import { TOOL_LABEL, type ImageRef, type SessionInfo, type SlashCommand, type Snippet } from '../types';
 import { fuzzyScore, isMobile, toB64 as toB64Str } from '../util';
-import { DRAG_REF, extractDroppedEntries, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
+import { DRAG_REF, extractDroppedEntries, isMobilePlatform, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
 import {
   ADD_CONTEXT_REF,
   REMOVE_REVIEW_CONTEXT_REF,
@@ -222,7 +222,7 @@ const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
  * they only count if each one matches an entry in `files` by name; otherwise (clipboard changed, can't read) return null and upload as usual
  */
 export async function localPaths(files: File[]): Promise<string[] | null> {
-  if (!isTauri || isMobile() || !files.length) return null;
+  if (!isTauri || isMobilePlatform() || !files.length) return null;
   try {
     const { invoke } = await import('@tauri-apps/api/core');
     const paths = await invoke<string[]>('clipboard_files');
@@ -773,10 +773,28 @@ export function Composer({
     });
   };
 
-  /** Images are sent as images; other files are saved to this session's upload directory on the host and inserted as an @absolute-path reference */
+  /** Images are sent as images; on local desktop hosts non-image files use their original disk path directly, otherwise saved to uploads/ */
   const attach = (fs: Iterable<File>) => {
+    const list = Array.from(fs);
+    if (!list.length) return;
     const from = key;
-    return runUploadJob(from, () => attachNow(from, hostId, info.id, Array.from(fs)));
+    const hId = hostId;
+    const sid = info.id;
+    const isLocalHost = hostKind === 'local';
+    const needsLocalPaths = isLocalHost && !list.every((f) => IMAGE_TYPES.includes(f.type));
+    const resolvePromise = needsLocalPaths
+      ? resolveDroppedLocalPaths(list, { fromPicker: true })
+      : Promise.resolve(null);
+    return runUploadJob(from, async () => {
+      const resolved = await resolvePromise;
+      const plan = planComposerDrop(list, {
+        isLocalHost,
+        resolved,
+        imageTypes: IMAGE_TYPES,
+        openInPanel: false,
+      });
+      await attachNow(from, hId, sid, list, plan.localPaths, { dirHints: plan.dirHints });
+    });
   };
 
   /** Upload one file in chunks and return its path on the host; returns null if cancelled. On cancel or error, delete whatever was already uploaded */
@@ -807,11 +825,11 @@ export function Composer({
     const refs: string[] = [];
     const opened: string[] = [];
     for (const [i, f] of fs.entries()) {
-      // Local file: reference the original directly, no upload needed
+      // Local file or folder: reference the original path directly, no upload needed
       const at = local?.[i];
       if (at) {
         refs.push(refOf(at));
-        opened.push(at);
+        if (!opts?.dirHints?.[i]) opened.push(at);
         continue;
       }
       const up = IMAGE_TYPES.includes(f.type) ? null : { id: ++uploadSeq, name: f.name, sent: 0, total: f.size };
@@ -852,8 +870,10 @@ export function Composer({
     const openInPanel = !!openDroppedInPanel;
     const fs = entries.map((e) => e.file);
     const hints = entries.map((e) => e.isDirHint);
+    const needsLocalPaths = isLocalHost && !fs.every((f) => IMAGE_TYPES.includes(f.type));
+    const resolvePromise = needsLocalPaths ? resolveDroppedLocalPaths(fs) : Promise.resolve(null);
     return runUploadJob(from, async () => {
-      const resolved = isLocalHost ? await resolveDroppedLocalPaths(fs) : null;
+      const resolved = await resolvePromise;
       const plan = planComposerDrop(fs, {
         isLocalHost,
         resolved,
