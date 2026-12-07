@@ -1,5 +1,5 @@
-// Sidebar "Bots" sections (one per connected host running yi-agentd), unified Interaction confirmation
-// cards, and SessionBotBar for Bot & Task sessions.
+// Unified sidebar "Bots" section (merging all connected hosts running yi-agentd), unified
+// Interaction confirmation cards, and SessionBotBar for Bot & Task sessions.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { getLang, getT, useLang } from '../i18n';
@@ -334,18 +334,20 @@ function TaskLine({ task, active, src }: { task: TaskRow; active: boolean; src: 
   );
 }
 
-function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string }) {
+function BotBlock({ b, src, hostLabel, filter }: { b: BotEntry; src: string; hostLabel?: string; filter: string }) {
   const view = useStore((s) => s.view);
   const hostId = normSrc(src);
   const id = b.config.id;
+  const collapseKey = hostId === 'local' ? `collapse-bot-${id}` : `collapse-bot-${hostId}-${id}`;
   const [showEnded, setShowEnded] = useState(false);
-  const [collapsed, setCollapsed] = useState<boolean>(() => lsGet(`collapse-bot-${id}`, false));
+  const [collapsed, setCollapsed] = useState<boolean>(() => lsGet(collapseKey, false));
   const toggle = () => {
-    lsSet(`collapse-bot-${id}`, !collapsed);
+    lsSet(collapseKey, !collapsed);
     setCollapsed(!collapsed);
   };
   const q = filter.trim();
-  const botMatched = !q || fuzzyScore(b.config.name, q) >= 0;
+  const botMatched =
+    !q || fuzzyScore(b.config.name, q) >= 0 || (hostLabel ? fuzzyScore(hostLabel, q) >= 0 : false);
   const matchedTasks = q ? b.tasks.filter((x) => fuzzyScore(`${x.title} ${x.cwd}`, q) >= 0) : b.tasks;
   const dot = botDot(b);
   const isActive = (sid?: string | null) => view.kind === 'session' && view.hostId === hostId && view.sessionId === sid;
@@ -362,7 +364,7 @@ function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string
           className={`session-row bot-row ${botActive ? 'active' : ''} ${b.config.enabled ? '' : 's-off'}`}
           onClick={open}
           onContextMenu={(e) => openMenu(e, botMenu(b, hostId))}
-          title={`${b.config.name}\n${botStateLabel(b.state)}${b.error ? `\n${b.error}` : ''}`}
+          title={`${b.config.name}${hostLabel ? ` · ${hostLabel}` : ''}\n${botStateLabel(b.state)}${b.error ? `\n${b.error}` : ''}`}
         >
           <span
             className={`chev bot-chev ${collapsed && !q ? '' : 'open'}`}
@@ -376,7 +378,10 @@ function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string
           <span className="row-badge">
             <Icon name="bot" size={15} />
           </span>
-          <span className="session-title">{b.config.name}</span>
+          <span className="session-title">
+            {b.config.name}
+            {hostLabel && <span className="row-dir"> · {hostLabel}</span>}
+          </span>
           {b.config.dryRun && <span className="pill">{t('dryRunBadge')}</span>}
           {needsYouCount(b) > 0 && <span className="pill pill-attn">{needsYouCount(b)}</span>}
           {collapsed && !q && live.length > 0 && <span className="project-count">{live.length}</span>}
@@ -1697,60 +1702,131 @@ export function ConnectAppModalHost() {
   );
 }
 
-/** Bots sidebar sections: local daemon first, then any other connected host with Bots enabled */
-export function BotsSections({ filter = '' }: { filter?: string }) {
-  const byHost = useBots((s) => s.byHost);
-  const hosts = useStore((s) => s.hosts);
-  const ordered = Object.keys(byHost).sort((a, b) => (a === 'local' ? -1 : b === 'local' ? 1 : a.localeCompare(b)));
-  return (
-    <>
-      {ordered.map((hid) => {
-        const hName = hosts.find((h) => h.config.id === hid)?.config.name ?? hid;
-        return <BotsSection key={hid} hostId={hid} hostName={hName} filter={filter} />;
-      })}
-    </>
-  );
+function botHostIcon(kind?: string): 'laptop' | 'cloud' | 'server' {
+  return kind === 'local' ? 'laptop' : kind === 'relay' || kind === 'proxy' ? 'cloud' : 'server';
 }
 
-function BotsSection({ hostId, hostName, filter }: { hostId: string; hostName: string; filter: string }) {
+/** Single unified Bots sidebar section aggregating all connected hosts with Bots enabled (local first). */
+export function BotsSections({ filter = '' }: { filter?: string }) {
   useLang();
-  const entry = useBots((s) => s.byHost[hostId]);
-  const list = entry?.list ?? null;
+  const byHost = useBots((s) => s.byHost);
+  const hosts = useStore((s) => s.hosts);
   const view = useStore((s) => s.view);
-  const key = hostId === 'local' ? 'collapse-bots' : `collapse-bots-${hostId}`;
-  const [collapsed, setCollapsed] = useState<boolean>(() => lsGet(key, false));
+  const [collapsed, setCollapsed] = useState<boolean>(() => lsGet('collapse-bots', false));
   const [creating, setCreating] = useState(false);
-  if (!entry) return null;
+
+  const hostNameOf = (hid: string) => hosts.find((h) => h.config.id === hid)?.config.name ?? hid;
+  const hostIconOf = (hid: string) => {
+    const kind = hosts.find((h) => h.config.id === hid)?.config.kind ?? (hid === 'local' ? 'local' : 'ssh');
+    return botHostIcon(kind);
+  };
+
+  const orderedHosts = Object.keys(byHost).sort((a, b) => {
+    if (a === 'local') return -1;
+    if (b === 'local') return 1;
+    return hostNameOf(a).localeCompare(hostNameOf(b)) || a.localeCompare(b);
+  });
+  if (orderedHosts.length === 0) return null;
+
+  const loadedHosts = orderedHosts.filter((hid) => byHost[hid]?.list !== null);
+  const failedHosts = orderedHosts.filter((hid) => !byHost[hid]?.list && byHost[hid]?.error);
+  const actionHosts = loadedHosts.length > 0 ? loadedHosts : orderedHosts;
+
+  const allItems: { hostId: string; hostName: string; bot: BotEntry }[] = [];
+  for (const hid of orderedHosts) {
+    const hName = hostNameOf(hid);
+    for (const bot of byHost[hid]?.list ?? []) {
+      allItems.push({ hostId: hid, hostName: hName, bot });
+    }
+  }
+
   const q = filter.trim();
   const shown = q
-    ? (list ?? []).filter((b) => fuzzyScore(b.config.name, q) >= 0 || b.tasks.some((x) => fuzzyScore(`${x.title} ${x.cwd}`, q) >= 0))
-    : list;
-  if (q && (!shown || shown.length === 0)) return null;
+    ? allItems.filter(
+        ({ hostId, hostName, bot }) =>
+          fuzzyScore(bot.config.name, q) >= 0 ||
+          (hostId !== 'local' && fuzzyScore(hostName, q) >= 0) ||
+          bot.tasks.some((x) => fuzzyScore(`${x.title} ${x.cwd}`, q) >= 0),
+      )
+    : allItems;
+  if (q && shown.length === 0) return null;
+
   const toggle = () => {
-    lsSet(key, !collapsed);
+    lsSet('collapse-bots', !collapsed);
     setCollapsed(!collapsed);
   };
-  const attn = (list ?? []).reduce((n, b) => n + needsYouCount(b), 0);
-  const here = (view.kind === 'connectors' || view.kind === 'bot' || view.kind === 'botEvents') && normSrc(view.src) === hostId;
+  const attn = allItems.reduce((n, item) => n + needsYouCount(item.bot), 0);
+  const inConnectors = view.kind === 'connectors';
+
+  const startCreateOn = async (targetHostId: string, picked?: ToolKind) => {
+    setCreating(true);
+    try {
+      await newBot(targetHostId, picked);
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const openToolPickerOrCreate = (targetHostId: string, anchor: { clientX: number; clientY: number }) => {
+    const host = getState().hosts.find((h) => h.config.id === targetHostId);
+    const tools = host?.status.status === 'connected' ? (host.status.hello?.tools ?? []) : [];
+    const visible = selectableTools(tools, { isBot: true }).map((item) => item.kind);
+    if (visible.length > 1) {
+      const defaultTool = resolveInitialTool({
+        lastTool: lsGet<ToolKind>('last-bot-tool', lsGet<ToolKind>('last-tool', 'claude')),
+        tools,
+        ctx: { isBot: true },
+      });
+      openMenu(
+        anchor,
+        visible.map((tk) => ({
+          label: TOOL_LABEL[tk],
+          tool: tk,
+          active: tk === defaultTool,
+          hint: tk === defaultTool ? t('defaultTag') : undefined,
+          run: () => void startCreateOn(targetHostId, tk),
+        })),
+      );
+      return;
+    }
+    void startCreateOn(targetHostId);
+  };
+
   return (
     <div className="host-block bots-block">
       <div className="host-head">
-        <button className="host-name" onClick={toggle} title={hostId === 'local' ? t('botsSectionHint') : t('remoteBotsHint', { name: hostName })}>
+        <button className="host-name" onClick={toggle} title={t('botsSectionHint')}>
           <span className="host-icon">
             <Icon name="bot" size={13} />
           </span>
-          <span className="truncate">{hostId === 'local' ? t('bots') : t('botsOf', { name: hostName })}</span>
+          <span className="truncate">{t('bots')}</span>
           {collapsed && !q && attn > 0 && <span className="pill pill-attn">{attn}</span>}
           <span className={`chev ${collapsed && !q ? '' : 'open'}`}>
             <Icon name="chevron" size={12} />
           </span>
         </button>
-        {list && (
+        {loadedHosts.length > 0 && (
           <>
             <button
-              className={`host-act ${here && view.kind === 'connectors' ? 'active' : ''}`}
+              className={`host-act ${inConnectors ? 'active' : ''}`}
               title={t('plugins')}
-              onClick={() => navigate({ kind: 'connectors', src: hostId })}
+              onClick={(e) => {
+                if (actionHosts.length <= 1) {
+                  navigate({ kind: 'connectors', src: actionHosts[0] ?? 'local' });
+                  return;
+                }
+                const r = e.currentTarget.getBoundingClientRect();
+                openMenu(
+                  { clientX: r.left, clientY: r.bottom + 4 },
+                  actionHosts.map((hid) => ({
+                    label: hostNameOf(hid),
+                    icon: hostIconOf(hid),
+                    active: inConnectors && normSrc(view.src) === hid,
+                    hint: hid === 'local' ? t('defaultTag') : undefined,
+                    run: () => navigate({ kind: 'connectors', src: hid }),
+                  })),
+                );
+              }}
             >
               <Icon name="plug" size={14} />
             </button>
@@ -1759,37 +1835,22 @@ function BotsSection({ hostId, hostName, filter }: { hostId: string; hostName: s
               title={t('newBot')}
               disabled={creating}
               onClick={(e) => {
-                const startCreate = async (picked?: ToolKind) => {
-                  setCreating(true);
-                  try {
-                    await newBot(hostId, picked);
-                  } finally {
-                    setCreating(false);
-                  }
-                };
-                const host = getState().hosts.find((h) => h.config.id === hostId);
-                const tools = host?.status.status === 'connected' ? (host.status.hello?.tools ?? []) : [];
-                const visible = selectableTools(tools, { isBot: true }).map((item) => item.kind);
-                if (visible.length > 1) {
-                  const defaultTool = resolveInitialTool({
-                    lastTool: lsGet<ToolKind>('last-bot-tool', lsGet<ToolKind>('last-tool', 'claude')),
-                    tools,
-                    ctx: { isBot: true },
-                  });
-                  const r = e.currentTarget.getBoundingClientRect();
-                  openMenu(
-                    { clientX: r.left, clientY: r.bottom + 4 },
-                    visible.map((tk) => ({
-                      label: TOOL_LABEL[tk],
-                      tool: tk,
-                      active: tk === defaultTool,
-                      hint: tk === defaultTool ? t('defaultTag') : undefined,
-                      run: () => void startCreate(tk),
-                    })),
-                  );
+                const r = e.currentTarget.getBoundingClientRect();
+                const anchor = { clientX: r.left, clientY: r.bottom + 4 };
+                if (actionHosts.length <= 1) {
+                  openToolPickerOrCreate(actionHosts[0] ?? 'local', anchor);
                   return;
                 }
-                void startCreate();
+                openMenu(
+                  anchor,
+                  actionHosts.map((hid) => ({
+                    label: hostNameOf(hid),
+                    icon: hostIconOf(hid),
+                    active: hid === 'local',
+                    hint: hid === 'local' ? t('defaultTag') : undefined,
+                    run: () => openToolPickerOrCreate(hid, anchor),
+                  })),
+                );
               }}
             >
               {creating ? <StatusSpinner size={13} /> : <Icon name="plus" size={15} />}
@@ -1799,18 +1860,30 @@ function BotsSection({ hostId, hostName, filter }: { hostId: string; hostName: s
       </div>
       {(!collapsed || !!q) && (
         <div className="host-body">
-          {shown?.map((b) => (
-            <BotBlock key={b.config.id} b={b} src={hostId} filter={filter} />
+          {shown.map(({ hostId, hostName, bot }) => (
+            <BotBlock
+              key={`${hostId}/${bot.config.id}`}
+              b={bot}
+              src={hostId}
+              hostLabel={hostId !== 'local' ? hostName : undefined}
+              filter={filter}
+            />
           ))}
-          {!q && list && list.length === 0 && <div className="muted small pad-x">{t('noBotsYet')}</div>}
-          {!list && entry.error && (
-            <div className="muted small pad-x">
-              {t('desktopUnreachable', { error: entry.error })}{' '}
-              <button className="link-btn small" onClick={() => refreshBots(hostId)}>
-                {t('refresh')}
-              </button>
-            </div>
+          {!q && allItems.length === 0 && loadedHosts.length > 0 && (
+            <div className="muted small pad-x">{t('noBotsYet')}</div>
           )}
+          {!q &&
+            failedHosts.length > 0 &&
+            loadedHosts.length === 0 &&
+            failedHosts.map((hid) => (
+              <div key={hid} className="muted small pad-x">
+                {orderedHosts.length > 1 ? `${hostNameOf(hid)}: ` : ''}
+                {t('desktopUnreachable', { error: byHost[hid]?.error ?? '' })}{' '}
+                <button className="link-btn small" onClick={() => refreshBots(hid)}>
+                  {t('refresh')}
+                </button>
+              </div>
+            ))}
         </div>
       )}
     </div>

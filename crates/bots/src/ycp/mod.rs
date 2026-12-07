@@ -2,9 +2,12 @@
 //! supervises managed Stdio connector subprocesses, discovers local extension manifests,
 //! and tracks live authenticated connector sessions.
 
+pub mod bundled;
 pub mod connection;
 pub mod mcp_client;
 pub mod protocol;
+
+pub use bundled::ensure_bundled_extensions;
 
 use crate::engine::Engine;
 use crate::store::ExternalConnectorRow;
@@ -888,7 +891,8 @@ fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
 }
 
 /// Discover `manifest.json` connectors under known local extension directories
-/// (`<data_dir>/extensions/connectors` and `<cwd>/extensions/connectors`, plus optional extra path).
+/// (`<data_dir>/extensions/connectors`, `<cwd>/extensions/connectors`, `<exe_dir>/extensions/connectors`,
+/// optional extra path, and daemon-bundled `<data_dir>/bundled-extensions/connectors`).
 pub fn discover_local_manifests(data_dir: &Path, extra_dir: Option<&Path>) -> Vec<ConnectorManifest> {
     let mut roots: Vec<PathBuf> = vec![data_dir.join("extensions").join("connectors")];
     if let Ok(cwd) = std::env::current_dir() {
@@ -901,6 +905,9 @@ pub fn discover_local_manifests(data_dir: &Path, extra_dir: Option<&Path>) -> Ve
     }
     if let Some(ed) = extra_dir {
         roots.push(ed.to_path_buf());
+    }
+    if let Some(bundled_dir) = ensure_bundled_extensions(data_dir) {
+        roots.push(bundled_dir);
     }
     let mut seen = std::collections::HashSet::new();
     let mut out = vec![];

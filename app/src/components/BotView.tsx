@@ -926,6 +926,7 @@ export function BotView({ botId }: { botId: string }) {
       <div className="page-head">
         <h2>
           {c.name || t('untitledBot')}
+          {src !== 'local' && <span className="pill">{hostEntry?.config.name ?? src}</span>}
           {entry && <span className="pill bot-state">{botStateLabel(entry.state)}</span>}
           {c.dryRun && <span className="pill pill-attn">{t('dryRunBadge')}</span>}
         </h2>

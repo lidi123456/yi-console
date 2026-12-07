@@ -1,6 +1,6 @@
 {
   "bots": "Bots",
-  "botsSectionHint": "常驻的 Bot 会话和它们派出的任务，运行在这台电脑的 App 里",
+  "botsSectionHint": "常驻的 Bot 会话和它们派出的任务（汇总所有已连接主机）",
   "newBot": "新建 Bot",
   "noBotsYet": "还没有 Bot，点 + 新建一个",
   "plugins": "连接器",
@@ -789,5 +789,6 @@
   "defaultTag": "默认",
   "switchTool": "切换工具",
   "switchBotTool": "切换 AI 工具…",
-  "botToolSwitched": "已切换到 {{tool}}"
+  "botToolSwitched": "已切换到 {{tool}}",
+  "switchConnectorHost": "切换主机"
 }

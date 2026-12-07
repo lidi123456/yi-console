@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, toast } from '../store';
+import { errorToast, navigate, toast, useStore } from '../store';
 import { lsGet, lsSet, timeAgo } from '../util';
 import {
   CONNECTORS_CHANGED_EVENT,
@@ -18,6 +18,7 @@ import {
   useBotCall,
   useBotList,
   useBotSource,
+  useBots,
   type ActionPolicy,
   type BotEntry,
   type ConnectorBinding,
@@ -1320,7 +1321,25 @@ export function ConnectorsView() {
   const src = useBotSource();
   const botCall = useBotCall();
   const bots = useBotList(src) ?? [];
+  const byHost = useBots((s) => s.byHost);
+  const hosts = useStore((s) => s.hosts);
   const botChoices = useMemo(() => bots.map((b) => ({ id: b.config.id, name: b.config.name })), [bots]);
+
+  const hostNameOf = (hid: string) => hosts.find((h) => h.config.id === hid)?.config.name ?? hid;
+  const hostIconOf = (hid: string): 'laptop' | 'cloud' | 'server' => {
+    const kind = hosts.find((h) => h.config.id === hid)?.config.kind ?? (hid === 'local' ? 'local' : 'ssh');
+    return kind === 'local' ? 'laptop' : kind === 'relay' || kind === 'proxy' ? 'cloud' : 'server';
+  };
+  const orderedBotHosts = useMemo(
+    () =>
+      Object.keys(byHost).sort((a, b) => {
+        if (a === 'local') return -1;
+        if (b === 'local') return 1;
+        return hostNameOf(a).localeCompare(hostNameOf(b)) || a.localeCompare(b);
+      }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [byHost, hosts],
+  );
 
   const [data, setData] = useState<ConnectorsOverview | null>(null);
   const [devMode, setDevMode] = useState<boolean>(() => lsGet(DEV_MODE_KEY, false));
@@ -1582,6 +1601,30 @@ export function ConnectorsView() {
           <p className="muted small conn-hub-sub">{t('connectorsHubSubtitle')}</p>
         </div>
         <div className="conn-head-actions">
+          {orderedBotHosts.length > 1 && (
+            <button
+              type="button"
+              className="btn small"
+              title={t('switchConnectorHost')}
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                openMenu(
+                  { clientX: r.left, clientY: r.bottom + 4 },
+                  orderedBotHosts.map((hid) => ({
+                    label: hostNameOf(hid),
+                    icon: hostIconOf(hid),
+                    active: hid === src,
+                    hint: hid === 'local' ? t('defaultTag') : undefined,
+                    run: () => {
+                      if (hid !== src) navigate({ kind: 'connectors', src: hid });
+                    },
+                  })),
+                );
+              }}
+            >
+              <Icon name={hostIconOf(src)} size={13} /> {hostNameOf(src)} <Icon name="chevron" size={11} />
+            </button>
+          )}
           <button type="button" className="btn small primary" onClick={() => setConnectModal({})}>
             <Icon name="plus" size={13} /> {t('connectAppBtn')}
           </button>

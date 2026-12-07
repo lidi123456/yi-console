@@ -214,7 +214,8 @@ impl Engine {
             // 2. Restore persisted inbox items and prune sessions of deleted Bots before accepting new events.
             me.load_persisted_inbox();
             me.prune_deleted_bot_sessions().await;
-            // 3. Start YCP gateway and connectors.
+            // 3. Materialize bundled first-party connectors, then start YCP gateway and connectors.
+            let _ = crate::ycp::ensure_bundled_extensions(&me.backend.data_dir());
             me.ycp.start_ws(me.clone(), port).await;
             me.start_all_builtins();
             me.start_all_managed_externals();

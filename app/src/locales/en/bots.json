@@ -1,6 +1,6 @@
 {
   "bots": "Bots",
-  "botsSectionHint": "Always-on Bot sessions and the tasks they spawn, run by the app on this computer",
+  "botsSectionHint": "Always-on Bot sessions and the tasks they spawn across connected hosts",
   "newBot": "New Bot",
   "noBotsYet": "No Bots yet. Click + to create one",
   "plugins": "Connectors",
@@ -789,5 +789,6 @@
   "defaultTag": "Default",
   "switchTool": "Switch tool",
   "switchBotTool": "Switch AI tool…",
-  "botToolSwitched": "Switched to {{tool}}"
+  "botToolSwitched": "Switched to {{tool}}",
+  "switchConnectorHost": "Switch host"
 }
