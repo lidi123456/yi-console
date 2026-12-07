@@ -14,8 +14,7 @@ extensions/
 │   └── go/             # Zero-dependency Go 1.22+ SDK
 └── connectors/
     ├── example-echo/   # Minimal reference connector & interactive rule/card test tool
-    ├── feishu-bot/     # Feishu / Lark Open Platform long-connection bot (interactive cards + tools)
-    └── feishu-personal/# Personal Feishu bridge (loopback HTTP ingest + text-code confirmations)
+    └── feishu-bot/     # Feishu / Lark Open Platform long-connection bot (interactive cards + tools)
 ```
 
 ## Quick Start

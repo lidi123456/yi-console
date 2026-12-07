@@ -1,5 +1,5 @@
 // Lightweight 1-Step App Connection Modal (Chat-First v4).
-// Merges related variants (e.g., Feishu Enterprise Bot + Personal Bridge) into one solid-icon card,
+// Merges related variants under one solid-icon card,
 // shows collapsible setup guidance + live credential validation, auto-binds the current Bot,
 // hides command/cwd/JSON behind "Advanced", and skips token reveal for managed connectors.
 
@@ -51,10 +51,9 @@ export function appGroupValue(g: ManifestAppGroup): string {
   return g.primary.setup?.summary || g.primary.description || g.primary.language || t('tileLocalExt');
 }
 
-/** Short mode label for variant pills inside a merged app (e.g., Enterprise Bot vs Personal Bridge). */
+/** Short mode label for variant pills inside a merged app. */
 export function variantModeLabel(m: DiscoveredManifest): string {
   if (m.id === 'feishu-bot') return t('variantFeishuEnterprise');
-  if (m.id === 'feishu-personal') return t('variantFeishuPersonal');
   return m.setup?.modeLabel || m.name || m.id;
 }
 
@@ -62,9 +61,6 @@ export function variantModeLabel(m: DiscoveredManifest): string {
 function setupStepsFor(m: DiscoveredManifest): string[] {
   if (m.id === 'feishu-bot') {
     return [t('feishuSetupStep1'), t('feishuSetupStep2'), t('feishuSetupStep3')];
-  }
-  if (m.id === 'feishu-personal') {
-    return [t('feishuPersonalStep1'), t('feishuPersonalStep2')];
   }
   return m.setup?.steps ?? [];
 }

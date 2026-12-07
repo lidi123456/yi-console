@@ -69,7 +69,7 @@ asyncio.run(conn.run())
 3. 也可提供 `manifest.json` 放到 `~/.yi-console/extensions/connectors/<id>/`（或在连接器页面 **「⋯ → 从文件夹 / Git 安装扩展」** 一键安装），支持以下可选元数据字段：
    - `"category"`（`messaging` / `productivity` / `automation` / `developer` 或自定义分类名）
    - `"icon"`（内置图标键，或扩展目录内相对路径如 `"./icon.svg"` / `"./icon.png"`，≤ 64 KiB）
-   - `"group"` / `"groupName"`（将同一应用的不同接入方式如企业机器人与个人桥接合并展示为一张卡片）
+   - `"group"` / `"groupName"`（将同一应用的不同接入方式合并展示为一张卡片）
    - `"developerOnly": true`（仅在连接器「开发者模式」下展示，避免干扰普通用户）
    - `"setup"`（分步获取凭证引导 `steps`、`docsUrl`、`recommended`、`experimental`、`supportsOwnerClaim`）
    - 实现 `--check-config` CLI 参数（读取 `YCP_CONFIG_JSON` 并输出 `{"ok": true/false, "detail"/"error": "..."}`），用户点击「测试连接」即可当场校验凭证。
@@ -78,7 +78,6 @@ asyncio.run(conn.run())
 
 - [`extensions/connectors/example-echo/`](../extensions/connectors/example-echo/README.md)：最小参考模板与测试工具。
 - [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md)：飞书 / Lark 开放平台长连接机器人（零外部依赖、支持富文本/附件、互动卡片双向确认、飞书工具）。
-- [`extensions/connectors/feishu-personal/`](../extensions/connectors/feishu-personal/README.md)：个人飞书消息桥接器（回环 HTTP 接入、DM 防串任务、支持 `确认 #int_xxx` / `总是允许 #int_xxx` / `拒绝 #int_xxx` 文本确认）。
 
 ## 合规验证
 

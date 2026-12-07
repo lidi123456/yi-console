@@ -14,8 +14,7 @@ extensions/
 │   └── go/             # 零依赖 Go 1.22+ SDK
 └── connectors/
     ├── example-echo/   # 最小参考连接器 & 规则/卡片测试工具
-    ├── feishu-bot/     # 飞书 / Lark 开放平台长连接机器人（互动卡片双向确认 + 工具）
-    └── feishu-personal/# 个人飞书消息桥接器（本地回环 HTTP 接入 + 文本指令确认）
+    └── feishu-bot/     # 飞书 / Lark 开放平台长连接机器人（互动卡片双向确认 + 工具）
 ```
 
 ## 快速上手

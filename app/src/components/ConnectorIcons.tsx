@@ -27,7 +27,6 @@ export function normalizeCategory(raw?: string | null): string {
 
 const KNOWN_ICONS = new Set([
   'feishu',
-  'feishu-personal',
   'app-channel',
   'schedule',
   'system-events',
@@ -52,7 +51,6 @@ export function normalizeIconKey(raw?: string | null): string {
   const s = (raw ?? '').trim().toLowerCase();
   if (!s) return 'custom';
   if (KNOWN_ICONS.has(s)) return s;
-  if (s.includes('feishu-personal') || (s.includes('feishu') && s.includes('personal'))) return 'feishu-personal';
   if (s.includes('feishu') || s.includes('lark')) return 'feishu';
   if (s.includes('wecom') || s.includes('wechat') || s.includes('wx')) return 'wecom';
   if (s.includes('slack')) return 'slack';
@@ -123,7 +121,7 @@ export function resolveExternalMeta(
 
   let category = cfgCat || manifest?.category || '';
   if (!category) {
-    if (['feishu', 'feishu-personal', 'app-channel', 'wecom', 'slack', 'discord', 'telegram', 'dingtalk'].includes(icon)) {
+    if (['feishu', 'app-channel', 'wecom', 'slack', 'discord', 'telegram', 'dingtalk'].includes(icon)) {
       category = 'messaging';
     } else if (['notion', 'calendar', 'email', 'linear'].includes(icon)) {
       category = 'productivity';
@@ -147,7 +145,7 @@ export interface ManifestAppGroup {
   developerOnly: boolean;
 }
 
-/** Merge related extension manifests (e.g., `feishu-bot` + `feishu-personal`) into single user-facing app groups. */
+/** Merge related extension manifests declaring the same `group` into single user-facing app groups. */
 export function groupManifests(manifests: DiscoveredManifest[], includeDev = false): ManifestAppGroup[] {
   const buckets = new Map<string, DiscoveredManifest[]>();
   for (const m of manifests) {
@@ -205,20 +203,6 @@ function glyphSvg(icon: string, px: number) {
             fill="currentColor"
             d="M4.5 5.4c4 1.3 8.2 3.5 11.8 7 1.7 1.7 3 3.4 4 5.2-3.4-1.3-6.5-1.6-9.8-.7-2.2.6-4.1 1.6-5.8 3 .3-4.8.1-9.6-.2-14.5Z"
           />
-        </svg>
-      );
-    case 'feishu-personal':
-      return (
-        <svg {...p}>
-          <path
-            stroke="currentColor"
-            strokeWidth="1.9"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            d="M5 7a3 3 0 0 1 3-3h8a3 3 0 0 1 3 3v5a3 3 0 0 1-3 3h-5l-4 3.5V15a2 2 0 0 1-2-2V7Z"
-          />
-          <circle cx="9.5" cy="9.5" r="1.2" fill="currentColor" />
-          <circle cx="14.5" cy="9.5" r="1.2" fill="currentColor" />
         </svg>
       );
     case 'app-channel':

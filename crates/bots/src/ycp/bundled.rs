@@ -30,14 +30,6 @@ const BUNDLED_FILES: &[(&str, &str)] = &[
         include_str!("../../../../extensions/connectors/feishu-bot/frame.py"),
     ),
     (
-        "connectors/feishu-personal/manifest.json",
-        include_str!("../../../../extensions/connectors/feishu-personal/manifest.json"),
-    ),
-    (
-        "connectors/feishu-personal/main.py",
-        include_str!("../../../../extensions/connectors/feishu-personal/main.py"),
-    ),
-    (
         "connectors/example-echo/manifest.json",
         include_str!("../../../../extensions/connectors/example-echo/manifest.json"),
     ),
@@ -157,6 +149,14 @@ fn ensure_safe_dir(base: &Path, rel: &Path, allow_base_symlink: bool) -> std::io
     Ok(cur)
 }
 
+fn is_expected_connector_dir(name: &str) -> bool {
+    BUNDLED_FILES.iter().any(|(rel, _)| {
+        rel.strip_prefix("connectors/")
+            .and_then(|rest| rest.split('/').next())
+            == Some(name)
+    })
+}
+
 fn is_valid_bundled_tree(root: &Path, expected_stamp: &str) -> bool {
     let Ok(root_meta) = fs::symlink_metadata(root) else {
         return false;
@@ -202,6 +202,23 @@ fn is_valid_bundled_tree(root: &Path, expected_stamp: &str) -> bool {
             return false;
         }
     }
+    let connectors_dir = root.join("connectors");
+    let Ok(rd) = fs::read_dir(&connectors_dir) else {
+        return false;
+    };
+    for entry in rd {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if !is_expected_connector_dir(&name) {
+            return false;
+        }
+    }
     true
 }
 
@@ -239,6 +256,28 @@ fn materialize_bundled(data_dir: &Path, root: &Path, stamp: &str) -> anyhow::Res
         let target = root.join(rel_path);
         write_atomic(&target, content, false)?;
     }
+    let connectors_dir = ensure_safe_dir(root, Path::new("connectors"), false)?;
+    if let Ok(rd) = fs::read_dir(&connectors_dir) {
+        for entry in rd.flatten() {
+            let fname = entry.file_name();
+            let name = fname.to_string_lossy();
+            if name.starts_with('.') || is_expected_connector_dir(&name) {
+                continue;
+            }
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_symlink() {
+                    if fs::remove_file(&p).is_err() {
+                        let _ = fs::remove_dir(&p);
+                    }
+                } else if meta.is_file() {
+                    let _ = fs::remove_file(&p);
+                } else if meta.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                }
+            }
+        }
+    }
     write_atomic(&root.join(STAMP_FILE), stamp, false)?;
     Ok(())
 }
@@ -252,7 +291,19 @@ mod tests {
     #[test]
     fn ensure_bundled_extensions_materializes_connectors_and_respects_user_override() {
         let tmp = tempfile::tempdir().unwrap();
+
+        // Simulate a stale previously-bundled connector (e.g. removed `feishu-personal`) from an older daemon.
+        let stale_dir = bundled_connectors_dir(tmp.path()).join("feishu-personal");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::write(
+            stale_dir.join("manifest.json"),
+            json!({ "id": "feishu-personal", "name": "Stale Personal", "command": ["python3", "main.py"] }).to_string(),
+        )
+        .unwrap();
+        fs::write(bundled_root(tmp.path()).join(STAMP_FILE), "stale-stamp").unwrap();
+
         let connectors_dir = ensure_bundled_extensions(tmp.path()).expect("bundled dir materialized");
+        assert!(!stale_dir.exists(), "removed bundled connector directories must be pruned on refresh");
 
         // Verify all expected bundled files and Python SDK layout (`parents[2]/sdks/python`).
         let feishu_main = connectors_dir.join("feishu-bot").join("main.py");
@@ -275,11 +326,15 @@ mod tests {
         ensure_bundled_extensions(tmp.path()).expect("bundled dir re-materialized");
         assert!(feishu_main.is_file());
 
-        // Verify manifest discovery finds all three first-party connectors from bundled-extensions
+        // Verify manifest discovery finds the bundled connectors from bundled-extensions
         // using explicit roots so the test is independent of process CWD.
         let user_ext_dir = tmp.path().join("extensions").join("connectors");
         let found = discover_manifests_in_roots(vec![user_ext_dir.clone(), connectors_dir.clone()]);
-        for id in ["feishu-bot", "feishu-personal", "example-echo"] {
+        assert!(
+            !found.iter().any(|m| m.id == "feishu-personal"),
+            "feishu-personal must not be bundled or discovered"
+        );
+        for id in ["feishu-bot", "example-echo"] {
             let m = found
                 .iter()
                 .find(|m| m.id == id)

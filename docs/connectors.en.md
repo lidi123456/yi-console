@@ -69,7 +69,7 @@ asyncio.run(conn.run())
 3. Or add a `manifest.json` under `~/.yi-console/extensions/connectors/<id>/` (or install via **Connectors → `⋯` → Install from folder / Git…**), supporting these optional metadata fields:
    - `"category"` (`messaging` / `productivity` / `automation` / `developer`, or a custom category name)
    - `"icon"` (built-in icon key or a relative bundled asset path like `"./icon.svg"` / `"./icon.png"`, ≤ 64 KiB)
-   - `"group"` / `"groupName"` (merge multiple variants of the same app—such as Enterprise Bot and Personal Bridge—under one card)
+   - `"group"` / `"groupName"` (merge multiple variants of the same app under one card)
    - `"developerOnly": true` (hide until Developer Mode is toggled on)
    - `"setup"` (guided credential steps `steps`, `docsUrl`, `recommended`, `experimental`, `supportsOwnerClaim`)
    - Support a `--check-config` CLI flag reading `YCP_CONFIG_JSON` and printing `{"ok": true/false, "detail"/"error": "..."}` for instant credential validation on "Test connection".
@@ -78,7 +78,6 @@ asyncio.run(conn.run())
 
 - [`extensions/connectors/example-echo/`](../extensions/connectors/example-echo/README.md): minimal reference template and rule/card sandbox tool.
 - [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md): Feishu / Lark Open Platform long-connection bot (zero dependencies, rich text/media, native Interactive Cards with bidirectional confirmation sync, and Feishu tools).
-- [`extensions/connectors/feishu-personal/`](../extensions/connectors/feishu-personal/README.md): Personal Feishu account bridge (loopback HTTP ingest, anti-bleed DM routing, and text-code confirmations like `approve #int_xxx` / `确认 #int_xxx`).
 
 ## Conformance Testing
 
