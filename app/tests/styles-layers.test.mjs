@@ -228,4 +228,31 @@ describe('CSS layer structure and cascade guardrails', () => {
       }
     }
   });
+
+  test('inline file link chips align by text baseline and reset nested inline code borders', () => {
+    const raw = fs.readFileSync(path.join(stylesDir, 'command-overlays.css'), 'utf8');
+    const rules = parseRules(stripComments(raw), [], 'command-overlays.css');
+    const bySel = new Map();
+    for (const r of rules) {
+      if (r.ctx.length !== 0) continue;
+      for (const sel of splitTopSelectors(r.hdr)) {
+        bySel.set(sel, { ...(bySel.get(sel) ?? {}), ...r.decls });
+      }
+    }
+
+    const chip = bySel.get('.md a.md-file');
+    assert.ok(chip, 'command-overlays.css must define .md a.md-file');
+    assert.equal(chip['align-items'], 'baseline');
+    assert.equal(chip['vertical-align'], 'baseline');
+
+    const icon = bySel.get('.md-file-icon');
+    assert.ok(icon, 'command-overlays.css must define .md-file-icon');
+    assert.equal(icon['align-self'], 'center');
+
+    const nestedCode = bySel.get('.chat.modern .msg-assistant .md a.md-file code');
+    assert.ok(nestedCode, 'command-overlays.css must reset code inside .md a.md-file');
+    assert.equal(nestedCode.border, 'none');
+    assert.equal(nestedCode['border-radius'], '0');
+    assert.equal(nestedCode['line-height'], 'inherit');
+  });
 });

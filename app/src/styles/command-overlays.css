@@ -824,10 +824,12 @@ button.msg-img {
   outline-offset: 1px;
 }
 
-/* File links in replies (chatFiles.ts): a chip that opens the file in the session's file panel */
+/* File links in replies (chatFiles.ts): a chip that opens the file in the session's file panel.
+   Use baseline flex alignment (with the icon self-centered) so the chip's synthesized baseline matches its label text
+   across normal paragraphs, <sub>/<small>/<sup>, headings, and tables instead of pinning to the line-box bottom. */
 .md a.md-file {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 4px;
   max-width: 100%;
   padding: 0 6px;
@@ -836,9 +838,9 @@ button.msg-img {
   background: var(--bg-2);
   color: var(--text);
   font-size: 0.92em;
-  line-height: 1.55;
+  line-height: 1.5;
   text-decoration: none;
-  vertical-align: bottom;
+  vertical-align: baseline;
   overflow-wrap: anywhere;
   cursor: pointer;
 }
@@ -857,12 +859,27 @@ button.msg-img {
 .chat.modern .msg-assistant .md a.md-file :not(pre) > code,
 .chat.modern .msg-assistant .md a.md-file code {
   padding: 0;
+  border: none;
+  border-radius: 0;
   background: none;
+  color: inherit;
   font-size: inherit;
+  line-height: inherit;
 }
 .md-file-icon {
   display: inline-flex;
+  align-self: center;
   flex: none;
+}
+.md-file-icon:empty {
+  display: none;
+}
+.md-file-icon svg {
+  width: 1.05em;
+  height: 1.05em;
+}
+.md-file-label {
+  min-width: 0;
 }
 
 /* Images referenced in replies (chatImages.ts): host files / public URLs, shown as a placeholder button until loaded */

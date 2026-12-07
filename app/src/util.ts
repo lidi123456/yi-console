@@ -103,7 +103,7 @@ const chatOptions: MarkedExtension = {
       const label = this.parser.parseInline(tokens) || escAttr(basename(f.path) || f.path);
       const where = f.line ? `${f.path}:${f.line}` : f.path;
       const line = f.line ? ` data-line="${f.line}"` : '';
-      return `<a class="md-file" role="link" tabindex="0" data-path="${escAttr(f.path)}"${line} title="${escAttr(title || where)}"><span class="md-file-icon"></span>${label}</a>`;
+      return `<a class="md-file" role="link" tabindex="0" data-path="${escAttr(f.path)}"${line} title="${escAttr(title || where)}"><span class="md-file-icon"></span><span class="md-file-label">${label}</span></a>`;
     },
     // Path-like inline code keeps the code look; chatFiles.ts turns it into a link once the file is known to exist
     codespan({ text }: Tokens.Codespan) {
