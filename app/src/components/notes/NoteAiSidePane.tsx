@@ -20,6 +20,7 @@ import { defaultSidePerm, deriveSideTitle, sideChatTools } from '../../sideChat'
 import {
   errorToast,
   loadOlder,
+  hydrateSessionFromCache,
   loadSession,
   onAccountsUpdated,
   openNewSession,
@@ -337,6 +338,8 @@ export function NoteAiSidePane({
   useEffect(() => {
     if (activeRef && connected && activeInfo) {
       loadSession(activeRef.hostId, activeRef.sessionId).catch(errorToast);
+    } else if (activeRef && !connected && activeInfo && !data.loaded) {
+      hydrateSessionFromCache(activeRef.hostId, activeRef.sessionId).catch(() => {});
     }
   }, [activeRef, connected, activeInfo, data.loaded, data.subscribed]);
 

@@ -8,9 +8,12 @@ import {
   advanceContiguous,
   applyEventsToStream,
   applySnapshotToStream,
+  buildSessionCacheSnapshot,
+  createSessionCacheCoordinator,
   createSessionStream,
   createUnsubscribeQueue,
   drainTermBacklog,
+  hydrateStreamFromCache,
   isStaleHistoryResponse,
   mergeCatchUpTimerSpec,
   nextStaleBackoff,
@@ -19,6 +22,7 @@ import {
   planStaleCatchUp,
   pushTermChunk,
   releaseInactiveStreamBuffers,
+  sessionCacheFingerprint,
   shouldApplySessionInfoSnapshot,
   shouldCancelCatchUpTimer,
   trimStreamToTail,
@@ -578,5 +582,156 @@ describe('sessionStream', () => {
     assert.equal(shouldApplySessionInfoSnapshot(271, 271), true);
     assert.equal(shouldApplySessionInfoSnapshot(271, 335), true);
     assert.equal(shouldApplySessionInfoSnapshot(335, 271), false);
+  });
+
+  test('buildSessionCacheSnapshot trims contiguous tail and strips post-gap or pre-clear events', () => {
+    const d = createSessionStream();
+    assert.equal(buildSessionCacheSnapshot('ssh-1', 's1', d, 3), null);
+
+    d.loaded = true;
+    applyEventsToStream(
+      d,
+      [userEv(1, 'p1'), textEv(2, 'a1', 'r1'), userEv(3, 'p2'), textEv(4, 'a2', 'r2'), textEv(6, 'a3', 'after-gap')],
+      { authoritative: false },
+    );
+    // contiguousSeq stopped at 4 because seq 5 is missing
+    assert.equal(d.contiguousSeq, 4);
+    assert.equal(d.maxSeq, 6);
+
+    const snap = buildSessionCacheSnapshot('ssh-1', 's1', d, 3);
+    assert.ok(snap);
+    assert.deepEqual(
+      snap.events.map((e) => e.seq),
+      [2, 3, 4],
+    );
+    assert.equal(snap.contiguousSeq, 4);
+    assert.equal(snap.hasMore, true);
+    assert.deepEqual(
+      snap.userMessages.map((m) => m.seq),
+      [1, 3],
+    );
+  });
+
+  test('hydrateStreamFromCache restores unloaded stream, matches fingerprint, and rejects stale/ahead snapshots', () => {
+    const src = createSessionStream();
+    src.loaded = true;
+    src.userMessagesLoaded = true;
+    applyEventsToStream(src, [userEv(1, 'hello'), textEv(2, 'a1', 'world')], {
+      authoritative: true,
+      sinceSeq: 0,
+      reset: true,
+    });
+    const snap = buildSessionCacheSnapshot('ssh-1', 's1', src, 400);
+    assert.ok(snap);
+
+    // Reject if daemon reports older lastSeq than cached contiguousSeq
+    const rejected = createSessionStream();
+    assert.equal(hydrateStreamFromCache(rejected, snap, 1), false);
+    assert.equal(rejected.loaded, false);
+
+    // Hydrate into a fresh stream
+    const dst = createSessionStream();
+    assert.equal(hydrateStreamFromCache(dst, snap, 5), true);
+    assert.equal(dst.loaded, true);
+    assert.equal(dst.subscribed, false);
+    assert.equal(dst.contiguousSeq, 2);
+    assert.equal(dst.maxSeq, 2);
+    assert.deepEqual(
+      dst.events.map((e) => e.seq),
+      [1, 2],
+    );
+    assert.equal(dst.userMessagesLoaded, true);
+    assert.equal(dst.userMessages.length, 1);
+    assert.equal(sessionCacheFingerprint(dst, 400), sessionCacheFingerprint(src, 400));
+
+    // Must not overwrite an already-loaded stream
+    assert.equal(hydrateStreamFromCache(dst, snap, 5), false);
+
+    // When !hasMore && !userMessagesLoaded (e.g. backend dropped user_messages under 20% cap),
+    // hydrateStreamFromCache derives userMessages from events and marks userMessagesLoaded = true.
+    const derivedDst = createSessionStream();
+    assert.equal(
+      hydrateStreamFromCache(
+        derivedDst,
+        { ...snap, hasMore: false, userMessages: [], userMessagesLoaded: false },
+        5,
+      ),
+      true,
+    );
+    assert.equal(derivedDst.userMessagesLoaded, true);
+    assert.deepEqual(
+      derivedDst.userMessages.map((m) => m.seq),
+      [1],
+    );
+
+    // When hasMore && !userMessagesLoaded, keep userMessagesLoaded = false so SessionView fetches full index.
+    const pagedDst = createSessionStream();
+    assert.equal(
+      hydrateStreamFromCache(
+        pagedDst,
+        { ...snap, hasMore: true, userMessages: [], userMessagesLoaded: false },
+        5,
+      ),
+      true,
+    );
+    assert.equal(pagedDst.userMessagesLoaded, false);
+  });
+
+  test('createSessionCacheCoordinator serializes in-flight puts before deletes/clears and drops superseded queued puts', async () => {
+    const coord = createSessionCacheCoordinator();
+    const order = [];
+
+    let releaseFirstPut;
+    const firstPutStarted = new Promise((resolve) => {
+      void coord.enqueuePut('ssh-1', 's1', async () => {
+        order.push('put1:start');
+        resolve();
+        await new Promise((r) => {
+          releaseFirstPut = r;
+        });
+        order.push('put1:end');
+      });
+    });
+    await firstPutStarted;
+
+    // Queue a second put while put1 is in flight, then enqueue a delete -> put2 must be skipped, delete runs after put1.
+    const put2 = coord.enqueuePut('ssh-1', 's1', async () => {
+      order.push('put2');
+    });
+    const del = coord.enqueueDeleteSession('ssh-1', 's1', async () => {
+      order.push('delete:s1');
+    });
+
+    releaseFirstPut();
+    await Promise.all([put2, del]);
+    assert.deepEqual(order, ['put1:start', 'put1:end', 'delete:s1']);
+
+    // Clear must wait for in-flight puts across hosts and drop queued puts
+    order.length = 0;
+    let releaseHostPut;
+    const hostPutStarted = new Promise((resolve) => {
+      void coord.enqueuePut('ssh-2', 's2', async () => {
+        order.push('putA:start');
+        resolve();
+        await new Promise((r) => {
+          releaseHostPut = r;
+        });
+        order.push('putA:end');
+      });
+    });
+    await hostPutStarted;
+
+    const queuedPut = coord.enqueuePut('ssh-2', 's2', async () => {
+      order.push('putB');
+    });
+    const cleared = coord.enqueueClear(async () => {
+      order.push('clear');
+      return 'done';
+    });
+    releaseHostPut();
+    const res = await cleared;
+    await queuedPut;
+    assert.equal(res, 'done');
+    assert.deepEqual(order, ['putA:start', 'putA:end', 'clear']);
   });
 });

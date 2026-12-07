@@ -104,5 +104,17 @@
   "bgGuideOppo": "OPPO / OnePlus / Realme: Enable \"Allow background activity\" and \"Allow auto-launch\" in Battery Usage.",
   "bgGuideVivo": "vivo / iQOO: Allow high background power usage and enable Autostart in Battery settings.",
   "bgGuideSamsung": "Samsung: Set Battery to \"Unrestricted\" and keep Yi Console out of Sleeping / Deep sleeping apps.",
-  "bgGuideGeneric": "For reliable notifications while idle, set Battery to \"Unrestricted\" and allow background activity in system App Settings."
+  "bgGuideGeneric": "For reliable notifications while idle, set Battery to \"Unrestricted\" and allow background activity in system App Settings.",
+  "remoteSessionCache": "Remote session local cache",
+  "remoteSessionCacheDesc": "Cache recent remote chat messages locally (gzip-compressed) so reopening or restarting renders immediately and catches up silently in the background. Turning it off clears disk cache immediately.",
+  "sessionCacheOff": "Off",
+  "clearSessionCache": "Clear cache",
+  "clearSessionCacheConfirmTitle": "Clear local session cache?",
+  "clearSessionCacheConfirmMsg_one": "This deletes {{count}} locally cached remote session ({{used}}). Original conversations on your hosts are unaffected and will be fetched again next time you open them.",
+  "clearSessionCacheConfirmMsg_other": "This deletes {{count}} locally cached remote sessions ({{used}}). Original conversations on your hosts are unaffected and will be fetched again next time you open them.",
+  "sessionCacheCleared": "Local session cache cleared",
+  "sessionCacheDisabledStatus": "Remote session local cache is turned off",
+  "sessionCacheEmptyStatus": "No cached sessions yet (limit {{limit}})",
+  "sessionCacheUsageStatus_one": "{{count}} session cached, {{used}} / {{limit}}",
+  "sessionCacheUsageStatus_other": "{{count}} sessions cached, {{used}} / {{limit}}"
 }

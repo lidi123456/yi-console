@@ -15,13 +15,17 @@ import {
 import { customHandoffTemplate, defaultHandoffTemplate, HANDOFF_VARS, setHandoffTemplate } from '../../handoff';
 import { getLocaleResource, getT, setLangPref, trErr, useLang, type LangPref } from '../../i18n';
 import {
+  clearSessionCache,
   DEFAULT_BACKGROUND,
   DEFAULT_NOTIFY,
+  DEFAULT_SESSION_CACHE,
   errorToast,
+  getSessionCacheStats,
   historyTail,
   navigate,
   notifyPermission,
   saveClientSettings,
+  SESSION_CACHE_LIMIT_OPTIONS,
   setHistoryTail,
   systemNotify,
   TAIL_OPTIONS,
@@ -30,9 +34,10 @@ import {
 } from '../../store';
 import { isAppDark, setTheme, useTheme, type Theme } from '../../theme';
 import { isTauri } from '../../transport';
-import type { BackgroundPrefs, NotifyPrefs } from '../../types';
+import type { BackgroundPrefs, NotifyPrefs, SessionCacheStats } from '../../types';
 import { UpdateSection } from '../AppUpdate';
 import { Icon } from '../Icon';
+import { askConfirm } from '../Overlay';
 import { setSidePrefs, STALE_OPTIONS, useSidePrefs, type SideLayout } from '../Sidebar';
 import { setTermPrefs, useTermPrefs, type TermScheme } from '../TerminalView';
 import { Segmented, SettingPageHeader, SettingRow, SettingSection, Switch } from './primitives';
@@ -63,15 +68,84 @@ function FontInput({ value, example, onSave }: { value: string; example: string;
   );
 }
 
+function fmtCacheLimit(mb: number): string {
+  return mb >= 1024 && mb % 1024 === 0 ? `${mb / 1024} GB` : `${mb} MB`;
+}
+
+function fmtCacheBytes(bytes: number): string {
+  if (bytes <= 0) return '0 MB';
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1024) return `${(mb / 1024).toFixed(2)} GB`;
+  return `${mb.toFixed(mb >= 10 ? 1 : 2)} MB`;
+}
+
 export function AppearanceSection() {
   useLang();
   const [theme] = useTheme();
   const [lang] = useLang();
   const fp = useFontPrefs();
   const [tail, setTail] = useState(historyTail);
+  const client = useStore((s) => s.client);
+  const cacheMaxMb = client?.sessionCache?.maxMb ?? DEFAULT_SESSION_CACHE.maxMb;
+  const [cacheStats, setCacheStats] = useState<SessionCacheStats | null>(null);
+  const [cacheBusy, setCacheBusy] = useState(false);
   const side = useSidePrefs();
   const term = useTermPrefs();
   const mod = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
+
+  useEffect(() => {
+    let alive = true;
+    getSessionCacheStats()
+      .then((st) => {
+        if (alive) setCacheStats(st);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [cacheMaxMb]);
+
+  const cacheLimitOptions = SESSION_CACHE_LIMIT_OPTIONS.includes(cacheMaxMb)
+    ? SESSION_CACHE_LIMIT_OPTIONS
+    : [...SESSION_CACHE_LIMIT_OPTIONS, cacheMaxMb].sort((a, b) => a - b);
+
+  const saveCacheLimit = async (maxMb: number) => {
+    setCacheBusy(true);
+    try {
+      await saveClientSettings({ sessionCache: { maxMb } });
+      const st = await getSessionCacheStats();
+      setCacheStats(st);
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setCacheBusy(false);
+    }
+  };
+
+  const clearCache = async () => {
+    if (!cacheStats || (cacheStats.sessionCount === 0 && cacheStats.totalBytes === 0)) return;
+    const ok = await askConfirm({
+      title: tx('clearSessionCacheConfirmTitle'),
+      message: tx('clearSessionCacheConfirmMsg', {
+        count: cacheStats.sessionCount,
+        used: fmtCacheBytes(cacheStats.totalBytes),
+      }),
+      okText: tx('clearSessionCache'),
+      danger: true,
+    });
+    if (!ok) return;
+    setCacheBusy(true);
+    try {
+      const next = await clearSessionCache();
+      setCacheStats(next);
+      toast(tx('sessionCacheCleared'));
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setCacheBusy(false);
+    }
+  };
 
   const sizeOptions = (list: number[], def: string) => [
     <option key={0} value={0}>
@@ -191,6 +265,43 @@ export function AppearanceSection() {
             ))}
           </select>
         </SettingRow>
+        <SettingRow title={tx('remoteSessionCache')} desc={tx('remoteSessionCacheDesc')}>
+          <select
+            value={cacheMaxMb}
+            disabled={cacheBusy}
+            aria-label={tx('remoteSessionCache')}
+            onChange={(e) => void saveCacheLimit(Number(e.target.value))}
+          >
+            {cacheLimitOptions.map((mb) => (
+              <option key={mb} value={mb}>
+                {mb === 0 ? tx('sessionCacheOff') : fmtCacheLimit(mb)}
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="btn small"
+            disabled={cacheBusy || !cacheStats || (cacheStats.sessionCount === 0 && cacheStats.totalBytes === 0)}
+            onClick={() => void clearCache()}
+          >
+            {tx('clearSessionCache')}
+          </button>
+        </SettingRow>
+        {cacheStats && (
+          <div className="ss-card-foot">
+            <span>
+              {cacheMaxMb === 0
+                ? tx('sessionCacheDisabledStatus')
+                : cacheStats.sessionCount === 0
+                  ? tx('sessionCacheEmptyStatus', { limit: fmtCacheLimit(cacheMaxMb) })
+                  : tx('sessionCacheUsageStatus', {
+                      count: cacheStats.sessionCount,
+                      used: fmtCacheBytes(cacheStats.totalBytes),
+                      limit: fmtCacheLimit(cacheMaxMb),
+                    })}
+            </span>
+          </div>
+        )}
       </SettingSection>
 
       <SettingSection title={ts('sectionTerminalDisplay')}>

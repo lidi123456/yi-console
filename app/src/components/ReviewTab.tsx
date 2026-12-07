@@ -28,7 +28,7 @@ import {
   type ReviewSeverity,
 } from '../reviewState';
 import { deriveSideTitle, sideChatTitle } from '../sideChat';
-import { errorToast, hostStatus, loadOlder, loadSession, registerVisibleChildSession, skey, toast, useSessionData, useStore } from '../store';
+import { errorToast, hostStatus, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, skey, toast, useSessionData, useStore } from '../store';
 import { unmapHost } from '../bots';
 import { effectiveNotesSrc, openQuickCapture } from '../notes';
 import { rpc } from '../transport';
@@ -1716,6 +1716,7 @@ export function ReviewSidePane({
 
   useEffect(() => {
     if (connected && hasInfo) loadSession(hostId, reviewSessionId).catch(errorToast);
+    else if (!connected && hasInfo && !data.loaded) hydrateSessionFromCache(hostId, reviewSessionId).catch(() => {});
   }, [hostId, reviewSessionId, connected, hasInfo, data.loaded, data.subscribed]);
 
   useEffect(() => {

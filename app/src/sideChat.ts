@@ -2,7 +2,7 @@ import { getComposerSnapshot } from './composerState';
 import { addContextRefToChat, type ContextRefInput } from './contextRefs';
 import { getT } from './i18n';
 import { inheritPermMode, permModes } from './perm';
-import { getSession, hostStatus, loadSession, skey, toast } from './store';
+import { getSession, hostStatus, loadSession, peekSession, skey, toast } from './store';
 import { rpc } from './transport';
 import { TOOL_LABEL, type HubEvent, type SessionInfo, type ToolKind } from './types';
 import { STATUS_LABEL } from './util';
@@ -77,12 +77,12 @@ export async function startSideChat(opts: {
 /** Whether a side chat has ever had a user message or an unsent draft (used to auto-delete unused side chats on tab close) */
 export function sideChatHasMessages(hostId: string, sideSid: string, info?: SessionInfo): boolean {
   const key = skey(hostId, sideSid);
-  const data = getSession(key);
-  if (data.events.some((e) => e.kind === 'user_message' || e.kind === 'assistant_text')) return true;
+  const data = peekSession(key);
+  if (data?.events.some((e) => e.kind === 'user_message' || e.kind === 'assistant_text')) return true;
   // The user-message index covers the whole history even when only a recent event window is loaded
-  if (data.userMessages.length > 0) return true;
+  if ((data?.userMessages.length ?? 0) > 0) return true;
   // /clear wipes events and the index but keeps the session: it was used
-  if (data.clearSeq > 0) return true;
+  if ((data?.clearSeq ?? 0) > 0) return true;
   const draft = getComposerSnapshot(key);
   if (
     draft.text.trim() ||
@@ -94,8 +94,8 @@ export function sideChatHasMessages(hostId: string, sideSid: string, info?: Sess
     draft.waitSend
   )
     return true;
-  if (data.loaded && !data.hasMore) return false;
-  if (data.loaded && data.userMessagesLoaded && !data.userMessagesUnsupported) return false;
+  if (data?.loaded && !data.hasMore) return false;
+  if (data?.loaded && data.userMessagesLoaded && !data.userMessagesUnsupported) return false;
   // Partial or unloaded history: startup status events bump lastSeq too, so it only proves
   // "something happened", not "someone talked". Stay conservative and keep the confirmation.
   return !!info && (info.lastSeq > 0 || info.turn != null || info.status === 'running');

@@ -6,7 +6,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, getState, hostStatus, loadOlder, loadSession, loadUserMessages, navigate, openBrowserCopilot, replaceView, setState, skey, toast, useSessionData, useStore } from '../store';
+import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadSession, loadUserMessages, navigate, openBrowserCopilot, replaceView, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
 import { TOOL_LABEL, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
@@ -270,6 +270,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
 
   useEffect(() => {
     if (connected && hasInfo) loadSession(hostId, sessionId).catch(errorToast);
+    else if (!connected && hasInfo && !data.loaded) hydrateSessionFromCache(hostId, sessionId).catch(() => {});
     // data.loaded / data.subscribed: when a catch-up fetch failed or an inactive stream was released, reload/resubscribe
   }, [hostId, sessionId, connected, hasInfo, data.loaded, data.subscribed]);
 

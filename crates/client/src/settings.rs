@@ -87,6 +87,36 @@ impl Default for BackgroundPrefs {
     }
 }
 
+pub const DEFAULT_SESSION_CACHE_MAX_MB: u32 = 100;
+pub const MAX_SESSION_CACHE_MB: u32 = 4096;
+
+/// Local disk cache preferences for remote structured chat sessions
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCachePrefs {
+    /// Maximum total disk usage in MiB (`0` disables local caching; default 100 MiB)
+    #[serde(default = "default_session_cache_max_mb")]
+    pub max_mb: u32,
+}
+
+fn default_session_cache_max_mb() -> u32 {
+    DEFAULT_SESSION_CACHE_MAX_MB
+}
+
+impl Default for SessionCachePrefs {
+    fn default() -> Self {
+        SessionCachePrefs {
+            max_mb: DEFAULT_SESSION_CACHE_MAX_MB,
+        }
+    }
+}
+
+impl SessionCachePrefs {
+    pub fn max_bytes(&self) -> u64 {
+        (self.max_mb as u64) * 1024 * 1024
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientSettings {
@@ -96,6 +126,8 @@ pub struct ClientSettings {
     pub notify: NotifyPrefs,
     #[serde(default)]
     pub background: BackgroundPrefs,
+    #[serde(default)]
+    pub session_cache: SessionCachePrefs,
 }
 
 fn file(dir: &Path) -> PathBuf {
@@ -141,7 +173,47 @@ impl ClientSettings {
                 .into());
             }
         };
+        if self.session_cache.max_mb > MAX_SESSION_CACHE_MB {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "sessionCache.invalidLimit",
+                format!("Session cache limit must be between 0 and {MAX_SESSION_CACHE_MB} MiB"),
+            )
+            .param("maxMb", MAX_SESSION_CACHE_MB)
+            .into());
+        }
         proxy::set_mode(m);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_validates_session_cache_limit_before_mutating_proxy_mode() {
+        let baseline = ClientSettings {
+            proxy: ProxySettings {
+                mode: "off".into(),
+                url: String::new(),
+            },
+            ..Default::default()
+        };
+        baseline.apply().unwrap();
+        let before = proxy::describe();
+
+        let invalid = ClientSettings {
+            proxy: ProxySettings {
+                mode: "manual".into(),
+                url: "http://127.0.0.1:7897".into(),
+            },
+            session_cache: SessionCachePrefs {
+                max_mb: MAX_SESSION_CACHE_MB + 1,
+            },
+            ..Default::default()
+        };
+        assert!(invalid.apply().is_err());
+        assert_eq!(proxy::describe(), before);
     }
 }

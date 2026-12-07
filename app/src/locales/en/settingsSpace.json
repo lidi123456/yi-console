@@ -105,7 +105,7 @@
   "hostsSummary": "{{total}} configured · {{online}} online",
   "settingsTitle": "Settings",
   "openSectionsMenu": "Settings navigation",
-  "searchKwAppearance": "appearance theme light dark language font size zoom chat sidebar terminal scheme",
+  "searchKwAppearance": "appearance theme light dark language font size zoom chat cache local disk offline sidebar terminal scheme",
   "searchKwNotify": "notifications sound preview background battery proxy network handoff template bot plugins connectors",
   "searchKwAbout": "about version update check auto update",
   "searchKwConnect": "host connection ssh relay qr pair jump host key fingerprint daemon service restart delete add",

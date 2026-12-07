@@ -968,6 +968,9 @@
     "uploadFileMissing": "Uploaded file not found (it may have been cancelled)",
     "writeMessageFailed": "Failed to write session message"
   },
+  "sessionCache": {
+    "invalidLimit": "Session cache limit must be between 0 and {{maxMb}} MB"
+  },
   "settings": {
     "unknownLang": "Unknown language: {{lang}}"
   },

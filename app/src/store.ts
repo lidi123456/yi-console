@@ -11,8 +11,11 @@ import { clearHostImageCaches, clearSessionImageCache } from './imageCache';
 import {
   applyEventsToStream,
   applySnapshotToStream,
+  buildSessionCacheSnapshot,
+  createSessionCacheCoordinator,
   createSessionStream,
   createUnsubscribeQueue,
+  hydrateStreamFromCache,
   isStaleHistoryResponse,
   mergeCatchUpTimerSpec,
   mergeUserMessages,
@@ -22,8 +25,10 @@ import {
   planStaleCatchUp,
   pushTermChunk,
   releaseInactiveStreamBuffers,
+  sessionCacheFingerprint,
   shouldApplySessionInfoSnapshot,
   shouldCancelCatchUpTimer,
+  type CachedSessionSnapshot,
   type SessionStreamState,
   type StaleBackoffEntry,
 } from './sessionStream';
@@ -48,7 +53,7 @@ import {
   remoteDesktopKey,
 } from './notes';
 import { recordSessionVisit, resolveAfterSessionRemoval, type SessionRef } from './sessionNav';
-import { isHostSession, isSideChatSession, localizeHostEntries, type AccountLoginUpdate, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type NotifyPrefs, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
+import { isHostSession, isSideChatSession, localizeHostEntries, type AccountLoginUpdate, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type NotifyPrefs, type SessionCachePrefs, type SessionCacheStats, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
 import { getAndroidBridge, hasAndroidBg } from './androidBridge';
 
 const t = getT('store');
@@ -236,6 +241,10 @@ const catchUpTimers = new Map<
   { timer: ReturnType<typeof setTimeout>; fireAt: number; targetSeq: number; kind: 'stale' | 'gap' }
 >();
 const staleBackoff = new Map<string, StaleBackoffEntry>();
+const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const persistedFingerprints = new Map<string, string>();
+const inFlightHydrate = new Map<string, Promise<boolean>>();
+const cacheOps = createSessionCacheCoordinator();
 const unsubQueue = createUnsubscribeQueue(5_000);
 
 /** Max recently visited inactive sessions kept warm in `sessionData` before LRU eviction. */
@@ -244,6 +253,8 @@ const MAX_INACTIVE_SESSIONS = 8;
 const INACTIVE_UNSUBSCRIBE_DELAY_MS = 5_000;
 /** Max buffered events retained on an inactive cached session after it unsubscribes. */
 const INACTIVE_TRIM_EVENTS = 400;
+/** Debounce window before persisting settled turn updates to local disk cache. */
+const CACHE_PERSIST_DEBOUNCE_MS = 2_500;
 
 export const skey = (hostId: string, sid: string) => `${hostId}::${sid}`;
 
@@ -418,10 +429,11 @@ function releaseInactiveStream(key: string, sendUnsubscribe: boolean, forceRemot
   cancelCatchUpTimer(key);
   const d = sessionData.get(key);
   if (!d) return;
+  const parsed = parseSessionKey(key);
+  if (parsed) persistSessionCacheNow(parsed[0], parsed[1]);
   const { wasSubscribed, changed } = releaseInactiveStreamBuffers(d, Math.max(historyTail(), INACTIVE_TRIM_EVENTS));
   if (changed) d.version++;
   if (sendUnsubscribe && (wasSubscribed || forceRemoteUnsub)) {
-    const parsed = parseSessionKey(key);
     if (parsed) unsubscribeRemote(parsed[0], parsed[1]);
   }
 }
@@ -431,11 +443,14 @@ function pruneInactiveSessions() {
   for (const key of evictKeys) {
     cancelInactiveCleanup(key);
     cancelCatchUpTimer(key);
+    cancelPersistTimer(key);
     releaseInactiveStream(key, true);
     sessionData.delete(key);
     lastCatch.delete(key);
     catching.delete(key);
     staleBackoff.delete(key);
+    persistedFingerprints.delete(key);
+    inFlightHydrate.delete(key);
   }
 }
 
@@ -456,6 +471,11 @@ export function notifySessionDetached(key: string) {
   scheduleInactiveCleanup(key);
 }
 
+/** Read an existing session stream without allocating an empty placeholder entry in `sessionData`. */
+export function peekSession(key: string): SessionData | undefined {
+  return sessionData.get(key);
+}
+
 export function getSession(key: string): SessionData {
   let d = sessionData.get(key);
   if (!d) {
@@ -463,6 +483,154 @@ export function getSession(key: string): SessionData {
     sessionData.set(key, d);
   }
   return d;
+}
+
+function cacheWindowSize(): number {
+  return Math.max(historyTail(), INACTIVE_TRIM_EVENTS);
+}
+
+function isDiskCacheEnabled(): boolean {
+  return (state.client?.sessionCache?.maxMb ?? DEFAULT_SESSION_CACHE.maxMb) > 0;
+}
+
+function isDiskCacheEligible(hostId: string, sid: string): boolean {
+  if (!isDiskCacheEnabled()) return false;
+  if (!hostId || !sid || hostId === 'local') return false;
+  const host = state.hosts.find((h) => h.config.id === hostId);
+  if (!host || host.config.kind === 'local') return false;
+  const info = sessionInfo(hostId, sid);
+  if (!info) return false;
+  return info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && info.tool !== 'browser';
+}
+
+function cancelPersistTimer(key: string) {
+  const t = persistTimers.get(key);
+  if (t !== undefined) {
+    clearTimeout(t);
+    persistTimers.delete(key);
+  }
+}
+
+function resetDiskCacheTracking() {
+  for (const t of persistTimers.values()) clearTimeout(t);
+  persistTimers.clear();
+  persistedFingerprints.clear();
+}
+
+function persistSessionCacheNow(hostId: string, sid: string) {
+  const key = skey(hostId, sid);
+  cancelPersistTimer(key);
+  if (!isDiskCacheEligible(hostId, sid)) return;
+  const d = sessionData.get(key);
+  if (!d || !d.loaded || d.contiguousSeq <= 0) return;
+  const win = cacheWindowSize();
+  const fp = sessionCacheFingerprint(d, win);
+  if (persistedFingerprints.get(key) === fp) return;
+  const snap = buildSessionCacheSnapshot(hostId, sid, d, win);
+  if (!snap) return;
+  persistedFingerprints.set(key, fp);
+  void cacheOps.enqueuePut(hostId, sid, async () => {
+    try {
+      await hubCall('sessionCache.put', { ...snap });
+    } catch {
+      if (persistedFingerprints.get(key) === fp) persistedFingerprints.delete(key);
+    }
+  });
+}
+
+function schedulePersistSessionCache(hostId: string, sid: string, immediate = false) {
+  if (immediate) {
+    persistSessionCacheNow(hostId, sid);
+    return;
+  }
+  if (!isDiskCacheEligible(hostId, sid)) return;
+  const key = skey(hostId, sid);
+  cancelPersistTimer(key);
+  const timer = setTimeout(() => {
+    persistTimers.delete(key);
+    persistSessionCacheNow(hostId, sid);
+  }, CACHE_PERSIST_DEBOUNCE_MS);
+  persistTimers.set(key, timer);
+}
+
+function deleteSessionDiskCache(hostId: string, sid?: string) {
+  if (sid) {
+    const key = skey(hostId, sid);
+    cancelPersistTimer(key);
+    persistedFingerprints.delete(key);
+    void cacheOps.enqueueDeleteSession(hostId, sid, async () => {
+      await hubCall('sessionCache.delete', { hostId, sessionId: sid });
+    });
+    return;
+  }
+  const prefix = `${hostId}::`;
+  for (const key of [...persistTimers.keys()]) {
+    if (key.startsWith(prefix)) cancelPersistTimer(key);
+  }
+  for (const key of [...persistedFingerprints.keys()]) {
+    if (key.startsWith(prefix)) persistedFingerprints.delete(key);
+  }
+  void cacheOps.enqueueDeleteHost(hostId, async () => {
+    await hubCall('sessionCache.delete', { hostId });
+  });
+}
+
+export async function getSessionCacheStats(): Promise<SessionCacheStats> {
+  return hubCall<SessionCacheStats>('sessionCache.stats');
+}
+
+export async function clearSessionCache(): Promise<SessionCacheStats> {
+  resetDiskCacheTracking();
+  return cacheOps.enqueueClear(() => hubCall<SessionCacheStats>('sessionCache.clear'));
+}
+
+/**
+ * Hydrate an unloaded remote structured chat session from the local ClientHub disk cache.
+ * Safe to invoke while the host is disconnected (read-only offline viewing) or before incremental catch-up.
+ */
+export async function hydrateSessionFromCache(hostId: string, sid: string): Promise<boolean> {
+  if (!isDiskCacheEligible(hostId, sid)) return false;
+  const key = skey(hostId, sid);
+  const d = getSession(key);
+  if (d.loaded || d.loading || d.events.length > 0 || d.clearSeq > 0) return false;
+  const existing = inFlightHydrate.get(key);
+  if (existing) return existing;
+  const epochBefore = d.resetEpoch;
+  let p!: Promise<boolean>;
+  p = (async () => {
+    try {
+      const r = await hubCall<{ hit: boolean; snapshot?: CachedSessionSnapshot }>('sessionCache.get', {
+        hostId,
+        sessionId: sid,
+      });
+      if (!r?.hit || !r.snapshot) return false;
+      if (
+        sessionData.get(key) !== d ||
+        d.loaded ||
+        d.loading ||
+        d.events.length > 0 ||
+        d.resetEpoch !== epochBefore ||
+        d.clearSeq > 0
+      ) {
+        return false;
+      }
+      const info = sessionInfo(hostId, sid);
+      const ok = hydrateStreamFromCache(d, r.snapshot, info?.lastSeq);
+      if (!ok) {
+        deleteSessionDiskCache(hostId, sid);
+        return false;
+      }
+      persistedFingerprints.set(key, sessionCacheFingerprint(d, cacheWindowSize()));
+      bump(key);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (inFlightHydrate.get(key) === p) inFlightHydrate.delete(key);
+    }
+  })();
+  inFlightHydrate.set(key, p);
+  return p;
 }
 
 function bump(key: string) {
@@ -534,6 +702,8 @@ function addEvents(
       dismissComposerReedit(key);
       deleteChatScrollState(key);
       deleteReviewPaneState(key);
+      const parsed = parseSessionKey(key);
+      if (parsed) deleteSessionDiskCache(parsed[0], parsed[1]);
     },
   });
   if (res.diffChanged) d.diffVersion++;
@@ -554,6 +724,8 @@ function addSnapshotEvents(
       dismissComposerReedit(key);
       deleteChatScrollState(key);
       deleteReviewPaneState(key);
+      const parsed = parseSessionKey(key);
+      if (parsed) deleteSessionDiskCache(parsed[0], parsed[1]);
     },
   });
   if (res.diffChanged) d.diffVersion++;
@@ -616,6 +788,7 @@ export async function loadUserMessages(hostId: string, sid: string, force = fals
     d.userMessages = mergeUserMessages(d.userMessages, r.items ?? [], d.clearSeq);
     d.userMessagesLoaded = true;
     d.userMessagesUnsupported = false;
+    if (d.loaded) schedulePersistSessionCache(hostId, sid, true);
   } catch (e) {
     if (isUnknownMethod(e)) {
       d.userMessagesUnsupported = true;
@@ -657,15 +830,45 @@ export async function loadSession(hostId: string, sid: string, force = false) {
   const d = getSession(key);
   touchSession(key, d);
   if (d.loading && !force) return;
+  let replaceCachedWindow = false;
   if (d.loaded && !force) {
     const info = sessionInfo(hostId, sid);
-    const bo = staleBackoff.get(key);
-    const behindInfo =
-      !!info &&
-      info.lastSeq > d.contiguousSeq &&
-      !(bo && info.lastSeq <= bo.targetSeq && d.contiguousSeq <= bo.contiguousSeq);
-    if (!d.subscribed || d.maxSeq > d.contiguousSeq || behindInfo) await catchUp(hostId, sid, info?.lastSeq);
-    return;
+    const delta = info && info.lastSeq > d.contiguousSeq ? info.lastSeq - d.contiguousSeq : 0;
+    if (delta > cacheWindowSize()) {
+      replaceCachedWindow = true;
+    } else {
+      const bo = staleBackoff.get(key);
+      const behindInfo =
+        !!info &&
+        info.lastSeq > d.contiguousSeq &&
+        !(bo && info.lastSeq <= bo.targetSeq && d.contiguousSeq <= bo.contiguousSeq);
+      if (!d.subscribed || d.maxSeq > d.contiguousSeq || behindInfo) await catchUp(hostId, sid, info?.lastSeq);
+      return;
+    }
+  }
+  if (!force && !d.loaded && isDiskCacheEligible(hostId, sid)) {
+    await hydrateSessionFromCache(hostId, sid);
+    if (sessionData.get(key) !== d) return;
+    if (d.loading) return;
+    if (d.loaded) {
+      const info = sessionInfo(hostId, sid);
+      const delta = info && info.lastSeq > d.contiguousSeq ? info.lastSeq - d.contiguousSeq : 0;
+      if (delta <= cacheWindowSize()) {
+        if (hostStatus(hostId).status === 'connected') {
+          const bo = staleBackoff.get(key);
+          const behindInfo =
+            !!info &&
+            info.lastSeq > d.contiguousSeq &&
+            !(bo && info.lastSeq <= bo.targetSeq && d.contiguousSeq <= bo.contiguousSeq);
+          if (!d.subscribed || d.maxSeq > d.contiguousSeq || behindInfo) {
+            await catchUp(hostId, sid, info?.lastSeq);
+          }
+        }
+        return;
+      }
+      // Large gap since last cached snapshot: keep cached messages visible while fetching a fresh tail window.
+      replaceCachedWindow = true;
+    }
   }
   cancelCatchUpTimer(key);
   d.loading = true;
@@ -683,8 +886,8 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since, tail: historyTail() });
     if (sessionData.get(key) !== d) return;
     const clearedDuringLoad = d.clearSeq > clearBefore;
-    const clearHistoryBeforeApply = (force || r.reset || !d.loaded) && !clearedDuringLoad;
-    if (force && !clearedDuringLoad) {
+    const clearHistoryBeforeApply = (force || r.reset || !d.loaded || replaceCachedWindow) && !clearedDuringLoad;
+    if ((force || replaceCachedWindow) && !clearedDuringLoad) {
       d.userMessages = [];
       d.userMessagesLoaded = false;
       d.userMessagesUnsupported = false;
@@ -706,6 +909,7 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     } else {
       loadUserMessages(hostId, sid).catch(() => {});
     }
+    schedulePersistSessionCache(hostId, sid, true);
   } finally {
     unsubQueue.finishSubscribe(hostId, sid, subOp);
     d.loading = false;
@@ -772,9 +976,14 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
       const nextBo = nextStaleBackoff(since, d.contiguousSeq, targetSeq);
       if (nextBo) staleBackoff.set(key, nextBo);
       else staleBackoff.delete(key);
+      if (snap.changed || clearHistoryBeforeApply) {
+        schedulePersistSessionCache(hostId, sid, true);
+      }
     } catch {
       if (sessionData.get(key) === d) {
-        d.loaded = false;
+        if (hostStatus(hostId).status === 'connected') {
+          d.loaded = false;
+        }
         d.subscribed = false;
         staleBackoff.delete(key);
         bump(key);
@@ -815,8 +1024,17 @@ function catchUpHost(hostId: string) {
     if (!key.startsWith(prefix)) continue;
     const sid = key.slice(prefix.length);
     if (isSessionActive(key)) {
-      if (d.loaded) void catchUp(hostId, sid);
-      else if (!d.loading) loadSession(hostId, sid).catch(() => {});
+      if (d.loaded) {
+        const info = sessionInfo(hostId, sid);
+        const delta = info && info.lastSeq > d.contiguousSeq ? info.lastSeq - d.contiguousSeq : 0;
+        if (delta > cacheWindowSize()) {
+          loadSession(hostId, sid, true).catch(() => {});
+        } else {
+          void catchUp(hostId, sid, info?.lastSeq);
+        }
+      } else if (!d.loading) {
+        loadSession(hostId, sid).catch(() => {});
+      }
     } else {
       cancelInactiveCleanup(key);
       releaseInactiveStream(key, true);
@@ -878,6 +1096,7 @@ function evictSession(hostId: string, sid: string) {
   const key = skey(hostId, sid);
   cancelInactiveCleanup(key);
   cancelCatchUpTimer(key);
+  cancelPersistTimer(key);
   unsubQueue.clearSession(hostId, sid);
   clearComposerState(key);
   deleteChatScrollState(key);
@@ -889,6 +1108,8 @@ function evictSession(hostId: string, sid: string) {
   catching.delete(key);
   staleBackoff.delete(key);
   inFlightUnsub.delete(key);
+  persistedFingerprints.delete(key);
+  inFlightHydrate.delete(key);
   pendingFiles.delete(key);
 }
 
@@ -902,6 +1123,9 @@ function evictHost(hostId: string) {
   }
   for (const key of [...catchUpTimers.keys()]) {
     if (key.startsWith(prefix)) cancelCatchUpTimer(key);
+  }
+  for (const key of [...persistTimers.keys()]) {
+    if (key.startsWith(prefix)) cancelPersistTimer(key);
   }
   for (const key of [...sessionSubs.keys()]) {
     if (key.startsWith(prefix)) sessionSubs.delete(key);
@@ -918,9 +1142,16 @@ function evictHost(hostId: string) {
   for (const key of [...inFlightUnsub.keys()]) {
     if (key.startsWith(prefix)) inFlightUnsub.delete(key);
   }
+  for (const key of [...persistedFingerprints.keys()]) {
+    if (key.startsWith(prefix)) persistedFingerprints.delete(key);
+  }
+  for (const key of [...inFlightHydrate.keys()]) {
+    if (key.startsWith(prefix)) inFlightHydrate.delete(key);
+  }
   for (const key of [...pendingFiles.keys()]) {
     if (key.startsWith(prefix)) pendingFiles.delete(key);
   }
+  deleteSessionDiskCache(hostId);
   unsubQueue.clearHost(hostId);
   clearDirtyDraftsForHost(hostId);
   clearChatScrollStateForHost(hostId);
@@ -1200,6 +1431,12 @@ export const DEFAULT_BACKGROUND: BackgroundPrefs = {
   excludeFromRecents: false,
 };
 
+export const DEFAULT_SESSION_CACHE: SessionCachePrefs = {
+  maxMb: 100,
+};
+
+export const SESSION_CACHE_LIMIT_OPTIONS = [0, 50, 100, 200, 500, 1024];
+
 function syncUiState(foreground?: boolean) {
   if (!isMobile) return;
   const v = state.view;
@@ -1222,6 +1459,7 @@ export async function loadClientSettings() {
         ...r.settings,
         notify: { ...DEFAULT_NOTIFY, ...(r.settings.notify ?? {}) },
         background: { ...DEFAULT_BACKGROUND, ...(r.settings.background ?? {}) },
+        sessionCache: { ...DEFAULT_SESSION_CACHE, ...(r.settings.sessionCache ?? {}) },
       },
       detectedProxy: r.detectedProxy,
       detectedProxyDetail: r.detectedProxyDetail ?? null,
@@ -1234,13 +1472,23 @@ export async function loadClientSettings() {
 
 /** Only change the given parts; returns the full settings after saving */
 export async function saveClientSettings(patch: Partial<ClientSettings>) {
-  const r = await hubCall<{ settings: ClientSettings; detectedProxy: string | null; detectedProxyDetail?: ErrorDetail | null }>('client.setSettings', { settings: patch });
+  if (patch.sessionCache) {
+    resetDiskCacheTracking();
+  }
+  const send = () =>
+    hubCall<{ settings: ClientSettings; detectedProxy: string | null; detectedProxyDetail?: ErrorDetail | null }>(
+      'client.setSettings',
+      { settings: patch },
+    );
+  const r = patch.sessionCache ? await cacheOps.enqueueClear(send) : await send();
   const background = { ...DEFAULT_BACKGROUND, ...(r.settings.background ?? {}) };
+  const sessionCache = { ...DEFAULT_SESSION_CACHE, ...(r.settings.sessionCache ?? {}) };
   setState({
     client: {
       ...r.settings,
       notify: { ...DEFAULT_NOTIFY, ...(r.settings.notify ?? {}) },
       background,
+      sessionCache,
     },
     detectedProxy: r.detectedProxy,
     detectedProxyDetail: r.detectedProxyDetail ?? null,
@@ -1738,9 +1986,13 @@ function show(view: View) {
     (view.kind !== 'session' || prevView.hostId !== view.hostId || prevView.sessionId !== view.sessionId)
   ) {
     const prevKey = skey(prevView.hostId, prevView.sessionId);
+    persistSessionCacheNow(prevView.hostId, prevView.sessionId);
     scheduleInactiveCleanup(prevKey);
     for (const s of state.sessions[prevView.hostId] ?? []) {
-      if (s.parentId === prevView.sessionId) scheduleInactiveCleanup(skey(prevView.hostId, s.id));
+      if (s.parentId === prevView.sessionId) {
+        persistSessionCacheNow(prevView.hostId, s.id);
+        scheduleInactiveCleanup(skey(prevView.hostId, s.id));
+      }
     }
   }
   syncUiState();
@@ -2041,9 +2293,16 @@ function onNotification(hostId: string, method: string, p: any) {
     case 'session.updated':
       upsertSession(hostId, p);
       reconcileActiveStreamWithInfo(hostId, p);
+      if (
+        (p.status === 'idle' || p.status === 'exited' || p.status === 'error') &&
+        sessionData.get(skey(hostId, p.id))?.loaded
+      ) {
+        schedulePersistSessionCache(hostId, p.id, false);
+      }
       break;
     case 'session.removed':
       evictSession(hostId, p.sessionId);
+      deleteSessionDiskCache(hostId, p.sessionId);
       setState((s) => ({
         sessions: { ...s.sessions, [hostId]: (s.sessions[hostId] ?? []).filter((x) => x.id !== p.sessionId) },
       }));
@@ -2057,6 +2316,14 @@ function onNotification(hostId: string, method: string, p: any) {
         break;
       }
       const { gapDetected } = addEvents(key, [p.event]);
+      if (
+        d.loaded &&
+        (p.event?.kind === 'turn_end' ||
+          (p.event?.kind === 'status' &&
+            (p.event.status === 'idle' || p.event.status === 'exited' || p.event.status === 'error')))
+      ) {
+        schedulePersistSessionCache(hostId, p.sessionId, false);
+      }
       const gapPlan = planGapCatchUp({
         gapDetected,
         active: isSessionActive(key),
@@ -2110,6 +2377,9 @@ function onNotification(hostId: string, method: string, p: any) {
         reconcileActiveStreamWithInfo(hostId, latestInfo);
       }
       if (p.reset || !wasSubscribed) bump(key);
+      if (d.loaded && ((p.events?.length ?? 0) > 0 || p.reset)) {
+        schedulePersistSessionCache(hostId, p.sessionId, true);
+      }
       break;
     }
     case 'pty.output': {

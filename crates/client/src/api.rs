@@ -13,6 +13,7 @@ use crate::devtools::DevToolsProxy;
 use crate::forward::{self, Forward};
 use crate::hosts::{HostConfig, HostKind, HostStore};
 use crate::rpc::RpcConn;
+use crate::session_cache::{CachedSessionSnapshot, SessionCache};
 use crate::settings::ClientSettings;
 use crate::ssh::{self, KnownHosts, SshSession};
 use anyhow::{bail, Result};
@@ -333,6 +334,7 @@ pub struct ClientHub {
     yi_agentd_dir: Option<PathBuf>,
     data_dir: PathBuf,
     settings: Mutex<ClientSettings>,
+    session_cache: Arc<SessionCache>,
     sink: Sink,
     store: Mutex<HostStore>,
     conns: Mutex<HashMap<String, Arc<HostConn>>>,
@@ -511,10 +513,12 @@ impl ClientHub {
             background_since: (!initial_foreground).then(Instant::now),
             ..LifecycleState::default()
         };
+        let session_cache = Arc::new(SessionCache::open(&data_dir, settings.session_cache.max_bytes()));
         let hub = Arc::new(ClientHub {
             yi_agentd_dir,
             data_dir: data_dir.clone(),
             settings: Mutex::new(settings),
+            session_cache,
             sink,
             store: Mutex::new(store),
             conns: Mutex::new(HashMap::new()),
@@ -948,6 +952,14 @@ impl ClientHub {
                     .lock()
                     .unwrap()
                     .retain(|_, f| !via.iter().chain(std::iter::once(&id)).any(|x| *x == f.info.lock().unwrap().host_id));
+                let removed_ids: Vec<String> = via.into_iter().chain(std::iter::once(id)).collect();
+                let sc = self.session_cache.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    for x in &removed_ids {
+                        let _ = sc.delete_host(x);
+                    }
+                })
+                .await;
                 tokio::spawn(self.clone().sync_proxy_hosts());
                 Value::Null
             }
@@ -1375,7 +1387,10 @@ impl ClientHub {
                 let s: ClientSettings = serde_json::from_value(cur)?;
                 s.apply()?;
                 s.save(&self.data_dir)?;
+                let max_bytes = s.session_cache.max_bytes();
                 *self.settings.lock().unwrap() = s.clone();
+                let sc = self.session_cache.clone();
+                let _ = tokio::task::spawn_blocking(move || sc.set_max_bytes(max_bytes)).await;
                 if let Some(hook) = self.settings_hook.lock().unwrap().clone() {
                     hook(&s);
                 }
@@ -1418,6 +1433,58 @@ impl ClientHub {
                 let (connected, total) = self.status_summary();
                 json!({ "connected": connected, "total": total })
             }
+            "sessionCache.get" => {
+                let host_id = args["hostId"].as_str().unwrap_or("").to_string();
+                let session_id = args["sessionId"].as_str().unwrap_or("").to_string();
+                if host_id.is_empty() || session_id.is_empty() || self.is_local_host(&host_id) {
+                    json!({ "hit": false })
+                } else {
+                    let sc = self.session_cache.clone();
+                    let snap = tokio::task::spawn_blocking(move || sc.get(&host_id, &session_id)).await?;
+                    match snap {
+                        Some(snapshot) => json!({ "hit": true, "snapshot": snapshot }),
+                        None => json!({ "hit": false }),
+                    }
+                }
+            }
+            "sessionCache.put" => {
+                let snap: CachedSessionSnapshot = serde_json::from_value(args)?;
+                if snap.host_id.is_empty() || snap.session_id.is_empty() || self.is_local_host(&snap.host_id) {
+                    let sc = self.session_cache.clone();
+                    let st = tokio::task::spawn_blocking(move || sc.stats()).await?;
+                    json!(st)
+                } else {
+                    let sc = self.session_cache.clone();
+                    let st = tokio::task::spawn_blocking(move || sc.put(snap)).await??;
+                    json!(st)
+                }
+            }
+            "sessionCache.delete" => {
+                let host_id = args["hostId"].as_str().unwrap_or("").to_string();
+                let session_id = args["sessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+                let sc = self.session_cache.clone();
+                let st = tokio::task::spawn_blocking(move || {
+                    if host_id.is_empty() {
+                        Ok(sc.stats())
+                    } else if let Some(sid) = session_id {
+                        sc.delete_session(&host_id, &sid)
+                    } else {
+                        sc.delete_host(&host_id)
+                    }
+                })
+                .await??;
+                json!(st)
+            }
+            "sessionCache.stats" => {
+                let sc = self.session_cache.clone();
+                let st = tokio::task::spawn_blocking(move || sc.stats()).await?;
+                json!(st)
+            }
+            "sessionCache.clear" => {
+                let sc = self.session_cache.clone();
+                let st = tokio::task::spawn_blocking(move || sc.clear()).await??;
+                json!(st)
+            }
             "pairing.parse" => {
                 let p = yi_link::PairOffer::parse(args["uri"].as_str().unwrap_or(""))?;
                 json!({ "relay": p.relay, "device": p.device, "name": p.name, "pinned": !p.fp.is_empty() })
@@ -1456,6 +1523,17 @@ impl ClientHub {
                 }
             }
         })
+    }
+
+    fn is_local_host(&self, host_id: &str) -> bool {
+        host_id == "local"
+            || self
+                .store
+                .lock()
+                .unwrap()
+                .hosts
+                .iter()
+                .any(|h| h.id == host_id && h.kind == HostKind::Local)
     }
 
     async fn rpc(&self, id: &str, method: &str, params: Value) -> Result<Value> {
@@ -6810,5 +6888,106 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         peer.abort();
+    }
+
+    #[tokio::test]
+    async fn session_cache_commands_skip_local_enforce_settings_and_clean_on_host_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = super::ClientHub::new(
+            dir.path().to_path_buf(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+        );
+
+        // Add a remote SSH host (autoConnect=false so it doesn't try to dial)
+        add_ssh_host(&hub, "ssh-cache-1", 22).await;
+
+        // Default limit is 100 MiB
+        let st = hub.call("sessionCache.stats", serde_json::json!({})).await.unwrap();
+        assert_eq!(st["maxMb"], 100);
+        assert_eq!(st["sessionCount"], 0);
+
+        // Local host puts are silently ignored
+        let local_st = hub
+            .call(
+                "sessionCache.put",
+                serde_json::json!({
+                    "hostId": "local",
+                    "sessionId": "s-local",
+                    "events": [{ "kind": "user_message", "seq": 1, "ts": 1000, "text": "hi" }],
+                    "contiguousSeq": 1
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(local_st["sessionCount"], 0);
+        let local_get = hub
+            .call("sessionCache.get", serde_json::json!({ "hostId": "local", "sessionId": "s-local" }))
+            .await
+            .unwrap();
+        assert_eq!(local_get["hit"], false);
+
+        // Remote host put/get succeeds
+        let put_st = hub
+            .call(
+                "sessionCache.put",
+                serde_json::json!({
+                    "hostId": "ssh-cache-1",
+                    "sessionId": "s-1",
+                    "events": [{ "kind": "user_message", "seq": 1, "ts": 1000, "text": "hello remote" }],
+                    "userMessages": [{ "seq": 1, "ts": 1000, "text": "hello remote", "images": 0 }],
+                    "userMessagesLoaded": true,
+                    "contiguousSeq": 1,
+                    "clearSeq": 0,
+                    "hasMore": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_st["sessionCount"], 1);
+        assert!(put_st["totalBytes"].as_u64().unwrap() > 0);
+
+        let hit = hub
+            .call("sessionCache.get", serde_json::json!({ "hostId": "ssh-cache-1", "sessionId": "s-1" }))
+            .await
+            .unwrap();
+        assert_eq!(hit["hit"], true);
+        assert_eq!(hit["snapshot"]["contiguousSeq"], 1);
+        assert_eq!(hit["snapshot"]["events"][0]["text"], "hello remote");
+
+        // Deleting the host clears its cached sessions
+        hub.call("hosts.delete", serde_json::json!({ "id": "ssh-cache-1" }))
+            .await
+            .unwrap();
+        let after_del = hub.call("sessionCache.stats", serde_json::json!({})).await.unwrap();
+        assert_eq!(after_del["sessionCount"], 0);
+
+        // Put another entry and then disable cache via client.setSettings -> immediately wipes
+        hub.call(
+            "sessionCache.put",
+            serde_json::json!({
+                "hostId": "ssh-other",
+                "sessionId": "s-2",
+                "events": [{ "kind": "user_message", "seq": 1, "ts": 1000, "text": "bye" }],
+                "contiguousSeq": 1
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            hub.call("sessionCache.stats", serde_json::json!({})).await.unwrap()["sessionCount"],
+            1
+        );
+        hub.call(
+            "client.setSettings",
+            serde_json::json!({ "settings": { "sessionCache": { "maxMb": 0 } } }),
+        )
+        .await
+        .unwrap();
+        let after_off = hub.call("sessionCache.stats", serde_json::json!({})).await.unwrap();
+        assert_eq!(after_off["maxMb"], 0);
+        assert_eq!(after_off["sessionCount"], 0);
+        assert_eq!(after_off["totalBytes"], 0);
     }
 }

@@ -4,6 +4,20 @@ export const MAX_TERM_BACKLOG_BYTES = 2 * 1024 * 1024;
 export const CATCH_UP_COOLDOWN_MS = 5_000;
 export const STALE_CATCH_UP_SETTLED_MS = 300;
 export const STALE_CATCH_UP_RUNNING_MS = 1_000;
+export const SESSION_CACHE_SCHEMA_VERSION = 1;
+
+export interface CachedSessionSnapshot {
+  version: number;
+  hostId: string;
+  sessionId: string;
+  events: HubEvent[];
+  userMessages: UserMessageSummary[];
+  userMessagesLoaded: boolean;
+  contiguousSeq: number;
+  clearSeq: number;
+  hasMore: boolean;
+  cachedAt?: number;
+}
 
 export interface StaleBackoffEntry {
   targetSeq: number;
@@ -642,5 +656,208 @@ export function applySnapshotToStream(
     changed,
     diffChanged,
     gapDetected: snapRes.gapDetected || trailRes.gapDetected,
+  };
+}
+
+/**
+ * Compute a lightweight fingerprint for a stream's persistable state so identical
+ * snapshots are not re-serialized and re-written to disk.
+ */
+export function sessionCacheFingerprint(d: SessionStreamState, maxEvents: number): string {
+  const keep = Math.max(1, Math.floor(maxEvents));
+  const persistedCount = d.events.reduce(
+    (n, e) => (e.seq > 0 && e.seq > d.clearSeq && e.seq <= d.contiguousSeq ? n + 1 : n),
+    0,
+  );
+  const effectiveCount = Math.min(persistedCount, keep);
+  const effectiveHasMore = d.hasMore || persistedCount > keep;
+  return `${d.contiguousSeq}:${d.clearSeq}:${effectiveCount}:${effectiveHasMore ? 1 : 0}:${d.userMessagesLoaded ? 1 : 0}:${d.userMessages.length}`;
+}
+
+/**
+ * Extract a clean, contiguous, tail-bounded snapshot suitable for persisting to the
+ * local ClientHub disk cache. Returns `null` when the stream has nothing authoritative to save.
+ */
+export function buildSessionCacheSnapshot(
+  hostId: string,
+  sessionId: string,
+  d: SessionStreamState,
+  maxEvents: number,
+): CachedSessionSnapshot | null {
+  if (!d.loaded || d.contiguousSeq <= 0) return null;
+  const keep = Math.max(1, Math.floor(maxEvents));
+  const persisted = d.events.filter(
+    (e) => e.seq > 0 && e.seq > d.clearSeq && e.seq <= d.contiguousSeq,
+  );
+  if (persisted.length === 0) return null;
+  const trimmed = persisted.length > keep;
+  const events = trimmed ? persisted.slice(persisted.length - keep) : persisted.slice();
+  const userMessages = d.userMessages.filter((m) => m.seq > d.clearSeq);
+  return {
+    version: SESSION_CACHE_SCHEMA_VERSION,
+    hostId,
+    sessionId,
+    events,
+    userMessages,
+    userMessagesLoaded: d.userMessagesLoaded,
+    contiguousSeq: d.contiguousSeq,
+    clearSeq: d.clearSeq,
+    hasMore: d.hasMore || trimmed,
+  };
+}
+
+/**
+ * Hydrate an empty, unloaded session stream from a local disk cache snapshot.
+ * Refuses to overwrite an already-loaded or cleared stream, and rejects snapshots
+ * that appear ahead of the daemon's reported `infoLastSeq`.
+ */
+export function hydrateStreamFromCache(
+  d: SessionStreamState,
+  snap: CachedSessionSnapshot,
+  infoLastSeq?: number,
+): boolean {
+  if (d.loaded || d.events.length > 0 || d.clearSeq > 0) return false;
+  if (!snap || snap.contiguousSeq <= 0 || !Array.isArray(snap.events) || snap.events.length === 0) {
+    return false;
+  }
+  if (infoLastSeq != null && infoLastSeq > 0 && snap.contiguousSeq > infoLastSeq) {
+    return false;
+  }
+  const clearSeq = Math.max(0, snap.clearSeq || 0);
+  const bySeq = new Map<number, HubEvent>();
+  for (const e of snap.events) {
+    if (e && typeof e.seq === 'number' && e.seq > 0 && e.seq > clearSeq && e.seq <= snap.contiguousSeq) {
+      bySeq.set(e.seq, e);
+    }
+  }
+  if (bySeq.size === 0) return false;
+  const events = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+  d.events = events;
+  d.seqs = new Set(events.map((e) => e.seq));
+  d.clearSeq = clearSeq;
+  d.contiguousSeq = snap.contiguousSeq;
+  d.maxSeq = Math.max(snap.contiguousSeq, events[events.length - 1].seq);
+  d.hasMore = !!snap.hasMore;
+  const fromSnap = mergeUserMessages([], snap.userMessages ?? [], clearSeq);
+  if (!d.hasMore && !snap.userMessagesLoaded) {
+    const derived: UserMessageSummary[] = [];
+    for (const e of events) {
+      if (e.kind === 'user_message' && e.seq > 0 && e.seq > clearSeq) {
+        derived.push({
+          seq: e.seq,
+          ts: e.ts,
+          text: e.text,
+          images: e.images?.length || 0,
+          origin: e.origin,
+        });
+      }
+    }
+    d.userMessages = mergeUserMessages(fromSnap, derived, clearSeq);
+    d.userMessagesLoaded = true;
+  } else {
+    d.userMessages = fromSnap;
+    d.userMessagesLoaded = !!snap.userMessagesLoaded;
+  }
+  d.loaded = true;
+  d.subscribed = false;
+  d.diffVersion++;
+  return true;
+}
+
+export interface SessionCacheCoordinator {
+  enqueuePut(hostId: string, sid: string, run: () => Promise<void>): Promise<void>;
+  enqueueDeleteSession(hostId: string, sid: string, run: () => Promise<void>): Promise<void>;
+  enqueueDeleteHost(hostId: string, run: () => Promise<void>): Promise<void>;
+  enqueueClear<T>(run: () => Promise<T>): Promise<T>;
+}
+
+/**
+ * Serializes local disk cache `put` / `delete` / `clear` RPCs per session and across
+ * host/global barriers so small delete/clear requests never overtake in-flight large puts,
+ * and superseded queued puts are dropped before hitting IPC.
+ */
+export function createSessionCacheCoordinator(): SessionCacheCoordinator {
+  let globalEpoch = 0;
+  const hostEpoch = new Map<string, number>();
+  const sessionEpoch = new Map<string, number>();
+  const sessionChain = new Map<string, Promise<void>>();
+  const hostBarrier = new Map<string, Promise<void>>();
+  let globalBarrier: Promise<void> = Promise.resolve();
+
+  const sk = (hostId: string, sid: string) => `${hostId}::${sid}`;
+
+  const trackSession = (key: string, next: Promise<void>) => {
+    sessionChain.set(key, next);
+    void next.finally(() => {
+      if (sessionChain.get(key) === next) sessionChain.delete(key);
+    });
+    return next;
+  };
+
+  return {
+    enqueuePut(hostId, sid, run) {
+      const key = sk(hostId, sid);
+      const g = globalEpoch;
+      const h = hostEpoch.get(hostId) ?? 0;
+      const s = (sessionEpoch.get(key) ?? 0) + 1;
+      sessionEpoch.set(key, s);
+      const prev = Promise.all([
+        globalBarrier,
+        hostBarrier.get(hostId) ?? Promise.resolve(),
+        sessionChain.get(key) ?? Promise.resolve(),
+      ]).then(() => {});
+      const next = prev
+        .then(async () => {
+          if (globalEpoch !== g || (hostEpoch.get(hostId) ?? 0) !== h || sessionEpoch.get(key) !== s) {
+            return;
+          }
+          await run();
+        })
+        .catch(() => {});
+      return trackSession(key, next);
+    },
+
+    enqueueDeleteSession(hostId, sid, run) {
+      const key = sk(hostId, sid);
+      sessionEpoch.set(key, (sessionEpoch.get(key) ?? 0) + 1);
+      const prev = Promise.all([
+        globalBarrier,
+        hostBarrier.get(hostId) ?? Promise.resolve(),
+        sessionChain.get(key) ?? Promise.resolve(),
+      ]).then(() => {});
+      const next = prev.then(() => run()).catch(() => {});
+      return trackSession(key, next);
+    },
+
+    enqueueDeleteHost(hostId, run) {
+      hostEpoch.set(hostId, (hostEpoch.get(hostId) ?? 0) + 1);
+      const prefix = `${hostId}::`;
+      const pending: Promise<void>[] = [globalBarrier, hostBarrier.get(hostId) ?? Promise.resolve()];
+      for (const [k, p] of sessionChain) {
+        if (k.startsWith(prefix)) pending.push(p);
+      }
+      const next = Promise.all(pending)
+        .then(() => run())
+        .catch(() => {});
+      hostBarrier.set(hostId, next);
+      void next.finally(() => {
+        if (hostBarrier.get(hostId) === next) hostBarrier.delete(hostId);
+      });
+      return next;
+    },
+
+    enqueueClear<T>(run: () => Promise<T>): Promise<T> {
+      globalEpoch++;
+      hostEpoch.clear();
+      sessionEpoch.clear();
+      const pending: Promise<void>[] = [globalBarrier, ...hostBarrier.values(), ...sessionChain.values()];
+      const result = Promise.all(pending).then(() => run());
+      const settled = result.then(
+        () => {},
+        () => {},
+      );
+      globalBarrier = settled;
+      return result;
+    },
   };
 }

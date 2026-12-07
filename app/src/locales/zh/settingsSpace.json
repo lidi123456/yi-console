@@ -105,7 +105,7 @@
   "hostsSummary": "{{total}} 台已配置 · {{online}} 台在线",
   "settingsTitle": "设置",
   "openSectionsMenu": "设置导航",
-  "searchKwAppearance": "外观 主题 浅色 深色 暗色 亮色 语言 中文 英文 字体 字号 缩放 对话 侧栏 终端 配色",
+  "searchKwAppearance": "外观 主题 浅色 深色 暗色 亮色 语言 中文 英文 字体 字号 缩放 对话 缓存 本地缓存 磁盘 离线 侧栏 终端 配色",
   "searchKwNotify": "通知 声音 预览 后台 电池 代理 proxy 网络 交接 handoff 模板 Bot 插件 连接器",
   "searchKwAbout": "关于 版本 更新 检查更新 自动更新",
   "searchKwConnect": "主机 连接 SSH 中继 relay 二维码 配对 跳板机 指纹 守护进程 自启 重启 删除 添加",

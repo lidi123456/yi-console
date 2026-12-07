@@ -1168,10 +1168,23 @@ export interface BackgroundPrefs {
   excludeFromRecents: boolean;
 }
 
+export interface SessionCachePrefs {
+  /** Max total disk usage in MiB (`0` disables local caching; default 100) */
+  maxMb: number;
+}
+
+export interface SessionCacheStats {
+  totalBytes: number;
+  sessionCount: number;
+  maxBytes: number;
+  maxMb: number;
+}
+
 export interface ClientSettings {
   proxy: { mode: string; url: string };
   notify: NotifyPrefs;
   background?: BackgroundPrefs;
+  sessionCache?: SessionCachePrefs;
 }
 
 export interface NavLocation {

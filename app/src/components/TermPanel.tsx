@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { addContextRefToChat } from '../contextRefs';
 import { getT, trErr } from '../i18n';
-import { errorToast, getSession, loadSession, skey, toast, useStore } from '../store';
+import { errorToast, loadSession, peekSession, skey, toast, useStore } from '../store';
 import { rpc } from '../transport';
 import type { SessionInfo } from '../types';
 import { lsGet, lsSet } from '../util';
@@ -274,7 +274,7 @@ export function TermPanel({ hostId, info, onClose }: { hostId: string; info: Ses
 
 /** The error yi-agentd recorded when the process exited (e.g. "Process exited with code 1") */
 function lastError(hostId: string, sid: string): string {
-  const ev = getSession(skey(hostId, sid)).events;
+  const ev = peekSession(skey(hostId, sid))?.events ?? [];
   for (let i = ev.length - 1; i >= 0; i--) {
     const e = ev[i];
     if (e.kind === 'error') return trErr(e.message, e.detail);

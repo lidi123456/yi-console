@@ -11,6 +11,7 @@ pub mod localbin;
 pub mod localipc;
 pub mod preview;
 pub mod rpc;
+pub mod session_cache;
 pub mod settings;
 pub mod ssh;
 pub mod sshconfig;

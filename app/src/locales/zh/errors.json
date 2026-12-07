@@ -968,6 +968,9 @@
     "uploadFileMissing": "找不到上传的文件（可能已被取消）",
     "writeMessageFailed": "写入会话消息失败"
   },
+  "sessionCache": {
+    "invalidLimit": "本地会话缓存上限必须在 0 到 {{maxMb}} MB 之间"
+  },
   "settings": {
     "unknownLang": "未知的语言：{{lang}}"
   },

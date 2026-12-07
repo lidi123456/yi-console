@@ -103,5 +103,15 @@
   "bgGuideOppo": "OPPO / 一加 / 真我：建议在「耗电管理」中开启「允许完全后台行为」与「允许自启动」。",
   "bgGuideVivo": "vivo / iQOO：建议在「耗电管理」里选择「允许后台高耗电」，并开启自启动。",
   "bgGuideSamsung": "三星：建议在「电池」里设为「不受限制」，并避免把 Yi Console 放入深度休眠应用列表。",
-  "bgGuideGeneric": "如需息屏后稳定收消息，请在系统应用设置中将电池设为「无限制」并允许自启动。"
+  "bgGuideGeneric": "如需息屏后稳定收消息，请在系统应用设置中将电池设为「无限制」并允许自启动。",
+  "remoteSessionCache": "远程会话本地缓存",
+  "remoteSessionCacheDesc": "将远程主机的聊天记录尾部压缩缓存到本地磁盘，再次打开或重启应用后先秒开缓存，再在后台静默增量同步。设为关闭会立即清空磁盘缓存。",
+  "sessionCacheOff": "关闭",
+  "clearSessionCache": "清空缓存",
+  "clearSessionCacheConfirmTitle": "清空本地会话缓存？",
+  "clearSessionCacheConfirmMsg_other": "将删除本地已缓存的 {{count}} 个远程会话（共 {{used}}）。主机上的原始聊天记录不受影响，下次打开时会重新从主机拉取。",
+  "sessionCacheCleared": "本地会话缓存已清空",
+  "sessionCacheDisabledStatus": "远程会话本地缓存已关闭",
+  "sessionCacheEmptyStatus": "当前暂无缓存（上限 {{limit}}）",
+  "sessionCacheUsageStatus_other": "已缓存 {{count}} 个会话，共 {{used}} / {{limit}}"
 }

@@ -13,7 +13,7 @@ import {
   sideChatTitle,
   sideChatTools,
 } from '../sideChat';
-import { errorToast, loadOlder, loadSession, registerVisibleChildSession, skey, useSessionData, useStore } from '../store';
+import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, skey, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { TOOL_LABEL, type QuestionAnswer, type SessionInfo, type ToolKind } from '../types';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
@@ -449,6 +449,7 @@ function RegularSideChatPane({
 
   useEffect(() => {
     if (connected && hasInfo) loadSession(hostId, sideSessionId).catch(errorToast);
+    else if (!connected && hasInfo && !data.loaded) hydrateSessionFromCache(hostId, sideSessionId).catch(() => {});
   }, [hostId, sideSessionId, connected, hasInfo, data.loaded, data.subscribed]);
 
   useEffect(() => (hasInfo && visible ? registerVisibleChildSession(hostId, sideSessionId) : undefined), [hostId, sideSessionId, hasInfo, visible]);

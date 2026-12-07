@@ -2745,6 +2745,9 @@ export default interface Resources {
       "uploadFileMissing": "Uploaded file not found (it may have been cancelled)",
       "writeMessageFailed": "Failed to write session message"
     },
+    "sessionCache": {
+      "invalidLimit": "Session cache limit must be between 0 and {{maxMb}} MB"
+    },
     "settings": {
       "unknownLang": "Unknown language: {{lang}}"
     },
@@ -4699,6 +4702,10 @@ export default interface Resources {
     "chatFontSizeDesc": "Text size of AI replies, your messages and the input box; code blocks follow it",
     "chooseTheDisplayLanguageFor": "Choose the display language for the interface",
     "claudeCodeReplyFinishedTest": "Claude Code reply finished: Test notification",
+    "clearSessionCache": "Clear cache",
+    "clearSessionCacheConfirmMsg_one": "This deletes {{count}} locally cached remote session ({{used}}). Original conversations on your hosts are unaffected and will be fetched again next time you open them.",
+    "clearSessionCacheConfirmMsg_other": "This deletes {{count}} locally cached remote sessions ({{used}}). Original conversations on your hosts are unaffected and will be fetched again next time you open them.",
+    "clearSessionCacheConfirmTitle": "Clear local session cache?",
     "colorScheme": "Color Scheme",
     "colorSchemeAndFontSize": "Color scheme and font size for terminal sessions (themes from Windows Terminal). You can also toggle them from the terminal status bar.",
     "current": "Current: ",
@@ -4746,8 +4753,16 @@ export default interface Resources {
     "openNotificationSettings": "System notification settings",
     "preferences": "Preferences",
     "proxySettingsSavedAppliesTo": "Proxy settings saved (applies to new connections)",
+    "remoteSessionCache": "Remote session local cache",
+    "remoteSessionCacheDesc": "Cache recent remote chat messages locally (gzip-compressed) so reopening or restarting renders immediately and catches up silently in the background. Turning it off clears disk cache immediately.",
     "save": "Save",
     "sendTestNotification": "Send Test Notification",
+    "sessionCacheCleared": "Local session cache cleared",
+    "sessionCacheDisabledStatus": "Remote session local cache is turned off",
+    "sessionCacheEmptyStatus": "No cached sessions yet (limit {{limit}})",
+    "sessionCacheOff": "Off",
+    "sessionCacheUsageStatus_one": "{{count}} session cached, {{used}} / {{limit}}",
+    "sessionCacheUsageStatus_other": "{{count}} sessions cached, {{used}} / {{limit}}",
     "showNotificationPreview": "Show message preview",
     "showNotificationPreviewDesc": "When off, system and lock-screen notifications only show the host name and a generic alert without reply text or command details",
     "showSystemNotificationsWhenAi": "Show system notifications when AI finishes replying or awaits approval",
@@ -5097,7 +5112,7 @@ export default interface Resources {
     "searchEmpty": "No matching settings",
     "searchKwAbout": "about version update check auto update",
     "searchKwAi": "ai capabilities memory write policy browser certificate hidpi domains denied actions mcp stdio http",
-    "searchKwAppearance": "appearance theme light dark language font size zoom chat sidebar terminal scheme",
+    "searchKwAppearance": "appearance theme light dark language font size zoom chat cache local disk offline sidebar terminal scheme",
     "searchKwConnect": "host connection ssh relay qr pair jump host key fingerprint daemon service restart delete add",
     "searchKwNotify": "notifications sound preview background battery proxy network handoff template bot plugins connectors",
     "searchKwSessions": "sessions title naming prompt process idle release limit tmux quota auto resume worktree root branch rename",
