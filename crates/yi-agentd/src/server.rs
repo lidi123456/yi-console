@@ -6,7 +6,7 @@ use anyhow::Result;
 use base64::Engine;
 use yi_proto::*;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -29,6 +29,27 @@ async fn wait_dead(rx: &mut watch::Receiver<bool>) {
 }
 
 static TOOLS: Mutex<Option<Vec<ToolInfo>>> = Mutex::new(None);
+
+fn rollback_failed_subscribe(
+    subs: &mut HashMap<String, u64>,
+    sid: &str,
+    gen: u64,
+    prev_gen: Option<u64>,
+    is_not_found: bool,
+) {
+    if subs.get(sid).copied() != Some(gen) {
+        return;
+    }
+    match prev_gen {
+        // Restore an already-established subscription on transient errors; only drop on NOT_FOUND or fresh failed subscribe.
+        Some(prev) if !is_not_found => {
+            subs.insert(sid.to_string(), prev);
+        }
+        _ => {
+            subs.remove(sid);
+        }
+    }
+}
 
 fn to_rpc_error(e: &anyhow::Error) -> RpcError {
     let app = e.chain().find_map(|cause| cause.downcast_ref::<AppError>());
@@ -114,9 +135,10 @@ where
     let resync_wake = Arc::new(Notify::new());
     let background = Arc::new(AtomicBool::new(false));
     let (dead_tx, mut dead_rx) = watch::channel(false);
-    let subs: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let subs: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut sub_seq: u64 = 0;
     // Live views of AI browsers on this connection; dropping one stops its frames
-    let views: Arc<Mutex<std::collections::HashMap<String, crate::browser::View>>> = Arc::default();
+    let views: Arc<Mutex<HashMap<String, crate::browser::View>>> = Arc::default();
     // Identifies this connection to the client MCP bridge (`client.hello`)
     static NEXT_CONN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let conn_id = NEXT_CONN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -209,7 +231,7 @@ where
                         }
                     }
                     if let Some(sid) = &ob.session_id {
-                        if !subs2.lock().unwrap().contains(sid) {
+                        if !subs2.lock().unwrap().contains_key(sid) {
                             continue;
                         }
                     }
@@ -349,8 +371,64 @@ where
             }
             continue;
         }
+        if req.method == methods::SESSION_UNSUBSCRIBE {
+            // Apply subscription lifecycle mutations inline in the read loop to guarantee strict FIFO ordering.
+            let r = s(&req.params, "sessionId").map(|sid| {
+                subs.lock().unwrap().remove(sid);
+                Value::Null
+            });
+            let resp = match r {
+                Ok(result) => Response { id: req.id, result: Some(result), error: None },
+                Err(e) => Response {
+                    id: req.id,
+                    result: None,
+                    error: Some(to_rpc_error(&e)),
+                },
+            };
+            if resp_tx.send(serde_json::to_string(&resp).unwrap()).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        if req.method == methods::SESSION_SUBSCRIBE {
+            // Register the subscription inline in the read loop BEFORE spawning the backlog fetch so
+            // back-to-back unsubscribe/subscribe RPCs always apply in strict wire FIFO order.
+            let sid_opt = s(&req.params, "sessionId").ok().map(str::to_string);
+            let sub_entry = sid_opt.as_ref().map(|sid| {
+                sub_seq = sub_seq.wrapping_add(1);
+                let prev = subs.lock().unwrap().insert(sid.clone(), sub_seq);
+                (sub_seq, prev)
+            });
+            let hub = hub.clone();
+            let subs = subs.clone();
+            let tx = resp_tx.clone();
+            tokio::spawn(async move {
+                let id = req.id;
+                let r = subscribe_backlog(&hub, &req.params).await;
+                if let Err(ref e) = r {
+                    if let (Some(sid), Some((gen, prev))) = (sid_opt, sub_entry) {
+                        let is_not_found = to_rpc_error(e).code == error_codes::NOT_FOUND;
+                        rollback_failed_subscribe(&mut subs.lock().unwrap(), &sid, gen, prev, is_not_found);
+                    }
+                }
+                let resp = match r {
+                    Ok(result) => Response { id, result: Some(result), error: None },
+                    Err(e) => Response {
+                        id,
+                        result: None,
+                        error: Some(to_rpc_error(&e)),
+                    },
+                };
+                let line = tokio::task::spawn_blocking(move || serde_json::to_string(&resp).unwrap())
+                    .await
+                    .unwrap_or_default();
+                if !line.is_empty() {
+                    let _ = tx.send(line).await;
+                }
+            });
+            continue;
+        }
         let hub = hub.clone();
-        let subs = subs.clone();
         let tx = resp_tx.clone();
         tokio::spawn(async move {
             let id = req.id;
@@ -512,7 +590,7 @@ where
                         .into()),
                 }
             } else {
-                dispatch(&hub, &subs, &req.method, req.params).await
+                dispatch_inner(&hub, None, &req.method, req.params).await
             };
             let resp = match r {
                 Ok(result) => Response {
@@ -742,9 +820,42 @@ fn parse_tool(name: &str) -> Result<ToolKind> {
     })
 }
 
+async fn subscribe_backlog(hub: &Arc<Hub>, p: &Value) -> Result<Value> {
+    let sid = s(p, "sessionId")?.to_string();
+    let since = p["sinceSeq"].as_i64().unwrap_or(0);
+    // On first open, only the latest tail events may be requested; older ones are paged in with session.history
+    let tail = p["tail"].as_u64().filter(|_| since == 0);
+    let hub2 = hub.clone();
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let info = hub2.subscription_info(&sid)?;
+        let mut r = match tail {
+            Some(n) => {
+                let (events, more) = hub2.backlog_tail(&sid, None, n as usize)?;
+                json!({ "info": info, "events": events, "hasMore": more })
+            }
+            None => json!({ "info": info, "events": hub2.backlog(&sid, since)? }),
+        };
+        if info.mode == SessionMode::Terminal {
+            let snap = hub2.term_snapshot(&sid)?;
+            r["terminal"] = json!(base64::engine::general_purpose::STANDARD.encode(snap));
+        }
+        Ok(r)
+    })
+    .await?
+}
+
 pub async fn dispatch(
     hub: &Arc<Hub>,
     subs: &Mutex<HashSet<String>>,
+    method: &str,
+    p: Value,
+) -> Result<Value> {
+    dispatch_inner(hub, Some(subs), method, p).await
+}
+
+async fn dispatch_inner(
+    hub: &Arc<Hub>,
+    subs: Option<&Mutex<HashSet<String>>>,
     method: &str,
     p: Value,
 ) -> Result<Value> {
@@ -1234,28 +1345,11 @@ pub async fn dispatch(
         }
         SESSION_SUBSCRIBE => {
             let sid = s(&p, "sessionId")?.to_string();
-            let since = p["sinceSeq"].as_i64().unwrap_or(0);
             // Register the subscription before fetching the backlog; events in between may be duplicated, and clients dedupe by seq
-            subs.lock().unwrap().insert(sid.clone());
-            // On first open, only the latest tail events may be requested; older ones are paged in with session.history
-            let tail = p["tail"].as_u64().filter(|_| since == 0);
-            let hub2 = hub.clone();
-            tokio::task::spawn_blocking(move || -> Result<Value> {
-                let info = hub2.subscription_info(&sid)?;
-                let mut r = match tail {
-                    Some(n) => {
-                        let (events, more) = hub2.backlog_tail(&sid, None, n as usize)?;
-                        json!({ "info": info, "events": events, "hasMore": more })
-                    }
-                    None => json!({ "info": info, "events": hub2.backlog(&sid, since)? }),
-                };
-                if info.mode == SessionMode::Terminal {
-                    let snap = hub2.term_snapshot(&sid)?;
-                    r["terminal"] = json!(base64::engine::general_purpose::STANDARD.encode(snap));
-                }
-                Ok(r)
-            })
-            .await??
+            if let Some(subs) = subs {
+                subs.lock().unwrap().insert(sid);
+            }
+            subscribe_backlog(hub, &p).await?
         }
         SESSION_STATUS_LINE => {
             let sid = s(&p, "sessionId")?;
@@ -1282,7 +1376,10 @@ pub async fn dispatch(
             .await??
         }
         SESSION_UNSUBSCRIBE => {
-            subs.lock().unwrap().remove(s(&p, "sessionId")?);
+            let sid = s(&p, "sessionId")?;
+            if let Some(subs) = subs {
+                subs.lock().unwrap().remove(sid);
+            }
             Value::Null
         }
         SESSION_SEND => {
@@ -3125,5 +3222,163 @@ mod tests {
 
         drop(reader);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn back_to_back_unsubscribe_and_subscribe_preserve_fifo_order() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let sess: yi_proto::SessionInfo = serde_json::from_value(json!({
+            "id": "s-fifo",
+            "tool": "claude",
+            "mode": "structured",
+            "cwd": "/tmp",
+            "title": "s-fifo",
+            "status": "idle",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "lastSeq": 0,
+            "pendingPermissions": 0,
+            "usage": {}
+        }))
+        .unwrap();
+        store.save_session(&sess).unwrap();
+        let hub = Hub::new(store, DaemonSettings::default());
+        let (client, server) = tokio::io::duplex(65536);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(serve_conn(hub.clone(), r, w, "local"));
+        let mut reader = BufReader::new(client);
+
+        let mut req_id = 1u64;
+        // Repeatedly pipeline unsubscribe + subscribe in a single write buffer so Tokio's LIFO scheduling
+        // would reliably reorder them if they were mutated inside spawned tasks.
+        for round in 0..20 {
+            let unsub_id = req_id;
+            let sub_id = req_id + 1;
+            req_id += 2;
+            let batch = format!(
+                "{}\n{}\n",
+                json!({ "id": unsub_id, "method": methods::SESSION_UNSUBSCRIBE, "params": { "sessionId": "s-fifo" } }),
+                json!({ "id": sub_id, "method": methods::SESSION_SUBSCRIBE, "params": { "sessionId": "s-fifo", "sinceSeq": 0 } }),
+            );
+            reader.get_mut().write_all(batch.as_bytes()).await.unwrap();
+            let mut got_ids = HashSet::new();
+            while got_ids.len() < 2 {
+                let mut line = String::new();
+                tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if let Some(id) = v["id"].as_u64() {
+                    assert!(v["error"].is_null(), "round {round} resp={v}");
+                    got_ids.insert(id);
+                }
+            }
+            assert!(got_ids.contains(&unsub_id) && got_ids.contains(&sub_id));
+
+            // Subscription MUST still be active after unsubscribe->subscribe.
+            let _ = hub.bus.send(Arc::new(crate::hub::Outbound {
+                session_id: Some("s-fifo".into()),
+                method: methods::EV_SESSION_EVENT,
+                params: json!({ "sessionId": "s-fifo", "event": { "seq": round + 1, "ts": 1, "kind": "system", "text": "ok" } }),
+            }));
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let ev: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(ev["method"], methods::EV_SESSION_EVENT, "round {round} lost subscription");
+            assert_eq!(ev["params"]["event"]["seq"], round + 1);
+        }
+
+        // Reverse order: subscribe followed immediately by unsubscribe in the same write buffer MUST drop the subscription.
+        let sub_id = req_id;
+        let unsub_id = req_id + 1;
+        let batch = format!(
+            "{}\n{}\n",
+            json!({ "id": sub_id, "method": methods::SESSION_SUBSCRIBE, "params": { "sessionId": "s-fifo", "sinceSeq": 0 } }),
+            json!({ "id": unsub_id, "method": methods::SESSION_UNSUBSCRIBE, "params": { "sessionId": "s-fifo" } }),
+        );
+        reader.get_mut().write_all(batch.as_bytes()).await.unwrap();
+        let mut got_ids = HashSet::new();
+        while got_ids.len() < 2 {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if let Some(id) = v["id"].as_u64() {
+                assert!(v["error"].is_null(), "resp={v}");
+                got_ids.insert(id);
+            }
+        }
+
+        // Emit a session event (must be filtered out) followed by a global session.updated sentinel (must arrive).
+        let _ = hub.bus.send(Arc::new(crate::hub::Outbound {
+            session_id: Some("s-fifo".into()),
+            method: methods::EV_SESSION_EVENT,
+            params: json!({ "sessionId": "s-fifo", "event": { "seq": 999, "ts": 1, "kind": "system", "text": "drop" } }),
+        }));
+        let _ = hub.bus.send(Arc::new(crate::hub::Outbound {
+            session_id: None,
+            method: methods::EV_SESSION_UPDATED,
+            params: json!({ "id": "s-fifo", "sentinel": true }),
+        }));
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["method"], methods::EV_SESSION_UPDATED, "expected unsubscribed session.event to be skipped, got {v}");
+        assert_eq!(v["params"]["sentinel"], true);
+
+        // Failed subscribe to a nonexistent session returns NOT_FOUND and cleans up `subs`.
+        let bad_id = req_id + 2;
+        let bad_req = json!({ "id": bad_id, "method": methods::SESSION_SUBSCRIBE, "params": { "sessionId": "missing-s", "sinceSeq": 0 } });
+        reader.get_mut().write_all(format!("{bad_req}\n").as_bytes()).await.unwrap();
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let bad_resp: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(bad_resp["id"], bad_id);
+        assert!(bad_resp["error"].is_object());
+
+        drop(reader);
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn failed_subscribe_rollback_preserves_existing_sub_on_transient_error() {
+        let mut subs = HashMap::new();
+
+        // 1. Fresh failed subscribe removes the tentative entry.
+        subs.insert("s1".to_string(), 1);
+        rollback_failed_subscribe(&mut subs, "s1", 1, None, false);
+        assert!(!subs.contains_key("s1"));
+
+        // 2. Re-subscribe on an already-subscribed session restores prev_gen on transient (non-NOT_FOUND) error.
+        subs.insert("s1".to_string(), 2);
+        rollback_failed_subscribe(&mut subs, "s1", 2, Some(1), false);
+        assert_eq!(subs.get("s1").copied(), Some(1));
+
+        // 3. Re-subscribe that fails with NOT_FOUND removes the dead session even if previously subscribed.
+        subs.insert("s1".to_string(), 3);
+        rollback_failed_subscribe(&mut subs, "s1", 3, Some(1), true);
+        assert!(!subs.contains_key("s1"));
+
+        // 4. Superseded subscribe generation is left untouched.
+        subs.insert("s1".to_string(), 5);
+        rollback_failed_subscribe(&mut subs, "s1", 4, Some(1), true);
+        assert_eq!(subs.get("s1").copied(), Some(5));
+
+        // 5. Concurrent unsubscribe in between is never resurrected.
+        subs.remove("s1");
+        rollback_failed_subscribe(&mut subs, "s1", 5, Some(1), false);
+        assert!(!subs.contains_key("s1"));
     }
 }

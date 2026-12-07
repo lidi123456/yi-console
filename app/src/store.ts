@@ -14,11 +14,18 @@ import {
   createSessionStream,
   createUnsubscribeQueue,
   isStaleHistoryResponse,
+  mergeCatchUpTimerSpec,
   mergeUserMessages,
+  nextStaleBackoff,
   pickEvictableSessions,
+  planGapCatchUp,
+  planStaleCatchUp,
   pushTermChunk,
   releaseInactiveStreamBuffers,
+  shouldApplySessionInfoSnapshot,
+  shouldCancelCatchUpTimer,
   type SessionStreamState,
+  type StaleBackoffEntry,
 } from './sessionStream';
 // Global state: hosts, session list and the current view live in one small store;
 // each session's event stream is stored separately (large, changes often) and subscribers are notified per session.
@@ -223,6 +230,12 @@ export type SessionData = SessionStreamState;
 const sessionData = new Map<string, SessionData>();
 const sessionSubs = new Map<string, Set<() => void>>();
 const inactiveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const inFlightUnsub = new Map<string, Promise<void>>();
+const catchUpTimers = new Map<
+  string,
+  { timer: ReturnType<typeof setTimeout>; fireAt: number; targetSeq: number; kind: 'stale' | 'gap' }
+>();
+const staleBackoff = new Map<string, StaleBackoffEntry>();
 const unsubQueue = createUnsubscribeQueue(5_000);
 
 /** Max recently visited inactive sessions kept warm in `sessionData` before LRU eviction. */
@@ -253,6 +266,111 @@ function cancelInactiveCleanup(key: string) {
   }
 }
 
+function cancelCatchUpTimer(key: string) {
+  const entry = catchUpTimers.get(key);
+  if (entry !== undefined) {
+    clearTimeout(entry.timer);
+    catchUpTimers.delete(key);
+  }
+}
+
+function scheduleCatchUpTimer(
+  hostId: string,
+  sid: string,
+  delayMs: number,
+  targetSeq: number,
+  kind: 'stale' | 'gap',
+) {
+  const key = skey(hostId, sid);
+  const now = Date.now();
+  const clampedDelay = Math.max(0, delayMs);
+  const existing = catchUpTimers.get(key);
+  const merged = mergeCatchUpTimerSpec(existing, {
+    fireAt: now + clampedDelay,
+    targetSeq,
+    kind,
+  });
+  if (!merged.reschedule && existing) {
+    existing.targetSeq = merged.next.targetSeq;
+    existing.kind = merged.next.kind;
+    return;
+  }
+  if (existing) {
+    clearTimeout(existing.timer);
+    catchUpTimers.delete(key);
+  }
+  const entry = {
+    fireAt: merged.next.fireAt,
+    targetSeq: merged.next.targetSeq,
+    kind: merged.next.kind,
+    timer: setTimeout(() => {
+      if (catchUpTimers.get(key) === entry) catchUpTimers.delete(key);
+      if (!isSessionActive(key) || hostStatus(hostId).status !== 'connected') return;
+      const d = sessionData.get(key);
+      if (!d || !d.loaded || d.loading || catching.has(key)) return;
+      const info = sessionInfo(hostId, sid);
+      const needsGap = d.maxSeq > d.contiguousSeq;
+      const needsInfo = !!info && info.lastSeq > d.contiguousSeq;
+      if (!needsGap && !needsInfo) return;
+      void catchUp(hostId, sid, needsInfo ? info!.lastSeq : undefined);
+    }, clampedDelay),
+  };
+  catchUpTimers.set(key, entry);
+}
+
+function reconcileActiveStreamWithInfo(hostId: string, info: SessionInfo) {
+  const key = skey(hostId, info.id);
+  if (info.lastSeq <= 0 || !isSessionActive(key)) return;
+  const d = sessionData.get(key);
+  if (!d || !d.loaded) return;
+  if (d.contiguousSeq >= info.lastSeq) {
+    staleBackoff.delete(key);
+    const pending = catchUpTimers.get(key);
+    if (pending && shouldCancelCatchUpTimer(pending, d.contiguousSeq, d.maxSeq)) {
+      cancelCatchUpTimer(key);
+    }
+    return;
+  }
+  if (hostStatus(hostId).status !== 'connected') return;
+  const plan = planStaleCatchUp({
+    active: true,
+    loaded: d.loaded,
+    loading: d.loading,
+    catching: catching.has(key),
+    contiguousSeq: d.contiguousSeq,
+    infoLastSeq: info.lastSeq,
+    infoStatus: info.status,
+    now: Date.now(),
+    lastCatchAt: lastCatch.get(key) ?? 0,
+    backoff: staleBackoff.get(key),
+  });
+  if (plan.action === 'cancel') {
+    const pending = catchUpTimers.get(key);
+    if (pending && shouldCancelCatchUpTimer(pending, d.contiguousSeq, d.maxSeq)) {
+      cancelCatchUpTimer(key);
+    }
+  } else if (plan.action === 'schedule') {
+    scheduleCatchUpTimer(hostId, info.id, plan.delayMs, plan.targetSeq, 'stale');
+  }
+}
+
+function clearResolvedCatchUpState(key: string, d: SessionData) {
+  const pending = catchUpTimers.get(key);
+  if (pending && shouldCancelCatchUpTimer(pending, d.contiguousSeq, d.maxSeq)) {
+    cancelCatchUpTimer(key);
+  }
+  const bo = staleBackoff.get(key);
+  if (bo && d.contiguousSeq > bo.contiguousSeq) {
+    staleBackoff.delete(key);
+  }
+}
+
+function upsertSnapshotInfo(hostId: string, info: SessionInfo) {
+  const cur = sessionInfo(hostId, info.id);
+  if (!shouldApplySessionInfoSnapshot(cur?.lastSeq, info.lastSeq)) return;
+  upsertSession(hostId, info);
+}
+
 function isSessionActive(key: string): boolean {
   if ((sessionSubs.get(key)?.size ?? 0) > 0) return true;
   if (visibleChildSessions.has(key)) return true;
@@ -266,10 +384,15 @@ function isSessionActive(key: string): boolean {
 
 function dispatchUnsubscribe(hostId: string, sid: string, op: number) {
   const key = skey(hostId, sid);
-  rpc(hostId, 'session.unsubscribe', { sessionId: sid }).then(
-    () => unsubQueue.completeUnsubscribe(hostId, sid, op, true, isSessionActive(key)),
-    () => unsubQueue.completeUnsubscribe(hostId, sid, op, false, isSessionActive(key)),
-  );
+  const p = rpc(hostId, 'session.unsubscribe', { sessionId: sid })
+    .then(
+      () => unsubQueue.completeUnsubscribe(hostId, sid, op, true, isSessionActive(key)),
+      () => unsubQueue.completeUnsubscribe(hostId, sid, op, false, isSessionActive(key)),
+    )
+    .finally(() => {
+      if (inFlightUnsub.get(key) === p) inFlightUnsub.delete(key);
+    });
+  inFlightUnsub.set(key, p);
 }
 
 function unsubscribeRemote(hostId: string, sid: string) {
@@ -292,6 +415,7 @@ function maybeUnsubscribeOrphan(hostId: string, sid: string) {
 }
 
 function releaseInactiveStream(key: string, sendUnsubscribe: boolean, forceRemoteUnsub = false) {
+  cancelCatchUpTimer(key);
   const d = sessionData.get(key);
   if (!d) return;
   const { wasSubscribed, changed } = releaseInactiveStreamBuffers(d, Math.max(historyTail(), INACTIVE_TRIM_EVENTS));
@@ -306,10 +430,12 @@ function pruneInactiveSessions() {
   const evictKeys = pickEvictableSessions(sessionData.keys(), isSessionActive, MAX_INACTIVE_SESSIONS);
   for (const key of evictKeys) {
     cancelInactiveCleanup(key);
+    cancelCatchUpTimer(key);
     releaseInactiveStream(key, true);
     sessionData.delete(key);
     lastCatch.delete(key);
     catching.delete(key);
+    staleBackoff.delete(key);
   }
 }
 
@@ -411,6 +537,7 @@ function addEvents(
     },
   });
   if (res.diffChanged) d.diffVersion++;
+  clearResolvedCatchUpState(key, d);
   if (res.changed) bump(key);
   return { gapDetected: res.gapDetected };
 }
@@ -419,7 +546,7 @@ function addSnapshotEvents(
   key: string,
   evs: HubEvent[],
   opts: { authoritative: boolean; sinceSeq: number; reset: boolean; clearHistoryBeforeApply?: boolean },
-): { gapDetected: boolean } {
+): { changed: boolean; gapDetected: boolean } {
   const d = getSession(key);
   const res = applySnapshotToStream(d, evs, {
     ...opts,
@@ -430,8 +557,9 @@ function addSnapshotEvents(
     },
   });
   if (res.diffChanged) d.diffVersion++;
+  clearResolvedCatchUpState(key, d);
   if (res.changed) bump(key);
-  return { gapDetected: res.gapDetected };
+  return { changed: res.changed, gapDetected: res.gapDetected };
 }
 
 function writeTerm(key: string, data: Uint8Array, reset: boolean) {
@@ -530,14 +658,25 @@ export async function loadSession(hostId: string, sid: string, force = false) {
   touchSession(key, d);
   if (d.loading && !force) return;
   if (d.loaded && !force) {
-    if (!d.subscribed || d.maxSeq > d.contiguousSeq) await catchUp(hostId, sid);
+    const info = sessionInfo(hostId, sid);
+    const bo = staleBackoff.get(key);
+    const behindInfo =
+      !!info &&
+      info.lastSeq > d.contiguousSeq &&
+      !(bo && info.lastSeq <= bo.targetSeq && d.contiguousSeq <= bo.contiguousSeq);
+    if (!d.subscribed || d.maxSeq > d.contiguousSeq || behindInfo) await catchUp(hostId, sid, info?.lastSeq);
     return;
   }
+  cancelCatchUpTimer(key);
   d.loading = true;
+  staleBackoff.delete(key);
   bump(key);
   const subOp = unsubQueue.beginSubscribe(hostId, sid);
-  const clearBefore = d.clearSeq;
   try {
+    const pendingUnsub = inFlightUnsub.get(key);
+    if (pendingUnsub) await pendingUnsub.catch(() => {});
+    if (sessionData.get(key) !== d) return;
+    const clearBefore = d.clearSeq;
     // Unloaded sessions (and forced reloads) always fetch a fresh tail window from sinceSeq=0 so gaps never persist.
     const since = 0;
     // The first open only fetches the latest historyTail() events (200 by default), so long sessions (lots of tool output) open quickly even over SSH/relay; older ones are fetched when paging back
@@ -559,7 +698,7 @@ export async function loadSession(hostId: string, sid: string, force = false) {
       clearHistoryBeforeApply,
     });
     if (r.terminal !== undefined) writeTerm(key, b64(r.terminal), true);
-    upsertSession(hostId, r.info);
+    if (r.info) upsertSnapshotInfo(hostId, r.info);
     d.loaded = true;
     d.subscribed = true;
     if (!d.hasMore) {
@@ -572,8 +711,13 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     d.loading = false;
     if (sessionData.get(key) === d) {
       bump(key);
-      if (d.loaded && d.maxSeq > d.contiguousSeq) {
-        void catchUp(hostId, sid);
+      if (d.loaded) {
+        const curInfo = sessionInfo(hostId, sid);
+        if (d.maxSeq > d.contiguousSeq) {
+          void catchUp(hostId, sid, curInfo?.lastSeq);
+        } else if (curInfo) {
+          reconcileActiveStreamWithInfo(hostId, curInfo);
+        }
       }
       if (!isSessionActive(key)) scheduleInactiveCleanup(key);
     }
@@ -588,19 +732,24 @@ const lastCatch = new Map<string, number>();
  * when the WebView is paused while the phone is in the background, events reach Rust but not the UI, or a failed catch-up on reconnect makes it drop the subscription, leaving the session stuck on old content.
  * On failure, mark it unloaded so it reloads next time it's opened (or on the session page currently being viewed)
  */
-function catchUp(hostId: string, sid: string): Promise<void> {
+function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise<void> {
   const key = skey(hostId, sid);
   const existing = catching.get(key);
   if (existing) return existing;
   const d = sessionData.get(key);
   if (!d || !d.loaded || d.loading) return Promise.resolve();
+  cancelCatchUpTimer(key);
   const subOp = unsubQueue.beginSubscribe(hostId, sid);
   lastCatch.set(key, Date.now());
-  const since = d.contiguousSeq;
-  const clearBefore = d.clearSeq;
   let p!: Promise<void>;
   p = (async () => {
     try {
+      const pendingUnsub = inFlightUnsub.get(key);
+      if (pendingUnsub) await pendingUnsub.catch(() => {});
+      if (sessionData.get(key) !== d) return;
+      const since = d.contiguousSeq;
+      const clearBefore = d.clearSeq;
+      const wasSubscribed = d.subscribed;
       const r = await rpc(hostId, 'session.subscribe', { sessionId: sid, sinceSeq: since, tail: historyTail() });
       if (sessionData.get(key) !== d) return;
       const sameClear = d.clearSeq === clearBefore;
@@ -608,26 +757,51 @@ function catchUp(hostId: string, sid: string): Promise<void> {
       if (clearHistoryBeforeApply) {
         d.hasMore = !!r.hasMore;
       }
-      addSnapshotEvents(key, r.events ?? [], {
+      const snap = addSnapshotEvents(key, r.events ?? [], {
         authoritative: sameClear,
         sinceSeq: since,
         reset: !!r.reset,
         clearHistoryBeforeApply,
       });
       if (r.terminal !== undefined) writeTerm(key, b64(r.terminal), true);
-      if (r.info) upsertSession(hostId, r.info);
+      if (r.info) upsertSnapshotInfo(hostId, r.info);
       d.subscribed = true;
+      if (!wasSubscribed && !snap.changed) bump(key);
+      // Only attribute backoff to the lastSeq targeted/returned by this RPC, never to a higher concurrent update.
+      const targetSeq = Math.max(expectedLastSeq ?? 0, r.info?.lastSeq ?? 0);
+      const nextBo = nextStaleBackoff(since, d.contiguousSeq, targetSeq);
+      if (nextBo) staleBackoff.set(key, nextBo);
+      else staleBackoff.delete(key);
     } catch {
       if (sessionData.get(key) === d) {
         d.loaded = false;
         d.subscribed = false;
+        staleBackoff.delete(key);
         bump(key);
       }
     } finally {
       unsubQueue.finishSubscribe(hostId, sid, subOp);
       if (catching.get(key) === p) catching.delete(key);
-      if (sessionData.get(key) === d && !isSessionActive(key)) {
-        scheduleInactiveCleanup(key);
+      if (sessionData.get(key) === d) {
+        if (!isSessionActive(key)) {
+          scheduleInactiveCleanup(key);
+        } else {
+          if (d.loaded && d.maxSeq > d.contiguousSeq && hostStatus(hostId).status === 'connected') {
+            const gapPlan = planGapCatchUp({
+              gapDetected: true,
+              active: true,
+              now: Date.now(),
+              lastCatchAt: lastCatch.get(key) ?? 0,
+            });
+            if (gapPlan.action === 'now') {
+              void catchUp(hostId, sid, sessionInfo(hostId, sid)?.lastSeq);
+            } else if (gapPlan.action === 'delay') {
+              scheduleCatchUpTimer(hostId, sid, gapPlan.delayMs, d.maxSeq, 'gap');
+            }
+          }
+          const curInfo = sessionInfo(hostId, sid);
+          if (curInfo) reconcileActiveStreamWithInfo(hostId, curInfo);
+        }
       }
     }
   })();
@@ -703,6 +877,7 @@ if (typeof document !== 'undefined') {
 function evictSession(hostId: string, sid: string) {
   const key = skey(hostId, sid);
   cancelInactiveCleanup(key);
+  cancelCatchUpTimer(key);
   unsubQueue.clearSession(hostId, sid);
   clearComposerState(key);
   deleteChatScrollState(key);
@@ -712,6 +887,8 @@ function evictSession(hostId: string, sid: string) {
   sessionSubs.delete(key);
   lastCatch.delete(key);
   catching.delete(key);
+  staleBackoff.delete(key);
+  inFlightUnsub.delete(key);
   pendingFiles.delete(key);
 }
 
@@ -723,6 +900,9 @@ function evictHost(hostId: string) {
   for (const key of [...inactiveTimers.keys()]) {
     if (key.startsWith(prefix)) cancelInactiveCleanup(key);
   }
+  for (const key of [...catchUpTimers.keys()]) {
+    if (key.startsWith(prefix)) cancelCatchUpTimer(key);
+  }
   for (const key of [...sessionSubs.keys()]) {
     if (key.startsWith(prefix)) sessionSubs.delete(key);
   }
@@ -731,6 +911,12 @@ function evictHost(hostId: string) {
   }
   for (const key of [...catching.keys()]) {
     if (key.startsWith(prefix)) catching.delete(key);
+  }
+  for (const key of [...staleBackoff.keys()]) {
+    if (key.startsWith(prefix)) staleBackoff.delete(key);
+  }
+  for (const key of [...inFlightUnsub.keys()]) {
+    if (key.startsWith(prefix)) inFlightUnsub.delete(key);
   }
   for (const key of [...pendingFiles.keys()]) {
     if (key.startsWith(prefix)) pendingFiles.delete(key);
@@ -847,6 +1033,9 @@ export async function refreshSessions(hostId: string) {
     }
     if (seenNow.length) markSeen(seenNow);
     setState((s) => ({ sessions: { ...s.sessions, [hostId]: list } }));
+    for (const x of list) {
+      if (isSessionActive(skey(hostId, x.id))) reconcileActiveStreamWithInfo(hostId, x);
+    }
   } catch {
     /* host not connected */
   }
@@ -1676,6 +1865,10 @@ export function startEventLoop() {
             void refreshNotesBootstrap();
           });
         } else {
+          const prefix = `${hostId}::`;
+          for (const key of [...catchUpTimers.keys()]) {
+            if (key.startsWith(prefix)) cancelCatchUpTimer(key);
+          }
           dropHostBots(hostId);
           dropRemoteDesktopHost(hostId);
           onNotesRemoteHostDisconnected(hostId);
@@ -1847,6 +2040,7 @@ function onNotification(hostId: string, method: string, p: any) {
       break;
     case 'session.updated':
       upsertSession(hostId, p);
+      reconcileActiveStreamWithInfo(hostId, p);
       break;
     case 'session.removed':
       evictSession(hostId, p.sessionId);
@@ -1863,15 +2057,23 @@ function onNotification(hostId: string, method: string, p: any) {
         break;
       }
       const { gapDetected } = addEvents(key, [p.event]);
-      if (gapDetected && isSessionActive(key) && Date.now() - (lastCatch.get(key) ?? 0) > 5000) {
+      const gapPlan = planGapCatchUp({
+        gapDetected,
+        active: isSessionActive(key),
+        now: Date.now(),
+        lastCatchAt: lastCatch.get(key) ?? 0,
+      });
+      if (gapPlan.action === 'now') {
         void catchUp(hostId, p.sessionId);
+      } else if (gapPlan.action === 'delay') {
+        scheduleCatchUpTimer(hostId, p.sessionId, gapPlan.delayMs, d.maxSeq, 'gap');
       }
       break;
     }
     case 'session.backlog': {
       const key = skey(hostId, p.sessionId);
-      if (p.info) upsertSession(hostId, p.info);
       if (!sessionData.has(key) || !isSessionActive(key)) {
+        if (p.info) upsertSnapshotInfo(hostId, p.info);
         cancelInactiveCleanup(key);
         if (sessionData.has(key)) {
           releaseInactiveStream(key, true, true);
@@ -1881,7 +2083,9 @@ function onNotification(hostId: string, method: string, p: any) {
         break;
       }
       unsubQueue.clearSession(hostId, p.sessionId);
+      cancelCatchUpTimer(key);
       const d = getSession(key);
+      const wasSubscribed = d.subscribed;
       if (p.reset) {
         d.events = [];
         d.seqs.clear();
@@ -1900,7 +2104,12 @@ function onNotification(hostId: string, method: string, p: any) {
       });
       if (p.terminal !== undefined) writeTerm(key, b64(p.terminal), true);
       d.subscribed = true;
-      if (p.reset) bump(key);
+      if (p.info) {
+        upsertSnapshotInfo(hostId, p.info);
+        const latestInfo = sessionInfo(hostId, p.sessionId) ?? p.info;
+        reconcileActiveStreamWithInfo(hostId, latestInfo);
+      }
+      if (p.reset || !wasSubscribed) bump(key);
       break;
     }
     case 'pty.output': {

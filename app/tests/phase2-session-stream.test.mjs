@@ -1,7 +1,10 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  CATCH_UP_COOLDOWN_MS,
   MAX_TERM_BACKLOG_BYTES,
+  STALE_CATCH_UP_RUNNING_MS,
+  STALE_CATCH_UP_SETTLED_MS,
   advanceContiguous,
   applyEventsToStream,
   applySnapshotToStream,
@@ -9,9 +12,15 @@ import {
   createUnsubscribeQueue,
   drainTermBacklog,
   isStaleHistoryResponse,
+  mergeCatchUpTimerSpec,
+  nextStaleBackoff,
   pickEvictableSessions,
+  planGapCatchUp,
+  planStaleCatchUp,
   pushTermChunk,
   releaseInactiveStreamBuffers,
+  shouldApplySessionInfoSnapshot,
+  shouldCancelCatchUpTimer,
   trimStreamToTail,
 } from '../src/sessionStream.ts';
 
@@ -370,5 +379,204 @@ describe('sessionStream', () => {
     assert.deepEqual(q.pendingForHost('h2'), ['s9']);
     q.clearHost('h2');
     assert.deepEqual(q.pendingForHost('h2'), []);
+  });
+
+  test('planStaleCatchUp keeps normal FIFO updates zero-cost, debounces active lag, and backs off on stuck lastSeq', () => {
+    // Inactive / unloaded / loading / already catching streams never schedule catch-up
+    assert.deepEqual(
+      planStaleCatchUp({
+        active: false,
+        loaded: true,
+        loading: false,
+        catching: false,
+        contiguousSeq: 10,
+        infoLastSeq: 20,
+        infoStatus: 'idle',
+        now: 10_000,
+        lastCatchAt: 0,
+      }),
+      { action: 'none' },
+    );
+    assert.deepEqual(
+      planStaleCatchUp({
+        active: true,
+        loaded: false,
+        loading: false,
+        catching: false,
+        contiguousSeq: 0,
+        infoLastSeq: 20,
+        infoStatus: 'idle',
+        now: 10_000,
+        lastCatchAt: 0,
+      }),
+      { action: 'none' },
+    );
+
+    // Normal FIFO path: contiguousSeq already >= infoLastSeq -> O(1) cancel without scheduling
+    assert.deepEqual(
+      planStaleCatchUp({
+        active: true,
+        loaded: true,
+        loading: false,
+        catching: false,
+        contiguousSeq: 335,
+        infoLastSeq: 335,
+        infoStatus: 'idle',
+        now: 10_000,
+        lastCatchAt: 0,
+      }),
+      { action: 'cancel' },
+    );
+
+    // Active lagging session: shorter debounce when settled (idle/exited/error), longer while running
+    assert.deepEqual(
+      planStaleCatchUp({
+        active: true,
+        loaded: true,
+        loading: false,
+        catching: false,
+        contiguousSeq: 271,
+        infoLastSeq: 335,
+        infoStatus: 'idle',
+        now: 10_000,
+        lastCatchAt: 0,
+      }),
+      { action: 'schedule', delayMs: STALE_CATCH_UP_SETTLED_MS, targetSeq: 335 },
+    );
+    assert.deepEqual(
+      planStaleCatchUp({
+        active: true,
+        loaded: true,
+        loading: false,
+        catching: false,
+        contiguousSeq: 271,
+        infoLastSeq: 300,
+        infoStatus: 'running',
+        now: 10_000,
+        lastCatchAt: 0,
+      }),
+      { action: 'schedule', delayMs: STALE_CATCH_UP_RUNNING_MS, targetSeq: 300 },
+    );
+
+    // Respects cooldown remainder when a recent catch-up just ran
+    assert.deepEqual(
+      planStaleCatchUp({
+        active: true,
+        loaded: true,
+        loading: false,
+        catching: false,
+        contiguousSeq: 271,
+        infoLastSeq: 335,
+        infoStatus: 'idle',
+        now: 12_000,
+        lastCatchAt: 10_000,
+      }),
+      { action: 'schedule', delayMs: CATCH_UP_COOLDOWN_MS - 2_000, targetSeq: 335 },
+    );
+
+    // Anti-loop backoff: zero-progress catch-up blocks repeat retries for the same targetSeq
+    const bo = nextStaleBackoff(271, 271, 335);
+    assert.deepEqual(bo, { targetSeq: 335, contiguousSeq: 271 });
+    assert.deepEqual(
+      planStaleCatchUp({
+        active: true,
+        loaded: true,
+        loading: false,
+        catching: false,
+        contiguousSeq: 271,
+        infoLastSeq: 335,
+        infoStatus: 'idle',
+        now: 20_000,
+        lastCatchAt: 10_000,
+        backoff: bo,
+      }),
+      { action: 'none' },
+    );
+
+    // New higher infoLastSeq or forward progress breaks backoff cleanly
+    assert.deepEqual(
+      planStaleCatchUp({
+        active: true,
+        loaded: true,
+        loading: false,
+        catching: false,
+        contiguousSeq: 271,
+        infoLastSeq: 336,
+        infoStatus: 'idle',
+        now: 20_000,
+        lastCatchAt: 10_000,
+        backoff: bo,
+      }),
+      { action: 'schedule', delayMs: STALE_CATCH_UP_SETTLED_MS, targetSeq: 336 },
+    );
+    assert.equal(nextStaleBackoff(271, 300, 335), undefined);
+    assert.equal(nextStaleBackoff(271, 335, 335), undefined);
+  });
+
+  test('planGapCatchUp fires immediately after cooldown and schedules a trailing delay inside cooldown', () => {
+    assert.deepEqual(
+      planGapCatchUp({ gapDetected: false, active: true, now: 10_000, lastCatchAt: 0 }),
+      { action: 'none' },
+    );
+    assert.deepEqual(
+      planGapCatchUp({ gapDetected: true, active: false, now: 10_000, lastCatchAt: 0 }),
+      { action: 'none' },
+    );
+    assert.deepEqual(
+      planGapCatchUp({ gapDetected: true, active: true, now: 10_000, lastCatchAt: 0 }),
+      { action: 'now' },
+    );
+    assert.deepEqual(
+      planGapCatchUp({ gapDetected: true, active: true, now: 12_000, lastCatchAt: 10_000 }),
+      { action: 'delay', delayMs: CATCH_UP_COOLDOWN_MS - 2_000 },
+    );
+    assert.deepEqual(
+      planGapCatchUp({ gapDetected: true, active: true, now: 15_000, lastCatchAt: 10_000 }),
+      { action: 'now' },
+    );
+  });
+
+  test('mergeCatchUpTimerSpec and shouldCancelCatchUpTimer keep merged stale/gap targets intact across reschedules', () => {
+    // Keeping an earlier stale deadline while merging a later gap preserves higher targetSeq and upgrades kind to gap
+    const keepEarlier = mergeCatchUpTimerSpec(
+      { fireAt: 1_300, targetSeq: 335, kind: 'stale' },
+      { fireAt: 5_000, targetSeq: 275, kind: 'gap' },
+    );
+    assert.deepEqual(keepEarlier, {
+      reschedule: false,
+      next: { fireAt: 1_300, targetSeq: 335, kind: 'gap' },
+    });
+
+    // Rescheduling to an earlier deadline inherits both max targetSeq and gap kind from existing entry
+    const earlierStale = mergeCatchUpTimerSpec(
+      { fireAt: 5_000, targetSeq: 275, kind: 'gap' },
+      { fireAt: 1_300, targetSeq: 335, kind: 'stale' },
+    );
+    assert.deepEqual(earlierStale, {
+      reschedule: true,
+      next: { fireAt: 1_300, targetSeq: 335, kind: 'gap' },
+    });
+    const earlierGap = mergeCatchUpTimerSpec(
+      { fireAt: 5_000, targetSeq: 335, kind: 'stale' },
+      { fireAt: 1_300, targetSeq: 275, kind: 'gap' },
+    );
+    assert.deepEqual(earlierGap, {
+      reschedule: true,
+      next: { fireAt: 1_300, targetSeq: 335, kind: 'gap' },
+    });
+
+    // Closing the local gap at seq 275 must NOT cancel a merged timer targeting info.lastSeq=335
+    assert.equal(shouldCancelCatchUpTimer(earlierGap.next, 275, 275), false);
+    // Still open local gap beyond targetSeq must NOT cancel either
+    assert.equal(shouldCancelCatchUpTimer(earlierGap.next, 335, 337), false);
+    // Only cancels once both local gap is closed AND targetSeq is reached
+    assert.equal(shouldCancelCatchUpTimer(earlierGap.next, 335, 335), true);
+  });
+
+  test('shouldApplySessionInfoSnapshot rejects older snapshot lastSeq without blocking equal or newer info', () => {
+    assert.equal(shouldApplySessionInfoSnapshot(undefined, 10), true);
+    assert.equal(shouldApplySessionInfoSnapshot(271, 271), true);
+    assert.equal(shouldApplySessionInfoSnapshot(271, 335), true);
+    assert.equal(shouldApplySessionInfoSnapshot(335, 271), false);
   });
 });

@@ -1,6 +1,76 @@
 import type { HubEvent, UserMessageSummary } from './types';
 
 export const MAX_TERM_BACKLOG_BYTES = 2 * 1024 * 1024;
+export const CATCH_UP_COOLDOWN_MS = 5_000;
+export const STALE_CATCH_UP_SETTLED_MS = 300;
+export const STALE_CATCH_UP_RUNNING_MS = 1_000;
+
+export interface StaleBackoffEntry {
+  targetSeq: number;
+  contiguousSeq: number;
+}
+
+export type StaleCatchUpPlan =
+  | { action: 'none' }
+  | { action: 'cancel' }
+  | { action: 'schedule'; delayMs: number; targetSeq: number };
+
+export type GapCatchUpPlan =
+  | { action: 'none' }
+  | { action: 'now' }
+  | { action: 'delay'; delayMs: number };
+
+export interface CatchUpTimerSpec {
+  fireAt: number;
+  targetSeq: number;
+  kind: 'stale' | 'gap';
+}
+
+/**
+ * Merge an incoming catch-up timer request with any existing pending timer for the same session.
+ * Preserves the highest `targetSeq` and retains `'gap'` status across both keep-earlier and reschedule-earlier paths.
+ */
+export function mergeCatchUpTimerSpec(
+  existing: CatchUpTimerSpec | undefined,
+  incoming: CatchUpTimerSpec,
+): { reschedule: boolean; next: CatchUpTimerSpec } {
+  if (!existing) return { reschedule: true, next: { ...incoming } };
+  const targetSeq = Math.max(existing.targetSeq, incoming.targetSeq);
+  const kind: 'stale' | 'gap' = existing.kind === 'gap' || incoming.kind === 'gap' ? 'gap' : 'stale';
+  if (incoming.fireAt >= existing.fireAt) {
+    return {
+      reschedule: false,
+      next: { fireAt: existing.fireAt, targetSeq, kind },
+    };
+  }
+  return {
+    reschedule: true,
+    next: { fireAt: incoming.fireAt, targetSeq, kind },
+  };
+}
+
+/**
+ * A pending catch-up timer may only be cancelled once both any local sequence gap is closed
+ * (`maxSeq <= contiguousSeq`) and `contiguousSeq` has reached the timer's `targetSeq`.
+ */
+export function shouldCancelCatchUpTimer(
+  pending: Pick<CatchUpTimerSpec, 'targetSeq' | 'kind'>,
+  contiguousSeq: number,
+  maxSeq: number,
+): boolean {
+  return maxSeq <= contiguousSeq && contiguousSeq >= pending.targetSeq;
+}
+
+/**
+ * Prevent a delayed `session.subscribe` / `session.backlog` snapshot from rolling back a fresher
+ * `SessionInfo` already delivered via `session.updated` or `session.list`.
+ */
+export function shouldApplySessionInfoSnapshot(
+  currentLastSeq: number | undefined,
+  incomingLastSeq: number,
+): boolean {
+  return currentLastSeq == null || incomingLastSeq >= currentLastSeq;
+}
 
 export interface SessionStreamState {
   events: HubEvent[];
@@ -277,6 +347,90 @@ export function pickEvictableSessions(
   const keep = Math.max(0, Math.floor(maxInactive));
   if (inactive.length <= keep) return [];
   return inactive.slice(0, inactive.length - keep);
+}
+
+/**
+ * Decide whether an active, loaded session stream needs a debounced `catchUp` based on `SessionInfo.lastSeq`.
+ * Normal FIFO traffic already satisfies `contiguousSeq >= infoLastSeq` (O(1) `'cancel'`, no timers/RPCs),
+ * and per-target backoff prevents retry loops when a catch-up cannot advance `contiguousSeq`.
+ */
+export function planStaleCatchUp(params: {
+  active: boolean;
+  loaded: boolean;
+  loading: boolean;
+  catching: boolean;
+  contiguousSeq: number;
+  infoLastSeq: number;
+  infoStatus?: string;
+  now: number;
+  lastCatchAt: number;
+  backoff?: StaleBackoffEntry;
+  cooldownMs?: number;
+  settledDelayMs?: number;
+  runningDelayMs?: number;
+}): StaleCatchUpPlan {
+  if (!params.active || !params.loaded || params.loading || params.catching) {
+    return { action: 'none' };
+  }
+  if (params.infoLastSeq <= 0 || params.infoLastSeq <= params.contiguousSeq) {
+    return { action: 'cancel' };
+  }
+  if (
+    params.backoff &&
+    params.infoLastSeq <= params.backoff.targetSeq &&
+    params.contiguousSeq <= params.backoff.contiguousSeq
+  ) {
+    return { action: 'none' };
+  }
+  const settled =
+    params.infoStatus === 'idle' ||
+    params.infoStatus === 'exited' ||
+    params.infoStatus === 'error';
+  const baseDelay = settled
+    ? (params.settledDelayMs ?? STALE_CATCH_UP_SETTLED_MS)
+    : (params.runningDelayMs ?? STALE_CATCH_UP_RUNNING_MS);
+  const cooldownMs = params.cooldownMs ?? CATCH_UP_COOLDOWN_MS;
+  const cooldownRemaining =
+    params.lastCatchAt > 0 ? Math.max(0, cooldownMs - (params.now - params.lastCatchAt)) : 0;
+  return {
+    action: 'schedule',
+    delayMs: Math.max(baseDelay, cooldownRemaining),
+    targetSeq: params.infoLastSeq,
+  };
+}
+
+/**
+ * Update anti-loop backoff after a `catchUp` completes.
+ * Clears backoff once `contiguousSeq` reaches `targetSeq` or makes forward progress;
+ * records backoff only when a catch-up makes zero progress toward `targetSeq`.
+ */
+export function nextStaleBackoff(
+  prevContiguousSeq: number,
+  nextContiguousSeq: number,
+  targetSeq: number,
+): StaleBackoffEntry | undefined {
+  if (targetSeq <= 0 || nextContiguousSeq >= targetSeq) return undefined;
+  if (nextContiguousSeq > prevContiguousSeq) return undefined;
+  return { targetSeq, contiguousSeq: nextContiguousSeq };
+}
+
+/**
+ * Decide whether a live `gapDetected` event should catch up immediately or schedule a trailing retry
+ * once the cooldown window elapses.
+ */
+export function planGapCatchUp(params: {
+  gapDetected: boolean;
+  active: boolean;
+  now: number;
+  lastCatchAt: number;
+  cooldownMs?: number;
+}): GapCatchUpPlan {
+  if (!params.gapDetected || !params.active) return { action: 'none' };
+  const cooldownMs = params.cooldownMs ?? CATCH_UP_COOLDOWN_MS;
+  const elapsed = params.lastCatchAt > 0 ? params.now - params.lastCatchAt : cooldownMs;
+  const remaining = cooldownMs - elapsed;
+  if (remaining <= 0) return { action: 'now' };
+  return { action: 'delay', delayMs: remaining };
 }
 
 export function applyEventsToStream(

@@ -190,10 +190,7 @@ export async function bringSideChatToMain(
   let content = specificText?.trim() ?? '';
   if (!content) {
     const k = skey(hostId, sideInfo.id);
-    const cur = getSession(k);
-    if (!cur.loaded || !cur.subscribed || cur.maxSeq > cur.contiguousSeq) {
-      await loadSession(hostId, sideInfo.id).catch(() => {});
-    }
+    await loadSession(hostId, sideInfo.id).catch(() => {});
     const d = getSession(k);
     content = extractSideChatNotes(d.events, d.live);
   }

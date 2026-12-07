@@ -176,6 +176,9 @@ struct HostConn {
     rpc: Mutex<Option<BoundRpc>>,
     status: Mutex<Value>,
     subs: Mutex<HashMap<String, i64>>,
+    /// Per-session locks serializing `session.subscribe` and `session.unsubscribe` so wire order
+    /// and `subs` mutations for the same session cannot overtake each other.
+    sub_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     stop: AtomicBool,
     running: AtomicBool,
     kick: Notify,
@@ -213,6 +216,16 @@ impl HostConn {
         let ssh = self.ssh.lock().unwrap().take();
         let ctrl = self.stream_ctrl.lock().unwrap().take();
         Some((bound, ssh, ctrl))
+    }
+
+    fn sub_lock(&self, sid: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut g = self.sub_locks.lock().unwrap();
+        if g.len() > 256 {
+            g.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        g.entry(sid.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     fn ssh_session(&self) -> Option<Arc<SshSession>> {
@@ -1447,11 +1460,20 @@ impl ClientHub {
 
     async fn rpc(&self, id: &str, method: &str, params: Value) -> Result<Value> {
         let c = self.conn(id);
+        let sid = params["sessionId"].as_str().map(str::to_string);
+        let since_seq = params["sinceSeq"].as_i64().unwrap_or(0);
+        let _sub_guard = if matches!(method, "session.subscribe" | "session.unsubscribe") {
+            match sid.as_deref() {
+                Some(s) => Some(c.sub_lock(s).lock_owned().await),
+                None => None,
+            }
+        } else {
+            None
+        };
         let rpc = c
             .rpc()
             .filter(|r| !r.is_closed())
             .ok_or_else(|| AppError::disconnected("host.notConnected", "Host is not connected"))?;
-        let sid = params["sessionId"].as_str().map(str::to_string);
         let r = match method {
             "session.subscribe" => self.subscribe(&c, &rpc, params).await?,
             m if BULK_METHODS.contains(&m) => match self.bulk_rpc(&c).await {
@@ -1475,9 +1497,7 @@ impl ClientHub {
                 if r["reset"].as_bool() == Some(true) && cur > 0 {
                     *e = cur;
                 } else {
-                    if cur < *e {
-                        cur = *e;
-                    }
+                    cur = cur.max(since_seq).max(*e);
                     *e = cur;
                 }
             }
@@ -1526,14 +1546,18 @@ impl ClientHub {
         Some(rpc)
     }
 
-    /// session.subscribe. With a bulk channel, the subscription is made on the main channel with only the newest event
-    /// (registers it and fixes the cursor), and the backlog window up to that event is fetched over the bulk channel
-    /// with session.history. Later events arrive as notifications on the main channel, so nothing falls in between
+    /// session.subscribe. For initial window loads (`sinceSeq == 0`) with a bulk channel, the subscription is made on
+    /// the main channel with only the newest event (registers it and fixes the cursor), and the backlog window up to
+    /// that event is fetched over the bulk channel with session.history. Incremental catch-up (`sinceSeq > 0`) calls
+    /// the main channel directly without locking or opening the bulk channel.
     async fn subscribe(&self, c: &HostConn, rpc: &RpcConn, mut params: Value) -> Result<Value> {
+        let since = params["sinceSeq"].as_i64().unwrap_or(0);
+        if since > 0 {
+            return rpc.call("session.subscribe", params).await;
+        }
         let Some(bulk) = self.bulk_rpc(c).await else {
             return rpc.call("session.subscribe", params).await;
         };
-        let since = params["sinceSeq"].as_i64().unwrap_or(0);
         let tail = params["tail"].as_u64().unwrap_or(200);
         params["tail"] = json!(1);
         let mut r = rpc.call("session.subscribe", params.clone()).await?;
@@ -3339,7 +3363,7 @@ impl ClientHub {
     }
 
     /// After reconnecting, catch up events from the largest contiguous seq received for each session
-    async fn resubscribe(&self, id: &str, c: &HostConn, rpc: &RpcConn) {
+    async fn resubscribe(self: &Arc<Self>, id: &str, c: &Arc<HostConn>, rpc: &Arc<RpcConn>) {
         if !self.lifecycle.lock().unwrap().foreground {
             return;
         }
@@ -3365,8 +3389,54 @@ impl ClientHub {
         self.resubscribe_list(id, c, rpc, subs).await;
     }
 
-    async fn resubscribe_list(&self, id: &str, c: &HostConn, rpc: &RpcConn, subs: Vec<(String, i64)>) {
-        for (sid, since) in subs {
+    async fn resubscribe_list(
+        self: &Arc<Self>,
+        id: &str,
+        c: &Arc<HostConn>,
+        rpc: &Arc<RpcConn>,
+        subs: Vec<(String, i64)>,
+    ) {
+        let retry = self.resubscribe_once(id, c, rpc, subs).await;
+        if !retry.is_empty() && !rpc.is_closed() {
+            let me = self.clone();
+            let c = c.clone();
+            let rpc = rpc.clone();
+            let id = id.to_string();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                if rpc.is_closed()
+                    || !c.rpc().is_some_and(|cur| Arc::ptr_eq(&cur, &rpc))
+                    || !me.lifecycle.lock().unwrap().foreground
+                    || me.is_attempt_aborted(&c)
+                {
+                    return;
+                }
+                let _ = me.resubscribe_once(&id, &c, &rpc, retry).await;
+            });
+        }
+    }
+
+    async fn resubscribe_once(
+        &self,
+        id: &str,
+        c: &HostConn,
+        rpc: &Arc<RpcConn>,
+        subs: Vec<(String, i64)>,
+    ) -> Vec<(String, i64)> {
+        let mut retry: Vec<(String, i64)> = Vec::new();
+        for (sid, _) in subs {
+            let _sub_guard = c.sub_lock(&sid).lock_owned().await;
+            if rpc.is_closed()
+                || !c.rpc().is_some_and(|cur| Arc::ptr_eq(&cur, rpc))
+                || !self.lifecycle.lock().unwrap().foreground
+                || self.is_attempt_aborted(c)
+            {
+                return Vec::new();
+            }
+            let Some(since) = c.subs.lock().unwrap().get(&sid).copied() else {
+                // Unsubscribed or removed while waiting: do not resurrect the subscription on the daemon.
+                continue;
+            };
             match self
                 .subscribe(c, rpc, json!({"sessionId": sid, "sinceSeq": since}))
                 .await
@@ -3395,10 +3465,15 @@ impl ClientHub {
                         || e.to_string().contains("Session not found")
                     {
                         c.subs.lock().unwrap().remove(&sid);
+                    } else if !rpc.is_closed()
+                        && error_code(&e) != Some(error_codes::DISCONNECTED)
+                    {
+                        retry.push((sid, since));
                     }
                 }
             }
         }
+        retry
     }
 
     fn on_notify(self: &Arc<Self>, id: &str, c: &Arc<HostConn>, n: Notification) {
@@ -6506,5 +6581,234 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
             .unwrap();
         assert_eq!(saved["name"].as_str(), Some("Local"));
         assert_eq!(hub.host_names().get("local").map(String::as_str), Some("Local"));
+    }
+
+    #[tokio::test]
+    async fn per_session_sub_lock_serializes_unsubscribe_and_subscribe_without_blocking_other_sessions() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (_dir, hub, _events) = test_hub();
+        add_ssh_host(&hub, "h1", 22).await;
+
+        let (client_s, server_s) = tokio::io::duplex(16384);
+        let (cr, cw) = tokio::io::split(client_s);
+        let rpc = crate::rpc::RpcConn::start(cr, cw, std::sync::Arc::new(|_| {}));
+        let conn = hub.conn("h1");
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc {
+            conn_id: 1,
+            config_ver: 0,
+            rpc: rpc.clone(),
+        });
+        conn.subs.lock().unwrap().insert("s1".into(), 10);
+
+        let wire_log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let wire_log2 = wire_log.clone();
+        let unsub_entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let unsub_entered2 = unsub_entered.clone();
+        let release_unsub = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_unsub2 = release_unsub.clone();
+
+        let peer = tokio::spawn(async move {
+            let (sr, sw) = tokio::io::split(server_s);
+            let sw = std::sync::Arc::new(tokio::sync::Mutex::new(sw));
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = v["id"].clone();
+                let method = v["method"].as_str().unwrap_or("").to_string();
+                let sid = v["params"]["sessionId"].as_str().unwrap_or("").to_string();
+                wire_log2.lock().unwrap().push((method.clone(), sid.clone()));
+                let sw = sw.clone();
+                let ue = unsub_entered2.clone();
+                let ru = release_unsub2.clone();
+                tokio::spawn(async move {
+                    if method == "session.unsubscribe" && sid == "s1" {
+                        ue.notify_one();
+                        ru.notified().await;
+                    }
+                    let result = if method == "session.subscribe" {
+                        serde_json::json!({ "events": [], "hasMore": false })
+                    } else {
+                        serde_json::Value::Null
+                    };
+                    let resp = serde_json::json!({ "id": id, "result": result });
+                    let mut w = sw.lock().await;
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                    let _ = w.flush().await;
+                });
+            }
+        });
+
+        let hub_u = hub.clone();
+        let t_unsub = tokio::spawn(async move {
+            hub_u
+                .rpc("h1", "session.unsubscribe", serde_json::json!({ "sessionId": "s1" }))
+                .await
+        });
+        // Wait until `session.unsubscribe(s1)` is actually in flight on the wire.
+        tokio::time::timeout(std::time::Duration::from_secs(2), unsub_entered.notified())
+            .await
+            .unwrap();
+
+        // Start `session.subscribe(s1, sinceSeq=10)` concurrently — it must wait behind s1's unsubscribe.
+        let hub_s1 = hub.clone();
+        let t_sub1 = tokio::spawn(async move {
+            hub_s1
+                .rpc("h1", "session.subscribe", serde_json::json!({ "sessionId": "s1", "sinceSeq": 10 }))
+                .await
+        });
+
+        // Meanwhile `session.subscribe(s2)` on a DIFFERENT session must complete immediately without being blocked by s1.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            hub.rpc("h1", "session.subscribe", serde_json::json!({ "sessionId": "s2", "sinceSeq": 5 })),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        // While s1's unsubscribe is still held, s1's subscribe must NOT have been sent on the wire yet.
+        assert!(
+            !wire_log.lock().unwrap().iter().any(|(m, s)| m == "session.subscribe" && s == "s1"),
+            "s1 subscribe overtook in-flight s1 unsubscribe: {:?}",
+            *wire_log.lock().unwrap()
+        );
+
+        // Release s1's unsubscribe -> s1's subscribe then executes and preserves `sinceSeq = 10` even on empty events.
+        release_unsub.notify_one();
+        t_unsub.await.unwrap().unwrap();
+        t_sub1.await.unwrap().unwrap();
+
+        let s1_ops: Vec<String> = wire_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, s)| s == "s1")
+            .map(|(m, _)| m.clone())
+            .collect();
+        assert_eq!(s1_ops, vec!["session.unsubscribe", "session.subscribe"]);
+        assert_eq!(conn.subs.lock().unwrap().get("s1").copied(), Some(10));
+        assert_eq!(conn.subs.lock().unwrap().get("s2").copied(), Some(5));
+
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn resubscribe_list_retries_transient_error_once_and_emits_backlog() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (_dir, hub, events) = test_hub();
+        add_ssh_host(&hub, "h1", 22).await;
+
+        let (client_s, server_s) = tokio::io::duplex(16384);
+        let (cr, cw) = tokio::io::split(client_s);
+        let rpc = crate::rpc::RpcConn::start(cr, cw, std::sync::Arc::new(|_| {}));
+        let conn = hub.conn("h1");
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc {
+            conn_id: 1,
+            config_ver: 0,
+            rpc: rpc.clone(),
+        });
+        conn.subs.lock().unwrap().insert("s1".into(), 10);
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts2 = attempts.clone();
+        let peer = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = v["id"].clone();
+                let n = attempts2.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let resp = if n == 1 {
+                    serde_json::json!({
+                        "id": id,
+                        "error": { "code": yi_proto::error_codes::INTERNAL, "message": "temporary failure" }
+                    })
+                } else {
+                    serde_json::json!({
+                        "id": id,
+                        "result": {
+                            "events": [{ "seq": 11, "ts": 100, "kind": "turn_end" }],
+                            "hasMore": false
+                        }
+                    })
+                };
+                let _ = sw.write_all(format!("{resp}\n").as_bytes()).await;
+                let _ = sw.flush().await;
+            }
+        });
+
+        hub.resubscribe_list("h1", &conn, &rpc, vec![("s1".into(), 10)]).await;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let got = events.lock().unwrap().iter().any(|e| {
+                e["method"] == "session.backlog"
+                    && e["params"]["sessionId"] == "s1"
+                    && e["params"]["events"]
+                        .as_array()
+                        .is_some_and(|a| a.iter().any(|ev| ev["seq"] == 11))
+            });
+            if got {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for retried session.backlog: {:?}",
+                *events.lock().unwrap()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(conn.subs.lock().unwrap().get("s1").copied(), Some(11));
+
+        peer.abort();
+    }
+
+    #[tokio::test]
+    async fn resubscribe_list_delayed_retry_skips_when_backgrounded() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let (_dir, hub, _events) = test_hub();
+        add_ssh_host(&hub, "h1", 22).await;
+
+        let (client_s, server_s) = tokio::io::duplex(16384);
+        let (cr, cw) = tokio::io::split(client_s);
+        let rpc = crate::rpc::RpcConn::start(cr, cw, std::sync::Arc::new(|_| {}));
+        let conn = hub.conn("h1");
+        *conn.rpc.lock().unwrap() = Some(super::BoundRpc {
+            conn_id: 1,
+            config_ver: 0,
+            rpc: rpc.clone(),
+        });
+        conn.subs.lock().unwrap().insert("s1".into(), 10);
+
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts2 = attempts.clone();
+        let peer = tokio::spawn(async move {
+            let (sr, mut sw) = tokio::io::split(server_s);
+            let mut lines = tokio::io::BufReader::new(sr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = v["id"].clone();
+                attempts2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let resp = serde_json::json!({
+                    "id": id,
+                    "error": { "code": yi_proto::error_codes::INTERNAL, "message": "temporary failure" }
+                });
+                let _ = sw.write_all(format!("{resp}\n").as_bytes()).await;
+                let _ = sw.flush().await;
+            }
+        });
+
+        hub.resubscribe_list("h1", &conn, &rpc, vec![("s1".into(), 10)]).await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Move app into background while the 1.5s retry timer is sleeping; retry must be skipped.
+        hub.set_lifecycle_state(false, None);
+        tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        peer.abort();
     }
 }
