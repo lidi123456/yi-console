@@ -800,6 +800,7 @@ mod tests {
             mode: SessionMode::Structured,
             cwd: cwd.to_string_lossy().into_owned(),
             title: "Review".into(),
+            title_auto: false,
             status: SessionStatus::Running,
             external_id: None,
             created_at: 1,

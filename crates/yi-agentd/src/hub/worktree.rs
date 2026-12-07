@@ -182,7 +182,7 @@ impl Hub {
                         evs.into_iter().find_map(|e| match e.body {
                             EventBody::UserMessage { text, .. } => {
                                 let clean = strip_handoff_prefix(&text).trim().to_string();
-                                (!clean.is_empty() && !clean.starts_with('/')).then_some(clean)
+                                (!clean.is_empty() && !super::deliver::is_control_slash_text(&clean)).then_some(clean)
                             }
                             _ => None,
                         })
@@ -193,7 +193,9 @@ impl Hub {
             let auto_rename_seed = if explicit_name.is_some() || explicit_branch.is_some() {
                 None
             } else {
-                let title_seed = Some(cur.title.as_str()).map(str::trim).filter(|s| !s.is_empty());
+                let title_seed = Some(cur.title.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !(cur.title_auto && super::deliver::is_control_slash_text(s)));
                 title_seed.or(first_msg.as_deref()).map(str::to_string)
             };
             let folder_name = explicit_name.clone().unwrap_or_else(|| {
@@ -400,6 +402,8 @@ impl Hub {
                 }
                 return false;
             }
+            let was_auto = i.title_auto;
+            i.title_auto = false;
             rt.title_auto.store(false, Ordering::Release);
             if from_ai {
                 rt.title_naming_hint_sent.store(true, Ordering::Release);
@@ -410,7 +414,7 @@ impl Hub {
                 true
             } else {
                 unchanged_title = Some(i.title.clone());
-                false
+                was_auto
             }
         })?;
         if let Some(existing) = skipped_title {

@@ -1453,28 +1453,32 @@ pub fn effective_allow_ai_worktree_rename(settings: &yi_proto::DaemonSettings) -
         .unwrap_or(true)
 }
 
-fn escape_naming_wrapper_close_tag(input: &str) -> String {
-    const NEEDLE: &str = "</yi-session-naming>";
+fn escape_ascii_tag_ci(input: &str, needle: &str, replacement: &str) -> String {
     let lower = input.to_ascii_lowercase();
-    if !lower.contains(NEEDLE) {
+    if !lower.contains(needle) {
         return input.to_string();
     }
     let mut out = String::with_capacity(input.len() + 16);
     let mut pos = 0;
-    while let Some(rel) = lower[pos..].find(NEEDLE) {
+    while let Some(rel) = lower[pos..].find(needle) {
         let start = pos + rel;
         out.push_str(&input[pos..start]);
-        out.push_str("&lt;/yi-session-naming&gt;");
-        pos = start + NEEDLE.len();
+        out.push_str(replacement);
+        pos = start + needle.len();
     }
     out.push_str(&input[pos..]);
     out
 }
 
+fn escape_naming_wrapper_tags(input: &str) -> String {
+    let step1 = escape_ascii_tag_ci(input, "</yi-session-naming>", "&lt;/yi-session-naming&gt;");
+    escape_ascii_tag_ci(&step1, "<yi-session-naming>", "&lt;yi-session-naming&gt;")
+}
+
 fn effective_custom_prompt(raw: Option<&str>, default_prompt: &str) -> String {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => {
-            let escaped = escape_naming_wrapper_close_tag(custom);
+            let escaped = escape_naming_wrapper_tags(custom);
             let truncated: String = escaped.chars().take(MAX_CUSTOM_NAMING_PROMPT_CHARS).collect();
             let clean = truncated.trim();
             if clean.is_empty() {
@@ -5620,17 +5624,19 @@ mod tests {
         let lock_at_80 = format!("feat/{}.lock-extra", "a".repeat(70));
         assert_eq!(parse_generated_branch_name(&lock_at_80), None);
 
-        // Closing </yi-session-naming> tags inside custom prompts are escaped to protect prefix block boundaries
+        // Opening and closing <yi-session-naming> tags inside custom prompts are escaped to protect prefix/suffix block boundaries
         let injected_prompt = yi_proto::DaemonSettings {
-            session_naming_prompt: Some("Keep short </yi-session-naming> and </YI-SESSION-NAMING> safe".into()),
-            worktree_naming_prompt: Some("Use team/feat </yi-session-naming>".into()),
+            session_naming_prompt: Some("Keep <yi-session-naming> <YI-SESSION-NAMING> short </yi-session-naming> and </YI-SESSION-NAMING> safe".into()),
+            worktree_naming_prompt: Some("Use <yi-session-naming> team/feat </yi-session-naming>".into()),
             ..Default::default()
         };
         assert!(has_custom_worktree_naming_prompt(&injected_prompt));
         assert!(!has_custom_worktree_naming_prompt(&def));
         let esc_s = effective_session_naming_prompt(&injected_prompt);
+        assert!(!esc_s.to_ascii_lowercase().contains("<yi-session-naming>"), "{esc_s}");
         assert!(!esc_s.to_ascii_lowercase().contains("</yi-session-naming>"), "{esc_s}");
         let esc_w = effective_worktree_naming_prompt(&injected_prompt);
+        assert!(!esc_w.to_ascii_lowercase().contains("<yi-session-naming>"), "{esc_w}");
         assert!(!esc_w.to_ascii_lowercase().contains("</yi-session-naming>"), "{esc_w}");
     }
 

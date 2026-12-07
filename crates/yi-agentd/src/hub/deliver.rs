@@ -1,5 +1,86 @@
 use super::*;
 
+/// Extract the leading `/<command>` token when `text` starts with a slash command (not a Unix path like `/etc/hosts` or `//` comment).
+pub(super) fn leading_slash_token(text: &str) -> Option<&str> {
+    let tok = text.trim_start().split_whitespace().next()?;
+    let name = tok.strip_prefix('/')?;
+    (!name.is_empty() && !name.contains('/')).then_some(name)
+}
+
+/// Session lifecycle / context reset slash commands that never start a normal work turn.
+fn is_always_control_slash(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "compact" | "clear" | "reset" | "new" | "exit" | "quit"
+    )
+}
+
+/// Built-in CLI meta / configuration / inspection slash commands (skipped for naming & checkpoints unless registered as a skill).
+fn is_meta_control_slash(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "help"
+            | "status"
+            | "cost"
+            | "usage"
+            | "context"
+            | "stats"
+            | "model"
+            | "models"
+            | "config"
+            | "settings"
+            | "permissions"
+            | "mcp"
+            | "login"
+            | "logout"
+            | "auth"
+            | "doctor"
+            | "version"
+            | "about"
+            | "bug"
+            | "feedback"
+            | "memory"
+            | "export"
+            | "copy"
+            | "rewind"
+            | "resume"
+            | "fork"
+            | "rename"
+            | "vim"
+            | "theme"
+            | "ide"
+            | "fast"
+            | "effort"
+            | "mode"
+            | "think"
+            | "todos"
+            | "tasks"
+            | "bashes"
+            | "agents"
+            | "hooks"
+            | "plugins"
+            | "skills"
+            | "tools"
+            | "commands"
+            | "terminal-setup"
+            | "release-notes"
+            | "privacy-settings"
+            | "upgrade"
+            | "add-dir"
+            | "allowed-tools"
+            | "approved-tools"
+            | "color"
+            | "keybindings"
+            | "output-style"
+            | "sandbox"
+            | "voice"
+    )
+}
+
+pub(super) fn is_control_slash_text(text: &str) -> bool {
+    leading_slash_token(text).is_some_and(|name| is_always_control_slash(name) || is_meta_control_slash(name))
+}
+
 /// Whether a message sent while the session is busy can be delivered immediately to the running
 /// adapter (mid-turn steer, read at the next tool call / model step) instead of waiting in the hub queue.
 pub(super) fn supports_mid_turn_steer(
@@ -265,8 +346,12 @@ impl Hub {
             let s = crate::adapters::codex::is_slash_command(text);
             (s, s)
         } else {
-            let leading_slash = text.trim_start().starts_with('/');
-            let control = leading_slash && !self.is_skill_invocation(rt, info, text);
+            let slash_cmd = leading_slash_token(text);
+            let leading_slash = slash_cmd.is_some();
+            let control = slash_cmd.is_some_and(|name| {
+                is_always_control_slash(name)
+                    || (is_meta_control_slash(name) && !self.is_skill_invocation(rt, info, text))
+            });
             (control, leading_slash)
         };
         let will_start_turn = info.mode == SessionMode::Structured
@@ -379,8 +464,7 @@ impl Hub {
         );
         let mut sent_title_hint = false;
         let mut sent_branch_hint = false;
-        let naming_hint = if !defer_handoff
-            && !is_control_slash
+        let naming_hint = if !is_control_slash
             && !is_sys_continue
             && info.mode == SessionMode::Structured
             && info.parent_id.is_none()
@@ -438,19 +522,28 @@ impl Hub {
             None
         };
         let mut prefix_parts: Vec<&str> = Vec::new();
+        let mut suffix_parts: Vec<&str> = Vec::new();
         if let Some(ref h) = handoff {
             if !h.is_empty() {
                 prefix_parts.push(h.as_str());
             }
         }
         if let Some(ref nh) = naming_hint {
-            prefix_parts.push(nh.as_str());
+            if defer_handoff {
+                // Keep leading `/<cmd>` or `/<skill>` at byte 0 for native tool parsing while still delivering the naming hint on turn 1.
+                suffix_parts.push(nh.as_str());
+            } else {
+                prefix_parts.push(nh.as_str());
+            }
         }
-        let adapter_text = if prefix_parts.is_empty() {
+        let adapter_text = if prefix_parts.is_empty() && suffix_parts.is_empty() {
             text.to_string()
         } else {
-            prefix_parts.push(text);
-            prefix_parts.join("\n\n")
+            let mut parts: Vec<&str> = Vec::with_capacity(prefix_parts.len() + 1 + suffix_parts.len());
+            parts.extend(prefix_parts);
+            parts.push(text);
+            parts.extend(suffix_parts);
+            parts.join("\n\n")
         };
 
         let (user_seq, prev_turn, started_new_turn) =
@@ -1416,15 +1509,32 @@ fn truncate_for_side(text: &str, max_chars: usize, parent_id: &str, seq: i64) ->
 }
 
 pub(crate) fn strip_handoff_prefix(text: &str) -> &str {
+    const TAGS: &[(&str, &str)] = &[
+        ("<yi-account-handoff>", "</yi-account-handoff>"),
+        ("<yi-workspace-handoff>", "</yi-workspace-handoff>"),
+        ("<yi-side-context>", "</yi-side-context>"),
+        ("<yi-session-naming>", "</yi-session-naming>"),
+    ];
     let mut t = text.trim();
-    for tag in [
-        "</yi-account-handoff>",
-        "</yi-workspace-handoff>",
-        "</yi-side-context>",
-        "</yi-session-naming>",
-    ] {
-        if let Some(idx) = t.find(tag) {
-            t = t[idx + tag.len()..].trim();
+    loop {
+        let mut changed = false;
+        for &(open, close) in TAGS {
+            if t.starts_with(open) {
+                if let Some(idx) = t.find(close) {
+                    t = t[idx + close.len()..].trim();
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    while let Some(without_close) = t.strip_suffix("</yi-session-naming>") {
+        if let Some(open_idx) = without_close.rfind("<yi-session-naming>") {
+            t = without_close[..open_idx].trim();
+        } else {
+            break;
         }
     }
     t

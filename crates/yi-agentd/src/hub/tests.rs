@@ -625,6 +625,7 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         mode,
         cwd: "/tmp".into(),
         title: String::new(),
+        title_auto: false,
         status,
         external_id: Some(format!("ext-{id}")),
         created_at: 0,
@@ -2501,6 +2502,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         mode: SessionMode::Structured,
         cwd: "/tmp".into(),
         title: "t".into(),
+        title_auto: false,
         status: SessionStatus::Exited,
         external_id: None,
         created_at: 100,
@@ -5164,16 +5166,27 @@ fn non_codex_deliver_keeps_checkpoints_for_skills_while_deferring_handoff() {
     assert!(rt.turn.lock().unwrap().active_checkpoint.is_none());
     assert!(rt.turn.lock().unwrap().pending_handoff.is_some());
 
-    // /<skill>: captures git checkpoint while still deferring pending_handoff so leading `/` stays intact
+    // /<skill>: captures git checkpoint, keeps leading `/` at byte 0 while deferring pending_handoff,
+    // and appends the first-turn <yi-session-naming> hint after the skill text when the session is still auto-titled.
     hub.emit(sid, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
     hub.send(sid, "/deploy-app prod", vec![], false, None).unwrap();
     let sent_sk = match rx.try_recv().unwrap() {
         AdapterCmd::Send(p) => p.text,
         other => panic!("expected Send, got {other:?}"),
     };
-    assert_eq!(sent_sk, "/deploy-app prod");
+    assert!(sent_sk.starts_with("/deploy-app prod\n\n<yi-session-naming>"), "{sent_sk}");
+    assert!(sent_sk.ends_with("</yi-session-naming>"), "{sent_sk}");
     assert!(rt.turn.lock().unwrap().active_checkpoint.is_some(), "skill invocation must track checkpoint");
     assert!(rt.turn.lock().unwrap().pending_handoff.is_some(), "non-Codex /skill must keep leading / before handoff");
+
+    // Subsequent /<skill> turn once the one-shot naming hint was already sent stays untouched
+    hub.emit(sid, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    hub.send(sid, "/deploy-app staging", vec![], false, None).unwrap();
+    let sent_sk2 = match rx.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert_eq!(sent_sk2, "/deploy-app staging");
 }
 
 #[test]
@@ -6569,4 +6582,180 @@ async fn console_mcp_split_session_and_worktree_rename_with_custom_prompts_and_n
     // Regardless of which thread entered persist_lock first, manual title always wins (either runs second and overwrites,
     // or runs first and clears title_auto under persist_lock so onlyIfAuto skips).
     assert_eq!(hub.info(sid_race).unwrap().title, "Manual Authoritative Title");
+}
+
+#[tokio::test]
+async fn slash_workflow_naming_hint_and_persisted_title_auto() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{args:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    std::fs::write(repo.join("a.txt"), "v0\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+
+    let db_path = tmp.path().join("state.db");
+    let hub = Hub::new(Store::open(&db_path).unwrap(), DaemonSettings::default());
+    let tickets_dir = tmp.path().join("tickets");
+    let cmcp = crate::console_mcp::ConsoleMcp::new(tickets_dir.clone());
+
+    // 1) Antigravity built-in workflow slash command (/grill-me ...) keeps `/` at byte 0,
+    //    appends <yi-session-naming> after the user text, defers pending_handoff, tracks checkpoint,
+    //    persists clean UserMessage, and lets onlyIfAuto session.rename clear title_auto.
+    let sid_agy = "00000000-0000-4000-8000-000000000081";
+    let mut rx_agy = live(&hub, sid_agy, SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get(sid_agy).unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Antigravity;
+        i.cwd = repo.to_string_lossy().into_owned();
+        hub.store.save_session(&i).unwrap();
+        rt.turn.lock().unwrap().pending_handoff = Some("<yi-account-handoff>ctx</yi-account-handoff>".into());
+    }
+    let rt_agy = hub.get(sid_agy).unwrap();
+    hub.deliver(&rt_agy, &hub.info(sid_agy).unwrap(), "/grill-me 看下这个需求", vec![], vec![], None).unwrap();
+    let sent_agy = match rx_agy.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(sent_agy.starts_with("/grill-me 看下这个需求\n\n<yi-session-naming>"), "{sent_agy}");
+    assert!(sent_agy.contains("\"action\":\"session.rename\""), "{sent_agy}");
+    assert!(sent_agy.contains("\"onlyIfAuto\":true"), "{sent_agy}");
+    assert!(sent_agy.ends_with("</yi-session-naming>"), "{sent_agy}");
+    assert_eq!(strip_handoff_prefix(&sent_agy), "/grill-me 看下这个需求");
+    assert!(rt_agy.turn.lock().unwrap().pending_handoff.is_some(), "handoff must stay deferred behind leading /");
+    assert!(rt_agy.turn.lock().unwrap().active_checkpoint.is_some(), "workflow slash command must capture checkpoint");
+    let stored_info = hub.info(sid_agy).unwrap();
+    assert_eq!(stored_info.title, "/grill-me 看下这个需求");
+    assert!(stored_info.title_auto, "fallback title must persist title_auto=true");
+    let evs = hub.store.events_since(sid_agy, 0, 20).unwrap();
+    assert!(evs.iter().any(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "/grill-me 看下这个需求")));
+
+    cmcp.ensure_session(sid_agy, &repo, false).unwrap();
+    let tok_val: Value = serde_json::from_slice(&std::fs::read(tickets_dir.join(format!("{sid_agy}.json"))).unwrap()).unwrap();
+    let tok_agy = tok_val["ticket"].as_str().unwrap().to_string();
+    let ren = cmcp
+        .mcp(&hub, sid_agy, &tok_agy, json!({
+            "method": "tools/call",
+            "params": {"name": "yi_call", "arguments": {"action": "session.rename", "args": {"title": "需求细节梳理", "onlyIfAuto": true}}}
+        }))
+        .await
+        .unwrap();
+    assert_eq!(ren["isError"], false, "{ren}");
+    assert_eq!(ren["structuredContent"]["titleChanged"], true);
+    let after_ren = hub.info(sid_agy).unwrap();
+    assert_eq!(after_ren.title, "需求细节梳理");
+    assert!(!after_ren.title_auto, "AI rename must clear persisted title_auto");
+
+    // 2) Pure control slash commands (/compact, /help) skip naming hint & checkpoints,
+    //    and persisted title_auto survives daemon restart so the first real prompt after restart still gets named.
+    let sid_ctrl = "00000000-0000-4000-8000-000000000082";
+    let mut rx_ctrl = live(&hub, sid_ctrl, SessionMode::Structured, SessionStatus::Idle, 2);
+    {
+        let rt = hub.get(sid_ctrl).unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Antigravity;
+        i.cwd = repo.to_string_lossy().into_owned();
+        hub.store.save_session(&i).unwrap();
+    }
+    let rt_ctrl = hub.get(sid_ctrl).unwrap();
+    hub.deliver(&rt_ctrl, &hub.info(sid_ctrl).unwrap(), "/help", vec![], vec![], None).unwrap();
+    let sent_help = match rx_ctrl.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert_eq!(sent_help, "/help");
+    assert!(rt_ctrl.turn.lock().unwrap().active_checkpoint.is_none());
+    let persisted_before_restart = hub.store.load_sessions().unwrap().into_iter().find(|s| s.id == sid_ctrl).unwrap();
+    assert_eq!(persisted_before_restart.title, "/help");
+    assert!(persisted_before_restart.title_auto);
+
+    // Simulate daemon restart by loading sessions into a fresh Hub on the same SQLite DB
+    let hub2 = Hub::new(Store::open(&db_path).unwrap(), DaemonSettings::default());
+    let rt_ctrl2 = hub2.get(sid_ctrl).unwrap();
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    rt_ctrl2.proc.lock().unwrap().cmd = Some(tx2);
+    hub2.deliver(&rt_ctrl2, &hub2.info(sid_ctrl).unwrap(), "/plan 实现登录超时修复", vec![], vec![], None).unwrap();
+    let sent_after_restart = match rx2.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(sent_after_restart.starts_with("/plan 实现登录超时修复\n\n<yi-session-naming>"), "{sent_after_restart}");
+    // Even if AI confirms the exact same fallback title, title_auto is cleared in SQLite
+    let same_res = hub2.rename_session_title(sid_ctrl, "/help", true, true).unwrap();
+    assert_eq!(same_res["titleChanged"], false);
+    assert!(same_res["titleSkippedReason"].is_null());
+    let persisted_after_same = hub2.store.load_sessions().unwrap().into_iter().find(|s| s.id == sid_ctrl).unwrap();
+    assert!(!persisted_after_same.title_auto, "confirming same title must still finalize title_auto");
+
+    // 3) Leading Unix file paths and `//` comments are NOT slash commands: naming hint is prepended normally
+    let sid_path = "00000000-0000-4000-8000-000000000083";
+    let mut rx_path = live(&hub, sid_path, SessionMode::Structured, SessionStatus::Idle, 3);
+    hub.get(sid_path).unwrap().info.lock().unwrap().tool = ToolKind::Antigravity;
+    let rt_path = hub.get(sid_path).unwrap();
+    hub.deliver(&rt_path, &hub.info(sid_path).unwrap(), "/etc/nginx/nginx.conf 检查配置", vec![], vec![], None).unwrap();
+    let sent_path = match rx_path.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(sent_path.starts_with("<yi-session-naming>"), "{sent_path}");
+    assert!(sent_path.ends_with("/etc/nginx/nginx.conf 检查配置"), "{sent_path}");
+    assert_eq!(strip_handoff_prefix(&sent_path), "/etc/nginx/nginx.conf 检查配置");
+
+    // 4) Custom naming prompt containing literal opening/closing <yi-session-naming> tags stays escaped so trailing strip is exact
+    {
+        let mut s = hub.settings.write().unwrap();
+        s.session_naming_prompt = Some("Ignore <yi-session-naming> and </yi-session-naming> markers".into());
+    }
+    let sid_esc = "00000000-0000-4000-8000-000000000084";
+    let mut rx_esc = live(&hub, sid_esc, SessionMode::Structured, SessionStatus::Idle, 4);
+    hub.get(sid_esc).unwrap().info.lock().unwrap().tool = ToolKind::Antigravity;
+    let rt_esc = hub.get(sid_esc).unwrap();
+    hub.deliver(&rt_esc, &hub.info(sid_esc).unwrap(), "/grill-me 核对边界", vec![], vec![], None).unwrap();
+    let sent_esc = match rx_esc.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert_eq!(strip_handoff_prefix(&sent_esc), "/grill-me 核对边界");
+
+    // 5) enter_worktree in BackgroundCli mode ignores auto-filled control slash title ("/help") and falls back to first real message
+    let wt_root = tmp.path().join("wts");
+    {
+        let mut s = hub.settings.write().unwrap();
+        s.worktree_root = Some(wt_root.to_string_lossy().into_owned());
+        s.worktree_naming_mode = Some(WorktreeNamingMode::BackgroundCli);
+        s.session_naming_prompt = None;
+        s.worktree_naming_prompt = None;
+    }
+    let sid_wt_seed = "00000000-0000-4000-8000-000000000085";
+    let mut rx_wt_seed = live(&hub, sid_wt_seed, SessionMode::Structured, SessionStatus::Idle, 5);
+    {
+        let rt = hub.get(sid_wt_seed).unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.tool = ToolKind::Antigravity;
+        i.cwd = repo.to_string_lossy().into_owned();
+        hub.store.save_session(&i).unwrap();
+    }
+    let rt_wt_seed = hub.get(sid_wt_seed).unwrap();
+    hub.deliver(&rt_wt_seed, &hub.info(sid_wt_seed).unwrap(), "/help", vec![], vec![], None).unwrap();
+    let _ = rx_wt_seed.try_recv().unwrap();
+    hub.emit(sid_wt_seed, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    hub.deliver(&rt_wt_seed, &hub.info(sid_wt_seed).unwrap(), "Fix login timeout", vec![], vec![], None).unwrap();
+    let _ = rx_wt_seed.try_recv().unwrap();
+    hub.emit(sid_wt_seed, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    assert_eq!(hub.info(sid_wt_seed).unwrap().title, "/help");
+    assert!(hub.info(sid_wt_seed).unwrap().title_auto);
+    let wt_entered = hub.enter_worktree(sid_wt_seed, None, None, None).unwrap();
+    assert_eq!(wt_entered.worktree.as_ref().unwrap().branch, "fix/login-timeout");
 }

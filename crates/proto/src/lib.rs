@@ -370,6 +370,9 @@ pub struct SessionInfo {
     pub mode: SessionMode,
     pub cwd: String,
     pub title: String,
+    /// True while `title` is an auto-filled fallback from the first user message (not yet manually or AI finalized)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_auto: bool,
     pub status: SessionStatus,
     /// The tool's own session id (claude session_id / codex thread id / ACP sessionId), used to resume
     pub external_id: Option<String>,

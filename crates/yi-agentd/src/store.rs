@@ -1441,6 +1441,7 @@ mod tests {
             mode: SessionMode::Structured,
             cwd: "/tmp".into(),
             title: "t".into(),
+            title_auto: false,
             status: SessionStatus::Idle,
             external_id: None,
             created_at: 1,

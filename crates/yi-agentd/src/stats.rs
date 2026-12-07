@@ -1336,6 +1336,7 @@ mod tests {
             mode: SessionMode::Structured,
             cwd: cwd.into(),
             title: id.into(),
+            title_auto: false,
             status: SessionStatus::Idle,
             external_id: None,
             created_at: 1,

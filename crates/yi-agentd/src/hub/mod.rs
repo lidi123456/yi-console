@@ -1540,6 +1540,7 @@ impl Hub {
             mode,
             cwd: cwd.display().to_string(),
             title,
+            title_auto: false,
             status: if tool.has_process() { SessionStatus::Starting } else { SessionStatus::Idle },
             external_id: if tool.has_process() { p.resume_id.clone() } else { None },
             created_at: now,
@@ -3361,6 +3362,7 @@ impl Hub {
             mode,
             cwd: cwd_str,
             title: item.title.unwrap_or_default(),
+            title_auto: false,
             status: if launch { SessionStatus::Starting } else { SessionStatus::Exited },
             external_id: Some(ext_id),
             created_at: orig_ts,
@@ -3444,6 +3446,7 @@ impl Hub {
         let non_empty = !title.trim().is_empty();
         let Some(info) = self.persist_info(&rt, |i| {
             i.title = title.to_string();
+            i.title_auto = false;
             if non_empty {
                 rt.title_auto.store(false, Ordering::Release);
                 rt.title_naming_hint_sent.store(true, Ordering::Release);
@@ -4234,7 +4237,7 @@ fn url_host_label(url: &str) -> Option<String> {
 
 fn new_rt(info: SessionInfo) -> SessionRt {
     let max_checkpoint_turn = info.checkpoints.iter().map(|c| c.turn).max().unwrap_or(0);
-    let title_auto = info.title.trim().is_empty();
+    let title_auto = info.title_auto || info.title.trim().is_empty();
     SessionRt {
         info: Mutex::new(info),
         proc: Mutex::new(ProcessRt::new()),

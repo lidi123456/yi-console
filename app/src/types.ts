@@ -84,6 +84,8 @@ export interface SessionInfo {
   mode: SessionMode;
   cwd: string;
   title: string;
+  /** True while `title` is an auto-filled fallback from the first user message (not yet manually or AI finalized) */
+  titleAuto?: boolean;
   status: SessionStatus;
   externalId: string | null;
   createdAt: number;
