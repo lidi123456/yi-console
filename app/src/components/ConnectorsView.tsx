@@ -1593,15 +1593,21 @@ export function ConnectorsView() {
     [connectedTiles, detailGroupId],
   );
 
+  const showHostSwitcher =
+    orderedBotHosts.length > 1 || (orderedBotHosts.length > 0 && !orderedBotHosts.includes(src));
+
   return (
     <div className="page bot-page conn-hub-page">
       <div className="page-head conn-hub-head">
         <div>
-          <h2>{t('plugins')}</h2>
+          <h2>
+            {t('plugins')}
+            {!showHostSwitcher && src !== 'local' && <span className="pill">{hostNameOf(src)}</span>}
+          </h2>
           <p className="muted small conn-hub-sub">{t('connectorsHubSubtitle')}</p>
         </div>
         <div className="conn-head-actions">
-          {orderedBotHosts.length > 1 && (
+          {showHostSwitcher && (
             <button
               type="button"
               className="btn small"

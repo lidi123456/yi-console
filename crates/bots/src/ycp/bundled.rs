@@ -70,21 +70,54 @@ pub fn bundled_connectors_dir(data_dir: &Path) -> PathBuf {
     bundled_root(data_dir).join("connectors")
 }
 
-/// Ensure a directory path exists without traversing or creating through symlinks.
-fn ensure_safe_dir(base: &Path, rel: &Path) -> std::io::Result<PathBuf> {
-    match fs::symlink_metadata(base) {
+/// Ensure `data_dir` itself exists as a directory, allowing `data_dir` to be a symlink
+/// pointing to a real directory (e.g. `~/.yi-console` symlinked to another drive).
+fn ensure_data_dir(data_dir: &Path) -> std::io::Result<()> {
+    match fs::metadata(data_dir) {
         Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if !meta.is_dir() {
                 return Err(std::io::Error::new(
                     ErrorKind::PermissionDenied,
-                    format!("Refusing symlink or non-directory root: {}", base.display()),
+                    format!("Refusing non-directory data_dir: {}", data_dir.display()),
                 ));
             }
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(base)?;
+            match fs::create_dir_all(data_dir) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {}
+                Err(ce) => return Err(ce),
+            }
+            let meta = fs::metadata(data_dir)?;
+            if !meta.is_dir() {
+                return Err(std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    format!("Refusing non-directory data_dir: {}", data_dir.display()),
+                ));
+            }
         }
         Err(e) => return Err(e),
+    }
+    Ok(())
+}
+
+/// Ensure every relative directory segment under `base` exists as a non-symlink directory,
+/// safely handling concurrent `AlreadyExists` creation races across processes.
+fn ensure_safe_dir(base: &Path, rel: &Path, allow_base_symlink: bool) -> std::io::Result<PathBuf> {
+    if allow_base_symlink {
+        ensure_data_dir(base)?;
+    } else {
+        match fs::symlink_metadata(base) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!("Refusing symlink or non-directory root: {}", base.display()),
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
     }
 
     let mut cur = base.to_path_buf();
@@ -105,9 +138,19 @@ fn ensure_safe_dir(base: &Path, rel: &Path) -> std::io::Result<PathBuf> {
                     ));
                 }
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                fs::create_dir(&cur)?;
-            }
+            Err(e) if e.kind() == ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur)?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return Err(std::io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            format!("Refusing symlink or non-directory path: {}", cur.display()),
+                        ));
+                    }
+                }
+                Err(ce) => return Err(ce),
+            },
             Err(e) => return Err(e),
         }
     }
@@ -185,12 +228,12 @@ pub fn ensure_bundled_extensions(data_dir: &Path) -> Option<PathBuf> {
 }
 
 fn materialize_bundled(data_dir: &Path, root: &Path, stamp: &str) -> anyhow::Result<()> {
-    ensure_safe_dir(data_dir, Path::new(BUNDLED_DIR_NAME))?;
+    ensure_safe_dir(data_dir, Path::new(BUNDLED_DIR_NAME), true)?;
     for (rel, content) in BUNDLED_FILES {
         let rel_path = Path::new(rel);
         if let Some(parent) = rel_path.parent() {
             if !parent.as_os_str().is_empty() {
-                ensure_safe_dir(root, parent)?;
+                ensure_safe_dir(root, parent, false)?;
             }
         }
         let target = root.join(rel_path);
@@ -203,7 +246,7 @@ fn materialize_bundled(data_dir: &Path, root: &Path, stamp: &str) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ycp::discover_local_manifests;
+    use crate::ycp::discover_manifests_in_roots;
     use serde_json::json;
 
     #[test]
@@ -232,8 +275,10 @@ mod tests {
         ensure_bundled_extensions(tmp.path()).expect("bundled dir re-materialized");
         assert!(feishu_main.is_file());
 
-        // Verify manifest discovery finds all three first-party connectors from bundled-extensions.
-        let found = discover_local_manifests(tmp.path(), None);
+        // Verify manifest discovery finds all three first-party connectors from bundled-extensions
+        // using explicit roots so the test is independent of process CWD.
+        let user_ext_dir = tmp.path().join("extensions").join("connectors");
+        let found = discover_manifests_in_roots(vec![user_ext_dir.clone(), connectors_dir.clone()]);
         for id in ["feishu-bot", "feishu-personal", "example-echo"] {
             let m = found
                 .iter()
@@ -247,7 +292,7 @@ mod tests {
         }
 
         // Verify a user-installed connector under <data_dir>/extensions/connectors overrides the bundled one.
-        let user_override = tmp.path().join("extensions").join("connectors").join("feishu-bot");
+        let user_override = user_ext_dir.join("feishu-bot");
         fs::create_dir_all(&user_override).unwrap();
         fs::write(
             user_override.join("manifest.json"),
@@ -260,13 +305,35 @@ mod tests {
         )
         .unwrap();
 
-        let overridden = discover_local_manifests(tmp.path(), None);
+        let overridden = discover_manifests_in_roots(vec![user_ext_dir, connectors_dir]);
         let feishu = overridden
             .iter()
             .find(|m| m.id == "feishu-bot")
             .expect("feishu-bot manifest present");
         assert_eq!(feishu.name, "Custom User Feishu");
         assert_eq!(feishu.dir, user_override.display().to_string());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_bundled_extensions_allows_symlinked_data_dir() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_home = tmp.path().join("real-home");
+        fs::create_dir_all(&real_home).unwrap();
+        let linked_home = tmp.path().join("linked-home");
+        symlink(&real_home, &linked_home).unwrap();
+
+        let connectors_dir =
+            ensure_bundled_extensions(&linked_home).expect("symlinked data_dir pointing to real dir must succeed");
+        assert!(connectors_dir.join("feishu-bot").join("main.py").is_file());
+        assert!(real_home
+            .join(BUNDLED_DIR_NAME)
+            .join("sdks")
+            .join("python")
+            .join("yi_connector.py")
+            .is_file());
     }
 
     #[cfg(unix)]

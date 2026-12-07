@@ -1869,12 +1869,11 @@ export function BotsSections({ filter = '' }: { filter?: string }) {
               filter={filter}
             />
           ))}
-          {!q && allItems.length === 0 && loadedHosts.length > 0 && (
+          {!q && allItems.length === 0 && loadedHosts.length > 0 && failedHosts.length === 0 && (
             <div className="muted small pad-x">{t('noBotsYet')}</div>
           )}
           {!q &&
             failedHosts.length > 0 &&
-            loadedHosts.length === 0 &&
             failedHosts.map((hid) => (
               <div key={hid} className="muted small pad-x">
                 {orderedHosts.length > 1 ? `${hostNameOf(hid)}: ` : ''}

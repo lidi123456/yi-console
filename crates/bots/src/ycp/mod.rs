@@ -909,6 +909,10 @@ pub fn discover_local_manifests(data_dir: &Path, extra_dir: Option<&Path>) -> Ve
     if let Some(bundled_dir) = ensure_bundled_extensions(data_dir) {
         roots.push(bundled_dir);
     }
+    discover_manifests_in_roots(roots)
+}
+
+pub(crate) fn discover_manifests_in_roots(roots: Vec<PathBuf>) -> Vec<ConnectorManifest> {
     let mut seen = std::collections::HashSet::new();
     let mut out = vec![];
     for root in roots {
