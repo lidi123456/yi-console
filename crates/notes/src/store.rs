@@ -278,6 +278,10 @@ impl Store {
             "UPDATE pending_writes SET rel_path = ?3 WHERE vault_id = ?1 AND rel_path = ?2",
             params![vault_id, from_path, to_path],
         )?;
+        g.execute(
+            "UPDATE history SET rel_path = ?3 WHERE vault_id = ?1 AND rel_path = ?2",
+            params![vault_id, from_path, to_path],
+        )?;
         Ok(())
     }
 
@@ -290,6 +294,10 @@ impl Store {
         )?;
         g.execute(
             "DELETE FROM pending_writes WHERE vault_id = ?1 AND (rel_path = ?2 OR rel_path = ?3)",
+            params![vault_id, rel_path, clean],
+        )?;
+        g.execute(
+            "DELETE FROM history WHERE vault_id = ?1 AND (rel_path = ?2 OR rel_path = ?3)",
             params![vault_id, rel_path, clean],
         )?;
         Ok(())
@@ -362,6 +370,64 @@ impl Store {
             params![MAX_HISTORY as i64],
         );
         Ok(())
+    }
+
+    pub fn push_history_coalesced(&self, entry: &HistoryEntry, coalesce_window_ms: i64) -> Result<String> {
+        if coalesce_window_ms > 0 && entry.kind == "overwrite" && entry.actor == "user" {
+            let g = self.conn.lock().unwrap();
+            let recent: Option<(String, String, String, i64)> = g
+                .query_row(
+                    "SELECT undo_id, kind, actor, created_at FROM history
+                     WHERE vault_id = ?1 AND rel_path = ?2
+                     ORDER BY created_at DESC LIMIT 1",
+                    params![entry.vault_id, entry.rel_path],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((prev_id, prev_kind, prev_actor, prev_ts)) = recent {
+                if prev_kind == "overwrite"
+                    && prev_actor == "user"
+                    && entry.created_at.saturating_sub(prev_ts) <= coalesce_window_ms
+                {
+                    g.execute(
+                        "UPDATE history SET after_raw = ?2, created_at = ?3 WHERE undo_id = ?1",
+                        params![prev_id, entry.after_raw, entry.created_at],
+                    )?;
+                    return Ok(prev_id);
+                }
+            }
+        }
+        self.push_history(entry)?;
+        Ok(entry.undo_id.clone())
+    }
+
+    pub fn list_history_for_note(&self, vault_id: &str, rel_path: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
+        let g = self.conn.lock().unwrap();
+        let mut stmt = g.prepare(
+            "SELECT undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, actor, created_at
+             FROM history
+             WHERE vault_id = ?1 AND rel_path = ?2 AND before_raw IS NOT NULL
+             ORDER BY created_at DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![vault_id, rel_path, limit.clamp(1, 50) as i64], |r| {
+            Ok(HistoryEntry {
+                undo_id: r.get(0)?,
+                vault_id: r.get(1)?,
+                kind: r.get(2)?,
+                rel_path: r.get(3)?,
+                from_path: r.get(4)?,
+                before_raw: r.get(5)?,
+                after_raw: r.get(6)?,
+                actor: r.get(7)?,
+                created_at: r.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn get_history(&self, undo_id: &str) -> Result<Option<HistoryEntry>> {

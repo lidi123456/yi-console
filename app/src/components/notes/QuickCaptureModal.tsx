@@ -121,9 +121,11 @@ function QuickCaptureModal({ prefill }: { prefill: QuickCapturePrefill }) {
       }
 
       const trimmedBody = body.trim();
-      const baseBody = trimmedBody ? `# ${cleanTitle}\n\n${trimmedBody}\n` : `# ${cleanTitle}\n\n`;
+      const baseBody = trimmedBody ? `${trimmedBody}\n` : '';
       const fullBody = uploadedMarkdowns.length
-        ? `${baseBody.trimEnd()}\n\n${uploadedMarkdowns.join('\n\n')}\n`
+        ? baseBody
+          ? `${baseBody.trimEnd()}\n\n${uploadedMarkdowns.join('\n\n')}\n`
+          : `${uploadedMarkdowns.join('\n\n')}\n`
         : baseBody;
 
       const res = await notesCall<{ note: NoteDetail }>('notes.create', {

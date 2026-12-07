@@ -1,15 +1,16 @@
-// Markdown Note Editor supporting 3 modes: Live Preview (CodeMirror 6, body-only so raw YAML stays hidden),
-// Source (full raw file including YAML), and Read (clean prose preview).
+// Markdown Note Editor supporting 3 modes: Live WYSIWYG (Tiptap/ProseMirror rich block editor via RichNoteEditor,
+// body-only so raw YAML stays hidden), Source (CodeMirror 6 editing full raw file including YAML),
+// and Read (clean prose preview).
 // Includes selection bubble format+AI bar, `/` slash block insertion, inline AI Diff review hunks,
-// clipboard image paste, and jump-to-line navigation.
+// clipboard image paste, Undo/Redo imperative handle, and jump-to-line navigation.
 
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
+import { defaultKeymap, history, historyKeymap, indentWithTab, redo, redoDepth, undo, undoDepth } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { searchKeymap } from '@codemirror/search';
 import { Compartment, EditorState } from '@codemirror/state';
 import { EditorView, keymap } from '@codemirror/view';
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, forwardRef, lazy, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../../i18n';
 import { loadKatex } from '../../math';
 import { renderDiagram } from '../../mermaid';
@@ -27,8 +28,9 @@ import { isAppDark } from '../../theme';
 import { renderDiagramMarkdown } from '../../util';
 import { Icon } from '../Icon';
 import type { WhiteboardSaveResult } from './ExcalidrawModal';
+import { RichNoteEditor, type RichNoteEditorHandle } from './RichNoteEditor';
 import { createLivePreviewExtension, refreshAssetsEffect, wrapSelection } from './livePreview';
-import { computeNoteDiff, splitLiveDoc } from './noteDiff';
+import { computeNoteDiff, splitFrontmatter } from './noteDiff';
 
 const ExcalidrawModal = lazy(() => {
   if (typeof window !== 'undefined') {
@@ -52,6 +54,12 @@ export interface NoteSelectionContext {
   toLine: number;
 }
 
+export interface NoteEditorHandle {
+  focusStart: () => void;
+  undo: () => void;
+  redo: () => void;
+}
+
 export interface NoteEditorProps {
   src?: string;
   detail: NoteDetail;
@@ -69,6 +77,7 @@ export interface NoteEditorProps {
   onAskAi?: () => void;
   onAcceptHunk?: (hunkId: string) => void;
   onRejectHunk?: (hunkId: string) => void;
+  onHistoryChange?: (state: { canUndo: boolean; canRedo: boolean }) => void;
   whiteboardTrigger?: number;
 }
 
@@ -164,79 +173,79 @@ function replaceWikilinksOutsideCode(md: string): string {
     .join('\n');
 }
 
-export function NoteEditor({
-  src,
-  detail,
-  mode,
-  allNotes,
-  allTags,
-  jumpLine,
-  pendingWrite,
-  pendingProposedRaw,
-  onChangeRaw,
-  onOpenWikilink,
-  onToggleReadCheck,
-  onExtractSelection,
-  onAskAiSelection,
-  onAskAi,
-  onAcceptHunk,
-  onRejectHunk,
-  whiteboardTrigger,
-}: NoteEditorProps) {
+export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function NoteEditor(
+  {
+    src,
+    detail,
+    mode,
+    allNotes,
+    allTags,
+    jumpLine,
+    pendingWrite,
+    pendingProposedRaw,
+    onChangeRaw,
+    onOpenWikilink,
+    onToggleReadCheck,
+    onExtractSelection,
+    onAskAiSelection,
+    onAskAi,
+    onAcceptHunk,
+    onRejectHunk,
+    onHistoryChange,
+    whiteboardTrigger,
+  },
+  ref,
+) {
   useLang();
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const richRef = useRef<RichNoteEditorHandle>(null);
   const lpCompRef = useRef(new Compartment());
   const externalSyncRef = useRef(false);
   const lastEmittedRawRef = useRef<string | null>(null);
 
   const isLarge = detail.raw.length > LARGE_FILE_THRESHOLD;
   const effectiveMode: NoteEditorMode = mode === 'live' && isLarge ? 'source' : mode;
-  // In Live Preview mode, edit body-only so raw YAML frontmatter never duplicates PropertiesPanel;
+  // In WYSIWYG mode, strip only YAML frontmatter so PropertiesPanel owns metadata while body `# H1` stays transparent and editable;
   // Source mode edits the complete raw Markdown + YAML file.
   const bodyOnly = effectiveMode === 'live';
 
   const noteKey = `${src ?? ''}::${detail.meta.vaultId}::${detail.meta.path}`;
   const sessionKey = `${noteKey}::${effectiveMode}`;
-  // Lock both `promoteLeadingH1` and the hidden Live Preview prefix while echoing our own keystrokes so
-  // typing `---` dividers at line 1 or pressing Enter after `# H1` never mutates `prefixRef` mid-edit.
+  // Lock the hidden YAML frontmatter prefix while echoing self-emitted edits so typing `---` dividers
+  // on a frontmatter-less note never mutates `prefixRef` mid-edit.
   const lockedSplitRef = useRef<{
     key: string;
-    promote: boolean;
     prefix: string;
     prefixLines: number;
     body: string;
-  }>({ key: '', promote: false, prefix: '', prefixLines: 0, body: '' });
+  }>({ key: '', prefix: '', prefixLines: 0, body: '' });
   if (lockedSplitRef.current.key !== sessionKey) {
     lastEmittedRawRef.current = null;
-    const initial = splitLiveDoc(detail.raw, true);
-    const promote = effectiveMode === 'read' ? true : initial.hasLeadingH1;
-    const s = promote ? initial : splitLiveDoc(detail.raw, false);
+    const fm = splitFrontmatter(detail.raw);
     lockedSplitRef.current = {
       key: sessionKey,
-      promote,
-      prefix: s.prefix,
-      prefixLines: s.prefixLines,
-      body: s.body,
+      prefix: fm.prefix,
+      prefixLines: fm.prefixLines,
+      body: fm.body,
     };
   } else if (
     effectiveMode === 'live' &&
     lastEmittedRawRef.current !== null &&
     detail.raw === lastEmittedRawRef.current
   ) {
-    // Self-emitted edit echoed back through `detail.raw`: keep the locked prefix untouched.
     const lockedPrefix = lockedSplitRef.current.prefix;
     lockedSplitRef.current = {
       ...lockedSplitRef.current,
       body: detail.raw.startsWith(lockedPrefix) ? detail.raw.slice(lockedPrefix.length) : detail.raw,
     };
   } else {
-    const s = splitLiveDoc(detail.raw, effectiveMode === 'read' ? true : lockedSplitRef.current.promote);
+    const fm = splitFrontmatter(detail.raw);
     lockedSplitRef.current = {
       ...lockedSplitRef.current,
-      prefix: s.prefix,
-      prefixLines: s.prefixLines,
-      body: s.body,
+      prefix: fm.prefix,
+      prefixLines: fm.prefixLines,
+      body: fm.body,
     };
   }
   const split = lockedSplitRef.current;
@@ -276,6 +285,7 @@ export function NoteEditor({
     onChangeRaw,
     onOpenWikilink,
     onAskAi,
+    onHistoryChange,
   });
   dataRef.current = {
     src,
@@ -287,7 +297,38 @@ export function NoteEditor({
     onChangeRaw,
     onOpenWikilink,
     onAskAi,
+    onHistoryChange,
   };
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      focusStart() {
+        if (effectiveMode === 'live') {
+          richRef.current?.focusStart();
+        } else if (viewRef.current) {
+          viewRef.current.focus();
+        }
+      },
+      undo() {
+        if (effectiveMode === 'live') {
+          richRef.current?.undo();
+        } else if (viewRef.current) {
+          undo(viewRef.current);
+          viewRef.current.focus();
+        }
+      },
+      redo() {
+        if (effectiveMode === 'live') {
+          richRef.current?.redo();
+        } else if (viewRef.current) {
+          redo(viewRef.current);
+          viewRef.current.focus();
+        }
+      },
+    }),
+    [effectiveMode],
+  );
 
   const handlePasteImage = (file: File, view: EditorView) => {
     const originSrc = dataRef.current.src;
@@ -330,12 +371,15 @@ export function NoteEditor({
     reader.readAsDataURL(file);
   };
 
-  // Mount / destroy CodeMirror 6 when switching notes or switching between live/source/read
+  // Mount / destroy CodeMirror 6 ONLY for Source mode (Live mode uses RichNoteEditor WYSIWYG)
   useEffect(() => {
     lastEmittedRawRef.current = null;
-    if (effectiveMode === 'read' || !hostRef.current) {
+    if (effectiveMode !== 'source' || !hostRef.current) {
       viewRef.current?.destroy();
       viewRef.current = null;
+      if (effectiveMode === 'read') {
+        dataRef.current.onHistoryChange?.({ canUndo: false, canRedo: false });
+      }
       return;
     }
 
@@ -361,22 +405,26 @@ export function NoteEditor({
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         EditorView.lineWrapping,
         keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
-        lpCompRef.current.of(createLivePreviewExtension(cb, effectiveMode === 'live', effectiveMode === 'live')),
+        lpCompRef.current.of(createLivePreviewExtension(cb, false, false)),
         EditorView.updateListener.of((u) => {
           if (u.docChanged && !externalSyncRef.current) {
             const docText = u.state.doc.toString();
-            const fullRaw = dataRef.current.bodyOnly ? `${prefixRef.current}${docText}` : docText;
-            lastEmittedRawRef.current = fullRaw;
-            dataRef.current.onChangeRaw(fullRaw);
+            lastEmittedRawRef.current = docText;
+            dataRef.current.onChangeRaw(docText);
+          }
+          if (u.docChanged || u.selectionSet) {
+            dataRef.current.onHistoryChange?.({
+              canUndo: undoDepth(u.state) > 0,
+              canRedo: redoDepth(u.state) > 0,
+            });
           }
           if (u.selectionSet || u.docChanged || u.focusChanged) {
             const sel = u.state.selection.main;
             if (u.view.hasFocus && !sel.empty && sel.to - sel.from >= 2) {
               const slice = u.state.doc.sliceString(sel.from, sel.to).trim();
               if (slice) {
-                const offset = dataRef.current.bodyOnly ? prefixLinesRef.current : 0;
-                const fromLine = u.state.doc.lineAt(sel.from).number + offset;
-                const toLine = u.state.doc.lineAt(Math.max(sel.from, sel.to - 1)).number + offset;
+                const fromLine = u.state.doc.lineAt(sel.from).number;
+                const toLine = u.state.doc.lineAt(Math.max(sel.from, sel.to - 1)).number;
                 setSelectionCtx({ text: slice, fromLine, toLine });
                 setSelectionRange({ from: sel.from, to: sel.to });
                 return;
@@ -391,18 +439,19 @@ export function NoteEditor({
 
     const view = new EditorView({ state, parent: hostRef.current });
     viewRef.current = view;
+    dataRef.current.onHistoryChange?.({ canUndo: false, canRedo: false });
     return () => {
       view.destroy();
       viewRef.current = null;
     };
-    // Intentionally remount when switching note or switching between live (body-only) / source (raw) / read
+    // Intentionally remount when switching note or switching between live / source / read
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [noteKey, effectiveMode]);
 
-  // Sync external disk updates (PropertiesPanel, Obsidian, AI Direct Write, Undo, Diff Accept) into CM6
+  // Sync external disk updates (PropertiesPanel, Obsidian, AI Direct Write, Undo, Diff Accept) into CM6 Source mode
   useEffect(() => {
     const view = viewRef.current;
-    if (!view || effectiveMode === 'read') return;
+    if (!view || effectiveMode !== 'source') return;
     // Skip re-sync when `detail.raw` matches the exact text this editor just emitted
     if (lastEmittedRawRef.current !== null && detail.raw === lastEmittedRawRef.current) return;
     lastEmittedRawRef.current = null;
@@ -424,17 +473,26 @@ export function NoteEditor({
   // Jump to line (from Outline / Backlinks)
   useEffect(() => {
     if (!jumpLine || effectiveMode === 'read') return;
+    if (effectiveMode === 'live') {
+      const bodyOutline = detail.outline.filter((h) => h.line > split.prefixLines);
+      const idx = bodyOutline.findIndex((h) => h.line === jumpLine.line);
+      if (idx >= 0) {
+        richRef.current?.jumpToHeadingIndex(idx);
+      } else {
+        richRef.current?.focusStart();
+      }
+      return;
+    }
     const view = viewRef.current;
     if (!view) return;
-    const adjusted = bodyOnly ? Math.max(1, jumpLine.line - split.prefixLines) : jumpLine.line;
-    const clamped = Math.max(1, Math.min(adjusted, view.state.doc.lines));
+    const clamped = Math.max(1, Math.min(jumpLine.line, view.state.doc.lines));
     const line = view.state.doc.line(clamped);
     view.dispatch({
       selection: { anchor: line.from },
       effects: EditorView.scrollIntoView(line.from, { y: 'center' }),
     });
     view.focus();
-  }, [jumpLine, effectiveMode, bodyOnly, split.prefixLines]);
+  }, [jumpLine, effectiveMode, detail.outline, split.prefixLines]);
 
   // Inline AI diff hunks when a pending AI proposal exists for this note
   const diffSummary = useMemo(() => {
@@ -571,11 +629,15 @@ export function NoteEditor({
     setWhiteboardReq(null);
     const nextRev = getNoteAssetRev();
     setAssetRev(nextRev);
-    const view = viewRef.current;
     if (res.overwritten) {
-      view?.dispatch({ effects: refreshAssetsEffect.of(nextRev) });
+      viewRef.current?.dispatch({ effects: refreshAssetsEffect.of(nextRev) });
       return;
     }
+    if (effectiveMode === 'live' && richRef.current) {
+      richRef.current.insertWhiteboard(res.relPath, t('whiteboardAlt'), req?.insertRange);
+      return;
+    }
+    const view = viewRef.current;
     if (view) {
       const docLen = view.state.doc.length;
       const from = Math.min(req?.insertRange?.from ?? view.state.selection.main.from, docLen);
@@ -583,7 +645,6 @@ export function NoteEditor({
       const lineBefore = view.state.doc.lineAt(from);
       const needsLeadNl = from > lineBefore.from && lineBefore.text.slice(0, from - lineBefore.from).trim().length > 0;
       const insert = `${needsLeadNl ? '\n' : ''}${res.markdown}\n\n`;
-      // Advance caret to the blank line below the embedded image so Live Preview immediately displays the rendered Whiteboard card
       const nextAnchor = from + insert.length;
       view.dispatch({
         changes: { from, to, insert },
@@ -651,8 +712,8 @@ export function NoteEditor({
         </div>
       )}
 
-      {/* Selection Bubble Format + AI Rewrite Bar */}
-      {selectionCtx && selectionRange && effectiveMode !== 'read' && (
+      {/* Selection Bubble Format + AI Rewrite Bar (Source mode CM6; Live mode renders its own inside RichNoteEditor) */}
+      {selectionCtx && selectionRange && effectiveMode === 'source' && (
         <div className="note-selection-bar">
           {onAskAiSelection && (
             <button
@@ -757,10 +818,33 @@ export function NoteEditor({
           onClick={onReadClick}
           dangerouslySetInnerHTML={{ __html: readRendered.html }}
         />
+      ) : effectiveMode === 'live' ? (
+        <RichNoteEditor
+          key={sessionKey}
+          ref={richRef}
+          src={src}
+          vaultId={detail.meta.vaultId}
+          notePath={detail.meta.path}
+          body={split.body}
+          prefixLines={split.prefixLines}
+          allNotes={allNotes}
+          assetRev={assetRev}
+          onChangeBody={(nextBody) => {
+            const fullRaw = `${prefixRef.current}${nextBody}`;
+            lastEmittedRawRef.current = fullRaw;
+            dataRef.current.onChangeRaw(fullRaw);
+          }}
+          onOpenWikilink={(target) => dataRef.current.onOpenWikilink(target)}
+          onOpenWhiteboard={(req) => setWhiteboardReq(req)}
+          onAskAi={onAskAi}
+          onAskAiSelection={onAskAiSelection}
+          onExtractSelection={onExtractSelection}
+          onHistoryChange={(st) => dataRef.current.onHistoryChange?.(st)}
+        />
       ) : (
         <div
           ref={hostRef}
-          className={`note-cm-host ${effectiveMode === 'live' ? 'mode-live' : 'mode-source'}`}
+          className="note-cm-host mode-source"
         />
       )}
 
@@ -784,4 +868,4 @@ export function NoteEditor({
       )}
     </div>
   );
-}
+});

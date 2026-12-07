@@ -215,6 +215,15 @@ export interface SearchHit {
   snippet: string;
 }
 
+export interface NoteHistoryEntry {
+  undoId: string;
+  kind: string;
+  actor: string;
+  createdAt: number;
+  preview: string;
+  bytes: number;
+}
+
 export interface NotesListResult {
   vault: VaultConfig;
   notes: NoteMeta[];

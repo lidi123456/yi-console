@@ -23,10 +23,10 @@ import {
   useNotesState,
   type FolderNode,
   type NoteDetail,
+  type NoteHistoryEntry,
   type NoteMeta,
   type NotesListResult,
   type NoteStatus,
-  type NotesWritePolicy,
   type SearchHit,
 } from '../../notes';
 import { RPC_ERR, rpcErrorCode, rpcErrorDetail } from '../../rpcError';
@@ -44,7 +44,7 @@ import {
   rejectSingleDiffHunk,
   splitFrontmatter,
 } from './noteDiff';
-import { NoteEditor, type NoteEditorMode, type NoteSelectionContext } from './NoteEditor';
+import { NoteEditor, type NoteEditorHandle, type NoteEditorMode, type NoteSelectionContext } from './NoteEditor';
 import { NoteInspector } from './NoteInspector';
 import { NotesKanban } from './NotesKanban';
 import { PropertiesPanel, statusLabel } from './PropertiesPanel';
@@ -130,11 +130,26 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const [listPinnedWhileAi, setListPinnedWhileAi] = useState(false);
   const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(!!initPath);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyEntries, setHistoryEntries] = useState<NoteHistoryEntry[]>([]);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
   const [whiteboardTrigger, setWhiteboardTrigger] = useState(0);
   const [jumpLine, setJumpLine] = useState<{ line: number; seq: number } | null>(null);
   const [aiSelection, setAiSelection] = useState<NoteSelectionContext | null>(null);
   // Local override for partial hunk rejection before final apply
   const [pendingOverrides, setPendingOverrides] = useState<Record<string, string>>({});
+  const [historyState, setHistoryState] = useState<{ canUndo: boolean; canRedo: boolean }>({
+    canUndo: false,
+    canRedo: false,
+  });
+  const [titleDraft, setTitleDraft] = useState('');
+  const editorRef = useRef<NoteEditorHandle>(null);
+  const titleCommitRef = useRef(false);
+  const detailRef = useRef<NoteDetail | null>(null);
+  useEffect(() => {
+    detailRef.current = detail;
+  }, [detail]);
 
   const saveTimerRef = useRef<number | null>(null);
   const draftRawRef = useRef<{ src: string; vaultId: string; path: string; raw: string; etag: string } | null>(null);
@@ -146,6 +161,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     rpcErrorCode(e) === RPC_ERR.CONFLICT || rpcErrorDetail(e)?.key === 'notes.conflict';
 
   useBack(settingsOpen, () => setSettingsOpen(false));
+  useBack(historyOpen, () => setHistoryOpen(false));
   useBack(inspectorOpen, () => setInspectorOpen(false));
   useBack(mobileDetailOpen && !aiSideOpen, () => setMobileDetailOpen(false));
 
@@ -258,6 +274,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   useEffect(() => {
     void loadDetail(selectedPath);
   }, [selectedPath, loadDetail]);
+
+  // Keep inline title input synchronized with the active note's saved title
+  useEffect(() => {
+    setTitleDraft(detail?.meta.title ?? '');
+  }, [detail?.meta.vaultId, detail?.meta.path, detail?.meta.title]);
 
   // Reload active note on external vault change (Obsidian, AI MCP direct write, etc.)
   useEffect(() => {
@@ -413,14 +434,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
 
   const handleChangeRaw = useCallback(
     (nextRaw: string) => {
-      if (!detail) return;
-      const path = detail.meta.path;
-      const vid = detail.meta.vaultId;
+      const curDetail = detailRef.current;
+      if (!curDetail) return;
+      const path = curDetail.meta.path;
+      const vid = curDetail.meta.vaultId;
       const curDraft = draftRawRef.current;
       const etag =
         curDraft && curDraft.src === src && curDraft.vaultId === vid && curDraft.path === path
           ? curDraft.etag
-          : detail.meta.etag;
+          : curDetail.meta.etag;
       draftRawRef.current = { src, vaultId: vid, path, raw: nextRaw, etag };
       setDetail((prev) => (prev && prev.meta.path === path ? { ...prev, raw: nextRaw } : prev));
       setSaveState('saving');
@@ -431,7 +453,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         if (cur) void commitSave(cur.path, cur.raw, cur.etag, cur.vaultId, cur.src);
       }, 480);
     },
-    [detail, src, commitSave],
+    [src, commitSave],
   );
 
   const handlePatchProperties = async (patch: Record<string, unknown>) => {
@@ -491,6 +513,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         draftRawRef.current = null;
       }
       if (activeNoteKeyRef.current === reqKey) {
+        detailRef.current = res.note;
         setDetail(res.note);
         setSaveState('saved');
       }
@@ -688,13 +711,73 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       const folder = detail?.meta.folder ?? '';
       const res = await notesCall<{ note: NoteDetail }>(
         'notes.create',
-        { vaultId, folder, title, body: `# ${title}\n\n${selectedText}\n` },
+        { vaultId, folder, title, body: `${selectedText}\n` },
         src,
       );
       replaceWith(`[[${res.note.meta.title}]]`);
       toast(t('extractedNote', { title: res.note.meta.title }));
     } catch (e) {
       errorToast(e);
+    }
+  };
+
+  const commitInlineTitle = async () => {
+    const curDetail = detailRef.current;
+    if (!curDetail || titleCommitRef.current) return;
+    const clean = titleDraft.trim();
+    if (!clean || clean === curDetail.meta.title) {
+      setTitleDraft(curDetail.meta.title);
+      return;
+    }
+    titleCommitRef.current = true;
+    const curPath = curDetail.meta.path;
+    const curVault = curDetail.meta.vaultId;
+    const oldTitle = curDetail.meta.title;
+    try {
+      // If frontmatter explicitly defines a `title` property, patch it in place without renaming the file
+      if (typeof curDetail.properties.title === 'string') {
+        await handlePatchProperties({ title: clean });
+        return;
+      }
+      const safeStem = clean.replace(/[\\/:*?"<>|]+/g, '-').replace(/^\.+/, '').trim();
+      if (!safeStem) {
+        setTitleDraft(oldTitle);
+        return;
+      }
+      const toPath = curDetail.meta.folder ? `${curDetail.meta.folder}/${safeStem}.md` : `${safeStem}.md`;
+      if (toPath === curPath) {
+        setTitleDraft(oldTitle);
+        return;
+      }
+      const pendingDraft = draftRawRef.current;
+      if (pendingDraft && pendingDraft.src === src && pendingDraft.vaultId === curVault && pendingDraft.path === curPath) {
+        const flushed = await flushPendingSaveAsync();
+        if (!flushed) {
+          setTitleDraft(oldTitle);
+          return;
+        }
+      }
+      const res = await notesCall<{ note: NoteDetail; updatedLinks: number }>(
+        'notes.rename',
+        { vaultId: curVault, fromPath: curPath, toPath, updateLinks: true },
+        src,
+      );
+      clearDraftForNote(curPath, curVault, src);
+      const nextNote = res.note;
+      // Update ref synchronously so any follow-up onBlur before React commits sees the renamed title
+      detailRef.current = nextNote;
+      activeNoteKeyRef.current = `${src}::${nextNote.meta.vaultId}::${nextNote.meta.path}`;
+      setSelectedPath(nextNote.meta.path);
+      setDetail(nextNote);
+      setTitleDraft(nextNote.meta.title);
+      if (res.updatedLinks > 0) {
+        toast(t('renamedNote', { count: res.updatedLinks }));
+      }
+    } catch (e) {
+      setTitleDraft(oldTitle);
+      errorToast(e);
+    } finally {
+      titleCommitRef.current = false;
     }
   };
 
@@ -717,6 +800,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         src,
       );
       clearDraftForNote(curPath, curVault, src);
+      detailRef.current = res.note;
       activeNoteKeyRef.current = `${src}::${res.note.meta.vaultId}::${res.note.meta.path}`;
       toast(t('renamedNote', { count: res.updatedLinks }));
       setSelectedPath(res.note.meta.path);
@@ -898,6 +982,55 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       toast(t('undone'));
     } catch (e) {
       errorToast(e);
+    }
+  };
+
+  const openHistoryModal = async () => {
+    if (!detail) return;
+    const curPath = detail.meta.path;
+    const curVault = detail.meta.vaultId;
+    const pendingDraft = draftRawRef.current;
+    if (pendingDraft && pendingDraft.src === src && pendingDraft.vaultId === curVault && pendingDraft.path === curPath) {
+      await flushPendingSaveAsync();
+    }
+    setHistoryOpen(true);
+    setHistoryLoading(true);
+    try {
+      const res = await notesCall<{ entries: NoteHistoryEntry[] }>(
+        'notes.history.list',
+        { vaultId: curVault, path: curPath, limit: 30 },
+        src,
+      );
+      setHistoryEntries(res.entries ?? []);
+    } catch (e) {
+      setHistoryEntries([]);
+      errorToast(e);
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const handleRestoreSnapshot = async (undoId: string) => {
+    if (!detail || restoringId) return;
+    const curPath = detail.meta.path;
+    const curVault = detail.meta.vaultId;
+    setRestoringId(undoId);
+    try {
+      clearDraftForNote(curPath, curVault, src);
+      const res = await notesCall<{ note: NoteDetail; undoId: string }>(
+        'notes.history.restore',
+        { undoId },
+        src,
+      );
+      detailRef.current = res.note;
+      setDetail(res.note);
+      setSaveState('saved');
+      setHistoryOpen(false);
+      toast(t('historyRestored'));
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setRestoringId(null);
     }
   };
 
@@ -1313,6 +1446,32 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       {saveState === 'saving' ? t('saving') : saveState === 'saved' ? t('saved') : ''}
                     </span>
 
+                    {/* Direct Undo / Redo edit history buttons */}
+                    {editorMode !== 'read' && (
+                      <div className="ne-hist-group">
+                        <button
+                          type="button"
+                          className="icon-btn ne-hist-btn"
+                          disabled={!historyState.canUndo}
+                          title={t('undoEdit', { mod: MOD })}
+                          aria-label={t('undoEdit', { mod: MOD })}
+                          onClick={() => editorRef.current?.undo()}
+                        >
+                          <Icon name="undo" size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn ne-hist-btn"
+                          disabled={!historyState.canRedo}
+                          title={t('redoEdit', { mod: MOD })}
+                          aria-label={t('redoEdit', { mod: MOD })}
+                          onClick={() => editorRef.current?.redo()}
+                        >
+                          <Icon name="redo" size={14} />
+                        </button>
+                      </div>
+                    )}
+
                     {/* Calm outline AI Side-Chat button (Ctrl+J) */}
                     <button
                       type="button"
@@ -1381,6 +1540,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                             },
                           },
                           '-',
+                          { label: t('historyTitle'), icon: 'clock', run: () => void openHistoryModal() },
                           { label: t('renameNote'), icon: 'edit', run: () => void handleRename() },
                           {
                             label: detail.meta.pinned ? t('unpinNote') : t('pinNote'),
@@ -1456,9 +1616,29 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   {/* Unified Scrollable Document Canvas (Title + Borderless Properties + Live Editor + Bottom Backlinks) */}
                   <div className="ne-doc-scroll">
                     <div className="ne-doc-canvas">
-                      <h1 className="ne-title" onDoubleClick={() => void handleRename()} title={detail.meta.path}>
-                        {detail.meta.title}
-                      </h1>
+                      <input
+                        type="text"
+                        className="ne-title ne-title-input"
+                        value={titleDraft}
+                        placeholder={t('titlePlaceholder')}
+                        aria-label={t('titlePlaceholder')}
+                        title={detail.meta.path}
+                        onChange={(e) => setTitleDraft(e.target.value)}
+                        onBlur={() => void commitInlineTitle()}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            void commitInlineTitle().then(() => {
+                              window.requestAnimationFrame(() => editorRef.current?.focusStart());
+                            });
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setTitleDraft(detail.meta.title);
+                            e.currentTarget.blur();
+                          }
+                        }}
+                      />
 
                       <PropertiesPanel
                         meta={detail.meta}
@@ -1467,6 +1647,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       />
 
                       <NoteEditor
+                        ref={editorRef}
                         src={src}
                         detail={detail}
                         mode={editorMode}
@@ -1488,6 +1669,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                         onAskAi={() => setAiSideOpen(true)}
                         onAcceptHunk={(hid) => void handleAcceptHunk(hid)}
                         onRejectHunk={(hid) => void handleRejectHunk(hid)}
+                        onHistoryChange={setHistoryState}
                         whiteboardTrigger={whiteboardTrigger}
                       />
 
@@ -1568,6 +1750,70 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         )}
       </div>
 
+      {/* Persistent Note Version History Modal */}
+      {historyOpen && detail && (
+        <div className="modal-bg" onClick={() => setHistoryOpen(false)}>
+          <div className="modal ui-modal notes-history-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="ui-modal-hd">
+              <h3>{`${t('historyTitle')} · ${detail.meta.title}`}</h3>
+              <button type="button" className="icon-btn" onClick={() => setHistoryOpen(false)} aria-label={t('close')}>
+                <Icon name="x" size={14} />
+              </button>
+            </div>
+            <div className="ui-modal-body nh-body">
+              {historyLoading ? (
+                <div className="nh-empty">{t('historyLoading')}</div>
+              ) : historyEntries.length === 0 ? (
+                <div className="nh-empty">{t('historyEmpty')}</div>
+              ) : (
+                <div className="nh-list">
+                  {historyEntries.map((entry) => {
+                    const actorLabel =
+                      entry.actor === 'ai'
+                        ? t('historyActorAi')
+                        : entry.actor === 'restore'
+                          ? t('historyActorRestore')
+                          : t('historyActorUser');
+                    const actorCls = entry.actor === 'ai' ? 'ai' : entry.actor === 'restore' ? 'restore' : 'user';
+                    const dateStr = new Date(entry.createdAt).toLocaleString();
+                    return (
+                      <div key={entry.undoId} className="nh-row">
+                        <div className="nh-row-main">
+                          <div className="nh-row-meta">
+                            <span className={`nh-actor ${actorCls}`}>{actorLabel}</span>
+                            <span className="nh-time" title={dateStr}>
+                              {`${timeAgo(entry.createdAt)} · ${dateStr}`}
+                            </span>
+                            <span className="nh-bytes">{`${entry.bytes} B`}</span>
+                          </div>
+                          <div className={`nh-preview ${entry.preview ? '' : 'empty'}`}>
+                            {entry.preview || t('historyEmptySnapshot')}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="btn soft xs nh-restore-btn"
+                          disabled={restoringId !== null}
+                          onClick={() => void handleRestoreSnapshot(entry.undoId)}
+                        >
+                          <Icon name="undo" size={12} />
+                          <span>{t('historyRestore')}</span>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+            <div className="ui-modal-ft">
+              <button type="button" className="btn primary" onClick={() => setHistoryOpen(false)}>
+                {t('close')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Notes & AI MCP Settings Modal */}
       {settingsOpen && (
         <div className="modal-bg" onClick={() => setSettingsOpen(false)}>
@@ -1578,7 +1824,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                 <Icon name="x" size={14} />
               </button>
             </div>
-            <div className="ui-modal-bd notes-set-bd">
+            <div className="ui-modal-body notes-set-bd">
               <label className="notes-set-toggle">
                 <input
                   type="checkbox"
@@ -1588,31 +1834,28 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     void refreshNotesBootstrap(src || undefined);
                   }}
                 />
-                <div>
+                <div className="notes-set-toggle-copy">
                   <div className="notes-set-lbl">{t('mcpEnabledLabel')}</div>
                   <div className="muted small">{t('mcpEnabledHint')}</div>
                 </div>
               </label>
 
-              <div className="notes-set-group">
-                <div className="notes-set-lbl">{t('writePolicyLabel')}</div>
-                {(['direct', 'confirm', 'readonly'] as NotesWritePolicy[]).map((wp) => (
-                  <label key={wp} className="notes-set-radio">
-                    <input
-                      type="radio"
-                      name="notes-wp"
-                      checked={bootstrap.settings.writePolicy === wp}
-                      onChange={async () => {
-                        await notesCall('notes.settings.set', { writePolicy: wp }, src).catch(errorToast);
-                        void refreshNotesBootstrap(src || undefined);
-                      }}
-                    />
-                    <span>
-                      {wp === 'direct' ? t('policyDirect') : wp === 'confirm' ? t('policyConfirm') : t('policyReadonly')}
-                    </span>
-                  </label>
-                ))}
-              </div>
+              <label className={`notes-set-toggle ${!bootstrap.settings.mcpEnabled ? 'disabled' : ''}`}>
+                <input
+                  type="checkbox"
+                  disabled={!bootstrap.settings.mcpEnabled}
+                  checked={bootstrap.settings.writePolicy !== 'readonly'}
+                  onChange={async (e) => {
+                    const nextPolicy = e.target.checked ? 'direct' : 'readonly';
+                    await notesCall('notes.settings.set', { writePolicy: nextPolicy }, src).catch(errorToast);
+                    void refreshNotesBootstrap(src || undefined);
+                  }}
+                />
+                <div className="notes-set-toggle-copy">
+                  <div className="notes-set-lbl">{t('allowAiWriteLabel')}</div>
+                  <div className="muted small">{t('allowAiWriteHint')}</div>
+                </div>
+              </label>
             </div>
             <div className="ui-modal-ft">
               <button type="button" className="btn primary" onClick={() => setSettingsOpen(false)}>

@@ -72,6 +72,7 @@ const paths: Record<string, string> = {
   kanban: 'M4 5h4v14H4zM10 5h4v9h-4zM16 5h4v12h-4z',
   spark: 'M12 3l1.9 5.6L19.5 10.5l-5.6 1.9L12 18l-1.9-5.6-5.6-1.9 5.6-1.9z',
   undo: 'M4 8v5h5M4 13a8 8 0 1 1 2.3 5.7',
+  redo: 'M20 8v5h-5M20 13a8 8 0 1 0-2.3 5.7',
   tag: 'M4 11V4h7l9 9-7 7zM8.5 8.5h.01',
   inbox: 'M4 13h4l2 3h4l2-3h4M5 4h14l2 9v6H3v-6z',
   'check-sq': 'M4 4h16v16H4zM8 12l3 3 5-6',

@@ -613,4 +613,39 @@ async fn security_mcp_confirm_stacking_etag_undo_and_todos_consistency() {
     notes.engine.command("notes.undo", json!({ "undoId": uid })).await.unwrap();
     assert!(root.join(&path).exists());
     assert!(!root.join(".trash").join(&path).exists(), "trash backup should be cleaned on undo");
+
+    // 6. Blank notes omit redundant `# Title`; history.list + history.restore persist across rename
+    let blank = notes.engine.command("notes.create", json!({ "title": "Clean Blank" })).await.unwrap();
+    let blank_path = blank["note"]["meta"]["path"].as_str().unwrap().to_string();
+    assert_eq!(blank["note"]["raw"].as_str().unwrap(), "", "blank note should not inject duplicate # H1");
+    notes
+        .engine
+        .command("notes.save", json!({ "path": blank_path, "raw": "Version 1\n" }))
+        .await
+        .unwrap();
+    // Use an AI actor write so it creates a distinct snapshot immediately without waiting 15s
+    notes
+        .engine
+        .cmd_save(&json!({ "path": blank_path, "raw": "Version 2\n" }), "ai:local:s-2")
+        .unwrap();
+    let ren = notes
+        .engine
+        .command("notes.rename", json!({ "fromPath": blank_path, "toPath": "Clean Blank Renamed.md" }))
+        .await
+        .unwrap();
+    let ren_path = ren["note"]["meta"]["path"].as_str().unwrap().to_string();
+    let hist = notes
+        .engine
+        .command("notes.history.list", json!({ "path": ren_path }))
+        .await
+        .unwrap();
+    let entries = hist["entries"].as_array().unwrap();
+    assert!(entries.len() >= 2, "expected version history to survive rename: {entries:?}");
+    let v1_snap = entries.iter().find(|e| e["preview"].as_str().unwrap_or("").contains("Version 1")).unwrap();
+    let restored = notes
+        .engine
+        .command("notes.history.restore", json!({ "undoId": v1_snap["undoId"] }))
+        .await
+        .unwrap();
+    assert_eq!(restored["note"]["raw"].as_str().unwrap(), "Version 1\n");
 }

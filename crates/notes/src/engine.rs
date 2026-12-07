@@ -32,20 +32,19 @@ tags:
   - guide
 pinned: true
 ---
-# Welcome to Yi Console Notes
-
 A universal local Markdown workspace — compatible with **Obsidian** vaults and tightly integrated with your AI coding sessions.
 
 ## Quick Tips
 
-- **Live Preview**: Click any line to edit raw Markdown; move away to see formatted headings, checkboxes, `[[wikilinks]]`, and diagrams.
+- **Rich WYSIWYG Editing**: Click anywhere to edit headings, bold text, checkboxes, tables, `[[wikilinks]]`, Mermaid diagrams, and Excalidraw whiteboards directly; press `Ctrl/Cmd+E` anytime to inspect raw Markdown and YAML.
+- **Slash Commands**: Type `/` to insert headings, task lists, tables, math formulas, flowcharts, or an interactive whiteboard.
 - **Opt-in Task Tracking**: Add a `status` property (`todo`, `in_progress`, `in_review`, `done`) to include a note in the Kanban board.
 - **Mount Obsidian Vault**: Open the vault switcher in the top-left to mount any existing local Markdown or Obsidian folder.
-- **AI Loop**: Click **Send to AI** at the top, type `@` in any chat composer to cite a note, or press `Ctrl/Cmd+Shift+N` anywhere for Quick Capture.
+- **AI Loop**: Open **AI Side Chat** (`Ctrl/Cmd+J`), type `@` in any chat composer to cite a note, or press `Ctrl/Cmd+Shift+N` anywhere for Quick Capture.
 
 ## Checklist
 
-- [ ] Try checking off this item directly in Live Preview
+- [ ] Try checking off this item directly in the document
 - [ ] Press `Ctrl/Cmd+O` to jump to or create another note
 ";
 
@@ -370,6 +369,8 @@ impl Engine {
             "notes.links.list" => self.cmd_links_list(&args),
             "notes.links.add" => self.cmd_links_add(&args),
             "notes.links.remove" => self.cmd_links_remove(&args),
+            "notes.history.list" => self.cmd_history_list(&args),
+            "notes.history.restore" => self.cmd_history_restore(&args),
             "notes.undo" => self.cmd_undo(&args),
             "notes.resolvePending" => self.cmd_resolve_pending(&args),
             "notes.pending.list" => self.cmd_pending_list(&args),
@@ -678,8 +679,6 @@ impl Engine {
         let body = args["body"].as_str().unwrap_or("");
         let mut raw = if let Some(raw_override) = args["raw"].as_str() {
             raw_override.to_string()
-        } else if body.is_empty() {
-            format!("# {}\n\n", if title_raw.is_empty() { &stem } else { title_raw })
         } else {
             body.to_string()
         };
@@ -810,19 +809,25 @@ impl Engine {
         }
 
         atomic_write(&full, next_raw.as_bytes())?;
-        let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        let mut undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
         if disk_raw != next_raw {
-            let _ = self.store.push_history(&HistoryEntry {
-                undo_id: undo_id.clone(),
-                vault_id: vault.id.clone(),
-                kind: "overwrite".into(),
-                rel_path: path.clone(),
-                from_path: None,
-                before_raw: Some(disk_raw),
-                after_raw: Some(next_raw),
-                actor: actor.to_string(),
-                created_at: now_ms(),
-            });
+            let coalesce_ms = if actor == "user" { 15_000 } else { 0 };
+            if let Ok(effective_id) = self.store.push_history_coalesced(
+                &HistoryEntry {
+                    undo_id: undo_id.clone(),
+                    vault_id: vault.id.clone(),
+                    kind: "overwrite".into(),
+                    rel_path: path.clone(),
+                    from_path: None,
+                    before_raw: Some(disk_raw),
+                    after_raw: Some(next_raw),
+                    actor: actor.to_string(),
+                    created_at: now_ms(),
+                },
+                coalesce_ms,
+            ) {
+                undo_id = effective_id;
+            }
         }
 
         let sessions = self.store.links_for_note(&vault.id, &path)?;
@@ -854,7 +859,7 @@ impl Engine {
             let detail = self.get_detail_after_refresh(&vault, &rel, sessions)?;
             return Ok(json!({ "note": detail, "created": false }));
         }
-        let body = format!("# {stem}\n\n## Today\n\n- [ ] \n\n## Notes\n\n");
+        let body = "## Today\n\n- [ ] \n\n## Notes\n\n".to_string();
         let mut props = Map::new();
         props.insert("tags".into(), json!(["daily"]));
         self.create_locked(
@@ -1244,6 +1249,84 @@ impl Engine {
             self.emit_changed("links", Some(&vault.id), Some(&rel_path));
         }
         Ok(json!({ "removed": removed }))
+    }
+
+    fn cmd_history_list(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let rel_path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let limit = args["limit"].as_u64().unwrap_or(30) as usize;
+        let rows = self.store.list_history_for_note(&vault.id, &rel_path, limit)?;
+        let entries: Vec<Value> = rows
+            .into_iter()
+            .filter_map(|e| {
+                let before = e.before_raw?;
+                let (_, body, _, _) = split_frontmatter(&before);
+                let preview: String = body
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(140)
+                    .collect();
+                Some(json!({
+                    "undoId": e.undo_id,
+                    "kind": e.kind,
+                    "actor": e.actor,
+                    "createdAt": e.created_at,
+                    "preview": preview,
+                    "bytes": before.len(),
+                }))
+            })
+            .collect();
+        Ok(json!({ "entries": entries }))
+    }
+
+    fn cmd_history_restore(&self, args: &Value) -> Result<Value> {
+        let undo_id = req_str(args, "undoId")?;
+        let Some(entry) = self.store.get_history(&undo_id)? else {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.undoNotFound",
+                "Snapshot not found",
+            ));
+        };
+        let Some(target_raw) = entry.before_raw else {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.undoNotFound",
+                "Snapshot has no restorable content",
+            ));
+        };
+        let vault = self.resolve_vault(Some(&entry.vault_id))?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let rel_path = ensure_markdown_path(&entry.rel_path)?;
+        let full = resolve_in_vault(Path::new(&vault.root_path), &rel_path, false)?;
+        let prev_disk = std::fs::read_to_string(&full).ok();
+        atomic_write(&full, target_raw.as_bytes())?;
+        let backup_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        if let Some(cur) = prev_disk {
+            if cur != target_raw {
+                let _ = self.store.push_history(&HistoryEntry {
+                    undo_id: backup_id.clone(),
+                    vault_id: vault.id.clone(),
+                    kind: "overwrite".into(),
+                    rel_path: rel_path.clone(),
+                    from_path: None,
+                    before_raw: Some(cur),
+                    after_raw: Some(target_raw),
+                    actor: "restore".into(),
+                    created_at: now_ms(),
+                });
+            }
+        }
+        let sessions = self.store.links_for_note(&vault.id, &rel_path)?;
+        let detail = self.get_detail_after_refresh(&vault, &rel_path, sessions)?;
+        self.emit_changed("note", Some(&vault.id), Some(&rel_path));
+        Ok(json!({ "note": detail, "undoId": backup_id }))
     }
 
     pub(crate) fn cmd_undo(&self, args: &Value) -> Result<Value> {

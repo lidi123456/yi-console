@@ -8,6 +8,7 @@ import {
   splitFrontmatter,
   splitLiveDoc,
 } from '../src/components/notes/noteDiff.ts';
+import { markdownToTiptapDoc, tiptapDocToMarkdown } from '../src/components/notes/noteMarkdown.ts';
 
 describe('notes noteDiff and splitLiveDoc', () => {
   it('promotes existing leading H1 when enabled and preserves newly typed H1 when promoteLeadingH1 is false', () => {
@@ -71,5 +72,70 @@ describe('notes noteDiff and splitLiveDoc', () => {
       mergeFrontmatterWithBody(noFmPatched, dividerDraft, ''),
       '---\nstatus: todo\n---\n---\nSection A\n---\nPlain start',
     );
+  });
+});
+
+describe('notes rich WYSIWYG Markdown <-> Tiptap codec', () => {
+  it('roundtrips headings, inline marks, wikilinks, task lists, tables, whiteboards, mermaid, and math', () => {
+    const md = [
+      '## Architecture Overview',
+      '',
+      'Supports **bold with `inlineCode` inside**, *italic*, ~~strike~~, [[Roadmap]], and [[Spec|Full Spec]].',
+      '',
+      '- [x] Completed task',
+      '- [ ] Pending task',
+      '',
+      '![Whiteboard](attachments/board-1.excalidraw.png)',
+      '',
+      '![[../assets/board-2.excalidraw.png]]',
+      '',
+      '```mermaid',
+      'flowchart LR',
+      '  A --> B',
+      '```',
+      '',
+      '$$',
+      'E = mc^2',
+      '$$',
+      '',
+      '```ts',
+      'const ignored = "$$not_math$$ [[NotALink]]";',
+      '```',
+      '',
+      '| Name | Value |',
+      '| --- | --- |',
+      '| alpha | 1 |',
+      '',
+      '---',
+      '',
+    ].join('\n');
+
+    const doc = markdownToTiptapDoc(md);
+    const types = (doc.content ?? []).map((n) => n.type);
+    assert.deepEqual(types, [
+      'heading',
+      'paragraph',
+      'taskList',
+      'noteWhiteboard',
+      'noteWhiteboard',
+      'noteMermaid',
+      'noteMath',
+      'codeBlock',
+      'table',
+      'horizontalRule',
+    ]);
+
+    const out = tiptapDocToMarkdown(doc);
+    assert.ok(out.includes('## Architecture Overview'), out);
+    assert.ok(out.includes('**bold with **') || out.includes('**`inlineCode`**') || out.includes('`inlineCode`'), out);
+    assert.ok(out.includes('[[Roadmap]]') && out.includes('[[Spec|Full Spec]]'), out);
+    assert.ok(out.includes('- [x] Completed task') && out.includes('- [ ] Pending task'), out);
+    assert.ok(out.includes('![Whiteboard](attachments/board-1.excalidraw.png)'), out);
+    assert.ok(out.includes('![[../assets/board-2.excalidraw.png]]'), out);
+    assert.ok(out.includes('```mermaid\nflowchart LR\n  A --> B\n```'), out);
+    assert.ok(out.includes('$$\nE = mc^2\n$$'), out);
+    assert.ok(out.includes('const ignored = "$$not_math$$ [[NotALink]]";'), out);
+    assert.ok(out.includes('| Name | Value |\n| --- | --- |\n| alpha | 1 |'), out);
+    assert.ok(out.includes('---'), out);
   });
 });
