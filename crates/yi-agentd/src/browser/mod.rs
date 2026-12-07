@@ -23,9 +23,83 @@ use yi_proto::{error_codes, AppError, BrowserCookie, BrowserDownload, BrowserSet
 
 pub const SERVER: &str = "yi_browser";
 pub const GUIDE_TOOL: &str = "browser_guide";
+pub const CALL_TOOL: &str = "browser_call";
+const TOP_LEVEL_TOOLS: &[&str] = &[GUIDE_TOOL, CALL_TOOL];
 
+/// Top-level MCP tools exposed by `yi_browser` (`browser_guide` + `browser_call`; Kiro's trust list needs the names)
 pub fn tool_names() -> impl Iterator<Item = &'static str> {
-    yi_browser::tool_names().chain(std::iter::once(GUIDE_TOOL))
+    TOP_LEVEL_TOOLS.iter().copied()
+}
+
+/// True for the 2-tool surface (`browser_guide` / `browser_call`) as well as legacy direct `browser_*` names.
+pub fn is_known_tool(t: &str) -> bool {
+    t == GUIDE_TOOL || t == CALL_TOOL || yi_browser::tool_names().any(|x| x == t)
+}
+
+fn normalize_browser_action(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    yi_browser::tool_names()
+        .find(|&t| t == trimmed || t.strip_prefix("browser_") == Some(trimmed))
+}
+
+fn available_browser_actions_list() -> String {
+    yi_browser::tool_names().collect::<Vec<_>>().join(", ")
+}
+
+fn browser_action_schema(canonical: &str) -> Option<Value> {
+    yi_browser::tools()
+        .into_iter()
+        .find(|t| t["name"].as_str() == Some(canonical))
+}
+
+fn parse_browser_call(raw_args: &Value) -> std::result::Result<(&'static str, Value), Value> {
+    let Some(raw_action) = raw_args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(tool_error(&format!(
+            "Missing required `action` for `{CALL_TOOL}`. Available actions: {}. Call `{GUIDE_TOOL}` for schemas.",
+            available_browser_actions_list()
+        )));
+    };
+    if raw_action == GUIDE_TOOL {
+        return Err(tool_error(
+            "Call `browser_guide` directly instead of wrapping it in `browser_call`.",
+        ));
+    }
+    let Some(canonical) = normalize_browser_action(raw_action) else {
+        return Err(tool_error(&format!(
+            "Unknown browser action `{raw_action}` for `{CALL_TOOL}`. Available actions: {}. Call `{GUIDE_TOOL}` for schemas.",
+            available_browser_actions_list()
+        )));
+    };
+    let mut inner = match raw_args.get("args") {
+        None | Some(Value::Null) => {
+            let mut m = serde_json::Map::new();
+            if let Some(obj) = raw_args.as_object() {
+                for (k, v) in obj {
+                    if !matches!(k.as_str(), "action" | "args" | "__tool_use_purpose" | "toolSummary") {
+                        m.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            m
+        }
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            let schema_str = browser_action_schema(canonical)
+                .and_then(|t| serde_json::to_string(&t["inputSchema"]).ok())
+                .unwrap_or_default();
+            return Err(tool_error(&format!(
+                "`args` for `{CALL_TOOL}` must be a JSON object.\nExpected `args` schema for `{canonical}`: {schema_str}"
+            )));
+        }
+    };
+    inner.remove("__tool_use_purpose");
+    inner.remove("toolSummary");
+    Ok((canonical, Value::Object(inner)))
 }
 
 fn runtime_ctx(hub: &crate::hub::Hub, sid: &str) -> crate::guides::BrowserRuntimeCtx {
@@ -797,7 +871,7 @@ impl Browsers {
     /// enforced by the gateway
     pub fn authorizes(&self, sid: &str, name: &str) -> bool {
         let Some(tool) = name.strip_prefix("mcp__yi_browser__") else { return false };
-        tool_names().any(|t| t == tool) && self.grants.lock().unwrap().get(sid).is_some_and(|g| !g.paused)
+        is_known_tool(tool) && self.grants.lock().unwrap().get(sid).is_some_and(|g| !g.paused)
     }
 
     pub fn mcp_config(&self, sid: &str) -> Option<Value> {
@@ -872,11 +946,7 @@ impl Browsers {
                 "capabilities": {"tools": {}, "resources": {}},
                 "instructions": crate::guides::BROWSER_STUB,
             })),
-            "tools/list" => {
-                let mut list = yi_browser::tools();
-                list.push(crate::guides::browser_guide_tool_schema());
-                Ok(json!({"tools": list}))
-            }
+            "tools/list" => Ok(json!({"tools": crate::guides::browser_tool_schemas()})),
             "ping" => Ok(json!({})),
             "resources/list" => Ok(json!({"resources": crate::guides::browser_resource_list()})),
             "resources/read" => {
@@ -928,38 +998,114 @@ impl Browsers {
         }
     }
 
-    async fn tool_call(&self, hub: &crate::hub::Hub, sid: &str, ticket: &str, params: &Value) -> Result<Value> {
-        let tool = params["name"].as_str().ok_or_else(|| anyhow!("Missing tool name"))?.to_string();
-        if tool == GUIDE_TOOL {
-            self.check(sid, ticket, false)?;
-            let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
-            args.remove("__tool_use_purpose");
-            args.remove("toolSummary");
-            let topic_arg = args.get("topic").and_then(Value::as_str);
-            let ctx = runtime_ctx(hub, sid);
-            let (topic, text) = match crate::guides::render_browser_guide(topic_arg, Some(&ctx)) {
-                Ok(v) => v,
-                Err(e) => return Ok(tool_error(&e.to_string())),
+    fn handle_guide(&self, hub: &crate::hub::Hub, sid: &str, ticket: &str, raw_args: &Value) -> Result<Value> {
+        self.check(sid, ticket, false)?;
+        let mut args = raw_args.as_object().cloned().unwrap_or_default();
+        args.remove("__tool_use_purpose");
+        args.remove("toolSummary");
+        let ctx = runtime_ctx(hub, sid);
+        if let Some(req_action) = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(req_action, "all" | "list") {
+                let text = format!(
+                    "yi_browser actions · yi-agentd {} · mode={}\n\n{}",
+                    yi_proto::DAEMON_VERSION,
+                    if ctx.plan_mode { "plan" } else { "normal" },
+                    crate::guides::render_browser_actions_directory()
+                );
+                let actions: Vec<Value> = yi_browser::tools()
+                    .into_iter()
+                    .map(|t| {
+                        let name = t["name"].as_str().unwrap_or("").to_string();
+                        let desc = t["description"].as_str().unwrap_or("").to_string();
+                        json!({
+                            "name": name,
+                            "summary": desc.split(". ").next().unwrap_or(&desc),
+                        })
+                    })
+                    .collect();
+                return Ok(tool_ok(
+                    &text,
+                    json!({
+                        "server": SERVER,
+                        "action": req_action,
+                        "version": yi_proto::DAEMON_VERSION,
+                        "planMode": ctx.plan_mode,
+                        "deniedActions": ctx.denied_actions,
+                        "allowedDomains": ctx.allowed_domains,
+                        "actions": actions,
+                    }),
+                ));
+            }
+            let Some(canonical) = normalize_browser_action(req_action) else {
+                return Ok(tool_error(&format!(
+                    "Unknown browser action `{req_action}`. Available actions: {}. Call `{GUIDE_TOOL}()` for summaries.",
+                    available_browser_actions_list()
+                )));
             };
+            let tool = browser_action_schema(canonical)
+                .ok_or_else(|| anyhow!("Missing schema for browser action `{canonical}`"))?;
+            let desc = tool["description"].as_str().unwrap_or("");
+            let schema = tool["inputSchema"].clone();
+            let text = format!(
+                "Action `{canonical}`\n{desc}\n\nargs inputSchema:\n{}\n\nInvoke with `{CALL_TOOL}`: {{\"action\":\"{canonical}\",\"args\":{{...}}}}",
+                serde_json::to_string_pretty(&schema).unwrap_or_default()
+            );
             return Ok(tool_ok(
                 &text,
                 json!({
                     "server": SERVER,
-                    "topic": topic,
+                    "action": canonical,
                     "version": yi_proto::DAEMON_VERSION,
                     "planMode": ctx.plan_mode,
                     "deniedActions": ctx.denied_actions,
                     "allowedDomains": ctx.allowed_domains,
+                    "inputSchema": schema,
                 }),
             ));
         }
-        if !yi_browser::tool_names().any(|t| t == tool) {
-            bail!("Unknown browser tool: {tool}");
+        let topic_arg = args.get("topic").and_then(Value::as_str);
+        let (topic, text) = match crate::guides::render_browser_guide(topic_arg, Some(&ctx)) {
+            Ok(v) => v,
+            Err(e) => return Ok(tool_error(&e.to_string())),
+        };
+        Ok(tool_ok(
+            &text,
+            json!({
+                "server": SERVER,
+                "topic": topic,
+                "version": yi_proto::DAEMON_VERSION,
+                "planMode": ctx.plan_mode,
+                "deniedActions": ctx.denied_actions,
+                "allowedDomains": ctx.allowed_domains,
+            }),
+        ))
+    }
+
+    async fn tool_call(&self, hub: &crate::hub::Hub, sid: &str, ticket: &str, params: &Value) -> Result<Value> {
+        let name = params["name"].as_str().ok_or_else(|| anyhow!("Missing tool name"))?;
+        if name == GUIDE_TOOL {
+            return self.handle_guide(hub, sid, ticket, &params["arguments"]);
         }
-        let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
-        // Kiro's display-only field
-        args.remove("__tool_use_purpose");
-        let args = Value::Object(args);
+        let (tool, args) = if name == CALL_TOOL {
+            match parse_browser_call(&params["arguments"]) {
+                Ok((canonical, inner)) => (canonical.to_string(), inner),
+                Err(err_resp) => return Ok(err_resp),
+            }
+        } else if yi_browser::tool_names().any(|t| t == name) {
+            // Backward compatibility for legacy direct browser_* calls (e.g. resumed sessions)
+            let mut map = params["arguments"].as_object().cloned().unwrap_or_default();
+            // Kiro's display-only field
+            map.remove("__tool_use_purpose");
+            map.remove("toolSummary");
+            (name.to_string(), Value::Object(map))
+        } else {
+            bail!("Unknown browser tool: {name}");
+        };
         if serde_json::to_vec(&args)?.len() > 256 * 1024 {
             bail!("Browser tool arguments are too large");
         }
@@ -2072,10 +2218,13 @@ mod tests {
         b.configure(&sid, &settings).unwrap();
         let ticket = b.grants.lock().unwrap()[&sid].ticket.clone();
         assert!(b.check(&sid, "wrong", false).is_err());
+        assert!(b.authorizes(&sid, "mcp__yi_browser__browser_guide"));
+        assert!(b.authorizes(&sid, "mcp__yi_browser__browser_call"));
         assert!(b.authorizes(&sid, "mcp__yi_browser__browser_click"));
         assert!(b.authorizes(&sid, "mcp__yi_browser__browser_eval"));
         assert!(!b.authorizes(&sid, "mcp__yi_browser__browser_nope"));
         assert!(!b.authorizes(&sid, "mcp__yi_computer_use__click"));
+        assert_eq!(tool_names().collect::<Vec<_>>(), vec!["browser_guide", "browser_call"]);
         assert!(b.mcp_config(&sid).unwrap()["args"].as_array().unwrap().iter().any(|a| a == "browser-mcp"));
         let watch = b.cancel.subscribe();
         b.change(&sid, "pause").unwrap();
@@ -2132,25 +2281,44 @@ mod tests {
         let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_click", json!({"ref": "e1"}))).await.unwrap();
         assert_eq!(r["isError"], true);
         assert!(r["content"][0]["text"].as_str().unwrap().contains("Read-only plan mode"));
+        // 2-tool browser_call enforces the exact same plan mode and denied category policies (accepting bare and prefixed names)
+        let r2 = hub.browsers.mcp(&hub, "s", &ticket, call("browser_call", json!({"action": "click", "args": {"ref": "e1"}}))).await.unwrap();
+        assert_eq!(r2["isError"], true);
+        assert!(r2["content"][0]["text"].as_str().unwrap().contains("Read-only plan mode"));
+        let bad_action = hub.browsers.mcp(&hub, "s", &ticket, call("browser_call", json!({"action": "nope"}))).await.unwrap();
+        assert_eq!(bad_action["isError"], true);
         assert!(hub.browsers.mcp(&hub, "s", &ticket, call("browser_nope", json!({}))).await.is_err());
         // Plan mode refuses eval too; denied categories are refused in every mode
         let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_eval", json!({"expression": "1"}))).await.unwrap();
         assert!(r["content"][0]["text"].as_str().unwrap().contains("Read-only plan mode"));
         crate::hub::test_set_permission_mode(&hub, "s", "default");
         hub.settings.write().unwrap().browser.denied_actions = vec!["eval".into()];
-        let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_eval", json!({"expression": "1"}))).await.unwrap();
+        let r = hub.browsers.mcp(&hub, "s", &ticket, call("browser_call", json!({"action": "browser_eval", "args": {"expression": "1"}}))).await.unwrap();
         assert!(r["content"][0]["text"].as_str().unwrap().contains("category 'eval'"), "{r}");
         assert!(hub.browsers.mcp(&hub, "s", "stale", call("browser_snapshot", json!({}))).await.is_err());
         let list = hub.browsers.mcp(&hub, "s", &ticket, json!({"method": "tools/list"})).await.unwrap();
-        assert_eq!(list["tools"].as_array().unwrap().len(), tool_names().count());
+        let list_names: Vec<&str> = list["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        assert_eq!(list_names, vec!["browser_guide", "browser_call"]);
+        assert!(serde_json::to_vec(&list).unwrap().len() < 2048);
         let init = hub.browsers.mcp(&hub, "s", &ticket, json!({"method": "initialize", "params": {}})).await.unwrap();
         assert_eq!(init["serverInfo"]["version"], yi_proto::DAEMON_VERSION);
         assert!(init["instructions"].as_str().unwrap().contains("YI_BROWSER_PAGE_CONTENT"));
         assert!(init["instructions"].as_str().unwrap().contains("browser_guide"));
+        assert!(init["instructions"].as_str().unwrap().contains("browser_call"));
         let g = hub.browsers.mcp(&hub, "s", &ticket, call("browser_guide", json!({"topic": "network"}))).await.unwrap();
         assert_eq!(g["isError"], false);
         let gtext = g["content"][0]["text"].as_str().unwrap();
         assert!(gtext.contains(yi_proto::DAEMON_VERSION) && gtext.contains("browser_network"));
+        // Per-action schema inspection (accepts bare and prefixed names) and directory listing
+        let gs = hub.browsers.mcp(&hub, "s", &ticket, call("browser_guide", json!({"action": "network"}))).await.unwrap();
+        assert_eq!(gs["isError"], false);
+        assert_eq!(gs["structuredContent"]["action"], "browser_network");
+        assert!(gs["structuredContent"]["inputSchema"]["properties"].get("filter").is_some());
+        let gall = hub.browsers.mcp(&hub, "s", &ticket, call("browser_guide", json!({"action": "all"}))).await.unwrap();
+        assert_eq!(gall["isError"], false);
+        assert_eq!(gall["structuredContent"]["actions"].as_array().unwrap().len(), yi_browser::tool_names().count());
+        let bad_guide_act = hub.browsers.mcp(&hub, "s", &ticket, call("browser_guide", json!({"action": "nope"}))).await.unwrap();
+        assert_eq!(bad_guide_act["isError"], true);
         let bad = hub.browsers.mcp(&hub, "s", &ticket, call("browser_guide", json!({"topic": "nope"}))).await.unwrap();
         assert_eq!(bad["isError"], true);
         let res = hub.browsers.mcp(&hub, "s", &ticket, json!({"method": "resources/read", "params": {"uri": "yi://browser/guide/emulation"}})).await.unwrap();
@@ -2158,6 +2326,28 @@ mod tests {
         // Calling browser_guide never launches Chrome
         assert!(hub.browsers.grants.lock().unwrap()["s"].slot.live().is_none());
         hub.browsers.change("s", "stop").unwrap();
+    }
+
+    #[test]
+    fn parse_browser_call_handles_nested_and_flattened_args() {
+        // Nested args preserves inner `action` field (e.g. browser_tabs action="list")
+        let (act, args) = parse_browser_call(&json!({
+            "action": "tabs",
+            "args": {"action": "list", "toolSummary": "strip"}
+        }))
+        .unwrap();
+        assert_eq!(act, "browser_tabs");
+        assert_eq!(args, json!({"action": "list"}));
+
+        // Prefixed action and flattened top-level args fallback
+        let (act2, args2) = parse_browser_call(&json!({"action": "browser_open", "url": "https://a.test"})).unwrap();
+        assert_eq!(act2, "browser_open");
+        assert_eq!(args2, json!({"url": "https://a.test"}));
+
+        assert!(parse_browser_call(&json!({})).is_err());
+        assert!(parse_browser_call(&json!({"action": "browser_guide"})).is_err());
+        assert!(parse_browser_call(&json!({"action": "nope"})).is_err());
+        assert!(parse_browser_call(&json!({"action": "open", "args": "bad"})).is_err());
     }
 
     /// With a real Chrome / Edge: `YI_BROWSER_E2E=1 cargo test -p yi-agentd browser::tests::gateway_e2e`

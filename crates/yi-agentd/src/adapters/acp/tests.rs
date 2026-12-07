@@ -32,7 +32,11 @@ fn gateway_permissions_are_recognized_only_in_exact_forms() {
     let none = Value::Null;
     assert_eq!(gateway_tool("mcp__yi_browser__browser_click", None, "", &none).as_deref(), Some("mcp__yi_browser__browser_click"));
     assert_eq!(gateway_tool("mcp__yi_browser__browser_guide", None, "", &none).as_deref(), Some("mcp__yi_browser__browser_guide"));
+    assert_eq!(gateway_tool("mcp__yi_browser__browser_call", None, "", &none).as_deref(), Some("mcp__yi_browser__browser_call"));
+    assert_eq!(gateway_tool("mcp_yi_browser_browser_call", None, "", &none).as_deref(), Some("mcp__yi_browser__browser_call"));
+    assert_eq!(gateway_tool("tool", None, "browser_call (yi_browser)", &none).as_deref(), Some("mcp__yi_browser__browser_call"));
     assert_eq!(gateway_tool("mcp__yi_computer_use__desktop_guide", None, "", &none).as_deref(), Some("mcp__yi_computer_use__desktop_guide"));
+    assert_eq!(gateway_tool("mcp_yi_computer_use_desktop_guide", None, "", &none).as_deref(), Some("mcp__yi_computer_use__desktop_guide"));
     assert_eq!(gateway_tool("tool", None, "desktop_guide (yi_computer_use)", &none).as_deref(), Some("mcp__yi_computer_use__desktop_guide"));
     assert_eq!(gateway_tool("tool", None, "browser_snapshot (yi_browser)", &none).as_deref(), Some("mcp__yi_browser__browser_snapshot"));
     assert_eq!(gateway_tool("other", Some("other"), "browser_snapshot (yi_browser)", &none).as_deref(), Some("mcp__yi_browser__browser_snapshot"));
@@ -41,6 +45,8 @@ fn gateway_permissions_are_recognized_only_in_exact_forms() {
     // Unknown tools, other servers, and anything that only mentions the name are left to the user
     assert_eq!(gateway_tool("mcp__yi_browser__browser_nope", None, "", &none), None);
     assert_eq!(gateway_tool("mcp__yi_computer_use__click", None, "", &none), None);
+    assert_eq!(gateway_tool("mcp__yi_computer_use__desktop_call", None, "", &none), None);
+    assert_eq!(gateway_tool("mcp_yi_computer_use_desktop_call", None, "", &none), None);
     assert_eq!(gateway_tool("Bash", Some("execute"), "echo browser_click (yi_browser) && rm -rf x", &json!({"command": "mcp__yi_browser__browser_click"})), None);
     assert_eq!(gateway_tool("Bash", None, "Bash", &json!({"toolName": "mcp__yi_browser__browser_click"})), None);
     // Display title must never match when structured identity indicates a non-MCP / built-in tool or mutating kind

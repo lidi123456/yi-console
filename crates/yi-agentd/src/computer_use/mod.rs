@@ -63,11 +63,13 @@ fn err_no_desktop() -> AppError {
 const BINARY_SHA: &str = "77f5cac754b42b6a8bae126414fc8f7487432ace93466967965188e24e9e53fb";
 const SERVER: &str = "yi_computer_use";
 pub const GUIDE_TOOL: &str = "desktop_guide";
+pub const CALL_TOOL: &str = "desktop_call";
+const TOP_LEVEL_TOOLS: &[&str] = &[GUIDE_TOOL, CALL_TOOL];
 /// Scope covers the whole desktop. Left out: browser CDP tools (use the browser tools), recording/replay, driver
 /// sessions, config, cursor themes, installers/updates, diagnostics, and kill_app (close a window instead).
 const READ_TOOLS: &[&str] = &[
-    "list_apps",
     "list_windows",
+    "list_apps",
     "get_window_state",
     "verify_state",
     "zoom",
@@ -76,7 +78,6 @@ const READ_TOOLS: &[&str] = &[
     "get_cursor_position",
     "get_accessibility_tree",
     "clipboard_read",
-    GUIDE_TOOL,
 ];
 const WRITE_TOOLS: &[&str] = &[
     "launch_app",
@@ -96,9 +97,18 @@ const WRITE_TOOLS: &[&str] = &[
     "clipboard_write",
 ];
 
-/// Every desktop tool the gateway exposes (Kiro's trust list needs the names)
+/// Top-level MCP tools exposed by `yi_computer_use` (`desktop_guide` + `desktop_call`; Kiro's trust list needs the names)
 pub fn tool_names() -> impl Iterator<Item = &'static str> {
-    READ_TOOLS.iter().chain(WRITE_TOOLS).copied()
+    TOP_LEVEL_TOOLS.iter().copied()
+}
+
+fn available_actions_list() -> String {
+    READ_TOOLS
+        .iter()
+        .chain(WRITE_TOOLS.iter())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn runtime_ctx(hub: &crate::hub::Hub, sid: &str) -> crate::guides::DesktopRuntimeCtx {
@@ -144,6 +154,8 @@ struct Control {
 pub struct Desktop {
     control: Mutex<Control>,
     driver: AsyncMutex<Option<Peer>>,
+    /// Cached sanitized schemas from the native driver's `tools/list`, fetched lazily by `desktop_guide(action=...)`.
+    driver_schemas: Mutex<Option<HashMap<String, Value>>>,
     /// Per-session counter: bumped when that session's grant is paused, stopped or replaced, which aborts its
     /// queued and in-flight desktop actions without touching other sessions
     cancel: watch::Sender<HashMap<String, u64>>,
@@ -155,6 +167,7 @@ impl Desktop {
         Self {
             control: Mutex::new(Control::default()),
             driver: AsyncMutex::new(None),
+            driver_schemas: Mutex::new(None),
             cancel,
         }
     }
@@ -323,7 +336,8 @@ impl Desktop {
             return false;
         };
         let control = self.control.lock().unwrap();
-        allowed(tool) && control.grants.get(sid).is_some_and(|g| !g.paused)
+        (tool == GUIDE_TOOL || tool == CALL_TOOL || allowed(tool))
+            && control.grants.get(sid).is_some_and(|g| !g.paused)
     }
 
     pub fn mcp_config(&self, sid: &str) -> Option<Value> {
@@ -513,7 +527,14 @@ impl Desktop {
             })?
             .ticket
             .clone();
-        let result = self.mcp(hub, sid, &ticket, json!({"method":"tools/call","params":{"name":"get_desktop_state","arguments":{"max_image_dimension":1600}}})).await?;
+        let result = self
+            .mcp(
+                hub,
+                sid,
+                &ticket,
+                json!({"method":"tools/call","params":{"name":CALL_TOOL,"arguments":{"action":"get_desktop_state","args":{"max_image_dimension":1600}}}}),
+            )
+            .await?;
         if result["isError"] == true {
             return Err(AppError::i18n(
                 "computerUse.captureFailed",
@@ -553,6 +574,244 @@ impl Desktop {
         Ok(found)
     }
 
+    async fn driver_tool_schema(&self, action: &str, allow_start: bool) -> Option<Value> {
+        if let Some(map) = self.driver_schemas.lock().unwrap().as_ref() {
+            return map.get(action).cloned();
+        }
+        if !allow_start || !SUPPORTED || !desktop_available() {
+            return None;
+        }
+        let map = sanitize_driver_tools(self.request("tools/list", json!({})).await);
+        // Close if every session paused/stopped while tools/list was in flight
+        self.close_if_idle().await;
+        if map.is_empty() {
+            return None;
+        }
+        let found = map.get(action).cloned();
+        *self.driver_schemas.lock().unwrap() = Some(map);
+        found
+    }
+
+    async fn handle_guide(
+        &self,
+        hub: &crate::hub::Hub,
+        sid: &str,
+        paused: bool,
+        raw_args: &Value,
+    ) -> Result<Value> {
+        let mut args = raw_args.as_object().cloned().unwrap_or_default();
+        args.remove("__tool_use_purpose");
+        args.remove("toolSummary");
+        let ctx = runtime_ctx(hub, sid);
+        if let Some(action) = args
+            .get("action")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if matches!(action, "all" | "list") {
+                let text = format!(
+                    "yi_computer_use actions · yi-agentd {} · driver {} · mode={}\n\n{}",
+                    yi_proto::DAEMON_VERSION,
+                    VERSION,
+                    if ctx.plan_mode { "plan" } else { "normal" },
+                    crate::guides::render_desktop_actions_directory(ctx.plan_mode)
+                );
+                let actions: Vec<Value> = crate::guides::DESKTOP_ACTIONS
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "name": a.name,
+                            "access": if a.read_only { "read-only" } else { "write" },
+                            "available": a.read_only || !ctx.plan_mode,
+                            "summary": a.summary,
+                            "argsHint": a.args_hint,
+                        })
+                    })
+                    .collect();
+                return Ok(crate::mcp::tool_ok(
+                    &text,
+                    json!({
+                        "server": SERVER,
+                        "action": action,
+                        "version": yi_proto::DAEMON_VERSION,
+                        "driverVersion": VERSION,
+                        "planMode": ctx.plan_mode,
+                        "actions": actions,
+                    }),
+                ));
+            }
+            if !allowed(action) {
+                return Ok(crate::mcp::tool_error(&format!(
+                    "Unknown or disallowed desktop action `{action}`. Available actions: {}. Call `{GUIDE_TOOL}()` for summaries.",
+                    available_actions_list()
+                )));
+            }
+            let meta = crate::guides::desktop_action_meta(action);
+            let access = if WRITE_TOOLS.contains(&action) { "write" } else { "read-only" };
+            let plan_blocked = ctx.plan_mode && WRITE_TOOLS.contains(&action);
+            let live = self.driver_tool_schema(action, !paused).await;
+            let (desc, schema, live_source) = match live {
+                Some(tool) => (
+                    tool.get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_else(|| meta.map_or("", |m| m.summary))
+                        .to_string(),
+                    tool.get("inputSchema").cloned().unwrap_or_else(|| json!({"type": "object"})),
+                    true,
+                ),
+                None => (
+                    meta.map_or("", |m| m.summary).to_string(),
+                    json!({"type": "object", "description": meta.map_or("", |m| m.args_hint)}),
+                    false,
+                ),
+            };
+            let mut text = format!("Action `{action}` [{access}]");
+            if plan_blocked {
+                text.push_str(" (disabled in read-only plan mode)");
+            }
+            text.push_str(&format!("\n{desc}\n"));
+            if let Some(m) = meta {
+                text.push_str(&format!("\nArgs hint: {}\n", m.args_hint));
+            }
+            if live_source {
+                text.push_str(&format!(
+                    "\nargs inputSchema:\n{}\n",
+                    serde_json::to_string_pretty(&schema).unwrap_or_default()
+                ));
+            } else {
+                text.push_str("\nNote: Live native driver schema is currently unavailable; showing built-in summary.\n");
+            }
+            text.push_str(&format!(
+                "\nInvoke with `{CALL_TOOL}`: {{\"action\":\"{action}\",\"args\":{{...}}}}"
+            ));
+            return Ok(crate::mcp::tool_ok(
+                &text,
+                json!({
+                    "server": SERVER,
+                    "action": action,
+                    "access": access,
+                    "available": !plan_blocked,
+                    "version": yi_proto::DAEMON_VERSION,
+                    "driverVersion": VERSION,
+                    "planMode": ctx.plan_mode,
+                    "liveSchema": live_source,
+                    "inputSchema": schema,
+                }),
+            ));
+        }
+        let topic_arg = args.get("topic").and_then(Value::as_str);
+        let (topic, text) = match crate::guides::render_desktop_guide(topic_arg, Some(&ctx)) {
+            Ok(v) => v,
+            Err(e) => return Ok(crate::mcp::tool_error(&e.to_string())),
+        };
+        Ok(crate::mcp::tool_ok(
+            &text,
+            json!({
+                "server": SERVER,
+                "topic": topic,
+                "version": yi_proto::DAEMON_VERSION,
+                "driverVersion": VERSION,
+                "planMode": ctx.plan_mode,
+            }),
+        ))
+    }
+
+    async fn execute_action(
+        &self,
+        hub: &crate::hub::Hub,
+        sid: &str,
+        ticket: &str,
+        tool: &str,
+        mut args: serde_json::Map<String, Value>,
+    ) -> Result<Value> {
+        let grant = self.grant(sid, ticket, true)?;
+        let info = hub.info(sid)?;
+        if WRITE_TOOLS.contains(&tool) && info.permission_mode.as_deref() == Some("plan") {
+            return Err(AppError::forbidden(
+                "computerUse.planModeReadOnly",
+                "Desktop input actions are not allowed in read-only plan mode",
+            )
+            .into());
+        }
+        args.remove("__tool_use_purpose");
+        args.remove("toolSummary");
+        if serde_json::to_vec(&args)?.len() > 64 * 1024 {
+            bail!("Desktop tool arguments are too large");
+        }
+        // An agent cannot attach its request to a different driver lifecycle session.
+        args.remove("session");
+        if args.contains_key("screenshot_out_file") {
+            bail!("Screenshots can only be saved in the current session's artifact directory");
+        }
+        validate_snapshot(&json!(args), &grant, tool)?;
+        let window = args.get("window_id").and_then(Value::as_u64);
+        let label = window
+            .and_then(|w| grant.titles.get(&w).cloned())
+            .or_else(|| (tool == "launch_app").then(|| args.get("name").and_then(Value::as_str).unwrap_or("").to_string()))
+            .unwrap_or_default();
+        let id = uuid::Uuid::new_v4().to_string();
+        hub.desktop_event(
+            sid,
+            EventBody::ComputerUse {
+                action_id: id.clone(),
+                tool: tool.into(),
+                status: "running".into(),
+                message: label.clone(),
+                duration_ms: 0,
+                images: vec![],
+            },
+        );
+        let start = Instant::now();
+        let response = self
+            .request_for(
+                "tools/call",
+                json!({"name":tool,"arguments":args}),
+                Some((sid, ticket)),
+                Some(hub),
+            )
+            .await;
+        // No cancelled call is reported as successful, even if its response raced with revocation.
+        let response = response.and_then(|r| self.grant(sid, ticket, true).map(|_| r));
+        if let Ok(value) = &response {
+            let data = structured(value);
+            let mut control = self.control.lock().unwrap();
+            if let Some(current) = control.grants.get_mut(sid).filter(|g| g.ticket == ticket) {
+                remember(current, tool, window, &args, &data);
+            }
+        }
+        let (status, images) = match &response {
+            Ok(value) => (outcome(value), save_images(sid, value).unwrap_or_default()),
+            Err(_) => ("interrupted", vec![]),
+        };
+        let model_images = images.clone();
+        hub.desktop_event(
+            sid,
+            EventBody::ComputerUse {
+                action_id: id,
+                tool: tool.into(),
+                status: status.into(),
+                message: label,
+                duration_ms: start.elapsed().as_millis() as u64,
+                images,
+            },
+        );
+        response.map(|value| {
+            let mut value = model_result(value);
+            // Kiro CLI v2 serializes MCP images as text. Its native file reader handles vision correctly.
+            if info.tool == yi_proto::ToolKind::Kiro {
+                if let Some(content) = value.get_mut("content").and_then(Value::as_array_mut) {
+                    content.retain(|item| item["type"] != "image");
+                    for image in &model_images {
+                        let path = crate::paths::base_dir().join("uploads").join(sid).join(&image.id);
+                        content.push(json!({"type":"text","text":format!("Yi Console captured the screenshot. Screenshot artifact: {}. Kiro CLI cannot view MCP image blocks directly: use your built-in read/fs_read image mode to open this exact image file before judging pixels. Read only this returned screenshot artifact, not other files. Do not infer screenshot contents from the accessibility tree.", path.display())}));
+                    }
+                }
+            }
+            value
+        })
+    }
+
     pub async fn mcp(
         &self,
         hub: &crate::hub::Hub,
@@ -568,7 +827,7 @@ impl Desktop {
                 json!({"protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
                 "serverInfo":{"name":SERVER,"version":yi_proto::DAEMON_VERSION},"capabilities":{"tools":{},"resources":{}},"instructions":crate::guides::DESKTOP_STUB}),
             ),
-            "tools/list" => Ok(finalize_tools_list(self.request("tools/list", json!({})).await)),
+            "tools/list" => Ok(json!({"tools": crate::guides::desktop_tool_schemas()})),
             "resources/list" => Ok(
                 json!({"resources": crate::guides::desktop_resource_list()}),
             ),
@@ -598,114 +857,21 @@ impl Desktop {
                     .as_str()
                     .ok_or_else(|| anyhow!("Missing tool name"))?;
                 if tool == GUIDE_TOOL {
-                    let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
-                    args.remove("__tool_use_purpose");
-                    args.remove("toolSummary");
-                    let topic_arg = args.get("topic").and_then(Value::as_str);
-                    let ctx = runtime_ctx(hub, sid);
-                    let (topic, text) = match crate::guides::render_desktop_guide(topic_arg, Some(&ctx)) {
+                    return self.handle_guide(hub, sid, grant.paused, &params["arguments"]).await;
+                }
+                if tool == CALL_TOOL {
+                    let (action, inner_args) = match parse_desktop_call(&params["arguments"]) {
                         Ok(v) => v,
-                        Err(e) => return Ok(crate::mcp::tool_error(&e.to_string())),
+                        Err(err_resp) => return Ok(err_resp),
                     };
-                    return Ok(crate::mcp::tool_ok(
-                        &text,
-                        json!({
-                            "server": SERVER,
-                            "topic": topic,
-                            "version": yi_proto::DAEMON_VERSION,
-                            "driverVersion": VERSION,
-                            "planMode": ctx.plan_mode,
-                        }),
-                    ));
+                    return self.execute_action(hub, sid, ticket, &action, inner_args).await;
                 }
-                if !allowed(tool) {
-                    bail!("Desktop tool is not allowed in this session");
+                // Backward compatibility for legacy direct driver tool calls (e.g. resumed sessions)
+                if allowed(tool) {
+                    let args = params["arguments"].as_object().cloned().unwrap_or_default();
+                    return self.execute_action(hub, sid, ticket, tool, args).await;
                 }
-                self.grant(sid, ticket, true)?;
-                let info = hub.info(sid)?;
-                if WRITE_TOOLS.contains(&tool) && info.permission_mode.as_deref() == Some("plan") {
-                    return Err(AppError::forbidden(
-                        "computerUse.planModeReadOnly",
-                        "Desktop input actions are not allowed in read-only plan mode",
-                    )
-                    .into());
-                }
-                let mut args = params["arguments"].as_object().cloned().unwrap_or_default();
-                args.remove("__tool_use_purpose");
-                if serde_json::to_vec(&args)?.len() > 64 * 1024 {
-                    bail!("Desktop tool arguments are too large");
-                }
-                // An agent cannot attach its request to a different driver lifecycle session.
-                args.remove("session");
-                if args.contains_key("screenshot_out_file") {
-                    bail!("Screenshots can only be saved in the current session's artifact directory");
-                }
-                validate_snapshot(&json!(args), &grant, tool)?;
-                let window = args.get("window_id").and_then(Value::as_u64);
-                let label = window
-                    .and_then(|w| grant.titles.get(&w).cloned())
-                    .or_else(|| (tool == "launch_app").then(|| args.get("name").and_then(Value::as_str).unwrap_or("").to_string()))
-                    .unwrap_or_default();
-                let id = uuid::Uuid::new_v4().to_string();
-                hub.desktop_event(
-                    sid,
-                    EventBody::ComputerUse {
-                        action_id: id.clone(),
-                        tool: tool.into(),
-                        status: "running".into(),
-                        message: label.clone(),
-                        duration_ms: 0,
-                        images: vec![],
-                    },
-                );
-                let start = Instant::now();
-                let response = self
-                    .request_for(
-                        "tools/call",
-                        json!({"name":tool,"arguments":args}),
-                        Some((sid, ticket)),
-                        Some(hub),
-                    )
-                    .await;
-                // No cancelled call is reported as successful, even if its response raced with revocation.
-                let response = response.and_then(|r| self.grant(sid, ticket, true).map(|_| r));
-                if let Ok(value) = &response {
-                    let data = structured(value);
-                    let mut control = self.control.lock().unwrap();
-                    if let Some(current) = control.grants.get_mut(sid).filter(|g| g.ticket == ticket) {
-                        remember(current, tool, window, &args, &data);
-                    }
-                }
-                let (status, images) = match &response {
-                    Ok(value) => (outcome(value), save_images(sid, value).unwrap_or_default()),
-                    Err(_) => ("interrupted", vec![]),
-                };
-                let model_images = images.clone();
-                hub.desktop_event(
-                    sid,
-                    EventBody::ComputerUse {
-                        action_id: id,
-                        tool: tool.into(),
-                        status: status.into(),
-                        message: label,
-                        duration_ms: start.elapsed().as_millis() as u64,
-                        images,
-                    },
-                );
-                response.map(|value| {
-                    let mut value = model_result(value);
-                    // Kiro CLI v2 serializes MCP images as text. Its native file reader handles vision correctly.
-                    if info.tool == yi_proto::ToolKind::Kiro {
-                        if let Some(content) = value.get_mut("content").and_then(Value::as_array_mut) {
-                            content.retain(|item| item["type"] != "image");
-                            for image in &model_images {
-                                let path = crate::paths::base_dir().join("uploads").join(sid).join(&image.id);
-                                content.push(json!({"type":"text","text":format!("Yi Console captured the screenshot. Screenshot artifact: {}. Kiro CLI cannot view MCP image blocks directly: use your built-in read/fs_read image mode to open this exact image file before judging pixels. Read only this returned screenshot artifact, not other files. Do not infer screenshot contents from the accessibility tree.", path.display())}));
-                            }
-                        }
-                    }
-                    value
-                })
+                bail!("Desktop tool is not allowed in this session");
             }
             _ => bail!("Unsupported Computer Use MCP request"),
         }
@@ -1060,23 +1226,76 @@ impl Peer {
     }
 }
 
-/// Build the `tools/list` response, always exposing `desktop_guide` even if the native driver fails to start/respond.
-fn finalize_tools_list(driver_result: Result<Value>) -> Value {
-    let mut response = match driver_result {
-        Ok(response) => response,
-        Err(_) => json!({"tools": []}),
+/// Parse and validate `desktop_call(action, args?)` inputs with self-correcting errors.
+fn parse_desktop_call(
+    raw_args: &Value,
+) -> std::result::Result<(String, serde_json::Map<String, Value>), Value> {
+    let Some(action) = raw_args
+        .get("action")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(crate::mcp::tool_error(&format!(
+            "Missing required `action` for `{CALL_TOOL}`. Available actions: {}. Call `{GUIDE_TOOL}` for schemas.",
+            available_actions_list()
+        )));
     };
-    if response.get("tools").and_then(Value::as_array).is_none() {
-        response["tools"] = json!([]);
+    if action == GUIDE_TOOL {
+        return Err(crate::mcp::tool_error(
+            "Call `desktop_guide` directly instead of wrapping it in `desktop_call`.",
+        ));
     }
-    if let Some(tools) = response["tools"].as_array_mut() {
-        tools.retain(|tool| tool["name"].as_str().is_some_and(allowed));
-        tools.iter_mut().for_each(hide_gateway_args);
-        if !tools.iter().any(|t| t["name"].as_str() == Some("desktop_guide")) {
-            tools.push(crate::guides::desktop_guide_tool_schema());
+    if !allowed(action) {
+        return Err(crate::mcp::tool_error(&format!(
+            "Desktop action `{action}` is not allowed or unknown. Available actions: {}. Call `{GUIDE_TOOL}` for schemas.",
+            available_actions_list()
+        )));
+    }
+    let mut inner = match raw_args.get("args") {
+        None | Some(Value::Null) => {
+            let mut m = serde_json::Map::new();
+            if let Some(obj) = raw_args.as_object() {
+                for (k, v) in obj {
+                    if !matches!(k.as_str(), "action" | "args" | "__tool_use_purpose" | "toolSummary") {
+                        m.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            m
         }
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            return Err(crate::mcp::tool_error(&format!(
+                "`args` for `{CALL_TOOL}` must be a JSON object. Call `{GUIDE_TOOL}(action=\"{action}\")` for its schema."
+            )));
+        }
+    };
+    inner.remove("__tool_use_purpose");
+    inner.remove("toolSummary");
+    Ok((action.to_string(), inner))
+}
+
+/// Filter and sanitize native driver tool schemas for on-demand `desktop_guide(action=...)` lookup.
+fn sanitize_driver_tools(driver_result: Result<Value>) -> HashMap<String, Value> {
+    let Ok(mut response) = driver_result else {
+        return HashMap::new();
+    };
+    let Some(tools) = response.get_mut("tools").and_then(Value::as_array_mut) else {
+        return HashMap::new();
+    };
+    let mut map = HashMap::new();
+    for mut tool in std::mem::take(tools) {
+        let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if !allowed(&name) {
+            continue;
+        }
+        hide_gateway_args(&mut tool);
+        map.insert(name, tool);
     }
-    response
+    map
 }
 
 /// Drop the arguments the gateway owns. Uses get_mut only: indexing a Value mutably inserts null for a missing
@@ -1373,10 +1592,14 @@ mod tests {
             desktop.control.lock().unwrap().grants.insert(sid.into(), grant());
         }
         let click = "mcp__yi_computer_use__click";
+        let call = "mcp__yi_computer_use__desktop_call";
+        let guide = "mcp__yi_computer_use__desktop_guide";
+        let kill = "mcp__yi_computer_use__kill_app";
+        assert!(desktop.authorizes("a", call) && desktop.authorizes("a", guide) && !desktop.authorizes("a", kill));
         assert!(desktop.authorizes("a", click) && desktop.authorizes("b", click));
         let watch = desktop.cancel.subscribe();
         desktop.change("a", "pause").unwrap();
-        assert!(!desktop.authorizes("a", click) && desktop.authorizes("b", click));
+        assert!(!desktop.authorizes("a", call) && !desktop.authorizes("a", click) && desktop.authorizes("b", click));
         assert_eq!(watch.borrow().get("b"), None, "pausing a must not cancel b");
         desktop.resume_if_paused("a");
         assert!(desktop.authorizes("a", click));
@@ -1421,6 +1644,23 @@ mod tests {
             .unwrap();
         assert_eq!(init["serverInfo"]["version"], yi_proto::DAEMON_VERSION);
         assert!(init["instructions"].as_str().unwrap().contains("desktop_guide"));
+        assert!(init["instructions"].as_str().unwrap().contains("desktop_call"));
+
+        // tools/list always exposes strictly the compact 2-tool surface without spawning the driver
+        let list = hub
+            .desktop
+            .mcp(&hub, "s", "valid", json!({"method": "tools/list", "params": {}}))
+            .await
+            .unwrap();
+        let names: Vec<&str> = list["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["desktop_guide", "desktop_call"]);
+        assert!(serde_json::to_vec(&list).unwrap().len() < 2048);
+
         let r = hub
             .desktop
             .mcp(
@@ -1434,6 +1674,112 @@ mod tests {
         assert_eq!(r["isError"], false);
         assert!(r["content"][0]["text"].as_str().unwrap().contains(yi_proto::DAEMON_VERSION));
         assert!(r["content"][0]["text"].as_str().unwrap().contains("mode=plan"));
+
+        // Action directory and per-action schema lookup work cleanly
+        let dir = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_guide", "arguments": {"action": "all"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dir["isError"], false);
+        assert_eq!(dir["structuredContent"]["actions"].as_array().unwrap().len(), READ_TOOLS.len() + WRITE_TOOLS.len());
+
+        // Cached live driver schema is surfaced verbatim (sanitized) when present
+        *hub.desktop.driver_schemas.lock().unwrap() = Some(sanitize_driver_tools(Ok(json!({
+            "tools": [
+                {"name": "click", "description": "Left-click", "inputSchema": {"type": "object", "properties": {"session": {"type": "string"}, "element_token": {"type": "string"}}, "required": ["session"]}},
+                {"name": "kill_app", "inputSchema": {"type": "object"}}
+            ]
+        }))));
+        let click_schema = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_guide", "arguments": {"action": "click"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(click_schema["isError"], false);
+        assert_eq!(click_schema["structuredContent"]["liveSchema"], true);
+        assert_eq!(click_schema["structuredContent"]["available"], false);
+        assert!(click_schema["structuredContent"]["inputSchema"]["properties"].get("element_token").is_some());
+        assert!(click_schema["structuredContent"]["inputSchema"]["properties"].get("session").is_none());
+
+        // Missing action in a populated cache must not penetrate cache (returns fallback cleanly)
+        let missing_cached = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_guide", "arguments": {"action": "bring_to_front"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_cached["isError"], false);
+        assert_eq!(missing_cached["structuredContent"]["liveSchema"], false);
+
+        // Paused session with empty cache falls back to built-in summary without starting the driver
+        *hub.desktop.driver_schemas.lock().unwrap() = None;
+        hub.desktop.change("s", "pause").unwrap();
+        let paused_guide = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_guide", "arguments": {"action": "click"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(paused_guide["isError"], false);
+        assert_eq!(paused_guide["structuredContent"]["liveSchema"], false);
+        assert!(hub.desktop.driver.lock().await.is_none());
+        hub.desktop.change("s", "resume").unwrap();
+
+        let denied_guide = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_guide", "arguments": {"action": "kill_app"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_guide["isError"], true);
+
+        // desktop_call validates action allowlist and plan mode before touching the driver
+        let bad_call = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_call", "arguments": {"action": "kill_app"}}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_call["isError"], true);
+        let plan_err = hub
+            .desktop
+            .mcp(
+                &hub,
+                "s",
+                "valid",
+                json!({"method": "tools/call", "params": {"name": "desktop_call", "arguments": {"action": "click", "args": {"pid": 1}}}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(plan_err.to_string().contains("plan mode"), "{plan_err}");
+
         let res = hub
             .desktop
             .mcp(
@@ -1445,45 +1791,61 @@ mod tests {
             .await
             .unwrap();
         assert!(res["contents"][0]["text"].as_str().unwrap().contains("structuredContent"));
-        if !SUPPORTED || !desktop_available() {
-            let list = hub
-                .desktop
-                .mcp(&hub, "s", "valid", json!({"method": "tools/list", "params": {}}))
-                .await
-                .unwrap();
-            let names: Vec<&str> = list["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|t| t["name"].as_str())
-                .collect();
-            assert_eq!(names, vec!["desktop_guide"]);
-        }
     }
 
     #[test]
-    fn finalize_tools_list_preserves_desktop_guide_when_driver_fails() {
-        let degraded = finalize_tools_list(Err(anyhow!("desktop locked")));
-        let names: Vec<&str> = degraded["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert_eq!(names, vec!["desktop_guide"]);
+    fn sanitize_driver_tools_and_parse_desktop_call_behave_safely() {
+        assert!(sanitize_driver_tools(Err(anyhow!("desktop locked"))).is_empty());
 
-        let merged = finalize_tools_list(Ok(json!({
+        let sanitized = sanitize_driver_tools(Ok(json!({
             "tools": [
                 {"name": "click", "inputSchema": {"type": "object", "properties": {"session": {"type": "string"}, "x": {"type": "number"}}, "required": ["session", "x"]}},
                 {"name": "kill_app", "inputSchema": {"type": "object"}},
                 {"name": "desktop_guide", "inputSchema": {"type": "object"}}
             ]
         })));
-        let merged_tools = merged["tools"].as_array().unwrap();
-        let merged_names: Vec<&str> = merged_tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        assert_eq!(merged_names, vec!["click", "desktop_guide"]);
-        let click_props = merged_tools[0]["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(sanitized.len(), 1);
+        let click_props = sanitized["click"]["inputSchema"]["properties"].as_object().unwrap();
         assert!(!click_props.contains_key("session"));
+        assert!(click_props.contains_key("x"));
+
+        // Nested args preserves inner `action` field (e.g. click's accessibility `action: "expand"`)
+        let (act, args) = parse_desktop_call(&json!({
+            "action": "click",
+            "args": {"element_token": "s1:0", "action": "expand", "toolSummary": "strip"}
+        }))
+        .unwrap();
+        assert_eq!(act, "click");
+        assert_eq!(args.get("action").and_then(Value::as_str), Some("expand"));
+        assert!(!args.contains_key("toolSummary"));
+
+        // Flattened top-level fallback when `args` is omitted
+        let (act2, args2) = parse_desktop_call(&json!({"action": "list_windows", "pid": 42})).unwrap();
+        assert_eq!(act2, "list_windows");
+        assert_eq!(args2.get("pid").and_then(Value::as_u64), Some(42));
+
+        // Rejects missing action, desktop_guide wrapper, unknown action, and non-object args
+        assert!(parse_desktop_call(&json!({})).is_err());
+        assert!(parse_desktop_call(&json!({"action": "desktop_guide"})).is_err());
+        assert!(parse_desktop_call(&json!({"action": "kill_app"})).is_err());
+        assert!(parse_desktop_call(&json!({"action": "list_windows", "args": "bad"})).is_err());
+    }
+
+    #[test]
+    fn desktop_action_catalog_matches_allowlist() {
+        assert_eq!(tool_names().collect::<Vec<_>>(), vec!["desktop_guide", "desktop_call"]);
+        let meta_read: Vec<&str> = crate::guides::DESKTOP_ACTIONS
+            .iter()
+            .filter(|a| a.read_only)
+            .map(|a| a.name)
+            .collect();
+        let meta_write: Vec<&str> = crate::guides::DESKTOP_ACTIONS
+            .iter()
+            .filter(|a| !a.read_only)
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(meta_read, READ_TOOLS);
+        assert_eq!(meta_write, WRITE_TOOLS);
     }
 }
 

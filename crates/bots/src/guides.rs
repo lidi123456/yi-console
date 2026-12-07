@@ -196,11 +196,13 @@ const TASK_WORK_GUIDE: &str = "\
 const TASK_BROWSER_GUIDE: &str = "\
 # AI Browser Guidelines (`yi_browser`)
 
+- Use `browser_guide(topic?, action?)` to discover browser actions/schemas and `browser_call(action, args?)` to execute them.
 - Use `yi_browser` snapshots and refs for reading web pages, dashboards, docs, and web apps.
 - Before submitting irreversible web forms (payments, deletes, sending external messages, changing permissions), stop and `report(state=\"blocked\")` with concrete options so the owner confirms first.";
 
 const TASK_DESKTOP_GUIDE: &str = "\
 # Computer Use Guidelines (`yi_computer_use`)
 
+- Use `desktop_guide(topic?, action?)` to discover desktop actions/schemas and `desktop_call(action, args?)` to execute them.
 - Always inspect current desktop state before clicking or typing, especially after resuming from `blocked`.
 - Never enter passwords, bypass CAPTCHAs, or perform irreversible destructive desktop actions without owner confirmation (`report(state=\"blocked\")`).";

@@ -41,6 +41,7 @@ import {
   applyGatewayEvent,
   browserToolName,
   claimEarlyGatewayForTool,
+  desktopToolName,
   type GatewayEvent,
   type PendingGateway,
 } from '../gatewayFold';
@@ -1393,9 +1394,23 @@ function toolView(it: Item & { k: 'tool' }, cwd?: string) {
   if (consoleInfo) return { shown, kind: consoleInfo.kind, arg: consoleInfo.arg, parsed, err, label: consoleInfo.label };
   const guide = guideToolInfo(it);
   if (guide) return { shown, kind: guide.kind, arg: guide.arg, parsed, err, label: guide.label };
-  // A yi_browser call before its gateway event arrives (Codex shows the row first): label it the same way
+  // A yi_browser or yi_computer_use call before its gateway event arrives (Codex shows the row first): label it the same way
   const browserTool = browserToolName(it);
-  if (browserTool) return { shown, kind, arg, parsed, err, label: getT('browserUse')('action', { tool: browserTool }) };
+  if (browserTool) {
+    const label =
+      browserTool === 'browser_call'
+        ? getT('browserUse')('title')
+        : getT('browserUse')('action', { tool: browserTool });
+    return { shown, kind, arg: '', parsed, err, label };
+  }
+  const desktopTool = desktopToolName(it);
+  if (desktopTool) {
+    const label =
+      desktopTool === 'desktop_call'
+        ? getT('computerUse')('title')
+        : getT('computerUse')('action', { tool: desktopTool });
+    return { shown, kind, arg: '', parsed, err, label };
+  }
   const memTool = memoryToolName(it);
   if (memTool) return { shown, kind, arg: memoryToolArg(it), parsed, err, label: memoryToolLabel(memTool) };
   const sessTool = sessionToolName(it);
@@ -1688,10 +1703,11 @@ function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string; 
   const wrapped = (it.input as { toolName?: unknown } | null)?.toolName;
   let tool: string | null = null;
   for (const s of [it.name, typeof wrapped === 'string' ? wrapped : '', it.title]) {
+    const norm = (s ?? '').trim().replace(/^Running:\s*/, '');
     const m =
       /^(?:mcp__(?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)__|(?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)[./]|mcp_(?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)_|@(?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)\/)?(browser_guide|desktop_guide|bot_guide|bot_call|task_guide|task_call|notes_guide|notes_call|sop_get)$/.exec(
-        s ?? '',
-      ) ?? /^(browser_guide|desktop_guide|bot_guide|bot_call|task_guide|task_call|notes_guide|notes_call|sop_get) \((?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)\)$/.exec(s ?? '');
+        norm,
+      ) ?? /^(browser_guide|desktop_guide|bot_guide|bot_call|task_guide|task_call|notes_guide|notes_call|sop_get) \((?:yi_browser|yi_computer_use|yi_bot|yi_task|yi_notes)\)$/.exec(norm);
     if (m) {
       tool = m[1];
       break;
@@ -1704,9 +1720,9 @@ function guideToolInfo(it: Item & { k: 'tool' }): { label: string; arg: string; 
   const topic = str(inner, 'topic');
   switch (tool) {
     case 'browser_guide':
-      return { label: t('guideToolBrowser'), arg: topic || 'overview', kind: 'read' };
+      return { label: t('guideToolBrowser'), arg: str(inner, 'action') || topic || 'overview', kind: 'read' };
     case 'desktop_guide':
-      return { label: t('guideToolDesktop'), arg: topic || 'overview', kind: 'read' };
+      return { label: t('guideToolDesktop'), arg: str(inner, 'action') || topic || 'overview', kind: 'read' };
     case 'bot_guide':
       return { label: t('guideToolBot'), arg: str(inner, 'action') || str(inner, 'group') || topic, kind: 'read' };
     case 'task_guide':

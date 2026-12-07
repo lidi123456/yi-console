@@ -38,16 +38,35 @@ function escapeRegExp(s: string): string {
 
 function matchServerTool(raw: string, server: string): string | null {
   const valid = TOOL_NAME_RE[server] ?? /^[a-z][a-z0-9_]*$/;
+  const norm = raw.trim().replace(/^Running:\s*/, '');
   const candidates: string[] = [];
   for (const prefix of [`mcp__${server}__`, `mcp_${server}_`, `${server}.`, `@${server}/`]) {
-    if (raw.startsWith(prefix)) candidates.push(raw.slice(prefix.length));
+    if (norm.startsWith(prefix)) candidates.push(norm.slice(prefix.length));
   }
   const suffix = ` (${server})`;
-  if (raw.endsWith(suffix)) candidates.push(raw.slice(0, -suffix.length));
+  if (norm.endsWith(suffix)) candidates.push(norm.slice(0, -suffix.length));
   for (const c of candidates) {
     if (valid.test(c)) return c;
   }
   return null;
+}
+
+function gatewayCallAction(server: string, input: unknown): string | null {
+  if (!input || typeof input !== 'object') return null;
+  const obj = input as Record<string, unknown>;
+  const inner = obj.params && typeof obj.params === 'object' ? (obj.params as Record<string, unknown>) : obj;
+  const raw = typeof inner.action === 'string' ? inner.action.trim() : '';
+  if (!/^[a-z][a-z0-9_]*$/.test(raw)) return null;
+  if (server === DESKTOP_SERVER) {
+    if (raw === 'desktop_call' || raw === 'desktop_guide') return null;
+    return raw;
+  }
+  if (server === BROWSER_SERVER) {
+    const normalized = raw.startsWith('browser_') ? raw : `browser_${raw}`;
+    if (normalized === 'browser_call' || normalized === 'browser_guide') return null;
+    return normalized;
+  }
+  return raw;
 }
 
 /** Extracts the exact built-in gateway tool name for `server` across Claude, Antigravity, Codex, Qoder, Kiro, and CodeBuddy */
@@ -56,24 +75,50 @@ export function gatewayToolName(tool: { name: string; title: string; input?: unk
   for (const s of [tool.name, typeof wrapped === 'string' ? wrapped : '', tool.title]) {
     if (!s) continue;
     const matched = matchServerTool(s, server);
-    if (matched) return matched;
+    if (matched) {
+      if (server === DESKTOP_SERVER && matched === 'desktop_call') {
+        return gatewayCallAction(server, tool.input) ?? 'desktop_call';
+      }
+      if (server === BROWSER_SERVER && matched === 'browser_call') {
+        return gatewayCallAction(server, tool.input) ?? 'browser_call';
+      }
+      return matched;
+    }
   }
   return null;
 }
 
-/** The yi_browser tool a row calls across all supported AI tools */
+/** The yi_browser action (unwrapped from browser_call when present) across all supported AI tools */
 export function browserToolName(tool: { name: string; title: string; input?: unknown }): string | null {
   return gatewayToolName(tool, BROWSER_SERVER);
 }
 
-/** Whether a tool row is a call to the gateway MCP server for `ev` */
+/** The yi_computer_use action (unwrapped from desktop_call when present) across all supported AI tools */
+export function desktopToolName(tool: { name: string; title: string; input?: unknown }): string | null {
+  return gatewayToolName(tool, DESKTOP_SERVER);
+}
+
+function isUnresolvedCallWrapper(
+  it: { name: string; title: string; input?: unknown },
+  ev: { kind: 'computer_use' | 'browser_use'; tool: string },
+): boolean {
+  if (ev.kind === 'computer_use') {
+    return ev.tool !== 'desktop_guide' && gatewayToolName(it, DESKTOP_SERVER) === 'desktop_call';
+  }
+  return ev.tool !== 'browser_guide' && gatewayToolName(it, BROWSER_SERVER) === 'browser_call';
+}
+
+/** Whether a tool row is an exact call to the gateway MCP server for `ev` */
 export function isDesktopTool(
   it: { name: string; title: string; input?: unknown },
   ev: { kind: 'computer_use' | 'browser_use'; tool: string },
 ): boolean {
   const server = ev.kind === 'browser_use' ? BROWSER_SERVER : DESKTOP_SERVER;
   const extracted = gatewayToolName(it, server);
-  if (extracted !== null) return extracted === ev.tool;
+  if (extracted !== null) {
+    if (extracted === 'desktop_call' || extracted === 'browser_call') return false;
+    return extracted === ev.tool;
+  }
   const wrapped = (it.input as { toolName?: unknown } | null | undefined)?.toolName;
   const id = `${it.name} ${it.title} ${typeof wrapped === 'string' ? wrapped : ''}`;
   if (!id.includes(server)) return false;
@@ -119,7 +164,7 @@ function clearPendingGateway(
   removeDesktopCard(items, actionId, adjustPlanIdx);
 }
 
-/** Finds the tool call in the current turn that owns `ev`: earliest unmatched exact match, else latest pending call */
+/** Finds the tool call in the current turn that owns `ev`: earliest exact match, else earliest pending unresolved call wrapper, else latest pending call */
 export function findGatewayTargetTool<T extends GatewayToolLike>(
   items: readonly GatewayItemLike[],
   ev: GatewayEvent,
@@ -128,6 +173,17 @@ export function findGatewayTargetTool<T extends GatewayToolLike>(
   for (let i = boundary + 1; i < items.length; i++) {
     const it = items[i];
     if (it.k === 'tool' && !(it as GatewayToolLike).desktop && isDesktopTool(it as GatewayToolLike, ev)) {
+      return it as T;
+    }
+  }
+  for (let i = boundary + 1; i < items.length; i++) {
+    const it = items[i];
+    if (
+      it.k === 'tool' &&
+      !(it as GatewayToolLike).desktop &&
+      !(it as GatewayToolLike).result &&
+      isUnresolvedCallWrapper(it as GatewayToolLike, ev)
+    ) {
       return it as T;
     }
   }

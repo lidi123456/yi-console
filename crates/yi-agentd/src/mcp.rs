@@ -29,7 +29,7 @@ pub struct BuiltinServer {
 }
 
 fn is_browser_tool(t: &str) -> bool {
-    crate::browser::tool_names().any(|x| x == t)
+    crate::browser::is_known_tool(t)
 }
 fn is_desktop_guide_tool(t: &str) -> bool {
     t == crate::computer_use::GUIDE_TOOL
