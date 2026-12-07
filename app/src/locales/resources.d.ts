@@ -5018,8 +5018,6 @@ export default interface Resources {
     "resumeSession": "Resume session",
     "resuming": "Resuming…",
     "sessionNotFoundOrDeleted": "Session not found or deleted",
-    "sessionTitleTip": "Yi Console Session ID: {{id}}\nDouble-click to rename, copy ID from More menu",
-    "sessionTitleTipWithExternal": "{{tool}} Session ID: {{externalId}}\nYi Console Session ID: {{id}}\nDouble-click to rename, copy ID from More menu",
     "sideChatsCount_one": "Side · {{count}}",
     "sideChatsCount_other": "Side · {{count}}",
     "sideChatsMenuTip": "View or reopen side chats attached to this session",

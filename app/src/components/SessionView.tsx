@@ -627,11 +627,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
             <div
               className="session-name truncate"
               onDoubleClick={rename}
-              title={
-                info.externalId
-                  ? t('sessionTitleTipWithExternal', { tool: TOOL_LABEL[info.tool], externalId: info.externalId, id: info.id })
-                  : t('sessionTitleTip', { id: info.id })
-              }
+              title={info.title || t('newSession')}
             >
               {info.title || t('newSession')}
             </div>

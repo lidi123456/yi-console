@@ -58,7 +58,5 @@
   "wtPopoverCopyDirTip": "Click to copy directory path: {{cwd}}",
   "dropToOpenInFilePanel": "Drop to open in file panel",
   "openingDroppedFile": "Opening {{name}}…",
-  "browserEngineNativeShort": "Native WebView",
-  "sessionTitleTip": "Yi Console Session ID: {{id}}\nDouble-click to rename, copy ID from More menu",
-  "sessionTitleTipWithExternal": "{{tool}} Session ID: {{externalId}}\nYi Console Session ID: {{id}}\nDouble-click to rename, copy ID from More menu"
+  "browserEngineNativeShort": "Native WebView"
 }
