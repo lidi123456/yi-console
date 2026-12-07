@@ -71,7 +71,7 @@ import { permLabel, permModes } from '../perm';
 import { nextPerm, PermPicker } from './PermPicker';
 import { ModelPicker, OPEN_MODEL } from './ModelPicker';
 import { QueueList } from './QueueList';
-import { bringSideChatToMain, deriveSideTitle, sideChatTitle, startSideChat } from '../sideChat';
+import { bringSideChatToMain, sideChatTitle, startSideChat } from '../sideChat';
 import { canReferenceSessions, referenceableSessions, referenceSession, sessionRefIds, settleSessionRefs } from '../sessionRefs';
 import { botCall, noteOwnerMessage } from '../bots';
 import { isDisconnectedOrTimeout, isUnknownMethod } from '../rpcError';
@@ -1008,11 +1008,6 @@ export function Composer({
         } else {
           payload = serializeContextMessage(transformed, curRefs);
         }
-      }
-      // Auto-name an untitled side chat from its first sent question so the tab label stays readable
-      if (curInfo.sideChat && !curInfo.title?.trim() && trimmed) {
-        const autoTitle = deriveSideTitle(trimmed);
-        if (autoTitle) rpc(hId, 'session.rename', { sessionId: sid, title: autoTitle }).catch(() => {});
       }
       const sendArgs = {
         sessionId: sid,

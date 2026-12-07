@@ -1,7 +1,7 @@
 use super::*;
 
 /// Extract the leading `/<command>` token when `text` starts with a slash command (not a Unix path like `/etc/hosts` or `//` comment).
-pub(super) fn leading_slash_token(text: &str) -> Option<&str> {
+pub(crate) fn leading_slash_token(text: &str) -> Option<&str> {
     let tok = text.trim_start().split_whitespace().next()?;
     let name = tok.strip_prefix('/')?;
     (!name.is_empty() && !name.contains('/')).then_some(name)
@@ -467,7 +467,7 @@ impl Hub {
         let naming_hint = if !is_control_slash
             && !is_sys_continue
             && info.mode == SessionMode::Structured
-            && info.parent_id.is_none()
+            && (info.parent_id.is_none() || info.side_chat)
             && info.bot.is_none()
             && info.review.is_none()
             && crate::mcp::supported(info.tool)
@@ -480,7 +480,9 @@ impl Hub {
             let title_eligible = crate::gitops::effective_session_auto_rename(&settings)
                 && crate::gitops::effective_allow_ai_session_rename(&settings)
                 && (title_empty || rt.title_auto.load(Ordering::Acquire));
-            let branch_wt = if crate::gitops::effective_worktree_naming_mode(&settings) == WorktreeNamingMode::Mcp
+            let branch_wt = if !info.side_chat
+                && info.parent_id.is_none()
+                && crate::gitops::effective_worktree_naming_mode(&settings) == WorktreeNamingMode::Mcp
                 && crate::gitops::effective_allow_ai_worktree_rename(&settings)
             {
                 live_wt.filter(|w| w.temporary_branch && !w.attached)
@@ -504,9 +506,15 @@ impl Hub {
                 }
                 (true, None) => {
                     let title_rules = crate::gitops::effective_session_naming_prompt(&settings);
-                    Some(format!(
-                        "<yi-session-naming>\nThis session does not have a title yet. Early in this turn, call `yi_call` (in `yi_console`) once with `{{\"action\":\"session.rename\",\"args\":{{\"title\":\"<concise title>\",\"onlyIfAuto\":true}}}}` to name the session. Do not call it again unless the user explicitly asks to rename.\nTitle naming rules:\n{title_rules}\n</yi-session-naming>"
-                    ))
+                    if info.side_chat && info.parent_id.is_some() {
+                        Some(format!(
+                            "<yi-session-naming>\nThis side chat does not have a title yet. Early in this turn, call `yi_call` (in `yi_console`) once with `{{\"action\":\"session.rename\",\"args\":{{\"title\":\"<concise title>\",\"onlyIfAuto\":true}}}}` to name this side chat based on the user's request in this turn (not the parent session). Do not call it again unless the user explicitly asks to rename.\nTitle naming rules:\n{title_rules}\n</yi-session-naming>"
+                        ))
+                    } else {
+                        Some(format!(
+                            "<yi-session-naming>\nThis session does not have a title yet. Early in this turn, call `yi_call` (in `yi_console`) once with `{{\"action\":\"session.rename\",\"args\":{{\"title\":\"<concise title>\",\"onlyIfAuto\":true}}}}` to name the session. Do not call it again unless the user explicitly asks to rename.\nTitle naming rules:\n{title_rules}\n</yi-session-naming>"
+                        ))
+                    }
                 }
                 (false, Some(wt)) => {
                     let expected = serde_json::to_string(&wt.branch).unwrap_or_else(|_| "\"\"".into());

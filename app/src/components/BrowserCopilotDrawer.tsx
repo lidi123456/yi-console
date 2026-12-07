@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { getT, useLang } from '../i18n';
-import { sideChatTitle, sideChatTools } from '../sideChat';
+import { sideChatTools } from '../sideChat';
 import { errorToast, useStore } from '../store';
 import { rpc } from '../transport';
 import { TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
@@ -39,14 +39,16 @@ export function BrowserCopilotDrawer({
   const copilotChats = (sessions ?? [])
     .filter((s) => s.parentId === sessionId && s.sideChat)
     .sort((a, b) => a.createdAt - b.createdAt);
-  const active = copilotChats.find((s) => s.id === selectedSideId) ?? copilotChats[copilotChats.length - 1] ?? null;
+  const activeIdx = copilotChats.findIndex((s) => s.id === selectedSideId);
+  const resolvedIdx = activeIdx >= 0 ? activeIdx : copilotChats.length - 1;
+  const active = resolvedIdx >= 0 ? copilotChats[resolvedIdx] : null;
+  const copilotLabel = (c: SessionInfo, idx: number) => c.title?.trim() || t('copilotDefaultTitle', { n: idx + 1 });
   const availableTools = sideChatTools(hostId);
 
   const createCopilot = async (tool: ToolKind) => {
     if (creating || !connected) return;
     setCreating(true);
     try {
-      const idx = copilotChats.length + 1;
       const created = await rpc<SessionInfo>(hostId, 'session.create', {
         tool,
         mode: 'structured',
@@ -55,7 +57,6 @@ export function BrowserCopilotDrawer({
         sideChat: true,
         browserUse: true,
         permissionMode: 'default',
-        title: t('copilotDefaultTitle', { n: idx }),
       });
       onSelectSide(created.id);
     } catch (e) {
@@ -112,8 +113,8 @@ export function BrowserCopilotDrawer({
               const r = e.currentTarget.getBoundingClientRect();
               openMenu(
                 { clientX: r.left, clientY: r.bottom + 4 },
-                copilotChats.map((c) => ({
-                  label: sideChatTitle(c),
+                copilotChats.map((c, idx) => ({
+                  label: copilotLabel(c, idx),
                   tool: c.tool,
                   active: c.id === active?.id,
                   run: () => onSelectSide(c.id),
@@ -122,7 +123,7 @@ export function BrowserCopilotDrawer({
             }}
           >
             {active && <ToolBadge tool={active.tool} size={14} />}
-            <span className="truncate">{active ? sideChatTitle(active) : t('copilotSelect')}</span>
+            <span className="truncate">{active ? copilotLabel(active, resolvedIdx) : t('copilotSelect')}</span>
             <Icon name="down" size={11} />
           </button>
         ) : (
@@ -167,6 +168,7 @@ export function BrowserCopilotDrawer({
             parentSessionId={sessionId}
             sideSessionId={active.id}
             hideBringBack
+            defaultTitle={t('copilotDefaultTitle', { n: resolvedIdx + 1 })}
             onDeleted={() => onSelectSide(null)}
           />
         </div>

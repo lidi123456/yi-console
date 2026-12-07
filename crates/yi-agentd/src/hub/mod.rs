@@ -11,7 +11,7 @@ mod tests;
 
 pub use emit::Emitter;
 pub use worktree::{EnterWorktreeOutcome, RenameSessionMetaOpts, RenameWorktreeOpts};
-pub(crate) use deliver::strip_handoff_prefix;
+pub(crate) use deliver::{leading_slash_token, strip_handoff_prefix};
 #[cfg(test)]
 pub(crate) use terminal::{codex_owners, kiro_owned, RunRef};
 

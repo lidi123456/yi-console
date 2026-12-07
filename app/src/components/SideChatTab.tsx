@@ -6,7 +6,6 @@ import { getT, useLang } from '../i18n';
 import { getActiveReviewId, setActiveReviewId } from '../reviewState';
 import {
   bringSideChatToMain,
-  deriveSideTitle,
   isSideChatBusy,
   sideChatMenuHint,
   sideChatNeedsDeleteConfirm,
@@ -380,6 +379,7 @@ export function SideChatPane({
   sideSessionId,
   visible = true,
   hideBringBack = false,
+  defaultTitle,
   navBtns,
   onOpenFile,
   onDeleted,
@@ -389,6 +389,7 @@ export function SideChatPane({
   sideSessionId: string;
   visible?: boolean;
   hideBringBack?: boolean;
+  defaultTitle?: string;
   navBtns?: ReactNode;
   onOpenFile?: (relPath: string, line?: number) => void;
   onDeleted: () => void;
@@ -417,6 +418,7 @@ export function SideChatPane({
       sideSessionId={sideSessionId}
       visible={visible}
       hideBringBack={hideBringBack}
+      defaultTitle={defaultTitle}
       navBtns={navBtns}
       onDeleted={onDeleted}
     />
@@ -429,6 +431,7 @@ function RegularSideChatPane({
   sideSessionId,
   visible = true,
   hideBringBack = false,
+  defaultTitle,
   navBtns,
   onDeleted,
 }: {
@@ -437,6 +440,7 @@ function RegularSideChatPane({
   sideSessionId: string;
   visible?: boolean;
   hideBringBack?: boolean;
+  defaultTitle?: string;
   navBtns?: ReactNode;
   onDeleted: () => void;
 }) {
@@ -483,10 +487,6 @@ function RegularSideChatPane({
     const body = raw.trim();
     if (!body || !connected || !info) return;
     try {
-      if (!info.title?.trim()) {
-        const autoTitle = deriveSideTitle(body);
-        if (autoTitle) rpc(hostId, 'session.rename', { sessionId: sideSessionId, title: autoTitle }).catch(() => {});
-      }
       await rpc(hostId, 'session.send', { sessionId: sideSessionId, text: body });
     } catch (err) {
       errorToast(err);
@@ -502,6 +502,8 @@ function RegularSideChatPane({
     rpc(hostId, 'session.rename', { sessionId: sideSessionId, title: next.trim() }).catch(errorToast);
   };
 
+  const displayTitle = info?.title?.trim() || defaultTitle || sideChatTitle(info);
+
   const remove = async () => {
     if (!info) {
       onDeleted();
@@ -511,7 +513,7 @@ function RegularSideChatPane({
     if (used) {
       const ok = await askConfirm({
         title: tx('sideChatDelete'),
-        message: tx('sideChatDeleteConfirm', { title: sideChatTitle(info) }),
+        message: tx('sideChatDeleteConfirm', { title: displayTitle }),
         danger: true,
       });
       if (!ok) return;
@@ -547,7 +549,7 @@ function RegularSideChatPane({
             onDoubleClick={rename}
             onClick={rename}
           >
-            {sideChatTitle(info)}
+            {displayTitle}
           </button>
           <span className="wp-side-sub muted hide-mobile">· {tx('sideChatHiddenBadge')}</span>
         </div>

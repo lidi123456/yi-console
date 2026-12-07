@@ -6759,3 +6759,251 @@ async fn slash_workflow_naming_hint_and_persisted_title_auto() {
     let wt_entered = hub.enter_worktree(sid_wt_seed, None, None, None).unwrap();
     assert_eq!(wt_entered.worktree.as_ref().unwrap().branch, "fix/login-timeout");
 }
+
+#[tokio::test]
+async fn side_chat_auto_rename_hint_and_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().to_string_lossy().into_owned();
+    let mut settings = DaemonSettings::default();
+    settings.session_naming_prompt = Some("Keep titles under 16 chars".into());
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+    let tickets_dir = tmp.path().join("tickets");
+    let cmcp = crate::console_mcp::ConsoleMcp::new(tickets_dir.clone());
+    let ticket_of = |sid: &str| {
+        cmcp.ensure_session(sid, tmp.path(), false).unwrap();
+        let v: Value =
+            serde_json::from_slice(&std::fs::read(tickets_dir.join(format!("{sid}.json"))).unwrap()).unwrap();
+        v["ticket"].as_str().unwrap().to_string()
+    };
+
+    // Parent session with an existing title and history
+    let _rx_parent = live(&hub, "parent-main", SessionMode::Structured, SessionStatus::Idle, 1);
+    {
+        let rt = hub.get("parent-main").unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = cwd.clone();
+        i.title = "排查 frameToImageV2 流程".into();
+        hub.store.save_session(&i).unwrap();
+    }
+    hub.emit("parent-main", 0, EventBody::UserMessage { text: "排查线上接口缓存".into(), images: vec![], origin: None });
+
+    // 1) Untitled regular side chat (in read-only plan mode) gets <yi-side-context> + side-chat <yi-session-naming>,
+    //    never worktree.rename, and allows AI session.rename(onlyIfAuto: true) without touching parent title.
+    let sid_side = "side-auto-1";
+    let mut rx_side = live(&hub, sid_side, SessionMode::Structured, SessionStatus::Idle, 2);
+    {
+        let rt = hub.get(sid_side).unwrap();
+        {
+            let mut i = rt.info.lock().unwrap();
+            i.cwd = cwd.clone();
+            i.tool = ToolKind::Codex;
+            i.parent_id = Some("parent-main".into());
+            i.side_chat = true;
+            i.permission_mode = Some("plan".into());
+            hub.store.save_session(&i).unwrap();
+        }
+        rt.turn.lock().unwrap().side_context_pending = true;
+    }
+    let rt_side = hub.get(sid_side).unwrap();
+    let q1 = "你来核对下主会话的自测用例和过程，看看有没有遗漏，或者有问题的地方";
+    hub.deliver(&rt_side, &hub.info(sid_side).unwrap(), q1, vec![], vec![], None).unwrap();
+    let sent_side = match rx_side.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(sent_side.contains("<yi-side-context>"), "{sent_side}");
+    assert!(sent_side.contains("<yi-session-naming>"), "{sent_side}");
+    assert!(sent_side.contains("This side chat does not have a title yet."), "{sent_side}");
+    assert!(sent_side.contains("(not the parent session)"), "{sent_side}");
+    assert!(sent_side.contains("\"action\":\"session.rename\""), "{sent_side}");
+    assert!(sent_side.contains("\"onlyIfAuto\":true"), "{sent_side}");
+    assert!(sent_side.contains("Keep titles under 16 chars"), "{sent_side}");
+    assert!(!sent_side.contains("worktree.rename"), "{sent_side}");
+    assert_eq!(strip_handoff_prefix(&sent_side), q1);
+
+    // Fallback title is populated immediately with title_auto=true and clean stored UserMessage
+    let before_ai = hub.info(sid_side).unwrap();
+    assert_eq!(before_ai.title, truncate(q1, 80));
+    assert!(before_ai.title_auto);
+
+    let tok_side = ticket_of(sid_side);
+    let ren_res = cmcp
+        .mcp(
+            &hub,
+            sid_side,
+            &tok_side,
+            json!({
+                "method": "tools/call",
+                "params": {"name": "yi_call", "arguments": {"action": "session.rename", "args": {"title": "核对主会话自测用例", "onlyIfAuto": true}}}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ren_res["isError"], false, "{ren_res}");
+    assert_eq!(ren_res["structuredContent"]["title"], "核对主会话自测用例");
+    assert_eq!(ren_res["structuredContent"]["titleChanged"], true);
+    let after_ai = hub.info(sid_side).unwrap();
+    assert_eq!(after_ai.title, "核对主会话自测用例");
+    assert!(!after_ai.title_auto);
+    assert_eq!(hub.info("parent-main").unwrap().title, "排查 frameToImageV2 流程");
+
+    // Second turn does not re-inject naming hint, and another onlyIfAuto call skips cleanly
+    hub.emit(sid_side, 0, EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
+    hub.deliver(&rt_side, &hub.info(sid_side).unwrap(), "顺便看下日志字段", vec![], vec![], None).unwrap();
+    let sent_side_2 = match rx_side.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(!sent_side_2.contains("<yi-session-naming>"), "{sent_side_2}");
+    let skip_res = cmcp
+        .mcp(
+            &hub,
+            sid_side,
+            &tok_side,
+            json!({
+                "method": "tools/call",
+                "params": {"name": "yi_call", "arguments": {"action": "session.rename", "args": {"title": "不应覆盖", "onlyIfAuto": true}}}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(skip_res["isError"], false, "{skip_res}");
+    assert_eq!(skip_res["structuredContent"]["titleChanged"], false);
+    assert_eq!(hub.info(sid_side).unwrap().title, "核对主会话自测用例");
+
+    // 2) Manually renamed side chat before first send skips <yi-session-naming>
+    let sid_manual = "side-manual-1";
+    let mut rx_manual = live(&hub, sid_manual, SessionMode::Structured, SessionStatus::Idle, 3);
+    {
+        let rt = hub.get(sid_manual).unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = cwd.clone();
+        i.parent_id = Some("parent-main".into());
+        i.side_chat = true;
+        hub.store.save_session(&i).unwrap();
+    }
+    hub.rename(sid_manual, "自定义旁路名").unwrap();
+    let rt_manual = hub.get(sid_manual).unwrap();
+    hub.deliver(&rt_manual, &hub.info(sid_manual).unwrap(), "问个小问题", vec![], vec![], None).unwrap();
+    let sent_manual = match rx_manual.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(!sent_manual.contains("<yi-session-naming>"), "{sent_manual}");
+
+    // 3) Review side chat never receives <yi-session-naming> and refuses session.rename
+    let sid_rev = "side-review-1";
+    let mut rx_rev = live(&hub, sid_rev, SessionMode::Structured, SessionStatus::Idle, 4);
+    {
+        let rt = hub.get(sid_rev).unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = cwd.clone();
+        i.parent_id = Some("parent-main".into());
+        i.side_chat = true;
+        i.review = Some(ReviewMeta {
+            scope: "uncommitted".into(),
+            uncommitted_filter: None,
+            base: None,
+            target: None,
+            include_uncommitted: None,
+            merge_base: None,
+            base_rev: None,
+            end_rev: None,
+            commits: vec![],
+            contiguous: None,
+            range_expr: None,
+            scope_label: Some("Uncommitted".into()),
+            included_files: vec![],
+            excluded_files: vec![],
+            total_files_count: None,
+        });
+        hub.store.save_session(&i).unwrap();
+    }
+    let rt_rev = hub.get(sid_rev).unwrap();
+    hub.deliver(&rt_rev, &hub.info(sid_rev).unwrap(), "review diff", vec![], vec![], None).unwrap();
+    let sent_rev = match rx_rev.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(!sent_rev.contains("<yi-session-naming>"), "{sent_rev}");
+    let tok_rev = ticket_of(sid_rev);
+    let rev_ren = cmcp
+        .mcp(
+            &hub,
+            sid_rev,
+            &tok_rev,
+            json!({
+                "method": "tools/call",
+                "params": {"name": "yi_call", "arguments": {"action": "session.rename", "args": {"title": "Blocked"}}}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_ren["isError"], true, "{rev_ren}");
+
+    // 4) Non-Codex side chat starting with workflow slash keeps '/' at byte 0, defers side context, appends naming suffix
+    let sid_slash = "side-slash-1";
+    let mut rx_slash = live(&hub, sid_slash, SessionMode::Structured, SessionStatus::Idle, 5);
+    {
+        let rt = hub.get(sid_slash).unwrap();
+        {
+            let mut i = rt.info.lock().unwrap();
+            i.cwd = cwd.clone();
+            i.tool = ToolKind::Antigravity;
+            i.parent_id = Some("parent-main".into());
+            i.side_chat = true;
+            hub.store.save_session(&i).unwrap();
+        }
+        rt.turn.lock().unwrap().side_context_pending = true;
+    }
+    let rt_slash = hub.get(sid_slash).unwrap();
+    hub.deliver(&rt_slash, &hub.info(sid_slash).unwrap(), "/plan 核对边界用例", vec![], vec![], None).unwrap();
+    let sent_slash = match rx_slash.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(sent_slash.starts_with("/plan 核对边界用例\n\n<yi-session-naming>"), "{sent_slash}");
+    assert!(sent_slash.contains("This side chat does not have a title yet."), "{sent_slash}");
+    assert!(sent_slash.ends_with("</yi-session-naming>"), "{sent_slash}");
+    assert_eq!(strip_handoff_prefix(&sent_slash), "/plan 核对边界用例");
+    assert!(rt_slash.turn.lock().unwrap().side_context_pending, "side context stays deferred behind leading /");
+
+    // 5) Disabling session_auto_rename suppresses first-turn hint on side chats while explicit rename still works
+    {
+        let mut s = hub.settings.write().unwrap();
+        s.session_auto_rename = Some(false);
+        s.allow_ai_session_rename = Some(true);
+    }
+    let sid_off = "side-auto-off";
+    let mut rx_off = live(&hub, sid_off, SessionMode::Structured, SessionStatus::Idle, 6);
+    {
+        let rt = hub.get(sid_off).unwrap();
+        let mut i = rt.info.lock().unwrap();
+        i.cwd = cwd.clone();
+        i.parent_id = Some("parent-main".into());
+        i.side_chat = true;
+        hub.store.save_session(&i).unwrap();
+    }
+    let rt_off = hub.get(sid_off).unwrap();
+    hub.deliver(&rt_off, &hub.info(sid_off).unwrap(), "随口问一句", vec![], vec![], None).unwrap();
+    let sent_off = match rx_off.try_recv().unwrap() {
+        AdapterCmd::Send(p) => p.text,
+        other => panic!("expected Send, got {other:?}"),
+    };
+    assert!(!sent_off.contains("<yi-session-naming>"), "{sent_off}");
+    let tok_off = ticket_of(sid_off);
+    let verbal = cmcp
+        .mcp(
+            &hub,
+            sid_off,
+            &tok_off,
+            json!({
+                "method": "tools/call",
+                "params": {"name": "yi_call", "arguments": {"action": "session.rename", "args": {"title": "口头改名生效"}}}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(verbal["isError"], false, "{verbal}");
+    assert_eq!(hub.info(sid_off).unwrap().title, "口头改名生效");
+}

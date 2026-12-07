@@ -44,7 +44,7 @@
   "worktreeRoot": "worktree 根目录",
   "worktreeRootHint": "Bot 派出的任务默认各用一个 git worktree，放在这个目录下（按仓库分子目录）。留空使用 ~/.yi-console/worktrees；修改后只影响新任务。",
   "sessionAutoRename": "首轮自动命名会话标题",
-  "sessionAutoRenameHint": "新建未填标题的会话（不限是否 Git 目录）在首轮发送消息时，由当前 AI 通过 session.rename 生成简洁标题；不会覆盖已手动改名的标题。",
+  "sessionAutoRenameHint": "新建未填标题的会话与旁路会话（不限是否 Git 目录）在首轮发送消息时，由当前 AI 通过 session.rename 生成简洁标题；不会覆盖已手动改名的标题。",
   "sessionNamingMcpDisabledHint": "当前已关闭 AI 通过 MCP 修改会话标题，首轮自动命名将暂停生效（仅使用首条消息截断作为标题）。",
   "sessionNamingPrompt": "会话命名提示词",
   "sessionNamingPromptHint": "自定义首轮会话标题命名规则（留空使用内置默认规范；仅作用于命名规则，不影响 MCP 调用格式与防覆盖守卫）。",

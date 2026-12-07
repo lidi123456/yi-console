@@ -56,7 +56,6 @@ export async function startSideChat(opts: {
     return null;
   }
   const sameTool = tool === parent.tool;
-  const title = prompt ? deriveSideTitle(prompt) : '';
   const created = await rpc<SessionInfo>(hostId, 'session.create', {
     tool,
     mode: 'structured',
@@ -67,7 +66,6 @@ export async function startSideChat(opts: {
     ...(sameTool && parent.model ? { model: parent.model } : {}),
     ...(sameTool && parent.effort ? { effort: parent.effort } : {}),
     ...(sameTool && parent.accountId ? { accountId: parent.accountId } : {}),
-    ...(title ? { title } : {}),
     ...(prompt ? { prompt } : {}),
   });
   openFileInPanel(hostId, parent.id, sideTabPath(created.id));

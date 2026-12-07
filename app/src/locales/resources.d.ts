@@ -5224,7 +5224,7 @@ export default interface Resources {
     "saved": "Saved",
     "savedCommandsForThisHost": "Saved commands for this host. Type / at the start of any session input to insert one, then edit it. Stored on this machine’s yi-agentd, so phones and computers share them.",
     "sessionAutoRename": "Auto-name untitled sessions on first turn",
-    "sessionAutoRenameHint": "For new untitled sessions (in any directory, Git or non-Git), asks the AI to set a concise title via session.rename on the first turn without overwriting manual titles.",
+    "sessionAutoRenameHint": "For new untitled sessions and side chats (in any directory, Git or non-Git), asks the AI to set a concise title via session.rename on the first turn without overwriting manual titles.",
     "sessionNamingMcpDisabledHint": "AI session title renaming via MCP is disabled, so first-turn auto-naming is paused (new sessions fall back to the first-line message excerpt).",
     "sessionNamingPrompt": "Session naming prompt",
     "sessionNamingPromptHint": "Custom rules for AI session title naming (leave empty for the built-in default; only affects naming rules, never MCP call syntax or safety guards).",

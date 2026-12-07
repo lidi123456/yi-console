@@ -292,21 +292,12 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
             spec.fork_session = false;
             spec.resume = None;
             let fallback = spec.fork_fallback_handoff.take();
-            if let Some(fb) = fallback {
-                if let Some(first) = st.queue.first_mut() {
-                    let clean = crate::hub::strip_handoff_prefix(&first.text).to_string();
-                    first.text = if clean.is_empty() {
-                        fb
-                    } else {
-                        format!("{fb}\n\n{clean}")
-                    };
-                    em.fork_fallback(None);
-                } else {
-                    em.fork_fallback(Some(fb));
-                }
-            } else {
-                em.fork_fallback(None);
-            }
+            let deferred = match (fallback, st.queue.first_mut()) {
+                (Some(fb), Some(first)) => apply_fork_fallback_prompt(&mut first.text, fb),
+                (fb, None) => fb,
+                (None, Some(_)) => None,
+            };
+            em.fork_fallback(deferred);
             carry_queue = st.queue;
             continue;
         }
@@ -323,6 +314,38 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
         em.exited(msg);
         return;
     }
+}
+
+/// Strip only leading `<yi-side-context>` blocks, keeping `<yi-session-naming>` and user text intact.
+fn strip_side_context_prefix(text: &str) -> &str {
+    const OPEN: &str = "<yi-side-context>";
+    const CLOSE: &str = "</yi-side-context>";
+    let mut t = text.trim();
+    while t.starts_with(OPEN) {
+        if let Some(idx) = t.find(CLOSE) {
+            t = t[idx + CLOSE.len()..].trim();
+        } else {
+            break;
+        }
+    }
+    t
+}
+
+/// Rewrite the first queued prompt when Claude native `--fork-session` falls back to a fresh session.
+/// Preserves `<yi-session-naming>` (prefix or suffix); when the prompt starts with a slash command,
+/// keeps `/` at byte 0 and returns `Some(fb)` so the hub defers the portable digest to the next turn.
+fn apply_fork_fallback_prompt(first_text: &mut String, fb: String) -> Option<String> {
+    let rest = strip_side_context_prefix(first_text).to_string();
+    if crate::hub::leading_slash_token(&rest).is_some() {
+        *first_text = rest;
+        return Some(fb);
+    }
+    *first_text = if rest.is_empty() {
+        fb
+    } else {
+        format!("{fb}\n\n{rest}")
+    };
+    None
 }
 
 fn user_msg(p: &Prompt) -> Value {
@@ -1401,6 +1424,38 @@ mod tests {
             })
             .collect();
         assert_eq!(phases, vec!["start", "failed", "start"]);
+    }
+
+    #[test]
+    fn fork_fallback_prompt_preserves_session_naming_and_defers_leading_slash() {
+        let fb = "<yi-side-context>\nportable parent history\n</yi-side-context>".to_string();
+        let naming = "<yi-session-naming>\nThis side chat does not have a title yet.\n</yi-session-naming>";
+
+        // 1) Normal prompt with native framing + <yi-session-naming>: replaces only <yi-side-context>
+        let mut p1 = format!("<yi-side-context>\nnative fork framing\n</yi-side-context>\n\n{naming}\n\n核对自测用例");
+        assert!(apply_fork_fallback_prompt(&mut p1, fb.clone()).is_none());
+        assert_eq!(p1, format!("{fb}\n\n{naming}\n\n核对自测用例"));
+
+        // 2) Normal prompt without naming hint
+        let mut p2 = "<yi-side-context>\nnative fork framing\n</yi-side-context>\n\ncheck timeout".to_string();
+        assert!(apply_fork_fallback_prompt(&mut p2, fb.clone()).is_none());
+        assert_eq!(p2, format!("{fb}\n\ncheck timeout"));
+
+        // 3) Leading slash workflow command with trailing <yi-session-naming>: keeps `/` at byte 0 and defers fb
+        let mut p3 = format!("/plan 核对边界\n\n{naming}");
+        let deferred = apply_fork_fallback_prompt(&mut p3, fb.clone());
+        assert_eq!(deferred.as_deref(), Some(fb.as_str()));
+        assert_eq!(p3, format!("/plan 核对边界\n\n{naming}"));
+
+        // 4) Image-only prompt with naming hint and empty user text
+        let mut p4 = format!("<yi-side-context>\nnative fork framing\n</yi-side-context>\n\n{naming}");
+        assert!(apply_fork_fallback_prompt(&mut p4, fb.clone()).is_none());
+        assert_eq!(p4, format!("{fb}\n\n{naming}"));
+
+        // 5) Image-only prompt without naming hint
+        let mut p5 = "<yi-side-context>\nnative fork framing\n</yi-side-context>".to_string();
+        assert!(apply_fork_fallback_prompt(&mut p5, fb.clone()).is_none());
+        assert_eq!(p5, fb);
     }
 }
 
