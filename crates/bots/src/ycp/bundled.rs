@@ -244,8 +244,67 @@ pub fn ensure_bundled_extensions(data_dir: &Path) -> Option<PathBuf> {
     Some(root.join("connectors"))
 }
 
+fn prune_stale_bundled_connectors(connectors_dir: &Path) {
+    let rd = match fs::read_dir(connectors_dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            eprintln!(
+                "[yi-bots] failed to read bundled connectors dir {} for pruning: {e}",
+                connectors_dir.display()
+            );
+            return;
+        }
+    };
+    for entry in rd {
+        let entry = match entry {
+            Ok(ent) => ent,
+            Err(e) => {
+                eprintln!(
+                    "[yi-bots] failed to inspect entry under {}: {e}",
+                    connectors_dir.display()
+                );
+                continue;
+            }
+        };
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        if name.starts_with('.') || is_expected_connector_dir(&name) {
+            continue;
+        }
+        let p = entry.path();
+        match fs::symlink_metadata(&p) {
+            Ok(meta) => {
+                let res = if meta.file_type().is_symlink() {
+                    fs::remove_file(&p).or_else(|_| fs::remove_dir(&p))
+                } else if meta.is_dir() {
+                    fs::remove_dir_all(&p)
+                } else {
+                    fs::remove_file(&p)
+                };
+                if let Err(e) = res {
+                    eprintln!(
+                        "[yi-bots] failed to prune stale bundled entry {}: {e}",
+                        p.display()
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "[yi-bots] failed to stat stale bundled entry {}: {e}",
+                    p.display()
+                );
+            }
+        }
+    }
+}
+
 fn materialize_bundled(data_dir: &Path, root: &Path, stamp: &str) -> anyhow::Result<()> {
     ensure_safe_dir(data_dir, Path::new(BUNDLED_DIR_NAME), true)?;
+    // Prune stale or mismatched-case connector directories BEFORE writing BUNDLED_FILES so
+    // case-insensitive filesystems (Windows/macOS) never delete freshly materialized connectors.
+    let connectors_dir = ensure_safe_dir(root, Path::new("connectors"), false)?;
+    prune_stale_bundled_connectors(&connectors_dir);
+
     for (rel, content) in BUNDLED_FILES {
         let rel_path = Path::new(rel);
         if let Some(parent) = rel_path.parent() {
@@ -255,28 +314,6 @@ fn materialize_bundled(data_dir: &Path, root: &Path, stamp: &str) -> anyhow::Res
         }
         let target = root.join(rel_path);
         write_atomic(&target, content, false)?;
-    }
-    let connectors_dir = ensure_safe_dir(root, Path::new("connectors"), false)?;
-    if let Ok(rd) = fs::read_dir(&connectors_dir) {
-        for entry in rd.flatten() {
-            let fname = entry.file_name();
-            let name = fname.to_string_lossy();
-            if name.starts_with('.') || is_expected_connector_dir(&name) {
-                continue;
-            }
-            let p = entry.path();
-            if let Ok(meta) = fs::symlink_metadata(&p) {
-                if meta.file_type().is_symlink() {
-                    if fs::remove_file(&p).is_err() {
-                        let _ = fs::remove_dir(&p);
-                    }
-                } else if meta.is_file() {
-                    let _ = fs::remove_file(&p);
-                } else if meta.is_dir() {
-                    let _ = fs::remove_dir_all(&p);
-                }
-            }
-        }
     }
     write_atomic(&root.join(STAMP_FILE), stamp, false)?;
     Ok(())
@@ -367,6 +404,27 @@ mod tests {
             .expect("feishu-bot manifest present");
         assert_eq!(feishu.name, "Custom User Feishu");
         assert_eq!(feishu.dir, user_override.display().to_string());
+    }
+
+    #[test]
+    fn ensure_bundled_extensions_prunes_mismatched_case_dir_before_writing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wrong_case_dir = bundled_connectors_dir(tmp.path()).join("Feishu-Bot");
+        fs::create_dir_all(&wrong_case_dir).unwrap();
+        fs::write(wrong_case_dir.join("manifest.json"), r#"{"id":"feishu-bot","name":"Stale"}"#).unwrap();
+        fs::write(bundled_root(tmp.path()).join(STAMP_FILE), "stale-stamp").unwrap();
+
+        let connectors_dir = ensure_bundled_extensions(tmp.path()).expect("bundled dir materialized");
+        assert!(
+            connectors_dir.join("feishu-bot").join("main.py").is_file(),
+            "feishu-bot must exist after pruning mismatched-case directory before writing"
+        );
+        assert!(
+            is_valid_bundled_tree(&bundled_root(tmp.path()), bundle_stamp()),
+            "bundled tree must be valid with exact lowercase connector directory names"
+        );
+        let found = discover_manifests_in_roots(vec![connectors_dir]);
+        assert!(found.iter().any(|m| m.id == "feishu-bot"));
     }
 
     #[cfg(unix)]

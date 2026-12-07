@@ -2,7 +2,7 @@
 
 English: [Writing Bot External Connectors (YCP v1.0)](connectors.en.md)
 
-Yi Console 使用语言无关的 **Yi Connector Protocol (YCP v1.0)** 连接各类外部应用（飞书机器人、个人飞书桥接、邮件、Slack、GitHub、企业内部系统、自定义脚本等）。
+Yi Console 使用语言无关的 **Yi Connector Protocol (YCP v1.0)** 连接各类外部应用（飞书机器人、邮件、Slack、GitHub、企业内部系统、自定义脚本等）。
 
 外部连接器**无需编译进 Yi Console**，也不受编程语言限制（Python / TypeScript / Go / Rust / 任意支持 WebSocket 或 Stdio 的语言均可），统一与本机守护进程 `yi-agentd` 双向通信。
 

@@ -2,7 +2,7 @@
 
 中文：[编写 Bot 外部连接器（YCP v1.0）](connectors.md)
 
-Yi Console connects external apps (Feishu/Lark bots, personal Feishu bridges, email, Slack, GitHub, internal tools, and custom scripts) via the language-agnostic **Yi Connector Protocol (YCP v1.0)**.
+Yi Console connects external apps (Feishu/Lark bots, email, Slack, GitHub, internal tools, and custom scripts) via the language-agnostic **Yi Connector Protocol (YCP v1.0)**.
 
 External connectors do **not** need to be compiled into Yi Console and can be written in any language (Python, TypeScript, Go, Rust, etc.) that speaks JSON-RPC 2.0 over WebSocket or Stdio to the local `yi-agentd` daemon.
 
