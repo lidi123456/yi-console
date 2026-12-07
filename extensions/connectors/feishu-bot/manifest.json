@@ -1,0 +1,37 @@
+{
+  "id": "feishu-bot",
+  "name": "Feishu / Lark Open Platform Bot",
+  "version": "1.0.0",
+  "category": "messaging",
+  "icon": "feishu",
+  "group": "feishu",
+  "groupName": "Feishu / Lark",
+  "setup": {
+    "modeLabel": "Enterprise Bot",
+    "recommended": true,
+    "authType": "credentials",
+    "docsUrl": "https://open.feishu.cn/app",
+    "summary": "Receive Feishu messages and approve actions directly inside Feishu cards.",
+    "steps": [
+      "Create a Custom App in Feishu Open Platform and enable the Bot capability.",
+      "Under Events & Callbacks, choose Persistent Connection (WebSocket) and subscribe to im.message.receive_v1.",
+      "Grant im:message and im:message.group_at_msg permissions and publish a version."
+    ],
+    "supportsOwnerClaim": true
+  },
+  "description": "Connects a Feishu/Lark enterprise bot via official persistent WebSocket long-connection: receives messages, renders interactive confirmation cards, handles card callbacks, and exposes a standard Feishu MCP server.",
+  "language": "python",
+  "capabilities": ["inbox", "outbox", "outbox.interactive", "outbox.update", "interactions", "mcp", "resources.context", "resources.media"],
+  "command": ["python3", "main.py"],
+  "configSchema": {
+    "type": "object",
+    "required": ["appId", "appSecret"],
+    "properties": {
+      "appId": { "type": "string", "title": "App ID (cli_...)" },
+      "appSecret": { "type": "string", "title": "App Secret", "x-secret": true },
+      "domain": { "type": "string", "title": "API Domain", "default": "https://open.feishu.cn" },
+      "defaultChatId": { "type": "string", "title": "Default Chat ID (oc_...) for proactive notifications" },
+      "ownerOpenId": { "type": "string", "title": "Owner Open ID (ou_...) for DM confirmation cards" }
+    }
+  }
+}

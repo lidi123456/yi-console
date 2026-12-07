@@ -1,18 +1,19 @@
-// Overview board grouped by Bot: every Bot of this app and of the remote desktops, the ones that need you first.
+// Overview board grouped by Bot across all connected hosts, showing pending Interactions first.
 
 import { getT, useLang } from '../i18n';
 import { errorToast, useStore } from '../store';
-import { ACTIVE_TASK, botCall, useBots, type BotEntry, type TaskRow } from '../bots';
+import { ACTIVE_TASK, botCall, requestBotSuggestionsDrawer, useBots, type BotEntry, type TaskRow } from '../bots';
 import {
+  InteractionCard,
   TaskAnsweredBanner,
   TaskQuestionCard,
   answeredWaitingTasks,
   botDot,
   botMenu,
   botStateLabel,
-  localHost,
   needsYouCount,
   openOn,
+  pendingInteractions,
   questionTasks,
   taskDot,
   taskMenu,
@@ -28,11 +29,9 @@ const t = getT('bots');
 interface Row {
   b: BotEntry;
   src: string;
-  /** Device name for remote desktops */
   device?: string;
 }
 
-/** Needs you (including pending changes, drafts, secrets, decision cards), then error, busy, idle, disabled */
 function rank(b: BotEntry) {
   if (needsYouCount(b) > 0 || b.tasks.some((x) => x.state === 'needsYou')) return 0;
   if (b.state === 'error') return 1;
@@ -41,16 +40,18 @@ function rank(b: BotEntry) {
 }
 
 export function useBotRows(): Row[] {
-  const st = useBots((s) => s);
+  const byHost = useBots((s) => s.byHost);
+  const hosts = useStore((s) => s.hosts);
   const rows: Row[] = [];
-  for (const b of st.list ?? []) rows.push({ b, src: '' });
-  for (const r of st.remotes) for (const b of r.list ?? []) rows.push({ b, src: r.key, device: r.name });
+  for (const [hid, entry] of Object.entries(byHost)) {
+    const device = hid === 'local' ? undefined : (hosts.find((h) => h.config.id === hid)?.config.name ?? hid);
+    for (const b of entry.list ?? []) rows.push({ b, src: hid, device });
+  }
   return rows.sort((x, y) => rank(x.b) - rank(y.b) || x.b.config.name.localeCompare(y.b.config.name));
 }
 
 function BoardTask({ task, src }: { task: TaskRow; src: string }) {
   const dot = taskDot(task.state);
-  const hostName = useStore((s) => s.hosts.find((h) => h.config.id === localHost(src, task.host))?.config.name ?? task.host);
   return (
     <button
       className="bot-card-task"
@@ -66,7 +67,6 @@ function BoardTask({ task, src }: { task: TaskRow; src: string }) {
           <span className="muted small truncate">{task.lastReport.summary}</span>
         ) : null}
       </span>
-      <span className="muted small">{hostName}</span>
       {dot === 'busy' ? <StatusSpinner size={12} /> : dot && <span className={`sdot sdot-${dot}`} />}
       <span className="small">{taskStateLabel(task.state)}</span>
     </button>
@@ -75,6 +75,7 @@ function BoardTask({ task, src }: { task: TaskRow; src: string }) {
 
 function BotCard({ b, src, device }: Row) {
   const dot = botDot(b);
+  const interactions = pendingInteractions(b);
   const questions = questionTasks(b);
   const answered = answeredWaitingTasks(b);
   const attn = visibleAttention(b);
@@ -89,6 +90,7 @@ function BotCard({ b, src, device }: Row) {
         <button className="bot-card-name" onClick={() => b.session && openOn(src, b.session.host, b.session.sessionId)} title={t('openBotSession')}>
           {b.config.name}
         </button>
+        {b.config.dryRun && <span className="pill">{t('dryRunBadge')}</span>}
         {device && <span className="pill">{device}</span>}
         <span className="grow" />
         {dot === 'busy' ? <StatusSpinner size={12} /> : dot && <span className={`sdot sdot-${dot}`} />}
@@ -105,6 +107,9 @@ function BotCard({ b, src, device }: Row) {
         </button>
       </div>
       {b.state === 'error' && b.error && <div className="bot-card-err small">{b.error}</div>}
+      {interactions.slice(0, 2).map((item) => (
+        <InteractionCard key={item.id} item={item} src={src} compact />
+      ))}
       {questions.map((qt) => (
         <TaskQuestionCard key={qt.id} task={qt} src={src} showTaskLink compact />
       ))}
@@ -124,8 +129,22 @@ function BotCard({ b, src, device }: Row) {
       {[...active, ...ready].map((x) => (
         <BoardTask key={x.id} task={x} src={src} />
       ))}
-      {active.length === 0 && ready.length === 0 && attn.length === 0 && questions.length === 0 && <div className="muted small">{t('boardIdle')}</div>}
+      {active.length === 0 && ready.length === 0 && attn.length === 0 && questions.length === 0 && interactions.length === 0 && (
+        <div className="muted small">{t('boardIdle')}</div>
+      )}
       <div className="bot-card-foot muted small">
+        {(b.openSuggestions ?? 0) > 0 && (
+          <button
+            type="button"
+            className="link-btn small"
+            onClick={() => {
+              if (b.session) openOn(src, b.session.host, b.session.sessionId);
+              requestBotSuggestionsDrawer(src, b.config.id);
+            }}
+          >
+            {t('lookAroundPillCount', { n: b.openSuggestions ?? 0 })}
+          </button>
+        )}
         {b.waiting > 0 && <span>{t('boardWaiting', { n: b.waiting })}</span>}
         {endedToday > 0 && <span>{t('boardEndedToday', { n: endedToday })}</span>}
       </div>

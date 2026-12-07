@@ -537,6 +537,7 @@ fn match_prefix_block_end(trimmed: &str) -> Option<usize> {
         "yi-side-context",
         "yi-session-naming",
         "notes",
+        "soul-updated",
         "memories",
         "sops",
         "sops-updated",
@@ -2653,9 +2654,9 @@ mod tests {
         ]));
 
         // 2) Handoff and Bot sync prefixes stay intact and $other-skill inside them is ignored
-        let with_handoff = "<yi-account-handoff>\nUser: used $other-skill\n</yi-account-handoff>\n\n<notes>\n$other-skill\n</notes>\n\n<memories>\n$other-skill\n</memories>\n\n<sops>\n$other-skill\n</sops>\n\n<sops-updated summary=\"cleared\">\nRemoved $other-skill\n</sops-updated>\n\n/my-skill continue";
+        let with_handoff = "<yi-account-handoff>\nUser: used $other-skill\n</yi-account-handoff>\n\n<notes>\n$other-skill\n</notes>\n\n<soul-updated>\n$other-skill\n</soul-updated>\n\n<memories>\n$other-skill\n</memories>\n\n<sops>\n$other-skill\n</sops>\n\n<sops-updated summary=\"cleared\">\nRemoved $other-skill\n</sops-updated>\n\n/my-skill continue";
         let (rewritten, extra) = prepare_skill_inputs(with_handoff, &skills);
-        assert_eq!(rewritten, "<yi-account-handoff>\nUser: used $other-skill\n</yi-account-handoff>\n\n<notes>\n$other-skill\n</notes>\n\n<memories>\n$other-skill\n</memories>\n\n<sops>\n$other-skill\n</sops>\n\n<sops-updated summary=\"cleared\">\nRemoved $other-skill\n</sops-updated>\n\n$my-skill continue");
+        assert_eq!(rewritten, "<yi-account-handoff>\nUser: used $other-skill\n</yi-account-handoff>\n\n<notes>\n$other-skill\n</notes>\n\n<soul-updated>\n$other-skill\n</soul-updated>\n\n<memories>\n$other-skill\n</memories>\n\n<sops>\n$other-skill\n</sops>\n\n<sops-updated summary=\"cleared\">\nRemoved $other-skill\n</sops-updated>\n\n$my-skill continue");
         assert_eq!(extra, vec![json!({"type": "skill", "name": "my-skill", "path": "/skills/my-skill/SKILL.md"})]);
 
         // 2b) First-turn <yi-session-naming> prefix is skipped so Codex /<skill> runs cleanly

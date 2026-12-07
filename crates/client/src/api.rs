@@ -338,7 +338,9 @@ pub struct ClientHub {
     devtools: Mutex<HashMap<String, Arc<DevToolsProxy>>>,
     /// File server for previewing HTML in browser tabs (see preview.rs)
     previews: crate::preview::Previews,
-    /// Local services of the desktop app (Bots, Notes, ...), see ext.rs
+    #[cfg(test)]
+    test_cmd_hook: Mutex<Option<Arc<dyn Fn(&str, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>> + Send + Sync>>>,
+    /// Local services of the desktop app (Notes, ...), see ext.rs
     exts: Mutex<Vec<Arc<dyn crate::ext::Extension>>>,
     /// Mobile power-saving & native notification behavior enabled
     mobile_mode: AtomicBool,
@@ -514,6 +516,8 @@ impl ClientHub {
             forwards: Mutex::new(HashMap::new()),
             devtools: Mutex::new(HashMap::new()),
             previews: Default::default(),
+            #[cfg(test)]
+            test_cmd_hook: Mutex::new(None),
             exts: Mutex::new(Vec::new()),
             mobile_mode: AtomicBool::new(mobile_mode),
             has_bg_service: AtomicBool::new(has_bg_service),
@@ -544,7 +548,15 @@ impl ClientHub {
         (self.sink)(v);
     }
 
-    /// Push an event to the frontend (extensions use it for `bots.changed`, `notes.changed` and the like).
+    #[cfg(test)]
+    pub(crate) fn set_test_cmd_hook(
+        &self,
+        f: Arc<dyn Fn(&str, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value>> + Send>> + Send + Sync>,
+    ) {
+        *self.test_cmd_hook.lock().unwrap() = Some(f);
+    }
+
+    /// Push an event to the frontend (extensions use it for `notes.changed` and the like).
     /// The local daemon passes it on to phones and yi-web controlling this app (`client.event`)
     pub fn emit_event(&self, v: Value) {
         let rpc = self.conns.lock().unwrap().get(LOCAL_ID).and_then(|c| c.rpc());
@@ -1411,6 +1423,13 @@ impl ClientHub {
                 self.rpc(&id, method, params).await?
             }
             _ => {
+                #[cfg(test)]
+                {
+                    let hook = self.test_cmd_hook.lock().unwrap().clone();
+                    if let Some(hook) = hook {
+                        return hook(cmd, args).await;
+                    }
+                }
                 let target = self
                     .exts
                     .lock()
@@ -3438,7 +3457,7 @@ impl ClientHub {
             return;
         }
         if n.method == "clientMcp.call" {
-            // A tool call for this client's own MCP servers (the Bot tools): answered here, never shown to the frontend
+            // A tool call for this client's own MCP servers (e.g. Notes tools): answered here, never shown to the frontend
             let me = self.clone();
             let c = c.clone();
             let id = id.to_string();
@@ -3593,10 +3612,10 @@ impl ClientHub {
                     tag: format!("{host_id}::{sid}"),
                 });
             }
-            "client.event" => {
-                let Some(ev) = p.get("event") else { return };
+            "bots.event" => {
+                let ev = p;
                 let Some(ev_type) = ev["type"].as_str() else { return };
-                if ev_type != "bots.notify" && ev_type != "bots.attention" {
+                if ev_type != "bots.notify" && ev_type != "bots.attention" && ev_type != "bots.interaction" {
                     return;
                 }
                 if prefs.when != "always" && lc.foreground {
@@ -3610,6 +3629,15 @@ impl ClientHub {
                             ev["body"].as_str().unwrap_or("").to_string(),
                             ev.get("bodyDetail").and_then(|v| serde_json::from_value::<ErrorDetail>(v.clone()).ok()),
                         )
+                    } else if ev_type == "bots.interaction" {
+                        let title = ev["title"]
+                            .as_str()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| ev["botName"].as_str().filter(|s| !s.trim().is_empty()))
+                            .unwrap_or("Bot")
+                            .to_string();
+                        let summary = ev["summary"].as_str().unwrap_or("").to_string();
+                        (title, None, summary, None)
                     } else {
                         (
                             "Bot needs your attention".to_string(),
@@ -5160,9 +5188,9 @@ mod tests {
             "h1",
             &conn,
             yi_proto::Notification {
-                method: "client.event".into(),
+                method: "bots.event".into(),
                 params: serde_json::json!({
-                    "event": { "type": "bots.notify", "title": "Bot", "body": "Ready", "botId": "b1" }
+                    "type": "bots.notify", "title": "Bot", "body": "Ready", "botId": "b1"
                 }),
             },
         );

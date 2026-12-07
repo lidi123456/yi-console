@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { getAndroidBridge, hasAndroidBg } from '../../androidBridge';
-import { useBots } from '../../bots';
+import { botsState, useBots } from '../../bots';
 import {
   canZoom,
   CHAT_SIZES,
@@ -398,9 +398,20 @@ function HandoffSection() {
 export function NotifyNetworkSection() {
   useLang();
   const client = useStore((s) => s.client);
+  const hosts = useStore((s) => s.hosts);
+  const settingsHostId = useStore((s) => (s.view.kind === 'settings' ? s.view.hostId ?? null : null));
   const detected = useStore((s) => s.detectedProxy);
   const detectedDetail = useStore((s) => s.detectedProxyDetail);
-  const botsAvailable = useBots((b) => b.list !== null);
+  const botsAvailable = useBots((b) => Object.values(b.byHost).some((x) => x.list !== null));
+  const pickConnectorsHost = () => {
+    const cur = botsState().byHost;
+    if (settingsHostId && cur[settingsHostId]?.list != null) return settingsHostId;
+    if (cur['local']?.list != null) return 'local';
+    const connected = hosts.find((h) => h.status.status === 'connected' && cur[h.config.id]?.list != null);
+    if (connected) return connected.config.id;
+    const anyEnabled = Object.values(cur).find((x) => x.list !== null);
+    return anyEnabled?.hostId ?? 'local';
+  };
   const n = client?.notify ?? DEFAULT_NOTIFY;
   const [perm, setPerm] = useState('');
   const [mode, setMode] = useState('auto');
@@ -535,7 +546,7 @@ export function NotifyNetworkSection() {
       {botsAvailable && (
         <SettingSection title={ts('sectionBots')} icon="bot">
           <SettingRow title={tx('bots')} desc={ts('botsDesc')}>
-            <button type="button" className="btn small" onClick={() => navigate({ kind: 'connectors' })}>
+            <button type="button" className="btn small" onClick={() => navigate({ kind: 'connectors', src: pickConnectorsHost() })}>
               <Icon name="plug" size={13} /> {tx('managePlugins')}
             </button>
           </SettingRow>

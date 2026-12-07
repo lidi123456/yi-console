@@ -1,135 +1,89 @@
-# 编写 Bot 连接器
+# 编写 Bot 外部连接器（YCP v1.0）
 
-English: [Writing Bot connectors](connectors.en.md)
+English: [Writing Bot External Connectors (YCP v1.0)](connectors.en.md)
 
-Bot 连接器负责把外部事件（一条聊天消息、一次 GitHub @）带给 Bot，把 Bot 的回复发回去，也可以给 Bot 提供工具。连接器是一个 WebAssembly 组件，在桌面 App 内的沙箱里运行，在 **连接器** 页面通过 `.yiconnector` 连接器包安装。GitHub 和飞书连接器随桌面 App 一起提供、一起更新，不用另外安装。
+Yi Console 使用语言无关的 **Yi Connector Protocol (YCP v1.0)** 连接各类外部应用（飞书机器人、个人飞书桥接、邮件、Slack、GitHub、企业内部系统、自定义脚本等）。
 
-[`connectors/`](../connectors) 里的官方连接器都是完整的例子：`github`（轮询 REST API）、`feishu`（WebSocket 长连接）和 `testkit`（端到端测试用的连接器）。
+外部连接器**无需编译进 Yi Console**，也不受编程语言限制（Python / TypeScript / Go / Rust / 任意支持 WebSocket 或 Stdio 的语言均可），统一与本机守护进程 `yi-agentd` 双向通信。
 
-## 连接器能做什么
+- 协议规范与机器契约：[`protocol/ycp-v1/SPEC.md`](../protocol/ycp-v1/SPEC.md) · [`openrpc.json`](../protocol/ycp-v1/openrpc.json) · [`ycp-v1.schema.json`](../protocol/ycp-v1/schemas/ycp-v1.schema.json)
+- 官方多语言 SDK 与开箱即用连接器：[`extensions/`](../extensions/README.md)
 
-连接器在 manifest 里声明能力，并实现对应的方法：
+## 两种接入模式
 
-| 能力 | 方法 | 含义 |
+| 模式 | 传输方式 | 适用场景 |
 | --- | --- | --- |
-| `trigger` | `start`、`on_timer`、`on_ws` → `emit` | 给 Bot 带来事件 |
-| `reply` | `reply` | 在事件所在的会话里回复 |
-| `context` | `read_context` | 让 Bot 读取会话里之前的消息 |
-| `notify` | `notify` | 可以被选为 Bot 的提醒渠道 |
-| `tools` | `tools`、`call_tool` | Bot 可以调用的工具（`connector_tools` / `connector_call`） |
+| **独立模式（Standalone）** | 本机回环 WebSocket (`ws://127.0.0.1:19800/ycp/v1`) | 任意外部进程、常驻服务、跨语言脚本、开发调试 |
+| **托管模式（Managed）** | Stdio JSON-RPC 2.0（每行一条 JSON） | 放在 `extensions/connectors/<id>/` 或 `~/.yi-console/extensions/connectors/<id>/` 下、带 `manifest.json` 的连接器，由 `yi-agentd` 自动拉起与守护 |
 
-每个连接器可以添加多份配置，比如几个不同的定时、几个飞书机器人、几个 GitHub 账号，各自独立运行（开发文档里把每份配置叫作*实例*）。Bot 在自己的设置里勾选用哪几份。
+> 安全约束：本地 YCP WebSocket 网关仅监听 `127.0.0.1`，严格拒绝带浏览器 `Origin` 头的握手（返回 `403`），并在 10 秒内要求通过 `initialize` 校验 Token（`ycp_v1_<id>.<secret>`）。
 
-## 上手
+## 核心能力与双向方法
 
-需要 Rust 和 `wasm32-wasip2` target（`rustup target add wasm32-wasip2`）。
+连接器在 `initialize` 握手时声明能力（`capabilities`）与标准 MCP 服务（`mcpServers`），守护进程返回该连接器获授权绑定的 Bot 列表（`bindings`）及每个 Bot 的权限范围（`scopes`）。**YCP 协议本身不做工具调用桥接**——工具发现与执行直接走标准 MCP，并由 `yi-agentd` 通过 `yi_mcp`（`mcp_guide` / `mcp_call`）以渐进式披露方式挂载给 Bot 和 Task 会话：
 
-在 `connectors/` 工作区里加一个 crate，或者在自己的 crate 里依赖 SDK：
+| 方向 | 方法 | 用途 |
+| --- | --- | --- |
+| 连接器 → 守护进程 | `initialize` / `ping` / `status/report` | 鉴权、能力与 `mcpServers` 声明、心跳与健康状态上报 |
+| 连接器 → 守护进程 | `notifications/mcp/list_changed` | 动态变更暴露的 MCP 服务（无需重启 AI 会话即可热更新） |
+| 连接器 → 守护进程 | `inbox/push` | 批量推送标准化事件（按 `eventId` 幂等去重，支持指定或广播到已绑定 Bot） |
+| 守护进程 → 连接器 | `notifications/outbox/deliver` | 实时下发发件箱消息（`reply` / `send` / `notify` / `confirm` / `update`） |
+| 连接器 → 守护进程 | `outbox/pull` / `outbox/ack` / `outbox/nack` / `outbox/extend` | 租约制发件箱拉取、确认回执（回传 `externalMessageId`）与失败重试 |
+| 连接器 → 守护进程 | `interactions/resolve` | 外部平台互动卡片按钮或文本指令触发的双向确认回执（后端严格校验 Owner 身份） |
+| 守护进程 → 连接器 | `context/read` / `media/fetch` | 按需拉取历史会话上下文与附件媒体 |
+| 连接器 → 守护进程 | `kv/get` / `kv/set` / `kv/delete` | 连接器专属持久化键值存储（游标、用户名缓存等） |
 
-```toml
-[lib]
-crate-type = ["cdylib", "rlib"]
+## 30 秒编写一个 Python 连接器
 
-[dependencies]
-yi-connector = { path = "../sdk" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+直接使用零依赖官方 SDK `extensions/sdks/python/yi_connector.py`（内置本机 Streamable HTTP 标准 MCP 服务，也可通过 `conn.expose_mcp_server(...)` 直接挂载外部现成 MCP Server 如 `@larksuiteoapi/lark-mcp`）：
+
+```python
+import asyncio
+import sys
+from yi_connector import YcpConnector
+
+conn = YcpConnector(
+    name="my-alert-bridge",
+    version="1.0.0",
+    capabilities=["inbox", "outbox", "mcp"],
+    prompt_hint="Receives production alerts and sends summaries.",
+)
+
+@conn.on_outbox
+async def handle_outbox(env):
+    print("Send:", env["action"], env["payload"]["text"], file=sys.stderr)
+    return f"msg_{env['outboxId']}"
+
+@conn.mcp_tool("ping_upstream", "Check upstream status", read_only=True)
+async def ping_upstream(args):
+    return {"ok": True}
+
+asyncio.run(conn.run())
 ```
 
-```rust
-use yi_connector::{emit, host, Event, Connector, SendResult};
+1. 在 Yi Console 打开 **连接器 → 右上角「⋯」→ 自定义连接器**，绑定到你的 Bot 并复制一次性生成的 `YCP_TOKEN`（托管模式无需手动复制 Token）。
+2. 运行：
+   ```bash
+   YCP_TOKEN="ycp_v1_..." python3 my_connector.py
+   ```
+3. 也可提供 `manifest.json` 放到 `~/.yi-console/extensions/connectors/<id>/`（或在连接器页面 **「⋯ → 从文件夹 / Git 安装扩展」** 一键安装），支持以下可选元数据字段：
+   - `"category"`（`messaging` / `productivity` / `automation` / `developer` 或自定义分类名）
+   - `"icon"`（内置图标键，或扩展目录内相对路径如 `"./icon.svg"` / `"./icon.png"`，≤ 64 KiB）
+   - `"group"` / `"groupName"`（将同一应用的不同接入方式如企业机器人与个人桥接合并展示为一张卡片）
+   - `"developerOnly": true`（仅在连接器「开发者模式」下展示，避免干扰普通用户）
+   - `"setup"`（分步获取凭证引导 `steps`、`docsUrl`、`recommended`、`experimental`、`supportsOwnerClaim`）
+   - 实现 `--check-config` CLI 参数（读取 `YCP_CONFIG_JSON` 并输出 `{"ok": true/false, "detail"/"error": "..."}`），用户点击「测试连接」即可当场校验凭证。
 
-struct Hello;
+## 官方开箱连接器
 
-impl Connector for Hello {
-    fn start() -> Result<(), String> {
-        host::set_timer(60_000, true); // 每分钟一次
-        Ok(())
-    }
+- [`extensions/connectors/example-echo/`](../extensions/connectors/example-echo/README.md)：最小参考模板与测试工具。
+- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md)：飞书 / Lark 开放平台长连接机器人（零外部依赖、支持富文本/附件、互动卡片双向确认、飞书工具）。
+- [`extensions/connectors/feishu-personal/`](../extensions/connectors/feishu-personal/README.md)：个人飞书消息桥接器（回环 HTTP 接入、DM 防串任务、支持 `确认 #int_xxx` / `总是允许 #int_xxx` / `拒绝 #int_xxx` 文本确认）。
 
-    fn on_timer(_id: u32) {
-        emit(Event::new("tick-1", "hello:1", "早上好").addressed(true));
-    }
+## 合规验证
 
-    fn reply(thread: &str, _reply_to: Option<&str>, key: &str, text: &str) -> Result<SendResult, String> {
-        yi_connector::once(key, || {
-            yi_connector::log(&format!("reply to {thread}: {text}"));
-            Ok(SendResult::Sent)
-        })
-    }
-}
-
-yi_connector::export!(Hello);
-```
-
-编译并打包：
+使用零依赖协议合规测试套件直接验证本地网关或自定义连接器：
 
 ```bash
-cd connectors
-cargo build --release --target wasm32-wasip2 -p my-connector
-cargo run -p yi-connector-pack -- my-connector      # 生成 dist/<id>/ 和 dist/<id>-<version>.yiconnector
+python3 protocol/ycp-v1/conformance/test_ycp.py --url ws://127.0.0.1:19800/ycp/v1 --token <TOKEN> --bot-id <BOT_ID>
 ```
-
-然后在桌面 App 里打开 **连接器 → 安装连接器**：选择 `.yiconnector` 文件；开发时也可以直接填 `dist/<id>` 目录的路径。
-
-## 让 AI 来写
-
-在 Bot 会话里告诉它需要接哪个服务。Bot 自己不写代码，它会派一个任务去写：任务调用 `connector_kit`，在任务所在主机上生成一个 cargo 工作区（SDK、WIT、示例连接器和这份指南），在里面写连接器、编译成 `wasm32-wasip2`。任务做完后，Bot 检查连接器申请的网络和命令权限，再用 `propose_connector` 提交连接器包或连接器目录。App 会打开连接器页的权限确认，由你决定是否安装；Bot 和任务都不能自己安装连接器。
-
-## connector.json
-
-```json
-{
-  "id": "hello",
-  "version": "0.1.0",
-  "api": "0.1",
-  "runtime": "wasm",
-  "main": "connector.wasm",
-  "name": { "zh": "示例", "en": "Hello" },
-  "description": { "zh": "…", "en": "…" },
-  "capabilities": ["trigger", "reply"],
-  "permissions": { "net": ["api.example.com", "*.example.net"], "exec": [] },
-  "config": {
-    "type": "object",
-    "required": ["token"],
-    "properties": {
-      "token": { "type": "string", "title": "令牌", "x-secret": true, "x-en": { "title": "Token" } }
-    }
-  }
-}
-```
-
-- `id`：小写字母、数字和 `-`，最长 40 个字符。内置连接器的 id（`cron`、`session-events`、`app-notify`、`app`、`builtin`）不能用。
-- `api`：接口版本，目前是 `0.1`。
-- `permissions.net`：连接器可以通过 HTTP(S) 和 WebSocket 访问的主机名。`*.x` 匹配 `x` 的子域名（不含 `x` 本身）。其他地址都访问不了。
-- `permissions.exec`：连接器可以在这台电脑上运行的命令。命令在沙箱之外运行，安装确认时会醒目提示；除非连接器确实需要调用本机程序，否则不要用。
-- `config`：实例配置的 JSON Schema，会渲染成表单。`title` / `description` 写中文，`x-en` 里写英文。`x-secret: true` 的字段保存后不再显示。枚举可以配标签：`"x-labels": {"a": "甲"}`，英文写在 `"x-en": {"x-labels": {"a": "A"}}`。字符串数组按每行一项编辑。
-- 报错和健康状态信息（`Err(..)`、`host::health`）用英文：它们会作为工具结果交给 Bot 的 AI，也会原样显示在 App 里，不经翻译。
-- 与 manifest 同目录的 `prompt.md`（可选）：一段简短的英文说明，告诉 Bot 怎么理解这个来源的事件（会话格式、什么时候回复），会放进 Bot 的系统提示词。
-
-安装时 App 会列出连接器要的权限（更新时标出新增的权限），用户确认之前不会写入任何文件。
-
-## 宿主接口
-
-完整接口见 [`connectors/wit/yi-connector.wit`](../connectors/wit/yi-connector.wit)，SDK 做了封装：
-
-| SDK | |
-| --- | --- |
-| `yi_connector::config::<T>()` | 实例配置（含密钥） |
-| `emit(Event::new(key, thread, text)...)` | 发出事件。`key` 每个事件唯一（重复的会被忽略），`thread` 把同一个会话归在一起；`.sender(id, name, bot)`，事件是冲着 Bot 来的（@、指派）时加 `.addressed(true)`，还有 `.url`、`.at`、`.meta` |
-| `http::get(url).bearer(t).send()?` | 经宿主发 HTTP；`.json(v)`、`.header`、`.body`；返回 `Response { status, headers, body }`，`.expect_json()` |
-| `host::ws_open(url, headers_json)` | 打开 WebSocket；事件通过 `on_ws(id, kind, data)` 送达，kind 为 `open` / `text` / `binary` / `close` / `error` |
-| `host::set_timer(ms, repeat)` / `clear_timer` | 定时器，到点调用 `on_timer(id)` |
-| `kv_get` / `kv_set` / `kv_del` | 每个实例一份的小型持久化键值存储（游标、缓存） |
-| `once(key, send)` | 同一个 key 最多发送一次 |
-| `host::health(state, detail)` | 在连接器页显示 `ok` / `error` 和原因 |
-| `log` / `warn` | 日志 |
-| `host::exec(cmd, args, stdin)` | 运行 `permissions.exec` 里列出的命令 |
-
-### 规则
-
-- 每次调用连接器，连接器自己的计算时间不能超过 5 秒（等 HTTP 的时间不算），内存上限 64MB。超限或 panic 的连接器会被重启，重启间隔逐步加长，连接器页会显示为异常。
-- `reply` / `notify` 带有幂等 key，失败后可能重试：同一个 key 最多发送一次（`once` 就是做这个的）。会话已经不能再发消息时返回 `SendResult::Gone`，App 就不再重试。
-- 来自机器人账号的事件用 `.sender(id, name, true)` 标出来，这类事件永远不会启动任务。
-- 工具：在 `tools()` 里用 `yi_connector::tool(name, description, input_schema, read_only)` 返回。不改动任何东西的工具标为只读；Bot 不在自动模式时只能运行只读工具。
-- 纯逻辑在本机用 `cargo test` 测：非 wasm 目标上宿主函数是桩函数，所以像官方连接器那样把解析、格式化写成纯函数。

@@ -19,6 +19,10 @@ mod mac;
 const VERSION: &str = "0.34.0";
 /// Builds that carry a driver: the Windows x64 daemon embeds it, the macOS app ships CuaDriver.app
 const SUPPORTED: bool = cfg!(any(all(windows, target_arch = "x86_64"), target_os = "macos"));
+
+pub fn supported() -> bool {
+    SUPPORTED
+}
 /// Vendor telemetry and update checks off
 const DRIVER_ENV: &[(&str, &str)] = &[("CUA_DRIVER_RS_TELEMETRY_ENABLED", "0"), ("CUA_DRIVER_RS_UPDATE_CHECK", "0")];
 #[cfg(target_os = "macos")]

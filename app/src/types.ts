@@ -190,11 +190,11 @@ export interface TurnCheckpoint {
 export interface BotLink {
   botId: string;
   botName: string;
-  /** bot / task / assistant */
+  /** bot / task */
   role: string;
   taskId?: string;
-  /** The desktop app running the Bot */
-  clientId: string;
+  /** Legacy field kept optional for existing sessions */
+  clientId?: string;
 }
 
 /** Ordinary top-level host session: neither a bottom-panel terminal (`parentId`) nor a Bot / Bot-task session (`bot`) */
@@ -543,6 +543,28 @@ export interface PlanEntry {
 export type ComputerUseEvent = { kind: 'computer_use'; actionId: string; tool: string; status: string; message: string; durationMs: number; images: ImageRef[] };
 /** An AI browser (`yi_browser`) action; `url` is the page it ended on */
 export type BrowserUseEvent = { kind: 'browser_use'; actionId: string; tool: string; status: string; message: string; durationMs: number; url?: string; images: ImageRef[] };
+/** Inline Connect card emitted by a Bot (`yi_bot.offer_connector`) */
+export type ConnectorOfferEvent = {
+  kind: 'connector_offer';
+  offerId: string;
+  botId: string;
+  app: string;
+  manifestId?: string | null;
+  title?: string | null;
+  reason?: string | null;
+};
+/** Compact Bot memory or overnight Tidy-Up receipt emitted on a Bot session timeline */
+export type BotMemoryReceiptEvent = {
+  kind: 'bot_memory_receipt';
+  botId: string;
+  action: 'saved' | 'forgotten' | 'tidy_up' | 'soul_updated' | string;
+  summary: string;
+  undoId?: string | null;
+  added?: number | null;
+  removed?: number | null;
+  merged?: number | null;
+  archived?: number | null;
+};
 /** Personal long-term memory change made or proposed by the AI via `yi_console` / `yi_memory` */
 export type MemoryEvent = {
   kind: 'memory';
@@ -576,6 +598,8 @@ export type EventBody =
   | BrowserUseEvent
   | MemoryEvent
   | ConsoleActionEvent
+  | ConnectorOfferEvent
+  | BotMemoryReceiptEvent
   /** `origin`: who sent it when not the person (`bot-engine`: the desktop app's Bot engine) */
   | { kind: 'user_message'; text: string; images?: ImageRef[]; origin?: string }
   | { kind: 'assistant_text'; id: string; text: string }

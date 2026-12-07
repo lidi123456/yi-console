@@ -1,17 +1,17 @@
 use super::helpers::{
-    attr, batch_trust_of, card, clip, final_text, fmt_tokens, follow_up, in_active_hours, is_session_not_found, local_day, local_midnight,
-    now_ms, session_tokens, short_id, truncate,
+    attr, clip, event_card, final_text, fmt_tokens, follow_up, in_active_hours, is_session_not_found, local_day,
+    local_midnight, now_ms, session_tokens, short_id, truncate,
 };
 use super::{Engine, Inbox, TurnTrust, ENGINE_ORIGIN};
-use crate::config::{Accept, Ambient, BotConfig};
-use crate::connectors::builtin;
-use crate::connectors::TriggerEvent;
+use crate::builtin;
+use crate::config::BotConfig;
 use crate::prompt;
+use crate::rules::{evaluate_rules, RuleAction, RuleInput};
 use crate::store::{Attention, EventDisposition, EventRow, OutboxRow, TaskState};
-use crate::tools::{self, OFFLINE_MARK, TASK_SERVER};
+use crate::ycp::protocol::{InboxEvent, InboxPushResult, OutboxPayload, OutboxTarget};
 use anyhow::Result;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use yi_proto::{error_codes, AppError};
 
 impl Engine {
@@ -23,16 +23,9 @@ impl Engine {
         self.push_item(bot_id, Inbox::note(text, wake, trust));
     }
 
-    /// Restore undelivered Bot inbox items persisted in SQLite `bot_inbox`.
-    /// Historical `trigger_events` with `disposition='queued'` are never replayed on restart.
-    pub fn load_persisted_inbox(&self) {
-        let valid_bots: HashSet<String> = self
-            .store
-            .bots()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|b| b.config.id)
-            .collect();
+    pub(super) fn load_persisted_inbox(&self) {
+        let Ok(bots) = self.store.bots() else { return };
+        let valid_bots: HashSet<String> = bots.into_iter().map(|b| b.config.id).collect();
         let mut stale_ids = vec![];
         for (id, bot_id, data) in self.store.load_inbox().unwrap_or_default() {
             if !valid_bots.contains(&bot_id) {
@@ -68,7 +61,7 @@ impl Engine {
         self.bots.lock().unwrap().entry(bot_id.into()).or_default().inbox.push(item);
         let me = self.arc();
         let id = bot_id.to_string();
-        self.rt.spawn(async move { me.deliver(&id).await });
+        tokio::spawn(async move { me.deliver(&id).await });
     }
 
     fn build_bot_sync_prefix(
@@ -78,18 +71,100 @@ impl Engine {
         memories_due: bool,
         sops_due: bool,
         sops_updates: &[String],
-    ) -> String {
+        update_baselines: bool,
+    ) -> (String, Option<String>, Option<String>, Option<String>, Option<String>) {
         let mut out = String::new();
+        let mut prev_soul_sha: Option<String> = None;
+        let mut applied_soul_sha: Option<String> = None;
+        let mut prev_mem_sha: Option<String> = None;
+        let mut applied_mem_sha: Option<String> = None;
         if notes_due && !row.notes.trim().is_empty() {
             out.push_str(&format!("<notes>\nYour notes from before:\n{}\n</notes>\n\n", row.notes.trim()));
         }
-        if memories_due {
-            let mems = self.store.memories(&row.config.id, None).unwrap_or_default();
-            let body = prompt::format_memories_for_bot(&row.config, &mems);
+
+        // Transparent Markdown SOUL.md + MEMORY.md live hot-reload via SHA-256 fingerprint (zero CLI restart).
+        let legacy = self.store.memories(&row.config.id, None).unwrap_or_default();
+        let loaded: Option<(String, String, bool, bool)> = if update_baselines {
+            // Bot is idle: read disk and update baselines/SHAs atomically under `bot_memory_lock -> self.bots`.
+            let lock = crate::memory_files::bot_memory_lock(&row.config.id);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Ok((soul, mem_md)) =
+                crate::memory_files::ensure_bot_files_unlocked(&self.backend.data_dir(), &row.config, &legacy)
+            {
+                let soul_sha = crate::memory_files::sha256_hex(&soul);
+                let mem_sha = crate::memory_files::sha256_hex(&mem_md);
+                let (sc, mc) = {
+                    let mut bots = self.bots.lock().unwrap();
+                    let rt = bots.entry(row.config.id.clone()).or_default();
+                    prev_soul_sha = rt.soul_sha.clone();
+                    prev_mem_sha = rt.memory_sha.clone();
+                    let sc = rt.soul_sha.as_deref() != Some(soul_sha.as_str());
+                    let mc = memories_due || rt.memory_sha.as_deref() != Some(mem_sha.as_str());
+                    rt.soul_sha = Some(soul_sha.clone());
+                    rt.memory_sha = Some(mem_sha.clone());
+                    rt.soul_baseline = Some(soul.clone());
+                    rt.memory_baseline = Some(mem_md.clone());
+                    (sc, mc)
+                };
+                applied_soul_sha = Some(soul_sha);
+                applied_mem_sha = Some(mem_sha);
+                Some((soul, mem_md, sc, mc))
+            } else {
+                None
+            }
+        } else {
+            // Active Bot turn in progress: NEVER read un-reconciled disk files (could inject tampered SOUL.md).
+            // Sync only from already-trusted in-memory baselines (e.g. after owner UI edits).
+            let mut bots = self.bots.lock().unwrap();
+            let rt = bots.entry(row.config.id.clone()).or_default();
+            if let (Some(soul), Some(mem_md)) = (rt.soul_baseline.clone(), rt.memory_baseline.clone()) {
+                let soul_sha = crate::memory_files::sha256_hex(&soul);
+                let mem_sha = crate::memory_files::sha256_hex(&mem_md);
+                prev_soul_sha = rt.soul_sha.clone();
+                prev_mem_sha = rt.memory_sha.clone();
+                let sc = rt.soul_sha.as_deref() != Some(soul_sha.as_str());
+                let mc = memories_due || rt.memory_sha.as_deref() != Some(mem_sha.as_str());
+                rt.soul_sha = Some(soul_sha.clone());
+                rt.memory_sha = Some(mem_sha.clone());
+                applied_soul_sha = Some(soul_sha);
+                applied_mem_sha = Some(mem_sha);
+                Some((soul, mem_md, sc, mc))
+            } else {
+                None
+            }
+        };
+
+        if let Some((soul, mem_md, soul_changed, mem_changed)) = loaded {
+            if soul_changed && !soul.trim().is_empty() {
+                out.push_str(&format!(
+                    "<soul-updated>\n[YiConsole: your current SOUL.md (owner-owned identity & standing instructions; ranks below the owner's current request).]\n{}\n</soul-updated>\n\n",
+                    soul.trim()
+                ));
+            }
+            if mem_changed {
+                let md_block = crate::memory_files::format_memory_file_for_prompt(&mem_md);
+                let ws_only: Vec<_> = legacy.iter().filter(|m| !m.scope.is_empty()).cloned().collect();
+                let ws_block = prompt::format_memories_for_bot(&row.config, &ws_only);
+                if !md_block.is_empty() || !ws_block.is_empty() {
+                    out.push_str("<memories>\n");
+                    if !md_block.is_empty() {
+                        out.push_str(&md_block);
+                        out.push('\n');
+                    }
+                    if !ws_block.is_empty() {
+                        out.push_str(&ws_block);
+                        out.push('\n');
+                    }
+                    out.push_str("</memories>\n\n");
+                }
+            }
+        } else if memories_due {
+            let body = prompt::format_memories_for_bot(&row.config, &legacy);
             if !body.is_empty() {
                 out.push_str(&format!("<memories>\n{body}\n</memories>\n\n"));
             }
         }
+
         if sops_due {
             let body = prompt::format_sops_for_bot(&row.config.sops);
             if !body.is_empty() {
@@ -101,23 +176,24 @@ impl Engine {
                 out.push_str("\n\n");
             }
         }
-        out.trim_end().to_string()
+        (
+            out.trim_end().to_string(),
+            prev_soul_sha,
+            applied_soul_sha,
+            prev_mem_sha,
+            applied_mem_sha,
+        )
     }
 
     fn bypass_bot_sync(tool: &str, text: &str) -> bool {
         let trimmed = text.trim_start();
         if tool.eq_ignore_ascii_case("codex") {
-            matches!(
-                trimmed.split_whitespace().next(),
-                Some("/compact" | "/review" | "/init")
-            )
+            matches!(trimmed.split_whitespace().next(), Some("/compact" | "/review" | "/init"))
         } else {
             trimmed.starts_with('/')
         }
     }
 
-    /// Direct owner message typed in a Bot session: attach any pending `<notes>` / `<memories>` / `<sops>` /
-    /// `<sops-updated>` sync blocks (without draining waking external events) so direct chat stays in sync too.
     pub(super) async fn send_owner_message(
         &self,
         bot_id: &str,
@@ -128,33 +204,50 @@ impl Engine {
         queue: bool,
     ) -> Result<()> {
         let row = self.store.bot(bot_id)?;
-        let s = row
-            .session
-            .as_ref()
-            .filter(|sr| sr.session_id == sid)
-            .cloned()
-            .ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.sessionNotFound",
-                    "Bot session not found or does not match",
-                )
-            })?;
+        let Some(s) = row.session.as_ref().filter(|sr| sr.session_id == sid).cloned() else {
+            return Err(AppError::coded(
+                error_codes::NOT_FOUND,
+                "bots.sessionNotFound",
+                "Bot session not found or does not match",
+            )
+            .into());
+        };
         let slash = Self::bypass_bot_sync(&row.config.bot.tool, &text);
         if slash || !row.config.enabled {
-            let mut msg = json!({"sessionId": sid, "text": text, "queue": queue});
+            let resets_context = slash
+                && matches!(
+                    text.trim_start().split_whitespace().next(),
+                    Some("/compact" | "/clear")
+                );
+            let mut msg = json!({"sessionId": s.session_id, "text": text, "queue": queue});
             if !images.is_null() {
                 msg["images"] = images;
             }
             if !read_sessions.is_null() {
                 msg["readSessions"] = read_sessions;
             }
-            return self.rpc(&s.host, "session.send", msg).await.map(|_| ());
+            let r = self.rpc("session.send", msg).await.map(|_| ());
+            if r.is_ok() && resets_context {
+                {
+                    let mut bots = self.bots.lock().unwrap();
+                    let rt = bots.entry(bot_id.into()).or_default();
+                    rt.notes_due = true;
+                    rt.memories_due = true;
+                    rt.sops_due = true;
+                    rt.soul_sha = None;
+                    rt.memory_sha = None;
+                }
+                self.clear_sops_synced(bot_id);
+            }
+            return r;
         }
         let (need_sops, cleared_sops) = self.sops_sync_needed(bot_id, sid, &row.config.sops);
-        let (notes_due, memories_due, rt_sops_due, sops_due, sops_updates) = {
+        let (notes_due, memories_due, rt_sops_due, sops_due, sops_updates, update_baselines) = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
+            // UI Composer sends `queue: true` on every submit, so judge idle strictly from live session state.
+            let update_baselines =
+                !rt.sending && matches!(rt.status.as_deref(), Some("idle" | "exited" | "error") | None);
             let notes_due = std::mem::take(&mut rt.notes_due);
             let memories_due = std::mem::take(&mut rt.memories_due);
             let rt_sops_due = std::mem::take(&mut rt.sops_due);
@@ -171,15 +264,16 @@ impl Engine {
             let sops_due = rt_sops_due || (need_sops && extracted.is_empty());
             if cleared_sops && !sops_due && extracted.is_empty() {
                 extracted.push(Inbox::note(
-                    "<sops-updated summary=\"cleared\">\nAll previously configured SOPs have been removed. No SOPs remain configured.\n</sops-updated>".into(),
+                    "<sops-updated summary=\"cleared\">\nAll previously configured SOPs have been removed.\n</sops-updated>".into(),
                     false,
                     TurnTrust::Owner,
                 ));
             }
-            (notes_due, memories_due, rt_sops_due, sops_due, extracted)
+            (notes_due, memories_due, rt_sops_due, sops_due, extracted, update_baselines)
         };
         let update_texts: Vec<String> = sops_updates.iter().map(|i| i.text.clone()).collect();
-        let prefix = self.build_bot_sync_prefix(&row, notes_due, memories_due, sops_due, &update_texts);
+        let (prefix, prev_soul_sha, applied_soul_sha, prev_memory_sha, applied_mem_sha) =
+            self.build_bot_sync_prefix(&row, notes_due, memories_due, sops_due, &update_texts, update_baselines);
         let synced_sops = sops_due || !sops_updates.is_empty();
         let mut msg = if prefix.is_empty() {
             json!({"sessionId": sid, "text": text, "queue": queue})
@@ -197,7 +291,7 @@ impl Engine {
         if !read_sessions.is_null() {
             msg["readSessions"] = read_sessions;
         }
-        match self.rpc(&s.host, "session.send", msg).await {
+        match self.rpc("session.send", msg).await {
             Ok(_) => {
                 let ids: Vec<i64> = sops_updates.iter().filter_map(|i| i.db_id).collect();
                 if !ids.is_empty() {
@@ -214,6 +308,13 @@ impl Engine {
                 rt.notes_due |= notes_due;
                 rt.memories_due |= memories_due;
                 rt.sops_due |= rt_sops_due;
+                // Only roll back SHAs if no concurrent edit/reset invalidated them while awaiting RPC.
+                if applied_soul_sha.is_some() && rt.soul_sha == applied_soul_sha {
+                    rt.soul_sha = prev_soul_sha;
+                }
+                if applied_mem_sha.is_some() && rt.memory_sha == applied_mem_sha {
+                    rt.memory_sha = prev_memory_sha;
+                }
                 let mut back = sops_updates;
                 back.append(&mut rt.inbox);
                 rt.inbox = back;
@@ -222,8 +323,6 @@ impl Engine {
         }
     }
 
-    /// Send what is waiting to an idle Bot session, merged into one message. Items of a higher `TurnTrust` are sent
-    /// ahead of lower-trust external events so an owner review or task report isn't downgraded by coinciding chatter.
     pub(super) async fn deliver(&self, bot_id: &str) {
         let Ok(row) = self.store.bot(bot_id) else { return };
         if !row.config.enabled {
@@ -239,7 +338,7 @@ impl Engine {
         let (items, notes_due, memories_due, rt_sops_due, sops_due, had_sops_update, extra_updates, batch_trust) = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
-            let idle = matches!(rt.status.as_deref(), Some("idle" | "exited") | None);
+            let idle = matches!(rt.status.as_deref(), Some("idle" | "exited" | "error") | None);
             let Some(best_trust) = rt.inbox.iter().filter(|i| i.wake).map(|i| i.trust).max() else {
                 return;
             };
@@ -247,19 +346,82 @@ impl Engine {
                 return;
             }
             rt.sending = true;
-            // Deliver items at or above the highest waking trust level first; lower-trust items wait for the next idle turn
+            let norm_modes = |modes: &[String]| -> Vec<String> {
+                let mut m = modes.to_vec();
+                m.sort();
+                m.dedup();
+                m
+            };
+            let first_waker = rt.inbox.iter().find(|i| i.wake && i.trust == best_trust);
+            let target_policy = first_waker.and_then(|i| i.rule_policy);
+            let target_modes = first_waker
+                .map(|i| norm_modes(&i.allowed_task_modes))
+                .unwrap_or_default();
+            let target_look_around = first_waker.is_some_and(|i| i.look_around);
+
             let mut send_now = Vec::new();
             let mut keep = Vec::new();
             for item in std::mem::take(&mut rt.inbox) {
-                if item.trust >= best_trust {
+                // Strictly isolate hard read-only Look Around items so non-Look-Around notes
+                // can never batch with them and silently disable the read-only sandbox.
+                let compatible = if item.look_around != target_look_around {
+                    false
+                } else if item.trust > best_trust {
+                    true
+                } else if item.trust == best_trust {
+                    item.rule_policy == target_policy && norm_modes(&item.allowed_task_modes) == target_modes
+                } else {
+                    false
+                };
+                if compatible {
                     send_now.push(item);
                 } else {
                     keep.push(item);
                 }
             }
             rt.inbox = keep;
-            let trust = batch_trust_of(&send_now);
+            let trust = send_now.iter().map(|i| i.trust).min().unwrap_or(TurnTrust::Owner);
+            // Compute strictest policy across items at `trust` (never let an Auto item elevate a non-Auto item)
+            let same_trust: Vec<&Inbox> = send_now.iter().filter(|i| i.trust == trust).collect();
+            let batch_rule_policy = if same_trust
+                .iter()
+                .any(|i| i.rule_policy == Some(crate::config::PolicyDecision::Deny))
+            {
+                Some(crate::config::PolicyDecision::Deny)
+            } else if !same_trust.is_empty()
+                && same_trust
+                    .iter()
+                    .all(|i| i.rule_policy == Some(crate::config::PolicyDecision::Auto))
+            {
+                Some(crate::config::PolicyDecision::Auto)
+            } else if same_trust
+                .iter()
+                .any(|i| i.rule_policy == Some(crate::config::PolicyDecision::Confirm))
+            {
+                Some(crate::config::PolicyDecision::Confirm)
+            } else {
+                None
+            };
+            let mut batch_allowed_modes: Vec<String> = Vec::new();
+            for i in &same_trust {
+                if !i.allowed_task_modes.is_empty() {
+                    if batch_allowed_modes.is_empty() {
+                        batch_allowed_modes = i.allowed_task_modes.clone();
+                    } else {
+                        batch_allowed_modes.retain(|m| i.allowed_task_modes.iter().any(|x| x == m));
+                    }
+                }
+            }
+            // Populate turn security context BEFORE calling `session.send` so concurrent tool calls cannot race.
             rt.turn_trust = trust;
+            rt.turn_events = send_now.iter().flat_map(|i| i.events.iter().cloned()).collect();
+            rt.turn_runs = send_now.iter().filter_map(|i| i.run.clone()).collect();
+            rt.turn_workspaces = send_now.iter().flat_map(|i| i.workspaces.iter().cloned()).collect();
+            rt.turn_reviewing = send_now.iter().flat_map(|i| i.reviewing.iter().cloned()).collect();
+            rt.turn_rule_policy = batch_rule_policy;
+            rt.turn_allowed_task_modes = batch_allowed_modes;
+            rt.turn_look_around = send_now.iter().any(|i| i.look_around);
+
             let notes_due = std::mem::take(&mut rt.notes_due);
             let memories_due = std::mem::take(&mut rt.memories_due);
             let rt_sops_due = std::mem::take(&mut rt.sops_due);
@@ -268,12 +430,14 @@ impl Engine {
             let mut extra_updates = Vec::new();
             if cleared_sops && !sops_due && !has_sops_update {
                 extra_updates.push(
-                    "<sops-updated summary=\"cleared\">\nAll previously configured SOPs have been removed. No SOPs remain configured.\n</sops-updated>".to_string(),
+                    "<sops-updated summary=\"cleared\">\nAll previously configured SOPs have been removed.\n</sops-updated>".to_string(),
                 );
             }
             (send_now, notes_due, memories_due, rt_sops_due, sops_due, has_sops_update, extra_updates, trust)
         };
-        let mut text = self.build_bot_sync_prefix(&row, notes_due, memories_due, sops_due, &extra_updates);
+
+        let (mut text, prev_soul_sha, applied_soul_sha, prev_memory_sha, applied_mem_sha) =
+            self.build_bot_sync_prefix(&row, notes_due, memories_due, sops_due, &extra_updates, true);
         if !text.is_empty() {
             text.push_str("\n\n");
         }
@@ -286,10 +450,10 @@ impl Engine {
             text.push_str(&i.text);
             text.push_str("\n\n");
         }
-        // Only the owner's own words (a new Bot's role) show as theirs; anything the engine adds is a system note
         let theirs = text.is_empty() || body_items.iter().all(|i| i.owner && !i.text.starts_with('<'));
         let theirs = theirs
             && !text.starts_with("<notes>")
+            && !text.starts_with("<soul-updated>")
             && !text.starts_with("<memories>")
             && !text.starts_with("<sops>")
             && !text.starts_with("<sops-updated");
@@ -297,7 +461,7 @@ impl Engine {
         if !theirs {
             msg["origin"] = json!(ENGINE_ORIGIN);
         }
-        let r = self.rpc(&s.host, "session.send", msg).await;
+        let r = self.rpc("session.send", msg).await;
         let (delivered_ids, run_ids, drop_session, send_ok) = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
@@ -307,23 +471,32 @@ impl Engine {
                     rt.status = Some("running".into());
                     rt.error = None;
                     rt.turn_trust = batch_trust;
-                    rt.turn_events = items.iter().flat_map(|i| i.events.iter().cloned()).collect();
-                    rt.turn_runs = items.iter().filter_map(|i| i.run.clone()).collect();
-                    rt.turn_workspaces = items.iter().flat_map(|i| i.workspaces.iter().cloned()).collect();
-                    rt.turn_reviewing = items.iter().flat_map(|i| i.reviewing.iter().cloned()).collect();
                     let ids: Vec<i64> = items.iter().filter_map(|i| i.db_id).collect();
                     let runs = rt.turn_runs.clone();
                     (ids, runs, false, true)
                 }
                 Err(e) => {
-                    // Put it back in front with db_id intact; the tick or next status change retries
                     let mut back = items;
                     back.append(&mut rt.inbox);
                     rt.inbox = back;
                     rt.notes_due |= notes_due;
                     rt.memories_due |= memories_due;
                     rt.sops_due |= rt_sops_due;
+                    if applied_soul_sha.is_some() && rt.soul_sha == applied_soul_sha {
+                        rt.soul_sha = prev_soul_sha;
+                    }
+                    if applied_mem_sha.is_some() && rt.memory_sha == applied_mem_sha {
+                        rt.memory_sha = prev_memory_sha;
+                    }
                     rt.turn_trust = TurnTrust::Owner;
+                    rt.turn_events.clear();
+                    rt.turn_runs.clear();
+                    rt.turn_workspaces.clear();
+                    rt.turn_reviewing.clear();
+                    rt.turn_rule_policy = None;
+                    rt.turn_allowed_task_modes.clear();
+                    rt.turn_connector_offers = 0;
+                    rt.turn_look_around = false;
                     if is_session_not_found(&e) {
                         (vec![], vec![], true, false)
                     } else {
@@ -350,90 +523,153 @@ impl Engine {
         }
     }
 
-    // ---------- host notifications ----------
+    // ---------- Daemon session event observation ----------
 
-    pub fn observe(&self, host: &str, method: &str, params: &Value) {
-        let instances: Vec<_> = self.instances.lock().unwrap().values().cloned().collect();
-        for inst in instances {
-            inst.on_host_event(host, method, params);
-        }
-        match method {
-            "session.updated" => {
-                let link = &params["bot"];
-                if link["clientId"].as_str() != Some(self.client_id()) {
-                    return;
-                }
-                let bot_id = link["botId"].as_str().unwrap_or("").to_string();
-                match link["role"].as_str() {
-                    Some("bot") => self.bot_updated(&bot_id, params),
-                    Some("task") => {
-                        if let Some(t) = link["taskId"].as_str() {
-                            self.task_updated(t, params);
-                        }
+    pub fn observe(&self, method: &str, params: &Value) {
+        if method == "session.updated" {
+            let handles: Vec<(String, std::sync::Arc<builtin::BuiltinHandle>)> = self
+                .builtins
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let me = self.arc();
+            let emit: builtin::EmitFn = std::sync::Arc::new(move |iid, ev| {
+                let e = me.clone();
+                tokio::spawn(async move {
+                    e.ingest_builtin(&iid, ev).await;
+                });
+            });
+            for (iid, h) in handles {
+                h.on_session_updated(&iid, params, &emit);
+            }
+            let link = &params["bot"];
+            if link.is_null() {
+                return;
+            }
+            let bot_id = link["botId"].as_str().unwrap_or("").to_string();
+            match link["role"].as_str() {
+                Some("bot") => self.bot_updated(&bot_id, params),
+                Some("task") => {
+                    if let Some(t) = link["taskId"].as_str() {
+                        self.task_updated(t, params);
                     }
-                    _ => {}
+                }
+                _ => {}
+            }
+        } else if method == "session.removed" {
+            let sid = params["sessionId"].as_str().unwrap_or("");
+            if !sid.is_empty() {
+                let handles: Vec<std::sync::Arc<builtin::BuiltinHandle>> = self
+                    .builtins
+                    .lock()
+                    .unwrap()
+                    .values()
+                    .cloned()
+                    .collect();
+                for h in handles {
+                    h.on_session_removed(sid);
                 }
             }
-            "session.removed" => {
-                let sid = params["sessionId"].as_str().unwrap_or("");
-                for b in self.store.bots().unwrap_or_default() {
-                    if b.session.as_ref().is_some_and(|s| s.host == host && s.session_id == sid) {
-                        let _ = self.store.set_bot_session(&b.config.id, None);
-                        self.bots.lock().unwrap().entry(b.config.id.clone()).or_default().status = None;
+            for b in self.store.bots().unwrap_or_default() {
+                if b.session.as_ref().is_some_and(|s| s.session_id == sid) {
+                    let _ = self.store.set_bot_session(&b.config.id, None);
+                    let mut bots = self.bots.lock().unwrap();
+                    let rt = bots.entry(b.config.id.clone()).or_default();
+                    rt.status = None;
+                    rt.compacting = false;
+                    rt.sending = false;
+                    rt.soul_sha = None;
+                    rt.memory_sha = None;
+                    rt.turn_trust = TurnTrust::Owner;
+                    rt.turn_events.clear();
+                    rt.turn_runs.clear();
+                    rt.turn_workspaces.clear();
+                    rt.turn_reviewing.clear();
+                    rt.turn_rule_policy = None;
+                    rt.turn_allowed_task_modes.clear();
+                    rt.turn_connector_offers = 0;
+                    rt.turn_look_around = false;
+                    drop(bots);
+                    self.changed();
+                }
+            }
+            for t in self.store.active_tasks().unwrap_or_default() {
+                if t.session_id.as_deref() == Some(sid) {
+                    let updated = self.store.update_task(&t.id, |fresh| {
+                        if fresh.session_id.as_deref() != Some(sid) || !fresh.state.is_active() {
+                            return Ok(None);
+                        }
+                        fresh.state = TaskState::Stopped;
+                        fresh.hold = true;
+                        fresh.ended_at = Some(now_ms());
+                        Ok(Some(()))
+                    });
+                    if matches!(updated, Ok(Some(()))) {
                         self.changed();
                     }
                 }
-                for t in self.store.active_tasks().unwrap_or_default() {
-                    if t.host == host && t.session_id.as_deref() == Some(sid) {
-                        let updated = self.store.update_task(&t.id, |fresh| {
-                            if fresh.session_id.as_deref() != Some(sid) || !fresh.state.is_active() {
-                                return Ok(None);
-                            }
-                            fresh.state = TaskState::Stopped;
-                            fresh.hold = true;
-                            fresh.ended_at = Some(now_ms());
-                            Ok(Some(()))
-                        });
-                        if matches!(updated, Ok(Some(()))) {
-                            self.changed();
-                        }
-                    }
-                }
             }
-            _ => {}
         }
     }
 
     fn bot_updated(&self, bot_id: &str, info: &Value) {
+        let Ok(bot_row) = self.store.bot(bot_id) else {
+            return;
+        };
+        let expected_sid = bot_row.session.as_ref().map(|s| s.session_id.as_str());
+        let event_sid = info["id"].as_str();
+        // Guard against forged or stale sessions resetting an active Bot turn's trust / Look Around flags.
+        if expected_sid.is_none() || event_sid != expected_sid {
+            return;
+        }
         let status = info["status"].as_str().unwrap_or("").to_string();
-        let compact_at = self.store.bot(bot_id).map(|b| b.config.compact_at).unwrap_or(70) as f64;
+        let compact_at = bot_row.config.compact_at as f64;
         let mut ended_runs = vec![];
         let mut ended_reviewing = vec![];
+        let mut ended_trust: Option<TurnTrust> = None;
         let mut compacted_to_idle = false;
         let compact = {
             let mut bots = self.bots.lock().unwrap();
             let rt = bots.entry(bot_id.into()).or_default();
+            let was_running = matches!(
+                rt.status.as_deref(),
+                Some("running" | "waiting-permission" | "starting")
+            );
             let was_compacting = rt.compacting;
             rt.status = Some(status.clone());
             rt.context = info["contextPercent"].as_f64();
+            let ended = matches!(status.as_str(), "idle" | "exited" | "error");
             let idle = status == "idle";
-            if idle && !rt.sending {
+            if ended && !rt.sending {
+                if was_running {
+                    ended_trust = Some(rt.turn_trust);
+                }
                 rt.turn_events.clear();
                 rt.turn_trust = TurnTrust::Owner;
                 rt.turn_workspaces.clear();
+                rt.turn_rule_policy = None;
+                rt.turn_allowed_task_modes.clear();
+                rt.turn_connector_offers = 0;
+                rt.turn_look_around = false;
                 ended_runs = std::mem::take(&mut rt.turn_runs);
                 ended_reviewing = std::mem::take(&mut rt.turn_reviewing);
             }
-            if was_compacting && idle {
-                // The compaction turn ended: notes, memories and L0 SOPs go with the next message
+            if was_compacting && ended {
                 rt.compacting = false;
-                rt.notes_due = true;
-                rt.memories_due = true;
-                rt.sops_due = true;
-                compacted_to_idle = true;
+                if idle {
+                    rt.notes_due = true;
+                    rt.memories_due = true;
+                    rt.sops_due = true;
+                    rt.soul_sha = None;
+                    rt.memory_sha = None;
+                    compacted_to_idle = true;
+                }
             }
             let over = rt.context.is_some_and(|c| c >= compact_at);
-            if idle && over && !rt.compacting {
+            // Skip re-triggering compaction on the very event that just completed compaction to avoid loops.
+            if idle && over && !rt.compacting && !was_compacting {
                 rt.compacting = true;
                 true
             } else {
@@ -443,7 +679,9 @@ impl Engine {
         if compacted_to_idle {
             self.clear_sops_synced(bot_id);
         }
-        // The turn ended without routine_done: the run counts as done
+        if let Some(trust) = ended_trust {
+            self.reconcile_bot_memory_after_turn(bot_id, trust);
+        }
         for id in ended_runs {
             if let Ok(mut r) = self.store.run(&id) {
                 if r.state == "running" {
@@ -459,16 +697,17 @@ impl Engine {
         let id = bot_id.to_string();
         let session = self.store.bot(bot_id).ok().and_then(|b| b.session);
         tokio::spawn(async move {
-            // Fallback: if the Bot finished its turn without rejecting, closing or calling accept_ready on a
-            // reviewing task, promote it to ready automatically so it can never get stuck
             for tid in ended_reviewing {
                 let _ = me.promote_reviewing_to_ready(&tid, true, None).await;
             }
             if compact {
-                if let Some(s) = session {
-                    if me.rpc(&s.host, "session.compact", json!({"sessionId": s.session_id})).await.is_err() {
-                        me.bots.lock().unwrap().entry(id.clone()).or_default().compacting = false;
-                    }
+                let failed = match session {
+                    Some(s) => me.rpc("session.compact", json!({ "sessionId": s.session_id })).await.is_err(),
+                    None => true,
+                };
+                if failed {
+                    me.bots.lock().unwrap().entry(id.clone()).or_default().compacting = false;
+                    me.deliver(&id).await;
                 }
                 return;
             }
@@ -479,7 +718,6 @@ impl Engine {
     fn task_updated(&self, task_id: &str, info: &Value) {
         let Ok(t) = self.store.task(task_id) else { return };
         self.count_tokens(&t.bot_id, info);
-        // Ignore updates from superseded prior-phase sessions after an in-place upgrade
         let sid = info["id"].as_str().unwrap_or("");
         if !sid.is_empty() && t.session_id.as_deref() != Some(sid) {
             return;
@@ -513,7 +751,7 @@ impl Engine {
                 let text = if pending["question"] == true {
                     format!("Task \"{}\" has a question: {title}", fresh.title)
                 } else {
-                    format!("Task \"{}\" is waiting for approval: {title}", fresh.title)
+                    format!("Task \"{}\" is waiting for permission: {title}", fresh.title)
                 };
                 self.attention(&fresh.bot_id, Some(&fresh.id), &text, "normal");
             } else {
@@ -524,8 +762,6 @@ impl Engine {
         } else {
             t
         };
-        // A turn ends once nothing runs for the session any more: Claude's background shells and subagents wake it
-        // again when they finish, and queued messages start the next turn
         let status = info["status"].as_str().unwrap_or("");
         let has = |k: &str| info[k].as_array().is_some_and(|a| !a.is_empty());
         let busy = !matches!(status, "idle" | "exited" | "error") || has("backgroundTasks") || has("queued");
@@ -534,21 +770,16 @@ impl Engine {
             let me = self.arc();
             let (id, error) = (t.id.clone(), status == "error");
             tokio::spawn(async move {
-                if let Err(e) = me.turn_ended(&id, error).await {
-                    eprintln!("turn end of {id}: {e:#}");
-                }
+                let _ = me.turn_ended(&id, error).await;
             });
         }
     }
 
-    /// A task's turn ended while it was still working, so without a ready / blocked / failed / dropped report: the
-    /// Bot gets its last words as a `waiting` report instead of finding out at the timeout
     async fn turn_ended(&self, task_id: &str, error: bool) -> Result<()> {
         let t = self.store.task(task_id)?;
         let sid = t.session_id.clone().unwrap_or_default();
-        let r = self.rpc(&t.host, "session.history", json!({"sessionId": sid, "limit": 200})).await?;
+        let r = self.rpc("session.history", json!({"sessionId": sid, "limit": 200})).await?;
         let text = final_text(r["events"].as_array().map(Vec::as_slice).unwrap_or_default());
-        // A report may have come in meanwhile
         let Some(t) = self.store.update_task(task_id, |fresh| {
             if fresh.session_id.as_deref() != Some(sid.as_str())
                 || fresh.state != TaskState::Working
@@ -564,337 +795,477 @@ impl Engine {
         };
         let ended = if error { "ended with an error" } else { "ended" };
         let body = if text.is_empty() {
-            format!("The task's turn {ended} without a report and without a final message. Ask it for a status report with send_task, or stop it.")
+            format!("The task's turn {ended} without a report. Ask for status via send_task or close it.")
         } else {
-            format!("The task's turn {ended} without a report. Its last message:\n{}", clip(&text))
+            format!("The task's turn {ended} without a report. Last message:\n{}", clip(&text))
         };
-        self.push(&t.bot_id, format!("<report task=\"{}\" title=\"{}\" state=\"waiting\" auto=\"true\">\n{body}\n</report>", t.id, attr(&t.title)), true);
+        self.push(
+            &t.bot_id,
+            format!("<report task=\"{}\" title=\"{}\" state=\"waiting\" auto=\"true\">\n{body}\n</report>", t.id, attr(&t.title)),
+            true,
+        );
         self.changed();
         Ok(())
     }
 
-    pub fn host_status(&self, host: &str, status: &Value) {
-        if status["status"] != "connected" {
-            return;
-        }
-        let me = self.arc();
-        let host = host.to_string();
-        tokio::spawn(async move {
-            me.prune_deleted_bot_sessions(&host).await;
-            for b in me.store.bots().unwrap_or_default() {
-                if b.config.enabled && b.config.bot.host == host {
-                    let needs = b.session.is_none() || me.bots.lock().unwrap().get(&b.config.id).map_or(true, |r| r.status.is_none());
-                    if needs {
-                        let _ = me.ensure_session(&b.config.id).await;
-                    } else {
-                        me.deliver(&b.config.id).await;
-                    }
-                }
-            }
-            for t in me.store.active_tasks().unwrap_or_default() {
-                if t.host == host && t.session_id.is_some() {
-                    let _ = me.ensure_task_client_mcp(&t).await;
-                    me.catch_up(&t.id).await;
-                }
-            }
-            me.start_queued_for_host("", &host).await;
-        });
-    }
+    // ---------- Unified Event Ingestion (YCP External + Built-in) ----------
 
-    /// Replay `yi_task` calls a task made while this app was offline: their results carry `OFFLINE_MARK`
-    async fn catch_up(&self, task_id: &str) {
-        if !self.catching_up.lock().unwrap().insert(task_id.into()) {
-            return;
-        }
-        let r = self.catch_up_inner(task_id).await;
-        self.catching_up.lock().unwrap().remove(task_id);
-        if let Err(e) = r {
-            eprintln!("catch up {task_id}: {e:#}");
-        }
-    }
+    pub async fn ycp_inbox_push(&self, connector_id: &str, events: Vec<InboxEvent>) -> Vec<InboxPushResult> {
+        let bindings = self.store.bindings_for_connector(connector_id).unwrap_or_default();
+        let mut results = vec![];
+        let mut follow_ups = vec![];
+        let mut to_deliver = vec![];
+        let mut claim_candidates: Vec<(BotConfig, InboxEvent)> = vec![];
+        let mut any_changed = false;
 
-    pub(super) async fn catch_up_inner(&self, task_id: &str) -> Result<()> {
-        const PAGE_SIZE: usize = 500;
-        const MAX_PAGES: usize = 20;
-        const BOUNDARY_PAGES: usize = 2;
-
-        let t = self.store.task(task_id)?;
-        let Some(sid) = t.session_id.clone() else { return Ok(()) };
-        let seen_seq = t.seen_seq;
-        let mut pages: Vec<Vec<Value>> = vec![];
-        let mut before_seq: Option<i64> = None;
-        let mut need_call_ids: HashSet<String> = HashSet::new();
-        let mut resolved_call_ids: HashSet<String> = HashSet::new();
-        let mut past_seen = false;
-        let mut boundary_used = 0usize;
-
-        for _ in 0..(MAX_PAGES + BOUNDARY_PAGES) {
-            let mut req = json!({"sessionId": sid, "limit": PAGE_SIZE});
-            if let Some(b) = before_seq {
-                req["beforeSeq"] = json!(b);
-            }
-            let r = self.rpc(&t.host, "session.history", req).await?;
-            let batch = r["events"].as_array().cloned().unwrap_or_default();
-            let has_more = r["hasMore"].as_bool().unwrap_or(false);
-            if batch.is_empty() {
-                break;
-            }
-            let oldest = batch
-                .iter()
-                .filter_map(|e| e["seq"].as_i64())
-                .filter(|&s| s > 0)
-                .min()
-                .unwrap_or(0);
-            for e in &batch {
-                let seq = e["seq"].as_i64().unwrap_or(0);
-                match e["kind"].as_str() {
-                    Some("tool_call") => {
-                        if let Some(cid) = e["id"].as_str().filter(|s| !s.is_empty()) {
-                            resolved_call_ids.insert(cid.to_string());
-                        }
-                    }
-                    Some("tool_result") if seq > seen_seq && e["output"].as_str().unwrap_or("").contains(OFFLINE_MARK) => {
-                        if let Some(cid) = e["id"].as_str().filter(|s| !s.is_empty()) {
-                            need_call_ids.insert(cid.to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            pages.push(batch);
-            let unresolved = need_call_ids.difference(&resolved_call_ids).next().is_some();
-            if oldest <= seen_seq {
-                past_seen = true;
-            }
-            if !has_more || oldest <= 1 {
-                break;
-            }
-            if past_seen || pages.len() >= MAX_PAGES {
-                if !unresolved || boundary_used >= BOUNDARY_PAGES {
-                    break;
-                }
-                boundary_used += 1;
-            }
-            before_seq = Some(oldest);
-        }
-
-        let mut merged: Vec<Value> = vec![];
-        let mut seen_seqs: HashSet<i64> = HashSet::new();
-        for page in pages.into_iter().rev() {
-            for e in page {
-                let seq = e["seq"].as_i64().unwrap_or(0);
-                if seq > 0 && !seen_seqs.insert(seq) {
+        for ev in events {
+            let target_bots: Vec<String> = if let Some(ref bid) = ev.bot_id {
+                let authorized = bindings
+                    .iter()
+                    .any(|b| &b.bot_id == bid && b.enabled && b.scopes.iter().any(|s| s == "inbox:write"));
+                if !authorized {
+                    results.push(InboxPushResult {
+                        event_id: ev.event_id.clone(),
+                        bot_id: Some(bid.clone()),
+                        status: "rejected".into(),
+                        yi_event_id: None,
+                        matched_rule_id: None,
+                        reason: Some("Connector is not bound to this Bot with inbox:write scope".into()),
+                    });
                     continue;
                 }
-                merged.push(e);
+                vec![bid.clone()]
+            } else {
+                let list: Vec<String> = bindings
+                    .iter()
+                    .filter(|b| b.enabled && b.scopes.iter().any(|s| s == "inbox:write"))
+                    .map(|b| b.bot_id.clone())
+                    .collect();
+                if list.is_empty() {
+                    results.push(InboxPushResult {
+                        event_id: ev.event_id.clone(),
+                        bot_id: None,
+                        status: "rejected".into(),
+                        yi_event_id: None,
+                        matched_rule_id: None,
+                        reason: Some("Connector has no enabled Bot bindings with inbox:write scope".into()),
+                    });
+                    continue;
+                }
+                list
+            };
+
+            for bid in target_bots {
+                let Ok(bot_row) = self.store.bot(&bid) else {
+                    results.push(InboxPushResult {
+                        event_id: ev.event_id.clone(),
+                        bot_id: Some(bid),
+                        status: "rejected".into(),
+                        yi_event_id: None,
+                        matched_rule_id: None,
+                        reason: Some("Bot not found".into()),
+                    });
+                    continue;
+                };
+                if !bot_row.config.enabled {
+                    results.push(InboxPushResult {
+                        event_id: ev.event_id.clone(),
+                        bot_id: Some(bid),
+                        status: "filtered".into(),
+                        yi_event_id: None,
+                        matched_rule_id: None,
+                        reason: Some("Bot is disabled".into()),
+                    });
+                    continue;
+                }
+                let has_owner_for_conn = bot_row
+                    .config
+                    .owners
+                    .iter()
+                    .any(|o| o.connector_id == connector_id && !o.ids.is_empty());
+                let res = self.ingest_for_bot(
+                    connector_id,
+                    &bot_row.config,
+                    &ev,
+                    false,
+                    &mut follow_ups,
+                    &mut to_deliver,
+                    &mut any_changed,
+                );
+                // Only propose owner claim AFTER deduplication, non-bot check, and non-Drop L1 filtering.
+                if !has_owner_for_conn
+                    && ev.thread.channel_type.eq_ignore_ascii_case("dm")
+                    && !ev.sender.id.trim().is_empty()
+                    && !ev.sender.role.eq_ignore_ascii_case("bot")
+                    && res.status != "duplicate"
+                    && res.status != "rejected"
+                {
+                    let not_dropped = res
+                        .yi_event_id
+                        .as_deref()
+                        .and_then(|eid| self.store.event(eid).ok())
+                        .is_some_and(|row| row.disposition != EventDisposition::Filtered);
+                    if not_dropped {
+                        claim_candidates.push((bot_row.config.clone(), ev.clone()));
+                    }
+                }
+                results.push(res);
             }
         }
-        merged.sort_by_key(|e| e["seq"].as_i64().unwrap_or(0));
 
-        let save_cursor = |cursor: i64| -> Result<()> {
-            if cursor <= seen_seq {
-                return Ok(());
-            }
-            self.store.update_task(task_id, |cur| {
-                if cur.session_id.as_deref() == Some(sid.as_str()) && cur.seen_seq < cursor {
-                    cur.seen_seq = cursor;
-                    return Ok(Some(()));
-                }
-                Ok(None)
-            })?;
-            Ok(())
-        };
-
-        let mut calls: HashMap<String, (String, Value)> = HashMap::new();
-        let mut cursor = seen_seq;
-        for e in &merged {
-            let seq = e["seq"].as_i64().unwrap_or(0);
-            match e["kind"].as_str() {
-                Some("tool_call") => {
-                    calls.insert(e["id"].as_str().unwrap_or("").into(), (e["name"].as_str().unwrap_or("").into(), e["input"].clone()));
-                    cursor = cursor.max(seq);
-                }
-                Some("tool_result") if seq > seen_seq => {
-                    if !e["output"].as_str().unwrap_or("").contains(OFFLINE_MARK) {
-                        cursor = cursor.max(seq);
-                        continue;
-                    }
-                    let Some((name, input)) = calls.get(e["id"].as_str().unwrap_or("")).cloned() else {
-                        cursor = cursor.max(seq);
-                        continue;
-                    };
-                    if let Some((TASK_SERVER, tool)) = tools::parse_call_name(&name) {
-                        let cur = self.store.task(task_id)?;
-                        if cur.session_id.as_deref() != Some(sid.as_str()) {
-                            return Ok(());
-                        }
-                        if let Err(err) = self.task_tool(task_id, tool, input).await {
-                            let _ = save_cursor(cursor);
-                            return Err(err);
-                        }
-                        cursor = cursor.max(seq);
-                        save_cursor(cursor)?;
-                    } else {
-                        cursor = cursor.max(seq);
-                    }
-                }
-                _ => cursor = cursor.max(seq),
-            }
+        for (cfg, ev) in claim_candidates {
+            let _ = self.maybe_create_owner_claim(&cfg, connector_id, &ev).await;
         }
-        save_cursor(cursor)?;
-        Ok(())
+
+        for (sid, text) in follow_ups {
+            let _ = self
+                .rpc("session.send", json!({"sessionId": sid, "text": text, "queue": true, "origin": ENGINE_ORIGIN}))
+                .await;
+        }
+        to_deliver.sort();
+        to_deliver.dedup();
+        for bid in to_deliver {
+            self.deliver(&bid).await;
+        }
+        if any_changed {
+            self.changed();
+        }
+        results
     }
 
-    // ---------- events ----------
-
-    pub(super) fn ingest_sync(&self, instance_id: &str, ev: TriggerEvent) -> (Vec<(String, String, String)>, Vec<String>, bool) {
-        let connector = self.store.instances().unwrap_or_default().into_iter().find(|i| i.id == instance_id).map(|i| i.connector_id);
-        let system_source = matches!(connector.as_deref(), Some(builtin::CRON | builtin::SESSION_EVENTS));
+    pub async fn ingest_builtin(&self, instance_id: &str, ev: InboxEvent) {
         let mut follow_ups = vec![];
         let mut to_deliver = vec![];
         let mut any_changed = false;
         for b in self.store.bots().unwrap_or_default() {
-            let c = &b.config;
-            if !c.enabled || !c.triggers.iter().any(|t| t == instance_id) {
+            if !b.config.enabled || !b.config.triggers.iter().any(|t| t == instance_id) {
                 continue;
             }
-            let mut row = EventRow {
-                id: short_id("ev"),
-                instance_id: instance_id.into(),
-                bot_id: c.id.clone(),
-                key: ev.key.clone(),
-                thread: ev.thread.clone(),
-                sender: ev.sender.id.clone(),
-                sender_name: ev.sender.name.clone().unwrap_or_default(),
-                sender_bot: ev.sender.bot,
-                addressed: ev.addressed,
-                text: ev.text.clone(),
-                url: ev.url.clone(),
-                meta: ev.meta.clone(),
-                at: if ev.at > 0 { ev.at } else { now_ms() },
-                disposition: EventDisposition::Queued,
-                task_id: None,
-                note: String::new(),
-            };
-            // A follow-up in a conversation a task is working on goes to that task
-            let owner = self
-                .store
-                .active_tasks()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|t| t.bot_id == c.id && t.threads.contains(&ev.thread));
-            let explicit = ev.addressed && !ev.sender.bot && (system_source || c.allowed(instance_id, &ev.sender.id)); // same rule as Engine::explicit
-            if let Some(t) = owner {
-                row.disposition = EventDisposition::Attached;
-                row.task_id = Some(t.id.clone());
-                let mut item = Inbox::note(
-                    format!("<follow-up event=\"{}\" task=\"{}\">went to the task working on this conversation</follow-up>", row.id, t.id),
-                    false,
-                    TurnTrust::External,
-                );
-                let raw = serde_json::to_string(&item).ok();
-                let Ok((true, db_id)) = self.store.add_event_with_inbox(&row, raw.as_deref(), now_ms()) else {
-                    continue;
-                };
-                item.db_id = db_id;
-                self.bots.lock().unwrap().entry(c.id.clone()).or_default().inbox.push(item);
-                any_changed = true;
-                if !t.manual {
-                    if let Some(sid) = t.session_id.filter(|s| !s.is_empty()) {
-                        follow_ups.push((t.host, sid, follow_up(&row)));
-                    }
-                }
-                continue;
-            }
-            // Bot accounts never start work by themselves
-            let filtered = if c.accept == Accept::Off {
-                Some("accept off")
-            } else if ev.sender.bot {
-                Some("bot sender")
-            } else if c.ambient == Ambient::Record && !system_source && !ev.addressed && !c.allowed(instance_id, &ev.sender.id) {
-                // Chatter nobody addressed to the Bot doesn't wake it; it stays readable through read_thread
-                Some("ambient: not addressed, sender not allowed")
-            } else {
-                None
-            };
-            if let Some(why) = filtered {
-                row.disposition = EventDisposition::Filtered;
-                row.note = why.into();
-            } else if !system_source && !in_active_hours(c) {
-                // Waits for the hours to start (tick releases it); the owner's own sources never wait
-                row.disposition = EventDisposition::Held;
-                row.note = "outside active hours".into();
-            }
-            if row.disposition != EventDisposition::Queued {
-                if self.store.add_event(&row).unwrap_or(false) {
-                    any_changed = true;
-                }
-                continue;
-            }
-            let mut item = Inbox {
-                text: card(&row, explicit, &self.instance_label(instance_id)),
-                events: vec![row.id.clone()],
-                wake: true,
-                owner: false,
-                trust: TurnTrust::External,
-                workspaces: vec![],
-                reviewing: vec![],
-                run: None,
-                db_id: None,
-            };
-            let raw = serde_json::to_string(&item).ok();
-            let Ok((inserted, db_id)) = self.store.add_event_with_inbox(&row, raw.as_deref(), now_ms()) else {
-                continue;
-            };
-            if !inserted {
-                continue;
-            }
-            item.db_id = db_id;
-            self.bots.lock().unwrap().entry(c.id.clone()).or_default().inbox.push(item);
-            to_deliver.push(c.id.clone());
-            any_changed = true;
+            let _ = self.ingest_for_bot(
+                instance_id,
+                &b.config,
+                &ev,
+                true,
+                &mut follow_ups,
+                &mut to_deliver,
+                &mut any_changed,
+            );
         }
-        (follow_ups, to_deliver, any_changed)
-    }
-
-    pub(super) async fn finish_ingest(&self, follow_ups: Vec<(String, String, String)>, to_deliver: Vec<String>, any_changed: bool) {
-        for (host, sid, text) in follow_ups {
+        for (sid, text) in follow_ups {
             let _ = self
-                .rpc(&host, "session.send", json!({"sessionId": sid, "text": text, "queue": true, "origin": ENGINE_ORIGIN}))
+                .rpc("session.send", json!({"sessionId": sid, "text": text, "queue": true, "origin": ENGINE_ORIGIN}))
                 .await;
         }
-        for bot_id in to_deliver {
-            self.deliver(&bot_id).await;
+        for bid in to_deliver {
+            self.deliver(&bid).await;
         }
         if any_changed {
             self.changed();
         }
     }
 
-    pub async fn ingest(&self, instance_id: &str, ev: TriggerEvent) {
-        let (follow_ups, to_deliver, any_changed) = self.ingest_sync(instance_id, ev);
-        self.finish_ingest(follow_ups, to_deliver, any_changed).await;
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_for_bot(
+        &self,
+        connector_id: &str,
+        c: &BotConfig,
+        ev: &InboxEvent,
+        system_source: bool,
+        follow_ups: &mut Vec<(String, String)>,
+        to_deliver: &mut Vec<String>,
+        any_changed: &mut bool,
+    ) -> InboxPushResult {
+        // Elevate sender_role to "owner" only when verified in BotConfig.owners; downgrade any
+        // unverified external "owner" claim to "user" so external connectors cannot spoof owner role.
+        let effective_role = if c.is_owner_sender(connector_id, &ev.sender.id) {
+            "owner".to_string()
+        } else if !system_source && ev.sender.role.eq_ignore_ascii_case("owner") {
+            "user".to_string()
+        } else if ev.sender.role.trim().is_empty() {
+            "user".to_string()
+        } else {
+            ev.sender.role.clone()
+        };
+
+        let mut row = EventRow {
+            id: short_id("ev"),
+            connector_id: connector_id.to_string(),
+            bot_id: c.id.clone(),
+            event_key: ev.event_id.clone(),
+            event_type: ev.event_type.clone(),
+            thread: ev.thread.id.clone(),
+            channel_id: ev.thread.channel_id.clone().unwrap_or_default(),
+            channel_type: ev.thread.channel_type.clone(),
+            channel_name: ev.thread.channel_name.clone().unwrap_or_default(),
+            reply_to_id: ev.thread.reply_to_id.clone(),
+            is_thread_scoped: ev.thread.is_thread_scoped,
+            sender: ev.sender.id.clone(),
+            sender_name: ev.sender.name.clone().unwrap_or_default(),
+            sender_role: effective_role.clone(),
+            addressed: ev.routing.addressed,
+            text: ev.content.text.clone(),
+            url: ev.url.clone(),
+            attachments: ev.content.attachments.clone(),
+            meta: ev.meta.clone(),
+            at: if ev.occurred_at > 0 { ev.occurred_at } else { now_ms() },
+            disposition: EventDisposition::Queued,
+            matched_rule_id: None,
+            task_id: None,
+            note: String::new(),
+        };
+
+        // Evaluate L1 deterministic ingress rules FIRST (zero tokens!) so Drop rules and bot-loop
+        // protection are enforced before any thread auto-attach can occur.
+        let rule_input = RuleInput {
+            connector_id,
+            event_type: &row.event_type,
+            thread_id: &row.thread,
+            channel_id: &row.channel_id,
+            channel_type: &row.channel_type,
+            channel_name: &row.channel_name,
+            sender_id: &row.sender,
+            sender_name: &row.sender_name,
+            sender_role: &row.sender_role,
+            addressed: row.addressed,
+            text: &row.text,
+            meta: &row.meta,
+        };
+        let eval = evaluate_rules(&c.rules, &rule_input, system_source);
+        row.matched_rule_id = eval.matched_rule_id.clone();
+
+        match eval.action {
+            RuleAction::Drop => {
+                row.disposition = EventDisposition::Filtered;
+                row.note = eval.reason.clone();
+                let Ok((inserted, _)) = self.store.add_event_with_inbox(&row, None, now_ms()) else {
+                    return InboxPushResult {
+                        event_id: ev.event_id.clone(),
+                        bot_id: Some(c.id.clone()),
+                        status: "rejected".into(),
+                        yi_event_id: None,
+                        matched_rule_id: eval.matched_rule_id,
+                        reason: Some("DB error".into()),
+                    };
+                };
+                if inserted {
+                    *any_changed = true;
+                }
+                return InboxPushResult {
+                    event_id: ev.event_id.clone(),
+                    bot_id: Some(c.id.clone()),
+                    status: if inserted { "filtered".into() } else { "duplicate".into() },
+                    yi_event_id: inserted.then_some(row.id),
+                    matched_rule_id: eval.matched_rule_id,
+                    reason: Some(eval.reason),
+                };
+            }
+            RuleAction::Record => {
+                row.disposition = EventDisposition::Recorded;
+                row.note = eval.reason.clone();
+                let Ok((inserted, _)) = self.store.add_event_with_inbox(&row, None, now_ms()) else {
+                    return InboxPushResult {
+                        event_id: ev.event_id.clone(),
+                        bot_id: Some(c.id.clone()),
+                        status: "rejected".into(),
+                        yi_event_id: None,
+                        matched_rule_id: eval.matched_rule_id,
+                        reason: Some("DB error".into()),
+                    };
+                };
+                if inserted {
+                    *any_changed = true;
+                }
+                return InboxPushResult {
+                    event_id: ev.event_id.clone(),
+                    bot_id: Some(c.id.clone()),
+                    status: if inserted { "filtered".into() } else { "duplicate".into() },
+                    yi_event_id: inserted.then_some(row.id),
+                    matched_rule_id: eval.matched_rule_id,
+                    reason: Some(eval.reason),
+                };
+            }
+            RuleAction::Route => {}
+        }
+
+        // Smart thread routing: ONLY auto-attach after L1 Route passes, and for non-thread-scoped chats
+        // require `reply_to_id` to explicitly match one of the task's own source events.
+        if row.is_thread_scoped || row.reply_to_id.is_some() {
+            let reply_to = row.reply_to_id.as_deref();
+            let owner_task = self
+                .store
+                .active_tasks()
+                .unwrap_or_default()
+                .into_iter()
+                .find(|t| {
+                    if t.bot_id != c.id || !t.threads.contains(&row.thread) {
+                        return false;
+                    }
+                    if row.is_thread_scoped {
+                        return true;
+                    }
+                    reply_to.is_some_and(|rt_id| {
+                        t.event_ids.iter().any(|eid| {
+                            self.store
+                                .event(eid)
+                                .ok()
+                                .is_some_and(|e| e.event_key == rt_id)
+                        })
+                    })
+                });
+            if let Some(t) = owner_task {
+                row.disposition = EventDisposition::Attached;
+                row.task_id = Some(t.id.clone());
+                let can_direct_send = !t.manual
+                    && matches!(t.state, TaskState::Working | TaskState::Reviewing)
+                    && t.session_id.as_deref().is_some_and(|s| !s.is_empty());
+                let wake_bot = t.state == TaskState::NeedsYou && !can_direct_send;
+                let mut item = Inbox::note(
+                    format!(
+                        "<follow-up event=\"{}\" task=\"{}\" state=\"{}\">Follow-up on thread {} attached to active task \"{}\": {}</follow-up>",
+                        row.id,
+                        t.id,
+                        t.state.as_str(),
+                        attr(&row.thread),
+                        attr(&t.title),
+                        truncate(&row.text, 400),
+                    ),
+                    wake_bot,
+                    TurnTrust::External,
+                );
+                item.rule_policy = eval.route.policy;
+                item.allowed_task_modes = eval.route.allowed_task_modes.clone();
+                let raw = serde_json::to_string(&item).ok();
+                match self.store.add_event_with_inbox(&row, raw.as_deref(), now_ms()) {
+                    Ok((false, _)) => {
+                        return InboxPushResult {
+                            event_id: ev.event_id.clone(),
+                            bot_id: Some(c.id.clone()),
+                            status: "duplicate".into(),
+                            yi_event_id: None,
+                            matched_rule_id: eval.matched_rule_id,
+                            reason: None,
+                        };
+                    }
+                    Ok((true, db_id)) => {
+                        // Also record the event on task.event_ids so Queued tasks include it in their
+                        // initial brief and future reply_to_id chains resolve cleanly.
+                        let _ = self.store.attach_event_to_task(&row, &t.id);
+                        item.db_id = db_id;
+                        self.bots.lock().unwrap().entry(c.id.clone()).or_default().inbox.push(item);
+                        if wake_bot {
+                            to_deliver.push(c.id.clone());
+                        }
+                        *any_changed = true;
+                        if can_direct_send {
+                            if let Some(sid) = t.session_id.filter(|s| !s.is_empty()) {
+                                follow_ups.push((sid, follow_up(&row, &self.connector_label(connector_id))));
+                            }
+                        }
+                        return InboxPushResult {
+                            event_id: ev.event_id.clone(),
+                            bot_id: Some(c.id.clone()),
+                            status: "accepted".into(),
+                            yi_event_id: Some(row.id),
+                            matched_rule_id: eval.matched_rule_id,
+                            reason: Some(format!("attached to task {}", t.id)),
+                        };
+                    }
+                    Err(e) => {
+                        return InboxPushResult {
+                            event_id: ev.event_id.clone(),
+                            bot_id: Some(c.id.clone()),
+                            status: "rejected".into(),
+                            yi_event_id: None,
+                            matched_rule_id: eval.matched_rule_id,
+                            reason: Some(format!("{e:#}")),
+                        };
+                    }
+                }
+            }
+        }
+
+        if !system_source && !in_active_hours(c) {
+            row.disposition = EventDisposition::Held;
+            row.note = "outside active hours".into();
+            let Ok((inserted, _)) = self.store.add_event_with_inbox(&row, None, now_ms()) else {
+                return InboxPushResult {
+                    event_id: ev.event_id.clone(),
+                    bot_id: Some(c.id.clone()),
+                    status: "rejected".into(),
+                    yi_event_id: None,
+                    matched_rule_id: eval.matched_rule_id,
+                    reason: Some("DB error".into()),
+                };
+            };
+            if inserted {
+                *any_changed = true;
+            }
+            return InboxPushResult {
+                event_id: ev.event_id.clone(),
+                bot_id: Some(c.id.clone()),
+                status: if inserted { "held".into() } else { "duplicate".into() },
+                yi_event_id: inserted.then_some(row.id),
+                matched_rule_id: eval.matched_rule_id,
+                reason: Some("held outside active hours".into()),
+            };
+        }
+
+        let card_text = event_card(
+            &row,
+            &self.connector_label(connector_id),
+            (!eval.route.note.is_empty()).then_some(eval.route.note.as_str()),
+            eval.route.hint_sop.as_deref(),
+        );
+        let mut item = Inbox {
+            text: card_text,
+            events: vec![row.id.clone()],
+            wake: true,
+            owner: false,
+            trust: TurnTrust::External,
+            workspaces: vec![],
+            reviewing: vec![],
+            run: None,
+            rule_policy: eval.route.policy,
+            allowed_task_modes: eval.route.allowed_task_modes.clone(),
+            look_around: false,
+            db_id: None,
+        };
+        let raw = serde_json::to_string(&item).ok();
+        match self.store.add_event_with_inbox(&row, raw.as_deref(), now_ms()) {
+            Ok((false, _)) => InboxPushResult {
+                event_id: ev.event_id.clone(),
+                bot_id: Some(c.id.clone()),
+                status: "duplicate".into(),
+                yi_event_id: None,
+                matched_rule_id: eval.matched_rule_id,
+                reason: None,
+            },
+            Ok((true, db_id)) => {
+                item.db_id = db_id;
+                self.bots.lock().unwrap().entry(c.id.clone()).or_default().inbox.push(item);
+                to_deliver.push(c.id.clone());
+                *any_changed = true;
+                InboxPushResult {
+                    event_id: ev.event_id.clone(),
+                    bot_id: Some(c.id.clone()),
+                    status: "accepted".into(),
+                    yi_event_id: Some(row.id),
+                    matched_rule_id: eval.matched_rule_id,
+                    reason: None,
+                }
+            }
+            Err(e) => InboxPushResult {
+                event_id: ev.event_id.clone(),
+                bot_id: Some(c.id.clone()),
+                status: "rejected".into(),
+                yi_event_id: None,
+                matched_rule_id: eval.matched_rule_id,
+                reason: Some(format!("{e:#}")),
+            },
+        }
     }
 
-    /// Whether an event is an explicit request: addressed to the Bot by a person who is on the allow list, or from a
-    /// built-in source (the owner's own schedule, the owner's sessions)
-    pub(super) fn explicit(&self, c: &BotConfig, e: &EventRow) -> bool {
-        let connector = self.store.instances().unwrap_or_default().into_iter().find(|i| i.id == e.instance_id).map(|i| i.connector_id);
-        let system_source = matches!(connector.as_deref(), Some(builtin::CRON | builtin::SESSION_EVENTS));
-        e.addressed && !e.sender_bot && (system_source || c.allowed(&e.instance_id, &e.sender))
-    }
-
-    pub(super) fn instance_label(&self, id: &str) -> String {
-        self.store
-            .instances()
-            .unwrap_or_default()
-            .into_iter()
-            .find(|i| i.id == id)
-            .map(|i| format!("{} ({})", i.id, i.connector_id))
-            .unwrap_or_else(|| id.to_string())
-    }
-
-    // ---------- attention ----------
+    // ---------- Attention & notifications ----------
 
     pub(super) fn attention(&self, bot_id: &str, task_id: Option<&str>, text: &str, urgency: &str) {
         let a = Attention {
@@ -907,35 +1278,50 @@ impl Engine {
         };
         let _ = self.store.add_attention(&a);
         self.notify_owner(bot_id, &a.id, &a.text);
-        if let Ok(h) = self.hub() {
-            h.emit_event(json!({"type": "bots.attention", "botId": bot_id, "taskId": task_id, "text": a.text}));
-        }
+        self.backend.emit_bot_event(json!({
+            "type": "bots.attention",
+            "botId": bot_id,
+            "taskId": task_id,
+            "text": a.text,
+        }));
         self.changed();
     }
 
-    /// Send a line to the Bot's notify channels; `key` makes retries idempotent
     pub(super) fn notify_owner(&self, bot_id: &str, key: &str, text: &str) {
         let Ok(b) = self.store.bot(bot_id) else { return };
         for target in &b.config.notify {
+            let binding_id = self
+                .store
+                .binding(target, bot_id)
+                .ok()
+                .flatten()
+                .map(|x| x.id);
             let o = OutboxRow {
-                key: format!("notify:{key}:{target}"),
-                instance_id: target.clone(),
-                kind: "notify".into(),
+                id: short_id("ob"),
+                idempotency_key: format!("notify:{key}:{target}"),
+                connector_id: target.clone(),
                 bot_id: Some(bot_id.into()),
-                text: format!("{}\n{text}", b.config.name),
+                binding_id,
+                action: "notify".into(),
+                target: OutboxTarget::default(),
+                payload: OutboxPayload {
+                    text: format!("{}\n{text}", b.config.name),
+                    format: "plain".into(),
+                    interaction: None,
+                    attachments: vec![],
+                    meta: json!({}),
+                },
                 ..Default::default()
             };
             let me = self.arc();
             tokio::spawn(async move {
-                me.send_out(o).await;
+                me.enqueue_outbox(o).await;
             });
         }
     }
 
-    // ---------- cost ----------
+    // ---------- Token accounting ----------
 
-    /// Count what a Bot or task session used since it was last seen toward the Bot's day, and remind the owner once
-    /// a day when it passes `budget.tokensPerDay`. Kept in plugin_kv under `bot:<id>`
     fn count_tokens(&self, bot_id: &str, info: &Value) {
         let sid = info["id"].as_str().unwrap_or("");
         if sid.is_empty() || info["usage"].is_null() {
@@ -950,10 +1336,8 @@ impl Engine {
         }
         let delta = match seen {
             Some(s) if total >= s => total - s,
-            // Usage was reset (/clear)
             Some(_) => total,
             None if info["createdAt"].as_i64().unwrap_or(0) >= local_midnight(0) => total,
-            // An older session seen for the first time: count from here
             None => 0,
         };
         let _ = self.store.kv_set(&ns, &key, Some(&total.to_string()));
@@ -970,13 +1354,22 @@ impl Engine {
             self.attention(
                 bot_id,
                 None,
-                &format!("Used {} tokens today, past the daily reminder of {}. Nothing was paused.", fmt_tokens(sum), fmt_tokens(limit)),
+                &format!(
+                    "Used {} tokens today, past the daily reminder of {}. Nothing was paused.",
+                    fmt_tokens(sum),
+                    fmt_tokens(limit)
+                ),
                 "low",
             );
         }
     }
 
     pub(super) fn tokens_on(&self, bot_id: &str, day: &str) -> u64 {
-        self.store.kv_get(&format!("bot:{bot_id}"), &format!("tokens:{day}")).ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(0)
+        self.store
+            .kv_get(&format!("bot:{bot_id}"), &format!("tokens:{day}"))
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
     }
 }

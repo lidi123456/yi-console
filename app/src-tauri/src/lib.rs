@@ -434,22 +434,14 @@ pub fn run() {
                 }
                 #[cfg(desktop)]
                 {
-                    // Bots and Notes run in the desktop app; phones and yi-web reach them through the desktop
-                    let h = hub.clone();
+                    // Unified Notes run in the desktop app; phones and yi-web reach them through the desktop.
+                    // Bots run directly inside yi-agentd.
                     let h_notes = hub.clone();
                     let notes_dir = data_dir.clone();
-                    // Feishu / GitHub ship with the app (scripts/bundle-connectors.py fills resources/connectors)
-                    let bundled = app.path().resource_dir().ok().map(|d| d.join("connectors"));
-                    // On success ClientHub keeps both extensions alive
-                    let (bots, notes) = tauri::async_runtime::block_on(async move {
+                    let notes = tauri::async_runtime::block_on(async move {
                         let dev = yi_client::api::device_name();
-                        let b = yi_bots::start(&h, &data_dir, &dev, bundled.as_deref());
-                        let n = yi_notes::start(&h_notes, &notes_dir, &dev);
-                        (b, n)
+                        yi_notes::start(&h_notes, &notes_dir, &dev)
                     });
-                    if let Err(e) = bots {
-                        eprintln!("failed to start Bots: {e:#}");
-                    }
                     if let Err(e) = notes {
                         eprintln!("failed to start Notes: {e:#}");
                     }

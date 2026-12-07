@@ -43,6 +43,11 @@ impl Emitter {
         self.hub.console_mcp.authorizes(&self.sid, name)
     }
 
+    /// A yi_bot / yi_task / yi_mcp tool may run without CLI prompts; the Bot engine enforces TurnTrust & ActionPolicy
+    pub fn bot_tool_allowed(&self, name: &str) -> bool {
+        self.hub.bot_mcp.authorizes(&self.sid, name)
+    }
+
     /// Build a fresh L0 memory snapshot for this session (used after ACP compaction or load fallback)
     pub fn memory_prompt_snapshot(&self) -> Option<String> {
         let info = self.hub.info(&self.sid).ok()?;
@@ -62,6 +67,7 @@ impl Emitter {
             || self.hub.session_mcp.authorizes(&self.sid, name)
             || self.hub.review_mcp.authorizes(&self.sid, name)
             || self.hub.console_mcp.authorizes(&self.sid, name)
+            || self.hub.bot_mcp.authorizes(&self.sid, name)
     }
 
     pub fn event(&self, body: EventBody) {

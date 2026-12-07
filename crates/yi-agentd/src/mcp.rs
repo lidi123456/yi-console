@@ -14,10 +14,13 @@ pub const MEMORY_SERVER: &str = crate::memory::SERVER;
 pub const SESSION_SERVER: &str = crate::session_mcp::SERVER;
 pub const REVIEW_SERVER: &str = crate::review_mcp::SERVER;
 pub const CONSOLE_SERVER: &str = crate::console_mcp::SERVER;
+pub const BOT_SERVER: &str = crate::bot_mcp::BOT_SERVER;
+pub const TASK_SERVER: &str = crate::bot_mcp::TASK_SERVER;
+pub const EXT_MCP_SERVER: &str = crate::bot_mcp::EXT_MCP_SERVER;
 const MASK: &str = "********";
 
 /// Metadata for a built-in MCP gateway server reserved by `yi-agentd`.
-/// Shared by config validation (`mcp::validate`, `clientmcp::validate`) and ACP permission matching.
+/// Shared by config validation (`mcp::validate`) and ACP permission matching.
 pub struct BuiltinServer {
     pub name: &'static str,
     pub reserved_key: &'static str,
@@ -74,6 +77,24 @@ pub const BUILTIN_SERVERS: &[BuiltinServer] = &[
         reserved_key: "mcp.reservedReview",
         reserved_err: "MCP name yi_review is reserved for built-in code review",
         is_known_tool: is_review_tool,
+    },
+    BuiltinServer {
+        name: BOT_SERVER,
+        reserved_key: "mcp.reservedBot",
+        reserved_err: "MCP name yi_bot is reserved for daemon-hosted Bot sessions",
+        is_known_tool: crate::bot_mcp::is_known_bot_tool,
+    },
+    BuiltinServer {
+        name: TASK_SERVER,
+        reserved_key: "mcp.reservedTask",
+        reserved_err: "MCP name yi_task is reserved for daemon-hosted Bot task sessions",
+        is_known_tool: crate::bot_mcp::is_known_task_tool,
+    },
+    BuiltinServer {
+        name: EXT_MCP_SERVER,
+        reserved_key: "mcp.reservedExtMcp",
+        reserved_err: "MCP name yi_mcp is reserved for external connector MCP progressive disclosure",
+        is_known_tool: crate::bot_mcp::is_known_ext_mcp_tool,
     },
 ];
 
@@ -605,8 +626,8 @@ mod tests {
 
         let t = Path::new("t.json");
         assert_eq!(
-            proxy_args(None, "client-mcp", "s1", &[("--server", "yi_bot")], t),
-            ["client-mcp", "--session", "s1", "--server", "yi_bot", "--ticket-file", "t.json"]
+            proxy_args(None, "bot-mcp", "s1", &[("--server", "yi_bot")], t),
+            ["bot-mcp", "--session", "s1", "--server", "yi_bot", "--ticket-file", "t.json"]
         );
         assert_eq!(
             &proxy_args(Some("/iso".into()), "memory-mcp", "s1", &[], t)[..3],

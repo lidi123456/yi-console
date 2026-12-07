@@ -1,0 +1,298 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://yi-console.local/protocol/ycp-v1/schemas/ycp-v1.schema.json",
+  "title": "Yi Connector Protocol (YCP) v1.0 Schema",
+  "description": "Shared JSON-RPC 2.0 domain types for Yi Console external connectors (WebSocket & Stdio transports).",
+  "$defs": {
+    "Capability": {
+      "type": "string",
+      "enum": [
+        "inbox",
+        "outbox",
+        "outbox.interactive",
+        "outbox.update",
+        "interactions",
+        "mcp",
+        "resources.context",
+        "resources.media"
+      ]
+    },
+    "Scope": {
+      "type": "string",
+      "enum": [
+        "inbox:write",
+        "outbox:write",
+        "mcp:expose",
+        "interactions:resolve",
+        "resources:read",
+        "kv:access"
+      ]
+    },
+    "ClientInfo": {
+      "type": "object",
+      "required": ["name", "version"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "language": { "type": "string", "maxLength": 32 },
+        "pid": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "McpServerRef": {
+      "type": "object",
+      "description": "Standard MCP server exposed by a connector. YCP itself never bridges tool calls; yi-agentd discovers and invokes tools directly over MCP with progressive disclosure and ActionPolicy gating.",
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+        "description": { "type": "string", "maxLength": 400, "default": "" },
+        "transport": { "type": "string", "enum": ["http", "stdio"], "default": "http" },
+        "url": { "type": ["string", "null"], "description": "Loopback URL for Streamable HTTP MCP endpoints (127.0.0.1 / ::1 / localhost only)." },
+        "headers": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
+        "command": { "type": ["string", "null"], "description": "Executable for stdio MCP servers (allowed for managed connectors or when allowStdioMcp is enabled)." },
+        "args": { "type": "array", "items": { "type": "string" }, "default": [] },
+        "cwd": { "type": ["string", "null"] },
+        "env": { "type": "object", "additionalProperties": { "type": "string" }, "default": {} },
+        "mount": { "type": "string", "enum": ["bot_and_tasks", "bot_only", "tasks_only"], "default": "bot_and_tasks" },
+        "riskDefault": { "type": "string", "enum": ["read", "write", "destructive"], "default": "write" }
+      }
+    },
+    "BindingView": {
+      "type": "object",
+      "required": ["bindingId", "botId", "botName", "enabled", "scopes"],
+      "properties": {
+        "bindingId": { "type": "string" },
+        "botId": { "type": "string" },
+        "botName": { "type": "string" },
+        "enabled": { "type": "boolean" },
+        "scopes": { "type": "array", "items": { "$ref": "#/$defs/Scope" } },
+        "meta": { "type": "object", "default": {} }
+      }
+    },
+    "InitializeParams": {
+      "type": "object",
+      "required": ["protocolVersion", "token", "clientInfo", "capabilities"],
+      "properties": {
+        "protocolVersion": { "type": "string", "const": "1.0" },
+        "token": { "type": "string", "minLength": 8 },
+        "clientInfo": { "$ref": "#/$defs/ClientInfo" },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/Capability" } },
+        "mcpServers": { "type": "array", "items": { "$ref": "#/$defs/McpServerRef" }, "default": [] },
+        "promptHint": { "type": "string", "maxLength": 4000 }
+      }
+    },
+    "InitializeResult": {
+      "type": "object",
+      "required": ["protocolVersion", "serverInfo", "connectorId", "sessionId", "heartbeatMs", "bindings", "pendingOutbox"],
+      "properties": {
+        "protocolVersion": { "type": "string", "const": "1.0" },
+        "serverInfo": {
+          "type": "object",
+          "required": ["name", "version"],
+          "properties": {
+            "name": { "type": "string" },
+            "version": { "type": "string" }
+          }
+        },
+        "connectorId": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "heartbeatMs": { "type": "integer", "minimum": 5000 },
+        "bindings": { "type": "array", "items": { "$ref": "#/$defs/BindingView" } },
+        "pendingOutbox": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "Sender": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": ["string", "null"] },
+        "role": { "type": "string", "enum": ["owner", "user", "bot", "system"], "default": "user" },
+        "meta": { "type": "object", "default": {} }
+      }
+    },
+    "ThreadInfo": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "channelId": { "type": ["string", "null"] },
+        "channelType": { "type": "string", "enum": ["dm", "group", "topic", "email", "ticket", "webhook", "system"], "default": "group" },
+        "channelName": { "type": ["string", "null"] },
+        "replyToId": { "type": ["string", "null"] },
+        "isThreadScoped": { "type": "boolean", "default": false }
+      }
+    },
+    "Attachment": {
+      "type": "object",
+      "required": ["id", "kind"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "type": "string", "enum": ["image", "file", "audio", "video", "card", "forward", "link"] },
+        "name": { "type": ["string", "null"] },
+        "mimeType": { "type": ["string", "null"] },
+        "sizeBytes": { "type": ["integer", "null"], "minimum": 0 },
+        "fetchRef": { "type": ["string", "null"] },
+        "url": { "type": ["string", "null"] }
+      }
+    },
+    "InboxEvent": {
+      "type": "object",
+      "description": "CloudEvents-aligned inbound event delivered by a connector.",
+      "required": ["eventId", "thread", "sender", "content"],
+      "properties": {
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "source": { "type": "string", "maxLength": 256 },
+        "type": { "type": "string", "default": "im.message.created", "maxLength": 128 },
+        "occurredAt": { "type": "integer", "description": "Unix timestamp in milliseconds; 0 or omitted means now." },
+        "botId": { "type": ["string", "null"], "description": "Optional target Bot id; omit to broadcast to all bound Bots." },
+        "thread": { "$ref": "#/$defs/ThreadInfo" },
+        "sender": { "$ref": "#/$defs/Sender" },
+        "routing": {
+          "type": "object",
+          "properties": {
+            "addressed": { "type": "boolean", "default": false },
+            "mentions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["id"],
+                "properties": {
+                  "id": { "type": "string" },
+                  "name": { "type": ["string", "null"] }
+                }
+              }
+            },
+            "priority": { "type": "string", "enum": ["low", "normal", "high", "urgent"], "default": "normal" }
+          }
+        },
+        "content": {
+          "type": "object",
+          "required": ["text"],
+          "properties": {
+            "text": { "type": "string" },
+            "format": { "type": "string", "enum": ["plain", "markdown", "html", "card"], "default": "plain" },
+            "attachments": { "type": "array", "items": { "$ref": "#/$defs/Attachment" }, "default": [] }
+          }
+        },
+        "url": { "type": ["string", "null"] },
+        "meta": { "type": "object", "default": {} }
+      }
+    },
+    "InteractionOption": {
+      "type": "object",
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "type": "string" },
+        "label": { "type": "string" },
+        "style": { "type": "string", "enum": ["primary", "default", "danger"], "default": "default" }
+      }
+    },
+    "InteractionPayload": {
+      "type": "object",
+      "required": ["interactionId", "kind", "title", "options"],
+      "properties": {
+        "interactionId": { "type": "string" },
+        "kind": { "type": "string", "enum": ["reply", "send", "tool", "spawn_task", "task_decision", "upgrade_worktree", "config_change", "confirm"] },
+        "title": { "type": "string" },
+        "summary": { "type": "string" },
+        "details": { "type": ["string", "null"] },
+        "allowEdit": { "type": "boolean", "default": false },
+        "allowAlways": { "type": "boolean", "default": false },
+        "expiresAt": { "type": ["integer", "null"] },
+        "options": { "type": "array", "items": { "$ref": "#/$defs/InteractionOption" } }
+      }
+    },
+    "OutboxEnvelope": {
+      "type": "object",
+      "required": ["outboxId", "idempotencyKey", "leaseToken", "leaseExpiresAt", "attempt", "bot", "action", "target", "payload", "createdAt"],
+      "properties": {
+        "outboxId": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "leaseToken": { "type": "string" },
+        "leaseExpiresAt": { "type": "integer" },
+        "attempt": { "type": "integer", "minimum": 1 },
+        "bot": {
+          "type": "object",
+          "required": ["id", "name"],
+          "properties": {
+            "id": { "type": "string" },
+            "name": { "type": "string" }
+          }
+        },
+        "bindingId": { "type": ["string", "null"] },
+        "bindingMeta": { "type": "object", "default": {} },
+        "action": { "type": "string", "enum": ["reply", "send", "notify", "confirm", "update", "react"] },
+        "target": {
+          "type": "object",
+          "properties": {
+            "threadId": { "type": ["string", "null"] },
+            "channelId": { "type": ["string", "null"] },
+            "replyToId": { "type": ["string", "null"] },
+            "externalMessageId": { "type": ["string", "null"] }
+          }
+        },
+        "payload": {
+          "type": "object",
+          "required": ["text"],
+          "properties": {
+            "text": { "type": "string" },
+            "format": { "type": "string", "enum": ["plain", "markdown"], "default": "plain" },
+            "interaction": { "oneOf": [{ "$ref": "#/$defs/InteractionPayload" }, { "type": "null" }] },
+            "attachments": { "type": "array", "items": { "$ref": "#/$defs/Attachment" }, "default": [] },
+            "meta": { "type": "object", "default": {} }
+          }
+        },
+        "createdAt": { "type": "integer" }
+      }
+    },
+    "InteractionResolveParams": {
+      "type": "object",
+      "required": ["interactionId", "botId", "actor", "decision"],
+      "properties": {
+        "interactionId": { "type": "string" },
+        "botId": { "type": "string" },
+        "idempotencyKey": { "type": ["string", "null"] },
+        "actor": { "$ref": "#/$defs/Sender" },
+        "decision": { "type": "string", "enum": ["allow_once", "allow_always", "reject", "option", "reply"] },
+        "optionId": { "type": ["string", "null"] },
+        "editedText": { "type": ["string", "null"] },
+        "comment": { "type": ["string", "null"] }
+      }
+    },
+    "ConnectorManifest": {
+      "type": "object",
+      "description": "Manifest file (`manifest.json`) for managed external connectors in extensions/connectors/.",
+      "required": ["id", "name", "version", "command"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "version": { "type": "string" },
+        "protocolVersion": { "type": "string", "const": "1.0", "default": "1.0" },
+        "language": { "type": "string" },
+        "category": { "type": "string", "description": "Directory category slug (e.g. messaging, productivity, developer, automation, data, custom)." },
+        "icon": { "type": "string", "description": "Built-in icon key or relative path to a bundled .svg/.png icon file." },
+        "group": { "type": "string", "description": "Optional app group id (e.g. feishu) to merge multiple variants under one app card." },
+        "groupName": { "type": "string", "description": "Optional display name for the merged app group." },
+        "developerOnly": { "type": "boolean", "default": false, "description": "Hide from the consumer app catalog unless developer mode is enabled." },
+        "setup": {
+          "type": "object",
+          "description": "Guided authorization metadata rendered in the Connect App dialog.",
+          "properties": {
+            "modeLabel": { "type": "string" },
+            "recommended": { "type": "boolean" },
+            "experimental": { "type": "boolean" },
+            "authType": { "type": "string", "enum": ["credentials", "oauth", "bridge"] },
+            "docsUrl": { "type": "string" },
+            "summary": { "type": "string" },
+            "steps": { "type": "array", "items": { "type": "string" } },
+            "supportsOwnerClaim": { "type": "boolean" }
+          }
+        },
+        "command": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+        "capabilities": { "type": "array", "items": { "$ref": "#/$defs/Capability" } },
+        "configSchema": { "type": "object" }
+      }
+    }
+  }
+}

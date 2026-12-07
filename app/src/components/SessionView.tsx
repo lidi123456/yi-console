@@ -805,7 +805,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 <Icon name="chart" size={14} />
                 <span className="narrow-hide">{fmtUsage(info.usage) || t('usage')}</span>
               </button>
-              {isChatMode && !info.sideChat && (
+              {isChatMode && !info.sideChat && info.bot?.role !== 'bot' && (
                 <button
                   type="button"
                   className="head-ghost-btn"
@@ -843,7 +843,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 <Icon name="chart" size={16} />
               </button>
             )}
-            {info.tool !== 'shell' && (
+            {info.tool !== 'shell' && info.bot?.role !== 'bot' && (
               <button
                 type="button"
                 className={`head-toggle-btn ${filesOnly || browserOnly ? '' : 'hide-mobile'} ${term ? 'active' : ''}`}
@@ -855,7 +855,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 <Icon name="panelBottom" size={16} />
               </button>
             )}
-            {!filesOnly && !browserOnly && isChatMode && (
+            {!filesOnly && !browserOnly && isChatMode && info.bot?.role !== 'bot' && (
               <button
                 type="button"
                 className={`head-toggle-btn ${notesOpen ? 'active' : ''}`}
@@ -867,7 +867,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 <Icon name="note" size={16} />
               </button>
             )}
-            {!filesOnly && !browserOnly && (
+            {!filesOnly && !browserOnly && info.bot?.role !== 'bot' && (
               <button
                 type="button"
                 className={`head-toggle-btn ${files ? 'active' : ''}`}
@@ -891,8 +891,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
               aria-label={t('more')}
               onClick={(e) => {
                 const r = e.currentTarget.getBoundingClientRect();
+                const anchor = { clientX: r.right - 200, clientY: r.bottom + 4 };
                 openMenu(
-                  { clientX: r.right - 200, clientY: r.bottom + 4 },
+                  anchor,
                   sessionMenu(hostId, info, {
                     inSession: true,
                     onMemory: () => setMemoryOpen(true),
@@ -903,6 +904,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                     promptCount: prompts.length,
                     term,
                     onToggleTerm: toggleTerm,
+                    menuAnchor: anchor,
                   }),
                 );
               }}
@@ -912,7 +914,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
           </div>
         </div>
       </header>
-      {info.bot && <SessionBotBar info={info} />}
+      {info.bot && <SessionBotBar hostId={hostId} info={info} />}
 
       {browserOnly ? (
         connected || everConnected ? (
@@ -992,7 +994,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
               <PromptStickyBar
                 prompts={prompts}
                 activeSeq={promptScroll.activeSeq}
-                visible={promptScroll.stickyVisible && prompts.length > 0}
+                visible={promptScroll.stickyVisible && (info.bot?.role === 'bot' ? prompts.length > 1 : prompts.length > 0)}
                 mobile={mobileViewport}
                 outlineOpen={outlineActive}
                 hasRail={showRail}

@@ -56,8 +56,7 @@
       "binaries/yi-agentd"
     ],
     "resources": {
-      "resources/yi-agentd/": "yi-agentd-dist/",
-      "resources/connectors/": "connectors/"
+      "resources/yi-agentd/": "yi-agentd-dist/"
     },
     "category": "DeveloperTool",
     "shortDescription": "Use and manage all your AI coding tools in one place"

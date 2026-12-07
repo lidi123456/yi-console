@@ -1,21 +1,35 @@
-//! Local database of the desktop app's Bots (`<app data>/bots.db`).
+//! Daemon-local SQLite persistence (`<base_dir>/bots.db`) for Bots, tasks, rules/events,
+//! unified interactions, external YCP connectors/bindings, built-in instances, and transactional outbox.
 
 use crate::config::{BotConfig, PromptSections, Sop, SopHistory};
+use crate::ycp::protocol::{Attachment, InteractionOption, OutboxPayload, OutboxTarget};
 use anyhow::{bail, Result};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
 use yi_proto::{error_codes, AppError};
 
-/// Disposition of an incoming trigger event recorded in `trigger_events`.
+pub const MEMORY_MAX_TOTAL: usize = 80;
+pub const MEMORY_MAX_SCOPE: usize = 40;
+pub const MEMORY_MAX_CHARS: usize = 300;
+const RUNS_KEPT: usize = 20;
+
+pub fn hash_token(token: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(token.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum EventDisposition {
     Filtered,
+    Recorded,
     Held,
     Observed,
     #[default]
@@ -30,6 +44,7 @@ impl EventDisposition {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Filtered => "filtered",
+            Self::Recorded => "recorded",
             Self::Held => "held",
             Self::Observed => "observed",
             Self::Queued => "queued",
@@ -49,10 +64,10 @@ impl fmt::Display for EventDisposition {
 
 impl FromStr for EventDisposition {
     type Err = anyhow::Error;
-
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "filtered" => Ok(Self::Filtered),
+            "recorded" => Ok(Self::Recorded),
             "held" => Ok(Self::Held),
             "observed" => Ok(Self::Observed),
             "queued" => Ok(Self::Queued),
@@ -71,7 +86,6 @@ impl FromStr for EventDisposition {
     }
 }
 
-/// Lifecycle state of a Bot task persisted in `tasks`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TaskState {
@@ -99,47 +113,23 @@ impl TaskState {
             Self::Stopped => "stopped",
         }
     }
-
     pub const fn is_active(self) -> bool {
-        match self {
-            Self::Queued | Self::Working | Self::NeedsYou | Self::Reviewing => true,
-            Self::Ready | Self::Failed | Self::Done | Self::Stopped => false,
-        }
+        matches!(self, Self::Queued | Self::Working | Self::NeedsYou | Self::Reviewing)
     }
-
     pub const fn is_in_flight(self) -> bool {
-        match self {
-            Self::Working | Self::NeedsYou | Self::Reviewing => true,
-            Self::Queued | Self::Ready | Self::Failed | Self::Done | Self::Stopped => false,
-        }
+        matches!(self, Self::Working | Self::NeedsYou | Self::Reviewing)
     }
-
     pub const fn is_terminal(self) -> bool {
-        match self {
-            Self::Done | Self::Failed | Self::Stopped => true,
-            Self::Queued | Self::Working | Self::NeedsYou | Self::Reviewing | Self::Ready => false,
-        }
+        matches!(self, Self::Done | Self::Failed | Self::Stopped)
     }
-
     pub const fn can_reopen(self) -> bool {
-        match self {
-            Self::Ready | Self::NeedsYou | Self::Reviewing => true,
-            Self::Queued | Self::Working | Self::Failed | Self::Done | Self::Stopped => false,
-        }
+        matches!(self, Self::Ready | Self::NeedsYou | Self::Reviewing)
     }
-
     pub const fn can_bot_close(self) -> bool {
-        match self {
-            Self::Working | Self::NeedsYou | Self::Reviewing | Self::Ready => true,
-            Self::Queued | Self::Failed | Self::Done | Self::Stopped => false,
-        }
+        matches!(self, Self::Working | Self::NeedsYou | Self::Reviewing | Self::Ready)
     }
-
     pub const fn accepts_messages(self) -> bool {
-        match self {
-            Self::Queued | Self::Working | Self::NeedsYou | Self::Reviewing | Self::Ready => true,
-            Self::Failed | Self::Done | Self::Stopped => false,
-        }
+        matches!(self, Self::Queued | Self::Working | Self::NeedsYou | Self::Reviewing | Self::Ready)
     }
 }
 
@@ -151,7 +141,6 @@ impl fmt::Display for TaskState {
 
 impl FromStr for TaskState {
     type Err = anyhow::Error;
-
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "queued" => Ok(Self::Queued),
@@ -173,47 +162,45 @@ impl FromStr for TaskState {
     }
 }
 
-/// Decision state of a drafted outgoing approval in `approvals`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub enum ApprovalState {
+pub enum InteractionState {
     #[default]
     Pending,
-    Approved,
+    Resolved,
     Rejected,
     Expired,
 }
 
-impl ApprovalState {
+impl InteractionState {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
-            Self::Approved => "approved",
+            Self::Resolved => "resolved",
             Self::Rejected => "rejected",
             Self::Expired => "expired",
         }
     }
 }
 
-impl fmt::Display for ApprovalState {
+impl fmt::Display for InteractionState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
 
-impl FromStr for ApprovalState {
+impl FromStr for InteractionState {
     type Err = anyhow::Error;
-
     fn from_str(s: &str) -> Result<Self> {
         match s {
             "pending" => Ok(Self::Pending),
-            "approved" => Ok(Self::Approved),
+            "resolved" | "approved" => Ok(Self::Resolved),
             "rejected" => Ok(Self::Rejected),
             "expired" => Ok(Self::Expired),
             _ => Err(AppError::coded(
                 error_codes::INVALID_PARAMS,
-                "bots.invalidApprovalState",
-                format!("Invalid approval state: {s}"),
+                "bots.invalidInteractionState",
+                format!("Invalid interaction state: {s}"),
             )
             .param("state", s)
             .into()),
@@ -221,16 +208,16 @@ impl FromStr for ApprovalState {
     }
 }
 
-pub struct Store {
-    db: Mutex<Connection>,
-}
-
-/// Where a Bot's own session lives
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionRef {
+    #[serde(default = "default_local")]
     pub host: String,
     pub session_id: String,
+}
+
+fn default_local() -> String {
+    "local".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -246,6 +233,7 @@ pub struct BotRow {
 pub struct SavedBotTx {
     pub config: BotConfig,
     pub old: Option<BotRow>,
+    pub inbox_row: Option<(i64, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -256,7 +244,6 @@ pub struct PromptRevision {
     pub sections: PromptSections,
     #[serde(default)]
     pub sops: Vec<Sop>,
-    /// form / ai / bot / create / restore
     pub origin: String,
     pub at: i64,
 }
@@ -270,7 +257,25 @@ struct PromptSnapshot {
     sops: Vec<Sop>,
 }
 
-/// Durable memory entry scoped either globally (`scope == ""`) or to a canonical workspace (`"<host>:<cwd>"`)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuggestionRow {
+    pub id: String,
+    pub bot_id: String,
+    pub dedupe_key: String,
+    pub source: String,
+    pub title: String,
+    pub why: String,
+    pub draft_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// open | started | dismissed
+    pub status: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct MemoryRow {
@@ -279,52 +284,98 @@ pub struct MemoryRow {
     #[serde(default)]
     pub scope: String,
     pub content: String,
-    /// Derived by the engine only: owner / review / task / bot
     #[serde(default)]
     pub source: String,
     pub updated_at: i64,
 }
 
-pub const MEMORY_MAX_TOTAL: usize = 80;
-pub const MEMORY_MAX_SCOPE: usize = 40;
-pub const MEMORY_MAX_CHARS: usize = 300;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinInstance {
+    pub id: String,
+    pub connector_id: String,
+    pub name: String,
+    pub config: Value,
+    pub enabled: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Instance {
+pub struct ExternalConnectorRow {
     pub id: String,
-    #[serde(alias = "pluginId")]
-    pub connector_id: String,
     pub name: String,
-    /// Secrets in plain text, like the hosts' MCP env; redacted before it leaves the engine
-    pub config: Value,
+    /// `standalone` | `managed`
+    pub mode: String,
     pub enabled: bool,
+    #[serde(skip_serializing)]
+    pub token_hash: String,
+    /// Safe display prefix (e.g. `ycp_v1_ext_a1b2...`)
+    pub token_prefix: String,
+    /// Managed mode launch command (e.g. `["python3", "main.py"]`)
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub config: Value,
+    #[serde(default)]
+    pub manifest_dir: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectorBindingRow {
+    pub id: String,
+    pub connector_id: String,
+    pub bot_id: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub meta: Value,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventRow {
     pub id: String,
-    pub instance_id: String,
+    pub connector_id: String,
     pub bot_id: String,
-    pub key: String,
+    pub event_key: String,
+    pub event_type: String,
     pub thread: String,
+    #[serde(default)]
+    pub channel_id: String,
+    #[serde(default)]
+    pub channel_type: String,
+    #[serde(default)]
+    pub channel_name: String,
+    #[serde(default)]
+    pub reply_to_id: Option<String>,
+    #[serde(default)]
+    pub is_thread_scoped: bool,
     pub sender: String,
     #[serde(default)]
     pub sender_name: String,
-    pub sender_bot: bool,
+    #[serde(default)]
+    pub sender_role: String,
     pub addressed: bool,
     pub text: String,
     #[serde(default)]
     pub url: Option<String>,
     #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
     pub meta: Value,
     pub at: i64,
-    /// filtered / held / observed / queued / delivered / attached / ignored / spawned
     pub disposition: EventDisposition,
     #[serde(default)]
+    pub matched_rule_id: Option<String>,
+    #[serde(default)]
     pub task_id: Option<String>,
-    /// Why it was filtered / ignored, or what observe mode would have done
     #[serde(default)]
     pub note: String,
 }
@@ -337,41 +388,31 @@ pub struct TaskRow {
     pub host: String,
     #[serde(default)]
     pub session_id: Option<String>,
-    /// queued / working / needsYou / reviewing / ready / failed / done / stopped
     pub state: TaskState,
     pub title: String,
     #[serde(default)]
     pub event_ids: Vec<String>,
     #[serde(default)]
     pub threads: Vec<String>,
-    /// Directory the task works in (the worktree if one was made)
     #[serde(default)]
     pub cwd: String,
-    /// The workspace directory it came from
     #[serde(default)]
     pub workspace: String,
     #[serde(default)]
     pub worktree: Option<Value>,
-    /// Tool, model, effort, note and brief the task was spawned with
     #[serde(default)]
     pub spec: Value,
     #[serde(default)]
     pub last_report: Option<Value>,
-    /// Stopped by a person: nothing restarts it automatically
     #[serde(default)]
     pub hold: bool,
-    /// A person spoke in the task: Bot instructions wait until it is handed back
     #[serde(default)]
     pub manual: bool,
-    /// History position up to which offline `yi_task` calls were caught up
-    #[serde(default)]
-    pub seen_seq: i64,
     pub created_at: i64,
     #[serde(default)]
     pub started_at: Option<i64>,
     #[serde(default)]
     pub ended_at: Option<i64>,
-    /// When the session (and a clean worktree) of the ended task were removed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleaned_at: Option<i64>,
 }
@@ -380,12 +421,6 @@ impl TaskRow {
     pub fn active(&self) -> bool {
         self.state.is_active()
     }
-
-    /// A `kind: connector` task (`spawn_task`): builds a Yi Console connector in a scratch directory
-    pub fn is_connector(&self) -> bool {
-        matches!(self.spec["kind"].as_str(), Some("connector" | "plugin"))
-    }
-
     pub fn mode(&self) -> &str {
         match self.spec["mode"].as_str() {
             Some(m @ ("worktree" | "repo" | "scratch")) => m,
@@ -404,38 +439,102 @@ pub struct Attention {
     #[serde(default)]
     pub task_id: Option<String>,
     pub text: String,
-    /// low / normal / high
     pub urgency: String,
     pub at: i64,
 }
 
-/// A message on its way out through a connector (a reply into a conversation, or a notification). The key is the
-/// idempotency key the connector gets, so retries never send twice
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalCardRef {
+    pub connector_id: String,
+    pub outbox_id: String,
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub external_message_id: Option<String>,
+}
+
+/// Unified human-in-the-loop interaction (replaces legacy ApprovalRow + PendingChange + TaskQuestion + confirm).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InteractionRow {
+    pub id: String,
+    pub bot_id: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub event_id: Option<String>,
+    /// `reply` | `send` | `tool` | `spawn_task` | `task_decision` | `config_change` | `confirm`
+    pub kind: String,
+    pub state: InteractionState,
+    pub title: String,
+    pub summary: String,
+    #[serde(default)]
+    pub details: Option<String>,
+    /// Kind-specific action payload (e.g. reply draft, tool call args, spawn_task args, config patch).
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub options: Vec<InteractionOption>,
+    #[serde(default)]
+    pub allow_edit: bool,
+    #[serde(default)]
+    pub allow_always: bool,
+    #[serde(default)]
+    pub decision: Option<String>,
+    #[serde(default)]
+    pub option_id: Option<String>,
+    #[serde(default)]
+    pub edited_text: Option<String>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub resolved_by: Option<String>,
+    #[serde(default)]
+    pub result: Option<String>,
+    /// External notification cards sent for this interaction so resolution updates them cleanly.
+    #[serde(default)]
+    pub external_refs: Vec<ExternalCardRef>,
+    pub created_at: i64,
+    #[serde(default)]
+    pub expires_at: Option<i64>,
+    #[serde(default)]
+    pub resolved_at: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutboxRow {
-    pub key: String,
-    pub instance_id: String,
-    /// reply / notify
-    pub kind: String,
+    pub id: String,
+    pub idempotency_key: String,
+    pub connector_id: String,
     #[serde(default)]
     pub bot_id: Option<String>,
     #[serde(default)]
-    pub thread: String,
-    #[serde(default)]
-    pub reply_to: Option<String>,
-    pub text: String,
-    /// pending / sent / gone / failed
+    pub binding_id: Option<String>,
+    /// `reply` | `send` | `notify` | `confirm` | `update` | `react`
+    pub action: String,
+    pub target: OutboxTarget,
+    pub payload: OutboxPayload,
+    /// `pending` | `leased` | `sent` | `gone` | `failed`
     pub state: String,
+    #[serde(default)]
+    pub lease_token: Option<String>,
+    #[serde(default)]
+    pub lease_expires_at: Option<i64>,
     #[serde(default)]
     pub attempts: u32,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default)]
+    pub external_message_id: Option<String>,
     pub next_at: i64,
     pub created_at: i64,
+    pub updated_at: i64,
 }
 
-/// One run of a routine. Only the latest `RUNS_KEPT` per routine are kept
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutineRun {
@@ -443,9 +542,7 @@ pub struct RoutineRun {
     pub bot_id: String,
     pub routine_id: String,
     pub name: String,
-    /// queued / running / done / nothing / failed / skipped
     pub state: String,
-    /// Started by "Run now" rather than the schedule
     #[serde(default)]
     pub manual: bool,
     #[serde(default)]
@@ -455,702 +552,1338 @@ pub struct RoutineRun {
     pub ended_at: Option<i64>,
 }
 
-pub const RUNS_KEPT: usize = 20;
-
-/// An outgoing action the Bot drafted that waits for the owner
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ApprovalRow {
-    pub id: String,
-    pub bot_id: String,
-    /// reply / tool
-    pub kind: String,
-    /// pending / approved / rejected / expired
-    pub state: ApprovalState,
-    pub instance_id: String,
-    /// reply: the event answered, its conversation and message
-    #[serde(default)]
-    pub event_id: Option<String>,
-    #[serde(default)]
-    pub thread: String,
-    #[serde(default)]
-    pub reply_to: Option<String>,
-    /// reply: the text to send; tool: what the call does, in the Bot's words
-    #[serde(default)]
-    pub text: String,
-    /// Original drafted text before the owner edited it (set only when edited on approval)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub original_text: Option<String>,
-    #[serde(default)]
-    pub tool: Option<String>,
-    #[serde(default)]
-    pub input: Value,
-    /// For the card: the connector instance's name, and the message a reply answers (who, what)
-    #[serde(default)]
-    pub source: String,
-    #[serde(default)]
-    pub quote_from: String,
-    #[serde(default)]
-    pub quote: String,
-    /// What carrying it out gave (sent, the tool's answer, an error)
-    #[serde(default)]
-    pub result: Option<String>,
-    pub created_at: i64,
-    #[serde(default)]
-    pub decided_at: Option<i64>,
+pub struct Store {
+    db: Mutex<Connection>,
 }
 
 impl Store {
     pub fn open(path: &Path) -> Result<Store> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
         }
-        let db = Connection::open(path)?;
-        db.execute_batch(
-            "PRAGMA journal_mode=WAL;
-             CREATE TABLE IF NOT EXISTS bots (
-                 id TEXT PRIMARY KEY, config TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
-                 session TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS bot_prompts (
-                 bot_id TEXT NOT NULL, revision INTEGER NOT NULL, base_revision INTEGER NOT NULL,
-                 sections TEXT NOT NULL, origin TEXT NOT NULL, at INTEGER NOT NULL,
-                 PRIMARY KEY (bot_id, revision));
-             CREATE TABLE IF NOT EXISTS plugin_instances (
-                 id TEXT PRIMARY KEY, plugin_id TEXT NOT NULL, name TEXT NOT NULL, config TEXT NOT NULL,
-                 enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
-             CREATE TABLE IF NOT EXISTS plugin_kv (
-                 instance_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
-                 PRIMARY KEY (instance_id, key));
-             CREATE TABLE IF NOT EXISTS trigger_events (
-                 id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, bot_id TEXT NOT NULL, key TEXT NOT NULL,
-                 at INTEGER NOT NULL, disposition TEXT NOT NULL, task_id TEXT, data TEXT NOT NULL,
-                 UNIQUE (instance_id, bot_id, key));
-             CREATE INDEX IF NOT EXISTS trigger_events_bot ON trigger_events (bot_id, at);
-             CREATE TABLE IF NOT EXISTS tasks (
-                 id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
-                 data TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS tasks_bot ON tasks (bot_id, created_at);
-             CREATE TABLE IF NOT EXISTS attention (
-                 id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, task_id TEXT, text TEXT NOT NULL,
-                 urgency TEXT NOT NULL, at INTEGER NOT NULL, resolved_at INTEGER);
-             CREATE TABLE IF NOT EXISTS outbox (
-                 key TEXT PRIMARY KEY, instance_id TEXT NOT NULL, state TEXT NOT NULL, next_at INTEGER NOT NULL,
-                 created_at INTEGER NOT NULL, data TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS outbox_due ON outbox (state, next_at);
-             CREATE TABLE IF NOT EXISTS routine_runs (
-                 id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, routine_id TEXT NOT NULL, state TEXT NOT NULL,
-                 started_at INTEGER NOT NULL, data TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS routine_runs_bot ON routine_runs (bot_id, routine_id, started_at);
-             CREATE TABLE IF NOT EXISTS approvals (
-                 id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL,
-                 data TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS approvals_state ON approvals (state, created_at);
-             CREATE TABLE IF NOT EXISTS bot_memories (
-                 id TEXT PRIMARY KEY, bot_id TEXT NOT NULL, scope TEXT NOT NULL DEFAULT '',
-                 content TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'bot', updated_at INTEGER NOT NULL);
-             CREATE INDEX IF NOT EXISTS bot_memories_bot ON bot_memories (bot_id, scope);
-             CREATE TABLE IF NOT EXISTS bot_inbox (
-                 id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL, created_at INTEGER NOT NULL,
-                 data TEXT NOT NULL);
-             CREATE INDEX IF NOT EXISTS bot_inbox_bot ON bot_inbox (bot_id, id);",
+        let c = Connection::open(path)?;
+        c.busy_timeout(std::time::Duration::from_secs(5))?;
+        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
+        Self::init(&c)?;
+        Ok(Store { db: Mutex::new(c) })
+    }
+
+    pub fn open_memory() -> Result<Store> {
+        let c = Connection::open_in_memory()?;
+        Self::init(&c)?;
+        Ok(Store { db: Mutex::new(c) })
+    }
+
+    fn ensure_column(c: &Connection, table: &str, col: &str, def: &str) -> Result<()> {
+        let mut st = c.prepare(&format!("PRAGMA table_info({table})"))?;
+        let exists = st
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(std::result::Result::ok)
+            .any(|name| name == col);
+        if !exists {
+            c.execute(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"), [])?;
+        }
+        Ok(())
+    }
+
+    fn migrate(c: &Connection) -> Result<()> {
+        for (table, col, def) in [
+            ("bots", "notes", "TEXT NOT NULL DEFAULT ''"),
+            ("bots", "session_host", "TEXT"),
+            ("bots", "session_id", "TEXT"),
+            ("bots", "created_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("bots", "updated_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("bot_prompts", "base_revision", "INTEGER NOT NULL DEFAULT 0"),
+            ("bot_memories", "scope", "TEXT NOT NULL DEFAULT ''"),
+            ("bot_memories", "source", "TEXT NOT NULL DEFAULT 'owner'"),
+            ("bot_memories", "updated_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("builtin_instances", "enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("external_connectors", "mode", "TEXT NOT NULL DEFAULT 'standalone'"),
+            ("external_connectors", "enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("external_connectors", "token_hash", "TEXT NOT NULL DEFAULT ''"),
+            ("external_connectors", "token_prefix", "TEXT NOT NULL DEFAULT ''"),
+            ("external_connectors", "command_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("external_connectors", "cwd", "TEXT NOT NULL DEFAULT ''"),
+            ("external_connectors", "config_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("external_connectors", "manifest_dir", "TEXT NOT NULL DEFAULT ''"),
+            ("external_connectors", "created_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("external_connectors", "updated_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("connector_bindings", "enabled", "INTEGER NOT NULL DEFAULT 1"),
+            ("connector_bindings", "scopes_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("connector_bindings", "meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("connector_bindings", "created_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("ycp_events", "event_type", "TEXT NOT NULL DEFAULT 'im.message.created'"),
+            ("ycp_events", "channel_id", "TEXT NOT NULL DEFAULT ''"),
+            ("ycp_events", "channel_type", "TEXT NOT NULL DEFAULT 'group'"),
+            ("ycp_events", "channel_name", "TEXT NOT NULL DEFAULT ''"),
+            ("ycp_events", "reply_to_id", "TEXT"),
+            ("ycp_events", "is_thread_scoped", "INTEGER NOT NULL DEFAULT 0"),
+            ("ycp_events", "sender_name", "TEXT NOT NULL DEFAULT ''"),
+            ("ycp_events", "sender_role", "TEXT NOT NULL DEFAULT 'user'"),
+            ("ycp_events", "addressed", "INTEGER NOT NULL DEFAULT 0"),
+            ("ycp_events", "url", "TEXT"),
+            ("ycp_events", "attachments_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("ycp_events", "meta", "TEXT NOT NULL DEFAULT '{}'"),
+            ("ycp_events", "matched_rule_id", "TEXT"),
+            ("ycp_events", "task_id", "TEXT"),
+            ("ycp_events", "note", "TEXT NOT NULL DEFAULT ''"),
+            ("tasks", "host", "TEXT NOT NULL DEFAULT 'local'"),
+            ("tasks", "session_id", "TEXT"),
+            ("tasks", "event_ids", "TEXT NOT NULL DEFAULT '[]'"),
+            ("tasks", "threads", "TEXT NOT NULL DEFAULT '[]'"),
+            ("tasks", "cwd", "TEXT NOT NULL DEFAULT ''"),
+            ("tasks", "workspace", "TEXT NOT NULL DEFAULT ''"),
+            ("tasks", "worktree", "TEXT"),
+            ("tasks", "spec", "TEXT NOT NULL DEFAULT '{}'"),
+            ("tasks", "last_report", "TEXT"),
+            ("tasks", "hold", "INTEGER NOT NULL DEFAULT 0"),
+            ("tasks", "manual", "INTEGER NOT NULL DEFAULT 0"),
+            ("tasks", "started_at", "INTEGER"),
+            ("tasks", "ended_at", "INTEGER"),
+            ("tasks", "cleaned_at", "INTEGER"),
+            ("attention", "task_id", "TEXT"),
+            ("attention", "urgency", "TEXT NOT NULL DEFAULT 'normal'"),
+            ("attention", "resolved_at", "INTEGER"),
+            ("interactions", "task_id", "TEXT"),
+            ("interactions", "event_id", "TEXT"),
+            ("interactions", "details", "TEXT"),
+            ("interactions", "payload_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("interactions", "options_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("interactions", "allow_edit", "INTEGER NOT NULL DEFAULT 0"),
+            ("interactions", "allow_always", "INTEGER NOT NULL DEFAULT 0"),
+            ("interactions", "decision", "TEXT"),
+            ("interactions", "option_id", "TEXT"),
+            ("interactions", "edited_text", "TEXT"),
+            ("interactions", "comment", "TEXT"),
+            ("interactions", "resolved_by", "TEXT"),
+            ("interactions", "result", "TEXT"),
+            ("interactions", "external_refs_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("interactions", "expires_at", "INTEGER"),
+            ("interactions", "resolved_at", "INTEGER"),
+            ("ycp_outbox", "bot_id", "TEXT"),
+            ("ycp_outbox", "binding_id", "TEXT"),
+            ("ycp_outbox", "target_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("ycp_outbox", "payload_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("ycp_outbox", "lease_token", "TEXT"),
+            ("ycp_outbox", "lease_expires_at", "INTEGER"),
+            ("ycp_outbox", "attempts", "INTEGER NOT NULL DEFAULT 0"),
+            ("ycp_outbox", "error", "TEXT"),
+            ("ycp_outbox", "external_message_id", "TEXT"),
+            ("ycp_outbox", "next_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("ycp_outbox", "updated_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("routine_runs", "manual", "INTEGER NOT NULL DEFAULT 0"),
+            ("routine_runs", "summary", "TEXT NOT NULL DEFAULT ''"),
+            ("routine_runs", "ended_at", "INTEGER"),
+        ] {
+            Self::ensure_column(c, table, col, def)?;
+        }
+        Ok(())
+    }
+
+    fn init(c: &Connection) -> Result<()> {
+        c.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS bots (
+                id TEXT PRIMARY KEY,
+                config TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                session_host TEXT,
+                session_id TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS bot_prompts (
+                bot_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                base_revision INTEGER NOT NULL DEFAULT 0,
+                sections TEXT NOT NULL,
+                origin TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                PRIMARY KEY (bot_id, revision)
+            );
+            CREATE TABLE IF NOT EXISTS bot_memories (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT '',
+                content TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'owner',
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bot_suggestions (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                dedupe_key TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'system',
+                title TEXT NOT NULL,
+                why TEXT NOT NULL DEFAULT '',
+                draft_prompt TEXT NOT NULL DEFAULT '',
+                link TEXT,
+                status TEXT NOT NULL DEFAULT 'open',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bot_inbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                bot_id TEXT NOT NULL,
+                data TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS builtin_instances (
+                id TEXT PRIMARY KEY,
+                connector_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                config TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1
+            );
+
+            CREATE TABLE IF NOT EXISTS external_connectors (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'standalone',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                token_hash TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                command_json TEXT NOT NULL DEFAULT '[]',
+                cwd TEXT NOT NULL DEFAULT '',
+                config_json TEXT NOT NULL DEFAULT '{}',
+                manifest_dir TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS connector_bindings (
+                id TEXT PRIMARY KEY,
+                connector_id TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                scopes_json TEXT NOT NULL DEFAULT '[]',
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                created_at INTEGER NOT NULL,
+                UNIQUE(connector_id, bot_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS ycp_events (
+                id TEXT PRIMARY KEY,
+                connector_id TEXT NOT NULL,
+                bot_id TEXT NOT NULL,
+                event_key TEXT NOT NULL,
+                event_type TEXT NOT NULL DEFAULT 'im.message.created',
+                thread TEXT NOT NULL,
+                channel_id TEXT NOT NULL DEFAULT '',
+                channel_type TEXT NOT NULL DEFAULT 'group',
+                channel_name TEXT NOT NULL DEFAULT '',
+                reply_to_id TEXT,
+                is_thread_scoped INTEGER NOT NULL DEFAULT 0,
+                sender_id TEXT NOT NULL,
+                sender_name TEXT NOT NULL DEFAULT '',
+                sender_role TEXT NOT NULL DEFAULT 'user',
+                addressed INTEGER NOT NULL DEFAULT 0,
+                text TEXT NOT NULL,
+                url TEXT,
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                meta TEXT NOT NULL DEFAULT '{}',
+                at INTEGER NOT NULL,
+                disposition TEXT NOT NULL,
+                matched_rule_id TEXT,
+                task_id TEXT,
+                note TEXT NOT NULL DEFAULT '',
+                UNIQUE(connector_id, bot_id, event_key)
+            );
+
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                host TEXT NOT NULL DEFAULT 'local',
+                session_id TEXT,
+                state TEXT NOT NULL,
+                title TEXT NOT NULL,
+                event_ids TEXT NOT NULL DEFAULT '[]',
+                threads TEXT NOT NULL DEFAULT '[]',
+                cwd TEXT NOT NULL DEFAULT '',
+                workspace TEXT NOT NULL DEFAULT '',
+                worktree TEXT,
+                spec TEXT NOT NULL DEFAULT '{}',
+                last_report TEXT,
+                hold INTEGER NOT NULL DEFAULT 0,
+                manual INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                started_at INTEGER,
+                ended_at INTEGER,
+                cleaned_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS attention (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                task_id TEXT,
+                text TEXT NOT NULL,
+                urgency TEXT NOT NULL DEFAULT 'normal',
+                at INTEGER NOT NULL,
+                resolved_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS interactions (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                task_id TEXT,
+                event_id TEXT,
+                kind TEXT NOT NULL,
+                state TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                details TEXT,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                options_json TEXT NOT NULL DEFAULT '[]',
+                allow_edit INTEGER NOT NULL DEFAULT 0,
+                allow_always INTEGER NOT NULL DEFAULT 0,
+                decision TEXT,
+                option_id TEXT,
+                edited_text TEXT,
+                comment TEXT,
+                resolved_by TEXT,
+                result TEXT,
+                external_refs_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER,
+                resolved_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS ycp_outbox (
+                id TEXT PRIMARY KEY,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                connector_id TEXT NOT NULL,
+                bot_id TEXT,
+                binding_id TEXT,
+                action TEXT NOT NULL,
+                target_json TEXT NOT NULL DEFAULT '{}',
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                state TEXT NOT NULL,
+                lease_token TEXT,
+                lease_expires_at INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                error TEXT,
+                external_message_id TEXT,
+                next_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS routine_runs (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL,
+                routine_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                state TEXT NOT NULL,
+                manual INTEGER NOT NULL DEFAULT 0,
+                summary TEXT NOT NULL DEFAULT '',
+                started_at INTEGER NOT NULL,
+                ended_at INTEGER
+            );
+
+            CREATE TABLE IF NOT EXISTS kv (
+                ns TEXT NOT NULL,
+                k TEXT NOT NULL,
+                v TEXT NOT NULL,
+                PRIMARY KEY (ns, k)
+            );
+            ",
         )?;
-        Ok(Store { db: Mutex::new(db) })
-    }
-
-    // ---------- bots ----------
-
-    pub fn bots(&self) -> Result<Vec<BotRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT config, notes, session, created_at, updated_at FROM bots ORDER BY created_at")?;
-        let rows = st.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get(3)?, r.get(4)?))
-        })?;
-        let mut out = vec![];
-        for row in rows {
-            let (config, notes, session, created_at, updated_at) = row?;
-            let Ok(config) = serde_json::from_str(&config) else { continue };
-            out.push(BotRow {
-                config,
-                notes,
-                session: session.and_then(|s| serde_json::from_str(&s).ok()),
-                created_at,
-                updated_at,
-            });
-        }
-        Ok(out)
-    }
-
-    pub fn bot(&self, id: &str) -> Result<BotRow> {
-        self.bots()?.into_iter().find(|b| b.config.id == id).ok_or_else(|| {
-            anyhow::Error::from(
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.notFound",
-                    format!("Bot not found: {id}"),
-                )
-                .param("id", id),
-            )
-        })
-    }
-
-    pub fn save_bot(&self, c: &BotConfig, now: i64) -> Result<()> {
-        self.db.lock().unwrap().execute(
-            "INSERT INTO bots (id, config, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
-             ON CONFLICT(id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at",
-            params![c.id, serde_json::to_string(c)?, now],
+        Self::migrate(c)?;
+        c.execute_batch(
+            "
+            CREATE INDEX IF NOT EXISTS idx_bot_memories_bot ON bot_memories(bot_id, scope, updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_bot_suggestions_bot_status ON bot_suggestions(bot_id, status, expires_at);
+            CREATE INDEX IF NOT EXISTS idx_bot_suggestions_dedupe ON bot_suggestions(bot_id, dedupe_key);
+            CREATE INDEX IF NOT EXISTS idx_bot_inbox_bot ON bot_inbox(bot_id, id);
+            CREATE INDEX IF NOT EXISTS idx_bindings_conn ON connector_bindings(connector_id);
+            CREATE INDEX IF NOT EXISTS idx_bindings_bot ON connector_bindings(bot_id);
+            CREATE INDEX IF NOT EXISTS idx_ycp_events_bot ON ycp_events(bot_id, at DESC);
+            CREATE INDEX IF NOT EXISTS idx_ycp_events_thread ON ycp_events(bot_id, thread);
+            CREATE INDEX IF NOT EXISTS idx_tasks_bot ON tasks(bot_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_tasks_session ON tasks(session_id);
+            CREATE INDEX IF NOT EXISTS idx_attention_bot_resolved ON attention(bot_id, resolved_at);
+            CREATE INDEX IF NOT EXISTS idx_interactions_state ON interactions(state, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_interactions_bot ON interactions(bot_id, state, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_interactions_expires ON interactions(state, expires_at);
+            CREATE INDEX IF NOT EXISTS idx_ycp_outbox_due ON ycp_outbox(connector_id, state, next_at);
+            CREATE INDEX IF NOT EXISTS idx_ycp_outbox_state_next ON ycp_outbox(state, next_at);
+            CREATE INDEX IF NOT EXISTS idx_ycp_outbox_state_lease ON ycp_outbox(state, lease_expires_at);
+            CREATE INDEX IF NOT EXISTS idx_ycp_outbox_bot ON ycp_outbox(bot_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_routine_runs_bot ON routine_runs(bot_id, routine_id, started_at DESC);
+            ",
         )?;
         Ok(())
     }
 
-    /// Atomically read the latest Bot config + SOP history, assign non-reused SOP ids & monotonic versions,
-    /// record prompt revisions when prompt/SOPs changed, and persist `bots` + `sop_history` in one SQLite tx.
-    pub fn save_bot_tx(
-        &self,
-        mut c: BotConfig,
-        origin: &str,
-        now: i64,
-        new_id: impl FnOnce() -> String,
-    ) -> Result<SavedBotTx> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    // ---------- Bots ----------
 
-        c.id = c.id.trim().to_string();
-        let old = if c.id.is_empty() {
-            c.id = new_id();
-            None
-        } else {
-            let row: Option<(String, String, Option<String>, i64, i64)> = tx
-                .query_row(
-                    "SELECT config, notes, session, created_at, updated_at FROM bots WHERE id = ?1",
-                    params![&c.id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )
-                .optional()?;
-            let Some((raw_cfg, notes, session, created_at, updated_at)) = row else {
-                return Err(AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.notFound",
-                    format!("Bot not found: {}", c.id),
-                )
-                .param("id", c.id.as_str())
-                .into());
-            };
-            let config: BotConfig = serde_json::from_str(&raw_cfg)?;
-            Some(BotRow {
-                config,
-                notes,
-                session: session.and_then(|s| serde_json::from_str(&s).ok()),
-                created_at,
-                updated_at,
-            })
+    fn parse_bot_row_inner(r: &rusqlite::Row, strict: bool) -> rusqlite::Result<BotRow> {
+        let row_id: String = r.get(0)?;
+        let cfg_raw: String = r.get(1)?;
+        let mut config: BotConfig = match serde_json::from_str(&cfg_raw) {
+            Ok(c) => c,
+            Err(e) if strict => {
+                return Err(rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                ));
+            }
+            Err(e) => {
+                eprintln!("[bots store] failed to parse config for bot `{row_id}`: {e}");
+                BotConfig {
+                    id: row_id.clone(),
+                    name: format!("Bot ({row_id})"),
+                    enabled: false,
+                    dry_run: true,
+                    workspaces: vec![],
+                    bot: crate::config::SessionSpec {
+                        host: "local".into(),
+                        cwd: String::new(),
+                        tool: "claude".into(),
+                        model: None,
+                        effort: None,
+                        permission_mode: None,
+                        account_id: None,
+                    },
+                    task: Default::default(),
+                    triggers: vec![],
+                    notify: vec!["app".into()],
+                    rules: vec![],
+                    policy: Default::default(),
+                    owners: vec![],
+                    budget: Default::default(),
+                    routines: vec![],
+                    active_hours: None,
+                    prompt: Default::default(),
+                    sops: vec![],
+                    prompt_revision: 0,
+                    compact_at: 70,
+                    tidy_up: Default::default(),
+                    look_around: Default::default(),
+                }
+            }
         };
-
-        let kv_ns = format!("bot:{}", c.id);
-        let raw_hist: Option<String> = tx
-            .query_row(
-                "SELECT value FROM plugin_kv WHERE instance_id = ?1 AND key = 'sop_history'",
-                params![&kv_ns],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut history: SopHistory = raw_hist
-            .as_deref()
-            .and_then(|s| serde_json::from_str(s).ok())
-            .unwrap_or_default();
-
-        // Backfill legacy Bots/prompts/tasks created before `sop_history` tracking existed
-        if raw_hist.is_none() {
-            if let Some(o) = &old {
-                for s in &o.config.sops {
-                    history.record_sop_id(&s.id, s.version);
-                }
-            }
-            {
-                let mut st = tx.prepare("SELECT sections FROM bot_prompts WHERE bot_id = ?1")?;
-                let rows = st.query_map(params![&c.id], |r| r.get::<_, String>(0))?;
-                for raw in rows {
-                    if let Ok(snap) = serde_json::from_str::<PromptSnapshot>(&raw?) {
-                        for s in &snap.sops {
-                            history.record_sop_id(&s.id, s.version);
-                        }
-                    }
-                }
-            }
-            {
-                let mut st = tx.prepare("SELECT data FROM tasks WHERE bot_id = ?1")?;
-                let rows = st.query_map(params![&c.id], |r| r.get::<_, String>(0))?;
-                for raw in rows {
-                    if let Ok(t) = serde_json::from_str::<TaskRow>(&raw?) {
-                        if let Some(sid) = t.spec["sop"].as_str() {
-                            let ver = t.spec["sopVersion"]
-                                .as_u64()
-                                .max(t.spec["sopNotifiedVersion"].as_u64())
-                                .unwrap_or(1) as u32;
-                            history.record_sop_id(sid, ver);
-                        }
-                    }
-                }
-            }
+        if config.id.is_empty() {
+            config.id = row_id;
         }
-
-        c.normalize_with_sop_history(&mut history);
-        c.validate()?;
-        let old_sops: &[Sop] = old.as_ref().map(|o| o.config.sops.as_slice()).unwrap_or(&[]);
-        c.bump_sop_versions_with_history(old_sops, &mut history);
-
-        let prompt_changed = old.as_ref().map_or(true, |o| o.config.prompt != c.prompt || o.config.sops != c.sops);
-        if prompt_changed {
-            let base = old.as_ref().map(|o| o.config.prompt_revision).unwrap_or(0);
-            let last: u32 = tx.query_row(
-                "SELECT COALESCE(MAX(revision), 0) FROM bot_prompts WHERE bot_id = ?1",
-                params![&c.id],
-                |r| r.get(0),
-            )?;
-            let snap = PromptSnapshot { sections: c.prompt.clone(), sops: c.sops.clone() };
-            tx.execute(
-                "INSERT INTO bot_prompts (bot_id, revision, base_revision, sections, origin, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![&c.id, last + 1, base, serde_json::to_string(&snap)?, origin, now],
-            )?;
-            c.prompt_revision = last + 1;
-        } else if let Some(o) = &old {
-            c.prompt_revision = o.config.prompt_revision;
-        }
-
-        tx.execute(
-            "INSERT INTO bots (id, config, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
-             ON CONFLICT(id) DO UPDATE SET config = excluded.config, updated_at = excluded.updated_at",
-            params![&c.id, serde_json::to_string(&c)?, now],
-        )?;
-        tx.execute(
-            "INSERT INTO plugin_kv (instance_id, key, value) VALUES (?1, 'sop_history', ?2)
-             ON CONFLICT(instance_id, key) DO UPDATE SET value = excluded.value",
-            params![&kv_ns, serde_json::to_string(&history)?],
-        )?;
-        tx.commit()?;
-        Ok(SavedBotTx { config: c, old })
+        let host: Option<String> = r.get(3)?;
+        let sid: Option<String> = r.get(4)?;
+        let session = sid.map(|session_id| SessionRef {
+            host: host.unwrap_or_else(|| "local".into()),
+            session_id,
+        });
+        Ok(BotRow {
+            config,
+            notes: r.get(2)?,
+            session,
+            created_at: r.get(5)?,
+            updated_at: r.get(6)?,
+        })
     }
 
-    pub fn set_bot_session(&self, id: &str, s: Option<&SessionRef>) -> Result<()> {
-        let v = s.map(serde_json::to_string).transpose()?;
-        self.db.lock().unwrap().execute("UPDATE bots SET session = ?2 WHERE id = ?1", params![id, v])?;
+    fn parse_bot_row_strict(r: &rusqlite::Row) -> rusqlite::Result<BotRow> {
+        Self::parse_bot_row_inner(r, true)
+    }
+
+    fn parse_bot_row_lenient(r: &rusqlite::Row) -> rusqlite::Result<BotRow> {
+        Self::parse_bot_row_inner(r, false)
+    }
+
+    pub fn bots(&self) -> Result<Vec<BotRow>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT id, config, notes, session_host, session_id, created_at, updated_at FROM bots ORDER BY created_at")?;
+        let rows = st.query_map([], Self::parse_bot_row_lenient)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn bot(&self, id: &str) -> Result<BotRow> {
+        let c = self.db.lock().unwrap();
+        c.query_row(
+            "SELECT id, config, notes, session_host, session_id, created_at, updated_at FROM bots WHERE id = ?1",
+            [id],
+            Self::parse_bot_row_strict,
+        )
+        .optional()?
+        .ok_or_else(|| {
+            AppError::coded(error_codes::NOT_FOUND, "bots.notFound", format!("Bot not found: {id}"))
+                .param("id", id)
+                .into()
+        })
+    }
+
+    pub fn save_bot_tx<F>(&self, id: &str, origin: &str, now: i64, mutator: F) -> Result<SavedBotTx>
+    where
+        F: FnOnce(Option<&BotRow>) -> Result<(BotConfig, Option<String>)>,
+    {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old = tx
+            .query_row(
+                "SELECT id, config, notes, session_host, session_id, created_at, updated_at FROM bots WHERE id = ?1",
+                [id],
+                Self::parse_bot_row_strict,
+            )
+            .optional()?;
+
+        let ns = format!("bot:{id}");
+        let mut history: SopHistory = tx
+            .query_row("SELECT v FROM kv WHERE ns = ?1 AND k = 'sop_history'", [&ns], |r| r.get::<_, String>(0))
+            .optional()?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        if let Some(o) = &old {
+            for s in &o.config.sops {
+                history.record_sop_id(&s.id, s.version);
+            }
+        }
+
+        let (mut next, inbox_update) = mutator(old.as_ref())?;
+        next.id = id.to_string();
+        next.normalize_with_sop_history(&mut history);
+        if let Some(o) = &old {
+            next.bump_sop_versions_with_history(&o.config.sops, &mut history);
+        } else {
+            next.bump_sop_versions_with_history(&[], &mut history);
+        }
+        next.validate()?;
+
+        let base_rev = old.as_ref().map(|o| o.config.prompt_revision).unwrap_or(0);
+        let prompt_changed = old
+            .as_ref()
+            .map_or(true, |o| o.config.prompt != next.prompt || o.config.sops != next.sops);
+        if prompt_changed {
+            next.prompt_revision = base_rev + 1;
+            let snap = PromptSnapshot {
+                sections: next.prompt.clone(),
+                sops: next.sops.clone(),
+            };
+            tx.execute(
+                "INSERT OR REPLACE INTO bot_prompts (bot_id, revision, base_revision, sections, origin, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, next.prompt_revision, base_rev, serde_json::to_string(&snap)?, origin, now],
+            )?;
+        } else {
+            next.prompt_revision = base_rev;
+        }
+
+        let created = old.as_ref().map(|o| o.created_at).unwrap_or(now);
+        let notes = old.as_ref().map(|o| o.notes.clone()).unwrap_or_default();
+        let sh = old.as_ref().and_then(|o| o.session.as_ref().map(|s| s.host.clone()));
+        let sid = old.as_ref().and_then(|o| o.session.as_ref().map(|s| s.session_id.clone()));
+        tx.execute(
+            "INSERT OR REPLACE INTO bots (id, config, notes, session_host, session_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![id, serde_json::to_string(&next)?, notes, sh, sid, created, now],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, 'sop_history', ?2)",
+            params![ns, serde_json::to_string(&history)?],
+        )?;
+        let inbox_row = if let Some(raw) = inbox_update {
+            tx.execute(
+                "INSERT INTO bot_inbox (bot_id, data, created_at) VALUES (?1, ?2, ?3)",
+                params![id, raw, now],
+            )?;
+            Some((tx.last_insert_rowid(), raw))
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok(SavedBotTx {
+            config: next,
+            old,
+            inbox_row,
+        })
+    }
+
+    pub fn set_bot_session(&self, id: &str, session: Option<SessionRef>) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        let (h, s) = match session {
+            Some(r) => (Some(r.host), Some(r.session_id)),
+            None => (None, None),
+        };
+        c.execute("UPDATE bots SET session_host = ?2, session_id = ?3 WHERE id = ?1", params![id, h, s])?;
         Ok(())
     }
 
     pub fn set_notes(&self, id: &str, notes: &str) -> Result<()> {
-        self.db.lock().unwrap().execute("UPDATE bots SET notes = ?2 WHERE id = ?1", params![id, notes])?;
+        let c = self.db.lock().unwrap();
+        c.execute("UPDATE bots SET notes = ?2 WHERE id = ?1", params![id, notes])?;
         Ok(())
     }
 
     pub fn delete_bot(&self, id: &str) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for sql in [
             "DELETE FROM bots WHERE id = ?1",
             "DELETE FROM bot_prompts WHERE bot_id = ?1",
             "DELETE FROM bot_memories WHERE bot_id = ?1",
-            "DELETE FROM trigger_events WHERE bot_id = ?1",
+            "DELETE FROM bot_suggestions WHERE bot_id = ?1",
+            "DELETE FROM bot_inbox WHERE bot_id = ?1",
+            "DELETE FROM connector_bindings WHERE bot_id = ?1",
+            "DELETE FROM ycp_events WHERE bot_id = ?1",
             "DELETE FROM tasks WHERE bot_id = ?1",
             "DELETE FROM attention WHERE bot_id = ?1",
+            "DELETE FROM interactions WHERE bot_id = ?1",
+            "DELETE FROM ycp_outbox WHERE bot_id = ?1",
             "DELETE FROM routine_runs WHERE bot_id = ?1",
-            "DELETE FROM approvals WHERE bot_id = ?1",
-            "DELETE FROM outbox WHERE state = 'pending' AND json_extract(data, '$.botId') = ?1",
-            "DELETE FROM bot_inbox WHERE bot_id = ?1",
-            // The engine's own counters (tokens) live next to plugin kv
-            "DELETE FROM plugin_kv WHERE instance_id = 'bot:' || ?1",
         ] {
-            db.execute(sql, params![id])?;
+            tx.execute(sql, [id])?;
         }
+        tx.execute("DELETE FROM kv WHERE ns = ?1", [format!("bot:{id}")])?;
+        tx.commit()?;
         Ok(())
-    }
-
-    // ---------- prompts ----------
-
-    /// Store a new prompt (and SOP) revision; returns its number
-    pub fn add_prompt(&self, bot_id: &str, base: u32, sections: &PromptSections, sops: &[Sop], origin: &str, now: i64) -> Result<u32> {
-        let db = self.db.lock().unwrap();
-        let last: u32 = db
-            .query_row("SELECT COALESCE(MAX(revision), 0) FROM bot_prompts WHERE bot_id = ?1", params![bot_id], |r| r.get(0))?;
-        let snap = PromptSnapshot { sections: sections.clone(), sops: sops.to_vec() };
-        db.execute(
-            "INSERT INTO bot_prompts (bot_id, revision, base_revision, sections, origin, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![bot_id, last + 1, base, serde_json::to_string(&snap)?, origin, now],
-        )?;
-        Ok(last + 1)
     }
 
     pub fn prompts(&self, bot_id: &str) -> Result<Vec<PromptRevision>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT revision, base_revision, sections, origin, at FROM bot_prompts WHERE bot_id = ?1 ORDER BY revision DESC",
-        )?;
-        let rows = st.query_map(params![bot_id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?))
-        })?;
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT revision, base_revision, sections, origin, at FROM bot_prompts WHERE bot_id = ?1 ORDER BY revision DESC")?;
+        let rows = st
+            .query_map([bot_id], |r| {
+                let raw: String = r.get(2)?;
+                let snap: PromptSnapshot = serde_json::from_str(&raw).unwrap_or_default();
+                Ok(PromptRevision {
+                    revision: r.get(0)?,
+                    base_revision: r.get(1)?,
+                    sections: snap.sections,
+                    sops: snap.sops,
+                    origin: r.get(3)?,
+                    at: r.get(4)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    // ---------- Memories ----------
+
+    pub fn memories(&self, bot_id: &str, scope: Option<&str>) -> Result<Vec<MemoryRow>> {
+        let c = self.db.lock().unwrap();
         let mut out = vec![];
-        for row in rows {
-            let (revision, base_revision, raw, origin, at) = row?;
-            let snap: PromptSnapshot = serde_json::from_str(&raw).unwrap_or_default();
-            out.push(PromptRevision {
-                revision,
-                base_revision,
-                sections: snap.sections,
-                sops: snap.sops,
-                origin,
-                at,
-            });
-        }
-        Ok(out)
-    }
-
-    // ---------- plugin instances ----------
-
-    pub fn instances(&self) -> Result<Vec<Instance>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT id, plugin_id, name, config, enabled FROM plugin_instances ORDER BY created_at")?;
-        let rows = st.query_map([], |r| {
-            Ok(Instance {
-                id: r.get(0)?,
-                connector_id: r.get(1)?,
-                name: r.get(2)?,
-                config: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or(Value::Null),
-                enabled: r.get::<_, i64>(4)? != 0,
-            })
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
-    }
-
-    pub fn save_instance(&self, i: &Instance, now: i64) -> Result<()> {
-        self.db.lock().unwrap().execute(
-            "INSERT INTO plugin_instances (id, plugin_id, name, config, enabled, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(id) DO UPDATE SET name = excluded.name, config = excluded.config, enabled = excluded.enabled",
-            params![i.id, i.connector_id, i.name, serde_json::to_string(&i.config)?, i.enabled as i64, now],
-        )?;
-        Ok(())
-    }
-
-    pub fn delete_instance(&self, id: &str) -> Result<()> {
-        let db = self.db.lock().unwrap();
-        db.execute("DELETE FROM plugin_instances WHERE id = ?1", params![id])?;
-        db.execute("DELETE FROM plugin_kv WHERE instance_id = ?1", params![id])?;
-        Ok(())
-    }
-
-    pub fn kv_get(&self, instance: &str, key: &str) -> Result<Option<String>> {
-        Ok(self
-            .db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT value FROM plugin_kv WHERE instance_id = ?1 AND key = ?2",
-                params![instance, key],
-                |r| r.get(0),
-            )
-            .optional()?)
-    }
-
-    pub fn kv_set(&self, instance: &str, key: &str, value: Option<&str>) -> Result<()> {
-        let db = self.db.lock().unwrap();
-        match value {
-            Some(v) => db.execute(
-                "INSERT INTO plugin_kv (instance_id, key, value) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(instance_id, key) DO UPDATE SET value = excluded.value",
-                params![instance, key, v],
-            )?,
-            None => db.execute("DELETE FROM plugin_kv WHERE instance_id = ?1 AND key = ?2", params![instance, key])?,
-        };
-        Ok(())
-    }
-
-    // ---------- events ----------
-
-    /// Insert an event for a Bot; false if that Bot already has an event with the same source key
-    pub fn add_event(&self, e: &EventRow) -> Result<bool> {
-        let n = self.db.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO trigger_events (id, instance_id, bot_id, key, at, disposition, task_id, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![e.id, e.instance_id, e.bot_id, e.key, e.at, e.disposition.as_str(), e.task_id, serde_json::to_string(e)?],
-        )?;
-        Ok(n > 0)
-    }
-
-    pub fn update_event(&self, e: &EventRow) -> Result<()> {
-        put_event(&self.db.lock().unwrap(), e)
-    }
-
-    pub fn event(&self, id: &str) -> Result<EventRow> {
-        let data: String = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row("SELECT data FROM trigger_events WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.eventNotFound",
-                    format!("Event not found: {id}"),
-                )
-                .param("id", id)
-            })?;
-        Ok(serde_json::from_str(&data)?)
-    }
-
-    /// Newest first; `before` pages back by time, `disposition` keeps only that kind
-    pub fn events(&self, bot_id: &str, before: Option<i64>, limit: usize, disposition: Option<EventDisposition>) -> Result<Vec<EventRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT data FROM trigger_events WHERE bot_id = ?1 AND at < ?2 AND (?4 IS NULL OR disposition = ?4)
-             ORDER BY at DESC LIMIT ?3",
-        )?;
-        let rows = st.query_map(params![bot_id, before.unwrap_or(i64::MAX), limit as i64, disposition.map(EventDisposition::as_str)], |r| {
-            r.get::<_, String>(0)
-        })?;
-        let mut out = vec![];
-        for r in rows {
-            if let Ok(e) = serde_json::from_str(&r?) {
-                out.push(e);
+        if let Some(sc) = scope {
+            let mut st = c.prepare("SELECT id, bot_id, scope, content, source, updated_at FROM bot_memories WHERE bot_id = ?1 AND scope = ?2 ORDER BY updated_at DESC")?;
+            for r in st.query_map(params![bot_id, sc], Self::parse_memory)? {
+                out.push(r?);
+            }
+        } else {
+            let mut st = c.prepare("SELECT id, bot_id, scope, content, source, updated_at FROM bot_memories WHERE bot_id = ?1 ORDER BY updated_at DESC")?;
+            for r in st.query_map([bot_id], Self::parse_memory)? {
+                out.push(r?);
             }
         }
         Ok(out)
     }
 
-    // ---------- tasks ----------
-
-    pub fn save_task(&self, t: &TaskRow) -> Result<()> {
-        put_task(&self.db.lock().unwrap(), t)
+    pub fn memories_for_task(&self, bot_id: &str, host: &str, workspace: &str) -> Result<Vec<MemoryRow>> {
+        let ws = BotConfig::workspace_key(host, workspace);
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT id, bot_id, scope, content, source, updated_at FROM bot_memories WHERE bot_id = ?1 AND (scope = '' OR scope = ?2) ORDER BY updated_at DESC")?;
+        let rows = st.query_map(params![bot_id, ws], Self::parse_memory)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
-    /// Atomically load, mutate, and persist a `TaskRow` inside a single SQLite transaction.
-    /// Returning `Ok(None)` skips writing and leaves the row untouched.
-    pub fn update_task<R>(&self, id: &str, f: impl FnOnce(&mut TaskRow) -> Result<Option<R>>) -> Result<Option<R>> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        let data: String = tx
-            .query_row("SELECT data FROM tasks WHERE id = ?1", params![id], |r| r.get(0))
+    pub fn memory(&self, id: &str) -> Result<MemoryRow> {
+        let c = self.db.lock().unwrap();
+        c.query_row("SELECT id, bot_id, scope, content, source, updated_at FROM bot_memories WHERE id = ?1", [id], Self::parse_memory)
             .optional()?
             .ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.taskNotFound",
-                    format!("Task not found: {id}"),
-                )
-                .param("id", id)
-            })?;
-        let mut t: TaskRow = serde_json::from_str(&data)?;
-        let out = f(&mut t)?;
-        if out.is_some() {
-            put_task(&tx, &t)?;
+                AppError::coded(error_codes::NOT_FOUND, "bots.memoryNotFound", format!("Memory not found: {id}"))
+                    .param("id", id)
+                    .into()
+            })
+    }
+
+    fn parse_memory(r: &rusqlite::Row) -> rusqlite::Result<MemoryRow> {
+        Ok(MemoryRow {
+            id: r.get(0)?,
+            bot_id: r.get(1)?,
+            scope: r.get(2)?,
+            content: r.get(3)?,
+            source: r.get(4)?,
+            updated_at: r.get(5)?,
+        })
+    }
+
+    pub fn save_memory(&self, bot_id: &str, id: Option<&str>, scope: &str, content: &str, source: &str, now: i64) -> Result<MemoryRow> {
+        let content = content.trim();
+        if content.is_empty() || content.chars().count() > MEMORY_MAX_CHARS {
+            bail!("Memory content must be 1..={MEMORY_MAX_CHARS} characters.");
+        }
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(eid) = id.filter(|s| !s.trim().is_empty()) {
+            let exists: Option<String> = tx.query_row("SELECT bot_id FROM bot_memories WHERE id = ?1", [eid], |r| r.get(0)).optional()?;
+            if exists.as_deref() != Some(bot_id) {
+                bail!("Memory not found: {eid}");
+            }
+            tx.execute(
+                "UPDATE bot_memories SET scope = ?2, content = ?3, source = ?4, updated_at = ?5 WHERE id = ?1",
+                params![eid, scope, content, source, now],
+            )?;
+            let row = MemoryRow {
+                id: eid.into(),
+                bot_id: bot_id.into(),
+                scope: scope.into(),
+                content: content.into(),
+                source: source.into(),
+                updated_at: now,
+            };
             tx.commit()?;
+            return Ok(row);
+        }
+        // Dedupe exact content within scope
+        if let Some(dup) = tx
+            .query_row(
+                "SELECT id, bot_id, scope, content, source, updated_at FROM bot_memories WHERE bot_id = ?1 AND scope = ?2 AND content = ?3",
+                params![bot_id, scope, content],
+                Self::parse_memory,
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok(dup);
+        }
+        let total: usize = tx.query_row("SELECT COUNT(*) FROM bot_memories WHERE bot_id = ?1", [bot_id], |r| r.get(0))?;
+        if total >= MEMORY_MAX_TOTAL {
+            bail!("Memory limit reached ({MEMORY_MAX_TOTAL}); delete outdated memories first.");
+        }
+        let in_scope: usize = tx.query_row("SELECT COUNT(*) FROM bot_memories WHERE bot_id = ?1 AND scope = ?2", params![bot_id, scope], |r| r.get(0))?;
+        if in_scope >= MEMORY_MAX_SCOPE {
+            bail!("Memory limit for this scope reached ({MEMORY_MAX_SCOPE}); delete outdated memories first.");
+        }
+        let new_id = format!("mem_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
+        tx.execute(
+            "INSERT INTO bot_memories (id, bot_id, scope, content, source, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![new_id, bot_id, scope, content, source, now],
+        )?;
+        tx.commit()?;
+        Ok(MemoryRow {
+            id: new_id,
+            bot_id: bot_id.into(),
+            scope: scope.into(),
+            content: content.into(),
+            source: source.into(),
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_memory(&self, bot_id: &str, id: &str) -> Result<bool> {
+        let c = self.db.lock().unwrap();
+        let n = c.execute("DELETE FROM bot_memories WHERE id = ?1 AND bot_id = ?2", params![id, bot_id])?;
+        Ok(n > 0)
+    }
+
+    // ---------- Bot inbox queue ----------
+
+    pub fn add_inbox(&self, bot_id: &str, now: i64, data: &str) -> Result<i64> {
+        let c = self.db.lock().unwrap();
+        c.execute("INSERT INTO bot_inbox (bot_id, data, created_at) VALUES (?1, ?2, ?3)", params![bot_id, data, now])?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn load_inbox(&self) -> Result<Vec<(i64, String, String)>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT id, bot_id, data FROM bot_inbox ORDER BY id")?;
+        let rows = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_inbox(&self, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM bot_inbox WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---------- Built-in Instances ----------
+
+    pub fn builtin_instances(&self) -> Result<Vec<BuiltinInstance>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT id, connector_id, name, config, enabled FROM builtin_instances ORDER BY id")?;
+        let rows = st
+            .query_map([], |r| {
+                let raw: String = r.get(3)?;
+                Ok(BuiltinInstance {
+                    id: r.get(0)?,
+                    connector_id: r.get(1)?,
+                    name: r.get(2)?,
+                    config: serde_json::from_str(&raw).unwrap_or_else(|_| json!({})),
+                    enabled: r.get::<_, i64>(4)? != 0,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_builtin_instance(&self, inst: &BuiltinInstance) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO builtin_instances (id, connector_id, name, config, enabled) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![inst.id, inst.connector_id, inst.name, serde_json::to_string(&inst.config)?, inst.enabled as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_builtin_instance(&self, id: &str) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        c.execute("DELETE FROM builtin_instances WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    // ---------- External YCP Connectors & Bindings ----------
+
+    fn parse_ext_connector(r: &rusqlite::Row) -> rusqlite::Result<ExternalConnectorRow> {
+        let cmd_raw: String = r.get(6)?;
+        let cfg_raw: String = r.get(8)?;
+        Ok(ExternalConnectorRow {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            mode: r.get(2)?,
+            enabled: r.get::<_, i64>(3)? != 0,
+            token_hash: r.get(4)?,
+            token_prefix: r.get(5)?,
+            command: serde_json::from_str(&cmd_raw).unwrap_or_default(),
+            cwd: r.get(7)?,
+            config: serde_json::from_str(&cfg_raw).unwrap_or_else(|_| json!({})),
+            manifest_dir: r.get(9)?,
+            created_at: r.get(10)?,
+            updated_at: r.get(11)?,
+        })
+    }
+
+    pub fn external_connectors(&self) -> Result<Vec<ExternalConnectorRow>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, name, mode, enabled, token_hash, token_prefix, command_json, cwd, config_json, manifest_dir, created_at, updated_at \
+             FROM external_connectors ORDER BY created_at",
+        )?;
+        let rows = st.query_map([], Self::parse_ext_connector)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn external_connector(&self, id: &str) -> Result<ExternalConnectorRow> {
+        let c = self.db.lock().unwrap();
+        c.query_row(
+            "SELECT id, name, mode, enabled, token_hash, token_prefix, command_json, cwd, config_json, manifest_dir, created_at, updated_at \
+             FROM external_connectors WHERE id = ?1",
+            [id],
+            Self::parse_ext_connector,
+        )
+        .optional()?
+        .ok_or_else(|| {
+            AppError::coded(error_codes::NOT_FOUND, "connector.notFound", format!("Connector not found: {id}"))
+                .param("id", id)
+                .into()
+        })
+    }
+
+    pub fn find_connector_by_token(&self, token: &str) -> Result<Option<ExternalConnectorRow>> {
+        let hash = hash_token(token);
+        let c = self.db.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, name, mode, enabled, token_hash, token_prefix, command_json, cwd, config_json, manifest_dir, created_at, updated_at \
+             FROM external_connectors WHERE token_hash = ?1",
+            [hash],
+            Self::parse_ext_connector,
+        )
+        .optional()?)
+    }
+
+    pub fn save_external_connector(&self, row: &ExternalConnectorRow) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO external_connectors \
+             (id, name, mode, enabled, token_hash, token_prefix, command_json, cwd, config_json, manifest_dir, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                row.id,
+                row.name,
+                row.mode,
+                row.enabled as i64,
+                row.token_hash,
+                row.token_prefix,
+                serde_json::to_string(&row.command)?,
+                row.cwd,
+                serde_json::to_string(&row.config)?,
+                row.manifest_dir,
+                row.created_at,
+                row.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_external_connector(&self, id: &str) -> Result<()> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM external_connectors WHERE id = ?1", [id])?;
+        tx.execute("DELETE FROM connector_bindings WHERE connector_id = ?1", [id])?;
+        tx.execute("DELETE FROM ycp_outbox WHERE connector_id = ?1", [id])?;
+        tx.execute("DELETE FROM kv WHERE ns = ?1", [format!("conn:{id}")])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn parse_binding(r: &rusqlite::Row) -> rusqlite::Result<ConnectorBindingRow> {
+        let scopes_raw: String = r.get(4)?;
+        let meta_raw: String = r.get(5)?;
+        Ok(ConnectorBindingRow {
+            id: r.get(0)?,
+            connector_id: r.get(1)?,
+            bot_id: r.get(2)?,
+            enabled: r.get::<_, i64>(3)? != 0,
+            scopes: serde_json::from_str(&scopes_raw).unwrap_or_default(),
+            meta: serde_json::from_str(&meta_raw).unwrap_or_else(|_| json!({})),
+            created_at: r.get(6)?,
+        })
+    }
+
+    pub fn bindings_for_connector(&self, connector_id: &str) -> Result<Vec<ConnectorBindingRow>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, connector_id, bot_id, enabled, scopes_json, meta_json, created_at \
+             FROM connector_bindings WHERE connector_id = ?1 ORDER BY created_at",
+        )?;
+        let rows = st.query_map([connector_id], Self::parse_binding)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn bindings_for_bot(&self, bot_id: &str) -> Result<Vec<ConnectorBindingRow>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, connector_id, bot_id, enabled, scopes_json, meta_json, created_at \
+             FROM connector_bindings WHERE bot_id = ?1 ORDER BY created_at",
+        )?;
+        let rows = st.query_map([bot_id], Self::parse_binding)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn binding(&self, connector_id: &str, bot_id: &str) -> Result<Option<ConnectorBindingRow>> {
+        let c = self.db.lock().unwrap();
+        Ok(c.query_row(
+            "SELECT id, connector_id, bot_id, enabled, scopes_json, meta_json, created_at \
+             FROM connector_bindings WHERE connector_id = ?1 AND bot_id = ?2",
+            params![connector_id, bot_id],
+            Self::parse_binding,
+        )
+        .optional()?)
+    }
+
+    pub fn replace_connector_bindings(&self, connector_id: &str, bindings: &[ConnectorBindingRow]) -> Result<()> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM connector_bindings WHERE connector_id = ?1", [connector_id])?;
+        for b in bindings {
+            tx.execute(
+                "INSERT INTO connector_bindings (id, connector_id, bot_id, enabled, scopes_json, meta_json, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    b.id,
+                    connector_id,
+                    b.bot_id,
+                    b.enabled as i64,
+                    serde_json::to_string(&b.scopes)?,
+                    serde_json::to_string(&b.meta)?,
+                    b.created_at,
+                ],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    // ---------- Events ----------
+
+    fn parse_event(r: &rusqlite::Row) -> rusqlite::Result<EventRow> {
+        let att_raw: String = r.get(17)?;
+        let meta_raw: String = r.get(18)?;
+        let disp_s: String = r.get(20)?;
+        Ok(EventRow {
+            id: r.get(0)?,
+            connector_id: r.get(1)?,
+            bot_id: r.get(2)?,
+            event_key: r.get(3)?,
+            event_type: r.get(4)?,
+            thread: r.get(5)?,
+            channel_id: r.get(6)?,
+            channel_type: r.get(7)?,
+            channel_name: r.get(8)?,
+            reply_to_id: r.get(9)?,
+            is_thread_scoped: r.get::<_, i64>(10)? != 0,
+            sender: r.get(11)?,
+            sender_name: r.get(12)?,
+            sender_role: r.get(13)?,
+            addressed: r.get::<_, i64>(14)? != 0,
+            text: r.get(15)?,
+            url: r.get(16)?,
+            attachments: serde_json::from_str(&att_raw).unwrap_or_default(),
+            meta: serde_json::from_str(&meta_raw).unwrap_or_else(|_| json!({})),
+            at: r.get(19)?,
+            disposition: disp_s.parse().unwrap_or(EventDisposition::Queued),
+            matched_rule_id: r.get(21)?,
+            task_id: r.get(22)?,
+            note: r.get(23)?,
+        })
+    }
+
+    pub fn add_event_with_inbox(&self, e: &EventRow, inbox_json: Option<&str>, now: i64) -> Result<(bool, Option<i64>)> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO ycp_events \
+             (id, connector_id, bot_id, event_key, event_type, thread, channel_id, channel_type, channel_name, \
+              reply_to_id, is_thread_scoped, sender_id, sender_name, sender_role, addressed, text, url, \
+              attachments_json, meta, at, disposition, matched_rule_id, task_id, note) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24)",
+            params![
+                e.id,
+                e.connector_id,
+                e.bot_id,
+                e.event_key,
+                e.event_type,
+                e.thread,
+                e.channel_id,
+                e.channel_type,
+                e.channel_name,
+                e.reply_to_id,
+                e.is_thread_scoped as i64,
+                e.sender,
+                e.sender_name,
+                e.sender_role,
+                e.addressed as i64,
+                e.text,
+                e.url,
+                serde_json::to_string(&e.attachments)?,
+                serde_json::to_string(&e.meta)?,
+                e.at,
+                e.disposition.as_str(),
+                e.matched_rule_id,
+                e.task_id,
+                e.note,
+            ],
+        )?;
+        if n == 0 {
+            tx.commit()?;
+            return Ok((false, None));
+        }
+        let db_id = if let Some(raw) = inbox_json {
+            tx.execute(
+                "INSERT INTO bot_inbox (bot_id, data, created_at) VALUES (?1, ?2, ?3)",
+                params![e.bot_id, raw, now],
+            )?;
+            Some(tx.last_insert_rowid())
+        } else {
+            None
+        };
+        tx.commit()?;
+        Ok((true, db_id))
+    }
+
+    pub fn update_event(&self, e: &EventRow) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "UPDATE ycp_events SET disposition = ?2, task_id = ?3, note = ?4 WHERE id = ?1",
+            params![e.id, e.disposition.as_str(), e.task_id, e.note],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_event_with_inbox(&self, e: &EventRow, inbox_json: &str, now: i64) -> Result<i64> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "UPDATE ycp_events SET disposition = ?2, task_id = ?3, note = ?4 WHERE id = ?1",
+            params![e.id, e.disposition.as_str(), e.task_id, e.note],
+        )?;
+        tx.execute(
+            "INSERT INTO bot_inbox (bot_id, data, created_at) VALUES (?1, ?2, ?3)",
+            params![e.bot_id, inbox_json, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
+    pub fn event(&self, id: &str) -> Result<EventRow> {
+        let c = self.db.lock().unwrap();
+        c.query_row(
+            "SELECT id, connector_id, bot_id, event_key, event_type, thread, channel_id, channel_type, channel_name, \
+             reply_to_id, is_thread_scoped, sender_id, sender_name, sender_role, addressed, text, url, \
+             attachments_json, meta, at, disposition, matched_rule_id, task_id, note FROM ycp_events WHERE id = ?1",
+            [id],
+            Self::parse_event,
+        )
+        .optional()?
+        .ok_or_else(|| {
+            AppError::coded(error_codes::NOT_FOUND, "bots.eventNotFound", format!("Event not found: {id}"))
+                .param("id", id)
+                .into()
+        })
+    }
+
+    pub fn events(&self, bot_id: &str, before: Option<i64>, limit: usize, disp: Option<EventDisposition>) -> Result<Vec<EventRow>> {
+        let c = self.db.lock().unwrap();
+        let mut sql = String::from(
+            "SELECT id, connector_id, bot_id, event_key, event_type, thread, channel_id, channel_type, channel_name, \
+             reply_to_id, is_thread_scoped, sender_id, sender_name, sender_role, addressed, text, url, \
+             attachments_json, meta, at, disposition, matched_rule_id, task_id, note FROM ycp_events WHERE bot_id = ?1",
+        );
+        let mut idx = 2;
+        if before.is_some() {
+            sql.push_str(&format!(" AND at < ?{idx}"));
+            idx += 1;
+        }
+        if disp.is_some() {
+            sql.push_str(&format!(" AND disposition = ?{idx}"));
+            idx += 1;
+        }
+        sql.push_str(&format!(" ORDER BY at DESC LIMIT ?{idx}"));
+        let mut st = c.prepare(&sql)?;
+        let rows = match (before, disp) {
+            (Some(b), Some(d)) => st.query_map(params![bot_id, b, d.as_str(), limit as i64], Self::parse_event)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            (Some(b), None) => st.query_map(params![bot_id, b, limit as i64], Self::parse_event)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            (None, Some(d)) => st.query_map(params![bot_id, d.as_str(), limit as i64], Self::parse_event)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            (None, None) => st.query_map(params![bot_id, limit as i64], Self::parse_event)?.collect::<std::result::Result<Vec<_>, _>>()?,
+        };
+        Ok(rows)
+    }
+
+    pub fn thread_events(&self, bot_id: &str, thread: &str, limit: usize) -> Result<Vec<EventRow>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, connector_id, bot_id, event_key, event_type, thread, channel_id, channel_type, channel_name, \
+             reply_to_id, is_thread_scoped, sender_id, sender_name, sender_role, addressed, text, url, \
+             attachments_json, meta, at, disposition, matched_rule_id, task_id, note FROM ycp_events \
+             WHERE bot_id = ?1 AND thread = ?2 ORDER BY at DESC LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![bot_id, thread, limit as i64], Self::parse_event)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Return recent events for a Bot since `since_ms` (newest first), capped at `limit`.
+    pub fn events_since(&self, bot_id: &str, since_ms: i64, limit: usize) -> Result<Vec<EventRow>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, connector_id, bot_id, event_key, event_type, thread, channel_id, channel_type, channel_name, \
+             reply_to_id, is_thread_scoped, sender_id, sender_name, sender_role, addressed, text, url, \
+             attachments_json, meta, at, disposition, matched_rule_id, task_id, note FROM ycp_events \
+             WHERE bot_id = ?1 AND at >= ?2 ORDER BY at DESC LIMIT ?3",
+        )?;
+        let rows = st
+            .query_map(params![bot_id, since_ms, limit as i64], Self::parse_event)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Return the latest event timestamp (`at`) per connector id for directory status hints.
+    pub fn last_event_at_by_connector(&self) -> Result<std::collections::HashMap<String, i64>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT connector_id, MAX(at) FROM ycp_events GROUP BY connector_id")?;
+        let mut out = std::collections::HashMap::new();
+        for row in st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (cid, at) = row?;
+            out.insert(cid, at);
         }
         Ok(out)
     }
 
-    /// Atomically mark an event as attached and append its thread/id onto the target `TaskRow` in one transaction.
-    pub fn attach_event_to_task(&self, event: &EventRow, task_id: &str) -> Result<TaskRow> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        let data: String = tx
-            .query_row("SELECT data FROM tasks WHERE id = ?1", params![task_id], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.taskNotFound",
-                    format!("Task not found: {task_id}"),
-                )
+    // ---------- Tasks ----------
+
+    fn parse_task(r: &rusqlite::Row) -> rusqlite::Result<TaskRow> {
+        let state_s: String = r.get(4)?;
+        let eids: String = r.get(6)?;
+        let threads: String = r.get(7)?;
+        let wt: Option<String> = r.get(10)?;
+        let spec: String = r.get(11)?;
+        let rep: Option<String> = r.get(12)?;
+        Ok(TaskRow {
+            id: r.get(0)?,
+            bot_id: r.get(1)?,
+            host: r.get(2)?,
+            session_id: r.get(3)?,
+            state: state_s.parse().unwrap_or(TaskState::Queued),
+            title: r.get(5)?,
+            event_ids: serde_json::from_str(&eids).unwrap_or_default(),
+            threads: serde_json::from_str(&threads).unwrap_or_default(),
+            cwd: r.get(8)?,
+            workspace: r.get(9)?,
+            worktree: wt.and_then(|s| serde_json::from_str(&s).ok()),
+            spec: serde_json::from_str(&spec).unwrap_or_else(|_| json!({})),
+            last_report: rep.and_then(|s| serde_json::from_str(&s).ok()),
+            hold: r.get::<_, i64>(13)? != 0,
+            manual: r.get::<_, i64>(14)? != 0,
+            created_at: r.get(15)?,
+            started_at: r.get(16)?,
+            ended_at: r.get(17)?,
+            cleaned_at: r.get(18)?,
+        })
+    }
+
+    const TASK_COLS: &'static str = "id, bot_id, host, session_id, state, title, event_ids, threads, cwd, workspace, worktree, spec, last_report, hold, manual, created_at, started_at, ended_at, cleaned_at";
+
+    pub fn task(&self, id: &str) -> Result<TaskRow> {
+        let c = self.db.lock().unwrap();
+        let sql = format!("SELECT {} FROM tasks WHERE id = ?1", Self::TASK_COLS);
+        c.query_row(&sql, [id], Self::parse_task).optional()?.ok_or_else(|| {
+            AppError::coded(error_codes::NOT_FOUND, "bots.taskNotFound", format!("Task not found: {id}"))
+                .param("id", id)
+                .into()
+        })
+    }
+
+    pub fn tasks(&self, bot_id: Option<&str>, limit: usize) -> Result<Vec<TaskRow>> {
+        let c = self.db.lock().unwrap();
+        if let Some(b) = bot_id {
+            let sql = format!("SELECT {} FROM tasks WHERE bot_id = ?1 ORDER BY created_at DESC LIMIT ?2", Self::TASK_COLS);
+            let mut st = c.prepare(&sql)?;
+            let rows = st.query_map(params![b, limit as i64], Self::parse_task)?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        } else {
+            let sql = format!("SELECT {} FROM tasks ORDER BY created_at DESC LIMIT ?1", Self::TASK_COLS);
+            let mut st = c.prepare(&sql)?;
+            let rows = st.query_map([limit as i64], Self::parse_task)?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
+    }
+
+    pub fn active_tasks(&self) -> Result<Vec<TaskRow>> {
+        let c = self.db.lock().unwrap();
+        let sql = format!("SELECT {} FROM tasks WHERE state IN ('queued','working','needsYou','reviewing') ORDER BY created_at", Self::TASK_COLS);
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map([], Self::parse_task)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn untidy_tasks(&self) -> Result<Vec<TaskRow>> {
+        let c = self.db.lock().unwrap();
+        let sql = format!("SELECT {} FROM tasks WHERE state IN ('done','failed','stopped') AND cleaned_at IS NULL", Self::TASK_COLS);
+        let mut st = c.prepare(&sql)?;
+        let rows = st.query_map([], Self::parse_task)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn tasks_since(&self, bot_id: &str, since_ms: i64) -> Result<u32> {
+        let c = self.db.lock().unwrap();
+        let n: u32 = c.query_row("SELECT COUNT(*) FROM tasks WHERE bot_id = ?1 AND created_at >= ?2", params![bot_id, since_ms], |r| r.get(0))?;
+        Ok(n)
+    }
+
+    fn write_task_tx(tx: &rusqlite::Transaction, t: &TaskRow) -> Result<()> {
+        tx.execute(
+            "INSERT OR REPLACE INTO tasks (id, bot_id, host, session_id, state, title, event_ids, threads, cwd, workspace, worktree, spec, last_report, hold, manual, created_at, started_at, ended_at, cleaned_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+            params![
+                t.id,
+                t.bot_id,
+                t.host,
+                t.session_id,
+                t.state.as_str(),
+                t.title,
+                serde_json::to_string(&t.event_ids)?,
+                serde_json::to_string(&t.threads)?,
+                t.cwd,
+                t.workspace,
+                t.worktree.as_ref().map(serde_json::to_string).transpose()?,
+                serde_json::to_string(&t.spec)?,
+                t.last_report.as_ref().map(serde_json::to_string).transpose()?,
+                t.hold as i64,
+                t.manual as i64,
+                t.created_at,
+                t.started_at,
+                t.ended_at,
+                t.cleaned_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn spawn(&self, t: &TaskRow, events: &[EventRow], ack: Option<&OutboxRow>) -> Result<()> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::write_task_tx(&tx, t)?;
+        for e in events {
+            tx.execute(
+                "UPDATE ycp_events SET disposition = ?2, task_id = ?3, note = ?4 WHERE id = ?1",
+                params![e.id, e.disposition.as_str(), e.task_id, e.note],
+            )?;
+        }
+        if let Some(o) = ack {
+            Self::insert_outbox_tx(&tx, o)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_task<R, F>(&self, id: &str, f: F) -> Result<Option<R>>
+    where
+        F: FnOnce(&mut TaskRow) -> Result<Option<R>>,
+    {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {} FROM tasks WHERE id = ?1", Self::TASK_COLS);
+        let Some(mut t) = tx.query_row(&sql, [id], Self::parse_task).optional()? else {
+            return Ok(None);
+        };
+        let out = f(&mut t)?;
+        if out.is_some() {
+            Self::write_task_tx(&tx, &t)?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    pub fn delete_task(&self, id: &str) -> Result<bool> {
+        let c = self.db.lock().unwrap();
+        let n = c.execute("DELETE FROM tasks WHERE id = ?1", [id])?;
+        Ok(n > 0)
+    }
+
+    pub fn task_by_session(&self, session_id: &str) -> Result<Option<TaskRow>> {
+        let c = self.db.lock().unwrap();
+        let sql = format!("SELECT {} FROM tasks WHERE session_id = ?1 ORDER BY created_at DESC LIMIT 1", Self::TASK_COLS);
+        Ok(c.query_row(&sql, [session_id], Self::parse_task).optional()?)
+    }
+
+    pub fn attach_event_to_task(&self, e: &EventRow, task_id: &str) -> Result<TaskRow> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {} FROM tasks WHERE id = ?1", Self::TASK_COLS);
+        let mut t = tx.query_row(&sql, [task_id], Self::parse_task).optional()?.ok_or_else(|| {
+            AppError::coded(error_codes::NOT_FOUND, "bots.taskNotFound", format!("Task not found: {task_id}"))
                 .param("id", task_id)
-            })?;
-        let mut t: TaskRow = serde_json::from_str(&data)?;
-        if t.bot_id != event.bot_id {
-            return Err(AppError::coded(
-                error_codes::NOT_FOUND,
-                "bots.taskNotFound",
-                format!("Task not found: {task_id}"),
-            )
-            .param("id", task_id)
-            .into());
+        })?;
+        if !t.event_ids.contains(&e.id) {
+            t.event_ids.push(e.id.clone());
         }
-        put_event(&tx, event)?;
-        if !t.threads.contains(&event.thread) {
-            t.threads.push(event.thread.clone());
+        if !e.thread.is_empty() && !t.threads.contains(&e.thread) {
+            t.threads.push(e.thread.clone());
         }
-        if !t.event_ids.contains(&event.id) {
-            t.event_ids.push(event.id.clone());
-        }
-        put_task(&tx, &t)?;
+        Self::write_task_tx(&tx, &t)?;
+        tx.execute(
+            "UPDATE ycp_events SET disposition = ?2, task_id = ?3, note = ?4 WHERE id = ?1",
+            params![e.id, e.disposition.as_str(), Some(task_id), e.note],
+        )?;
         tx.commit()?;
         Ok(t)
     }
 
-    /// A new task, the events it takes and its acknowledgement in one transaction: a crash can't leave a task whose
-    /// events still look unhandled, or one the requester is never told about
-    pub fn spawn(&self, t: &TaskRow, events: &[EventRow], ack: Option<&OutboxRow>) -> Result<()> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        put_task(&tx, t)?;
-        for e in events {
-            put_event(&tx, e)?;
-        }
-        if let Some(o) = ack {
-            put_outbox(&tx, o)?;
-        }
-        tx.commit()?;
-        Ok(())
-    }
-
-    pub fn task(&self, id: &str) -> Result<TaskRow> {
-        let data: String = self
-            .db
-            .lock()
-            .unwrap()
-            .query_row("SELECT data FROM tasks WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.taskNotFound",
-                    format!("Task not found: {id}"),
-                )
-                .param("id", id)
-            })?;
-        Ok(serde_json::from_str(&data)?)
-    }
-
-    /// A Bot's tasks (all Bots when None), newest first
-    pub fn tasks(&self, bot_id: Option<&str>, limit: usize) -> Result<Vec<TaskRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT data FROM tasks WHERE (?1 IS NULL OR bot_id = ?1) ORDER BY created_at DESC LIMIT ?2",
-        )?;
-        let rows = st.query_map(params![bot_id, limit as i64], |r| r.get::<_, String>(0))?;
-        let mut out = vec![];
-        for r in rows {
-            if let Ok(t) = serde_json::from_str(&r?) {
-                out.push(t);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Every task of one Bot without a row cap (used when deleting a Bot)
-    pub fn bot_tasks(&self, bot_id: &str) -> Result<Vec<TaskRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT data FROM tasks WHERE bot_id = ?1 ORDER BY created_at DESC")?;
-        let rows = st.query_map(params![bot_id], |r| r.get::<_, String>(0))?;
-        let mut out = vec![];
-        for r in rows {
-            if let Ok(t) = serde_json::from_str(&r?) {
-                out.push(t);
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn active_tasks(&self) -> Result<Vec<TaskRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT data FROM tasks WHERE state IN ('queued', 'working', 'needsYou', 'reviewing') ORDER BY created_at",
-        )?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = vec![];
-        for r in rows {
-            if let Ok(t) = serde_json::from_str(&r?) {
-                out.push(t);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Ended tasks not cleaned up yet
-    pub fn untidy_tasks(&self) -> Result<Vec<TaskRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT data FROM tasks WHERE state IN ('done', 'failed', 'stopped') AND json_extract(data, '$.cleanedAt') IS NULL",
-        )?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = vec![];
-        for r in rows {
-            if let Ok(t) = serde_json::from_str(&r?) {
-                out.push(t);
-            }
-        }
-        Ok(out)
-    }
-
-    /// (time, disposition) of the events and (time, state) of the tasks since `since`, for statistics
-    pub fn activity_since(&self, bot_id: &str, since: i64) -> Result<(Vec<(i64, String)>, Vec<(i64, String)>)> {
-        let db = self.db.lock().unwrap();
-        let pairs = |sql: &str| -> Result<Vec<(i64, String)>> {
-            let mut st = db.prepare(sql)?;
-            let rows = st.query_map(params![bot_id, since], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        };
-        let events = pairs("SELECT at, disposition FROM trigger_events WHERE bot_id = ?1 AND at >= ?2")?;
-        let tasks = pairs("SELECT created_at, state FROM tasks WHERE bot_id = ?1 AND created_at >= ?2")?;
-        Ok((events, tasks))
-    }
-
-    pub fn tasks_since(&self, bot_id: &str, since: i64) -> Result<u32> {
-        Ok(self.db.lock().unwrap().query_row(
-            "SELECT COUNT(*) FROM tasks WHERE bot_id = ?1 AND created_at >= ?2",
-            params![bot_id, since],
-            |r| r.get(0),
-        )?)
-    }
-
-    // ---------- outbox ----------
-
-    /// false: the key is already there (the earlier attempt stands)
-    pub fn outbox_add(&self, o: &OutboxRow) -> Result<bool> {
-        put_outbox(&self.db.lock().unwrap(), o)
-    }
-
-    pub fn outbox_save(&self, o: &OutboxRow) -> Result<()> {
-        self.db.lock().unwrap().execute(
-            "UPDATE outbox SET state = ?2, next_at = ?3, data = ?4 WHERE key = ?1",
-            params![o.key, o.state, o.next_at, serde_json::to_string(o)?],
-        )?;
-        Ok(())
-    }
-
-    pub fn outbox_get(&self, key: &str) -> Result<OutboxRow> {
-        let data: String = self.db.lock().unwrap().query_row("SELECT data FROM outbox WHERE key = ?1", params![key], |r| r.get(0))?;
-        Ok(serde_json::from_str(&data)?)
-    }
-
-    /// Pending messages due for an attempt
-    pub fn outbox_due(&self, now: i64) -> Result<Vec<OutboxRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT data FROM outbox WHERE state = 'pending' AND next_at <= ?1 ORDER BY created_at LIMIT 50")?;
-        let rows = st.query_map(params![now], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).filter_map(|d| serde_json::from_str(&d).ok()).collect())
-    }
-
-    /// Newest first, for the plugins page and Bot details outbox panel
-    pub fn outbox(&self, instance_id: Option<&str>, bot_id: Option<&str>, limit: usize) -> Result<Vec<OutboxRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT data FROM outbox
-             WHERE (?1 IS NULL OR instance_id = ?1)
-               AND (?2 IS NULL OR json_extract(data, '$.botId') = ?2)
-             ORDER BY created_at DESC LIMIT ?3",
-        )?;
-        let rows = st.query_map(params![instance_id, bot_id, limit as i64], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok()).filter_map(|d| serde_json::from_str(&d).ok()).collect())
-    }
-
-    /// Forget everything about an instance (uninstalling without keeping data)
-    pub fn purge_instance(&self, id: &str) -> Result<()> {
-        let db = self.db.lock().unwrap();
-        db.execute("DELETE FROM plugin_kv WHERE instance_id = ?1", params![id])?;
-        db.execute("DELETE FROM outbox WHERE instance_id = ?1", params![id])?;
-        db.execute("DELETE FROM plugin_instances WHERE id = ?1", params![id])?;
-        Ok(())
-    }
-
-    // ---------- attention ----------
+    // ---------- Attention ----------
 
     pub fn add_attention(&self, a: &Attention) -> Result<()> {
-        self.db.lock().unwrap().execute(
+        let c = self.db.lock().unwrap();
+        c.execute(
             "INSERT INTO attention (id, bot_id, task_id, text, urgency, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![a.id, a.bot_id, a.task_id, a.text, a.urgency, a.at],
         )?;
@@ -1158,12 +1891,8 @@ impl Store {
     }
 
     pub fn attention(&self, bot_id: Option<&str>) -> Result<Vec<Attention>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT id, bot_id, task_id, text, urgency, at FROM attention
-             WHERE resolved_at IS NULL AND (?1 IS NULL OR bot_id = ?1) ORDER BY at DESC",
-        )?;
-        let rows = st.query_map(params![bot_id], |r| {
+        let c = self.db.lock().unwrap();
+        let parse = |r: &rusqlite::Row| -> rusqlite::Result<Attention> {
             Ok(Attention {
                 id: r.get(0)?,
                 bot_id: r.get(1)?,
@@ -1172,886 +1901,989 @@ impl Store {
                 urgency: r.get(4)?,
                 at: r.get(5)?,
             })
-        })?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
+        };
+        if let Some(b) = bot_id {
+            let mut st = c.prepare("SELECT id, bot_id, task_id, text, urgency, at FROM attention WHERE bot_id = ?1 AND resolved_at IS NULL ORDER BY at DESC")?;
+            let rows = st.query_map([b], parse)?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        } else {
+            let mut st = c.prepare("SELECT id, bot_id, task_id, text, urgency, at FROM attention WHERE resolved_at IS NULL ORDER BY at DESC")?;
+            let rows = st.query_map([], parse)?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
     }
 
-    /// Resolve one item, or everything about a task
     pub fn resolve_attention(&self, id: Option<&str>, task_id: Option<&str>, now: i64) -> Result<()> {
-        let db = self.db.lock().unwrap();
+        let c = self.db.lock().unwrap();
         if let Some(id) = id {
-            db.execute("UPDATE attention SET resolved_at = ?2 WHERE id = ?1", params![id, now])?;
+            c.execute("UPDATE attention SET resolved_at = ?2 WHERE id = ?1 AND resolved_at IS NULL", params![id, now])?;
         }
-        if let Some(t) = task_id {
-            db.execute("UPDATE attention SET resolved_at = ?2 WHERE task_id = ?1 AND resolved_at IS NULL", params![t, now])?;
+        if let Some(tid) = task_id {
+            c.execute("UPDATE attention SET resolved_at = ?2 WHERE task_id = ?1 AND resolved_at IS NULL", params![tid, now])?;
         }
         Ok(())
     }
 
-    /// Resolve everything open for a Bot
     pub fn resolve_bot_attention(&self, bot_id: &str, now: i64) -> Result<()> {
-        let db = self.db.lock().unwrap();
-        db.execute("UPDATE attention SET resolved_at = ?2 WHERE bot_id = ?1 AND resolved_at IS NULL", params![bot_id, now])?;
+        let c = self.db.lock().unwrap();
+        c.execute("UPDATE attention SET resolved_at = ?2 WHERE bot_id = ?1 AND resolved_at IS NULL", params![bot_id, now])?;
         Ok(())
     }
 
-    // ---------- routine runs ----------
+    // ---------- Unified Interactions ----------
 
-    /// Insert or update a run; a new one drops the routine's runs past `RUNS_KEPT`
-    pub fn save_run(&self, r: &RoutineRun) -> Result<()> {
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT OR REPLACE INTO routine_runs (id, bot_id, routine_id, state, started_at, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![r.id, r.bot_id, r.routine_id, r.state, r.started_at, serde_json::to_string(r)?],
+    const INTERACTION_COLS: &'static str = "id, bot_id, task_id, event_id, kind, state, title, summary, details, payload_json, options_json, allow_edit, allow_always, decision, option_id, edited_text, comment, resolved_by, result, external_refs_json, created_at, expires_at, resolved_at";
+
+    fn parse_interaction(r: &rusqlite::Row) -> rusqlite::Result<InteractionRow> {
+        let state_s: String = r.get(5)?;
+        let payload_s: String = r.get(9)?;
+        let opts_s: String = r.get(10)?;
+        let refs_s: String = r.get(19)?;
+        Ok(InteractionRow {
+            id: r.get(0)?,
+            bot_id: r.get(1)?,
+            task_id: r.get(2)?,
+            event_id: r.get(3)?,
+            kind: r.get(4)?,
+            state: state_s.parse().unwrap_or(InteractionState::Pending),
+            title: r.get(6)?,
+            summary: r.get(7)?,
+            details: r.get(8)?,
+            payload: serde_json::from_str(&payload_s).unwrap_or_else(|_| json!({})),
+            options: serde_json::from_str(&opts_s).unwrap_or_default(),
+            allow_edit: r.get::<_, i64>(11)? != 0,
+            allow_always: r.get::<_, i64>(12)? != 0,
+            decision: r.get(13)?,
+            option_id: r.get(14)?,
+            edited_text: r.get(15)?,
+            comment: r.get(16)?,
+            resolved_by: r.get(17)?,
+            result: r.get(18)?,
+            external_refs: serde_json::from_str(&refs_s).unwrap_or_default(),
+            created_at: r.get(20)?,
+            expires_at: r.get(21)?,
+            resolved_at: r.get(22)?,
+        })
+    }
+
+    pub fn save_interaction(&self, i: &InteractionRow) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "INSERT OR REPLACE INTO interactions \
+             (id, bot_id, task_id, event_id, kind, state, title, summary, details, payload_json, options_json, \
+              allow_edit, allow_always, decision, option_id, edited_text, comment, resolved_by, result, \
+              external_refs_json, created_at, expires_at, resolved_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+            params![
+                i.id,
+                i.bot_id,
+                i.task_id,
+                i.event_id,
+                i.kind,
+                i.state.as_str(),
+                i.title,
+                i.summary,
+                i.details,
+                serde_json::to_string(&i.payload)?,
+                serde_json::to_string(&i.options)?,
+                i.allow_edit as i64,
+                i.allow_always as i64,
+                i.decision,
+                i.option_id,
+                i.edited_text,
+                i.comment,
+                i.resolved_by,
+                i.result,
+                serde_json::to_string(&i.external_refs)?,
+                i.created_at,
+                i.expires_at,
+                i.resolved_at,
+            ],
         )?;
-        db.execute(
-            "DELETE FROM routine_runs WHERE bot_id = ?1 AND routine_id = ?2 AND id NOT IN
-             (SELECT id FROM routine_runs WHERE bot_id = ?1 AND routine_id = ?2 ORDER BY started_at DESC LIMIT ?3)",
+        Ok(())
+    }
+
+    pub fn interaction(&self, id: &str) -> Result<InteractionRow> {
+        let c = self.db.lock().unwrap();
+        let sql = format!("SELECT {} FROM interactions WHERE id = ?1", Self::INTERACTION_COLS);
+        c.query_row(&sql, [id], Self::parse_interaction).optional()?.ok_or_else(|| {
+            AppError::coded(error_codes::NOT_FOUND, "bots.interactionNotFound", format!("Interaction not found: {id}"))
+                .param("id", id)
+                .into()
+        })
+    }
+
+    pub fn interactions(&self, bot_id: Option<&str>, state: Option<InteractionState>, limit: usize) -> Result<Vec<InteractionRow>> {
+        let c = self.db.lock().unwrap();
+        let mut sql = format!("SELECT {} FROM interactions WHERE 1=1", Self::INTERACTION_COLS);
+        let mut idx = 1;
+        if bot_id.is_some() {
+            sql.push_str(&format!(" AND bot_id = ?{idx}"));
+            idx += 1;
+        }
+        if state.is_some() {
+            sql.push_str(&format!(" AND state = ?{idx}"));
+            idx += 1;
+        }
+        sql.push_str(&format!(" ORDER BY created_at DESC LIMIT ?{idx}"));
+        let mut st = c.prepare(&sql)?;
+        let rows = match (bot_id, state) {
+            (Some(b), Some(s)) => st.query_map(params![b, s.as_str(), limit as i64], Self::parse_interaction)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            (Some(b), None) => st.query_map(params![b, limit as i64], Self::parse_interaction)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            (None, Some(s)) => st.query_map(params![s.as_str(), limit as i64], Self::parse_interaction)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            (None, None) => st.query_map([limit as i64], Self::parse_interaction)?.collect::<std::result::Result<Vec<_>, _>>()?,
+        };
+        Ok(rows)
+    }
+
+    pub fn update_interaction_result(&self, id: &str, result: Option<&str>) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        c.execute("UPDATE interactions SET result = ?2 WHERE id = ?1", params![id, result])?;
+        Ok(())
+    }
+
+    pub fn expired_pending_interactions(&self, now: i64) -> Result<Vec<InteractionRow>> {
+        let c = self.db.lock().unwrap();
+        let sql = format!(
+            "SELECT {} FROM interactions WHERE state = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?1 ORDER BY expires_at ASC",
+            Self::INTERACTION_COLS
+        );
+        let mut st = c.prepare(&sql)?;
+        let rows = st
+            .query_map([now], Self::parse_interaction)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Atomically claim a `pending` interaction so concurrent clicks across App and Feishu cannot execute twice.
+    pub fn claim_interaction(
+        &self,
+        id: &str,
+        next: InteractionState,
+        decision: &str,
+        option_id: Option<&str>,
+        edited_text: Option<&str>,
+        comment: Option<&str>,
+        resolved_by: &str,
+        now: i64,
+    ) -> Result<Option<InteractionRow>> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql_update = if next == InteractionState::Expired {
+            "UPDATE interactions SET state = ?2, decision = ?3, option_id = ?4, edited_text = ?5, comment = ?6, resolved_by = ?7, resolved_at = ?8 \
+             WHERE id = ?1 AND state = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?8"
+        } else {
+            "UPDATE interactions SET state = ?2, decision = ?3, option_id = ?4, edited_text = ?5, comment = ?6, resolved_by = ?7, resolved_at = ?8 \
+             WHERE id = ?1 AND state = 'pending' AND (expires_at IS NULL OR expires_at > ?8)"
+        };
+        let n = tx.execute(
+            sql_update,
+            params![id, next.as_str(), decision, option_id, edited_text, comment, resolved_by, now],
+        )?;
+        if n == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        let sql = format!("SELECT {} FROM interactions WHERE id = ?1", Self::INTERACTION_COLS);
+        let row = tx.query_row(&sql, [id], Self::parse_interaction)?;
+        tx.commit()?;
+        Ok(Some(row))
+    }
+
+    pub fn expire_interaction(&self, id: &str, now: i64) -> Result<Option<InteractionRow>> {
+        self.claim_interaction(id, InteractionState::Expired, "expired", None, None, None, "system", now)
+    }
+
+    pub fn record_interaction_external_ref(&self, outbox_id: &str, external_message_id: &str) -> Result<Vec<InteractionRow>> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let pattern = format!("%\"{outbox_id}\"%");
+        let sql = format!(
+            "SELECT {} FROM interactions WHERE external_refs_json LIKE ?1",
+            Self::INTERACTION_COLS
+        );
+        let mut st = tx.prepare(&sql)?;
+        let rows: Vec<InteractionRow> = st
+            .query_map([pattern], Self::parse_interaction)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(st);
+        let mut updated = Vec::new();
+        for mut row in rows {
+            let mut changed = false;
+            for r in &mut row.external_refs {
+                if r.outbox_id == outbox_id {
+                    r.external_message_id = Some(external_message_id.to_string());
+                    changed = true;
+                }
+            }
+            if changed {
+                tx.execute(
+                    "UPDATE interactions SET external_refs_json = ?2 WHERE id = ?1",
+                    params![row.id, serde_json::to_string(&row.external_refs)?],
+                )?;
+                updated.push(row);
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    // ---------- Transactional Outbox (Lease & Ack) ----------
+
+    const OUTBOX_COLS: &'static str = "id, idempotency_key, connector_id, bot_id, binding_id, action, target_json, payload_json, state, lease_token, lease_expires_at, attempts, error, external_message_id, next_at, created_at, updated_at";
+
+    fn parse_outbox(r: &rusqlite::Row) -> rusqlite::Result<OutboxRow> {
+        let t_raw: String = r.get(6)?;
+        let p_raw: String = r.get(7)?;
+        Ok(OutboxRow {
+            id: r.get(0)?,
+            idempotency_key: r.get(1)?,
+            connector_id: r.get(2)?,
+            bot_id: r.get(3)?,
+            binding_id: r.get(4)?,
+            action: r.get(5)?,
+            target: serde_json::from_str(&t_raw).unwrap_or_default(),
+            payload: serde_json::from_str(&p_raw).unwrap_or_default(),
+            state: r.get(8)?,
+            lease_token: r.get(9)?,
+            lease_expires_at: r.get(10)?,
+            attempts: r.get(11)?,
+            error: r.get(12)?,
+            external_message_id: r.get(13)?,
+            next_at: r.get(14)?,
+            created_at: r.get(15)?,
+            updated_at: r.get(16)?,
+        })
+    }
+
+    fn insert_outbox_tx(tx: &rusqlite::Transaction, o: &OutboxRow) -> Result<bool> {
+        let n = tx.execute(
+            "INSERT OR IGNORE INTO ycp_outbox \
+             (id, idempotency_key, connector_id, bot_id, binding_id, action, target_json, payload_json, \
+              state, lease_token, lease_expires_at, attempts, error, external_message_id, next_at, created_at, updated_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            params![
+                o.id,
+                o.idempotency_key,
+                o.connector_id,
+                o.bot_id,
+                o.binding_id,
+                o.action,
+                serde_json::to_string(&o.target)?,
+                serde_json::to_string(&o.payload)?,
+                o.state,
+                o.lease_token,
+                o.lease_expires_at,
+                o.attempts,
+                o.error,
+                o.external_message_id,
+                o.next_at,
+                o.created_at,
+                o.updated_at,
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn outbox_add(&self, o: &OutboxRow) -> Result<bool> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction()?;
+        let inserted = Self::insert_outbox_tx(&tx, o)?;
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn outbox_by_key(&self, key: &str) -> Result<OutboxRow> {
+        let c = self.db.lock().unwrap();
+        let sql = format!("SELECT {} FROM ycp_outbox WHERE idempotency_key = ?1", Self::OUTBOX_COLS);
+        c.query_row(&sql, [key], Self::parse_outbox).optional()?.ok_or_else(|| {
+            AppError::coded(error_codes::NOT_FOUND, "connector.outboxNotFound", "Outbox item not found").into()
+        })
+    }
+
+    pub fn outbox_get(&self, id: &str) -> Result<OutboxRow> {
+        let c = self.db.lock().unwrap();
+        let sql = format!("SELECT {} FROM ycp_outbox WHERE id = ?1", Self::OUTBOX_COLS);
+        c.query_row(&sql, [id], Self::parse_outbox).optional()?.ok_or_else(|| {
+            AppError::coded(error_codes::NOT_FOUND, "connector.outboxNotFound", "Outbox item not found").into()
+        })
+    }
+
+    pub fn outbox_save(&self, o: &OutboxRow) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        c.execute(
+            "UPDATE ycp_outbox SET state=?2, lease_token=?3, lease_expires_at=?4, attempts=?5, error=?6, external_message_id=?7, next_at=?8, updated_at=?9 WHERE id=?1",
+            params![o.id, o.state, o.lease_token, o.lease_expires_at, o.attempts, o.error, o.external_message_id, o.next_at, o.updated_at],
+        )?;
+        Ok(())
+    }
+
+    fn reclaim_expired_outbox_tx(
+        tx: &rusqlite::Transaction,
+        connector_id: Option<&str>,
+        max_attempts: u32,
+        now: i64,
+    ) -> Result<usize> {
+        let expired: Vec<(String, u32)> = if let Some(cid) = connector_id {
+            let mut st = tx.prepare(
+                "SELECT id, attempts FROM ycp_outbox \
+                 WHERE connector_id = ?1 AND state = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?2",
+            )?;
+            let rows = st
+                .query_map(params![cid, now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        } else {
+            let mut st = tx.prepare(
+                "SELECT id, attempts FROM ycp_outbox \
+                 WHERE state = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?1",
+            )?;
+            let rows = st
+                .query_map([now], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (id, attempts) in &expired {
+            if *attempts >= max_attempts {
+                tx.execute(
+                    "UPDATE ycp_outbox SET state = 'failed', lease_token = NULL, lease_expires_at = NULL, \
+                     error = COALESCE(error, 'Delivery lease expired after maximum attempts'), updated_at = ?2 \
+                     WHERE id = ?1",
+                    params![id, now],
+                )?;
+            } else {
+                let backoff_ms = (15_000i64 << attempts.saturating_sub(1).min(8)).min(3_600_000);
+                let next_at = now + backoff_ms;
+                tx.execute(
+                    "UPDATE ycp_outbox SET state = 'pending', lease_token = NULL, lease_expires_at = NULL, \
+                     next_at = ?2, error = COALESCE(error, 'Delivery lease expired'), updated_at = ?3 \
+                     WHERE id = ?1",
+                    params![id, next_at, now],
+                )?;
+            }
+        }
+        Ok(expired.len())
+    }
+
+    pub fn outbox_release_leases(&self, rows: &[OutboxRow], now: i64) -> Result<()> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for row in rows {
+            let Some(token) = row.lease_token.as_deref().filter(|t| !t.is_empty()) else {
+                continue;
+            };
+            tx.execute(
+                "UPDATE ycp_outbox SET state = 'pending', lease_token = NULL, lease_expires_at = NULL, attempts = MAX(0, attempts - 1), updated_at = ?3 \
+                 WHERE id = ?1 AND state = 'leased' AND lease_token = ?2",
+                params![row.id, token, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Reclaim expired leases and atomically lease up to `limit` due outbox rows for `connector_id`.
+    pub fn outbox_lease(
+        &self,
+        connector_id: &str,
+        bot_id: Option<&str>,
+        limit: usize,
+        lease_ms: i64,
+        max_attempts: u32,
+        now: i64,
+    ) -> Result<Vec<OutboxRow>> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Reclaim expired leases first (enforcing max_attempts & exponential backoff)
+        Self::reclaim_expired_outbox_tx(&tx, Some(connector_id), max_attempts, now)?;
+        let mut rows: Vec<OutboxRow> = if let Some(bid) = bot_id {
+            let sql = format!(
+                "SELECT {} FROM ycp_outbox WHERE connector_id = ?1 AND bot_id = ?2 AND state = 'pending' AND next_at <= ?3 ORDER BY created_at ASC LIMIT ?4",
+                Self::OUTBOX_COLS
+            );
+            let mut st = tx.prepare(&sql)?;
+            let rows = st
+                .query_map(params![connector_id, bid, now, limit as i64], Self::parse_outbox)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        } else {
+            let sql = format!(
+                "SELECT {} FROM ycp_outbox WHERE connector_id = ?1 AND state = 'pending' AND next_at <= ?2 ORDER BY created_at ASC LIMIT ?3",
+                Self::OUTBOX_COLS
+            );
+            let mut st = tx.prepare(&sql)?;
+            let rows = st
+                .query_map(params![connector_id, now, limit as i64], Self::parse_outbox)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            rows
+        };
+        for row in &mut rows {
+            let token = format!("ls_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+            row.state = "leased".into();
+            row.lease_token = Some(token);
+            row.lease_expires_at = Some(now + lease_ms);
+            row.attempts += 1;
+            row.updated_at = now;
+            tx.execute(
+                "UPDATE ycp_outbox SET state='leased', lease_token=?2, lease_expires_at=?3, attempts=?4, updated_at=?5 WHERE id=?1",
+                params![row.id, row.lease_token, row.lease_expires_at, row.attempts, now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    pub fn outbox_ack(&self, connector_id: &str, outbox_id: &str, lease_token: &str, external_message_id: Option<&str>, now: i64) -> Result<bool> {
+        let c = self.db.lock().unwrap();
+        let n = c.execute(
+            "UPDATE ycp_outbox SET state='sent', lease_token=NULL, lease_expires_at=NULL, error=NULL, external_message_id=COALESCE(?4, external_message_id), updated_at=?5 \
+             WHERE id=?1 AND connector_id=?2 AND state='leased' AND lease_token=?3",
+            params![outbox_id, connector_id, lease_token, external_message_id, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    pub fn outbox_nack(
+        &self,
+        connector_id: &str,
+        outbox_id: &str,
+        lease_token: &str,
+        disposition: &str,
+        retry_after_sec: Option<u64>,
+        error: &str,
+        max_attempts: u32,
+        now: i64,
+    ) -> Result<Option<OutboxRow>> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = format!("SELECT {} FROM ycp_outbox WHERE id=?1 AND connector_id=?2 AND state='leased' AND lease_token=?3", Self::OUTBOX_COLS);
+        let Some(mut row) = tx.query_row(&sql, params![outbox_id, connector_id, lease_token], Self::parse_outbox).optional()? else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        row.lease_token = None;
+        row.lease_expires_at = None;
+        row.error = Some(error.chars().take(500).collect());
+        row.updated_at = now;
+        match disposition {
+            "gone" => row.state = "gone".into(),
+            "permanent" => row.state = "failed".into(),
+            _ => {
+                if row.attempts >= max_attempts {
+                    row.state = "failed".into();
+                } else {
+                    row.state = "pending".into();
+                    let backoff_ms = retry_after_sec
+                        .map(|s| (s as i64).clamp(1, 3600) * 1000)
+                        .unwrap_or_else(|| (15_000i64 << row.attempts.saturating_sub(1).min(8)).min(3_600_000));
+                    row.next_at = now + backoff_ms;
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE ycp_outbox SET state=?2, lease_token=NULL, lease_expires_at=NULL, error=?3, next_at=?4, updated_at=?5 WHERE id=?1",
+            params![row.id, row.state, row.error, row.next_at, now],
+        )?;
+        tx.commit()?;
+        Ok(Some(row))
+    }
+
+    pub fn outbox_extend(&self, connector_id: &str, outbox_id: &str, lease_token: &str, lease_ms: i64, now: i64) -> Result<Option<i64>> {
+        let expires = now + lease_ms;
+        let c = self.db.lock().unwrap();
+        let n = c.execute(
+            "UPDATE ycp_outbox SET lease_expires_at=?4, updated_at=?5 WHERE id=?1 AND connector_id=?2 AND state='leased' AND lease_token=?3",
+            params![outbox_id, connector_id, lease_token, expires, now],
+        )?;
+        Ok((n > 0).then_some(expires))
+    }
+
+    pub fn outbox_reclaim_expired(&self, max_attempts: u32, now: i64) -> Result<usize> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = Self::reclaim_expired_outbox_tx(&tx, None, max_attempts, now)?;
+        tx.commit()?;
+        Ok(n)
+    }
+
+    pub fn outbox_pending_count(&self, connector_id: &str) -> Result<usize> {
+        let c = self.db.lock().unwrap();
+        let n: usize = c.query_row(
+            "SELECT COUNT(*) FROM ycp_outbox WHERE connector_id=?1 AND state='pending'",
+            [connector_id],
+            |r| r.get(0),
+        )?;
+        Ok(n)
+    }
+
+    pub fn outbox_due_connectors(&self, now: i64) -> Result<Vec<String>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT DISTINCT connector_id FROM ycp_outbox WHERE state='pending' AND next_at <= ?1")?;
+        let rows = st.query_map([now], |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn outbox_list(&self, connector_id: Option<&str>, bot_id: Option<&str>, limit: usize) -> Result<Vec<OutboxRow>> {
+        let c = self.db.lock().unwrap();
+        let mut sql = format!("SELECT {} FROM ycp_outbox WHERE 1=1", Self::OUTBOX_COLS);
+        let mut idx = 1;
+        if connector_id.is_some() {
+            sql.push_str(&format!(" AND connector_id = ?{idx}"));
+            idx += 1;
+        }
+        if bot_id.is_some() {
+            sql.push_str(&format!(" AND bot_id = ?{idx}"));
+            idx += 1;
+        }
+        sql.push_str(&format!(" ORDER BY created_at DESC LIMIT ?{idx}"));
+        let mut st = c.prepare(&sql)?;
+        let rows = match (connector_id, bot_id) {
+            (Some(cid), Some(bid)) => st.query_map(params![cid, bid, limit as i64], Self::parse_outbox)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            (Some(cid), None) => st.query_map(params![cid, limit as i64], Self::parse_outbox)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            (None, Some(bid)) => st.query_map(params![bid, limit as i64], Self::parse_outbox)?.collect::<std::result::Result<Vec<_>, _>>()?,
+            (None, None) => st.query_map([limit as i64], Self::parse_outbox)?.collect::<std::result::Result<Vec<_>, _>>()?,
+        };
+        Ok(rows)
+    }
+
+    pub fn outbox_retry(&self, id: &str, now: i64) -> Result<OutboxRow> {
+        let c = self.db.lock().unwrap();
+        let n = c.execute(
+            "UPDATE ycp_outbox SET state='pending', attempts=0, error=NULL, lease_token=NULL, lease_expires_at=NULL, next_at=?2, updated_at=?2 WHERE id=?1 AND state IN ('failed', 'pending')",
+            params![id, now],
+        )?;
+        if n == 0 {
+            bail!("Outbox item cannot be retried (not found or already sent).");
+        }
+        drop(c);
+        self.outbox_get(id)
+    }
+
+    // ---------- Routines ----------
+
+    fn parse_run(r: &rusqlite::Row) -> rusqlite::Result<RoutineRun> {
+        Ok(RoutineRun {
+            id: r.get(0)?,
+            bot_id: r.get(1)?,
+            routine_id: r.get(2)?,
+            name: r.get(3)?,
+            state: r.get(4)?,
+            manual: r.get::<_, i64>(5)? != 0,
+            summary: r.get(6)?,
+            started_at: r.get(7)?,
+            ended_at: r.get(8)?,
+        })
+    }
+
+    pub fn save_run(&self, r: &RoutineRun) -> Result<()> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO routine_runs (id, bot_id, routine_id, name, state, manual, summary, started_at, ended_at) \
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![r.id, r.bot_id, r.routine_id, r.name, r.state, r.manual as i64, r.summary, r.started_at, r.ended_at],
+        )?;
+        tx.execute(
+            "DELETE FROM routine_runs WHERE bot_id=?1 AND routine_id=?2 AND state NOT IN ('queued', 'running') AND id NOT IN \
+             (SELECT id FROM routine_runs WHERE bot_id=?1 AND routine_id=?2 ORDER BY started_at DESC LIMIT ?3)",
             params![r.bot_id, r.routine_id, RUNS_KEPT as i64],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
     pub fn run(&self, id: &str) -> Result<RoutineRun> {
-        let db = self.db.lock().unwrap();
-        let data: String = db
-            .query_row("SELECT data FROM routine_runs WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.routineRunNotFound",
-                    "Routine run not found",
-                )
-            })?;
-        Ok(serde_json::from_str(&data)?)
+        let c = self.db.lock().unwrap();
+        c.query_row(
+            "SELECT id, bot_id, routine_id, name, state, manual, summary, started_at, ended_at FROM routine_runs WHERE id=?1",
+            [id],
+            Self::parse_run,
+        )
+        .optional()?
+        .ok_or_else(|| AppError::coded(error_codes::NOT_FOUND, "bots.routineNotFound", "Routine run not found").into())
     }
 
-    /// Runs of a Bot, newest first; one routine's when `routine_id` is given
     pub fn runs(&self, bot_id: &str, routine_id: Option<&str>, limit: usize) -> Result<Vec<RoutineRun>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT data FROM routine_runs WHERE bot_id = ?1 AND (?2 IS NULL OR routine_id = ?2) ORDER BY started_at DESC LIMIT ?3",
-        )?;
-        let rows = st.query_map(params![bot_id, routine_id, limit as i64], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok().and_then(|d| serde_json::from_str(&d).ok())).collect())
+        let c = self.db.lock().unwrap();
+        if let Some(rid) = routine_id {
+            let mut st = c.prepare(
+                "SELECT id, bot_id, routine_id, name, state, manual, summary, started_at, ended_at FROM routine_runs WHERE bot_id=?1 AND routine_id=?2 ORDER BY started_at DESC LIMIT ?3",
+            )?;
+            let rows = st.query_map(params![bot_id, rid, limit as i64], Self::parse_run)?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        } else {
+            let mut st = c.prepare(
+                "SELECT id, bot_id, routine_id, name, state, manual, summary, started_at, ended_at FROM routine_runs WHERE bot_id=?1 ORDER BY started_at DESC LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![bot_id, limit as i64], Self::parse_run)?.collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        }
     }
 
-    /// Runs that haven't ended (queued or running)
+    pub fn has_active_routine_run(&self, bot_id: &str, routine_id: &str) -> Result<bool> {
+        let c = self.db.lock().unwrap();
+        let exists: i64 = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM routine_runs WHERE bot_id=?1 AND routine_id=?2 AND state IN ('queued','running'))",
+            params![bot_id, routine_id],
+            |r| r.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     pub fn open_runs(&self) -> Result<Vec<RoutineRun>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT data FROM routine_runs WHERE state IN ('queued', 'running')")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok().and_then(|d| serde_json::from_str(&d).ok())).collect())
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare(
+            "SELECT id, bot_id, routine_id, name, state, manual, summary, started_at, ended_at FROM routine_runs WHERE state IN ('queued','running')",
+        )?;
+        let rows = st.query_map([], Self::parse_run)?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
-    // ---------- approvals ----------
+    // ---------- KV ----------
 
-    pub fn save_approval(&self, a: &ApprovalRow) -> Result<()> {
-        self.db.lock().unwrap().execute(
-            "INSERT OR REPLACE INTO approvals (id, bot_id, state, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![a.id, a.bot_id, a.state.as_str(), a.created_at, serde_json::to_string(a)?],
-        )?;
+    pub fn kv_get(&self, ns: &str, k: &str) -> Result<Option<String>> {
+        let c = self.db.lock().unwrap();
+        Ok(c.query_row("SELECT v FROM kv WHERE ns=?1 AND k=?2", params![ns, k], |r| r.get(0)).optional()?)
+    }
+
+    pub fn kv_set(&self, ns: &str, k: &str, v: Option<&str>) -> Result<()> {
+        let c = self.db.lock().unwrap();
+        match v {
+            Some(val) => {
+                c.execute("INSERT OR REPLACE INTO kv (ns, k, v) VALUES (?1, ?2, ?3)", params![ns, k, val])?;
+            }
+            None => {
+                c.execute("DELETE FROM kv WHERE ns=?1 AND k=?2", params![ns, k])?;
+            }
+        }
         Ok(())
     }
 
-    pub fn approval(&self, id: &str) -> Result<ApprovalRow> {
-        let db = self.db.lock().unwrap();
-        let data: String = db
-            .query_row("SELECT data FROM approvals WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.approvalNotFound",
-                    "Pending approval not found",
-                )
-            })?;
-        Ok(serde_json::from_str(&data)?)
+    // ---------- Look Around Suggestions ----------
+
+    fn parse_suggestion(r: &rusqlite::Row<'_>) -> rusqlite::Result<SuggestionRow> {
+        Ok(SuggestionRow {
+            id: r.get(0)?,
+            bot_id: r.get(1)?,
+            dedupe_key: r.get(2)?,
+            source: r.get(3)?,
+            title: r.get(4)?,
+            why: r.get(5)?,
+            draft_prompt: r.get(6)?,
+            link: r.get(7)?,
+            status: r.get(8)?,
+            created_at: r.get(9)?,
+            updated_at: r.get(10)?,
+            expires_at: r.get(11)?,
+        })
     }
 
-    /// Newest first; filtered by Bot and state when given
-    pub fn approvals(&self, bot_id: Option<&str>, state: Option<ApprovalState>, limit: usize) -> Result<Vec<ApprovalRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT data FROM approvals WHERE (?1 IS NULL OR bot_id = ?1) AND (?2 IS NULL OR state = ?2)
-             ORDER BY created_at DESC LIMIT ?3",
+    /// Upsert a Look Around suggestion with expiry pruning, 30-day dismissal suppression,
+    /// 24-hour started suppression, and max-5 open cap per Bot.
+    pub fn upsert_suggestion(&self, row: &SuggestionRow, now: i64) -> Result<Option<SuggestionRow>> {
+        let mut conn = self.db.lock().unwrap();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Prune expired open suggestions first so stale rows do not consume the max-5 cap.
+        tx.execute(
+            "DELETE FROM bot_suggestions WHERE bot_id=?1 AND status='open' AND expires_at <= ?2",
+            params![row.bot_id, now],
         )?;
-        let rows = st.query_map(params![bot_id, state.map(ApprovalState::as_str), limit as i64], |r| r.get::<_, String>(0))?;
-        Ok(rows.filter_map(|r| r.ok().and_then(|d| serde_json::from_str(&d).ok())).collect())
-    }
-
-    // ---------- memories ----------
-
-    /// All memories of a Bot (optionally filtered to one exact scope: "" for global or "<host>:<cwd>"), newest first
-    pub fn memories(&self, bot_id: &str, scope: Option<&str>) -> Result<Vec<MemoryRow>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT id, bot_id, scope, content, source, updated_at FROM bot_memories
-             WHERE bot_id = ?1 AND (?2 IS NULL OR scope = ?2)
-             ORDER BY updated_at DESC, id ASC",
+        let dismiss_cutoff = now - 30 * 86_400_000;
+        let dismissed: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_suggestions WHERE bot_id=?1 AND dedupe_key=?2 AND status='dismissed' AND updated_at >= ?3)",
+            params![row.bot_id, row.dedupe_key, dismiss_cutoff],
+            |r| r.get(0),
         )?;
-        let rows = st.query_map(params![bot_id, scope], |r| {
-            Ok(MemoryRow {
-                id: r.get(0)?,
-                bot_id: r.get(1)?,
-                scope: r.get(2)?,
-                content: r.get(3)?,
-                source: r.get(4)?,
-                updated_at: r.get(5)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn memory(&self, id: &str) -> Result<MemoryRow> {
-        self.db
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT id, bot_id, scope, content, source, updated_at FROM bot_memories WHERE id = ?1",
-                params![id],
-                |r| {
-                    Ok(MemoryRow {
-                        id: r.get(0)?,
-                        bot_id: r.get(1)?,
-                        scope: r.get(2)?,
-                        content: r.get(3)?,
-                        source: r.get(4)?,
-                        updated_at: r.get(5)?,
-                    })
-                },
-            )
-            .optional()?
-            .ok_or_else(|| {
-                anyhow::Error::from(
-                    AppError::coded(
-                        error_codes::NOT_FOUND,
-                        "bots.memoryNotFound",
-                        format!("Memory not found: {id}"),
-                    )
-                    .param("id", id),
-                )
-            })
-    }
-
-    /// Global memories (`scope == ""`) plus memories matching this task's exact canonical workspace (`"<host>:<cwd>"`),
-    /// global first then workspace, newest first within each group
-    pub fn memories_for_task(&self, bot_id: &str, host: &str, workspace_cwd: &str) -> Result<Vec<MemoryRow>> {
-        let ws_key = BotConfig::workspace_key(host, workspace_cwd);
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare(
-            "SELECT id, bot_id, scope, content, source, updated_at FROM bot_memories
-             WHERE bot_id = ?1 AND (scope = '' OR (?2 != '' AND scope = ?2))
-             ORDER BY CASE WHEN scope = '' THEN 0 ELSE 1 END, updated_at DESC, id ASC",
-        )?;
-        let rows = st.query_map(params![bot_id, ws_key], |r| {
-            Ok(MemoryRow {
-                id: r.get(0)?,
-                bot_id: r.get(1)?,
-                scope: r.get(2)?,
-                content: r.get(3)?,
-                source: r.get(4)?,
-                updated_at: r.get(5)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    /// Insert or update a Bot memory with exact-content deduplication and strict capacity guards (no silent eviction)
-    pub fn save_memory(&self, bot_id: &str, id: Option<&str>, scope: &str, content: &str, source: &str, now: i64) -> Result<MemoryRow> {
-        let content = content.trim();
-        if content.is_empty() {
-            return Err(AppError::coded(
-                error_codes::INVALID_PARAMS,
-                "bots.memoryEmpty",
-                "Memory content cannot be empty",
-            )
-            .into());
+        if dismissed != 0 {
+            tx.commit()?;
+            return Ok(None);
         }
-        let content: String = if content.chars().count() > MEMORY_MAX_CHARS {
-            let mut s: String = content.chars().take(MEMORY_MAX_CHARS).collect();
-            s.push('…');
-            s
-        } else {
-            content.to_string()
-        };
-        let scope = scope.trim().to_string();
-        let db = self.db.lock().unwrap();
-
-        if let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) {
-            let existing: Option<(String, String)> = db
-                .query_row("SELECT bot_id, scope FROM bot_memories WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?)))
-                .optional()?;
-            let Some((owner_bot, old_scope)) = existing else {
-                return Err(AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.memoryNotFound",
-                    format!("Memory not found: {id}"),
-                )
-                .param("id", id)
-                .into());
-            };
-            if owner_bot != bot_id {
-                return Err(AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.memoryNotFound",
-                    format!("Memory not found: {id}"),
-                )
-                .param("id", id)
-                .into());
-            }
-            if old_scope != scope {
-                let scope_count: i64 = db.query_row(
-                    "SELECT COUNT(*) FROM bot_memories WHERE bot_id = ?1 AND scope = ?2",
-                    params![bot_id, scope],
-                    |r| r.get(0),
-                )?;
-                if scope_count as usize >= MEMORY_MAX_SCOPE {
-                    return Err(AppError::coded(
-                        error_codes::CONFLICT,
-                        "bots.memoryScopeLimitReached",
-                        format!("Memory limit for this scope reached ({MEMORY_MAX_SCOPE}); call memory_list and memory_delete to merge or clean up old memories first"),
-                    )
-                    .param("limit", MEMORY_MAX_SCOPE)
-                    .into());
-                }
-            }
-            db.execute(
-                "UPDATE bot_memories SET scope = ?2, content = ?3, source = ?4, updated_at = ?5 WHERE id = ?1",
-                params![id, scope, content, source, now],
-            )?;
-            return Ok(MemoryRow { id: id.to_string(), bot_id: bot_id.to_string(), scope, content, source: source.to_string(), updated_at: now });
+        let started_cutoff = now - 86_400_000;
+        let started: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM bot_suggestions WHERE bot_id=?1 AND dedupe_key=?2 AND status='started' AND updated_at >= ?3)",
+            params![row.bot_id, row.dedupe_key, started_cutoff],
+            |r| r.get(0),
+        )?;
+        if started != 0 {
+            tx.commit()?;
+            return Ok(None);
         }
 
-        // Exact deduplication within the same scope: keep the existing id and bump updated_at
-        let dup: Option<(String, String)> = db
+        let existing_open: Option<(String, i64)> = tx
             .query_row(
-                "SELECT id, source FROM bot_memories WHERE bot_id = ?1 AND scope = ?2 AND content = ?3 LIMIT 1",
-                params![bot_id, scope, content],
+                "SELECT id, created_at FROM bot_suggestions WHERE bot_id=?1 AND dedupe_key=?2 AND status='open' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![row.bot_id, row.dedupe_key],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        if let Some((dup_id, old_source)) = dup {
-            // Preserve higher-trust source label (owner > review > task > bot)
-            let rank = |s: &str| match s {
-                "owner" => 3,
-                "review" => 2,
-                "task" => 1,
-                _ => 0,
-            };
-            let kept_source = if rank(source) >= rank(&old_source) { source.to_string() } else { old_source };
-            db.execute(
-                "UPDATE bot_memories SET source = ?2, updated_at = ?3 WHERE id = ?1",
-                params![dup_id, kept_source, now],
-            )?;
-            return Ok(MemoryRow { id: dup_id, bot_id: bot_id.to_string(), scope, content, source: kept_source, updated_at: now });
-        }
 
-        let total: i64 = db.query_row("SELECT COUNT(*) FROM bot_memories WHERE bot_id = ?1", params![bot_id], |r| r.get(0))?;
-        if total as usize >= MEMORY_MAX_TOTAL {
-            return Err(AppError::coded(
-                error_codes::CONFLICT,
-                "bots.memoryTotalLimitReached",
-                format!("Memory store limit reached ({MEMORY_MAX_TOTAL}); call memory_list and memory_delete to merge or clean up outdated memories first"),
-            )
-            .param("limit", MEMORY_MAX_TOTAL)
-            .into());
-        }
-        let scope_count: i64 = db.query_row(
-            "SELECT COUNT(*) FROM bot_memories WHERE bot_id = ?1 AND scope = ?2",
-            params![bot_id, scope],
-            |r| r.get(0),
-        )?;
-        if scope_count as usize >= MEMORY_MAX_SCOPE {
-            return Err(AppError::coded(
-                error_codes::CONFLICT,
-                "bots.memoryScopeLimitReached",
-                format!("Memory limit for this scope reached ({MEMORY_MAX_SCOPE}); call memory_list and memory_delete to merge or clean up old memories first"),
-            )
-            .param("limit", MEMORY_MAX_SCOPE)
-            .into());
-        }
-
-        let new_id = format!("mem_{}", &uuid::Uuid::new_v4().simple().to_string()[..10]);
-        db.execute(
-            "INSERT INTO bot_memories (id, bot_id, scope, content, source, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![new_id, bot_id, scope, content, source, now],
-        )?;
-        Ok(MemoryRow { id: new_id, bot_id: bot_id.to_string(), scope, content, source: source.to_string(), updated_at: now })
-    }
-
-    pub fn delete_memory(&self, bot_id: &str, id: &str) -> Result<bool> {
-        let n = self
-            .db
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM bot_memories WHERE id = ?1 AND bot_id = ?2", params![id, bot_id])?;
-        Ok(n > 0)
-    }
-
-    // ---------- approvals atomic claim ----------
-
-    /// Atomically claim a pending approval row (`next_state` is `Approved`, `Rejected`, or `Expired`).
-    /// Returns `Ok(None)` when already handled; otherwise returns `(updated_row, edited_reply, original_text)`.
-    pub fn claim_approval(
-        &self,
-        id: &str,
-        next_state: ApprovalState,
-        decided_at: i64,
-        edited_reply_text: Option<&str>,
-    ) -> Result<Option<(ApprovalRow, bool, String)>> {
-        if next_state == ApprovalState::Pending {
-            bail!("Invalid approval transition back to pending");
-        }
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        let data: String = tx
-            .query_row("SELECT data FROM approvals WHERE id = ?1", params![id], |r| r.get(0))
-            .optional()?
-            .ok_or_else(|| {
-                AppError::coded(
-                    error_codes::NOT_FOUND,
-                    "bots.approvalNotFound",
-                    "Pending approval not found",
-                )
-            })?;
-        let mut ap: ApprovalRow = serde_json::from_str(&data)?;
-        if ap.state != ApprovalState::Pending {
-            return Ok(None);
-        }
-        let original = ap.text.clone();
-        let mut edited = false;
-        if next_state == ApprovalState::Approved && ap.kind == "reply" {
-            if let Some(t) = edited_reply_text.map(str::trim).filter(|t| !t.is_empty() && *t != ap.text.trim()) {
-                ap.original_text = Some(original.clone());
-                ap.text = t.to_string();
-                edited = true;
-            }
-        }
-        ap.state = next_state;
-        ap.decided_at = Some(decided_at);
-        let n = tx.execute(
-            "UPDATE approvals SET state = ?2, data = ?3 WHERE id = ?1 AND state = 'pending'",
-            params![id, ap.state.as_str(), serde_json::to_string(&ap)?],
-        )?;
-        tx.commit()?;
-        Ok((n == 1).then_some((ap, edited, original)))
-    }
-
-    pub fn expire_approval(&self, id: &str, now: i64) -> Result<Option<ApprovalRow>> {
-        Ok(self.claim_approval(id, ApprovalState::Expired, now, None)?.map(|(ap, _, _)| ap))
-    }
-
-    // ---------- persisted bot inbox ----------
-
-    pub fn add_inbox(&self, bot_id: &str, now: i64, data: &str) -> Result<i64> {
-        let db = self.db.lock().unwrap();
-        db.execute(
-            "INSERT INTO bot_inbox (bot_id, created_at, data) VALUES (?1, ?2, ?3)",
-            params![bot_id, now, data],
-        )?;
-        Ok(db.last_insert_rowid())
-    }
-
-    /// Insert a trigger event and optionally enqueue its Bot inbox item in one transaction.
-    pub fn add_event_with_inbox(&self, e: &EventRow, inbox_data: Option<&str>, now: i64) -> Result<(bool, Option<i64>)> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        let n = tx.execute(
-            "INSERT OR IGNORE INTO trigger_events (id, instance_id, bot_id, key, at, disposition, task_id, data)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![e.id, e.instance_id, e.bot_id, e.key, e.at, e.disposition.as_str(), e.task_id, serde_json::to_string(e)?],
-        )?;
-        if n == 0 {
-            tx.commit()?;
-            return Ok((false, None));
-        }
-        let inbox_id = if let Some(data) = inbox_data {
+        let saved = if let Some((id, created_at)) = existing_open {
             tx.execute(
-                "INSERT INTO bot_inbox (bot_id, created_at, data) VALUES (?1, ?2, ?3)",
-                params![e.bot_id, now, data],
+                "UPDATE bot_suggestions SET source=?2, title=?3, why=?4, draft_prompt=?5, link=?6, updated_at=?7, expires_at=?8 WHERE id=?1",
+                params![id, row.source, row.title, row.why, row.draft_prompt, row.link, now, row.expires_at],
             )?;
-            Some(tx.last_insert_rowid())
+            SuggestionRow {
+                id,
+                created_at,
+                updated_at: now,
+                ..row.clone()
+            }
         } else {
-            None
+            tx.execute(
+                "INSERT INTO bot_suggestions (id, bot_id, dedupe_key, source, title, why, draft_prompt, link, status, created_at, updated_at, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', ?9, ?10, ?11)",
+                params![
+                    row.id,
+                    row.bot_id,
+                    row.dedupe_key,
+                    row.source,
+                    row.title,
+                    row.why,
+                    row.draft_prompt,
+                    row.link,
+                    row.created_at,
+                    now,
+                    row.expires_at
+                ],
+            )?;
+            tx.execute(
+                "DELETE FROM bot_suggestions WHERE id IN (
+                    SELECT id FROM bot_suggestions WHERE bot_id=?1 AND status='open'
+                    ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET 5
+                )",
+                params![row.bot_id],
+            )?;
+            SuggestionRow {
+                status: "open".into(),
+                updated_at: now,
+                ..row.clone()
+            }
         };
         tx.commit()?;
-        Ok((true, inbox_id))
+        Ok(Some(saved))
     }
 
-    pub fn update_event_with_inbox(&self, e: &EventRow, inbox_data: &str, now: i64) -> Result<i64> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        put_event(&tx, e)?;
-        tx.execute(
-            "INSERT INTO bot_inbox (bot_id, created_at, data) VALUES (?1, ?2, ?3)",
-            params![e.bot_id, now, inbox_data],
+    pub fn open_suggestions(&self, bot_id: Option<&str>, now: i64) -> Result<Vec<SuggestionRow>> {
+        let c = self.db.lock().unwrap();
+        let rows = if let Some(bid) = bot_id {
+            let mut st = c.prepare(
+                "SELECT id, bot_id, dedupe_key, source, title, why, draft_prompt, link, status, created_at, updated_at, expires_at
+                 FROM bot_suggestions WHERE bot_id=?1 AND status='open' AND expires_at > ?2 ORDER BY updated_at DESC, rowid DESC LIMIT 20",
+            )?;
+            let out = st
+                .query_map(params![bid, now], Self::parse_suggestion)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        } else {
+            let mut st = c.prepare(
+                "SELECT id, bot_id, dedupe_key, source, title, why, draft_prompt, link, status, created_at, updated_at, expires_at
+                 FROM bot_suggestions WHERE status='open' AND expires_at > ?1 ORDER BY updated_at DESC, rowid DESC LIMIT 50",
+            )?;
+            let out = st
+                .query_map(params![now], Self::parse_suggestion)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            out
+        };
+        Ok(rows)
+    }
+
+    pub fn count_open_suggestions(&self, bot_id: &str, now: i64) -> Result<u32> {
+        let c = self.db.lock().unwrap();
+        let n: i64 = c.query_row(
+            "SELECT COUNT(*) FROM bot_suggestions WHERE bot_id=?1 AND status='open' AND expires_at > ?2",
+            params![bot_id, now],
+            |r| r.get(0),
         )?;
-        let id = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(id)
+        Ok(n as u32)
     }
 
-    pub fn load_inbox(&self) -> Result<Vec<(i64, String, String)>> {
-        let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT id, bot_id, data FROM bot_inbox ORDER BY id ASC")?;
-        let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn delete_inbox(&self, ids: &[i64]) -> Result<()> {
-        if ids.is_empty() {
-            return Ok(());
+    pub fn set_suggestion_status(&self, id: &str, status: &str, now: i64) -> Result<Option<SuggestionRow>> {
+        let c = self.db.lock().unwrap();
+        let n = c.execute(
+            "UPDATE bot_suggestions SET status=?2, updated_at=?3 WHERE id=?1",
+            params![id, status, now],
+        )?;
+        if n == 0 {
+            return Ok(None);
         }
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
-        for &id in ids {
-            if id > 0 {
-                tx.execute("DELETE FROM bot_inbox WHERE id = ?1", params![id])?;
-            }
-        }
-        tx.commit()?;
-        Ok(())
+        Ok(c.query_row(
+            "SELECT id, bot_id, dedupe_key, source, title, why, draft_prompt, link, status, created_at, updated_at, expires_at
+             FROM bot_suggestions WHERE id=?1",
+            params![id],
+            Self::parse_suggestion,
+        )
+        .optional()?)
     }
-}
 
-fn put_task(db: &Connection, t: &TaskRow) -> Result<()> {
-    db.execute(
-        "INSERT INTO tasks (id, bot_id, state, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(id) DO UPDATE SET state = excluded.state, data = excluded.data",
-        params![t.id, t.bot_id, t.state.as_str(), t.created_at, serde_json::to_string(t)?],
-    )?;
-    Ok(())
-}
+    pub fn prune_expired_suggestions(&self, now: i64) -> Result<usize> {
+        let c = self.db.lock().unwrap();
+        let dismiss_cutoff = now - 30 * 86_400_000;
+        let a = c.execute(
+            "DELETE FROM bot_suggestions WHERE status='open' AND expires_at <= ?1",
+            params![now],
+        )?;
+        let b = c.execute(
+            "DELETE FROM bot_suggestions WHERE status!='open' AND updated_at < ?1",
+            params![dismiss_cutoff],
+        )?;
+        Ok(a + b)
+    }
 
-fn put_event(db: &Connection, e: &EventRow) -> Result<()> {
-    db.execute(
-        "UPDATE trigger_events SET disposition = ?2, task_id = ?3, data = ?4 WHERE id = ?1",
-        params![e.id, e.disposition.as_str(), e.task_id, serde_json::to_string(e)?],
-    )?;
-    Ok(())
-}
+    // ---------- Stats ----------
 
-/// false: the key is already there (the earlier attempt stands)
-fn put_outbox(db: &Connection, o: &OutboxRow) -> Result<bool> {
-    let n = db.execute(
-        "INSERT OR IGNORE INTO outbox (key, instance_id, state, next_at, created_at, data) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![o.key, o.instance_id, o.state, o.next_at, o.created_at, serde_json::to_string(o)?],
-    )?;
-    Ok(n > 0)
+    pub fn stats_events_since(&self, bot_id: &str, since_ms: i64) -> Result<Vec<(i64, String)>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT at, disposition FROM ycp_events WHERE bot_id=?1 AND at >= ?2")?;
+        let rows = st.query_map(params![bot_id, since_ms], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn stats_tasks_since(&self, bot_id: &str, since_ms: i64) -> Result<Vec<(i64, String)>> {
+        let c = self.db.lock().unwrap();
+        let mut st = c.prepare("SELECT created_at, state FROM tasks WHERE bot_id=?1 AND created_at >= ?2")?;
+        let rows = st.query_map(params![bot_id, since_ms], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    fn bot(id: &str) -> BotConfig {
-        let mut c: BotConfig = serde_json::from_value(json!({"name": "b", "bot": {"host": "local", "tool": "claude"}})).unwrap();
-        c.id = id.into();
-        c
-    }
 
     #[test]
-    fn bots_tasks_events_roundtrip() {
-        let d = tempfile::tempdir().unwrap();
-        let s = Store::open(&d.path().join("bots.db")).unwrap();
-        s.save_bot(&bot("b1"), 1).unwrap();
-        s.set_bot_session("b1", Some(&SessionRef { host: "local".into(), session_id: "s".into() })).unwrap();
-        assert_eq!(s.bot("b1").unwrap().session.unwrap().session_id, "s");
-        assert_eq!(s.add_prompt("b1", 0, &Default::default(), &[], "form", 1).unwrap(), 1);
-        assert_eq!(s.add_prompt("b1", 1, &Default::default(), &[], "ai", 2).unwrap(), 2);
-        assert_eq!(s.prompts("b1").unwrap()[0].origin, "ai");
-
-        let e = EventRow { id: "e1".into(), instance_id: "i".into(), bot_id: "b1".into(), key: "k".into(), at: 5, disposition: EventDisposition::Queued, ..Default::default() };
-        assert!(s.add_event(&e).unwrap());
-        // Same source key for the same Bot is a duplicate
-        assert!(!s.add_event(&EventRow { id: "e2".into(), ..e.clone() }).unwrap());
-        assert_eq!(s.events("b1", None, 10, None).unwrap().len(), 1);
-        assert_eq!(s.events("b1", None, 10, Some(EventDisposition::Queued)).unwrap().len(), 1);
-        assert!(s.events("b1", None, 10, Some(EventDisposition::Ignored)).unwrap().is_empty());
-
-        let t = TaskRow { id: "t1".into(), bot_id: "b1".into(), state: TaskState::Working, created_at: 10, ..Default::default() };
-        s.save_task(&t).unwrap();
-        assert_eq!(s.active_tasks().unwrap().len(), 1);
-        s.save_task(&TaskRow { state: TaskState::Done, ..t }).unwrap();
-        assert!(s.active_tasks().unwrap().is_empty());
-        assert_eq!(s.tasks_since("b1", 0).unwrap(), 1);
-        let (ev, ts) = s.activity_since("b1", 0).unwrap();
-        assert_eq!((ev, ts), (vec![(5, "queued".to_string())], vec![(10, "done".to_string())]));
-
-        s.add_attention(&Attention { id: "a".into(), bot_id: "b1".into(), task_id: Some("t1".into()), text: "?".into(), urgency: "normal".into(), at: 1 }).unwrap();
-        assert_eq!(s.attention(None).unwrap().len(), 1);
-        s.resolve_attention(None, Some("t1"), 2).unwrap();
-        assert!(s.attention(Some("b1")).unwrap().is_empty());
-
-        let o = OutboxRow { key: "k1".into(), instance_id: "i".into(), kind: "reply".into(), text: "hi".into(), state: "pending".into(), next_at: 5, created_at: 1, ..Default::default() };
-        assert!(s.outbox_add(&o).unwrap());
-        assert!(!s.outbox_add(&o).unwrap());
-        assert_eq!(s.outbox_due(4).unwrap().len(), 0);
-        assert_eq!(s.outbox_due(5).unwrap().len(), 1);
-        s.outbox_save(&OutboxRow { state: "sent".into(), ..o }).unwrap();
-        assert!(s.outbox_due(10).unwrap().is_empty());
-        assert_eq!(s.outbox_get("k1").unwrap().state, "sent");
-        s.purge_instance("i").unwrap();
-        assert!(s.outbox(None, None, 10).unwrap().is_empty());
-
-        let o2 = OutboxRow { key: "k2".into(), instance_id: "i2".into(), kind: "notify".into(), bot_id: Some("b1".into()), text: "bye".into(), state: "pending".into(), next_at: 5, created_at: 2, ..Default::default() };
-        assert!(s.outbox_add(&o2).unwrap());
-        assert_eq!(s.outbox(None, Some("b1"), 10).unwrap().len(), 1);
-        assert!(s.outbox(None, Some("other"), 10).unwrap().is_empty());
-        assert_eq!(s.bot_tasks("b1").unwrap().len(), 1);
-
-        s.save_memory("b1", None, "", "Keep replies brief", "owner", 10).unwrap();
-        s.save_memory("b1", None, "local:/repo", "Build on Windows", "task", 11).unwrap();
-        assert_eq!(s.memories("b1", None).unwrap().len(), 2);
-
-        s.delete_bot("b1").unwrap();
-        assert!(s.bots().unwrap().is_empty());
-        assert!(s.tasks(None, 10).unwrap().is_empty());
-        assert!(s.bot_tasks("b1").unwrap().is_empty());
-        assert!(s.outbox_due(10).unwrap().is_empty());
-        assert!(s.memories("b1", None).unwrap().is_empty());
-    }
-
-    #[test]
-    fn memories_scope_isolation_dedupe_and_capacity_limits() {
-        let d = tempfile::tempdir().unwrap();
-        let s = Store::open(&d.path().join("bots.db")).unwrap();
-        s.save_bot(&bot("b1"), 1).unwrap();
-
-        let m1 = s.save_memory("b1", None, "", "Short Chinese replies", "review", 10).unwrap();
-        // Exact dedupe keeps id and upgrades source rank (owner > review)
-        let m1_dup = s.save_memory("b1", None, "", "Short Chinese replies", "owner", 20).unwrap();
-        assert_eq!(m1.id, m1_dup.id);
-        assert_eq!(m1_dup.source, "owner");
-        assert_eq!(m1_dup.updated_at, 20);
-
-        // Two hosts with the same folder basename never collide
-        s.save_memory("b1", None, "local:/git/app", "Linux pitfall", "task", 30).unwrap();
-        s.save_memory("b1", None, "mac:/Users/me/app", "macOS pitfall", "task", 31).unwrap();
-
-        let local_mems = s.memories_for_task("b1", "local", "/git/app").unwrap();
-        assert_eq!(local_mems.len(), 2);
-        assert_eq!(local_mems[0].scope, "");
-        assert_eq!(local_mems[1].content, "Linux pitfall");
-
-        let scratch_mems = s.memories_for_task("b1", "local", "").unwrap();
-        assert_eq!(scratch_mems.len(), 1);
-        assert_eq!(scratch_mems[0].scope, "");
-
-        // Scope capacity guard refuses silent eviction at MEMORY_MAX_SCOPE
-        for i in 1..MEMORY_MAX_SCOPE {
-            s.save_memory("b1", None, "", &format!("Rule {i}"), "owner", 100 + i as i64).unwrap();
-        }
-        assert!(s.save_memory("b1", None, "", "Overflow rule", "owner", 999).is_err());
-
-        // Delete frees a slot
-        assert!(s.delete_memory("b1", &m1.id).unwrap());
-        assert!(s.save_memory("b1", None, "", "Fits now", "owner", 1000).is_ok());
-
-        // PromptRevision stores sops and preserves backward compatibility with legacy JSON without sops
-        let sop = Sop { id: "s1".into(), name: "Bug".into(), when: "bug".into(), how: "fix".into(), ask_human: "plan".into(), delivery: "test".into(), ..Default::default() };
-        let rev = s.add_prompt("b1", 0, &PromptSections { role: "helper".into(), ..Default::default() }, &[sop.clone()], "bot", 50).unwrap();
-        assert_eq!(rev, 1);
-        let list = s.prompts("b1").unwrap();
-        assert_eq!(list[0].sops, vec![sop]);
-        assert_eq!(list[0].sections.role, "helper");
-
-        // Active tasks include `reviewing`
-        let rt = TaskRow { id: "tr1".into(), bot_id: "b1".into(), state: TaskState::Reviewing, created_at: 1, ..Default::default() };
-        assert!(rt.active());
-        s.save_task(&rt).unwrap();
-        assert_eq!(s.active_tasks().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn spawn_writes_task_events_and_ack_together() {
-        let d = tempfile::tempdir().unwrap();
-        let s = Store::open(&d.path().join("bots.db")).unwrap();
-        s.save_bot(&bot("b1"), 1).unwrap();
-        let e = EventRow { id: "e1".into(), instance_id: "i".into(), bot_id: "b1".into(), key: "k".into(), at: 5, disposition: EventDisposition::Queued, ..Default::default() };
-        s.add_event(&e).unwrap();
-        let t = TaskRow { id: "t1".into(), bot_id: "b1".into(), state: TaskState::Queued, created_at: 10, ..Default::default() };
-        let spawned = EventRow { disposition: EventDisposition::Spawned, task_id: Some("t1".into()), ..e.clone() };
-        let ack = OutboxRow { key: "ack:t1".into(), instance_id: "i".into(), kind: "reply".into(), text: "on it".into(), state: "pending".into(), next_at: 10, created_at: 10, ..Default::default() };
-        s.spawn(&t, &[spawned], Some(&ack)).unwrap();
-        assert_eq!(s.task("t1").unwrap().state, TaskState::Queued);
-        let e = s.event("e1").unwrap();
-        assert_eq!((e.disposition, e.task_id.as_deref()), (EventDisposition::Spawned, Some("t1")));
-        assert_eq!(s.outbox_due(10).unwrap().len(), 1);
-
-        // A failing write rolls the whole spawn back
-        s.db.lock().unwrap().execute_batch("CREATE TRIGGER no_ack BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'no'); END").unwrap();
-        let t2 = TaskRow { id: "t2".into(), ..t };
-        let ack2 = OutboxRow { key: "ack:t2".into(), ..ack };
-        assert!(s.spawn(&t2, &[], Some(&ack2)).is_err());
-        assert!(s.task("t2").is_err());
-    }
-
-    #[test]
-    fn bot_inbox_roundtrip_and_atomic_event_insert() {
-        let d = tempfile::tempdir().unwrap();
-        let s = Store::open(&d.path().join("bots.db")).unwrap();
-        s.save_bot(&bot("b1"), 1).unwrap();
-
-        let e1 = EventRow {
-            id: "ev1".into(),
-            instance_id: "inst1".into(),
-            bot_id: "b1".into(),
-            key: "k1".into(),
-            at: 10,
-            disposition: EventDisposition::Queued,
+    fn outbox_release_leases_checks_lease_token_and_decrements_atomically() {
+        let store = Store::open_memory().unwrap();
+        let now = 1_700_000_000_000i64;
+        let row = OutboxRow {
+            id: "ob_1".into(),
+            idempotency_key: "k_1".into(),
+            connector_id: "c_1".into(),
+            action: "notify".into(),
+            state: "leased".into(),
+            lease_token: Some("tok_real".into()),
+            lease_expires_at: Some(now + 60_000),
+            attempts: 3,
+            next_at: now,
+            created_at: now,
+            updated_at: now,
             ..Default::default()
         };
-        let (ins, row_id) = s.add_event_with_inbox(&e1, Some("{\"text\":\"hello\"}"), 10).unwrap();
-        assert!(ins);
-        let id1 = row_id.unwrap();
+        store.outbox_add(&row).unwrap();
 
-        // Duplicate event key neither inserts a trigger event nor duplicates bot_inbox
-        let (ins2, row_id2) = s.add_event_with_inbox(&EventRow { id: "ev1b".into(), ..e1.clone() }, Some("{\"text\":\"dup\"}"), 11).unwrap();
-        assert!(!ins2);
-        assert!(row_id2.is_none());
-        assert_eq!(s.load_inbox().unwrap().len(), 1);
-
-        // Held event released later transitions event & inserts inbox atomically
-        let mut held = EventRow { id: "ev2".into(), key: "k2".into(), disposition: EventDisposition::Held, ..e1.clone() };
-        assert_eq!(s.add_event_with_inbox(&held, None, 12).unwrap(), (true, None));
-        held.disposition = EventDisposition::Queued;
-        let id2 = s.update_event_with_inbox(&held, "{\"text\":\"released\"}", 13).unwrap();
-        assert_eq!(s.event("ev2").unwrap().disposition, EventDisposition::Queued);
-
-        let rows = s.load_inbox().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].0, id1);
-        assert_eq!(rows[1].0, id2);
-
-        s.delete_inbox(&[id1]).unwrap();
-        assert_eq!(s.load_inbox().unwrap().len(), 1);
-        s.delete_bot("b1").unwrap();
-        assert!(s.load_inbox().unwrap().is_empty());
-    }
-
-    #[test]
-    fn claim_approval_is_single_winner_and_preserves_edit() {
-        let d = tempfile::tempdir().unwrap();
-        let s = Store::open(&d.path().join("bots.db")).unwrap();
-        s.save_bot(&bot("b1"), 1).unwrap();
-
-        let ap = ApprovalRow {
-            id: "ap1".into(),
-            bot_id: "b1".into(),
-            kind: "reply".into(),
-            state: ApprovalState::Pending,
-            instance_id: "i1".into(),
-            text: "draft reply".into(),
-            created_at: 1,
-            ..Default::default()
+        // Wrong token or empty/None token must NOT release the lease
+        let wrong = OutboxRow {
+            lease_token: Some("tok_stale".into()),
+            attempts: 1,
+            ..row.clone()
         };
-        s.save_approval(&ap).unwrap();
+        let empty = OutboxRow {
+            lease_token: Some(String::new()),
+            ..row.clone()
+        };
+        let none = OutboxRow {
+            lease_token: None,
+            ..row.clone()
+        };
+        store.outbox_release_leases(&[wrong, empty, none], now + 100).unwrap();
+        let after_wrong = store.outbox_get("ob_1").unwrap();
+        assert_eq!(after_wrong.state, "leased");
+        assert_eq!(after_wrong.lease_token.as_deref(), Some("tok_real"));
+        assert_eq!(after_wrong.attempts, 3);
 
-        let win = s.claim_approval("ap1", ApprovalState::Approved, 50, Some("edited reply")).unwrap().unwrap();
-        assert_eq!(win.0.state, ApprovalState::Approved);
-        assert_eq!(win.0.text, "edited reply");
-        assert_eq!(win.0.original_text.as_deref(), Some("draft reply"));
-        assert!(win.1);
-        assert_eq!(win.2, "draft reply");
-
-        // Second claim and late expiration both lose cleanly
-        assert!(s.claim_approval("ap1", ApprovalState::Approved, 60, None).unwrap().is_none());
-        assert!(s.claim_approval("ap1", ApprovalState::Rejected, 60, None).unwrap().is_none());
-        assert!(s.expire_approval("ap1", 70).unwrap().is_none());
-        assert!(s.claim_approval("ap1", ApprovalState::Pending, 80, None).is_err());
+        // Matching token releases the lease and decrements DB attempts (3 -> 2), ignoring stale in-memory attempts
+        let stale_attempts = OutboxRow {
+            attempts: 99,
+            ..row.clone()
+        };
+        store.outbox_release_leases(&[stale_attempts], now + 200).unwrap();
+        let after_ok = store.outbox_get("ob_1").unwrap();
+        assert_eq!(after_ok.state, "pending");
+        assert!(after_ok.lease_token.is_none());
+        assert_eq!(after_ok.attempts, 2);
     }
 
     #[test]
-    fn state_enums_roundtrip_legacy_json_and_task_predicates() {
-        let dispositions = [
-            (EventDisposition::Filtered, "filtered"),
-            (EventDisposition::Held, "held"),
-            (EventDisposition::Observed, "observed"),
-            (EventDisposition::Queued, "queued"),
-            (EventDisposition::Delivered, "delivered"),
-            (EventDisposition::Attached, "attached"),
-            (EventDisposition::Ignored, "ignored"),
-            (EventDisposition::Spawned, "spawned"),
-        ];
-        for (variant, wire) in dispositions {
-            assert_eq!(variant.as_str(), wire);
-            assert_eq!(variant.to_string(), wire);
-            assert_eq!(wire.parse::<EventDisposition>().unwrap(), variant);
-            let encoded = serde_json::to_string(&variant).unwrap();
-            assert_eq!(encoded, format!("\"{wire}\""));
-            assert_eq!(serde_json::from_str::<EventDisposition>(&encoded).unwrap(), variant);
-        }
-        assert!("bogus".parse::<EventDisposition>().is_err());
-
-        let states = [
-            (TaskState::Queued, "queued", true, false, false, false, false, true),
-            (TaskState::Working, "working", true, true, false, false, true, true),
-            (TaskState::NeedsYou, "needsYou", true, true, false, true, true, true),
-            (TaskState::Reviewing, "reviewing", true, true, false, true, true, true),
-            (TaskState::Ready, "ready", false, false, false, true, true, true),
-            (TaskState::Failed, "failed", false, false, true, false, false, false),
-            (TaskState::Done, "done", false, false, true, false, false, false),
-            (TaskState::Stopped, "stopped", false, false, true, false, false, false),
-        ];
-        for (variant, wire, active, in_flight, terminal, reopen, bot_close, accepts) in states {
-            assert_eq!(variant.as_str(), wire);
-            assert_eq!(variant.to_string(), wire);
-            assert_eq!(wire.parse::<TaskState>().unwrap(), variant);
-            assert_eq!(variant.is_active(), active);
-            assert_eq!(variant.is_in_flight(), in_flight);
-            assert_eq!(variant.is_terminal(), terminal);
-            assert_eq!(variant.can_reopen(), reopen);
-            assert_eq!(variant.can_bot_close(), bot_close);
-            assert_eq!(variant.accepts_messages(), accepts);
-            let encoded = serde_json::to_string(&variant).unwrap();
-            assert_eq!(encoded, format!("\"{wire}\""));
-            assert_eq!(serde_json::from_str::<TaskState>(&encoded).unwrap(), variant);
-        }
-        assert!("unknown".parse::<TaskState>().is_err());
-
-        let approvals = [
-            (ApprovalState::Pending, "pending"),
-            (ApprovalState::Approved, "approved"),
-            (ApprovalState::Rejected, "rejected"),
-            (ApprovalState::Expired, "expired"),
-        ];
-        for (variant, wire) in approvals {
-            assert_eq!(variant.as_str(), wire);
-            assert_eq!(variant.to_string(), wire);
-            assert_eq!(wire.parse::<ApprovalState>().unwrap(), variant);
-            let encoded = serde_json::to_string(&variant).unwrap();
-            assert_eq!(encoded, format!("\"{wire}\""));
-            assert_eq!(serde_json::from_str::<ApprovalState>(&encoded).unwrap(), variant);
-        }
-        assert!("other".parse::<ApprovalState>().is_err());
-
-        // Legacy JSON produced when these fields were plain strings still deserializes identically
-        let legacy_task: TaskRow = serde_json::from_value(json!({
-            "id": "t-leg",
-            "botId": "b1",
-            "host": "local",
-            "state": "needsYou",
-            "title": "Legacy",
-            "createdAt": 1
-        }))
-        .unwrap();
-        assert_eq!(legacy_task.state, TaskState::NeedsYou);
-        assert!(legacy_task.active());
-    }
-
-    #[test]
-    fn update_task_and_attach_event_are_atomic() {
-        let d = tempfile::tempdir().unwrap();
-        let s = Store::open(&d.path().join("bots.db")).unwrap();
-        s.save_bot(&bot("b1"), 1).unwrap();
-        s.save_task(&TaskRow { id: "t1".into(), bot_id: "b1".into(), state: TaskState::Working, created_at: 10, ..Default::default() })
-            .unwrap();
-
-        // Missing task returns error
-        assert!(s.update_task("missing", |_| Ok(Some(()))).is_err());
-
-        // Returning Ok(None) skips write
-        let skipped = s
-            .update_task("t1", |t| {
-                t.hold = true;
-                Ok(None::<()>)
+    fn save_run_retention_never_deletes_active_queued_or_running_runs() {
+        let store = Store::open_memory().unwrap();
+        let base = 1_700_000_000_000i64;
+        store
+            .save_run(&RoutineRun {
+                id: "run_active".into(),
+                bot_id: "b1".into(),
+                routine_id: "r1".into(),
+                name: "Daily".into(),
+                state: "running".into(),
+                started_at: base,
+                ..Default::default()
             })
             .unwrap();
-        assert!(skipped.is_none());
-        assert!(!s.task("t1").unwrap().hold);
-
-        // Returning Ok(Some(_)) persists transactionally
-        let next = s
-            .update_task("t1", |t| {
-                t.state = TaskState::NeedsYou;
-                t.hold = true;
-                Ok(Some(t.state))
-            })
-            .unwrap();
-        assert_eq!(next, Some(TaskState::NeedsYou));
-        let loaded = s.task("t1").unwrap();
-        assert_eq!(loaded.state, TaskState::NeedsYou);
-        assert!(loaded.hold);
-
-        // attach_event_to_task updates trigger_events + tasks together and rolls back on mismatch
-        let mut ev = EventRow {
-            id: "ev1".into(),
-            instance_id: "inst".into(),
-            bot_id: "b1".into(),
-            key: "k1".into(),
-            thread: "th1".into(),
-            at: 20,
-            disposition: EventDisposition::Queued,
-            ..Default::default()
-        };
-        s.add_event(&ev).unwrap();
-        ev.disposition = EventDisposition::Attached;
-        ev.task_id = Some("t1".into());
-        let updated = s.attach_event_to_task(&ev, "t1").unwrap();
-        assert_eq!(updated.threads, vec!["th1".to_string()]);
-        assert_eq!(updated.event_ids, vec!["ev1".to_string()]);
-        assert_eq!(s.event("ev1").unwrap().disposition, EventDisposition::Attached);
-
-        // Mismatched bot_id or missing task fails without overwriting the event
-        let mut bad_ev = EventRow {
-            id: "ev2".into(),
-            bot_id: "b2".into(),
-            key: "k2".into(),
-            disposition: EventDisposition::Queued,
-            ..ev.clone()
-        };
-        s.add_event(&bad_ev).unwrap();
-        bad_ev.disposition = EventDisposition::Attached;
-        assert!(s.attach_event_to_task(&bad_ev, "t1").is_err());
-        assert!(s.attach_event_to_task(&bad_ev, "no-such-task").is_err());
-        assert_eq!(s.event("ev2").unwrap().disposition, EventDisposition::Queued);
+        for i in 1..=25 {
+            store
+                .save_run(&RoutineRun {
+                    id: format!("run_skip_{i}"),
+                    bot_id: "b1".into(),
+                    routine_id: "r1".into(),
+                    name: "Daily".into(),
+                    state: "skipped".into(),
+                    started_at: base + i * 1000,
+                    ended_at: Some(base + i * 1000),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert!(store.has_active_routine_run("b1", "r1").unwrap());
+        assert_eq!(store.run("run_active").unwrap().state, "running");
     }
 
     #[test]
-    fn save_bot_tx_backfills_sop_history_and_prevents_id_reuse() {
-        let d = tempfile::tempdir().unwrap();
-        let s = Store::open(&d.path().join("bots.db")).unwrap();
+    fn upsert_suggestion_prunes_expired_breaks_ties_and_suppresses_recent_started() {
+        let store = Store::open_memory().unwrap();
+        let now = 1_700_000_000_000i64;
+        let mk = |id: &str, key: &str, exp: i64| SuggestionRow {
+            id: id.into(),
+            bot_id: "b1".into(),
+            dedupe_key: key.into(),
+            source: "system".into(),
+            title: format!("Title {id}"),
+            why: "Because".into(),
+            draft_prompt: "Do it".into(),
+            link: None,
+            status: "open".into(),
+            created_at: now,
+            updated_at: now,
+            expires_at: exp,
+        };
 
-        // Simulate a legacy Bot before `sop_history` existed: prompt snapshot had s1 (v3) and a task pinned s1 (v4)
-        let mut legacy_cfg = bot("b-leg");
-        legacy_cfg.sops = vec![];
-        s.save_bot(&legacy_cfg, 1).unwrap();
-        let hist_sop: Sop = serde_json::from_value(json!({
-            "id": "s1",
-            "version": 3,
-            "name": "Legacy SOP",
-            "when": "bug",
-            "how": "investigate"
-        }))
-        .unwrap();
-        s.add_prompt("b-leg", 0, &Default::default(), &[hist_sop], "form", 2).unwrap();
-        s.save_task(&TaskRow {
-            id: "t-old".into(),
-            bot_id: "b-leg".into(),
-            state: TaskState::Working,
-            spec: json!({"sop": "s1", "sopVersion": 4}),
-            created_at: 3,
-            ..Default::default()
-        })
-        .unwrap();
+        // Insert 5 expired suggestions, then 6 valid suggestions at the exact same timestamp `now`
+        for i in 0..5 {
+            store.upsert_suggestion(&mk(&format!("exp_{i}"), &format!("k_exp_{i}"), now - 1), now - 100).unwrap();
+        }
+        for i in 1..=6 {
+            store.upsert_suggestion(&mk(&format!("s_{i}"), &format!("k_{i}"), now + 60_000), now).unwrap();
+        }
+        let open = store.open_suggestions(Some("b1"), now).unwrap();
+        assert_eq!(open.len(), 5);
+        // Tie-breaker `rowid DESC` must keep the newest (s_6) and drop the oldest (s_1)
+        assert!(open.iter().any(|r| r.id == "s_6"));
+        assert!(!open.iter().any(|r| r.id == "s_1"));
 
-        // Adding a new unnamed SOP must backfill s1/v4 and allocate s2 rather than reusing s1
-        let mut next_cfg = legacy_cfg.clone();
-        next_cfg.sops.push(serde_json::from_value(json!({"name": "New SOP", "when": "w", "how": "h"})).unwrap());
-        let saved = s.save_bot_tx(next_cfg, "form", 10, || "unused".into()).unwrap();
-        assert_eq!(saved.config.sops[0].id, "s2");
-        assert_eq!(saved.config.sops[0].version, 1);
-
-        // Restoring s1 later must bump above historical v4 (at least v5)
-        let mut restored = saved.config.clone();
-        restored.sops.push(serde_json::from_value(json!({"id": "s1", "version": 1, "name": "Restored", "when": "w1", "how": "h1"})).unwrap());
-        let saved2 = s.save_bot_tx(restored, "restore", 20, || "unused".into()).unwrap();
-        let s1 = saved2.config.sop_by_id("s1").unwrap();
-        assert!(s1.version >= 5, "expected version >= 5, got {}", s1.version);
-        assert!(s.kv_get("bot:b-leg", "sop_history").unwrap().is_some());
+        // Marking a suggestion as 'started' suppresses re-insertion within 24h
+        store.set_suggestion_status("s_6", "started", now + 1000).unwrap();
+        assert!(
+            store
+                .upsert_suggestion(&mk("s_6_dup", "k_6", now + 120_000), now + 2000)
+                .unwrap()
+                .is_none()
+        );
+        // After 24h, it may be suggested again
+        assert!(
+            store
+                .upsert_suggestion(&mk("s_6_later", "k_6", now + 90_000_000), now + 86_402_000)
+                .unwrap()
+                .is_some()
+        );
     }
 }

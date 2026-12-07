@@ -1,24 +1,60 @@
-// Sidebar "Bots" sections: this app's Bots (desktop app) and those of each desktop app reachable through a host
-// (remote control from a phone or yi-web), each Bot with its tasks. Bot and task sessions are listed only here,
-// never under their host (`isHostSession`). Host ids in a remote desktop's data are its own; `openOn` maps them to
-// this client's hosts.
+// Sidebar "Bots" sections (one per connected host running yi-agentd), unified Interaction confirmation
+// cards, and SessionBotBar for Bot & Task sessions.
 
-import { createContext, useEffect, useMemo, useState } from 'react';
-import { getT, isEn, useLang } from '../i18n';
-import { errorToast, navigate, openNewSession, toast, useStore, getState, type HostEntry } from '../store';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getLang, getT, useLang } from '../i18n';
+import { errorToast, goBack, navigate, replaceView, setState, toast, useStore, getState } from '../store';
+import { resolveInitialTool, selectableTools } from '../newSessionTools';
+import { permModes } from '../perm';
 import { fuzzyScore, lsGet, lsSet } from '../util';
-import { ACTIVE_TASK, botCall, mapHost, unmapHost, useBotCall, refreshRemote, sourceOf, useBotList, useBots, type Approval, type BotEntry, type SecretCard, type EventRow, type TaskRow } from '../bots';
+import {
+  ACTIVE_TASK,
+  BotSource,
+  CONNECTORS_CHANGED_EVENT,
+  OPEN_BOT_MEMORY_EVENT,
+  OPEN_BOT_SUGGESTIONS_EVENT,
+  OPEN_CONNECT_APP_EVENT,
+  botCall,
+  botsState,
+  normSrc,
+  notifyConnectorsChanged,
+  refreshBots,
+  requestBotMemoryDrawer,
+  requestBotSuggestionsDrawer,
+  requestConnectApp,
+  useBotList,
+  useBots,
+  type BotEntry,
+  type ConnectorsOverview,
+  type EventRow,
+  type InteractionRow,
+  type TaskRow,
+} from '../bots';
+import { AdoptSessionModalHost } from './AdoptSessionModal';
+import { BotMemoryDrawer, type BotMemoryTab } from './BotMemoryDrawer';
+import { BotSuggestionsDrawer } from './BotSuggestionsDrawer';
 import { openUrl } from './PortsView';
 import { fmtTime } from './BotActivity';
 import { askConfirm, openMenu, type MenuItem } from './Overlay';
 import { showChanges } from './SessionActions';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
-import { localizeHostEntries, type SessionInfo } from '../types';
+import { ConnectorAppIcon, normalizeIconKey } from './ConnectorIcons';
+import { ConnectAppModal, TokenRevealModal, type ConnectRevealInfo } from './ConnectAppModal';
+import { TodayFunnelDrawer } from './TodayFunnelDrawer';
+import { TOOL_LABEL, type SessionInfo, type ToolKind } from '../types';
 
 const t = getT('bots');
 
-/** Whether a blocked task should render the interactive decision card (excludes desktop-lock `pendingBrief` and already-answered) */
-export function isQuestionTask(task: TaskRow): boolean {
+/** Pending interactions for a Bot sorted oldest-first */
+export function pendingInteractions(b: BotEntry): InteractionRow[] {
+  return [...(b.interactions ?? [])]
+    .filter((i) => i.state === 'pending')
+    .sort((x, y) => x.createdAt - y.createdAt);
+}
+
+/** Whether a blocked task should render a fallback decision card (skipped if already covered by a pending task_decision Interaction) */
+export function isQuestionTask(task: TaskRow, coveredTaskIds?: Set<string>): boolean {
+  if (coveredTaskIds?.has(task.id)) return false;
   return (
     task.state === 'needsYou' &&
     !task.manual &&
@@ -29,34 +65,35 @@ export function isQuestionTask(task: TaskRow): boolean {
   );
 }
 
-/** Tasks of a Bot currently awaiting an owner decision card */
 export function questionTasks(b: BotEntry): TaskRow[] {
-  return b.tasks.filter(isQuestionTask);
+  const covered = new Set(
+    pendingInteractions(b)
+      .filter((i) => i.kind === 'task_decision' && i.taskId)
+      .map((i) => i.taskId!),
+  );
+  return b.tasks.filter((task) => isQuestionTask(task, covered));
 }
 
-/** Tasks whose decision was submitted and are waiting for the Bot to upgrade/resume */
 export function answeredWaitingTasks(b: BotEntry): TaskRow[] {
   return b.tasks.filter((x) => x.state === 'needsYou' && !x.manual && !!x.lastReport?.answered);
 }
 
-/** Attention items excluding those already represented by an interactive decision card (avoids duplicate banners) */
+/** Attention items excluding those already represented by an interactive card */
 export function visibleAttention(b: BotEntry) {
-  const covered = new Set([...questionTasks(b), ...answeredWaitingTasks(b)].map((x) => x.id));
-  return b.attention.filter((a) => !a.taskId || !covered.has(a.taskId));
+  const covered = new Set([
+    ...questionTasks(b).map((x) => x.id),
+    ...answeredWaitingTasks(b).map((x) => x.id),
+    ...pendingInteractions(b)
+      .filter((i) => i.taskId)
+      .map((i) => i.taskId!),
+  ]);
+  return (b.attention ?? []).filter((a) => !a.taskId || !covered.has(a.taskId));
 }
 
-/** Things waiting for the owner: deduplicated attention, decision cards, drafts, secrets and pending config changes */
 export function needsYouCount(b: BotEntry) {
-  return (
-    visibleAttention(b).length +
-    questionTasks(b).length +
-    (b.approvals?.length ?? 0) +
-    (b.secrets?.length ?? 0) +
-    (b.pendingChange ? 1 : 0)
-  );
+  return visibleAttention(b).length + questionTasks(b).length + pendingInteractions(b).length;
 }
 
-/** Sidebar dot class for a Bot state */
 export function botDot(b: BotEntry) {
   if (needsYouCount(b) > 0) return 'attn';
   switch (b.state) {
@@ -127,70 +164,35 @@ export function botStateLabel(state: string) {
 
 const run = (p: Promise<unknown>) => p.catch(errorToast);
 
-/** Open a session of a Bot source; a remote desktop's host may not be reachable from here */
-// Hosts as the desktop that runs the Bot sees them: this app's own list, or the remote desktop's via bots.hosts
-export const SourceHosts = createContext<HostEntry[]>([]);
-
-export function useSourceHosts(src: string): HostEntry[] {
-  const [, lang] = useLang();
-  const own = useStore((s) => s.hosts);
-  const call = useBotCall();
-  const [remote, setRemote] = useState<HostEntry[]>([]);
-  useEffect(() => {
-    if (!src) {
-      setRemote([]);
-      return;
-    }
-    let cancelled = false;
-    call<{ hosts: HostEntry[] }>('bots.hosts')
-      .then((r) => {
-        if (!cancelled) setRemote(r.hosts);
-      })
-      .catch(errorToast);
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [src]);
-  const localizedRemote = useMemo(() => {
-    void lang;
-    return localizeHostEntries(remote);
-  }, [remote, lang]);
-  return src ? localizedRemote : own;
+export function localHost(src: string, _host?: string) {
+  return normSrc(src);
 }
 
-export function openOn(src: string, host: string, sessionId: string) {
-  const hostId = mapHost(src, host, (id) => getState().hosts.some((h) => h.config.id === id));
-  if (!hostId) {
-    toast(t('hostNotShared'), 'error');
-    return;
-  }
-  navigate({ kind: 'session', hostId, sessionId });
+export function openOn(src: string, _host: string, sessionId: string) {
+  navigate({ kind: 'session', hostId: normSrc(src), sessionId });
 }
 
-/** This client's id for a host in a source's data (for the "active" highlight); null when unreachable */
-export function localHost(src: string, host: string) {
-  return mapHost(src, host, (id) => getState().hosts.some((h) => h.config.id === id));
-}
-
-/** After a Bot is deleted: go home if the page shows it, its session or one of its tasks' sessions */
 export function leaveBotPages(b: Pick<BotEntry, 'config'> & Partial<Pick<BotEntry, 'session' | 'tasks'>>) {
   const s = getState();
   const v = s.view;
   const sessions = new Set([b.session?.sessionId, ...(b.tasks ?? []).map((x) => x.sessionId)].filter(Boolean));
-  const curBotId = 'sessionId' in v && 'hostId' in v ? s.sessions[v.hostId]?.find((x) => x.id === v.sessionId)?.bot?.botId : undefined;
+  const curBotId =
+    'sessionId' in v && 'hostId' in v ? s.sessions[v.hostId]?.find((x) => x.id === v.sessionId)?.bot?.botId : undefined;
   if (('botId' in v && v.botId === b.config.id) || ('sessionId' in v && (sessions.has(v.sessionId) || curBotId === b.config.id))) {
     navigate({ kind: 'home' });
   }
 }
 
-export async function deleteBotWithConfirm(b: Pick<BotEntry, 'config'> & Partial<Pick<BotEntry, 'session' | 'tasks'>>, src = '') {
+export async function deleteBotWithConfirm(
+  b: Pick<BotEntry, 'config'> & Partial<Pick<BotEntry, 'session' | 'tasks'>>,
+  src = 'local',
+) {
   if (!(await askConfirm({ title: t('deleteBotTitle', { name: b.config.name }), message: t('deleteBotMessage'), danger: true })))
     return;
   try {
-    const r = await botCall<{ worktreesKept?: string[] } | null>('bots.delete', { id: b.config.id, sessions: true }, src);
-    if (r?.worktreesKept?.length) {
-      toast(t('deleteBotKeptWorktrees', { n: r.worktreesKept.length, paths: r.worktreesKept.join(', ') }));
+    const r = await botCall<{ keptWorktrees?: string[] } | null>('bots.delete', { id: b.config.id, sessions: true }, src);
+    if (r?.keptWorktrees?.length) {
+      toast(t('deleteBotKeptWorktrees', { n: r.keptWorktrees.length, paths: r.keptWorktrees.join(', ') }));
     }
     leaveBotPages(b);
   } catch (e) {
@@ -198,53 +200,59 @@ export async function deleteBotWithConfirm(b: Pick<BotEntry, 'config'> & Partial
   }
 }
 
-export function botMenu(b: BotEntry, src = ''): (MenuItem | '-')[] {
+export function botMenu(b: BotEntry, src = 'local'): (MenuItem | '-')[] {
   const id = b.config.id;
+  const hostId = normSrc(src);
   return [
     {
       label: t('openBotSession'),
       icon: 'chat',
       disabled: !b.session,
-      run: () => b.session && openOn(src, b.session.host, b.session.sessionId),
+      run: () => b.session && openOn(hostId, b.session.host, b.session.sessionId),
     },
-    { label: t('botDetails'), icon: 'eye', run: () => navigate({ kind: 'bot', botId: id, src }) },
-    { label: t('eventLog'), icon: 'history', run: () => navigate({ kind: 'botEvents', botId: id, src }) },
+    { label: t('connectAppBtn'), icon: 'plug', run: () => requestConnectApp(hostId, id) },
+    { label: t('botMemMenuBtn'), icon: 'book', run: () => requestBotMemoryDrawer(hostId, id) },
+    { label: t('lookAroundMenuBtn'), icon: 'eye', run: () => requestBotSuggestionsDrawer(hostId, id) },
+    { label: t('botDetails'), icon: 'settings', run: () => navigate({ kind: 'bot', botId: id, src: hostId }) },
+    { label: t('plugins'), icon: 'layers', run: () => navigate({ kind: 'connectors', src: hostId }) },
+    { label: t('eventLog'), icon: 'history', run: () => navigate({ kind: 'botEvents', botId: id, src: hostId }) },
     '-',
     b.config.enabled
-      ? { label: t('disable'), icon: 'pause', run: () => run(botCall('bots.setEnabled', { id, enabled: false }, src)) }
-      : { label: t('enable'), icon: 'play', run: () => run(botCall('bots.setEnabled', { id, enabled: true }, src)) },
-    { label: t('restartSession'), icon: 'refresh', disabled: !b.config.enabled, run: () => run(botCall('bots.restart', { id }, src)) },
+      ? { label: t('disable'), icon: 'pause', run: () => run(botCall('bots.setEnabled', { id, enabled: false }, hostId)) }
+      : { label: t('enable'), icon: 'play', run: () => run(botCall('bots.setEnabled', { id, enabled: true }, hostId)) },
+    { label: t('restartSession'), icon: 'refresh', disabled: !b.config.enabled, run: () => run(botCall('bots.restart', { id }, hostId)) },
     ...(b.attention.length > 0
-      ? [{ label: t('clearAttention'), icon: 'check', run: () => run(botCall('bots.resolve', { id: null, taskId: null, botId: id }, src)) }]
+      ? [{ label: t('clearAttention'), icon: 'check', run: () => run(botCall('bots.resolve', { botId: id }, hostId)) }]
       : []),
     '-',
     {
       label: t('deleteBot'),
       icon: 'trash',
       danger: true,
-      run: () => deleteBotWithConfirm(b, src),
+      run: () => deleteBotWithConfirm(b, hostId),
     },
   ];
 }
 
-export function taskMenu(task: TaskRow, src = ''): (MenuItem | '-')[] {
+export function taskMenu(task: TaskRow, src = 'local'): (MenuItem | '-')[] {
   const id = task.id;
+  const hostId = normSrc(src);
   const active = ACTIVE_TASK.includes(task.state);
   return [
     ...(active
       ? [
           ...(task.state === 'needsYou' && !task.manual && task.lastReport?.state === 'blocked'
-            ? [{ label: t('continueTask'), icon: 'play', run: () => run(botCall('tasks.continue', { id }, src)) }]
+            ? [{ label: t('continueTask'), icon: 'play', run: () => run(botCall('tasks.continue', { id }, hostId)) }]
             : []),
           task.manual
-            ? { label: t('handBack'), icon: 'bot', run: () => run(botCall('tasks.handBack', { id }, src)) }
-            : { label: t('takeOver'), icon: 'edit', run: () => run(botCall('tasks.manual', { id }, src)) },
-          { label: t('markDone'), icon: 'check', run: () => run(botCall('tasks.markDone', { id }, src)) },
-          { label: t('stopTask'), icon: 'stop', run: () => run(botCall('tasks.stop', { id }, src)) },
+            ? { label: t('handBack'), icon: 'bot', run: () => run(botCall('tasks.handBack', { id }, hostId)) }
+            : { label: t('takeOver'), icon: 'edit', run: () => run(botCall('tasks.manual', { id }, hostId)) },
+          { label: t('markDone'), icon: 'check', run: () => run(botCall('tasks.markDone', { id }, hostId)) },
+          { label: t('stopTask'), icon: 'stop', run: () => run(botCall('tasks.stop', { id }, hostId)) },
         ]
       : [
-          { label: t('markDone'), icon: 'check', disabled: task.state === 'done', run: () => run(botCall('tasks.markDone', { id }, src)) },
-          { label: t('retryTask'), icon: 'refresh', run: () => run(botCall('tasks.retry', { id }, src)) },
+          { label: t('markDone'), icon: 'check', disabled: task.state === 'done', run: () => run(botCall('tasks.markDone', { id }, hostId)) },
+          { label: t('retryTask'), icon: 'refresh', run: () => run(botCall('tasks.retry', { id }, hostId)) },
           ...(task.state !== 'ready' && (task.sessionId || task.worktree)
             ? [
                 {
@@ -253,8 +261,8 @@ export function taskMenu(task: TaskRow, src = ''): (MenuItem | '-')[] {
                   run: async () => {
                     if (!(await askConfirm({ title: t('cleanTaskTitle', { title: task.title }), message: t('cleanTaskMessage') }))) return;
                     try {
-                      const r = await botCall<{ worktreeKept: boolean }>('tasks.cleanup', { id }, src);
-                      if (r.worktreeKept && task.worktree) toast(t('cleanTaskKept', { path: task.worktree.path }));
+                      const r = await botCall<{ worktreeRemoved: boolean }>('tasks.cleanup', { id }, hostId);
+                      if (!r.worktreeRemoved && task.worktree) toast(t('cleanTaskKept', { path: task.worktree.path }));
                     } catch (e) {
                       errorToast(e);
                     }
@@ -274,7 +282,7 @@ export function taskMenu(task: TaskRow, src = ''): (MenuItem | '-')[] {
               const w = task.worktree!;
               if (!(await askConfirm({ title: t('removeWorktreeTitle'), message: t('removeWorktreeMessage', { path: w.path, branch: w.branch }), danger: true })))
                 return;
-              run(botCall('tasks.removeWorktree', { id }, src));
+              run(botCall('tasks.removeWorktree', { id }, hostId));
             },
           },
         ]
@@ -290,10 +298,9 @@ const taskMode = (task: TaskRow): 'worktree' | 'repo' | 'scratch' => {
   return 'scratch';
 };
 
-function TaskLine({ task, active, showHost, src }: { task: TaskRow; active: boolean; showHost: boolean; src: string }) {
+function TaskLine({ task, active, src }: { task: TaskRow; active: boolean; src: string }) {
   const dot = taskDot(task.state);
   const mode = taskMode(task);
-  const hostName = useStore((s) => s.hosts.find((h) => h.config.id === localHost(src, task.host))?.config.name ?? task.host);
   const open = () => task.sessionId && openOn(src, task.host, task.sessionId);
   return (
     <div className={`session-row-wrap ${active ? 'active' : ''}`}>
@@ -301,15 +308,12 @@ function TaskLine({ task, active, showHost, src }: { task: TaskRow; active: bool
         className={`session-row bot-task-row ${active ? 'active' : ''} ${ACTIVE_TASK.includes(task.state) ? '' : 's-off'}`}
         onClick={open}
         onContextMenu={(e) => openMenu(e, taskMenu(task, src))}
-        title={`${task.title}\n${hostName} · ${task.cwd}${mode !== 'worktree' ? ` (${t(mode === 'repo' ? 'modeRepo' : 'modeScratch')})` : ''}\n${taskStateLabel(task.state)}${task.lastReport?.summary ? `\n${task.lastReport.summary}` : ''}`}
+        title={`${task.title}\n${task.cwd}${mode !== 'worktree' ? ` (${t(mode === 'repo' ? 'modeRepo' : 'modeScratch')})` : ''}\n${taskStateLabel(task.state)}${task.lastReport?.summary ? `\n${task.lastReport.summary}` : ''}`}
       >
         <span className="row-badge">
           <ToolBadge tool={String(task.spec.tool ?? 'claude')} size={16} />
         </span>
-        <span className="session-title">
-          {task.title}
-          {showHost && <span className="row-dir"> · {hostName}</span>}
-        </span>
+        <span className="session-title">{task.title}</span>
         <span className="row-end">
           {dot === 'busy' ? <StatusSpinner size={13} /> : dot ? <span className={`sdot sdot-${dot}`} /> : <span className="row-time">{taskStateLabel(task.state)}</span>}
         </span>
@@ -332,6 +336,7 @@ function TaskLine({ task, active, showHost, src }: { task: TaskRow; active: bool
 
 function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string }) {
   const view = useStore((s) => s.view);
+  const hostId = normSrc(src);
   const id = b.config.id;
   const [showEnded, setShowEnded] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => lsGet(`collapse-bot-${id}`, false));
@@ -343,23 +348,20 @@ function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string
   const botMatched = !q || fuzzyScore(b.config.name, q) >= 0;
   const matchedTasks = q ? b.tasks.filter((x) => fuzzyScore(`${x.title} ${x.cwd}`, q) >= 0) : b.tasks;
   const dot = botDot(b);
-  const isActive = (host: string, sid?: string | null) => view.kind === 'session' && view.hostId === localHost(src, host) && view.sessionId === sid;
+  const isActive = (sid?: string | null) => view.kind === 'session' && view.hostId === hostId && view.sessionId === sid;
   const botActive =
-    (b.session && isActive(b.session.host, b.session.sessionId)) || (view.kind === 'bot' && view.botId === id && (view.src ?? '') === src);
+    (b.session && isActive(b.session.sessionId)) || (view.kind === 'bot' && view.botId === id && normSrc(view.src) === hostId);
   const live = b.tasks.filter((x) => ACTIVE_TASK.includes(x.state) || x.state === 'ready' || x.state === 'failed');
   const ended = b.tasks.filter((x) => !live.includes(x));
   const shownTasks = q ? (botMatched && matchedTasks.length === 0 ? live : matchedTasks) : live;
-  // Name the host on task rows once tasks of this Bot can land on more than one host
-  const showHost = new Set([b.config.bot.host, ...b.config.workspaces.map((w) => w.host), ...b.tasks.map((x) => x.host)]).size > 1;
-  const open = () =>
-    b.session ? openOn(src, b.session.host, b.session.sessionId) : navigate({ kind: 'bot', botId: id, src });
+  const open = () => (b.session ? openOn(hostId, b.session.host, b.session.sessionId) : navigate({ kind: 'bot', botId: id, src: hostId }));
   return (
     <div className="bot-block">
       <div className={`session-row-wrap ${botActive ? 'active' : ''}`}>
         <button
           className={`session-row bot-row ${botActive ? 'active' : ''} ${b.config.enabled ? '' : 's-off'}`}
           onClick={open}
-          onContextMenu={(e) => openMenu(e, botMenu(b, src))}
+          onContextMenu={(e) => openMenu(e, botMenu(b, hostId))}
           title={`${b.config.name}\n${botStateLabel(b.state)}${b.error ? `\n${b.error}` : ''}`}
         >
           <span
@@ -375,12 +377,13 @@ function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string
             <Icon name="bot" size={15} />
           </span>
           <span className="session-title">{b.config.name}</span>
+          {b.config.dryRun && <span className="pill">{t('dryRunBadge')}</span>}
           {needsYouCount(b) > 0 && <span className="pill pill-attn">{needsYouCount(b)}</span>}
           {collapsed && !q && live.length > 0 && <span className="project-count">{live.length}</span>}
           <span className="row-end">{dot === 'busy' ? <StatusSpinner size={13} /> : dot && <span className={`sdot sdot-${dot}`} />}</span>
         </button>
         <div className="row-actions">
-          <button className="row-act" title={t('editBot')} onClick={() => navigate({ kind: 'bot', botId: id, src })}>
+          <button className="row-act" title={t('editBot')} onClick={() => navigate({ kind: 'bot', botId: id, src: hostId })}>
             <Icon name="settings" size={13} />
           </button>
           <button
@@ -388,7 +391,7 @@ function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string
             title={t('more')}
             onClick={(e) => {
               const r = e.currentTarget.getBoundingClientRect();
-              openMenu({ clientX: r.left, clientY: r.bottom + 2 }, botMenu(b, src));
+              openMenu({ clientX: r.left, clientY: r.bottom + 2 }, botMenu(b, hostId));
             }}
           >
             <Icon name="more" size={14} />
@@ -398,7 +401,7 @@ function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string
       {(!collapsed || !!q) && (
         <div className="bot-tasks">
           {shownTasks.map((x) => (
-            <TaskLine key={x.id} task={x} active={isActive(x.host, x.sessionId)} showHost={showHost} src={src} />
+            <TaskLine key={x.id} task={x} active={isActive(x.sessionId)} src={hostId} />
           ))}
           {!q && ended.length > 0 && (
             <button className="old-toggle" onClick={() => setShowEnded(!showEnded)}>
@@ -408,18 +411,18 @@ function BotBlock({ b, src, filter }: { b: BotEntry; src: string; filter: string
               {showEnded ? t('hideEnded') : t('showEnded', { n: ended.length })}
             </button>
           )}
-          {!q && showEnded && ended.map((x) => <TaskLine key={x.id} task={x} active={isActive(x.host, x.sessionId)} showHost={showHost} src={src} />)}
+          {!q && showEnded && ended.map((x) => <TaskLine key={x.id} task={x} active={isActive(x.sessionId)} src={hostId} />)}
         </div>
       )}
     </div>
   );
 }
 
-/** Menu of the events a task came from; ones with a link open it */
 async function sourceMenu(el: HTMLElement, task: TaskRow, src: string) {
   const r = el.getBoundingClientRect();
   try {
-    const list = await botCall<EventRow[]>('tasks.events', { id: task.id }, src);
+    const res = await botCall<{ events: EventRow[] }>('tasks.events', { id: task.id }, src);
+    const list = res.events ?? [];
     const cut = (x: string) => (x.length > 80 ? x.slice(0, 80) + '…' : x);
     openMenu(
       { clientX: r.left, clientY: r.bottom + 2 },
@@ -435,67 +438,397 @@ async function sourceMenu(el: HTMLElement, task: TaskRow, src: string) {
   }
 }
 
-/** Open the new-session page in Bot mode, on a connected host the source's desktop can reach */
-export function newBot(src: string) {
-  const hosts = getState().hosts.filter((h) => h.status.status === 'connected' && unmapHost(src, h.config.id) !== null);
-  const pick = hosts.find((h) => unmapHost(src, h.config.id) === 'local') ?? hosts[0];
-  if (!pick) {
-    toast(t('noHostForBot'), 'error');
-    return;
-  }
-  openNewSession({ hostId: pick.config.id, bot: { src } });
-}
-
-/** A configuration change the Bot asked for, waiting for the owner: what changes and why, confirm or decline */
-export function PendingCard({ bot, src, bare }: { bot: BotEntry; src: string; bare?: boolean }) {
-  const p = bot.pendingChange;
-  const [busy, setBusy] = useState(false);
-  if (!p) return null;
-  const answer = async (approve: boolean) => {
-    setBusy(true);
-    try {
-      await botCall('bots.confirmChange', { botId: bot.config.id, id: p.id, approve }, src);
-    } catch (e) {
-      errorToast(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-  const items = p.items.map((i) =>
-    i === 'accept'
-      ? t('changeAccept')
-      : i === 'allow'
-        ? t('changeAllow')
-        : i === 'approval'
-          ? t('changeApproval')
-          : i === 'computerUse'
-            ? t('changeComputerUse')
-            : t('changePermission'),
-  );
-  const card = (
-    <div className="bot-approval bot-confirm">
-      <div className="bot-approval-head">
-        <span className="bot-approval-icon">
-          <Icon name="settings" size={13} />
-        </span>
-        <span className="bot-approval-title">{t('confirmChangeTitle', { items: items.join(t('listSep')) })}</span>
-      </div>
-      {p.summary && <div className="bot-approval-text">{p.summary}</div>}
-      <div className="bot-approval-actions">
-        <span className="bot-bar-fill" />
-        <button className="btn small" disabled={busy} onClick={() => answer(false)}>
-          {t('decline')}
-        </button>
-        <button className="btn small primary" disabled={busy} onClick={() => answer(true)}>
-          {t('confirmChange')}
-        </button>
+/** Instant Bot chat shell rendered on frame 0 while `bots.create` initializes the session, then seamlessly replaced by `SessionView`. */
+export function BotCreatingView({ name, tool }: { name: string; tool: ToolKind }) {
+  useLang();
+  return (
+    <div className="session-split">
+      <div className="session-view">
+        <header className="session-head">
+          <button
+            className="icon-btn show-mobile session-nav-btn"
+            onClick={() => setState({ sidebarOpen: true })}
+            aria-label={t('bots')}
+          >
+            <Icon name="menu" />
+          </button>
+          <ToolBadge tool={tool} size={20} />
+          <div className="session-meta">
+            <div className="session-title-row">
+              <div className="session-name truncate">{name}</div>
+              <span className="status-chip st-starting">{t('botStarting')}</span>
+            </div>
+            <div className="muted small truncate">{TOOL_LABEL[tool]}</div>
+          </div>
+        </header>
+        <div className="bot-chat-strip">
+          <div className="bot-strip-left">
+            <span className="bot-strip-link bot-strip-add">
+              <Icon name="plus" size={11} />
+              <span>{t('connectAppBtn')}</span>
+            </span>
+          </div>
+          <div className="bot-strip-right">
+            <span className="bot-strip-link">
+              <span>{t('funnelChipEmpty')}</span>
+            </span>
+          </div>
+        </div>
+        <div className="session-body-split">
+          <div className="session-chat-col">
+            <div className="chat modern">
+              <div className="chat-inner">
+                <div className="empty bot-greeting-wait">
+                  <span className="spinner mini" />
+                  <span>{t('botOnboardingWaiting')}</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   );
-  return bare ? card : <div className="bot-approvals">{card}</div>;
 }
 
-/** Interactive decision card for a task waiting on a plan/choice from the owner (`tasks.answer`) */
+let creatingBot = false;
+
+/** Create a new Bot immediately: jump straight into the Bot chat shell on frame 0 (zero start page!) and let AI speak first. */
+export async function newBot(src = 'local', pickedTool?: ToolKind): Promise<boolean> {
+  if (creatingBot) return false;
+  const hostId = normSrc(src);
+  const hosts = getState().hosts.filter((h) => h.status.status === 'connected');
+  const pick = hosts.find((h) => h.config.id === hostId) ?? hosts[0];
+  if (!pick) {
+    toast(t('noHostForBot'), 'error');
+    return false;
+  }
+  const targetHostId = pick.config.id;
+  const tools = pick.status.hello?.tools ?? [];
+  const ctx = { isBot: true };
+  const visible = selectableTools(tools, ctx);
+  if (tools.length > 0 && visible.length === 0) {
+    toast(t('noAiToolForBot'), 'error');
+    return false;
+  }
+  const tool =
+    pickedTool && (visible.length === 0 || visible.some((item) => item.kind === pickedTool))
+      ? pickedTool
+      : resolveInitialTool({
+          lastTool: lsGet<ToolKind>('last-bot-tool', lsGet<ToolKind>('last-tool', 'claude')),
+          tools,
+          ctx,
+        });
+  lsSet('last-bot-tool', tool);
+  const prefs =
+    lsGet<Record<string, { perm?: string; model?: string; effort?: string }>>('new-session-prefs', {})[tool] ?? {};
+  const model = (prefs.model ?? '').split('[')[0] || undefined;
+  const effort = prefs.effort || undefined;
+  const perm = prefs.perm && permModes(tool, 'structured').some((x) => x[0] === prefs.perm) ? prefs.perm : 'default';
+
+  const existing = botsState().byHost[targetHostId]?.list ?? [];
+  const baseName: string = t('defaultBotName');
+  const used = new Set(existing.map((b) => b.config.name.trim()));
+  let name: string = baseName;
+  for (let n = 2; used.has(name); n++) {
+    name = `${baseName} ${n}`;
+  }
+
+  creatingBot = true;
+  // Open the Bot chat dialog immediately (0ms) — never show any creation start page or linger on the previous screen
+  navigate({ kind: 'botCreating', hostId: targetHostId, name, tool });
+  try {
+    const r = await botCall<{ botId: string; sessionId?: string | null }>(
+      'bots.create',
+      {
+        cwd: '',
+        tool,
+        name,
+        role: '',
+        lang: getLang(),
+        onboard: true,
+        model,
+        effort,
+        permissionMode: perm,
+      },
+      targetHostId,
+    );
+    await refreshBots(targetHostId).catch(() => {});
+    if (getState().view.kind === 'botCreating') {
+      replaceView(
+        r.sessionId
+          ? { kind: 'session', hostId: targetHostId, sessionId: r.sessionId }
+          : { kind: 'bot', botId: r.botId, src: targetHostId },
+      );
+    }
+    return true;
+  } catch (e) {
+    errorToast(e);
+    if (getState().view.kind === 'botCreating') goBack();
+    return false;
+  } finally {
+    creatingBot = false;
+  }
+}
+
+function expiresLabel(expiresAt?: number | null) {
+  if (!expiresAt) return '';
+  const min = Math.max(0, Math.round((expiresAt - Date.now()) / 60_000));
+  return min >= 60 ? t('expiresInHours', { n: Math.floor(min / 60), m: min % 60 }) : t('expiresInMinutes', { n: min });
+}
+
+function interactionIcon(kind: string): 'shield' | 'settings' | 'bot' | 'chat' | 'play' | 'key' {
+  switch (kind) {
+    case 'config_change':
+      return 'settings';
+    case 'spawn_task':
+      return 'play';
+    case 'task_decision':
+      return 'bot';
+    case 'claim_owner':
+      return 'key';
+    case 'reply':
+    case 'send':
+      return 'chat';
+    default:
+      return 'shield';
+  }
+}
+
+function interactionKindLabel(kind: string): string {
+  switch (kind) {
+    case 'reply':
+      return t('interKindReply');
+    case 'send':
+      return t('interKindSend');
+    case 'tool':
+      return t('interKindTool');
+    case 'spawn_task':
+      return t('interKindSpawnTask');
+    case 'task_decision':
+      return t('interKindTaskDecision');
+    case 'config_change':
+      return t('interKindConfigChange');
+    case 'claim_owner':
+      return t('interKindClaimOwner');
+    default:
+      return t('interKindConfirm');
+  }
+}
+
+/** Unified human-in-the-loop Interaction card (supports approve, always allow, reject, custom options, inline edit, comment). */
+export function InteractionCard({ item, src, compact }: { item: InteractionRow; src: string; compact?: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const initialDraft =
+    typeof item.payload?.text === 'string'
+      ? item.payload.text
+      : item.details ?? item.summary;
+  const [editedText, setEditedText] = useState(initialDraft);
+  const [comment, setComment] = useState('');
+  const [showDetails, setShowDetails] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setBusy(false);
+    setEditing(false);
+    setEditedText(initialDraft);
+    setComment('');
+    setShowDetails(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [item.id]);
+
+  const resolve = async (decision: string, optionId?: string) => {
+    setBusy(true);
+    try {
+      await botCall(
+        'interactions.resolve',
+        {
+          id: item.id,
+          decision,
+          optionId: optionId || undefined,
+          editedText: editing && editedText.trim() ? editedText : undefined,
+          comment: comment.trim() || undefined,
+        },
+        src,
+      );
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      if (mountedRef.current) setBusy(false);
+    }
+  };
+
+  const customOpts = (item.options ?? []).filter((o) => !['allow_once', 'allow_always', 'reject'].includes(o.id));
+  const hasCustomOpts = customOpts.length > 0;
+
+  if (item.kind === 'claim_owner') {
+    const connId = typeof item.payload?.connectorId === 'string' ? item.payload.connectorId : '';
+    const senderName = typeof item.payload?.senderName === 'string' ? item.payload.senderName : '';
+    const senderId = typeof item.payload?.senderId === 'string' ? item.payload.senderId : '';
+    const sampleText = typeof item.payload?.sampleText === 'string' ? item.payload.sampleText.trim() : '';
+    const who = senderName || senderId || connId;
+    const sampleLine = sampleText ? t('claimOwnerSample', { sender: who, text: sampleText }) : t('claimOwnerNoSample', { sender: who });
+    return (
+      <div className={`bot-approval bot-interaction bot-claim-card ${compact ? 'compact' : ''}`}>
+        <div className="bot-approval-head">
+          <ConnectorAppIcon iconKey={normalizeIconKey(connId || 'feishu')} size="xs" />
+          <span className="pill bot-claim-pill">{t('interKindClaimOwner')}</span>
+          <span className="bot-approval-title truncate">{t('claimOwnerTitle', { sender: who })}</span>
+          <span className="bot-bar-fill" />
+          {item.expiresAt && (
+            <span className="bot-approval-time" title={fmtTime(item.createdAt)}>
+              {expiresLabel(item.expiresAt)}
+            </span>
+          )}
+        </div>
+        <div className="bot-approval-text">{sampleLine}</div>
+        <div className="muted small">
+          {t('claimOwnerHint', { sender: who })}
+        </div>
+        <div className="bot-approval-actions wrap">
+          <span className="bot-bar-fill" />
+          <button type="button" className="btn small" disabled={busy} onClick={() => resolve('reject')}>
+            {t('claimOwnerNotMe')}
+          </button>
+          <button type="button" className="btn small primary" disabled={busy} onClick={() => resolve('allow_once')}>
+            <Icon name="check" size={12} /> {t('claimOwnerConfirm')}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className={`bot-approval bot-interaction ${compact ? 'compact' : ''}`}>
+      <div className="bot-approval-head">
+        <span className="bot-approval-icon">
+          <Icon name={interactionIcon(item.kind)} size={13} />
+        </span>
+        <span className="pill">{interactionKindLabel(item.kind)}</span>
+        <span className="bot-approval-title truncate">{item.title}</span>
+        <span className="bot-bar-fill" />
+        {item.expiresAt && (
+          <span className="bot-approval-time" title={fmtTime(item.createdAt)}>
+            {expiresLabel(item.expiresAt)}
+          </span>
+        )}
+      </div>
+
+      {editing ? (
+        <textarea
+          className="bot-approval-edit"
+          autoFocus
+          value={editedText}
+          rows={Math.min(10, Math.max(3, editedText.split('\n').length + 1))}
+          onChange={(e) => setEditedText(e.target.value)}
+        />
+      ) : (
+        <div className="bot-approval-text">{item.summary}</div>
+      )}
+
+      {!editing && item.details && item.details.trim() !== item.summary.trim() && (
+        <div>
+          <button className="link-btn small" type="button" onClick={() => setShowDetails(!showDetails)}>
+            {showDetails ? t('hideInput') : t('showInput')}
+          </button>
+          {showDetails && <pre className="bot-approval-input">{item.details}</pre>}
+        </div>
+      )}
+
+      {!compact && (
+        <input
+          type="text"
+          className="bot-question-input"
+          value={comment}
+          placeholder={t('interactionCommentPlaceholder')}
+          onChange={(e) => setComment(e.target.value)}
+          disabled={busy}
+        />
+      )}
+
+      <div className="bot-approval-actions wrap">
+        {item.allowEdit && !editing && (
+          <button className="btn small ghost" type="button" disabled={busy} onClick={() => setEditing(true)}>
+            <Icon name="edit" size={13} /> {t('edit')}
+          </button>
+        )}
+        {editing && (
+          <button className="btn small ghost" type="button" disabled={busy} onClick={() => setEditing(false)}>
+            {t('cancelEdit')}
+          </button>
+        )}
+        <span className="bot-bar-fill" />
+        {hasCustomOpts ? (
+          <>
+            {customOpts.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                className={`btn small ${opt.style === 'primary' ? 'primary' : opt.style === 'danger' ? 'danger' : ''}`}
+                disabled={busy}
+                onClick={() => resolve('option', opt.id)}
+              >
+                {opt.label}
+              </button>
+            ))}
+            <button type="button" className="btn small" disabled={busy} onClick={() => resolve('reject')}>
+              {t('reject')}
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="btn small" disabled={busy} onClick={() => resolve('reject')}>
+              {t('reject')}
+            </button>
+            {item.allowAlways && (
+              <button type="button" className="btn small" disabled={busy} onClick={() => resolve('allow_always')}>
+                {t('allowAlways')}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn small primary"
+              disabled={busy || (editing && !editedText.trim())}
+              onClick={() => resolve('allow_once')}
+            >
+              {editing ? t('approveEdited') : t('approveOnce')}
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Pending unified Interactions of a Bot, oldest first */
+export function InteractionCards({ bot, src, inline }: { bot: BotEntry; src: string; inline?: boolean }) {
+  const [all, setAll] = useState(false);
+  const list = pendingInteractions(bot);
+  if (list.length === 0) return null;
+  const shown = all ? list : list.slice(0, inline ? 5 : 1);
+  return (
+    <div className={`bot-approvals ${inline ? 'inline' : ''}`}>
+      {shown.map((item) => (
+        <InteractionCard key={item.id} item={item} src={src} />
+      ))}
+      {list.length > shown.length && (
+        <button className="link-btn small bot-approvals-more" onClick={() => setAll(!all)}>
+          {all ? t('approvalsFold') : t('approvalsMore', { n: list.length - shown.length })}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** Fallback decision card for blocked tasks without a corresponding task_decision Interaction */
 export function TaskQuestionCard({
   task,
   src,
@@ -512,10 +845,19 @@ export function TaskQuestionCard({
   const [selected, setSelected] = useState<string>(options[0] ?? '');
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     setSelected(options[0] ?? '');
     setNote('');
+    setBusy(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [task.id, report?.at]);
 
@@ -529,11 +871,10 @@ export function TaskQuestionCard({
       await botCall('tasks.answer', { id: task.id, answer: combined }, src);
     } catch (e) {
       errorToast(e);
-      setBusy(false);
+    } finally {
+      if (mountedRef.current) setBusy(false);
     }
   };
-  const sopName = typeof task.spec.sopName === 'string' ? task.spec.sopName : undefined;
-  const sopVersion = typeof task.spec.sopVersion === 'number' ? task.spec.sopVersion : undefined;
   const showSummary = !!report.summary && report.summary.trim() !== report.question.trim();
 
   return (
@@ -550,22 +891,8 @@ export function TaskQuestionCard({
         ) : (
           <span className="bot-approval-src truncate">{task.title}</span>
         )}
-        {sopName && (
-          <span className="pill bot-sop-pill">
-            {sopName}
-            {sopVersion !== undefined && ` · v${sopVersion}`}
-          </span>
-        )}
-        <span className="bot-bar-fill" />
-        {taskMode(task) === 'repo' && <span className="pill">{t('modeRepo')}</span>}
       </div>
       {showSummary && <div className="bot-question-summary muted small">{report.summary}</div>}
-      {!compact && report.details && (
-        <details className="bot-question-details">
-          <summary>{t('questionDetails')}</summary>
-          <pre>{report.details}</pre>
-        </details>
-      )}
       <div className="bot-approval-text">{report.question}</div>
       {options.length > 0 && (
         <div className="bot-question-options" role="radiogroup">
@@ -600,7 +927,6 @@ export function TaskQuestionCard({
   );
 }
 
-/** Banner shown after the owner clicked a decision on a `repo` task while waiting for the Bot to act */
 export function TaskAnsweredBanner({ task }: { task: TaskRow }) {
   const ans = task.lastReport?.answered;
   if (!ans) return null;
@@ -612,283 +938,16 @@ export function TaskAnsweredBanner({ task }: { task: TaskRow }) {
   );
 }
 
-/** Minutes left before an undecided draft is dropped (the engine drops them after 2 hours) */
-function expiresIn(createdAt: number) {
-  const min = Math.max(0, Math.round((createdAt + 2 * 3600_000 - Date.now()) / 60_000));
-  return min >= 60 ? t('expiresInHours', { n: Math.floor(min / 60), m: min % 60 }) : t('expiresInMinutes', { n: min });
-}
-
-/** One draft: the message it answers, what would go out (a reply can be edited first), approve or reject */
-function ApprovalCard({ a, src }: { a: Approval; src: string }) {
-  const [busy, setBusy] = useState(false);
-  const [text, setText] = useState<string | null>(null);
-  const [showInput, setShowInput] = useState(false);
-  const answer = async (approve: boolean) => {
-    setBusy(true);
-    try {
-      await botCall('bots.approve', { id: a.id, approve, text: approve && text !== null ? text : null }, src);
-    } catch (e) {
-      errorToast(e);
-      setBusy(false);
-    }
-  };
-  const reply = a.kind === 'reply';
-  const edited = text !== null && text.trim() !== a.text.trim();
-  const hasInput = !reply && a.input != null && !(typeof a.input === 'object' && Object.keys(a.input as object).length === 0);
-  return (
-    <div className="bot-approval">
-      <div className="bot-approval-head">
-        <span className="bot-approval-icon">
-          <Icon name="shield" size={13} />
-        </span>
-        <span className="bot-approval-title">{reply ? t('approvalReplyTitle') : t('approvalToolTitle')}</span>
-        {(a.source || a.instanceId) && <span className="bot-approval-src truncate">{a.source || a.instanceId}</span>}
-        <span className="bot-bar-fill" />
-        <span className="bot-approval-time" title={fmtTime(a.createdAt)}>
-          {expiresIn(a.createdAt)}
-        </span>
-      </div>
-      {reply && a.quote && (
-        <div className="bot-approval-quote">
-          {a.quoteFrom && <span className="bot-approval-who">{a.quoteFrom}</span>}
-          <span className="bot-approval-quote-text">{a.quote}</span>
-        </div>
-      )}
-      {text !== null ? (
-        <textarea
-          className="bot-approval-edit"
-          autoFocus
-          value={text}
-          rows={Math.min(10, Math.max(3, text.split('\n').length + 1))}
-          onChange={(e) => setText(e.target.value)}
-        />
-      ) : (
-        <div className="bot-approval-text">{a.text}</div>
-      )}
-      {!reply && a.tool && (
-        <div className="bot-approval-tool">
-          <span className="mono">{a.tool}</span>
-          {hasInput && (
-            <button className="link-btn small" onClick={() => setShowInput(!showInput)}>
-              {showInput ? t('hideInput') : t('showInput')}
-            </button>
-          )}
-        </div>
-      )}
-      {showInput && <pre className="bot-approval-input">{JSON.stringify(a.input, null, 2)}</pre>}
-      <div className="bot-approval-actions">
-        {reply && text === null && (
-          <button className="btn small ghost" disabled={busy} onClick={() => setText(a.text)}>
-            <Icon name="edit" size={13} /> {t('edit')}
-          </button>
-        )}
-        {text !== null && (
-          <button className="btn small ghost" disabled={busy} onClick={() => setText(null)}>
-            {t('cancelEdit')}
-          </button>
-        )}
-        <span className="bot-bar-fill" />
-        <button className="btn small" disabled={busy} onClick={() => answer(false)}>
-          {t('reject')}
-        </button>
-        <button className="btn small primary" disabled={busy || (text !== null && !text.trim())} onClick={() => answer(true)}>
-          {reply ? (edited ? t('approveEdited') : t('approveSend')) : t('approveRun')}
-        </button>
-      </div>
-    </div>
-  );
-}
-
-/** Drafts of a Bot waiting for the owner: the oldest first, the rest folded */
-export function ApprovalCards({ bot, src, inline }: { bot: BotEntry; src: string; inline?: boolean }) {
-  const [all, setAll] = useState(false);
-  const list = [...(bot.approvals ?? [])].sort((x, y) => x.createdAt - y.createdAt);
-  if (list.length === 0) return null;
-  const shown = all ? list : list.slice(0, 1);
-  return (
-    <div className={`bot-approvals ${inline ? 'inline' : ''}`}>
-      {shown.map((a) => (
-        <ApprovalCard key={a.id} a={a} src={src} />
-      ))}
-      {list.length > 1 && (
-        <button className="link-btn small bot-approvals-more" onClick={() => setAll(!all)}>
-          {all ? t('approvalsFold') : t('approvalsMore', { n: list.length - 1 })}
-        </button>
-      )}
-    </div>
-  );
-}
-
-/** Secrets of one connector instance: password fields that go straight to the desktop app's connector configuration */
-function SecretForm({ bot, card, src }: { bot: BotEntry; card: SecretCard; src: string }) {
-  const [values, setValues] = useState<Record<string, string>>({});
-  const [shown, setShown] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const en = isEn();
-  const filled = card.fields.filter((f) => values[f.key]?.trim());
-  // Every missing required one must be entered; for a requested replacement, at least one
-  const ready = filled.length > 0 && card.fields.every((f) => !f.missing || values[f.key]?.trim());
-  const save = async () => {
-    setBusy(true);
-    try {
-      const r: any = await botCall('bots.fillSecrets', { botId: bot.config.id, instanceId: card.instanceId, values }, src);
-      setValues({});
-      toast(r?.enabled ? t('secretSavedOn', { name: card.name }) : t('secretSaved', { name: card.name }), 'info');
-    } catch (e) {
-      errorToast(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-  const dismiss = async () => {
-    setBusy(true);
-    try {
-      await botCall('bots.dismissSecret', { botId: bot.config.id, id: card.requestId }, src);
-    } catch (e) {
-      errorToast(e);
-      setBusy(false);
-    }
-  };
-  return (
-    <div className="bot-approval bot-secret">
-      <div className="bot-approval-head">
-        <span className="bot-approval-icon">
-          <Icon name="key" size={13} />
-        </span>
-        <span className="bot-approval-title">{card.requestId ? t('secretReplaceTitle') : t('secretNeededTitle')}</span>
-        <span className="bot-approval-src truncate">{card.name}</span>
-      </div>
-      {card.reason && <div className="bot-approval-text">{card.reason}</div>}
-      <form
-        className="bot-secret-fields"
-        autoComplete="off"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (ready && !busy) void save();
-        }}
-      >
-        {card.fields.map((f) => {
-          const title = (en && f.titleEn) || f.title || f.key;
-          const hint = (en && f.descriptionEn) || f.description;
-          return (
-            <label key={f.key} className="bot-secret-field">
-              <span className="bot-secret-label">{title}</span>
-              <input
-                type={shown ? 'text' : 'password'}
-                autoComplete="new-password"
-                spellCheck={false}
-                className="mono"
-                value={values[f.key] ?? ''}
-                placeholder={f.missing ? '' : t('secretKeepPlaceholder')}
-                onChange={(e) => setValues({ ...values, [f.key]: e.target.value })}
-              />
-              {hint && <span className="muted small">{hint}</span>}
-            </label>
-          );
-        })}
-        <div className="bot-secret-note muted small">
-          <Icon name="shield" size={12} /> {t('secretNote')}
-        </div>
-        <div className="bot-approval-actions">
-          <button type="button" className="btn small ghost" onClick={() => setShown(!shown)}>
-            <Icon name="eye" size={13} /> {shown ? t('secretHide') : t('secretShow')}
-          </button>
-          <span className="bot-bar-fill" />
-          {card.requestId && (
-            <button type="button" className="btn small" disabled={busy} onClick={dismiss}>
-              {t('secretDismiss')}
-            </button>
-          )}
-          <button type="submit" className="btn small primary" disabled={busy || !ready}>
-            {t('secretSave')}
-          </button>
-        </div>
-      </form>
-    </div>
-  );
-}
-
-/** Connector instances of a Bot waiting for the owner's secrets */
-export function SecretCards({ bot, src, inline }: { bot: BotEntry; src: string; inline?: boolean }) {
-  const list = bot.secrets ?? [];
-  if (list.length === 0) return null;
-  return (
-    <div className={`bot-approvals ${inline ? 'inline' : ''}`}>
-      {list.map((c) => (
-        <SecretForm key={c.instanceId} bot={bot} card={c} src={src} />
-      ))}
-    </div>
-  );
-}
-
-/** Unified priority deck under the Bot session bar: keeps only the most urgent card expanded on narrow/mobile viewports */
-function NeedsYouDeck({ bot, src }: { bot: BotEntry; src: string }) {
-  const [expanded, setExpanded] = useState(false);
-  const questions = questionTasks(bot);
-  const answered = answeredWaitingTasks(bot);
-  const approvals = [...(bot.approvals ?? [])].sort((x, y) => x.createdAt - y.createdAt);
-  const secrets = bot.secrets ?? [];
-
-  const cards: { key: string; label: string; node: React.ReactNode }[] = [];
-  if (bot.pendingChange) {
-    cards.push({
-      key: `pending-${bot.pendingChange.id}`,
-      label: bot.pendingChange.summary || t('confirmChange'),
-      node: <PendingCard bot={bot} src={src} bare />,
-    });
-  }
-  for (const sc of secrets) {
-    cards.push({
-      key: `secret-${sc.instanceId}`,
-      label: sc.name,
-      node: <SecretForm bot={bot} card={sc} src={src} />,
-    });
-  }
-  for (const qt of questions) {
-    cards.push({
-      key: `q-${qt.id}`,
-      label: qt.title,
-      node: <TaskQuestionCard task={qt} src={src} showTaskLink />,
-    });
-  }
-  for (const ap of approvals) {
-    cards.push({
-      key: `ap-${ap.id}`,
-      label: ap.text.slice(0, 40),
-      node: <ApprovalCard a={ap} src={src} />,
-    });
-  }
-
-  if (cards.length === 0 && answered.length === 0) return null;
-  const shown = expanded ? cards : cards.slice(0, 1);
-  return (
-    <div className="bot-approvals">
-      {shown.map((c) => (
-        <div key={c.key}>{c.node}</div>
-      ))}
-      {cards.length > 1 && (
-        <button className="link-btn small bot-approvals-more" onClick={() => setExpanded(!expanded)}>
-          {expanded ? t('deckFold') : t('deckMore', { n: cards.length - 1, next: cards[1].label })}
-        </button>
-      )}
-      {answered.map((x) => (
-        <TaskAnsweredBanner key={x.id} task={x} />
-      ))}
-    </div>
-  );
-}
-
 /** Bar under the session header for a Bot's own session or one of its tasks */
-export function SessionBotBar({ info }: { info: SessionInfo }) {
+export function SessionBotBar({ hostId, info }: { hostId: string; info: SessionInfo }) {
   useLang();
-  const view = useStore((s) => s.view);
   const link = info.bot;
-  // Subscribe to list changes; the source of the session's desktop app may appear later
-  const src = useBots(() => sourceOf(link?.clientId));
-  const list = useBotList(src ?? '');
-  const bot = src === null || !link ? undefined : list?.find((b) => b.config.id === link.botId);
+  const list = useBotList(hostId);
+  const bot = link ? list?.find((b) => b.config.id === link.botId) : undefined;
   if (!link) return null;
-  if (src === null || !bot) {
+  if (!bot) {
+    // Still loading this host's bot list; avoid flashing "running on another device" transiently
+    if (list === null) return null;
     return (
       <div className="bot-bar">
         <Icon name="bot" size={14} />
@@ -900,27 +959,25 @@ export function SessionBotBar({ info }: { info: SessionInfo }) {
     const task = bot.tasks.find((x) => x.id === link.taskId);
     const isPrior = !!task && !!task.sessionId && task.sessionId !== info.id;
     const active = task ? ACTIVE_TASK.includes(task.state) : false;
-    const hasQuestion = !!task && !isPrior && !info.pending && isQuestionTask(task);
+    const taskInter = task ? pendingInteractions(bot).find((i) => i.kind === 'task_decision' && i.taskId === task.id) : undefined;
+    const hasQuestion = !!task && !isPrior && !info.pending && !taskInter && isQuestionTask(task);
     const hasAnswered = !!task && !isPrior && task.state === 'needsYou' && !task.manual && !!task.lastReport?.answered;
     const waitingExternal = !!task && !isPrior && task.state === 'needsYou' && !task.manual && !info.pending;
     const sopName = typeof task?.spec.sopName === 'string' ? task.spec.sopName : undefined;
-    const sopVersion = typeof task?.spec.sopVersion === 'number' ? task.spec.sopVersion : undefined;
     const priors = Array.isArray(task?.spec.priorSessions) ? task!.spec.priorSessions : [];
-    const currentHostId = view.kind === 'session' ? view.hostId : (task ? localHost(src, task.host) : null);
-    const canDiff = !!task && !isPrior && !!currentHostId && (!!task.worktree || task.state === 'ready' || task.state === 'reviewing');
+    const canDiff = !!task && !isPrior && (!!task.worktree || task.state === 'ready' || task.state === 'reviewing');
 
     return (
       <>
         <div className="bot-bar">
           <Icon name="bot" size={14} />
-          <button className="link-btn" onClick={() => navigate({ kind: 'bot', botId: bot.config.id, src })}>
+          <button className="link-btn" onClick={() => navigate({ kind: 'bot', botId: bot.config.id, src: hostId })}>
             {bot.config.name}
           </button>
           {task && <span className={`pill bot-task-${task.state}`}>{taskStateLabel(task.state)}</span>}
           {sopName && (
             <span className="pill bot-sop-pill" title={t('sopLabel')}>
               <Icon name="outline" size={11} /> {sopName}
-              {sopVersion !== undefined && ` · v${sopVersion}`}
             </span>
           )}
           {task?.spec.computerUse === true && (
@@ -929,22 +986,17 @@ export function SessionBotBar({ info }: { info: SessionInfo }) {
             </span>
           )}
           {task?.manual && !isPrior && <span className="muted small">{t('manualHint')}</span>}
-          {waitingExternal && !hasQuestion && task?.lastReport?.question && (
-            <span className="muted small truncate" title={task.lastReport.question}>
-              {task.lastReport.question}
-            </span>
-          )}
           {!isPrior && priors.length > 0 && task && (
             <button
               className="btn small"
-              onClick={() => openOn(src, task.host, priors[priors.length - 1].sessionId)}
+              onClick={() => openOn(hostId, task.host, priors[priors.length - 1].sessionId)}
               title={t('openPriorPhaseHint')}
             >
               <Icon name="history" size={12} /> {t('priorPhase', { n: priors.length })}
             </button>
           )}
           {task && task.eventIds.length > 0 && (
-            <button className="btn small" onClick={(e) => sourceMenu(e.currentTarget, task, src)}>
+            <button className="btn small" onClick={(e) => sourceMenu(e.currentTarget, task, hostId)}>
               {t('sources', { n: task.eventIds.length })}
             </button>
           )}
@@ -959,23 +1011,32 @@ export function SessionBotBar({ info }: { info: SessionInfo }) {
           ) : null}
           <span className="bot-bar-fill" />
           {canDiff && (
-            <button className="btn small" onClick={() => showChanges(currentHostId, info.id)}>
+            <button className="btn small" onClick={() => showChanges(hostId, info.id)}>
               <Icon name="diff" size={12} /> {t('viewDiff')}
             </button>
           )}
-          {waitingExternal && !hasQuestion && !hasAnswered && (
-            <button className="btn small primary" onClick={() => run(botCall('tasks.continue', { id: task.id }, src))}>
+          {waitingExternal && !taskInter && !hasQuestion && !hasAnswered && (
+            <button className="btn small primary" onClick={() => run(botCall('tasks.continue', { id: task.id }, hostId))}>
               <Icon name="play" size={12} /> {t('continueTask')}
             </button>
           )}
           {task && !isPrior && active && task.manual && (
-            <button className="btn small" onClick={() => run(botCall('tasks.handBack', { id: task.id }, src))}>
+            <button className="btn small" onClick={() => run(botCall('tasks.handBack', { id: task.id }, hostId))}>
               {t('handBack')}
             </button>
           )}
           {task && !isPrior && task.state !== 'done' && (
-            <button className="btn small" onClick={() => run(botCall('tasks.markDone', { id: task.id }, src))}>
+            <button className="btn small" onClick={() => run(botCall('tasks.markDone', { id: task.id }, hostId))}>
               <Icon name="check" size={12} /> {t('markDone')}
+            </button>
+          )}
+          {task && !isPrior && Boolean((task.spec as Record<string, unknown> | undefined)?.adopted) && (
+            <button
+              className="btn small ghost"
+              onClick={() => run(botCall('bots.releaseSession', { taskId: task.id }, hostId))}
+              title={t('releaseSessionHint')}
+            >
+              {t('releaseSessionBtn')}
             </button>
           )}
           {task && (
@@ -984,7 +1045,7 @@ export function SessionBotBar({ info }: { info: SessionInfo }) {
               title={t('more')}
               onClick={(e) => {
                 const r = e.currentTarget.getBoundingClientRect();
-                openMenu({ clientX: r.left, clientY: r.bottom + 2 }, taskMenu(task, src));
+                openMenu({ clientX: r.left, clientY: r.bottom + 2 }, taskMenu(task, hostId));
               }}
             >
               <Icon name="more" size={15} />
@@ -996,14 +1057,19 @@ export function SessionBotBar({ info }: { info: SessionInfo }) {
             <Icon name="history" size={13} />
             <span className="truncate">{t('priorPhaseBanner')}</span>
             <span className="bot-bar-fill" />
-            <button className="btn small primary" onClick={() => openOn(src, task.host, task.sessionId!)}>
+            <button className="btn small primary" onClick={() => openOn(hostId, task.host, task.sessionId!)}>
               <Icon name="forward" size={12} /> {t('goToCurrentPhase')}
             </button>
           </div>
         )}
+        {taskInter && (
+          <div className="bot-approvals">
+            <InteractionCard key={taskInter.id} item={taskInter} src={hostId} />
+          </div>
+        )}
         {hasQuestion && task && (
           <div className="bot-approvals">
-            <TaskQuestionCard task={task} src={src} />
+            <TaskQuestionCard key={`${task.id}:${task.lastReport?.at ?? 0}`} task={task} src={hostId} />
           </div>
         )}
         {hasAnswered && task && (
@@ -1014,54 +1080,647 @@ export function SessionBotBar({ info }: { info: SessionInfo }) {
       </>
     );
   }
+  return <BotChatTopBar bot={bot} hostId={hostId} />;
+}
+
+/** Flat, card-free 1-line inline bar for pending Bot confirmations/owner claims inside Bot chat (details expand flat without duplicating buttons). */
+function BotInlineActionBar({ bot, src }: { bot: BotEntry; src: string }) {
+  const interactions = pendingInteractions(bot);
+  const questions = questionTasks(bot);
+  const total = interactions.length + questions.length;
+  const [idx, setIdx] = useState(0);
+  const [expanded, setExpanded] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editedText, setEditedText] = useState('');
+
+  const safeIdx = total === 0 ? 0 : Math.min(idx, total - 1);
+  const isInter = safeIdx < interactions.length;
+  const inter = total > 0 && isInter ? interactions[safeIdx] : null;
+  const qTask = total > 0 && !isInter ? questions[safeIdx - interactions.length] : null;
+  const activeKey = inter ? `i:${inter.id}` : qTask ? `q:${qTask.id}:${qTask.lastReport?.at ?? 0}` : '';
+
+  useEffect(() => {
+    setIdx((cur) => (total === 0 ? 0 : Math.min(cur, total - 1)));
+  }, [total]);
+
+  useEffect(() => {
+    setExpanded(false);
+    setEditing(false);
+    setEditedText('');
+  }, [activeKey]);
+
+  if (total === 0) return null;
+
+  const quickResolve = async (item: InteractionRow, decision: string, optionId?: string, nextText?: string) => {
+    setBusy(true);
+    try {
+      await botCall(
+        'interactions.resolve',
+        {
+          id: item.id,
+          decision,
+          optionId: optionId || undefined,
+          editedText: nextText && nextText.trim() ? nextText : undefined,
+        },
+        src,
+      );
+      setEditing(false);
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  let prompt = '';
+  let rejectLabel: string = t('reject');
+  let approveLabel: string = t('approveOnce');
+  let claimWho = '';
+  let claimSample = '';
+  if (inter) {
+    if (inter.kind === 'claim_owner') {
+      claimWho =
+        (typeof inter.payload?.senderName === 'string' && inter.payload.senderName) ||
+        (typeof inter.payload?.senderId === 'string' && inter.payload.senderId) ||
+        (typeof inter.payload?.connectorId === 'string' && inter.payload.connectorId) ||
+        '';
+      claimSample = typeof inter.payload?.sampleText === 'string' ? inter.payload.sampleText.trim() : '';
+      prompt = t('claimOwnerTitle', { sender: claimWho });
+      rejectLabel = t('claimOwnerNotMe');
+      approveLabel = t('claimOwnerConfirm');
+    } else {
+      prompt = `${interactionKindLabel(inter.kind)} · ${inter.title}`;
+    }
+  } else if (qTask) {
+    prompt = `${qTask.title} · ${qTask.lastReport?.question ?? ''}`;
+  }
+
+  const customOpts = (inter?.options ?? []).filter((o) => !['allow_once', 'allow_always', 'reject'].includes(o.id));
+
   return (
-    <>
-      <div className="bot-bar">
-        <Icon name="bot" size={14} />
-        <span className="truncate">{t('botSessionOf', { name: bot.config.name })}</span>
-        <span className="pill">{botStateLabel(bot.state)}</span>
-        {bot.waiting > 0 && <span className="muted small">{t('waitingItems', { n: bot.waiting })}</span>}
-        <span className="bot-bar-fill" />
-        <button className="btn small" onClick={() => navigate({ kind: 'bot', botId: bot.config.id, src })}>
-          <Icon name="eye" size={13} /> {t('botDetails')}
-        </button>
-        <button
-          className="icon-btn"
-          title={t('more')}
-          onClick={(e) => {
-            const r = e.currentTarget.getBoundingClientRect();
-            openMenu({ clientX: r.left, clientY: r.bottom + 2 }, botMenu(bot, src));
-          }}
-        >
-          <Icon name="more" size={15} />
-        </button>
+    <div className="bot-inline-bar">
+      <div className="bot-inline-row">
+        <span className="bot-inline-dot" aria-hidden="true" />
+        <span className="bot-inline-text truncate" title={prompt}>
+          {prompt}
+        </span>
+        {total > 1 && (
+          <button
+            type="button"
+            className="link-btn small bot-inline-count"
+            onClick={() => {
+              setIdx((cur) => (Math.min(cur, total - 1) + 1) % total);
+              setExpanded(false);
+              setEditing(false);
+              setEditedText('');
+            }}
+          >
+            {safeIdx + 1}/{total}
+          </button>
+        )}
+        <div className="bot-inline-acts">
+          {!(inter && customOpts.length > 0 && !expanded) && (
+            <button
+              type="button"
+              className="link-btn small"
+              onClick={() => setExpanded((v) => !v)}
+            >
+              {expanded ? t('hideDetailsInline') : t('showDetailsInline')}
+            </button>
+          )}
+          {inter && customOpts.length > 0 && !expanded && (
+            <>
+              <button
+                type="button"
+                className="btn small ghost"
+                disabled={busy}
+                onClick={() => void quickResolve(inter, 'reject')}
+              >
+                {rejectLabel}
+              </button>
+              <button
+                type="button"
+                className="btn small primary"
+                disabled={busy}
+                onClick={() => setExpanded(true)}
+              >
+                {t('chooseOptionInline')}
+              </button>
+            </>
+          )}
+          {inter && customOpts.length === 0 && (
+            <>
+              <button
+                type="button"
+                className="btn small ghost"
+                disabled={busy}
+                onClick={() => void quickResolve(inter, 'reject')}
+              >
+                {rejectLabel}
+              </button>
+              <button
+                type="button"
+                className="btn small primary"
+                disabled={busy || (editing && !editedText.trim())}
+                onClick={() => void quickResolve(inter, 'allow_once', undefined, editing ? editedText : undefined)}
+              >
+                {editing ? t('approveEdited') : approveLabel}
+              </button>
+            </>
+          )}
+        </div>
       </div>
-      <NeedsYouDeck bot={bot} src={src} />
-    </>
+      {expanded && (
+        <div className="bot-inline-detail">
+          {inter ? (
+            inter.kind === 'claim_owner' ? (
+              <div className="bot-inline-flat small">
+                <div className="bot-inline-flat-quote">
+                  {claimSample
+                    ? t('claimOwnerSample', { sender: claimWho, text: claimSample })
+                    : t('claimOwnerNoSample', { sender: claimWho })}
+                </div>
+                <div className="muted">
+                  {t('claimOwnerHint', { sender: claimWho })}
+                  {inter.expiresAt ? ` · ${expiresLabel(inter.expiresAt)}` : ''}
+                </div>
+              </div>
+            ) : (
+              <div className="bot-inline-flat small">
+                {editing ? (
+                  <textarea
+                    className="bot-approval-edit"
+                    autoFocus
+                    value={editedText}
+                    rows={Math.min(8, Math.max(3, editedText.split('\n').length + 1))}
+                    onChange={(e) => setEditedText(e.target.value)}
+                  />
+                ) : (
+                  <>
+                    <div className="bot-inline-flat-quote">{inter.summary}</div>
+                    {inter.details && inter.details.trim() !== inter.summary.trim() && (
+                      <pre className="bot-approval-input">{inter.details}</pre>
+                    )}
+                  </>
+                )}
+                <div className="row wrap bot-inline-flat-foot">
+                  {inter.expiresAt && <span className="muted">{expiresLabel(inter.expiresAt)}</span>}
+                  <span className="bot-bar-fill" />
+                  {inter.allowEdit && (
+                    <button
+                      type="button"
+                      className="link-btn small"
+                      disabled={busy}
+                      onClick={() => {
+                        if (!editing) {
+                          const init =
+                            typeof inter.payload?.text === 'string'
+                              ? inter.payload.text
+                              : inter.details ?? inter.summary;
+                          setEditedText(init);
+                          setEditing(true);
+                        } else {
+                          setEditing(false);
+                        }
+                      }}
+                    >
+                      {editing ? t('cancelEdit') : t('edit')}
+                    </button>
+                  )}
+                  {inter.allowAlways && customOpts.length === 0 && (
+                    <button
+                      type="button"
+                      className="btn small"
+                      disabled={busy || (editing && !editedText.trim())}
+                      onClick={() => void quickResolve(inter, 'allow_always', undefined, editing ? editedText : undefined)}
+                    >
+                      {t('allowAlways')}
+                    </button>
+                  )}
+                  {customOpts.length > 0 && (
+                    <>
+                      {customOpts.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`btn small ${opt.style === 'primary' ? 'primary' : opt.style === 'danger' ? 'danger' : ''}`}
+                          disabled={busy}
+                          onClick={() => void quickResolve(inter, 'option', opt.id, editing ? editedText : undefined)}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                      <button
+                        type="button"
+                        className="btn small ghost"
+                        disabled={busy}
+                        onClick={() => void quickResolve(inter, 'reject')}
+                      >
+                        {rejectLabel}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            )
+          ) : qTask ? (
+            <TaskQuestionCard key={`${qTask.id}:${qTask.lastReport?.at ?? 0}`} task={qTask} src={src} showTaskLink compact />
+          ) : null}
+        </div>
+      )}
+    </div>
   );
 }
 
-/** This app's Bots section, then one per remote desktop app */
-export function BotsSections({ filter = '' }: { filter?: string }) {
-  const remotes = useBots((s) => s.remotes);
+/** Ultra-minimal 1-line utility strip for Bot chat: quiet app links + today funnel link + ⋯ menu (zero cards). */
+function BotChatTopBar({ bot, hostId }: { bot: BotEntry; hostId: string }) {
+  const [overview, setOverview] = useState<ConnectorsOverview | null>(null);
+  const [funnelOpen, setFunnelOpen] = useState(false);
+  const reqIdRef = useRef(0);
+
+  const loadOverview = useCallback(() => {
+    const reqId = ++reqIdRef.current;
+    return botCall<ConnectorsOverview>('connectors.list', {}, hostId)
+      .then((res) => {
+        if (reqId !== reqIdRef.current) return;
+        setOverview(res);
+      })
+      .catch(() => {});
+  }, [hostId]);
+
+  useEffect(() => {
+    setOverview(null);
+  }, [hostId]);
+
+  const bindingSig = (bot.bindings ?? []).map((b) => `${b.connectorId}:${b.enabled ? 1 : 0}`).join(',');
+  useEffect(() => {
+    void loadOverview();
+    return () => {
+      reqIdRef.current += 1;
+    };
+  }, [loadOverview, bot.config.id, bindingSig]);
+
+  // Reload bound apps immediately after ConnectAppModalHost connects a connector on this host
+  useEffect(() => {
+    const onChanged = (e: Event) => {
+      const hid = (e as CustomEvent<{ hostId?: string }>).detail?.hostId;
+      if (!hid || normSrc(hid) === normSrc(hostId)) void loadOverview();
+    };
+    window.addEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
+  }, [hostId, loadOverview]);
+
+  const boundExternals = useMemo(() => {
+    if (!overview) return [];
+    return overview.external
+      .filter((e) => e.bindings.some((b) => b.botId === bot.config.id && b.enabled))
+      .map((entry) => ({ entry }));
+  }, [overview, bot.config.id]);
+
+  const unbindConnector = async (connectorId: string, name: string) => {
+    const entry = overview?.external.find((e) => e.connector.id === connectorId);
+    if (!entry) return;
+    if (!(await askConfirm({ title: t('unbindAppTitle', { name }), message: t('unbindAppMessage', { bot: bot.config.name }) }))) {
+      return;
+    }
+    try {
+      const remaining = entry.bindings
+        .filter((b) => b.botId !== bot.config.id)
+        .map((b) => ({ botId: b.botId, enabled: b.enabled, scopes: b.scopes, meta: b.meta ?? {} }));
+      await botCall('connectors.saveBindings', { connectorId, bindings: remaining }, hostId);
+      await loadOverview();
+      notifyConnectorsChanged(hostId);
+      void refreshBots(hostId);
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const f = bot.funnelToday;
+  const filteredTotal = (f?.filtered ?? 0) + (f?.recorded ?? 0);
+  const autoDone = f?.autoDone ?? 0;
+
   return (
     <>
-      <BotsSection src="" filter={filter} />
-      {remotes.map((r) => (
-        <BotsSection key={r.key} src={r.key} filter={filter} />
-      ))}
+      <div className="bot-chat-strip">
+        <div className="bot-strip-left">
+          {boundExternals.map(({ entry }) => {
+            const c = entry.connector;
+            const online = !!entry.live?.online;
+            const dotCls = online ? 'ok' : !c.enabled || entry.live?.health?.state === 'error' ? 'err' : 'idle';
+            return (
+              <button
+                key={c.id}
+                type="button"
+                className="bot-strip-link"
+                title={`${c.name} · ${online ? t('statusOnline') : c.enabled ? t('statusOffline') : t('tileDisabled')}`}
+                onClick={(e) => {
+                  const r = e.currentTarget.getBoundingClientRect();
+                  openMenu({ clientX: r.left, clientY: r.bottom + 4 }, [
+                    {
+                      label: `${c.name} · ${online ? t('statusOnline') : c.enabled ? t('statusOffline') : t('tileDisabled')}`,
+                      icon: 'plug',
+                      disabled: true,
+                      run: () => {},
+                    },
+                    '-',
+                    {
+                      label: t('manageAppPermissions'),
+                      icon: 'settings',
+                      run: () => navigate({ kind: 'connectors', src: hostId }),
+                    },
+                    {
+                      label: t('unbindFromBot'),
+                      icon: 'x',
+                      danger: true,
+                      run: () => void unbindConnector(c.id, c.name),
+                    },
+                  ]);
+                }}
+              >
+                <span className={`conn-dot ${dotCls}`} />
+                <span className="truncate">{c.name}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            className="bot-strip-link bot-strip-add"
+            onClick={() => requestConnectApp(hostId, bot.config.id)}
+          >
+            <Icon name="plus" size={11} />
+            <span>{t('connectAppBtn')}</span>
+          </button>
+          {bot.config.dryRun && <span className="muted small">· {t('dryRunBadge')}</span>}
+        </div>
+
+        <div className="bot-strip-right">
+          <button
+            type="button"
+            className="bot-strip-link"
+            onClick={() => setFunnelOpen(true)}
+            title={t('funnelChipHint')}
+          >
+            <span>
+              {(f?.received ?? 0) > 0
+                ? t('funnelChipSummary', { filtered: filteredTotal, auto: autoDone })
+                : t('funnelChipEmpty')}
+            </span>
+            <Icon name="chevron" size={11} />
+          </button>
+
+          {((bot.openSuggestions ?? 0) > 0 || bot.config.lookAround?.enabled) && (
+            <button
+              type="button"
+              className={`bot-strip-link${(bot.openSuggestions ?? 0) > 0 ? ' bot-strip-sug-pill' : ''}`}
+              onClick={() => requestBotSuggestionsDrawer(hostId, bot.config.id)}
+              title={t('lookAroundPillHint')}
+            >
+              <span>
+                {(bot.openSuggestions ?? 0) > 0
+                  ? t('lookAroundPillCount', { n: bot.openSuggestions ?? 0 })
+                  : t('lookAroundPillEmpty')}
+              </span>
+              <Icon name="chevron" size={11} />
+            </button>
+          )}
+
+          <button
+            type="button"
+            className="bot-strip-link"
+            onClick={() => requestBotMemoryDrawer(hostId, bot.config.id, 'memory')}
+            title={t('botMemMenuBtn')}
+          >
+            <Icon name="book" size={12} />
+            <span>{t('botMemStripBtn')}</span>
+          </button>
+
+          <button
+            className="icon-btn"
+            title={t('more')}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              openMenu({ clientX: r.left, clientY: r.bottom + 2 }, botMenu(bot, hostId));
+            }}
+          >
+            <Icon name="more" size={14} />
+          </button>
+        </div>
+      </div>
+
+      <BotInlineActionBar bot={bot} src={hostId} />
+
+      {funnelOpen && (
+        <TodayFunnelDrawer
+          botId={bot.config.id}
+          botName={bot.config.name}
+          src={hostId}
+          sessionId={bot.session?.sessionId}
+          onClose={() => setFunnelOpen(false)}
+        />
+      )}
     </>
   );
 }
 
-function BotsSection({ src, filter }: { src: string; filter: string }) {
+/** Global host for Soul & Memory drawer so sidebar/BotBoard/BotView/chat cards work from any view. */
+function BotMemoryDrawerHost() {
   useLang();
-  const list = useBotList(src);
-  const remote = useBots((s) => s.remotes.find((r) => r.key === src));
+  const [req, setReq] = useState<{ hostId: string; botId: string; tab: BotMemoryTab; seq: number } | null>(null);
+  const seqRef = useRef(0);
+
+  useEffect(() => {
+    const onReq = (e: Event) => {
+      const d = (e as CustomEvent<{ hostId?: string; botId?: string; tab?: BotMemoryTab }>).detail;
+      if (!d?.botId) return;
+      const hostId = normSrc(d.hostId);
+      if (!botsState().byHost[hostId]?.list) {
+        void refreshBots(hostId);
+      }
+      setReq({ hostId, botId: d.botId, tab: d.tab || 'memory', seq: ++seqRef.current });
+    };
+    window.addEventListener(OPEN_BOT_MEMORY_EVENT, onReq);
+    return () => window.removeEventListener(OPEN_BOT_MEMORY_EVENT, onReq);
+  }, []);
+
+  const hostBots = useBots((s) => (req ? s.byHost[req.hostId]?.list ?? null : null));
+  const bot = req && hostBots ? hostBots.find((b) => b.config.id === req.botId) : undefined;
+
+  useEffect(() => {
+    if (req && hostBots !== null && !bot) {
+      setReq(null);
+    }
+  }, [req, hostBots, bot]);
+
+  if (!req || !bot) return null;
+  return (
+    <BotMemoryDrawer
+      key={`${req.hostId}:${req.botId}:${req.seq}`}
+      botId={bot.config.id}
+      botName={bot.config.name || t('untitledBot')}
+      config={bot.config}
+      src={req.hostId}
+      initialTab={req.tab}
+      onClose={() => setReq(null)}
+    />
+  );
+}
+
+/** Global host for Look Around / Up Next suggestions drawer so sidebar/BotBoard/chat triggers work from any view. */
+function BotSuggestionsDrawerHost() {
+  useLang();
+  const [req, setReq] = useState<{ hostId: string; botId: string; seq: number } | null>(null);
+  const seqRef = useRef(0);
+
+  useEffect(() => {
+    const onReq = (e: Event) => {
+      const d = (e as CustomEvent<{ hostId?: string; botId?: string }>).detail;
+      if (!d?.botId) return;
+      const hostId = normSrc(d.hostId);
+      if (!botsState().byHost[hostId]?.list) {
+        void refreshBots(hostId);
+      }
+      setReq({ hostId, botId: d.botId, seq: ++seqRef.current });
+    };
+    window.addEventListener(OPEN_BOT_SUGGESTIONS_EVENT, onReq);
+    return () => window.removeEventListener(OPEN_BOT_SUGGESTIONS_EVENT, onReq);
+  }, []);
+
+  const hostBots = useBots((s) => (req ? s.byHost[req.hostId]?.list ?? null : null));
+  const bot = req && hostBots ? hostBots.find((b) => b.config.id === req.botId) : undefined;
+
+  useEffect(() => {
+    if (req && hostBots !== null && !bot) {
+      const staleSeq = req.seq;
+      setReq((cur) => (cur?.seq === staleSeq ? null : cur));
+    }
+  }, [req, hostBots, bot]);
+
+  if (!req || !bot) return null;
+  const openReq = req;
+  return (
+    <BotSuggestionsDrawer
+      key={`${openReq.hostId}:${openReq.botId}:${openReq.seq}`}
+      botId={bot.config.id}
+      botName={bot.config.name || t('untitledBot')}
+      config={bot.config}
+      src={openReq.hostId}
+      sessionId={bot.session?.sessionId}
+      onClose={() => setReq((cur) => (cur?.seq === openReq.seq ? null : cur))}
+    />
+  );
+}
+
+/** Top-level host for ConnectAppModal so sidebar/Home/BotBoard/BotView/Composer "Connect App" actions work from any view. */
+export function ConnectAppModalHost() {
+  useLang();
+  const [active, setActive] = useState<{
+    hostId: string;
+    botId?: string;
+    groupId?: string;
+    overview: ConnectorsOverview;
+  } | null>(null);
+  const [revealToken, setRevealToken] = useState<ConnectRevealInfo | null>(null);
+  const reqIdRef = useRef(0);
+
+  useEffect(() => {
+    const onReq = (e: Event) => {
+      const detail = (e as CustomEvent<{ hostId?: string; botId?: string; groupId?: string }>).detail;
+      const hostId = normSrc(detail?.hostId);
+      const reqId = ++reqIdRef.current;
+      if (!botsState().byHost[hostId]?.list) {
+        void refreshBots(hostId);
+      }
+      botCall<ConnectorsOverview>('connectors.list', {}, hostId)
+        .then((overview) => {
+          if (reqId !== reqIdRef.current) return;
+          setActive({
+            hostId,
+            botId: detail?.botId,
+            groupId: detail?.groupId,
+            overview,
+          });
+        })
+        .catch((err) => {
+          if (reqId !== reqIdRef.current) return;
+          errorToast(err);
+        });
+    };
+    window.addEventListener(OPEN_CONNECT_APP_EVENT, onReq);
+    return () => window.removeEventListener(OPEN_CONNECT_APP_EVENT, onReq);
+  }, []);
+
+  const hostBots = useBots((s) => (active ? s.byHost[active.hostId]?.list ?? null : null));
+  const botChoices = useMemo(
+    () => (hostBots ?? []).map((b) => ({ id: b.config.id, name: b.config.name })),
+    [hostBots],
+  );
+  const targetBot = active?.botId && hostBots ? hostBots.find((b) => b.config.id === active.botId) : undefined;
+  const targetBotName = targetBot ? targetBot.config.name || t('untitledBot') : undefined;
+
+  return (
+    <>
+      {active && (
+        <BotSource.Provider value={active.hostId}>
+          <ConnectAppModal
+            key={`${active.hostId}:${active.botId ?? ''}:${active.groupId ?? ''}`}
+            botId={active.botId}
+            botName={targetBotName}
+            bots={botChoices}
+            overview={active.overview}
+            initialGroupId={active.groupId}
+            onConnected={(reveal) => {
+              const hid = active.hostId;
+              setActive(null);
+              if (reveal) setRevealToken(reveal);
+              notifyConnectorsChanged(hid);
+              void refreshBots(hid);
+            }}
+            onOpenGlobal={() => {
+              const hid = active.hostId;
+              setActive(null);
+              navigate({ kind: 'connectors', src: hid });
+            }}
+            onClose={() => {
+              reqIdRef.current += 1;
+              setActive(null);
+            }}
+          />
+        </BotSource.Provider>
+      )}
+      {revealToken && <TokenRevealModal info={revealToken} onClose={() => setRevealToken(null)} />}
+      <AdoptSessionModalHost />
+      <BotMemoryDrawerHost />
+      <BotSuggestionsDrawerHost />
+    </>
+  );
+}
+
+/** Bots sidebar sections: local daemon first, then any other connected host with Bots enabled */
+export function BotsSections({ filter = '' }: { filter?: string }) {
+  const byHost = useBots((s) => s.byHost);
+  const hosts = useStore((s) => s.hosts);
+  const ordered = Object.keys(byHost).sort((a, b) => (a === 'local' ? -1 : b === 'local' ? 1 : a.localeCompare(b)));
+  return (
+    <>
+      {ordered.map((hid) => {
+        const hName = hosts.find((h) => h.config.id === hid)?.config.name ?? hid;
+        return <BotsSection key={hid} hostId={hid} hostName={hName} filter={filter} />;
+      })}
+    </>
+  );
+}
+
+function BotsSection({ hostId, hostName, filter }: { hostId: string; hostName: string; filter: string }) {
+  useLang();
+  const entry = useBots((s) => s.byHost[hostId]);
+  const list = entry?.list ?? null;
   const view = useStore((s) => s.view);
-  const key = src ? `collapse-bots-${remote?.clientId}` : 'collapse-bots';
+  const key = hostId === 'local' ? 'collapse-bots' : `collapse-bots-${hostId}`;
   const [collapsed, setCollapsed] = useState<boolean>(() => lsGet(key, false));
-  if (!list && !remote) return null;
+  const [creating, setCreating] = useState(false);
+  if (!entry) return null;
   const q = filter.trim();
   const shown = q
     ? (list ?? []).filter((b) => fuzzyScore(b.config.name, q) >= 0 || b.tasks.some((x) => fuzzyScore(`${x.title} ${x.cwd}`, q) >= 0))
@@ -1072,15 +1731,15 @@ function BotsSection({ src, filter }: { src: string; filter: string }) {
     setCollapsed(!collapsed);
   };
   const attn = (list ?? []).reduce((n, b) => n + needsYouCount(b), 0);
-  const here = (view.kind === 'connectors' || view.kind === 'bot' || view.kind === 'botEvents') && (view.src ?? '') === src;
+  const here = (view.kind === 'connectors' || view.kind === 'bot' || view.kind === 'botEvents') && normSrc(view.src) === hostId;
   return (
     <div className="host-block bots-block">
       <div className="host-head">
-        <button className="host-name" onClick={toggle} title={remote ? t('remoteBotsHint', { name: remote.name }) : t('botsSectionHint')}>
+        <button className="host-name" onClick={toggle} title={hostId === 'local' ? t('botsSectionHint') : t('remoteBotsHint', { name: hostName })}>
           <span className="host-icon">
             <Icon name="bot" size={13} />
           </span>
-          <span className="truncate">{remote ? t('botsOf', { name: remote.name }) : t('bots')}</span>
+          <span className="truncate">{hostId === 'local' ? t('bots') : t('botsOf', { name: hostName })}</span>
           {collapsed && !q && attn > 0 && <span className="pill pill-attn">{attn}</span>}
           <span className={`chev ${collapsed && !q ? '' : 'open'}`}>
             <Icon name="chevron" size={12} />
@@ -1088,11 +1747,52 @@ function BotsSection({ src, filter }: { src: string; filter: string }) {
         </button>
         {list && (
           <>
-            <button className={`host-act ${here && view.kind === 'connectors' ? 'active' : ''}`} title={t('plugins')} onClick={() => navigate({ kind: 'connectors', src })}>
+            <button
+              className={`host-act ${here && view.kind === 'connectors' ? 'active' : ''}`}
+              title={t('plugins')}
+              onClick={() => navigate({ kind: 'connectors', src: hostId })}
+            >
               <Icon name="plug" size={14} />
             </button>
-            <button className="host-act" title={t('newBot')} onClick={() => newBot(src)}>
-              <Icon name="plus" size={15} />
+            <button
+              className="host-act"
+              title={t('newBot')}
+              disabled={creating}
+              onClick={(e) => {
+                const startCreate = async (picked?: ToolKind) => {
+                  setCreating(true);
+                  try {
+                    await newBot(hostId, picked);
+                  } finally {
+                    setCreating(false);
+                  }
+                };
+                const host = getState().hosts.find((h) => h.config.id === hostId);
+                const tools = host?.status.status === 'connected' ? (host.status.hello?.tools ?? []) : [];
+                const visible = selectableTools(tools, { isBot: true }).map((item) => item.kind);
+                if (visible.length > 1) {
+                  const defaultTool = resolveInitialTool({
+                    lastTool: lsGet<ToolKind>('last-bot-tool', lsGet<ToolKind>('last-tool', 'claude')),
+                    tools,
+                    ctx: { isBot: true },
+                  });
+                  const r = e.currentTarget.getBoundingClientRect();
+                  openMenu(
+                    { clientX: r.left, clientY: r.bottom + 4 },
+                    visible.map((tk) => ({
+                      label: TOOL_LABEL[tk],
+                      tool: tk,
+                      active: tk === defaultTool,
+                      hint: tk === defaultTool ? t('defaultTag') : undefined,
+                      run: () => void startCreate(tk),
+                    })),
+                  );
+                  return;
+                }
+                void startCreate();
+              }}
+            >
+              {creating ? <StatusSpinner size={13} /> : <Icon name="plus" size={15} />}
             </button>
           </>
         )}
@@ -1100,17 +1800,15 @@ function BotsSection({ src, filter }: { src: string; filter: string }) {
       {(!collapsed || !!q) && (
         <div className="host-body">
           {shown?.map((b) => (
-            <BotBlock key={b.config.id} b={b} src={src} filter={filter} />
+            <BotBlock key={b.config.id} b={b} src={hostId} filter={filter} />
           ))}
           {!q && list && list.length === 0 && <div className="muted small pad-x">{t('noBotsYet')}</div>}
-          {!list && remote && (
+          {!list && entry.error && (
             <div className="muted small pad-x">
-              {remote.error ? t('desktopUnreachable', { error: remote.error }) : t('loading')}{' '}
-              {remote.error && (
-                <button className="link-btn small" onClick={() => refreshRemote(src)}>
-                  {t('refresh')}
-                </button>
-              )}
+              {t('desktopUnreachable', { error: entry.error })}{' '}
+              <button className="link-btn small" onClick={() => refreshBots(hostId)}>
+                {t('refresh')}
+              </button>
             </div>
           )}
         </div>

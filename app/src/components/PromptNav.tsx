@@ -14,7 +14,7 @@ import { toast } from '../store';
 import type { UserMessageSummary } from '../types';
 import { clock } from '../util';
 import { ContextRefBar } from './ContextRefBar';
-import { ENGINE_ORIGIN } from './EngineNote';
+import { ENGINE_ORIGIN, OWNER_SYNC_ORIGIN, splitLeadingEngineBlocks } from './EngineNote';
 import { Icon } from './Icon';
 
 const t = getT('promptNav');
@@ -44,8 +44,10 @@ export function buildPromptEntries(
   const out: PromptEntry[] = [];
   for (const m of userMessages) {
     if (m.origin === ENGINE_ORIGIN) continue;
-    if (hideCompactCmd && m.text.trim() === '/compact') continue;
-    const parsed = parseContextMessage(m.text);
+    const ownerSplit = m.origin === OWNER_SYNC_ORIGIN ? splitLeadingEngineBlocks(m.text) : null;
+    const rawText = ownerSplit ? ownerSplit.body : m.text;
+    if (hideCompactCmd && rawText.trim() === '/compact') continue;
+    const parsed = parseContextMessage(rawText);
     const displayText = parsed.text.trim();
     const collapsed = displayText.replace(/\s+/g, ' ').trim();
     const images = m.images ?? 0;
@@ -60,7 +62,7 @@ export function buildPromptEntries(
       index: out.length + 1,
       seq: m.seq,
       ts: m.ts,
-      rawText: m.text,
+      rawText,
       displayText,
       singleLine,
       refs: parsed.refs,

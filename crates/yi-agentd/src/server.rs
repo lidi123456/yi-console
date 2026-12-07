@@ -60,11 +60,15 @@ pub(crate) fn tools(hub: &Hub, refresh: bool) -> Vec<ToolInfo> {
 
 /// A local peer process started by this daemon (an AI tool or its children). Unknown pids count as such
 fn from_tool(peer_pid: Option<u32>) -> bool {
-    peer_pid.map_or(true, crate::clientmcp::spawned_by_daemon)
+    peer_pid.map_or(true, crate::bot_mcp::spawned_by_daemon)
 }
 
 fn clients_changed(hub: &Hub) {
-    let _ = hub.bus.send(Arc::new(crate::hub::Outbound { session_id: None, method: methods::EV_CLIENTS_CHANGED, params: json!({}) }));
+    let _ = hub.bus.send(Arc::new(crate::hub::Outbound {
+        session_id: None,
+        method: methods::EV_CLIENTS_CHANGED,
+        params: json!({}),
+    }));
 }
 
 pub async fn serve_conn<R, W>(hub: Arc<Hub>, r: R, mut w: W, peer: &str)
@@ -78,9 +82,11 @@ where
         crate::info!("client disconnected ({peer})");
         return;
     }
-    // `yi-agentd bridge` coming in over SSH first sends a marker line: this connection on local IPC is actually remote
+    // `yi-agentd bridge` coming in over SSH first sends a marker line: this connection on local IPC is actually remote.
+    // Record `local_ipc` BEFORE downgrading `peer` so a daemon-spawned AI tool cannot send BRIDGE_REMOTE_MARK to bypass tool guards.
+    let local_ipc = peer == "local";
     let mut peer = peer;
-    if peer == "local" && first.trim() == yi_proto::BRIDGE_REMOTE_MARK {
+    if local_ipc && first.trim() == yi_proto::BRIDGE_REMOTE_MARK {
         peer = "ssh";
         first.clear();
         if reader.read_line(&mut first).await.unwrap_or(0) == 0 {
@@ -192,9 +198,9 @@ where
                     if bg_f.load(Ordering::Acquire) {
                         let keep = match ob.method {
                             methods::EV_NOTIFY => true,
-                            methods::EV_CLIENT_EVENT => matches!(
-                                ob.params["event"]["type"].as_str(),
-                                Some("bots.notify" | "bots.attention")
+                            methods::EV_BOTS_EVENT => matches!(
+                                ob.params["type"].as_str(),
+                                Some("bots.notify" | "bots.attention" | "bots.interaction")
                             ),
                             _ => false,
                         };
@@ -260,6 +266,8 @@ where
         };
         let local = peer == "local";
         let peer_pid = crate::transport::PEER_PID.try_with(|pid| *pid).ok().flatten();
+        let is_tool = (local && from_tool(peer_pid))
+            || (local_ipc && peer_pid.is_some_and(crate::bot_mcp::spawned_by_daemon));
         if req.method == methods::CLIENT_STATE {
             let bg = req.params["background"].as_bool().unwrap_or(false);
             background.store(bg, Ordering::Release);
@@ -281,7 +289,7 @@ where
             methods::BROWSER_VIEW_ATTACH | methods::BROWSER_VIEW_DETACH | methods::BROWSER_VIEW_ACK
         ) {
             // Execute live-view lifecycle methods inline in the read loop to guarantee strict FIFO ordering.
-            let r = if local && is_browser_admin_method(&req.method) && from_tool(peer_pid) {
+            let r = if is_tool && is_browser_admin_method(&req.method) {
                 Err(AppError::forbidden(
                     "server.toolProcessForbidden",
                     format!("Processes started by AI tools cannot call {} directly", req.method),
@@ -395,7 +403,7 @@ where
                     (Ok(sid), Ok(ticket)) => hub.console_mcp.proxy_call(&hub, sid, ticket, p["packet"].clone(), peer_pid).await,
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
-            } else if local
+            } else if is_tool
                 && matches!(
                     req.method.as_str(),
                     methods::MEMORY_SAVE
@@ -409,7 +417,6 @@ where
                         | methods::REVIEW_START
                         | methods::REVIEW_FINDING_RESOLVE
                 )
-                && from_tool(peer_pid)
             {
                 // AI tools and their subprocesses must go through `yi_console` MCP gateway, never direct admin/approval RPCs
                 Err(AppError::forbidden(
@@ -418,7 +425,7 @@ where
                 )
                 .param("method", req.method.clone())
                 .into())
-            } else if local && grants_session_read(&req.method, &req.params) && from_tool(peer_pid) {
+            } else if is_tool && grants_session_read(&req.method, &req.params) {
                 // Same rule as the memory admin RPCs: read grants come from user actions in the client, never from a tool
                 Err(AppError::forbidden(
                     "server.toolProcessSessionReadForbidden",
@@ -426,7 +433,7 @@ where
                 )
                 .param("method", req.method.clone())
                 .into())
-            } else if local && is_browser_admin_method(&req.method) && from_tool(peer_pid) {
+            } else if is_tool && is_browser_admin_method(&req.method) {
                 // AI tools and their subprocesses must go through `yi_browser` MCP, never direct cookie/devtools/profile/control RPCs
                 Err(AppError::forbidden(
                     "server.toolProcessForbidden",
@@ -434,13 +441,20 @@ where
                 )
                 .param("method", req.method.clone())
                 .into())
+            } else if req.method == methods::BOT_MCP && !local {
+                Err(AppError::forbidden("server.mcpProxyLocalOnly", "MCP proxy accepts local connections only").into())
+            } else if req.method == methods::BOT_MCP {
+                hub.bot_mcp.proxy_call(&hub, &req.params, peer_pid).await
             } else if req.method == methods::CLIENT_MCP_PROXY && !local {
                 Err(AppError::forbidden("server.mcpProxyLocalOnly", "MCP proxy accepts local connections only").into())
             } else if req.method == methods::CLIENT_MCP_PROXY {
                 hub.clients.proxy(&hub, &req.params, peer_pid).await
-            } else if local && (req.method == methods::CLIENT_CALL && from_tool(peer_pid) || req.method == methods::CLIENT_HELLO && peer_pid.is_some_and(crate::clientmcp::spawned_by_daemon)) {
-                // The AI tools (and anything they run) are children of this daemon: they must not pose as the
-                // desktop app or drive its Bot engine
+            } else if (is_tool && req.method == methods::CLIENT_CALL)
+                || (local_ipc
+                    && req.method == methods::CLIENT_HELLO
+                    && peer_pid.is_some_and(crate::bot_mcp::spawned_by_daemon))
+            {
+                // AI tools and their subprocesses must not pose as the desktop app or remote-control it
                 Err(AppError::forbidden(
                     "server.toolProcessForbidden",
                     format!("Processes started by AI tools cannot call {} directly", req.method),
@@ -461,9 +475,21 @@ where
                 hub.clients.remote_call(&req.params).await
             } else if req.method == methods::CLIENT_EVENT {
                 hub.clients.event(conn_id, &req.params).map(|params| {
-                    let _ = hub.bus.send(Arc::new(crate::hub::Outbound { session_id: None, method: methods::EV_CLIENT_EVENT, params }));
+                    let _ = hub.bus.send(Arc::new(crate::hub::Outbound {
+                        session_id: None,
+                        method: methods::EV_CLIENT_EVENT,
+                        params,
+                    }));
                     Value::Null
                 })
+            } else if is_tool && is_bot_session_control_rpc(&hub, &req.method, &req.params) {
+                // AI tools and their child processes must use `yi_bot` / `yi_task` MCP, never direct Bot/Connector/Interaction or Bot-session control-plane RPCs
+                Err(AppError::forbidden(
+                    "server.toolProcessForbidden",
+                    format!("Processes started by AI tools cannot call {} directly", req.method),
+                )
+                .param("method", req.method.clone())
+                .into())
             } else if req.method == methods::PROXY_SET_HOSTS && !local {
                 Err(AppError::forbidden("server.syncHostsLocalOnly", "Only the local client can sync hosts").into())
             } else if req.method == methods::FS_OPEN && !local {
@@ -587,6 +613,107 @@ fn grants_session_read(method: &str, p: &Value) -> bool {
         methods::SESSION_DIGEST => true,
         methods::SESSION_SEND => !read_sessions(p).is_empty(),
         methods::SESSION_CREATE => p["handoffFrom"].as_str().is_some_and(|f| !f.is_empty()),
+        _ => false,
+    }
+}
+
+fn is_bot_session(hub: &Hub, sid: &str) -> bool {
+    let Ok(info) = hub.info(sid) else {
+        return false;
+    };
+    if info.bot.is_some() {
+        return true;
+    }
+    info.parent_id
+        .as_deref()
+        .is_some_and(|pid| hub.info(pid).ok().is_some_and(|parent| parent.bot.is_some()))
+}
+
+fn is_bot_external_id(hub: &Hub, tool_str: Option<&str>, ext_id: &str) -> bool {
+    let imported = hub.imported_external_ids();
+    if let Some(tool) = tool_str.and_then(ToolKind::parse) {
+        imported
+            .get(&(tool, ext_id.to_string()))
+            .is_some_and(|sid| is_bot_session(hub, sid))
+    } else {
+        imported
+            .iter()
+            .any(|((_, eid), sid)| eid == ext_id && is_bot_session(hub, sid))
+    }
+}
+
+/// Control-plane Bot/Connector RPCs and session mutations targeting Bot/Task sessions:
+/// daemon-spawned AI tools must use `yi_bot` / `yi_task` MCP, never call these IPC methods directly.
+fn is_bot_session_control_rpc(hub: &Hub, method: &str, p: &Value) -> bool {
+    if methods::is_bot_rpc(method) || method == methods::SESSION_SET_BOT {
+        return true;
+    }
+    let targets_bot_session = |keys: &[&str]| {
+        keys.iter().any(|k| {
+            p[*k]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|sid| is_bot_session(hub, sid))
+        })
+    };
+    match method {
+        methods::SESSION_CREATE => {
+            !p["bot"].is_null()
+                || targets_bot_session(&["parentId", "handoffFrom", "browserCloneFrom"])
+                || p["resumeId"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|rid| is_bot_external_id(hub, p["tool"].as_str(), rid))
+        }
+        methods::HISTORY_IMPORT => {
+            let check_item = |item: &Value| {
+                item["id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some_and(|eid| is_bot_external_id(hub, item["tool"].as_str(), eid))
+            };
+            if let Some(arr) = p.get("items").and_then(Value::as_array) {
+                arr.iter().any(check_item)
+            } else {
+                check_item(p)
+            }
+        }
+        methods::SESSION_SEND
+        | methods::SESSION_INTERRUPT
+        | methods::SESSION_INTERRUPTED
+        | methods::SESSION_RESUME
+        | methods::SESSION_KILL
+        | methods::SESSION_DELETE
+        | methods::SESSION_CLEAR
+        | methods::SESSION_COMPACT
+        | methods::SESSION_SET_PERMISSION_MODE
+        | methods::SESSION_PERMISSION
+        | methods::SESSION_SET_MODE
+        | methods::SESSION_QUEUE
+        | methods::SESSION_STOP_TASK
+        | methods::SESSION_RENAME
+        | methods::SESSION_PIN
+        | methods::SESSION_SET_MODEL
+        | methods::SESSION_SET_MODEL_CONFIG
+        | methods::SESSION_SET_EFFORT
+        | methods::SESSION_SWITCH_ACCOUNT
+        | methods::SESSION_AUTO_RESUME
+        | methods::SESSION_SET_CLIENT_MCP
+        | methods::SESSION_SET_SYSTEM_PROMPT
+        | methods::SESSION_ATTACH_FILE
+        | methods::SESSION_ATTACH_APPEND
+        | methods::SESSION_REVOKE_READ
+        | methods::SESSION_COMPUTER_USE
+        | methods::SESSION_BROWSER_USE
+        | methods::BROWSER_VIEW_INPUT
+        | methods::SESSION_ENTER_WORKTREE
+        | methods::SESSION_RENAME_WORKTREE
+        | methods::PTY_INPUT
+        | methods::PTY_RESIZE
+        | methods::PTY_SCROLL => targets_bot_session(&["sessionId", "id"]),
         _ => false,
     }
 }
@@ -1381,6 +1508,9 @@ pub async fn dispatch(
             let info = tokio::task::spawn_blocking(move || hub2.set_bot(&sid, bot)).await??;
             serde_json::to_value(info)?
         }
+        BOT_MCP => {
+            return Err(AppError::forbidden("server.mcpProxyLocalOnly", "MCP proxy accepts local connections only").into());
+        }
         // Handled in serve_conn, which knows the connection
         CLIENT_HELLO | CLIENT_MCP_RESULT | CLIENT_MCP_PROXY | CLIENTS_LIST | CLIENT_CALL | CLIENT_RESULT | CLIENT_EVENT => {
             return Err(AppError::forbidden("server.clientConnOnly", "Can only be called on a client connection").into());
@@ -1675,13 +1805,21 @@ pub async fn dispatch(
         }
         PROXY_LIST => tokio::task::spawn_blocking(crate::proxy::list).await?,
         SESSION_CLEAR => {
-            hub.clear(s(&p, "sessionId")?).await?;
+            let sid = s(&p, "sessionId")?.to_string();
+            hub.clear(&sid).await?;
+            if let Ok(bots) = hub.bots() {
+                bots.reset_session_sync(&sid);
+            }
             Value::Null
         }
         SESSION_COMPACT => {
             let sid = s(&p, "sessionId")?.to_string();
             let hub2 = hub.clone();
-            tokio::task::spawn_blocking(move || hub2.compact(&sid)).await??;
+            let sid2 = sid.clone();
+            tokio::task::spawn_blocking(move || hub2.compact(&sid2)).await??;
+            if let Ok(bots) = hub.bots() {
+                bots.reset_session_sync(&sid);
+            }
             Value::Null
         }
         SESSION_STOP_TASK => {
@@ -2070,7 +2208,7 @@ pub async fn dispatch(
             let info = hub.switch_session_account_async(&sid, &account_id, auto_continue).await?;
             serde_json::to_value(info)?
         }
-        "session.resume" => {
+        SESSION_RESUME => {
             let sid = s(&p, "sessionId")?.to_string();
             let cols = p["cols"].as_u64().unwrap_or(120) as u16;
             let rows = p["rows"].as_u64().unwrap_or(32) as u16;
@@ -2340,6 +2478,7 @@ pub async fn dispatch(
             hub.shutdown.notify_waiters();
             Value::Null
         }
+        m if methods::is_bot_rpc(m) => hub.bots()?.command(m, p).await?,
         _ => return Err(AppError::method_not_found(method).into()),
     })
 }
@@ -2759,6 +2898,105 @@ mod tests {
         assert!(!is_browser_admin_method(methods::SESSION_LIST));
     }
 
+    #[test]
+    fn bot_session_control_rpcs_are_blocked_from_tool_subprocesses() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let make_sess = |id: &str, ext_id: Option<&str>, bot: Value| -> yi_proto::SessionInfo {
+            serde_json::from_value(json!({
+                "id": id,
+                "tool": "claude",
+                "mode": "structured",
+                "cwd": "/tmp",
+                "title": id,
+                "status": "idle",
+                "externalId": ext_id,
+                "createdAt": 1,
+                "updatedAt": 1,
+                "lastSeq": 0,
+                "pendingPermissions": 0,
+                "usage": {},
+                "bot": bot
+            }))
+            .unwrap()
+        };
+        store
+            .save_session(&make_sess(
+                "bot_sess_1",
+                Some("ext_bot_1"),
+                json!({ "botId": "b1", "botName": "Bot", "role": "bot" }),
+            ))
+            .unwrap();
+        store
+            .save_session(&make_sess("norm_sess_1", Some("ext_norm_1"), Value::Null))
+            .unwrap();
+        let hub = Hub::new(store, DaemonSettings::default());
+
+        assert!(is_bot_session_control_rpc(&hub, methods::BOTS_LIST, &json!({})));
+        assert!(is_bot_session_control_rpc(&hub, methods::SESSION_SET_BOT, &json!({ "sessionId": "norm_sess_1" })));
+        assert!(is_bot_session_control_rpc(
+            &hub,
+            methods::SESSION_CREATE,
+            &json!({ "tool": "claude", "bot": { "botId": "b1", "botName": "Bot", "role": "bot" } })
+        ));
+        assert!(is_bot_session_control_rpc(
+            &hub,
+            methods::SESSION_CREATE,
+            &json!({ "tool": "claude", "parentId": "bot_sess_1", "sideChat": true })
+        ));
+        assert!(is_bot_session_control_rpc(
+            &hub,
+            methods::SESSION_CREATE,
+            &json!({ "tool": "claude", "resumeId": "ext_bot_1" })
+        ));
+        assert!(!is_bot_session_control_rpc(
+            &hub,
+            methods::SESSION_CREATE,
+            &json!({ "tool": "claude", "resumeId": "ext_norm_1" })
+        ));
+        assert!(is_bot_session_control_rpc(
+            &hub,
+            methods::HISTORY_IMPORT,
+            &json!({ "launch": true, "items": [{ "tool": "claude", "id": "ext_bot_1", "cwd": "/tmp" }] })
+        ));
+        assert!(!is_bot_session_control_rpc(
+            &hub,
+            methods::HISTORY_IMPORT,
+            &json!({ "launch": true, "items": [{ "tool": "claude", "id": "ext_norm_1", "cwd": "/tmp" }] })
+        ));
+        for m in [
+            methods::SESSION_SEND,
+            methods::SESSION_INTERRUPT,
+            methods::SESSION_INTERRUPTED,
+            methods::SESSION_RESUME,
+            methods::SESSION_KILL,
+            methods::SESSION_DELETE,
+            methods::SESSION_CLEAR,
+            methods::SESSION_COMPACT,
+            methods::SESSION_SET_PERMISSION_MODE,
+            methods::SESSION_PERMISSION,
+            methods::SESSION_SET_MODE,
+            methods::SESSION_QUEUE,
+            methods::SESSION_COMPUTER_USE,
+            methods::BROWSER_VIEW_INPUT,
+            methods::PTY_INPUT,
+            methods::PTY_SCROLL,
+        ] {
+            assert!(
+                is_bot_session_control_rpc(&hub, m, &json!({ "sessionId": "bot_sess_1" })),
+                "expected {m} targeting bot session to be blocked"
+            );
+            assert!(
+                !is_bot_session_control_rpc(&hub, m, &json!({ "sessionId": "norm_sess_1" })),
+                "expected {m} targeting normal session to be allowed"
+            );
+        }
+        assert!(!is_bot_session_control_rpc(
+            &hub,
+            methods::SESSION_CREATE,
+            &json!({ "tool": "claude", "cwd": "/tmp" })
+        ));
+    }
+
     #[tokio::test]
     async fn history_list_defaults_cached_first_off_for_legacy_array_clients() {
         assert!(!json!({})["cachedFirst"].as_bool().unwrap_or(false));
@@ -2834,10 +3072,11 @@ mod tests {
             (methods::EV_SESSION_UPDATED, json!({ "id": "s1" })),
             (methods::EV_PTY_OUTPUT, json!({ "sessionId": "s1", "data": "AA==" })),
             (methods::EV_BROWSER_FRAME, json!({ "sessionId": "s1" })),
-            (methods::EV_CLIENT_EVENT, json!({ "clientId": "c1", "event": { "type": "bots.changed" } })),
+            (methods::EV_BOTS_EVENT, json!({ "type": "bots.changed" })),
             (methods::EV_NOTIFY, json!({ "sessionId": "s1", "title": "done", "body": "ok", "kind": "turn_end" })),
-            (methods::EV_CLIENT_EVENT, json!({ "clientId": "c1", "event": { "type": "bots.notify", "title": "bot", "body": "hi" } })),
-            (methods::EV_CLIENT_EVENT, json!({ "clientId": "c1", "event": { "type": "bots.attention", "text": "check" } })),
+            (methods::EV_BOTS_EVENT, json!({ "type": "bots.notify", "title": "bot", "body": "hi" })),
+            (methods::EV_BOTS_EVENT, json!({ "type": "bots.attention", "text": "check" })),
+            (methods::EV_BOTS_EVENT, json!({ "type": "bots.interaction", "id": "int_1", "title": "Confirm" })),
         ] {
             let _ = hub.bus.send(Arc::new(crate::hub::Outbound {
                 session_id: None,
@@ -2846,20 +3085,21 @@ mod tests {
             }));
         }
 
-        // Only EV_NOTIFY and bots.notify / bots.attention should be forwarded
+        // Only EV_NOTIFY and bots.notify / bots.attention / bots.interaction should be forwarded
         let mut methods_seen = Vec::new();
-        for _ in 0..3 {
+        for _ in 0..4 {
             line.clear();
             tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await.unwrap().unwrap();
             let v: Value = serde_json::from_str(&line).unwrap();
-            methods_seen.push((v["method"].as_str().unwrap().to_string(), v["params"]["event"]["type"].as_str().map(str::to_string)));
+            methods_seen.push((v["method"].as_str().unwrap().to_string(), v["params"]["type"].as_str().map(str::to_string)));
         }
         assert_eq!(
             methods_seen,
             vec![
                 (methods::EV_NOTIFY.into(), None),
-                (methods::EV_CLIENT_EVENT.into(), Some("bots.notify".into())),
-                (methods::EV_CLIENT_EVENT.into(), Some("bots.attention".into())),
+                (methods::EV_BOTS_EVENT.into(), Some("bots.notify".into())),
+                (methods::EV_BOTS_EVENT.into(), Some("bots.attention".into())),
+                (methods::EV_BOTS_EVENT.into(), Some("bots.interaction".into())),
             ]
         );
 

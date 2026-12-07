@@ -14,6 +14,7 @@ import { SettingsSpace } from './components/settings/SettingsSpace';
 import { StatsView } from './components/StatsView';
 import { PortsView } from './components/PortsView';
 import { BotView } from './components/BotView';
+import { BotCreatingView, ConnectAppModalHost } from './components/BotsSection';
 import { ConnectorsView } from './components/ConnectorsView';
 import { BotEventsView } from './components/BotActivity';
 import { BotSource } from './bots';
@@ -84,23 +85,24 @@ function Main() {
       return <NotesView key={`${view.src ?? ''}:${view.vaultId ?? ''}`} vaultId={view.vaultId} path={view.path} src={view.src} />;
     case 'stats':
       return <StatsView key={view.hostId} hostId={view.hostId} />;
+    case 'botCreating':
+      return <BotCreatingView name={view.name} tool={view.tool} />;
     case 'bot':
       return (
-        <BotSource.Provider value={view.src ?? ''}>
-          {/* An older saved view may be the removed new-Bot form */}
-          {view.botId ? <BotView key={`${view.src ?? ''}/${view.botId}`} botId={view.botId} /> : <div className="page muted" />}
+        <BotSource.Provider value={view.src || 'local'}>
+          {view.botId ? <BotView key={`${view.src || 'local'}/${view.botId}`} botId={view.botId} /> : <div className="page muted" />}
         </BotSource.Provider>
       );
     case 'botEvents':
       return (
-        <BotSource.Provider value={view.src ?? ''}>
-          <BotEventsView key={`${view.src ?? ''}/${view.botId}`} botId={view.botId} />
+        <BotSource.Provider value={view.src || 'local'}>
+          <BotEventsView key={`${view.src || 'local'}/${view.botId}`} botId={view.botId} />
         </BotSource.Provider>
       );
     case 'connectors':
       return (
-        <BotSource.Provider value={view.src ?? ''}>
-          <ConnectorsView key={`${view.src ?? ''}/${view.review ?? ''}`} review={view.review} />
+        <BotSource.Provider value={view.src || 'local'}>
+          <ConnectorsView key={view.src || 'local'} />
         </BotSource.Provider>
       );
     case 'new': {
@@ -147,6 +149,7 @@ export function App() {
       </div>
       <AccountManagerHost />
       <BrowserProfileModalHost />
+      <ConnectAppModalHost />
       <Palette />
       <QuickCaptureHost />
       <NoteQuickSwitcherHost />

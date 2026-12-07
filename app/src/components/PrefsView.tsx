@@ -21,7 +21,7 @@ import { Icon } from './Icon';
 import { setTheme, useTheme, type Theme } from '../theme';
 import { canZoom, CHAT_SIZES, EDITOR_SIZES, setFontPrefs, useFontPrefs, zoomFactor, ZOOM_MAX, ZOOM_MIN } from '../fontPrefs';
 import { getLocaleResource, getT, setLangPref, trErr, type LangPref, useLang } from '../i18n';
-import { useBots } from '../bots';
+import { botsState, useBots } from '../bots';
 import { navigate } from '../store';
 
 const tx = getT('prefsView');
@@ -391,15 +391,25 @@ function PrefRow({ title, desc, children }: { title: string; desc?: string; chil
   );
 }
 
-/** Bots (desktop app only): connectors */
+/** Bots: connectors */
 function BotsCard() {
-  const available = useBots((b) => b.list !== null);
+  const byHost = useBots((b) => b.byHost);
+  const hosts = useStore((s) => s.hosts);
+  const available = Object.values(byHost).some((x) => x.list !== null);
   if (!available) return null;
+  const pickConnectorsHost = () => {
+    const cur = botsState().byHost;
+    if (cur['local']?.list != null) return 'local';
+    const connected = hosts.find((h) => h.status.status === 'connected' && cur[h.config.id]?.list != null);
+    if (connected) return connected.config.id;
+    const anyEnabled = Object.values(cur).find((x) => x.list !== null);
+    return anyEnabled?.hostId ?? 'local';
+  };
   return (
     <div className="card">
       <div className="card-title">{tx('bots')}</div>
       <div className="form">
-        <button className="btn small" onClick={() => navigate({ kind: 'connectors' })}>
+        <button className="btn small" onClick={() => navigate({ kind: 'connectors', src: pickConnectorsHost() })}>
           <Icon name="plug" size={13} /> {tx('managePlugins')}
         </button>
       </div>

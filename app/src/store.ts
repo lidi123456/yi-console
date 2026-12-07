@@ -29,8 +29,17 @@ import { fmtAt } from './limit';
 import { isUnknownMethod, rpcErrorDetail, type ErrorDetail } from './rpcError';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
 import { markSeen, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
-import { dropRemoteHost, findBot, mapHost, refreshBots, refreshRemote, refreshRemoteHost, remoteKey, sourceOf } from './bots';
-import { onNotesActivity, onNotesChanged, onNotesRemoteHostDisconnected, refreshNotesBootstrap } from './notes';
+import { dropHostBots, findBot, refreshBots } from './bots';
+import {
+  dropRemoteDesktopHost,
+  isOwnDesktopClient,
+  onNotesActivity,
+  onNotesChanged,
+  onNotesRemoteHostDisconnected,
+  refreshNotesBootstrap,
+  refreshRemoteDesktopHost,
+  remoteDesktopKey,
+} from './notes';
 import { recordSessionVisit, resolveAfterSessionRemoval, type SessionRef } from './sessionNav';
 import { isHostSession, isSideChatSession, localizeHostEntries, type AccountLoginUpdate, type BackgroundPrefs, type ClientSettings, type HostConfig, type HostStatus, type HubEvent, type NotifyPrefs, type SessionInfo, type Snippet, type ToolInfo, type ToolJob, type ToolKind, type UserMessageSummary } from './types';
 import { getAndroidBridge, hasAndroidBg } from './androidBridge';
@@ -62,10 +71,12 @@ export type View =
   | { kind: 'memory'; hostId: string; cwd?: string }
   | { kind: 'settings'; hostId?: string; section?: SettingsSection; addKind?: 'ssh' | 'relay' }
   | { kind: 'prefs' }
-  /** A Bot's details. src: the Bots source (bots.ts), '' or absent for this app */
+  /** Transient chat shell shown immediately (0ms) while a newly clicked Bot finishes creating */
+  | { kind: 'botCreating'; hostId: string; name: string; tool: ToolKind }
+  /** A Bot's details. src: hostId (defaults to 'local') */
   | { kind: 'bot'; botId: string; src?: string }
-  /** Bot connectors and their instances */
-  | { kind: 'connectors'; src?: string; review?: string }
+  /** Bot connectors and YCP gateway management */
+  | { kind: 'connectors'; src?: string }
   /** Every event a Bot received */
   | { kind: 'botEvents'; botId: string; src?: string }
   /** Unified Notes & Requirements workspace */
@@ -84,8 +95,6 @@ export interface NewSessionParams {
    *  message, the original session (`session.create` handoffFrom), its permission mode (kept if the new tool has it,
    *  else default, never raised) and tools to avoid as the default pick (sessions of theirs wait for a limit reset) */
   handoff?: { from: ToolKind; prompt: string; fromId?: string; perm?: string | null; avoid?: ToolKind[] };
-  /** Create a Bot of this Bots source ('' for this app) instead of a session: the first message is its role */
-  bot?: { src: string };
   /** Dispatched note context from the Notes workspace */
   noteRef?: {
     vaultId: string;
@@ -732,7 +741,7 @@ function evictHost(hostId: string) {
   clearReviewPaneStateForHost(hostId);
   clearHostImageCaches(hostId);
   snippetCache.delete(hostId);
-  dropRemoteHost(hostId);
+  dropHostBots(hostId);
   upgradeHostSeq.delete(hostId);
   setState((s) => {
     const sessions = { ...s.sessions };
@@ -803,7 +812,8 @@ export async function refreshHosts() {
   for (const h of hosts) if (h.status.status === 'connected') {
     refreshSessions(h.config.id);
     reportLang(h.config.id);
-    void refreshRemoteHost(h.config.id).then(() => {
+    refreshBots(h.config.id);
+    void refreshRemoteDesktopHost(h.config.id).then(() => {
       void refreshNotesBootstrap();
     });
   }
@@ -1649,7 +1659,6 @@ export function startEventLoop() {
             })
             .catch(() => {});
           loadClientSettings();
-          refreshBots();
           void refreshNotesBootstrap();
         }
         break;
@@ -1662,11 +1671,13 @@ export function startEventLoop() {
           refreshSessions(hostId);
           catchUpHost(hostId);
           reportLang(hostId);
-          void refreshRemoteHost(hostId).then(() => {
+          refreshBots(hostId);
+          void refreshRemoteDesktopHost(hostId).then(() => {
             void refreshNotesBootstrap();
           });
         } else {
-          dropRemoteHost(hostId);
+          dropHostBots(hostId);
+          dropRemoteDesktopHost(hostId);
           onNotesRemoteHostDisconnected(hostId);
         }
         break;
@@ -1717,27 +1728,6 @@ export function startEventLoop() {
       case 'notification':
         onNotification(ev.hostId, ev.method, ev.params);
         break;
-      case 'bots.changed':
-        refreshBots();
-        break;
-      case 'bots.secretsNeeded':
-        secretsNeeded(ev, '');
-        break;
-      case 'bots.confirm':
-        confirmNeeded(ev, '');
-        break;
-      case 'bots.connectorProposal':
-        connectorProposal(ev, '');
-        break;
-      case 'bots.taskUpgraded':
-        taskUpgraded(ev, '');
-        break;
-      case 'bots.notify':
-      case 'bots.attention': {
-        botToast(ev, '');
-        if (ev.type === 'bots.attention') refreshBots();
-        break;
-      }
       case 'notes.changed':
         onNotesChanged('');
         break;
@@ -1758,54 +1748,36 @@ export function setToolJob(hostId: string, tool: string, job: ToolJob, line?: st
   });
 }
 
-/** A Bot proposed a connector a task built: open it for review when the Bot's session is on screen, otherwise offer it
- * in a toast */
-function connectorProposal(ev: any, src: string) {
-  const go = () => navigate({ kind: 'connectors', review: ev.token, src: src || undefined });
-  const hostId = mapHost(src, ev.host, (id) => state.hosts.some((h) => h.config.id === id));
+/** A Bot needs confirmation (unified Interaction): toast with quick link if its session isn't open */
+function interactionNeeded(ev: any, hostId: string) {
   const v = state.view;
-  if (v.kind === 'session' && v.hostId === hostId && v.sessionId === ev.sessionId) go();
-  else toast(t('pluginProposed', { name: ev.id }), 'info', { label: t('view'), run: go });
-}
-
-/** Connector configurations of a Bot wait for the owner's secrets: a card in the Bot's session takes them */
-function secretsNeeded(ev: any, src: string) {
-  const pending: { name: string }[] = ev.pending ?? [];
-  if (pending.length === 0) return;
-  const v = state.view;
-  const s = findBot(ev.botId, src)?.session;
-  const hostId = s ? mapHost(src, s.host, (id) => state.hosts.some((h) => h.config.id === id)) : null;
+  const s = findBot(ev.botId, hostId)?.session;
   if (s && v.kind === 'session' && v.hostId === hostId && v.sessionId === s.sessionId) return;
-  toast(t('pluginSecretsNeeded', { names: pending.map((p) => p.name).join(', ') }), 'info', {
-    label: t('fillIn'),
-    run: () => (s && hostId ? navigate({ kind: 'session', hostId, sessionId: s.sessionId }) : navigate({ kind: 'bot', botId: ev.botId, src: src || undefined })),
-  });
-}
-
-/** A Bot asked for a configuration change that needs the owner's confirmation (a card in its session bar) */
-function confirmNeeded(ev: any, src: string) {
-  const v = state.view;
-  const s = findBot(ev.botId, src)?.session;
-  const hostId = s ? mapHost(src, s.host, (id) => state.hosts.some((h) => h.config.id === id)) : null;
-  if (s && v.kind === 'session' && v.hostId === hostId && v.sessionId === s.sessionId) return;
-  toast(t('botWantsConfirm', { name: ev.name }), 'info', {
+  const title = ev.title || ev.botName || t('botNeedsYou');
+  const body = ev.summary || '';
+  const prefs = state.client?.notify ?? DEFAULT_NOTIFY;
+  const away = document.hidden || !document.hasFocus();
+  if (!hasAndroidBg() && prefs.enabled && (prefs.when === 'always' || away)) {
+    const showPreview = prefs.showPreview ?? true;
+    systemNotify(showPreview ? title : t('botNeedsYou'), showPreview ? body : t('newBotMessageHidden'));
+  }
+  toast(body ? `${title} · ${body}` : title, 'info', {
     label: t('view'),
-    run: () => (s && hostId ? navigate({ kind: 'session', hostId, sessionId: s.sessionId }) : navigate({ kind: 'bot', botId: ev.botId, src: src || undefined })),
+    run: () => (s ? navigate({ kind: 'session', hostId, sessionId: s.sessionId }) : navigate({ kind: 'bot', botId: ev.botId, src: hostId })),
   });
 }
 
 /** A task upgraded in place from read-only `repo` to a new `worktree` session: follow it if currently open */
-function taskUpgraded(ev: any, src: string) {
-  const hostId = mapHost(src, ev.host, (id) => state.hosts.some((h) => h.config.id === id));
+function taskUpgraded(ev: any, hostId: string) {
   const v = state.view;
-  if (hostId && ev.sessionId && v.kind === 'session' && v.hostId === hostId && v.sessionId === ev.oldSessionId) {
+  if (ev.sessionId && v.kind === 'session' && v.hostId === hostId && v.sessionId === ev.oldSessionId) {
     navigate({ kind: 'session', hostId, sessionId: ev.sessionId });
     toast(t('taskUpgraded'), 'info');
   }
 }
 
-/** A Bot notification or a call for attention, from this app's engine (src '') or a remote desktop's */
-function botToast(ev: any, src: string) {
+/** A Bot notification or call for attention from any host's daemon */
+function botToast(ev: any, hostId: string) {
   const title: string = ev.type === 'bots.notify' ? ev.title : t('botNeedsYou');
   const body: string = (ev.type === 'bots.notify' ? ev.body : ev.text) ?? '';
   const prefs = state.client?.notify ?? DEFAULT_NOTIFY;
@@ -1815,29 +1787,34 @@ function botToast(ev: any, src: string) {
     systemNotify(showPreview ? title : t('botNeedsYou'), showPreview ? body : t('newBotMessageHidden'));
   }
   const botId: string | undefined = ev.botId;
-  const go = botId ? { label: t('view'), run: () => navigate({ kind: 'bot', botId, src: src || undefined }) } : undefined;
+  const go = botId ? { label: t('view'), run: () => navigate({ kind: 'bot', botId, src: hostId }) } : undefined;
   toast(body ? `${title} · ${body}` : title, 'info', go);
 }
 
 function onNotification(hostId: string, method: string, p: any) {
   switch (method) {
-    // Desktop apps registered with this daemon: their Bots are listed and controlled from here
+    case 'bots.event': {
+      const ev = p;
+      if (!ev) break;
+      if (ev.type === 'bots.changed' || ev.type === 'bots.attention' || ev.type === 'bots.interaction') {
+        refreshBots(hostId);
+      }
+      if (ev.type === 'bots.notify' || ev.type === 'bots.attention') botToast(ev, hostId);
+      if (ev.type === 'bots.interaction') interactionNeeded(ev, hostId);
+      if (ev.type === 'bots.taskUpgraded') taskUpgraded(ev, hostId);
+      break;
+    }
+    // Desktop apps registered with this daemon (e.g. remote Notes access from mobile/web)
     case 'clients.changed':
-      void refreshRemoteHost(hostId).then(() => {
+      void refreshRemoteDesktopHost(hostId).then(() => {
         void refreshNotesBootstrap();
       });
       break;
     case 'client.event': {
       const ev = p?.event;
-      const key = remoteKey(hostId, p?.clientId);
+      const key = remoteDesktopKey(hostId, p?.clientId);
       // This app's own events arrive directly; on the local daemon they are echoed back
-      if (!ev || sourceOf(p?.clientId) === '') break;
-      if (ev.type === 'bots.changed' || ev.type === 'bots.attention') refreshRemote(key);
-      if (ev.type === 'bots.notify' || ev.type === 'bots.attention') botToast(ev, key);
-      if (ev.type === 'bots.secretsNeeded') secretsNeeded(ev, key);
-      if (ev.type === 'bots.confirm') confirmNeeded(ev, key);
-      if (ev.type === 'bots.connectorProposal') connectorProposal(ev, key);
-      if (ev.type === 'bots.taskUpgraded') taskUpgraded(ev, key);
+      if (!ev || isOwnDesktopClient(p?.clientId)) break;
       if (ev.type === 'notes.changed') onNotesChanged(key);
       if (ev.type === 'notes.activity') onNotesActivity(ev, key);
       break;

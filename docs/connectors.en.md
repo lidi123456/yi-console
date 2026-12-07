@@ -1,135 +1,89 @@
-# Writing Bot connectors
+# Writing Bot External Connectors (YCP v1.0)
 
-中文：[编写 Bot 连接器](connectors.md)
+中文：[编写 Bot 外部连接器（YCP v1.0）](connectors.md)
 
-Bot connectors bring outside events to Bots (a chat message, a GitHub mention), send the Bot's replies back, and can give the Bot tools. A connector is a WebAssembly component that runs in a sandbox inside the desktop app; it is installed from a `.yiconnector` package on the **Connectors** page. The GitHub and Feishu connectors ship with the desktop app and update with it; they need no install.
+Yi Console connects external apps (Feishu/Lark bots, personal Feishu bridges, email, Slack, GitHub, internal tools, and custom scripts) via the language-agnostic **Yi Connector Protocol (YCP v1.0)**.
 
-The first-party connectors in [`connectors/`](../connectors) are complete examples: `github` (polling a REST API), `feishu` (a WebSocket long connection) and `testkit` (the end-to-end test connector).
+External connectors do **not** need to be compiled into Yi Console and can be written in any language (Python, TypeScript, Go, Rust, etc.) that speaks JSON-RPC 2.0 over WebSocket or Stdio to the local `yi-agentd` daemon.
 
-## What a connector can do
+- Protocol spec & machine contracts: [`protocol/ycp-v1/SPEC.en.md`](../protocol/ycp-v1/SPEC.en.md) · [`openrpc.json`](../protocol/ycp-v1/openrpc.json) · [`ycp-v1.schema.json`](../protocol/ycp-v1/schemas/ycp-v1.schema.json)
+- First-party SDKs & connectors: [`extensions/`](../extensions/README.en.md)
 
-A connector declares capabilities in its manifest and implements the matching methods:
+## Two Transport Modes
 
-| Capability | Methods | Meaning |
+| Mode | Transport | Best For |
 | --- | --- | --- |
-| `trigger` | `start`, `on_timer`, `on_ws` → `emit` | Brings events to Bots |
-| `reply` | `reply` | Answers in the conversation an event came from |
-| `context` | `read_context` | Lets the Bot read earlier messages of a conversation |
-| `notify` | `notify` | Can be picked as a Bot's notification channel |
-| `tools` | `tools`, `call_tool` | Tools the Bot can call (`connector_tools` / `connector_call`) |
+| **Standalone** | Loopback WebSocket (`ws://127.0.0.1:19800/ycp/v1`) | Any external process, background service, polyglot script, or live dev |
+| **Managed** | Stdio JSON-RPC 2.0 (newline-delimited) | Connectors with a `manifest.json` under `extensions/connectors/<id>/` or `~/.yi-console/extensions/connectors/<id>/`, auto-started and supervised by `yi-agentd` |
 
-A connector can have several configurations, for example several schedules, several Feishu bots or several GitHub accounts, each running on its own (the developer sections call each one an *instance*). Bots pick which ones to use in their settings.
+> Security: The local YCP WebSocket gateway binds strictly to `127.0.0.1`, rejects any browser `Origin` header (`403 Forbidden`), and requires `initialize` token authentication (`ycp_v1_<id>.<secret>`) within 10 seconds.
 
-## Getting started
+## Core Capabilities & Bidirectional Methods
 
-Requirements: Rust with the `wasm32-wasip2` target (`rustup target add wasm32-wasip2`).
+A connector declares its `capabilities` and standard MCP servers (`mcpServers`) during `initialize`; the daemon responds with its authorized Bot `bindings` and per-Bot `scopes`. **YCP itself does NOT bridge tool calls** — tool discovery and invocation go directly over standard MCP, exposed progressively to Bot and Task sessions via `yi-agentd`'s `yi_mcp` gateway (`mcp_guide` / `mcp_call`) with `ActionPolicy` gating and hot reload:
 
-Add a crate to the `connectors/` workspace, or make your own crate depending on the SDK:
+| Direction | Method | Purpose |
+| --- | --- | --- |
+| Connector → Daemon | `initialize` / `ping` / `status/report` | Auth, capability & `mcpServers` declaration, heartbeat, and health reporting |
+| Connector → Daemon | `notifications/mcp/list_changed` | Dynamically update exposed MCP servers without restarting running AI CLI sessions |
+| Connector → Daemon | `inbox/push` | Push normalized events (idempotent per `eventId`, targeted or broadcast across bound Bots) |
+| Daemon → Connector | `notifications/outbox/deliver` | Live push of outbox envelopes (`reply` / `send` / `notify` / `confirm` / `update`) |
+| Connector → Daemon | `outbox/pull` / `outbox/ack` / `outbox/nack` / `outbox/extend` | Lease-based outbox polling, delivery receipts (`externalMessageId`), and backoff retries |
+| Connector → Daemon | `interactions/resolve` | Resolve pending confirmations from external cards or text commands (owner identity verified server-side) |
+| Daemon → Connector | `context/read` / `media/fetch` | On-demand thread history and attachment download |
+| Connector → Daemon | `kv/get` / `kv/set` / `kv/delete` | Connector-scoped persistent key-value store (cursors, user display-name caches) |
 
-```toml
-[lib]
-crate-type = ["cdylib", "rlib"]
+## Build a Python Connector in 30 Seconds
 
-[dependencies]
-yi-connector = { path = "../sdk" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+Use the zero-dependency SDK in `extensions/sdks/python/yi_connector.py` (includes a loopback Streamable HTTP MCP server, or call `conn.expose_mcp_server(...)` to attach any existing MCP server such as `@larksuiteoapi/lark-mcp`):
+
+```python
+import asyncio
+import sys
+from yi_connector import YcpConnector
+
+conn = YcpConnector(
+    name="my-alert-bridge",
+    version="1.0.0",
+    capabilities=["inbox", "outbox", "mcp"],
+    prompt_hint="Receives production alerts and sends summaries.",
+)
+
+@conn.on_outbox
+async def handle_outbox(env):
+    print("Send:", env["action"], env["payload"]["text"], file=sys.stderr)
+    return f"msg_{env['outboxId']}"
+
+@conn.mcp_tool("ping_upstream", "Check upstream status", read_only=True)
+async def ping_upstream(args):
+    return {"ok": True}
+
+asyncio.run(conn.run())
 ```
 
-```rust
-use yi_connector::{emit, host, Event, Connector, SendResult};
+1. Open **Connectors → `⋯` menu → Custom Connector** in Yi Console, bind it to a Bot, and copy the one-time `YCP_TOKEN` (Managed mode authenticates automatically without a token popup).
+2. Run:
+   ```bash
+   YCP_TOKEN="ycp_v1_..." python3 my_connector.py
+   ```
+3. Or add a `manifest.json` under `~/.yi-console/extensions/connectors/<id>/` (or install via **Connectors → `⋯` → Install from folder / Git…**), supporting these optional metadata fields:
+   - `"category"` (`messaging` / `productivity` / `automation` / `developer`, or a custom category name)
+   - `"icon"` (built-in icon key or a relative bundled asset path like `"./icon.svg"` / `"./icon.png"`, ≤ 64 KiB)
+   - `"group"` / `"groupName"` (merge multiple variants of the same app—such as Enterprise Bot and Personal Bridge—under one card)
+   - `"developerOnly": true` (hide until Developer Mode is toggled on)
+   - `"setup"` (guided credential steps `steps`, `docsUrl`, `recommended`, `experimental`, `supportsOwnerClaim`)
+   - Support a `--check-config` CLI flag reading `YCP_CONFIG_JSON` and printing `{"ok": true/false, "detail"/"error": "..."}` for instant credential validation on "Test connection".
 
-struct Hello;
+## Official First-Party Connectors
 
-impl Connector for Hello {
-    fn start() -> Result<(), String> {
-        host::set_timer(60_000, true); // every minute
-        Ok(())
-    }
+- [`extensions/connectors/example-echo/`](../extensions/connectors/example-echo/README.md): minimal reference template and rule/card sandbox tool.
+- [`extensions/connectors/feishu-bot/`](../extensions/connectors/feishu-bot/README.md): Feishu / Lark Open Platform long-connection bot (zero dependencies, rich text/media, native Interactive Cards with bidirectional confirmation sync, and Feishu tools).
+- [`extensions/connectors/feishu-personal/`](../extensions/connectors/feishu-personal/README.md): Personal Feishu account bridge (loopback HTTP ingest, anti-bleed DM routing, and text-code confirmations like `approve #int_xxx` / `确认 #int_xxx`).
 
-    fn on_timer(_id: u32) {
-        emit(Event::new("tick-1", "hello:1", "Good morning").addressed(true));
-    }
+## Conformance Testing
 
-    fn reply(thread: &str, _reply_to: Option<&str>, key: &str, text: &str) -> Result<SendResult, String> {
-        yi_connector::once(key, || {
-            yi_connector::log(&format!("reply to {thread}: {text}"));
-            Ok(SendResult::Sent)
-        })
-    }
-}
-
-yi_connector::export!(Hello);
-```
-
-Build and pack:
+Verify your local YCP gateway or custom connector against the zero-dependency conformance suite:
 
 ```bash
-cd connectors
-cargo build --release --target wasm32-wasip2 -p my-connector
-cargo run -p yi-connector-pack -- my-connector      # writes dist/<id>/ and dist/<id>-<version>.yiconnector
+python3 protocol/ycp-v1/conformance/test_ycp.py --url ws://127.0.0.1:19800/ycp/v1 --token <TOKEN> --bot-id <BOT_ID>
 ```
-
-Then **Connectors → Install connector** in the desktop app: choose the `.yiconnector`, or type the path of the `dist/<id>` directory while developing.
-
-## Let the AI write it
-
-Tell a Bot in its session which service it needs to reach. The Bot doesn't write code itself; it starts a task for it. The task calls `connector_kit` to get a cargo workspace (the SDK, the WIT, an example connector and this guide) on its host, writes the connector there and builds it for `wasm32-wasip2`. When the task is done, the Bot checks the network and command permissions the connector asks for and submits the package or connector folder with `propose_connector`. The app then opens the permission review on the connectors page and you decide whether to install it; neither the Bot nor the task can install anything itself.
-
-## connector.json
-
-```json
-{
-  "id": "hello",
-  "version": "0.1.0",
-  "api": "0.1",
-  "runtime": "wasm",
-  "main": "connector.wasm",
-  "name": { "zh": "示例", "en": "Hello" },
-  "description": { "zh": "…", "en": "…" },
-  "capabilities": ["trigger", "reply"],
-  "permissions": { "net": ["api.example.com", "*.example.net"], "exec": [] },
-  "config": {
-    "type": "object",
-    "required": ["token"],
-    "properties": {
-      "token": { "type": "string", "title": "令牌", "x-secret": true, "x-en": { "title": "Token" } }
-    }
-  }
-}
-```
-
-- `id`: lower-case letters, digits and `-`, at most 40 characters. Built-in ids (`cron`, `session-events`, `app-notify`, `app`, `builtin`) are reserved.
-- `api`: the interface version, currently `0.1`.
-- `permissions.net`: host names the connector may reach over HTTP(S) and WebSocket. `*.x` matches subdomains of `x` (not `x` itself). Nothing else is reachable.
-- `permissions.exec`: commands the connector may run on the desktop machine. Commands run outside the sandbox, and the install review highlights them; avoid them unless the connector truly needs a local program.
-- `config`: a JSON schema for an instance's settings, rendered as a form. `title` / `description` are Chinese, `x-en` holds the English ones. `x-secret: true` fields are never shown again after saving. Enums can have labels: `"x-labels": {"a": "甲"}` with `"x-en": {"x-labels": {"a": "A"}}`. A string array is edited one item per line.
-- Error and health messages (`Err(..)`, `host::health`) are in English: they reach the Bot's AI as tool results and are shown in the app as they are, without translation.
-- `prompt.md` next to the manifest (optional): a short English note that tells the Bot how to read this source's events (thread format, when to reply). It goes into the Bot's system prompt.
-
-On install the app shows the permissions (and on updates, which ones are new); nothing is written before the owner confirms.
-
-## The host interface
-
-The full interface is [`connectors/wit/yi-connector.wit`](../connectors/wit/yi-connector.wit). The SDK wraps it:
-
-| SDK | |
-| --- | --- |
-| `yi_connector::config::<T>()` | The instance configuration (secrets included) |
-| `emit(Event::new(key, thread, text)...)` | Send an event. `key` is unique per event (repeats are ignored), `thread` groups a conversation; `.sender(id, name, bot)`, `.addressed(true)` when it is addressed to the Bot (an @, an assignment), `.url`, `.at`, `.meta` |
-| `http::get(url).bearer(t).send()?` | HTTP through the host; `.json(v)`, `.header`, `.body`; `Response { status, headers, body }`, `.expect_json()` |
-| `host::ws_open(url, headers_json)` | Opens a WebSocket; events arrive in `on_ws(id, kind, data)` with kind `open` / `text` / `binary` / `close` / `error` |
-| `host::set_timer(ms, repeat)` / `clear_timer` | Timers; they fire `on_timer(id)` |
-| `kv_get` / `kv_set` / `kv_del` | A small persistent key-value store per instance (cursors, caches) |
-| `once(key, send)` | Run a send at most once per key |
-| `host::health(state, detail)` | Show `ok` / `error` with a reason on the Connectors page |
-| `log` / `warn` | Logging |
-| `host::exec(cmd, args, stdin)` | Run a command listed in `permissions.exec` |
-
-### Rules
-
-- Every call into the connector must finish within 5 seconds of its own computing time (waiting on HTTP doesn't count). Memory is capped at 64 MB. A connector that goes over, or panics, is restarted with a growing delay and shown as unhealthy.
-- `reply` / `notify` get an idempotency key and may be retried after a failure: send at most once per key (`once` does this). Return `SendResult::Gone` when the conversation no longer accepts messages, so the app stops retrying.
-- Mark events that come from bot accounts with `.sender(id, name, true)`: they never start tasks.
-- Tools: return them from `tools()` with `yi_connector::tool(name, description, input_schema, read_only)`. Mark tools that change nothing as read-only; a Bot that is not in automatic mode can only run read-only tools.
-- Unit-test plain logic natively (`cargo test`): on non-wasm targets host functions are stubs, so keep parsing and formatting in pure functions as the first-party connectors do.

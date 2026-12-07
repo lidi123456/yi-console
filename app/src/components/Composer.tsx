@@ -66,14 +66,15 @@ import { imageMenu } from './ImageMenu';
 import { Icon } from './Icon';
 import { askText, openMenu } from './Overlay';
 import { getCopiedRef, INSERT_COMPOSER, toB64 } from '../composerBridge';
+import { consumeBotComposerPrefill, PREFILL_BOT_COMPOSER_EVENT } from '../bots';
 import { permLabel, permModes } from '../perm';
 import { nextPerm, PermPicker } from './PermPicker';
 import { ModelPicker, OPEN_MODEL } from './ModelPicker';
 import { QueueList } from './QueueList';
 import { bringSideChatToMain, deriveSideTitle, sideChatTitle, startSideChat } from '../sideChat';
 import { canReferenceSessions, referenceableSessions, referenceSession, sessionRefIds, settleSessionRefs } from '../sessionRefs';
-import { botCall, noteOwnerMessage, sourceOf } from '../bots';
-import { isDisconnectedOrTimeout, isUnknownMethod, rpcErrorKey, rpcErrorMessage } from '../rpcError';
+import { botCall, noteOwnerMessage } from '../bots';
+import { isDisconnectedOrTimeout, isUnknownMethod } from '../rpcError';
 
 const t = getT('composer');
 const tChat = getT('chatView');
@@ -383,13 +384,13 @@ export function Composer({
     setFiles(null);
   }, [key]);
 
-  // "Add to chat" from the workspace files: append @path to the end of the draft
+  // "Add to chat" from the workspace files: append @path to the end of the draft, and consume queued Bot prefills
   useEffect(() => {
-    const onInsert = (e: Event) => {
-      const d = (e as CustomEvent<{ sessionId: string; text: string }>).detail;
-      if (d.sessionId !== info.id) return;
-      if (d.text) setText((t) => (t && !/\s$/.test(t) ? t + ' ' : t) + d.text);
-      requestAnimationFrame(() => {
+    let rafId: number | null = null;
+    const focusAtEnd = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
         const el = ta.current;
         if (!el) return;
         el.focus();
@@ -397,9 +398,34 @@ export function Composer({
         setCaret(el.value.length);
       });
     };
+    const applyPrefill = (nextText: string) => {
+      setComposerText(key, nextText);
+      focusAtEnd();
+    };
+
+    const pending = consumeBotComposerPrefill(info.id);
+    if (pending) applyPrefill(pending);
+
+    const onInsert = (e: Event) => {
+      const d = (e as CustomEvent<{ sessionId: string; text: string }>).detail;
+      if (d.sessionId !== info.id) return;
+      if (d.text) setComposerText(key, (t) => (t && !/\s$/.test(t) ? t + ' ' : t) + d.text);
+      focusAtEnd();
+    };
     window.addEventListener(INSERT_COMPOSER, onInsert);
-    return () => window.removeEventListener(INSERT_COMPOSER, onInsert);
-  }, [info.id]);
+    const onPrefill = (e: Event) => {
+      const d = (e as CustomEvent<{ sessionId: string; text: string; handled?: boolean }>).detail;
+      if (d?.sessionId !== info.id || !d.text) return;
+      d.handled = true;
+      applyPrefill(d.text);
+    };
+    window.addEventListener(PREFILL_BOT_COMPOSER_EVENT, onPrefill);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      window.removeEventListener(INSERT_COMPOSER, onInsert);
+      window.removeEventListener(PREFILL_BOT_COMPOSER_EVENT, onPrefill);
+    };
+  }, [key, info.id]);
 
   // Code / diff / review / terminal snippet referenced into chat: add as a compact pill above the input box
   useEffect(() => {
@@ -515,7 +541,8 @@ export function Composer({
 
   const clearSlash = () => replaceTrigger('');
 
-  const canSideChat = info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && info.tool !== 'browser' && !info.sideChat;
+  const isBotMain = info.bot?.role === 'bot';
+  const canSideChat = info.mode === 'structured' && info.tool !== 'shell' && info.tool !== 'files' && info.tool !== 'browser' && !info.sideChat && !isBotMain;
   const hostSessions = useStore((s) => s.sessions[hostId]);
   const sideChats = useMemo(
     () => (hostSessions ? hostSessions.filter((x) => x.parentId === info.id && x.sideChat) : []),
@@ -645,10 +672,10 @@ export function Composer({
         icon: 'shield',
         apply: () => (clearSlash(), setPermMode(hostId, info, id)),
       })),
-      ...(!compact && info.tool === 'codex'
+      ...(!compact && !isBotMain && info.tool === 'codex'
         ? [{ key: 'b-diff', label: 'diff', desc: t('viewWorkspaceChangesSameAs'), group: 'Yi Console', icon: 'edit' as const, apply: () => (clearSlash(), showChanges(hostId, info.id)) }]
         : []),
-      ...(!compact
+      ...(!compact && !isBotMain
         ? [{ key: 'b-changes', label: 'changes', desc: t('viewFilesModifiedInThis'), group: 'Yi Console', icon: 'edit' as const, apply: () => (clearSlash(), showChanges(hostId, info.id)) }]
         : []),
       ...(onExport
@@ -659,8 +686,12 @@ export function Composer({
         : []),
       ...(!compact
         ? [
-            { key: 'b-new', label: 'new', desc: t('newSessionInTheSame'), group: 'Yi Console', icon: 'plus' as const, apply: () => (clearSlash(), openNewSession({ hostId, cwd: info.cwd, tool: info.tool })) },
-            { key: 'b-files', label: 'files', desc: t('browseWorkingDirectory'), group: 'Yi Console', icon: 'folder' as const, apply: () => (clearSlash(), navigate({ kind: 'files', hostId, path: info.cwd })) },
+            ...(!isBotMain
+              ? [
+                  { key: 'b-new', label: 'new', desc: t('newSessionInTheSame'), group: 'Yi Console', icon: 'plus' as const, apply: () => (clearSlash(), openNewSession({ hostId, cwd: info.cwd, tool: info.tool })) },
+                  { key: 'b-files', label: 'files', desc: t('browseWorkingDirectory'), group: 'Yi Console', icon: 'folder' as const, apply: () => (clearSlash(), navigate({ kind: 'files', hostId, path: info.cwd })) },
+                ]
+              : []),
             { key: 'b-search', label: 'search', desc: t('searchMessagesAcrossAllSessions'), group: 'Yi Console', icon: 'search' as const, apply: () => (clearSlash(), navigate({ kind: 'search' })) },
           ]
         : []),
@@ -994,30 +1025,28 @@ export function Composer({
       };
       // Direct owner messages in an active Bot chat go through `bots.send` so pending notes/memories/SOP updates
       // ride along; fall back to `session.send` when the Bot engine is offline or runs an older version.
-      // For Codex, only built-in control commands skip `bots.send` while `/<skill>` carries sync blocks cleanly;
-      // non-Codex tools keep leading `/` at character 0 by deferring sync blocks to the next regular message.
+      // Context-resetting commands (`/compact`, `/clear`) still route through `bots.send` so the Bot engine keeps the
+      // slash at byte 0 via `bypass_bot_sync` and resets sync baselines (`soul_sha`/`memory_sha`/*_due).
+      // Other slash commands skip `bots.send` (for Codex, only built-in control commands skip while `/<skill>` carries
+      // sync blocks cleanly; non-Codex tools keep leading `/` at byte 0 by deferring sync blocks to the next message).
       const firstTok = trimmed.split(/\s+/, 1)[0] ?? '';
+      const isContextResetSlash = firstTok === '/compact' || firstTok === '/clear';
       const isSlash =
         curInfo.tool === 'codex'
           ? /^\/(?:compact|review|init)$/.test(firstTok)
           : trimmed.startsWith('/');
-      const botSrc =
-        curInfo.bot?.role === 'bot' && curInfo.bot.botId && curInfo.mode !== 'terminal' && !isSlash
-          ? sourceOf(curInfo.bot.clientId)
-          : null;
+      const isBotChat =
+        curInfo.bot?.role === 'bot' &&
+        !!curInfo.bot.botId &&
+        curInfo.mode !== 'terminal' &&
+        (!isSlash || isContextResetSlash);
       let sentViaBot = false;
-      if (botSrc !== null && curInfo.bot?.botId) {
+      if (isBotChat && curInfo.bot?.botId) {
         try {
-          await botCall('bots.send', { botId: curInfo.bot.botId, ...sendArgs }, botSrc);
+          await botCall('bots.send', { id: curInfo.bot.botId, ...sendArgs }, hId);
           sentViaBot = true;
         } catch (e) {
-          const key = rpcErrorKey(e);
-          const fallbackable =
-            isUnknownMethod(e) ||
-            isDisconnectedOrTimeout(e) ||
-            key === 'clientMcp.desktopOffline' ||
-            key === 'clientMcp.clientDisconnected' ||
-            /desktop app is offline|client disconnected/i.test(rpcErrorMessage(e));
+          const fallbackable = isUnknownMethod(e) || isDisconnectedOrTimeout(e);
           if (!fallbackable) {
             throw e;
           }
@@ -1027,7 +1056,7 @@ export function Composer({
         await rpc(hId, 'session.send', sendArgs);
       }
       afterSend?.();
-      noteOwnerMessage(curInfo);
+      noteOwnerMessage(hId, curInfo);
       completeSendSuccess(from, { sentText: trimmed, sentImgs: curImgs, sentRefs: curRefs, reeditNonce: sentReeditNonce });
       closeReeditToast(from);
       ok = true;

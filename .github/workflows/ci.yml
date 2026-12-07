@@ -25,8 +25,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace Rust tests
         run: cargo test --workspace
-      - name: Run connector SDK & plugin tests
-        run: (cd connectors && cargo test)
       - name: Run build script unit tests
         run: python3 -m unittest discover -s scripts -p 'test_build.py'
 

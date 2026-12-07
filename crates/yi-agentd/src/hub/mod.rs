@@ -583,8 +583,12 @@ pub struct Hub {
     pub review_mcp: crate::review_mcp::ReviewMcp,
     /// Unified host control-plane MCP gateway (`yi_console`)
     pub console_mcp: crate::console_mcp::ConsoleMcp,
-    /// Clients that said who they are (`client.hello`), and the client MCP bridge
+    /// Daemon-hosted Bot/Task MCP gateway (`yi_bot` / `yi_task`)
+    pub bot_mcp: crate::bot_mcp::BotMcp,
+    /// Client MCP bridge (`yi_notes` and desktop remote control)
     pub clients: crate::clientmcp::Clients,
+    /// Daemon-hosted Bot orchestration engine & YCP v1 connector gateway
+    pub bots: std::sync::OnceLock<Arc<yi_bots::Engine>>,
     /// Each tool's most recently reported model list (persisted, used for new sessions)
     tool_models: Mutex<HashMap<String, Vec<ModelOption>>>,
     /// Each tool's most recently reported slash commands (memory only)
@@ -718,7 +722,9 @@ impl Hub {
             session_mcp: crate::session_mcp::SessionMcp::default(),
             review_mcp: crate::review_mcp::ReviewMcp::default(),
             console_mcp: crate::console_mcp::ConsoleMcp::default(),
-            clients: Default::default(),
+            bot_mcp: crate::bot_mcp::BotMcp::default(),
+            clients: crate::clientmcp::Clients::default(),
+            bots: std::sync::OnceLock::new(),
             tool_models: Mutex::new(
                 std::fs::read(models_path())
                     .ok()
@@ -762,7 +768,9 @@ impl Hub {
             session_mcp: crate::session_mcp::SessionMcp::default(),
             review_mcp: crate::review_mcp::ReviewMcp::default(),
             console_mcp: crate::console_mcp::ConsoleMcp::default(),
-            clients: Default::default(),
+            bot_mcp: crate::bot_mcp::BotMcp::default(),
+            clients: crate::clientmcp::Clients::default(),
+            bots: std::sync::OnceLock::new(),
             tool_models: Mutex::new(HashMap::new()),
             tool_commands: Mutex::new(HashMap::new()),
             command_flights: Arc::new(CommandFlights::default()),
@@ -1106,6 +1114,21 @@ impl Hub {
         self.store.save_session(&info)?;
         self.broadcast_updated(&info);
         Ok(info)
+    }
+
+    pub fn attach_bots(&self, engine: Arc<yi_bots::Engine>) {
+        let _ = self.bots.set(engine);
+    }
+
+    pub fn bots(&self) -> Result<Arc<yi_bots::Engine>> {
+        self.bots.get().cloned().ok_or_else(|| {
+            AppError::coded(
+                error_codes::INTERNAL,
+                "bots.notStarted",
+                "Bot engine is not initialized",
+            )
+            .into()
+        })
     }
 
     pub fn set_client_mcp(&self, id: &str, list: Vec<ClientMcp>) -> Result<SessionInfo> {
@@ -1805,6 +1828,20 @@ impl Hub {
                 servers.push(self.clients.server_config(&info.id, &m.name)?);
                 allow_mcp.push(m.name.clone());
             }
+            if let Some(ref link) = info.bot {
+                let srv = match link.role.as_str() {
+                    "bot" => Some(crate::bot_mcp::BOT_SERVER),
+                    "task" => Some(crate::bot_mcp::TASK_SERVER),
+                    _ => None,
+                };
+                if let Some(srv) = srv {
+                    servers.push(self.bot_mcp.server_config(&info.id, srv)?);
+                    allow_mcp.push(srv.to_string());
+                    // Mount progressive-disclosure external connector MCP gateway (`yi_mcp`: mcp_guide + mcp_call)
+                    servers.push(self.bot_mcp.server_config(&info.id, crate::bot_mcp::EXT_MCP_SERVER)?);
+                    allow_mcp.push(crate::bot_mcp::EXT_MCP_SERVER.to_string());
+                }
+            }
         }
         let mcp_servers = crate::mcp::inject(info.tool, &servers, &mut extra_args);
         let mut fork_session = false;
@@ -1995,6 +2032,7 @@ impl Hub {
         self.session_mcp.release_proxy(&sid);
         self.review_mcp.release_proxy(&sid);
         self.console_mcp.release_proxy(&sid);
+        self.bot_mcp.release_proxy(&sid);
         self.clients.release_proxies(&sid);
         if spec.mode == SessionMode::Terminal && matches!(spec.tool, ToolKind::Codex | ToolKind::Kiro) {
             let mut proc = rt.proc.lock().unwrap();
@@ -2971,6 +3009,7 @@ impl Hub {
         // When the process isn't running (e.g. the daemon just restarted and hasn't reattached), the tmux session must be cleaned up too
         crate::tmux::kill(&crate::tmux::session_name(id));
         self.sessions.lock().unwrap().remove(id);
+        self.bot_mcp.remove_session(id);
         self.clients.forget(id);
         {
             let _persist = rt.persist_lock.lock().unwrap();
@@ -3383,6 +3422,7 @@ impl Hub {
             self.session_mcp.remove_session(&info.id);
             self.review_mcp.remove_session(&info.id);
             self.console_mcp.remove_session(&info.id);
+            self.bot_mcp.remove_session(&info.id);
             self.sessions.lock().unwrap().remove(&info.id);
             {
                 let _persist = rt.persist_lock.lock().unwrap();
@@ -4239,14 +4279,15 @@ fn mcp_fingerprint(servers: &[yi_proto::McpServerConfig], desktop: bool) -> Stri
     format!("{}{}", crate::mcp::fingerprint(servers), if desktop { "+desktop" } else { "" })
 }
 
-/// What a chat-mode process was started with: host MCP servers, computer use, client MCP servers and the appended
+/// What a chat-mode process was started with: host MCP servers, computer use, bot role and the appended
 /// system prompt. When it no longer matches, the next message of an idle session restarts the process
 fn launch_fingerprint(settings: &DaemonSettings, info: &SessionInfo, desktop: bool) -> String {
     let base = mcp_fingerprint(&crate::mcp::selected(settings, info.tool), desktop);
-    if info.client_mcp.is_empty() && info.append_system_prompt.is_none() {
+    let bot_role = info.bot.as_ref().map(|b| b.role.as_str());
+    if bot_role.is_none() && info.client_mcp.is_empty() && info.append_system_prompt.is_none() {
         return base;
     }
-    let extra = serde_json::to_vec(&(&info.client_mcp, &info.append_system_prompt)).unwrap_or_default();
+    let extra = serde_json::to_vec(&(bot_role, &info.client_mcp, &info.append_system_prompt)).unwrap_or_default();
     format!("{base}+{:x}", md5::compute(extra))
 }
 

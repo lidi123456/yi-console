@@ -21,8 +21,9 @@ mod history;
 mod hub;
 mod install;
 mod log;
-mod clientmcp;
+mod bot_mcp;
 mod browser;
+mod clientmcp;
 mod computer_use;
 mod console_mcp;
 mod guides;
@@ -70,6 +71,7 @@ fn main() {
         "session-mcp" => session_mcp::proxy_main(&args[1..]),
         "review-mcp" => review_mcp::proxy_main(&args[1..]),
         "console-mcp" => console_mcp::proxy_main(&args[1..]),
+        "bot-mcp" => bot_mcp::proxy_main(&args[1..]),
         "client-mcp" => clientmcp::proxy_main(&args[1..]),
         "serve" => serve(args.iter().any(|a| a == "-f" || a == "--foreground")),
         "bridge" => bridge(args.iter().any(|a| a == "--local")),
@@ -261,6 +263,31 @@ fn serve(foreground: bool) -> Result<()> {
         let store = store::Store::open(&paths::db_path())?;
         let hub = hub::Hub::new(store, settings::load());
         info!("yi-agentd {} starting, pid {}", yi_proto::DAEMON_VERSION, std::process::id());
+        let bots = match yi_bots::start(std::sync::Arc::new(bot_mcp::HubBotBackend(hub.clone()))) {
+            Ok(engine) => {
+                hub.attach_bots(engine.clone());
+                let mut bus = hub.bus.subscribe();
+                let obs = engine.clone();
+                tokio::spawn(async move {
+                    loop {
+                        match bus.recv().await {
+                            Ok(ob) => {
+                                if matches!(ob.method, yi_proto::methods::EV_SESSION_UPDATED | yi_proto::methods::EV_SESSION_REMOVED) {
+                                    obs.observe(ob.method, &ob.params);
+                                }
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                });
+                Some(engine)
+            }
+            Err(e) => {
+                crate::warn!("bot engine failed to start: {e:#}");
+                None
+            }
+        };
         tokio::spawn(relay::run(hub.clone()));
         hub.reattach_terminals();
         hub.arm_pending_resumes();
@@ -284,6 +311,9 @@ fn serve(foreground: bool) -> Result<()> {
             },
             _ = hub.shutdown.notified() => info!("shutdown requested"),
             _ = tokio::signal::ctrl_c() => info!("interrupted"),
+        }
+        if let Some(engine) = bots {
+            engine.shutdown();
         }
         // Leaving the select! dropped the listener: the socket is gone and the single-instance lock released
         Ok::<_, anyhow::Error>(())

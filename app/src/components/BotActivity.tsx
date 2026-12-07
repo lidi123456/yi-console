@@ -1,6 +1,6 @@
 // What a Bot has been doing: the full event log page, the activity / budget card and prompt revision diffs.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { diffLines } from 'diff';
 import { getT, isEn, useLang } from '../i18n';
 import { errorToast, navigate } from '../store';
@@ -11,7 +11,7 @@ import { Icon } from './Icon';
 
 const t = getT('bots');
 
-export const DISPOSITIONS = ['queued', 'held', 'attached', 'spawned', 'observed', 'ignored', 'filtered'];
+export const DISPOSITIONS = ['queued', 'held', 'attached', 'spawned', 'recorded', 'observed', 'ignored', 'filtered'];
 
 export function fmtTime(ms: number) {
   return new Date(ms).toLocaleString(isEn() ? 'en' : 'zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
@@ -27,6 +27,8 @@ export function dispositionLabel(d: string) {
       return t('dispAttached');
     case 'spawned':
       return t('dispSpawned');
+    case 'recorded':
+      return t('dispRecorded');
     case 'observed':
       return t('dispObserved');
     case 'ignored':
@@ -74,19 +76,31 @@ export function BotEventsView({ botId }: { botId: string }) {
   const [filter, setFilter] = useState('');
   const [rows, setRows] = useState<EventRow[] | null>(null);
   const [more, setMore] = useState(false);
+  const reqIdRef = useRef(0);
 
-  const load = (before?: number) =>
-    botCall<EventRow[]>('bots.events', { id: botId, limit: PAGE, before, disposition: filter || undefined })
+  const load = (before?: number) => {
+    const reqId = ++reqIdRef.current;
+    return botCall<{ events: EventRow[] }>('bots.events', { id: botId, limit: PAGE, before, disposition: filter || undefined })
       .then((r) => {
-        setRows((old) => (before && old ? [...old, ...r] : r));
-        setMore(r.length === PAGE);
+        if (reqId !== reqIdRef.current) return;
+        const list = r.events ?? [];
+        setRows((old) => (before && old ? [...old, ...list] : list));
+        setMore(list.length === PAGE);
       })
-      .catch(errorToast);
+      .catch((e) => {
+        if (reqId !== reqIdRef.current) return;
+        errorToast(e);
+      });
+  };
   useEffect(() => {
     setRows(null);
-    load();
+    setMore(false);
+    void load();
+    return () => {
+      reqIdRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [botId, filter]);
+  }, [botId, filter, src]);
 
   return (
     <div className="page bot-page">
@@ -147,12 +161,27 @@ const sum = (m: Record<string, number>) => Object.values(m).reduce((a, b) => a +
 
 /** Today's budget use and the last two weeks of events and tasks */
 export function StatsCard({ botId }: { botId: string }) {
+  const src = useBotSource();
   const botCall = useBotCall();
   const [s, setS] = useState<Stats | null>(null);
+  const reqIdRef = useRef(0);
   useEffect(() => {
-    botCall<Stats>('bots.stats', { id: botId, days: 14 }).then(setS).catch(errorToast);
+    const reqId = ++reqIdRef.current;
+    setS(null);
+    botCall<Stats>('bots.stats', { id: botId, days: 14 })
+      .then((res) => {
+        if (reqId !== reqIdRef.current) return;
+        setS(res);
+      })
+      .catch((e) => {
+        if (reqId !== reqIdRef.current) return;
+        errorToast(e);
+      });
+    return () => {
+      reqIdRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [botId]);
+  }, [botId, src]);
   if (!s) return null;
   const peak = Math.max(1, ...s.days.map((d) => Math.max(sum(d.events), sum(d.tasks))));
   const used = s.tasksPerDay > 0 ? Math.min(1, s.tasksToday / s.tasksPerDay) : 0;

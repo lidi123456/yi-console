@@ -1,0 +1,28 @@
+{
+  "id": "example-echo",
+  "name": "Example Echo Connector",
+  "version": "1.0.0",
+  "category": "developer",
+  "icon": "echo",
+  "developerOnly": true,
+  "setup": {
+    "modeLabel": "Local Sandbox",
+    "authType": "credentials",
+    "summary": "Zero-dependency sandbox for testing rules, confirmation cards, and standard MCP tools.",
+    "supportsOwnerClaim": true
+  },
+  "description": "Minimal reference YCP v1.0 connector (Python, zero dependencies) for testing inbox, outbox, interactive cards, and standard MCP exposure.",
+  "language": "python",
+  "capabilities": ["inbox", "outbox", "outbox.interactive", "outbox.update", "mcp", "resources.context"],
+  "command": ["python3", "main.py"],
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "prefix": {
+        "type": "string",
+        "title": "Echo Prefix",
+        "default": "[echo]"
+      }
+    }
+  }
+}

@@ -23,3 +23,7 @@ app/src-tauri/resources/plugins/*
 
 # Pinned native driver artifacts; prepared and verified before a Windows build
 /runtime/computer-use/windows-x64/
+
+# Python bytecode
+__pycache__/
+*.pyc

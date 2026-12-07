@@ -842,41 +842,23 @@ mod tests {
         assert!(!sock.exists());
     }
 
-    struct SlowExt {
-        entered: Arc<Notify>,
-    }
-
-    impl crate::ext::Extension for SlowExt {
-        fn identity(&self) -> crate::ext::Identity {
-            crate::ext::Identity {
-                client_id: "t".into(),
-                kind: "desktop".into(),
-                name: "t".into(),
-            }
-        }
-        fn handles(&self, cmd: &str) -> bool {
-            cmd == "slow.op"
-        }
-        fn call<'a>(&'a self, _cmd: &'a str, _args: Value) -> crate::ext::BoxFut<'a, Result<Value>> {
-            Box::pin(async move {
-                self.entered.notify_one();
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                Ok(Value::Null)
-            })
-        }
-        fn client_mcp<'a>(&'a self, _host: &'a str, _params: Value) -> crate::ext::BoxFut<'a, Result<Value>> {
-            Box::pin(async { Ok(Value::Null) })
-        }
-        fn observe(&self, _host: &str, _method: &str, _params: &Value) {}
-        fn host_status(&self, _host: &str, _status: &Value) {}
-    }
-
     #[tokio::test]
     async fn serve_stream_releases_ui_count_immediately_on_disconnect_despite_inflight_call() {
         let (_dir, hub, bus) = test_hub_with_bus();
         let entered = Arc::new(Notify::new());
-        hub.set_extension(Arc::new(SlowExt {
-            entered: entered.clone(),
+        let entered_c = entered.clone();
+        hub.set_test_cmd_hook(Arc::new(move |cmd, _args| {
+            let entered = entered_c.clone();
+            let is_slow = cmd == "slow.op";
+            Box::pin(async move {
+                if is_slow {
+                    entered.notify_one();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(Value::Null)
+                } else {
+                    Err(yi_proto::AppError::method_not_found("unknown").into())
+                }
+            })
         }));
 
         let (mut client, server) = tokio::io::duplex(8192);

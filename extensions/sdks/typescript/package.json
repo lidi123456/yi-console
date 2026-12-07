@@ -1,0 +1,10 @@
+{
+  "name": "@yi-console/connector-sdk",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node.js / TypeScript SDK for the Yi Connector Protocol (YCP v1.0)",
+  "type": "module",
+  "main": "./index.ts",
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

@@ -50,6 +50,7 @@ pub struct Clients {
 /// Whether process `pid` was started (directly or further down) by this daemon, i.e. it belongs to an AI tool or
 /// something the tool ran. Such processes may not register as a client or remote-control the desktop app, so the
 /// model can't reach the Bot engine around its tools
+#[allow(dead_code)]
 pub fn spawned_by_daemon(pid: u32) -> bool {
     descends_from(pid, std::process::id(), process::parent)
 }
@@ -229,7 +230,7 @@ impl Clients {
             )
             .param("param", "cmd")
         })?;
-        if !["bots.", "tasks.", "connectors.", "notes."].iter().any(|x| cmd.starts_with(x)) {
+        if !["notes."].iter().any(|x| cmd.starts_with(x)) {
             bail!(
                 AppError::forbidden(
                     "clientMcp.commandNotAllowed",
@@ -532,14 +533,17 @@ mod tests {
     use super::*;
 
     fn entry() -> ClientMcp {
-        serde_json::from_value(json!({"name": "yi_bot", "clientId": "c1", "tools": [{"name": "spawn_task"}]})).unwrap()
+        serde_json::from_value(json!({"name": "yi_notes", "clientId": "c1", "tools": [{"name": "notes_list"}]})).unwrap()
     }
 
     #[test]
     fn names_must_not_clash_with_host_servers() {
         let mut settings = yi_proto::DaemonSettings::default();
         validate(&[entry()], &settings).unwrap();
-        settings.mcp_servers = vec![serde_json::from_value(json!({"name": "yi_bot", "command": "x"})).unwrap()];
+        let mut reserved = entry();
+        reserved.name = "yi_bot".into();
+        assert!(validate(&[reserved], &settings).is_err());
+        settings.mcp_servers = vec![serde_json::from_value(json!({"name": "yi_notes", "command": "x"})).unwrap()];
         assert!(validate(&[entry()], &settings).is_err());
         let mut bad = entry();
         bad.name = "a b".into();
@@ -583,20 +587,21 @@ mod tests {
         let (tx2, _rx2) = mpsc::channel(32);
         assert!(!clients.hello(2, tx2, false, &json!({"clientId": "far", "kind": "desktop"})).unwrap());
         assert_eq!(clients.desktops(), json!([{"clientId": "desk", "name": "PC"}]));
-        assert!(clients.remote_call(&json!({"clientId": "far", "cmd": "bots.list"})).await.is_err());
+        assert!(clients.remote_call(&json!({"clientId": "far", "cmd": "notes.bootstrap"})).await.is_err());
+        assert!(clients.remote_call(&json!({"clientId": "desk", "cmd": "bots.list"})).await.is_err());
         assert!(clients.remote_call(&json!({"clientId": "desk", "cmd": "session.delete"})).await.is_err());
 
         let c2 = clients.clone();
-        let task = tokio::spawn(async move { c2.remote_call(&json!({"clientId": "desk", "cmd": "bots.list"})).await });
+        let task = tokio::spawn(async move { c2.remote_call(&json!({"clientId": "desk", "cmd": "notes.bootstrap"})).await });
         let n: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
         assert_eq!(n["method"], methods::EV_CLIENT_CALL);
-        assert_eq!(n["params"]["cmd"], "bots.list");
+        assert_eq!(n["params"]["cmd"], "notes.bootstrap");
         assert_eq!(n["params"]["args"], json!({}));
         clients.result(1, &json!({"callId": n["params"]["callId"], "error": "not allowed"})).unwrap();
         assert_eq!(task.await.unwrap().unwrap_err().to_string(), "not allowed");
 
         // Only the registered desktop pushes events
-        assert_eq!(clients.event(1, &json!({"event": {"type": "bots.changed"}})).unwrap()["clientId"], "desk");
+        assert_eq!(clients.event(1, &json!({"event": {"type": "notes.changed"}})).unwrap()["clientId"], "desk");
         assert!(clients.event(2, &json!({"event": {}})).is_err());
         assert!(clients.disconnected(1));
         assert!(!clients.disconnected(2));

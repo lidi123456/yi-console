@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/proto", "crates/browser", "crates/link", "crates/yi-agentd", "crates/relay", "crates/client", "crates/web", "crates/bots", "crates/notes"]
-exclude = ["app/src-tauri", "connectors"]
+exclude = ["app/src-tauri"]
 
 [workspace.package]
 version = "0.9.1"

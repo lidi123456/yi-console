@@ -732,17 +732,18 @@ pub struct TurnCheckpoint {
     pub paths: Vec<String>,
 }
 
-/// Which Bot a session belongs to. Bot state itself lives in the desktop client that runs the Bot
+/// Which Bot a session belongs to. Bot state lives inside the daemon (`yi-agentd`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BotLink {
     pub bot_id: String,
     pub bot_name: String,
-    /// bot (the Bot's own session) / task (spawned by it); older sessions may say assistant (the removed config assistant)
+    /// bot (the Bot's own session) / task (spawned by it)
     pub role: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    /// The desktop client running the Bot (`client.hello`)
+    /// Legacy desktop client id (retained optional for backwards-compatible deserialization)
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_id: String,
 }
 
@@ -1257,6 +1258,36 @@ pub enum EventBody {
         reason: String,
         /// native_resume / summary_injected / fresh
         context_carried: String,
+    },
+    /// Inline connector setup card emitted by a Bot (`yi_bot.offer_connector`) in its chat timeline
+    ConnectorOffer {
+        offer_id: String,
+        bot_id: String,
+        /// Target app group or connector id (e.g. "feishu", "github")
+        app: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        manifest_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Compact Bot memory / overnight Tidy-Up receipt emitted on a Bot session timeline
+    BotMemoryReceipt {
+        bot_id: String,
+        /// saved | forgotten | tidy_up | soul_updated
+        action: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undo_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        removed: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        merged: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archived: Option<u32>,
     },
 }
 
@@ -2116,6 +2147,8 @@ pub mod methods {
     /// {sessionId, taskId}: stop a background task
     pub const SESSION_STOP_TASK: &str = "session.stopTask";
     pub const SESSION_COMPACT: &str = "session.compact";
+    /// {sessionId, cols?, rows?}: resume an exited session process
+    pub const SESSION_RESUME: &str = "session.resume";
     /// {sessionId}: clear the conversation (/clear): delete the chat history and reset usage; the next message starts a new tool session; the Yi Console session stays
     pub const SESSION_CLEAR: &str = "session.clear";
     /// {cwd, baseRef, endRef, diff?, paths?} -> {repo, baseRef, endRef, total?, files}: diff between two hidden checkpoint refs
@@ -2287,18 +2320,90 @@ pub mod methods {
     pub const SESSION_ENTER_WORKTREE: &str = "session.enterWorktree";
     /// Rename the Git branch of a session's bound worktree in-place {sessionId, branch} -> SessionInfo
     pub const SESSION_RENAME_WORKTREE: &str = "session.renameWorktree";
-    /// -> [{clientId, name}]: desktop apps registered on this machine (`client.hello` over local IPC), whose Bots a
-    /// phone or yi-web can control through `client.call`
+    /// -> [{clientId, name}]: desktop apps registered on this machine (`client.hello` over local IPC), whose Notes
+    /// extension a phone or yi-web can control through `client.call`
     pub const CLIENTS_LIST: &str = "clients.list";
-    /// {clientId, cmd, args} -> the command's result: run a `bots.*` / `tasks.*` / `connectors.*` command in that
-    /// desktop app (remote control). Not accepted from processes started by this daemon (the AI tools)
+    /// {clientId, cmd, args} -> the command's result: run a `notes.*` command in that desktop app (remote control).
+    /// Not accepted from processes started by this daemon (the AI tools)
     pub const CLIENT_CALL: &str = "client.call";
     /// {callId, result?, error?}: a desktop app answers a `client.call` notification
     pub const CLIENT_RESULT: &str = "client.result";
-    /// {event}: a registered desktop app pushes a state change (`bots.changed`, ...) to every connected client
+    /// {event}: a registered desktop app pushes a state change (`notes.changed`, ...) to every connected client
     pub const CLIENT_EVENT: &str = "client.event";
     /// {background: bool, heartbeatSecs?: u64} -> {background: bool}: tell the daemon this client is in background so it suppresses noisy streams
     pub const CLIENT_STATE: &str = "client.state";
+
+    // Daemon-hosted Bot engine, rules, unified interactions, and YCP v1 connector control plane
+    /// Private, locally authenticated `yi_bot` / `yi_task` MCP proxy traffic; remote peers cannot invoke it
+    pub const BOT_MCP: &str = "bot.mcp";
+    pub const BOTS_LIST: &str = "bots.list";
+    pub const BOTS_GET: &str = "bots.get";
+    pub const BOTS_DEFAULTS: &str = "bots.defaults";
+    pub const BOTS_PREVIEW: &str = "bots.preview";
+    pub const BOTS_CREATE: &str = "bots.create";
+    pub const BOTS_SAVE: &str = "bots.save";
+    pub const BOTS_SET_ENABLED: &str = "bots.setEnabled";
+    pub const BOTS_DELETE: &str = "bots.delete";
+    pub const BOTS_RESTART: &str = "bots.restart";
+    pub const BOTS_SEND: &str = "bots.send";
+    pub const BOTS_PROMPT_RESTORE: &str = "bots.promptRestore";
+    pub const BOTS_PROMPTS: &str = "bots.prompts";
+    pub const BOTS_RUN_ROUTINE: &str = "bots.runRoutine";
+    pub const BOTS_ROUTINE_RUNS: &str = "bots.routineRuns";
+    pub const BOTS_EVENTS: &str = "bots.events";
+    pub const BOTS_STATS: &str = "bots.stats";
+    pub const BOTS_MEMORIES: &str = "bots.memories";
+    pub const BOTS_SAVE_MEMORY: &str = "bots.saveMemory";
+    pub const BOTS_DELETE_MEMORY: &str = "bots.deleteMemory";
+    pub const BOTS_SAVE_NOTES: &str = "bots.saveNotes";
+    pub const BOTS_RESOLVE_ATTENTION: &str = "bots.resolve";
+    pub const BOTS_TEST_RULES: &str = "bots.testRules";
+    pub const BOTS_FUNNEL: &str = "bots.funnel";
+    pub const BOTS_MEMORY_FILES: &str = "bots.memoryFiles";
+    pub const BOTS_SAVE_SOUL: &str = "bots.saveSoul";
+    pub const BOTS_SAVE_MEMORY_FILE: &str = "bots.saveMemoryFile";
+    pub const BOTS_MEMORY_UNDO: &str = "bots.memoryUndo";
+    pub const BOTS_MEMORY_TIDY_NOW: &str = "bots.memoryTidyNow";
+    pub const BOTS_SUGGESTIONS: &str = "bots.suggestions";
+    pub const BOTS_SUGGESTION_ACTION: &str = "bots.suggestionAction";
+    pub const BOTS_LOOK_AROUND_NOW: &str = "bots.lookAroundNow";
+    pub const BOTS_ADOPT_SESSION: &str = "bots.adoptSession";
+    pub const BOTS_RELEASE_SESSION: &str = "bots.releaseSession";
+    pub const TASKS_LIST: &str = "tasks.list";
+    pub const TASKS_EVENTS: &str = "tasks.events";
+    pub const TASKS_STOP: &str = "tasks.stop";
+    pub const TASKS_MARK_DONE: &str = "tasks.markDone";
+    pub const TASKS_CONTINUE: &str = "tasks.continue";
+    pub const TASKS_ANSWER: &str = "tasks.answer";
+    pub const TASKS_MANUAL: &str = "tasks.manual";
+    pub const TASKS_HAND_BACK: &str = "tasks.handBack";
+    pub const TASKS_RETRY: &str = "tasks.retry";
+    pub const TASKS_CLEANUP: &str = "tasks.cleanup";
+    pub const TASKS_REMOVE_WORKTREE: &str = "tasks.removeWorktree";
+    pub const INTERACTIONS_LIST: &str = "interactions.list";
+    pub const INTERACTIONS_RESOLVE: &str = "interactions.resolve";
+    pub const CONNECTORS_GATEWAY: &str = "connectors.gateway";
+    pub const CONNECTORS_SET_GATEWAY: &str = "connectors.setGateway";
+    pub const CONNECTORS_LIST: &str = "connectors.list";
+    pub const CONNECTORS_DISCOVER_LOCAL: &str = "connectors.discoverLocal";
+    pub const CONNECTORS_CREATE: &str = "connectors.create";
+    pub const CONNECTORS_UPDATE: &str = "connectors.update";
+    pub const CONNECTORS_DELETE: &str = "connectors.delete";
+    pub const CONNECTORS_SET_ENABLED: &str = "connectors.setEnabled";
+    pub const CONNECTORS_ROTATE_TOKEN: &str = "connectors.rotateToken";
+    pub const CONNECTORS_SAVE_BINDINGS: &str = "connectors.saveBindings";
+    pub const CONNECTORS_START_MANAGED: &str = "connectors.startManaged";
+    pub const CONNECTORS_STOP_MANAGED: &str = "connectors.stopManaged";
+    pub const CONNECTORS_KICK: &str = "connectors.kick";
+    pub const CONNECTORS_INSTANCES: &str = "connectors.instances";
+    pub const CONNECTORS_SAVE_INSTANCE: &str = "connectors.saveInstance";
+    pub const CONNECTORS_DELETE_INSTANCE: &str = "connectors.deleteInstance";
+    pub const CONNECTORS_OUTBOX: &str = "connectors.outbox";
+    pub const CONNECTORS_RETRY_OUTBOX: &str = "connectors.retryOutbox";
+    pub const CONNECTORS_TOOLS: &str = "connectors.tools";
+    pub const CONNECTORS_CALL_TOOL: &str = "connectors.callTool";
+    pub const CONNECTORS_TEST: &str = "connectors.test";
+    pub const CONNECTORS_INSTALL: &str = "connectors.install";
 
     /// Host personal long-term memory (`yi_memory`)
     /// {cwd?, projectKey?} -> {resolvedProject?, projects, global, project, byProject, pending, settings}
@@ -2354,6 +2459,8 @@ pub mod methods {
     pub const EV_ACCOUNTS_UPDATED: &str = "accounts.updated";
     /// AccountLoginUpdate: interactive login progress, OAuth link / device code / completion
     pub const EV_ACCOUNT_LOGIN: &str = "tools.accountLogin";
+    /// {type: "bots.changed" | "bots.notify" | "bots.attention" | "bots.interaction" | "bots.taskUpgraded", ...}
+    pub const EV_BOTS_EVENT: &str = "bots.event";
     /// {callId, sessionId, server, tool, arguments}: sent only to the client named in the session's `ClientMcp`;
     /// it answers with `clientMcp.result`
     pub const EV_CLIENT_MCP_CALL: &str = "clientMcp.call";
@@ -2373,6 +2480,81 @@ pub mod methods {
     pub const EV_REVIEW_UPDATED: &str = "review.updated";
     /// {sessionId, confirmId, status}: a pending `yi_console` confirmation changed state
     pub const EV_CONSOLE_CONFIRM_UPDATED: &str = "console.confirmUpdated";
+
+    /// Returns true if `method` belongs to the daemon-hosted Bot / Connector / Interaction control plane.
+    pub fn is_bot_rpc(method: &str) -> bool {
+        matches!(
+            method,
+            BOTS_LIST
+                | BOTS_GET
+                | BOTS_DEFAULTS
+                | BOTS_PREVIEW
+                | BOTS_CREATE
+                | BOTS_SAVE
+                | BOTS_SET_ENABLED
+                | BOTS_DELETE
+                | BOTS_RESTART
+                | BOTS_SEND
+                | BOTS_PROMPT_RESTORE
+                | BOTS_PROMPTS
+                | BOTS_RUN_ROUTINE
+                | BOTS_ROUTINE_RUNS
+                | BOTS_EVENTS
+                | BOTS_STATS
+                | BOTS_MEMORIES
+                | BOTS_SAVE_MEMORY
+                | BOTS_DELETE_MEMORY
+                | BOTS_SAVE_NOTES
+                | BOTS_RESOLVE_ATTENTION
+                | BOTS_TEST_RULES
+                | BOTS_FUNNEL
+                | BOTS_MEMORY_FILES
+                | BOTS_SAVE_SOUL
+                | BOTS_SAVE_MEMORY_FILE
+                | BOTS_MEMORY_UNDO
+                | BOTS_MEMORY_TIDY_NOW
+                | BOTS_SUGGESTIONS
+                | BOTS_SUGGESTION_ACTION
+                | BOTS_LOOK_AROUND_NOW
+                | BOTS_ADOPT_SESSION
+                | BOTS_RELEASE_SESSION
+                | TASKS_LIST
+                | TASKS_EVENTS
+                | TASKS_STOP
+                | TASKS_MARK_DONE
+                | TASKS_CONTINUE
+                | TASKS_ANSWER
+                | TASKS_MANUAL
+                | TASKS_HAND_BACK
+                | TASKS_RETRY
+                | TASKS_CLEANUP
+                | TASKS_REMOVE_WORKTREE
+                | INTERACTIONS_LIST
+                | INTERACTIONS_RESOLVE
+                | CONNECTORS_GATEWAY
+                | CONNECTORS_SET_GATEWAY
+                | CONNECTORS_LIST
+                | CONNECTORS_DISCOVER_LOCAL
+                | CONNECTORS_CREATE
+                | CONNECTORS_UPDATE
+                | CONNECTORS_DELETE
+                | CONNECTORS_SET_ENABLED
+                | CONNECTORS_ROTATE_TOKEN
+                | CONNECTORS_SAVE_BINDINGS
+                | CONNECTORS_START_MANAGED
+                | CONNECTORS_STOP_MANAGED
+                | CONNECTORS_KICK
+                | CONNECTORS_INSTANCES
+                | CONNECTORS_SAVE_INSTANCE
+                | CONNECTORS_DELETE_INSTANCE
+                | CONNECTORS_OUTBOX
+                | CONNECTORS_RETRY_OUTBOX
+                | CONNECTORS_TOOLS
+                | CONNECTORS_CALL_TOOL
+                | CONNECTORS_TEST
+                | CONNECTORS_INSTALL
+        )
+    }
 }
 
 #[cfg(test)]

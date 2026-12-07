@@ -969,6 +969,7 @@ fn handle_request(
                     || em.session_tool_allowed(&name)
                     || em.review_tool_allowed(&name)
                     || em.console_tool_allowed(&name)
+                    || em.bot_tool_allowed(&name)
                 {
                     if let Some(o) = options.iter().find(|o| o.kind == "allow_once").or_else(|| options.iter().find(|o| o.kind.starts_with("allow"))) {
                         out.push(json!({"jsonrpc":"2.0","id":v["id"],

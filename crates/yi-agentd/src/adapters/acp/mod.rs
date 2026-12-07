@@ -316,6 +316,15 @@ pub fn build_args(spec: &StartSpec) -> Vec<String> {
             rules.push("@yi_notes/notes_guide".into());
             rules.push("@yi_notes/notes_call".into());
         }
+        if has(crate::mcp::BOT_SERVER) {
+            rules.extend(crate::bot_mcp::BOT_TOOLS.iter().map(|name| format!("@{}/{name}", crate::mcp::BOT_SERVER)));
+        }
+        if has(crate::mcp::TASK_SERVER) {
+            rules.extend(crate::bot_mcp::TASK_TOOLS.iter().map(|name| format!("@{}/{name}", crate::mcp::TASK_SERVER)));
+        }
+        if has(crate::mcp::EXT_MCP_SERVER) {
+            rules.extend(crate::bot_mcp::EXT_MCP_TOOLS.iter().map(|name| format!("@{}/{name}", crate::mcp::EXT_MCP_SERVER)));
+        }
         if !rules.is_empty() {
             let rules = rules.join(",");
             if let Some(index) = a.iter().rposition(|arg| arg == "--trust-tools" || arg.starts_with("--trust-tools=")) {

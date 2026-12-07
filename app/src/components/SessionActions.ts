@@ -1,6 +1,8 @@
+import { botCall, refreshBots, requestAdoptSession, switchBotTool, type BotConfig } from '../bots';
 import { getT } from '../i18n';
 import { isUnknownMethod } from '../rpcError';
-import { errorToast, getState, handleSessionsRemoved, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, skey, toast } from '../store';
+import { selectableTools } from '../newSessionTools';
+import { errorToast, getState, handleSessionsRemoved, loadSession, markSessionsDeleting, navigate, openNewSession, panelSessionId, replaceView, skey, toast } from '../store';
 import { hubCall, rpc } from '../transport';
 import { isHostSession, sessionProjectDir, TOOL_LABEL, supportsAccountsTool, type HubEvent, type SessionInfo } from '../types';
 import { downloadText, isMobile, lsSet, safeFileName, sessionMarkdown, toB64 } from '../util';
@@ -92,7 +94,20 @@ export async function renameSession(hostId: string, info: SessionInfo) {
     placeholder: tx('sessionTitle'),
     okText: tx('save'),
   });
-  if (t && t.trim() && t.trim() !== info.title) await call(hostId, info.id, 'session.rename', { title: t.trim() });
+  const next = t?.trim();
+  if (!next || next === info.title) return;
+  await call(hostId, info.id, 'session.rename', { title: next });
+  if (info.bot?.role === 'bot' && info.bot.botId) {
+    try {
+      const full = await botCall<{ config: BotConfig }>('bots.get', { id: info.bot.botId }, hostId);
+      if (full?.config && full.config.name !== next) {
+        await botCall('bots.save', { config: { ...full.config, name: next } }, hostId);
+        await refreshBots(hostId).catch(() => {});
+      }
+    } catch {
+      // Best-effort sync of Bot display name alongside session title
+    }
+  }
 }
 
 export async function exportSession(hostId: string, info: SessionInfo, how: 'copy' | 'download') {
@@ -441,9 +456,9 @@ function resumeCommand(info: SessionInfo): string | null {
 }
 
 /** Copy session IDs: the tool's own ID (absent before a tool session exists), the resume command, the Yi Console internal ID */
-function idItems(info: SessionInfo): MenuItem[] {
+function idItems(info: SessionInfo, opts?: { omitResume?: boolean }): MenuItem[] {
   const copy = (text: string, msg: string) => () => writeClipboard(text).then(() => toast(msg));
-  const cmd = resumeCommand(info);
+  const cmd = opts?.omitResume ? null : resumeCommand(info);
   const tool = TOOL_LABEL[info.tool];
   return [
     ...(info.externalId
@@ -534,7 +549,7 @@ function browserMenu(hostId: string, info: SessionInfo, inSession?: boolean): (M
  *  Terminal mode: the daemon works out the tool session when asked (`session.logFile`); Cursor's and Antigravity's
  *  sessions have no readable log, and the Markdown export needs our events, which a terminal session doesn't have. */
 export function canHandoffSession(info: SessionInfo, promptCount?: number): boolean {
-  if (info.tool === 'shell' || info.tool === 'files' || info.tool === 'browser' || info.parentId) return false;
+  if (info.tool === 'shell' || info.tool === 'files' || info.tool === 'browser' || info.parentId || info.bot?.role === 'bot') return false;
   if (info.mode === 'structured') {
     const u = info.usage;
     const hasUsage =
@@ -543,6 +558,102 @@ export function canHandoffSession(info: SessionInfo, promptCount?: number): bool
     return !!(info.externalId || info.turn || hasUsage || (promptCount ?? 0) > 0);
   }
   return info.mode === 'terminal' && info.tool !== 'cursor' && info.tool !== 'antigravity';
+}
+
+/** Focused menu for a Bot's main conversation session (excludes coding-workspace, terminal, handoff, and raw delete actions) */
+function botSessionMenu(
+  hostId: string,
+  info: SessionInfo,
+  opts: {
+    inSession?: boolean;
+    onPromptOutline?: () => void;
+    outlineActive?: boolean;
+    promptCount?: number;
+    menuAnchor?: { clientX: number; clientY: number };
+  },
+): (MenuItem | '-')[] {
+  const alive = info.status !== 'exited' && info.status !== 'error';
+  const sid = info.id;
+  const mobile = isMobile();
+  const botId = info.bot?.botId;
+  const tBots = getT('bots');
+  const host = getState().hosts.find((h) => h.config.id === hostId);
+  const tools = host?.status.status === 'connected' ? (host.status.hello?.tools ?? []) : [];
+  const botTools = selectableTools(tools, { isBot: true }).map((item) => item.kind);
+  return [
+    ...(opts.inSession ? [] : [{ label: tx('open'), icon: 'chat', run: () => navigate({ kind: 'session', hostId, sessionId: sid }) }]),
+    {
+      label: tx('rename'),
+      icon: 'edit',
+      hint: mobile ? undefined : opts.inSession ? tx('doubleClickTitle') : 'F2',
+      run: () => renameSession(hostId, info),
+    },
+    { label: tx('clearConversation'), icon: 'trash', run: () => clearSession(hostId, info) },
+    ...(supportsAccountsTool(info.tool)
+      ? [
+          {
+            label: tx('switchOrManageAccount'),
+            icon: 'key',
+            run: () => openAccountManager({ hostId, tool: info.tool, sessionId: sid, accountId: info.accountId }),
+          },
+        ]
+      : []),
+    ...(botId && botTools.length > 1
+      ? [
+          {
+            label: tBots('switchBotTool'),
+            icon: 'forward',
+            hint: TOOL_LABEL[info.tool],
+            run: () => {
+              const anchor = opts.menuAnchor ?? {
+                clientX: Math.max(16, window.innerWidth - 240),
+                clientY: 52,
+              };
+              openMenu(
+                anchor,
+                botTools.map((tk) => ({
+                  label: TOOL_LABEL[tk],
+                  tool: tk,
+                  active: tk === info.tool,
+                  run: () => {
+                    if (tk === info.tool) return;
+                    void switchBotTool(hostId, botId, tk, 'bot')
+                      .then((res) => {
+                        toast(tBots('botToolSwitched', { tool: TOOL_LABEL[tk] }));
+                        const nextSid = res.session?.sessionId;
+                        if (nextSid && nextSid !== sid) {
+                          replaceView({ kind: 'session', hostId, sessionId: nextSid });
+                        }
+                      })
+                      .catch(errorToast);
+                  },
+                })),
+              );
+            },
+          },
+        ]
+      : []),
+    '-',
+    ...(opts.onPromptOutline
+      ? [
+          {
+            label: tx('promptOutline'),
+            icon: 'list',
+            active: opts.outlineActive,
+            hint: opts.promptCount ? String(opts.promptCount) : undefined,
+            run: opts.onPromptOutline,
+          },
+        ]
+      : []),
+    { label: tx('copyAsMarkdown'), icon: 'copy', run: () => exportSession(hostId, info, 'copy') },
+    { label: tx('exportMarkdownFile'), icon: 'download', run: () => exportSession(hostId, info, 'download') },
+    ...idItems(info, { omitResume: true }),
+    '-',
+    ...(alive ? [{ label: tx('stopProcess'), icon: 'power', run: () => call(hostId, sid, 'session.kill', {}, tx('stopped')) }] : []),
+    ...(opts.inSession
+      ? [{ label: tx('reload'), icon: 'refresh', run: () => loadSession(hostId, sid, true).catch(errorToast) }]
+      : []),
+  ];
 }
 
 export function sessionMenu(
@@ -560,6 +671,7 @@ export function sessionMenu(
     /** On mobile the bottom terminal panel toggle lives in the menu (its top-bar spot is taken by usage) */
     term?: boolean;
     onToggleTerm?: () => void;
+    menuAnchor?: { clientX: number; clientY: number };
   } = {},
 ): (MenuItem | '-')[] {
   const alive = info.status !== 'exited' && info.status !== 'error';
@@ -569,6 +681,7 @@ export function sessionMenu(
   const isCurrentSession = !!opts.inSession || (curView.kind === 'session' && curView.hostId === hostId && curView.sessionId === sid);
   if (info.tool === 'files') return filesMenu(hostId, info, opts.inSession);
   if (info.tool === 'browser') return browserMenu(hostId, info, opts.inSession);
+  if (info.bot?.role === 'bot') return botSessionMenu(hostId, info, opts);
   return [
     ...(opts.inSession ? [] : [{ label: tx('open'), icon: 'chat', run: () => navigate({ kind: 'session', hostId, sessionId: sid }) }]),
     {
@@ -625,6 +738,15 @@ export function sessionMenu(
       : []),
     ...(canHandoffSession(info, opts.promptCount)
       ? [{ label: tx('continueInAnotherTool'), icon: 'forward', run: () => handoffSession(hostId, info) }]
+      : []),
+    ...(!info.bot && !info.parentId && info.mode === 'structured' && info.tool !== 'shell'
+      ? [
+          {
+            label: getT('bots')('adoptSessionMenuBtn'),
+            icon: 'bot',
+            run: () => requestAdoptSession(hostId, sid),
+          },
+        ]
       : []),
     ...(isHostSession(info) && info.mode === 'structured' && info.tool !== 'shell' && !info.worktree
       ? [

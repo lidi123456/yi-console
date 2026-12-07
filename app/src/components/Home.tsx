@@ -516,7 +516,7 @@ export function Home() {
   const [quota, setQuota] = useState(false);
   const [tab, setTab] = useState<Col | null>(null);
   // The board by session or by Bot; the Bot view is offered once there is a Bot (here or on a remote desktop)
-  const hasBots = useBots((s) => (s.list?.length ?? 0) > 0 || s.remotes.some((r) => (r.list?.length ?? 0) > 0));
+  const hasBots = useBots((s) => Object.values(s.byHost).some((x) => (x.list?.length ?? 0) > 0));
   const [byBot, setByBot] = useState(() => lsGet('yi-console-ov-bots', false));
   const botView = hasBots && byBot;
   const pickView = (v: boolean) => {

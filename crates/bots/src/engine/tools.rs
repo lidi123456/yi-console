@@ -1,971 +1,2370 @@
+//! MCP tool execution for daemon-hosted Bot sessions (`yi_bot`) and task sessions (`yi_task`).
+//!
+//! Enforces TurnTrust, L1 rule policy overrides, ActionPolicy (`auto` / `confirm` / `deny`),
+//! dry-run mode, sensitive config-change confirmations, and live YCP v1 connector calls.
+
 use super::helpers::{
-    attr, blocking, bot_instances, clip, kit_dir, local_midnight, merge_patch, now_ms, resolve_memory_scope, resolve_spawn_location,
-    scratch_dir, secret_keys, secrets_note, sensitive_changes, short_id, task_view, truncate,
+    attr, clip, local_midnight, merge_patch, now_ms, resolve_memory_scope, resolve_spawn_location, scratch_dir,
+    sensitive_changes, short_id, task_view, truncate,
 };
-use super::{Engine, Inbox, PendingChange, SecretRequest, TurnTrust, MAX_SOP_REVIEWS};
-use crate::config::{Accept, BotConfig};
-use crate::connectors::builtin::{self, APP_INSTANCE};
-use crate::store::{ApprovalRow, BotRow, EventDisposition, EventRow, OutboxRow, TaskRow, TaskState};
-use crate::tools::{self, BOT_SERVER, TASK_SERVER};
+use super::{Engine, Inbox, TurnTrust, MAX_SOP_REVIEWS};
+use crate::builtin;
+use crate::config::{BotConfig, PolicyDecision, AI_TOOLS};
+use crate::guides;
+use crate::rules::{evaluate_rules, IngressRule, RuleInput};
+use crate::store::{EventDisposition, InteractionRow, OutboxRow, TaskRow, TaskState};
+use crate::tools::{self, BOT_SERVER, EXT_MCP_SERVER, TASK_SERVER};
+use crate::ycp::mcp_client;
+use crate::ycp::protocol::{InteractionOption, McpServerRef, OutboxPayload, OutboxTarget};
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
-use std::collections::HashSet;
-use yi_proto::{error_codes, AppError};
+use std::time::Duration;
+
+fn mcp_ok(v: Value) -> Value {
+    let text = match v {
+        Value::String(s) => s,
+        other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string()),
+    };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+    })
+}
+
+fn mcp_err(msg: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": msg }],
+        "isError": true,
+    })
+}
+
+fn str_arg<'a>(a: &'a Value, key: &str) -> Result<&'a str> {
+    a[key]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Missing required parameter `{key}`"))
+}
+
+fn opt_str<'a>(a: &'a Value, key: &str) -> Option<&'a str> {
+    a[key].as_str().map(str::trim).filter(|s| !s.is_empty())
+}
 
 impl Engine {
-    /// A `clientMcp.call` relayed by a host
-    pub async fn client_mcp(&self, host: &str, params: Value) -> Result<Value> {
-        let sid = params["sessionId"].as_str().unwrap_or("");
-        let tool = params["tool"].as_str().unwrap_or("");
-        let args = params["arguments"].clone();
-        let r = match params["server"].as_str() {
-            Some(BOT_SERVER) => {
+    /// Entry point invoked by `yi-agentd`'s `bot_mcp` stdio proxy when a Bot or Task session calls an MCP tool.
+    pub async fn mcp_call(&self, session_id: &str, server: &str, tool: &str, args: Value) -> Result<Value> {
+        let res = match server {
+            BOT_SERVER => {
                 let bot = self
                     .store
                     .bots()?
                     .into_iter()
-                    .find(|b| b.session.as_ref().is_some_and(|s| s.host == host && s.session_id == sid))
-                    .ok_or_else(|| {
-                        AppError::coded(
-                            error_codes::NOT_FOUND,
-                            "bots.notBotSession",
-                            "This session is not a Bot session",
-                        )
-                    })?;
-                self.bot_tool(&bot, tool, args).await
+                    .find(|b| b.session.as_ref().is_some_and(|s| s.session_id == session_id))
+                    .ok_or_else(|| anyhow!("No Bot is associated with session {session_id}"))?;
+                self.bot_tool(&bot.config, tool, args).await
             }
-            Some(TASK_SERVER) => {
-                let t = self
+            TASK_SERVER => {
+                let task = self
                     .store
-                    .tasks(None, 10_000)?
-                    .into_iter()
-                    .find(|t| t.host == host && t.session_id.as_deref() == Some(sid))
-                    .ok_or_else(|| {
-                        AppError::coded(
-                            error_codes::NOT_FOUND,
-                            "bots.notTaskSession",
-                            "This session is not a task session",
-                        )
-                    })?;
-                self.task_tool(&t.id, tool, args).await
+                    .task_by_session(session_id)?
+                    .ok_or_else(|| anyhow!("No Task is associated with session {session_id}"))?;
+                self.task_tool(task, tool, args).await
             }
-            _ => {
-                let server = params["server"].as_str().map(str::to_string).unwrap_or_else(|| params["server"].to_string());
-                Err(AppError::coded(
-                    error_codes::METHOD_NOT_FOUND,
-                    "bots.unknownMcp",
-                    format!("Unknown MCP server: {server}"),
-                )
-                .param("server", server)
-                .into())
+            EXT_MCP_SERVER => {
+                let (cfg, is_task, task_id) = self.resolve_mcp_caller(session_id)?;
+                self.ext_mcp_tool(&cfg, is_task, task_id.as_deref(), tool, args).await
             }
+            other => Err(anyhow!("Unknown bot MCP server: {other}")),
         };
-        self.changed();
-        Ok(match r {
-            Ok(Value::String(s)) => json!({"content": [{"type": "text", "text": s}]}),
-            Ok(v) => json!({"content": [{"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()}]}),
-            Err(e) => json!({"isError": true, "content": [{"type": "text", "text": format!("{e:#}")}]}),
+        Ok(match res {
+            Ok(v) => mcp_ok(v),
+            Err(e) => mcp_err(format!("{e:#}")),
         })
     }
 
-    pub(super) fn bot_event(&self, bot_id: &str, id: &str) -> Result<EventRow> {
-        let e = self.store.event(id)?;
-        if e.bot_id != bot_id {
-            return Err(AppError::coded(
-                error_codes::NOT_FOUND,
-                "bots.eventNotFound",
-                format!("Event not found: {id}"),
-            )
-            .param("id", id)
-            .into());
+    pub(super) fn effective_policy(&self, bot_id: &str, base: PolicyDecision, allow_rule_override: bool) -> PolicyDecision {
+        if !self.engine_turn(bot_id) {
+            return PolicyDecision::Auto;
         }
-        Ok(e)
+        // Explicit Deny in BotConfig.policy must never be loosened by an L1 rule override.
+        if base == PolicyDecision::Deny {
+            return PolicyDecision::Deny;
+        }
+        if allow_rule_override {
+            if let Some(rp) = self.bots.lock().unwrap().get(bot_id).and_then(|r| r.turn_rule_policy) {
+                return rp;
+            }
+        }
+        base
     }
 
-    pub(super) async fn bot_tool(&self, bot: &BotRow, tool: &str, a: Value) -> Result<Value> {
-        let (tool_owned, a) = crate::tools::unwrap_bot_call(tool, a)?;
-        let tool = tool_owned.as_str();
-        let c = &bot.config;
-        let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
-        match tool {
-            "spawn_task" => {
-                let mut event_ids: Vec<String> = serde_json::from_value(a["event_ids"].clone()).unwrap_or_default();
-                // No ids while this turn delivers trigger events: it is about those events, not an owner request
-                if event_ids.is_empty() {
-                    event_ids = self.bots.lock().unwrap().get(&c.id).map(|r| r.turn_events.clone()).unwrap_or_default();
-                }
-                let events: Vec<EventRow> = event_ids.iter().map(|id| self.bot_event(&c.id, id)).collect::<Result<_>>()?;
-                let sop = match a["sop"].as_str().map(str::trim).filter(|x| !x.is_empty()) {
-                    Some(q) => {
-                        let Some(found) = c.find_sop(q) else {
-                            let avail: Vec<String> = c.sops.iter().filter(|x| x.enabled).map(|x| format!("`{}` ({})", x.id, x.name)).collect();
-                            if avail.is_empty() {
-                                bail!("Unknown SOP \"{q}\"; no enabled SOPs are configured.");
-                            }
-                            bail!("Unknown SOP \"{q}\"; enabled SOPs: {}.", avail.join(", "));
-                        };
-                        if !found.enabled {
-                            bail!("SOP `{}` (\"{}\") is disabled; omit `sop` or ask the owner to enable it.", found.id, found.name);
-                        }
-                        Some(found.clone())
-                    }
-                    None => None,
-                };
-                // Admission guards trigger events; the owner asking in the session directly is always carried out.
-                // A task starts only in auto mode and only for explicit requests (addressed, a person, allowed sender)
-                if !events.is_empty() && (c.accept != Accept::Auto || !events.iter().all(|e| self.explicit(c, e))) {
-                    let why = if c.accept == Accept::Auto { "not an explicit request from an allowed sender" } else { "observe mode" };
-                    let sop_note = sop.as_ref().map(|x| format!(" with SOP `{}`", x.id)).unwrap_or_default();
-                    for mut e in events {
-                        e.disposition = EventDisposition::Observed;
-                        e.note = format!("would spawn task \"{}\"{sop_note} ({why})", s("title"));
-                        let _ = self.store.update_event(&e);
-                    }
-                    return Ok(json!(format!(
-                        "Not started ({why}): recorded what you would do; no task is running. Do not tell anyone a task is running."
-                    )));
-                }
-                if c.budget.tasks_per_day > 0 {
-                    if self.store.tasks_since(&c.id, local_midnight(0))? >= c.budget.tasks_per_day {
-                        self.attention(&c.id, None, "Daily task limit reached", "normal");
-                        bail!("Daily task budget used up ({}). Tell the owner if this is urgent.", c.budget.tasks_per_day);
-                    }
-                }
-                let restricted = self.engine_turn(&c.id) || !event_ids.is_empty();
-                let kind = match a["kind"].as_str().map(str::trim).filter(|k| !k.is_empty()) {
-                    None | Some("work") => "work",
-                    Some("connector") => "plugin",
-                    Some(other) => bail!("Unknown kind \"{other}\"; use work or connector."),
-                };
-                // A connector is built in a scratch directory, never inside one of the owner's repositories
-                let location = if kind == "plugin" {
-                    json!({"mode": "scratch", "host": a["host"]})
-                } else {
-                    a.clone()
-                };
-                let (mode, host, ws_path) = resolve_spawn_location(c, &location, restricted)?;
-                let ad_hoc = !ws_path.is_empty() && !c.workspaces.iter().any(|w| w.host == host && w.cwd == ws_path);
-                let allowed = c.task_tools();
-                let tool = match a["tool"].as_str().filter(|t| !t.is_empty()) {
-                    Some(t) if allowed.contains(&t) => t.to_string(),
-                    Some(t) => bail!("Tool \"{t}\" is not allowed for tasks; use one of: {}.", allowed.join(", ")),
-                    None => c.task.tool.clone(),
-                };
-                let computer_use = a["computer_use"].as_bool().unwrap_or(false);
-                if computer_use && !c.task.computer_use {
-                    bail!("Computer use is not enabled for this Bot's tasks; ask the owner if they want `task.computerUse` turned on.");
-                }
-                // The configured model and effort belong to the default tool
-                let default_tool = tool == c.task.tool;
-                let task_id = short_id("task");
-                let initial_cwd = if mode == "scratch" {
-                    scratch_dir(&c.id, &task_id)
-                } else {
-                    ws_path.clone()
-                };
-                let mut spec = json!({
-                    "mode": mode,
-                    "kind": kind,
-                    "tool": tool,
-                    "model": a["model"].as_str().filter(|m| !m.is_empty()).map(str::to_string).or(if default_tool { c.task.model.clone() } else { None }),
-                    "effort": if default_tool { c.task.effort.clone() } else { None },
-                    "computerUse": computer_use,
-                    "adHoc": ad_hoc,
-                    "reviewCount": 0,
-                    "note": truncate(&s("note"), 400),
-                    "request": s("request"),
-                });
-                if let Some(slug) = a["branch_slug"].as_str().map(str::trim).filter(|x| !x.is_empty()) {
-                    spec["branchSlug"] = json!(truncate(slug, 64));
-                }
-                if let Some(sop) = &sop {
-                    spec["sop"] = json!(sop.id);
-                    spec["sopName"] = json!(sop.name);
-                    spec["sopVersion"] = json!(sop.version.max(1));
-                }
-                let mut t = TaskRow {
-                    id: task_id,
-                    bot_id: c.id.clone(),
-                    host,
-                    session_id: None,
-                    state: TaskState::Queued,
-                    title: truncate(&s("title"), 80),
-                    event_ids: event_ids.clone(),
-                    threads: events.iter().map(|e| e.thread.clone()).collect::<HashSet<_>>().into_iter().collect(),
-                    cwd: initial_cwd,
-                    workspace: ws_path,
-                    worktree: None,
-                    spec,
-                    created_at: now_ms(),
-                    ..Default::default()
-                };
-                // The requester's acknowledgement is queued with the task, so a crash can't lose it
-                let ack_text = s("ack");
-                let ack = events.first().filter(|_| !ack_text.trim().is_empty()).and_then(|e| self.ack_row(&t, e, ack_text.trim()));
-                if let Some(o) = &ack {
-                    t.spec["ack"] = json!(o.text);
-                }
-                let spawned: Vec<EventRow> = events
-                    .into_iter()
-                    .map(|mut e| {
-                        e.disposition = EventDisposition::Spawned;
-                        e.task_id = Some(t.id.clone());
-                        e
-                    })
-                    .collect();
-                self.store.spawn(&t, &spawned, ack.as_ref())?;
-                self.changed();
-                if let Some(o) = ack {
-                    self.attempt(o).await;
-                }
-                let state = self.try_start(&t.id).await?;
-                Ok(json!({"taskId": t.id, "state": state}))
+    fn is_owner_dm(c: &BotConfig, ev: &crate::store::EventRow) -> bool {
+        ev.channel_type.eq_ignore_ascii_case("dm")
+            && (ev.sender_role.eq_ignore_ascii_case("owner") || c.is_owner_sender(&ev.connector_id, &ev.sender))
+    }
+
+    async fn bot_tool(&self, c: &BotConfig, tool: &str, args: Value) -> Result<Value> {
+        if tool == "bot_guide" {
+            let guides_ctx = self.connector_guides(c);
+            if let Some(topic) = opt_str(&args, "topic") {
+                return guides::render_bot_guide(topic, c, &guides_ctx);
             }
-            "attach" => {
-                let mut e = self.bot_event(&c.id, &s("event_id"))?;
-                let t0 = self.bot_task(&c.id, &s("task_id"))?;
-                let pending_brief0 = t0.spec["pendingBrief"].as_bool().unwrap_or(false);
-                if !t0.manual && !pending_brief0 && t0.state.accepts_messages() && t0.session_id.is_some() {
-                    self.check_task_desktop_ready(&t0).await?;
+            let topics: Vec<String> = guides::bot_guide_topics(c, &guides_ctx)
+                .into_iter()
+                .map(|g| g.topic)
+                .collect();
+            return tools::render_bot_action_guide(opt_str(&args, "action"), opt_str(&args, "group"), &topics);
+        }
+
+        let (action, a) = tools::unwrap_bot_call(tool, args)?;
+        if self.is_look_around_turn(&c.id) && !super::look_around::is_look_around_allowed_action(&action) {
+            bail!("Look Around runs in hard read-only mode; action `{action}` is forbidden.");
+        }
+        match action.as_str() {
+            "spawn_task" => self.execute_spawn_task(c, a, true).await,
+            "attach" => self.bot_attach(c, &a).await,
+            "send_task" => self.bot_send_task(c, &a).await,
+            "accept_ready" => self.bot_accept_ready(c, &a).await,
+            "task_status" => {
+                let tid = str_arg(&a, "task_id")?;
+                let t = self.store.task(tid)?;
+                if t.bot_id != c.id {
+                    bail!("Task not found: {tid}");
                 }
-                e.disposition = EventDisposition::Attached;
-                e.task_id = Some(t0.id.clone());
-                let mut t = self.store.attach_event_to_task(&e, &t0.id)?;
-                let pending_brief = t.spec["pendingBrief"].as_bool().unwrap_or(false);
-                if t.manual {
-                    return Ok(json!("Recorded. The owner has taken over this task, so nothing was sent to it."));
-                }
-                if pending_brief {
-                    // Included in the initial brief once the desktop is unlocked; try waking it now if already unlocked
-                    if self.send_to_task(&mut t, String::new()).await.is_err() {
-                        return Ok(json!("Recorded on the task; it will receive the event once the host's desktop is unlocked."));
-                    }
-                    return Ok(json!("ok"));
-                }
-                if t.state.accepts_messages() && t.session_id.is_some() {
-                    self.send_to_task(&mut t, super::helpers::follow_up(&e)).await?;
-                }
-                Ok(json!("ok"))
+                Ok(task_view(&t))
             }
-            "ignore" => {
-                let ids: Vec<String> = serde_json::from_value(a["event_ids"].clone()).unwrap_or_default();
-                for id in ids {
-                    let mut e = self.bot_event(&c.id, &id)?;
-                    e.disposition = EventDisposition::Ignored;
-                    e.note = truncate(&s("reason"), 300);
-                    self.store.update_event(&e)?;
-                }
-                Ok(json!("ok"))
-            }
-            "send_task" => {
-                let mut t = self.bot_task(&c.id, &s("task_id"))?;
-                if t.manual {
-                    bail!("The owner has taken over this task; send nothing until they hand it back.");
-                }
-                if !t.state.accepts_messages() || t.session_id.is_none() {
-                    bail!("The task has ended.");
-                }
-                if let Some(m) = a["mode"].as_str().map(str::trim).filter(|x| !x.is_empty()) {
-                    if m != "worktree" {
-                        bail!("send_task only supports mode=\"worktree\" to upgrade a read-only `repo` task in place.");
-                    }
-                    let res = self.upgrade_task_to_worktree(c, &mut t, &s("text")).await?;
-                    return Ok(res);
-                }
-                if t.state == TaskState::Reviewing {
-                    if let Some(updated) = self.store.update_task(&t.id, |fresh| {
-                        if fresh.state != TaskState::Reviewing {
-                            return Ok(None);
-                        }
-                        let count = fresh.spec["reviewCount"].as_u64().unwrap_or(0) + 1;
-                        fresh.spec["reviewCount"] = json!(count);
-                        Ok(Some(fresh.clone()))
-                    })? {
-                        t = updated;
-                    }
-                }
-                self.send_to_task(&mut t, format!("<bot-message>\n{}\n</bot-message>", s("text"))).await?;
-                Ok(json!("ok"))
-            }
-            "accept_ready" => {
-                let t = self.bot_task(&c.id, &s("task_id"))?;
-                if t.state == TaskState::Ready {
-                    return Ok(json!("Already ready for the owner."));
-                }
-                if t.state != TaskState::Reviewing {
-                    bail!("Task is {}; only a `reviewing` task can be approved with accept_ready.", t.state);
-                }
-                let notify = a["notify"].as_bool().unwrap_or(true);
-                let note = a["summary"].as_str().map(str::trim).filter(|x| !x.is_empty());
-                self.promote_reviewing_to_ready(&t.id, notify, note).await?;
-                Ok(json!("Promoted to ready for the owner."))
-            }
-            "task_status" => Ok(task_view(&self.bot_task(&c.id, &s("task_id"))?)),
             "list_tasks" => {
-                let active_only = a["active_only"].as_bool().unwrap_or(true);
+                let active_only = a["active_only"].as_bool().unwrap_or(false);
                 let list: Vec<Value> = self
                     .store
-                    .tasks(Some(&c.id), 50)?
-                    .iter()
-                    .filter(|t| !active_only || t.state.accepts_messages())
-                    .map(task_view)
+                    .tasks(Some(&c.id), 100)?
+                    .into_iter()
+                    .filter(|t| !active_only || t.active() || t.state == TaskState::Ready)
+                    .map(|t| task_view(&t))
                     .collect();
-                Ok(json!(list))
+                Ok(json!({ "tasks": list }))
             }
             "stop_task" => {
-                self.stop_task(&s("task_id"), Some(&c.id)).await?;
-                Ok(json!("stopped"))
-            }
-            "close_task" => {
-                let t0 = self.bot_task(&c.id, &s("task_id"))?;
-                let next_state = match s("result").as_str() {
-                    "done" => TaskState::Done,
-                    "failed" => TaskState::Failed,
-                    _ => bail!("result must be done or failed"),
-                };
-                if !t0.state.can_bot_close() {
-                    bail!("The task is {}; only a working, blocked, reviewing or ready task can be closed.", t0.state);
+                let tid = str_arg(&a, "task_id")?;
+                let t = self.store.task(tid)?;
+                if t.bot_id != c.id {
+                    bail!("Task not found: {tid}");
                 }
-                if t0.manual {
-                    bail!("The owner has taken over this task; leave it to them.");
-                }
-                if self.task_busy.lock().unwrap().get(&t0.id).copied().unwrap_or(false) {
-                    bail!("The task is still running; wait for its report, or stop it with stop_task.");
-                }
-                let summary = s("summary");
-                let t = self
-                    .store
-                    .update_task(&t0.id, |fresh| {
-                        if !fresh.state.can_bot_close() {
-                            bail!("The task is {}; only a working, blocked, reviewing or ready task can be closed.", fresh.state);
+                if self.engine_turn(&c.id) {
+                    if c.dry_run {
+                        return Ok(json!({
+                            "dryRun": true,
+                            "wouldStop": tid,
+                            "note": "Bot is in dryRun mode; recorded intent without stopping task."
+                        }));
+                    }
+                    match self.effective_policy(&c.id, c.policy.spawn_mutate_task, true) {
+                        PolicyDecision::Auto => {}
+                        PolicyDecision::Deny => {
+                            bail!("ActionPolicy denies `stop_task` on task `{tid}` in non-owner turns.");
                         }
-                        if fresh.manual {
-                            bail!("The owner has taken over this task; leave it to them.");
+                        PolicyDecision::Confirm => {
+                            bail!(
+                                "ActionPolicy requires owner confirmation before `stop_task` can stop task `{tid}` from a non-owner turn; call `ask_confirm` first."
+                            );
                         }
-                        fresh.state = next_state;
-                        fresh.ended_at = Some(now_ms());
-                        fresh.last_report = Some(json!({"state": next_state, "summary": summary, "by": "bot", "at": now_ms()}));
-                        Ok(Some(fresh.clone()))
-                    })?
-                    .ok_or_else(|| {
-                        AppError::coded(
-                            error_codes::NOT_FOUND,
-                            "bots.taskNotFound",
-                            format!("Task not found: {}", t0.id),
-                        )
-                        .param("id", t0.id.as_str())
-                    })?;
-                self.store.resolve_attention(None, Some(&t.id), now_ms())?;
-                self.release_task_desktop(&t).await;
-                self.start_queued_for_host(&c.id, &t.host).await;
-                self.changed();
-                Ok(json!(format!("Closed as {next_state}.")))
-            }
-            "reply" => {
-                let mut e = self.bot_event(&c.id, &s("event_id"))?;
-                if c.accept != Accept::Auto {
-                    e.note = format!("would reply: {}", truncate(&s("text"), 300));
-                    self.store.update_event(&e)?;
-                    return Ok(json!("Observe mode: the reply was recorded, not sent."));
-                }
-                if c.approval.reply && self.engine_turn(&c.id) {
-                    e.note = format!("reply drafted for approval: {}", truncate(&s("text"), 300));
-                    self.store.update_event(&e)?;
-                    return self.draft(
-                        c,
-                        ApprovalRow {
-                            kind: "reply".into(),
-                            instance_id: e.instance_id.clone(),
-                            event_id: Some(e.id.clone()),
-                            thread: e.thread.clone(),
-                            reply_to: Some(e.key.clone()),
-                            text: s("text"),
-                            ..Default::default()
-                        },
-                    );
-                }
-                let o = self
-                    .send_out(OutboxRow {
-                        key: format!("reply:{}:{:x}", e.id, now_ms()),
-                        instance_id: e.instance_id.clone(),
-                        kind: "reply".into(),
-                        bot_id: Some(c.id.clone()),
-                        thread: e.thread.clone(),
-                        reply_to: Some(e.key.clone()),
-                        text: s("text"),
-                        ..Default::default()
-                    })
-                    .await;
-                Ok(json!(match o.state.as_str() {
-                    "sent" => "sent".to_string(),
-                    "gone" => "The conversation no longer accepts replies.".to_string(),
-                    _ => format!("Not sent yet ({}); it will be retried automatically.", o.error.unwrap_or_default()),
-                }))
-            }
-            "notify_human" => {
-                let urgency = a["urgency"].as_str().filter(|u| ["low", "normal", "high"].contains(u)).unwrap_or("normal");
-                let task = a["task_id"].as_str().filter(|t| !t.is_empty());
-                self.attention(&c.id, task, &s("text"), urgency);
-                Ok(json!("The owner was notified."))
-            }
-            "read_event" => Ok(serde_json::to_value(self.bot_event(&c.id, &s("event_id"))?)?),
-            "read_thread" => self.read_thread(&c.id, &s("event_id"), a["cursor"].as_str()).await,
-            "connector_tools" => {
-                let mut out = vec![];
-                for id in self.tool_instances(c) {
-                    if let Some(inst) = self.instance(&id) {
-                        let tools = blocking(move || inst.tools()).await?;
-                        out.push(json!({"instance": id, "tools": tools}));
                     }
                 }
-                Ok(json!(out))
+                self.stop_task(tid, Some(&c.id)).await?;
+                Ok(json!({ "stopped": true, "taskId": tid }))
             }
-            "connector_call" => {
-                let id = s("instance");
-                if !self.tool_instances(c).contains(&id) {
-                    bail!("This Bot has no connector instance {id} with tools.");
+            "close_task" => self.bot_close_task(c, &a).await,
+            "ignore" => self.bot_ignore(c, &a),
+            "reply" => self.bot_reply(c, &a).await,
+            "send_message" => self.bot_send_message(c, &a).await,
+            "ask_confirm" => self.bot_ask_confirm(c, &a).await,
+            "notify_human" => {
+                if self.engine_turn(&c.id) && c.dry_run {
+                    return Ok(json!({
+                        "dryRun": true,
+                        "notified": false,
+                        "note": "Bot is in dryRun mode; recorded intent without sending human alert."
+                    }));
                 }
-                let inst = self.instance(&id).ok_or_else(|| anyhow!("The connector instance is not running."))?;
-                let name = s("name");
-                // Observe and off modes don't act on the outside world: only read-only tools run. In auto mode a
-                // changing call from a turn the owner didn't start waits for approval when the Bot is set up so
-                let drafted = c.accept == Accept::Auto && c.approval.write && self.engine_turn(&c.id);
-                if c.accept != Accept::Auto || drafted {
-                    let i2 = inst.clone();
-                    let tools = blocking(move || i2.tools()).await?;
-                    let read_only = tools.iter().any(|t| t["name"] == name.as_str() && t["readOnly"] == true);
-                    if !read_only && drafted {
-                        let what = a["summary"].as_str().map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
-                        return self.draft(
+                let text = str_arg(&a, "text")?;
+                let task_id = opt_str(&a, "task_id");
+                let urgency = opt_str(&a, "urgency").unwrap_or("normal");
+                self.attention(&c.id, task_id, text, urgency);
+                Ok(json!({ "notified": true }))
+            }
+            "read_event" => {
+                let eid = str_arg(&a, "event_id")?;
+                let ev = self.store.event(eid)?;
+                if ev.bot_id != c.id {
+                    bail!("Event not found: {eid}");
+                }
+                Ok(serde_json::to_value(ev)?)
+            }
+            "read_thread" => {
+                let eid = str_arg(&a, "event_id")?;
+                self.read_thread_for_event(&c.id, eid, opt_str(&a, "cursor")).await
+            }
+            "routine_done" => self.bot_routine_done(c, &a),
+            "suggest" => self.bot_suggest(c, &a),
+            "offer_connector" => self.bot_offer_connector(c, &a),
+            "fetch_media" => self.bot_fetch_media(c, &a).await,
+            "notes_read" => {
+                let row = self.store.bot(&c.id)?;
+                Ok(json!({ "notes": row.notes }))
+            }
+            "notes_write" => {
+                if self.turn_trust(&c.id) != TurnTrust::Owner {
+                    bail!("`notes_write` is only allowed when talking directly with the owner.");
+                }
+                let text = a["text"].as_str().unwrap_or("");
+                if crate::memory_files::looks_like_secret(text) {
+                    bail!("Refused to save secret-like value into Bot notes.");
+                }
+                self.store.set_notes(&c.id, text)?;
+                self.changed();
+                Ok(json!({ "saved": true, "chars": text.chars().count() }))
+            }
+            "memory_list" => {
+                let scope = if a.get("scope").is_some_and(|v| !v.is_null()) {
+                    Some(resolve_memory_scope(c, &a["scope"])?)
+                } else {
+                    None
+                };
+                let rows = self.store.memories(&c.id, scope.as_deref())?;
+                let legacy_all = self.store.memories(&c.id, None).unwrap_or_default();
+                let (_, mem_md) =
+                    crate::memory_files::ensure_bot_files(&self.backend.data_dir(), c, &legacy_all)?;
+                let parsed = crate::memory_files::parse_memory_lines(&mem_md);
+                Ok(json!({
+                    "memoryFile": crate::memory_files::bot_home_dir(&self.backend.data_dir(), c).join("MEMORY.md").display().to_string(),
+                    "entries": parsed,
+                    "memories": rows,
+                }))
+            }
+            "memory_save" => {
+                if self.engine_turn(&c.id) && c.dry_run {
+                    return Ok(json!({
+                        "dryRun": true,
+                        "saved": false,
+                        "note": "Bot is in dryRun mode; recorded intent without saving Bot memory."
+                    }));
+                }
+                let content = str_arg(&a, "content")?;
+                let scope = resolve_memory_scope(c, &a["scope"])?;
+                let raw_kind = opt_str(&a, "kind");
+                let id = opt_str(&a, "id");
+                let trust = self.turn_trust(&c.id);
+                let source = trust.memory_source();
+                if crate::memory_files::looks_like_secret(content) {
+                    bail!("Refused to save secret-like value into Bot memory.");
+                }
+                // Only Owner turns may save protected `rule` / `preference` / `decision` kinds.
+                let kind = if trust == TurnTrust::Owner {
+                    raw_kind
+                } else {
+                    match raw_kind.map(|k| k.to_ascii_lowercase()).as_deref() {
+                        Some("lesson") => Some("lesson"),
+                        _ => Some("fact"),
+                    }
+                };
+                if scope.is_empty() {
+                    let legacy = self.store.memories(&c.id, None).unwrap_or_default();
+                    let prov = if trust == TurnTrust::Owner { None } else { Some(source) };
+                    let bullet = crate::memory_files::format_memory_bullet(kind, content, prov);
+                    let summary = format!("Saved memory: {}", truncate(content, 80));
+                    let undo_id = {
+                        let lock = crate::memory_files::bot_memory_lock(&c.id);
+                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let (_, existing) = crate::memory_files::ensure_bot_files_unlocked(
+                            &self.backend.data_dir(),
                             c,
-                            ApprovalRow {
-                                kind: "tool".into(),
-                                instance_id: id.clone(),
-                                text: what.unwrap_or_else(|| format!("{id}: {name}")),
-                                tool: Some(name.clone()),
-                                input: a["input"].clone(),
-                                ..Default::default()
+                            &legacy,
+                        )?;
+                        let next = crate::memory_files::prepend_memory_line(&existing, &bullet);
+                        let undo_id = crate::memory_files::save_bot_file_unlocked(
+                            &self.backend.data_dir(),
+                            c,
+                            "MEMORY.md",
+                            &next,
+                            "bot",
+                            &summary,
+                        )?;
+                        // Update in-memory baseline/SHA atomically while holding `bot_memory_lock`.
+                        self.mark_memory_updated(&c.id, &next);
+                        undo_id
+                    };
+                    if let Ok(row) = self.store.bot(&c.id) {
+                        if let Some(s) = row.session {
+                            let _ = self.backend.emit_session_event(
+                                &s.session_id,
+                                yi_proto::EventBody::BotMemoryReceipt {
+                                    bot_id: c.id.clone(),
+                                    action: "saved".into(),
+                                    summary: summary.clone(),
+                                    undo_id: Some(undo_id.clone()),
+                                    added: Some(1),
+                                    removed: None,
+                                    merged: None,
+                                    archived: None,
+                                },
+                            );
+                        }
+                    }
+                    self.changed();
+                    Ok(json!({ "saved": true, "file": "MEMORY.md", "line": bullet, "undoId": undo_id }))
+                } else {
+                    if trust != TurnTrust::Owner {
+                        if let Some(mid) = id {
+                            let existing_owner = self
+                                .store
+                                .memories(&c.id, None)
+                                .unwrap_or_default()
+                                .into_iter()
+                                .any(|m| m.id == mid && m.source == "owner");
+                            if existing_owner {
+                                bail!("Cannot overwrite an owner-authored workspace memory during a non-owner turn.");
+                            }
+                        }
+                    }
+                    let saved = self.store.save_memory(&c.id, id, &scope, content, source, now_ms())?;
+                    self.changed();
+                    Ok(serde_json::to_value(saved)?)
+                }
+            }
+            "memory_forget" => {
+                if self.turn_trust(&c.id) != TurnTrust::Owner {
+                    bail!("`memory_forget` is only allowed when talking directly with the owner.");
+                }
+                let fact = str_arg(&a, "fact")?;
+                let legacy = self.store.memories(&c.id, None).unwrap_or_default();
+                let res = {
+                    let lock = crate::memory_files::bot_memory_lock(&c.id);
+                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let (_, existing) =
+                        crate::memory_files::ensure_bot_files_unlocked(&self.backend.data_dir(), c, &legacy)?;
+                    let (next, removed) = crate::memory_files::remove_memory_fact(&existing, fact);
+                    if removed.is_empty() {
+                        None
+                    } else {
+                        let summary =
+                            format!("Forgot {} memory line(s) matching \"{}\"", removed.len(), truncate(fact, 60));
+                        let undo_id = crate::memory_files::save_bot_file_unlocked(
+                            &self.backend.data_dir(),
+                            c,
+                            "MEMORY.md",
+                            &next,
+                            "bot",
+                            &summary,
+                        )?;
+                        self.mark_memory_updated(&c.id, &next);
+                        Some((removed, summary, undo_id))
+                    }
+                };
+                let Some((removed, summary, undo_id)) = res else {
+                    return Ok(json!({
+                        "removed": 0,
+                        "note": "No removable non-protected matching line found in MEMORY.md (protected rules/preferences must be edited by the owner directly)."
+                    }));
+                };
+                if let Ok(row) = self.store.bot(&c.id) {
+                    if let Some(s) = row.session {
+                        let _ = self.backend.emit_session_event(
+                            &s.session_id,
+                            yi_proto::EventBody::BotMemoryReceipt {
+                                bot_id: c.id.clone(),
+                                action: "forgotten".into(),
+                                summary: summary.clone(),
+                                undo_id: Some(undo_id.clone()),
+                                added: None,
+                                removed: Some(removed.len() as u32),
+                                merged: None,
+                                archived: None,
                             },
                         );
                     }
-                    if !read_only {
-                        return Ok(json!(format!("Not run (observe mode): {name} changes things outside; only read-only tools run in this mode.")));
-                    }
-                }
-                let input = a["input"].clone();
-                Ok(json!(blocking(move || inst.call_tool(&name, &input)).await??))
-            }
-            "routine_done" => {
-                let mut r = self.store.run(&s("run_id"))?;
-                if r.bot_id != c.id {
-                    bail!("No such routine run.");
-                }
-                r.state = a["result"].as_str().filter(|x| ["done", "nothing", "failed"].contains(x)).unwrap_or("done").into();
-                r.summary = truncate(a["summary"].as_str().unwrap_or("").trim(), 1000);
-                r.ended_at = Some(now_ms());
-                self.store.save_run(&r)?;
-                self.changed();
-                Ok(json!("Recorded."))
-            }
-            "get_config" => Ok(json!({"config": self.store.bot(&c.id)?.config})),
-            "request_secret" => {
-                if self.engine_turn(&c.id) {
-                    bail!("Only when the owner asks for it in this session directly: this turn was started by events or reports. Tell the owner instead.");
-                }
-                let iid = s("instance_id");
-                if !bot_instances(c).contains(&iid) {
-                    bail!("{iid} is not one of your connector instances (triggers, notify or allow).");
-                }
-                let inst = self.store.instances()?.into_iter().find(|i| i.id == iid).ok_or_else(|| anyhow!("No instance {iid}"))?;
-                let m = self.manifest(&inst.connector_id).ok_or_else(|| anyhow!("Connector {} is not installed", inst.connector_id))?;
-                let secret = secret_keys(&m.config);
-                if secret.is_empty() {
-                    bail!("This connector has no secret settings.");
-                }
-                let mut fields: Vec<String> = a["fields"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).map(str::to_string).collect();
-                if fields.is_empty() {
-                    fields = secret.clone();
-                }
-                if let Some(bad) = fields.iter().find(|f| !secret.contains(f)) {
-                    bail!("{bad} is not a secret setting; secret ones: {}", secret.join(", "));
-                }
-                let req = SecretRequest { id: short_id("sr"), instance_id: iid.clone(), fields, reason: truncate(&s("reason"), 300) };
-                {
-                    let mut bots = self.bots.lock().unwrap();
-                    let rt = bots.entry(c.id.clone()).or_default();
-                    rt.secret_requests.retain(|r| r.instance_id != iid);
-                    rt.secret_requests.push(req);
-                }
-                if let Ok(h) = self.hub() {
-                    h.emit_event(json!({"type": "bots.secretsNeeded", "botId": c.id, "name": c.name, "pending": [{"id": iid, "name": inst.name}]}));
                 }
                 self.changed();
-                Ok(json!("The owner now has a card in this session to enter it; the value goes straight into the connector configuration and you never see it. You get a message once it is saved. Do not ask for it in the chat."))
-            }
-            "update_config" => {
-                // Only on the owner's word: a turn started by events or reports could carry someone else's text
-                if self.engine_turn(&c.id) {
-                    bail!(
-                        "Only when the owner asks for it in this session directly: this turn was started by events or reports. \
-                         Nothing changed; tell the owner what you would change instead."
-                    );
-                }
-                let old = self.store.bot(&c.id)?.config;
-                let changes = &a["changes"];
-                if !changes.is_object() {
-                    bail!("`changes` must be an object with the fields to change.");
-                }
-                let mut unknown = vec![];
-                tools::unknown_keys(&tools::draft(), changes, "", &mut unknown);
-                if !unknown.is_empty() {
-                    bail!("Unknown fields: {}. Nothing changed; use only the fields get_config returns.", unknown.join(", "));
-                }
-                let mut v = serde_json::to_value(&old)?;
-                merge_patch(&mut v, changes);
-                v["id"] = json!(old.id);
-                v["promptRevision"] = json!(old.prompt_revision);
-                let (nc, instances, errors, warnings) = self.check_draft(&json!({"draft": v, "instances": a["instances"]})).await?;
-                let Some(nc) = nc.filter(|_| errors.is_empty()) else {
-                    bail!("Nothing changed; fix these and try again:\n- {}", errors.join("\n- "));
-                };
-                if nc == old && instances.is_empty() {
-                    return Ok(json!("Nothing changed."));
-                }
-                let summary = truncate(&s("reason"), 300);
-                let items = sensitive_changes(&old, &nc);
-                if !items.is_empty() {
-                    let id = short_id("change");
-                    self.bots.lock().unwrap().entry(c.id.clone()).or_default().pending =
-                        Some(PendingChange { id, config: nc, instances, summary: summary.clone(), items: items.clone() });
-                    // The pending card shows in the Bot's session bar through bots.list
-                    self.changed();
-                    if let Ok(h) = self.hub() {
-                        h.emit_event(json!({"type": "bots.confirm", "botId": c.id, "name": c.name, "summary": summary}));
-                    }
-                    return Ok(json!(format!(
-                        "Waiting for the owner: changing {} needs their confirmation in the app. Nothing has changed yet; \
-                         tell them in one sentence what to confirm. Their answer arrives as a message.",
-                        items.join(", ")
-                    )));
-                }
-                let (_, pending) = self.apply_config(nc, &instances, "bot").await?;
-                let mut out = String::from("Saved; instruction changes apply from your next turn and the owner can restore earlier prompt revisions.");
-                if !warnings.is_empty() {
-                    out += &format!("\nWarnings:\n- {}", warnings.join("\n- "));
-                }
-                out += &secrets_note(&pending);
-                Ok(json!(out))
-            }
-            "propose_connector" => {
-                // A task built it; the Bot checked it and submits it from the task's host
-                let t = self.bot_task(&c.id, &s("task_id"))?;
-                let path = s("path");
-                let path = if path.starts_with(['/', '~']) || path.get(1..2) == Some(":") {
-                    path
-                } else {
-                    format!("{}/{}", t.cwd.trim_end_matches(['/', '\\']), path)
-                };
-                let staged = self.package_from_host(&t.host, &path).await?;
-                if builtin::RESERVED.contains(&staged.manifest.id.as_str()) {
-                    bail!("Connector id {} is reserved; have the task choose another", staged.manifest.id);
-                }
-                let v = self.stage(staged)?;
-                if let (Ok(h), Some(sr)) = (self.hub(), bot.session.as_ref()) {
-                    h.emit_event(json!({"type": "bots.connectorProposal", "token": v["token"], "id": v["manifest"]["id"], "name": v["manifest"]["name"], "host": sr.host, "sessionId": sr.session_id}));
-                }
-                let list = |k: &str| {
-                    v["manifest"]["permissions"][k].as_array().map(|x| x.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")).filter(|x| !x.is_empty()).unwrap_or_else(|| "none".into())
-                };
-                Ok(json!(format!(
-                    "Submitted {} {} for review (network: {}; commands: {}). It is installed only when the owner confirms in the app.",
-                    v["manifest"]["id"].as_str().unwrap_or(""),
-                    v["manifest"]["version"].as_str().unwrap_or(""),
-                    list("net"),
-                    list("exec"),
-                )))
-            }
-            t if tools::SETUP_TOOLS.contains(&t) => self.setup_tool(t, &a).await,
-            "notes_read" => Ok(json!(self.store.bot(&c.id)?.notes)),
-            "notes_write" => {
-                self.store.set_notes(&c.id, &truncate(&s("text"), 8000))?;
-                Ok(json!("saved"))
-            }
-            "memory_list" => {
-                let scope_filter = if a.get("scope").is_none() || a["scope"].is_null() {
-                    None
-                } else {
-                    Some(resolve_memory_scope(c, &a["scope"])?)
-                };
-                let rows = self.store.memories(&c.id, scope_filter.as_deref())?;
-                Ok(json!(rows))
-            }
-            "memory_save" => {
-                let trust = self.turn_trust(&c.id);
-                if trust == TurnTrust::External {
-                    bail!("Cannot save memories during an external event or routine turn. Only the owner, approval edits, or task reports (for their own workspace) may save memories.");
-                }
-                let scope = resolve_memory_scope(c, &a["scope"])?;
-                if trust == TurnTrust::TaskReport {
-                    if scope.is_empty() {
-                        bail!("Global memories (scope \"\") can only be saved in an owner turn or after an owner draft edit, not from a task report.");
-                    }
-                    let allowed_ws = self.bots.lock().unwrap().get(&c.id).is_some_and(|r| r.turn_workspaces.contains(&scope));
-                    if !allowed_ws {
-                        bail!("Task reports may only save memories for the workspace of the reporting task (got \"{scope}\").");
-                    }
-                }
-                let saved = self.store.save_memory(
-                    &c.id,
-                    a["id"].as_str(),
-                    &scope,
-                    &s("content"),
-                    trust.memory_source(),
-                    now_ms(),
-                )?;
-                // Intentionally do NOT call session.setSystemPrompt here: keeps Bot KV cache intact and avoids restarting the CLI tool
-                Ok(json!(saved))
+                Ok(json!({ "removed": removed.len(), "lines": removed, "undoId": undo_id }))
             }
             "memory_delete" => {
-                let trust = self.turn_trust(&c.id);
-                if trust == TurnTrust::External {
-                    bail!("Cannot delete memories during an external event or routine turn.");
+                if self.turn_trust(&c.id) != TurnTrust::Owner {
+                    bail!("`memory_delete` is only allowed when talking directly with the owner.");
                 }
-                let mid = s("id");
-                let existing = self.store.memory(&mid)?;
-                if existing.bot_id != c.id {
-                    return Err(AppError::coded(
-                        error_codes::NOT_FOUND,
-                        "bots.memoryNotFound",
-                        format!("Memory not found: {mid}"),
-                    )
-                    .param("id", mid.as_str())
-                    .into());
-                }
-                if trust == TurnTrust::TaskReport {
-                    let allowed_ws = !existing.scope.is_empty()
-                        && self.bots.lock().unwrap().get(&c.id).is_some_and(|r| r.turn_workspaces.contains(&existing.scope));
-                    if !allowed_ws || existing.source == "owner" {
-                        bail!("Task report turns cannot delete global or owner-authored memories.");
+                if let Some(fact) = opt_str(&a, "fact") {
+                    let legacy = self.store.memories(&c.id, None).unwrap_or_default();
+                    let res = {
+                        let lock = crate::memory_files::bot_memory_lock(&c.id);
+                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let (_, existing) =
+                            crate::memory_files::ensure_bot_files_unlocked(&self.backend.data_dir(), c, &legacy)?;
+                        let (next, removed) = crate::memory_files::remove_memory_fact(&existing, fact);
+                        if removed.is_empty() {
+                            None
+                        } else {
+                            let summary = format!("Forgot {} memory line(s)", removed.len());
+                            let undo_id = crate::memory_files::save_bot_file_unlocked(
+                                &self.backend.data_dir(),
+                                c,
+                                "MEMORY.md",
+                                &next,
+                                "bot",
+                                &summary,
+                            )?;
+                            self.mark_memory_updated(&c.id, &next);
+                            Some((removed, undo_id))
+                        }
+                    };
+                    if let Some((removed, undo_id)) = res {
+                        self.changed();
+                        return Ok(json!({ "deleted": true, "removed": removed.len(), "undoId": undo_id }));
                     }
                 }
-                self.store.delete_memory(&c.id, &mid)?;
-                Ok(json!("deleted"))
+                let id = str_arg(&a, "id")?;
+                let deleted = self.store.delete_memory(&c.id, id)?;
+                self.changed();
+                Ok(json!({ "deleted": deleted, "id": id }))
             }
-            "bot_guide" => {
-                let manifests = self.manifests();
-                let instances = self.store.instances().unwrap_or_default();
-                let topic = s("topic");
-                if !topic.trim().is_empty() {
-                    crate::guides::render_bot_guide(&topic, c, &manifests, &instances)
+            "sop_get" => guides::render_sop_get(&c.sops, opt_str(&a, "id"), opt_str(&a, "reference")),
+            "get_config" => Ok(serde_json::to_value(c)?),
+            "update_config" => self.bot_update_config(c, &a).await,
+            "test_rules" => self.run_test_rules(c, &a),
+            "list_host_info" => Ok(serde_json::to_value(self.backend.host_info())?),
+            "list_tools" => {
+                let info = self.backend.host_info();
+                Ok(json!({ "tools": info.tools, "supportedAiTools": AI_TOOLS }))
+            }
+            "list_models" => {
+                let t = str_arg(&a, "tool")?;
+                self.rpc("tools.models", json!({ "tool": t })).await
+            }
+            "list_connectors" => Ok(self.bot_list_connectors_json(&c.id)),
+            other => bail!("Unknown yi_bot action `{other}`. Call bot_guide() to inspect available actions."),
+        }
+    }
+
+    pub(super) async fn execute_spawn_task(&self, c: &BotConfig, a: Value, enforce_policy: bool) -> Result<Value> {
+        let title = truncate(str_arg(&a, "title")?, 80);
+        let engine_turn = self.engine_turn(&c.id);
+        let event_ids: Vec<String> = a["event_ids"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Dry-run guard on external turns
+        if c.dry_run && engine_turn && enforce_policy {
+            for eid in &event_ids {
+                if let Ok(mut ev) = self.store.event(eid) {
+                    if ev.bot_id == c.id {
+                        ev.disposition = EventDisposition::Observed;
+                        ev.note = format!("dry-run: would spawn task \"{title}\"");
+                        let _ = self.store.update_event(&ev);
+                    }
+                }
+            }
+            self.changed();
+            return Ok(json!({
+                "dryRun": true,
+                "wouldSpawn": { "title": title, "args": a },
+                "note": "Bot is in dryRun mode; recorded intent without launching a task."
+            }));
+        }
+
+        // Daily task budget check
+        if c.budget.tasks_per_day > 0 {
+            let today = self.store.tasks_since(&c.id, local_midnight(0))?;
+            if today >= c.budget.tasks_per_day {
+                bail!(
+                    "Daily task limit reached ({today}/{}). Notify the owner instead of spawning another task.",
+                    c.budget.tasks_per_day
+                );
+            }
+        }
+
+        let (mode, host, workspace) = resolve_spawn_location(c, &a, engine_turn)?;
+        if engine_turn {
+            let allowed = self
+                .bots
+                .lock()
+                .unwrap()
+                .get(&c.id)
+                .map(|r| r.turn_allowed_task_modes.clone())
+                .unwrap_or_default();
+            if !allowed.is_empty() && !allowed.iter().any(|m| m == &mode) {
+                bail!(
+                    "The matched L1 rule restricts task modes to [{}]; `{mode}` is not allowed in this turn.",
+                    allowed.join(", ")
+                );
+            }
+        }
+
+        let want_cu = a["computer_use"].as_bool().unwrap_or(false);
+        if want_cu && !c.task.computer_use {
+            bail!("Computer use is disabled on this Bot (`task.computerUse` is false). Ask the owner to enable it.");
+        }
+        let want_browser = a["browser_use"].as_bool().unwrap_or(false);
+        if want_browser && !c.task.browser_use {
+            bail!("AI browser is disabled on this Bot (`task.browserUse` is false).");
+        }
+
+        let tool = opt_str(&a, "tool").unwrap_or(&c.task.tool).to_string();
+        if !c.task_tools().contains(&tool.as_str()) {
+            bail!(
+                "Tool `{tool}` is not enabled for tasks on this Bot (allowed: {}).",
+                c.task_tools().join(", ")
+            );
+        }
+
+        // ActionPolicy gate (auto / confirm / deny)
+        if enforce_policy && engine_turn {
+            let is_mutating = mode == "worktree" || want_cu;
+            let (slot, base) = if is_mutating {
+                ("spawnMutateTask", c.policy.spawn_mutate_task)
+            } else {
+                ("spawnReadonlyTask", c.policy.spawn_readonly_task)
+            };
+            match self.effective_policy(&c.id, base, true) {
+                PolicyDecision::Auto => {}
+                PolicyDecision::Deny => {
+                    bail!("Bot ActionPolicy denies `{slot}` in external turns. Ask the owner or report findings instead.");
+                }
+                PolicyDecision::Confirm => {
+                    let inter = self
+                        .create_interaction(
+                            c,
+                            InteractionRow {
+                                kind: "spawn_task".into(),
+                                event_id: event_ids.first().cloned(),
+                                title: format!("Start task: {title}"),
+                                summary: format!(
+                                    "Mode: {mode}{}{}{}",
+                                    if workspace.is_empty() { String::new() } else { format!(" · Workspace: {workspace}") },
+                                    if want_cu { " · Computer Use" } else { "" },
+                                    if want_browser { " · AI Browser" } else { "" },
+                                ),
+                                details: opt_str(&a, "request")
+                                    .or_else(|| opt_str(&a, "note"))
+                                    .map(|s| truncate(s, 1200)),
+                                payload: {
+                                    // Strip `ack` from deferred spawn_task confirmations so approving a task card
+                                    // can never silently bypass `replyExternal: deny/confirm` or `dryRun`.
+                                    let mut safe_args = a.clone();
+                                    if let Some(obj) = safe_args.as_object_mut() {
+                                        obj.remove("ack");
+                                    }
+                                    json!({ "args": safe_args, "policySlot": slot })
+                                },
+                                allow_always: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    return Ok(json!({
+                        "pendingConfirmation": true,
+                        "interactionId": inter.id,
+                        "note": "Waiting for owner confirmation to start this task. Do not retry."
+                    }));
+                }
+            }
+        }
+
+        let task_id = short_id("t");
+        // Gather validated source events and mark them Spawned + linked to `task_id`.
+        let mut events = vec![];
+        let mut threads = vec![];
+        for eid in &event_ids {
+            let mut ev = self.store.event(eid)?;
+            if ev.bot_id != c.id {
+                bail!("Event {eid} does not belong to this Bot.");
+            }
+            if !ev.thread.is_empty() && !threads.contains(&ev.thread) {
+                threads.push(ev.thread.clone());
+            }
+            ev.disposition = EventDisposition::Spawned;
+            ev.task_id = Some(task_id.clone());
+            events.push(ev);
+        }
+
+        let sop_ref = opt_str(&a, "sop").and_then(|q| c.find_sop(q)).filter(|s| s.enabled);
+        let cwd = if mode == "scratch" {
+            scratch_dir(&c.id, &task_id)
+        } else {
+            workspace.clone()
+        };
+
+        // Evaluate `ack` policy independently of `enforce_policy` so deferred card approvals cannot
+        // bypass `dryRun` or `replyExternal: deny/confirm`.
+        let requested_ack = opt_str(&a, "ack");
+        let ack_allowed = match (requested_ack, events.first()) {
+            (Some(_), Some(ev)) => {
+                if c.dry_run {
+                    false
+                } else if enforce_policy && !engine_turn {
+                    true
                 } else {
-                    let topics: Vec<String> = crate::guides::bot_guide_topics(c, &manifests, &instances)
-                        .into_iter()
-                        .map(|e| e.topic)
-                        .collect();
-                    crate::tools::render_bot_action_guide(a["action"].as_str(), a["group"].as_str(), &topics)
+                    let base = if Self::is_owner_dm(c, ev) {
+                        c.policy.reply_owner
+                    } else {
+                        c.policy.reply_external
+                    };
+                    if enforce_policy {
+                        self.effective_policy(&c.id, base, true) == PolicyDecision::Auto
+                    } else {
+                        base == PolicyDecision::Auto
+                    }
                 }
             }
-            "sop_get" => crate::guides::render_sop_get(&c.sops, a["id"].as_str(), a["reference"].as_str()),
-            _ => bail!("Unknown tool: {tool}"),
+            _ => false,
+        };
+        let effective_ack = if ack_allowed { requested_ack } else { None };
+
+        let mut spec = json!({
+            "mode": mode,
+            "tool": tool,
+            "model": opt_str(&a, "model").map(str::to_string).or_else(|| c.task.model.clone()),
+            "effort": c.task.effort,
+            "accountId": c.task.account_id,
+            "request": opt_str(&a, "request"),
+            "note": opt_str(&a, "note"),
+            "ack": effective_ack,
+            "branchSlug": opt_str(&a, "branch_slug"),
+            "computerUse": want_cu,
+            "browserUse": want_browser,
+        });
+        if let Some(sop) = sop_ref {
+            spec["sop"] = json!(sop.id);
+            spec["sopName"] = json!(sop.name);
+        }
+
+        let t = TaskRow {
+            id: task_id.clone(),
+            bot_id: c.id.clone(),
+            host,
+            session_id: None,
+            state: TaskState::Queued,
+            title: title.clone(),
+            event_ids: events.iter().map(|e| e.id.clone()).collect(),
+            threads,
+            cwd,
+            workspace,
+            worktree: None,
+            spec,
+            last_report: None,
+            hold: false,
+            manual: false,
+            created_at: now_ms(),
+            started_at: None,
+            ended_at: None,
+            cleaned_at: None,
+        };
+
+        let ack_outbox = effective_ack
+            .and_then(|txt| events.first().and_then(|ev| self.ack_row(&t, ev, txt)));
+
+        self.store.spawn(&t, &events, ack_outbox.as_ref())?;
+        if let Some(ref ack) = ack_outbox {
+            self.flush_connector_outbox(&ack.connector_id).await;
+        }
+        let state = self.try_start(&task_id).await?;
+        let fresh = self.store.task(&task_id)?;
+        let mut resp = json!({
+            "taskId": fresh.id,
+            "state": state,
+            "mode": fresh.mode(),
+            "sessionId": fresh.session_id,
+            "cwd": fresh.cwd,
+        });
+        if requested_ack.is_some() && ack_outbox.is_none() {
+            resp["ackSkipped"] = json!("Outbound ack suppressed by ActionPolicy, dryRun, or missing outbox:write binding");
+        }
+        Ok(resp)
+    }
+
+    fn enforce_external_task_steer(&self, c: &BotConfig, t: &TaskRow, op: &str) -> Result<Option<Value>> {
+        if !self.engine_turn(&c.id) {
+            return Ok(None);
+        }
+        if c.dry_run {
+            return Ok(Some(json!({
+                "dryRun": true,
+                "wouldSteer": { "op": op, "taskId": t.id },
+                "note": "Bot is in dryRun mode; recorded intent without steering an active task."
+            })));
+        }
+        // Allow genuine SOP review turns to send review feedback (`send_task` only, never `attach`)
+        // back to the specific task they are reviewing.
+        let is_review_turn_for_task = op == "send_task" && {
+            let bots = self.bots.lock().unwrap();
+            bots.get(&c.id).is_some_and(|rt| {
+                rt.turn_trust >= TurnTrust::TaskReport && rt.turn_reviewing.iter().any(|id| id == &t.id)
+            })
+        };
+        if is_review_turn_for_task {
+            return Ok(None);
+        }
+        let allowed = self
+            .bots
+            .lock()
+            .unwrap()
+            .get(&c.id)
+            .map(|r| r.turn_allowed_task_modes.clone())
+            .unwrap_or_default();
+        if !allowed.is_empty() && !allowed.iter().any(|m| m == t.mode()) {
+            bail!(
+                "The matched L1 rule restricts task modes to [{}]; steering a `{}` task is not allowed in this turn.",
+                allowed.join(", "),
+                t.mode()
+            );
+        }
+        let mutating = t.mode() == "worktree"
+            || super::helpers::task_uses_computer(t)
+            || t.spec["adopted"].as_bool() == Some(true);
+        let base = if mutating {
+            c.policy.spawn_mutate_task
+        } else {
+            c.policy.spawn_readonly_task
+        };
+        match self.effective_policy(&c.id, base, true) {
+            PolicyDecision::Auto => Ok(None),
+            PolicyDecision::Deny => {
+                bail!("ActionPolicy denies `{op}` on task `{}` in external turns.", t.id);
+            }
+            PolicyDecision::Confirm => {
+                bail!(
+                    "ActionPolicy requires owner confirmation before `{op}` can steer task `{}` from an external turn; call `ask_confirm` first.",
+                    t.id
+                );
+            }
         }
     }
 
-    pub(super) async fn read_thread(&self, bot_id: &str, event_id: &str, cursor: Option<&str>) -> Result<Value> {
-        let e = self.bot_event(bot_id, event_id)?;
-        let inst = self.instance(&e.instance_id).ok_or_else(|| anyhow!("This event's source is not running."))?;
-        let cursor = cursor.map(str::to_string);
-        let page = blocking(move || inst.read_context(&e.thread, cursor.as_deref())).await??;
-        Ok(serde_json::to_value(page)?)
-    }
-
-    pub(super) fn instance_plugin(&self, id: &str) -> Option<String> {
-        if id == APP_INSTANCE {
-            return Some(builtin::APP_NOTIFY.into());
+    async fn bot_attach(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let eid = str_arg(a, "event_id")?;
+        let tid = str_arg(a, "task_id")?;
+        let mut ev = self.store.event(eid)?;
+        if ev.bot_id != c.id {
+            bail!("Event not found: {eid}");
         }
-        self.store.instances().ok()?.into_iter().find(|i| i.id == id).map(|i| i.connector_id)
-    }
-
-    /// Instances a Bot may use tools of: the ones it picked, whose connector has the tools capability
-    fn tool_instances(&self, c: &BotConfig) -> Vec<String> {
-        c.triggers
-            .iter()
-            .chain(c.notify.iter())
-            .filter(|id| self.instance_plugin(id).and_then(|p| self.manifest(&p)).is_some_and(|m| m.has("tools")))
-            .cloned()
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect()
-    }
-
-    pub(super) fn bot_task(&self, bot_id: &str, id: &str) -> Result<TaskRow> {
-        let t = self.store.task(id)?;
-        if t.bot_id != bot_id {
-            return Err(AppError::coded(
-                error_codes::NOT_FOUND,
-                "bots.taskNotFound",
-                format!("Task not found: {id}"),
-            )
-            .param("id", id)
-            .into());
+        let existing = self.store.task(tid)?;
+        if existing.bot_id != c.id {
+            bail!("Task not found: {tid}");
         }
-        Ok(t)
+        if !existing.state.accepts_messages() {
+            bail!("Task {tid} is already ended ({})", existing.state);
+        }
+        if existing.manual {
+            bail!("Owner has taken over task {tid} manually; do not attach external events to it.");
+        }
+        if let Some(dry) = self.enforce_external_task_steer(c, &existing, "attach")? {
+            return Ok(dry);
+        }
+        ev.disposition = EventDisposition::Attached;
+        ev.task_id = Some(tid.to_string());
+        let mut t = self.store.attach_event_to_task(&ev, tid)?;
+        if !t.manual && t.session_id.is_some() {
+            let msg = super::helpers::follow_up(&ev, &self.connector_label(&ev.connector_id));
+            let _ = self.send_to_task(&mut t, msg).await;
+        }
+        self.changed();
+        Ok(json!({ "attached": true, "taskId": tid, "eventId": eid }))
     }
 
-    pub async fn task_tool(&self, task_id: &str, tool: &str, a: Value) -> Result<Value> {
-        let (tool_owned, a) = crate::tools::unwrap_task_call(tool, a)?;
-        let tool = tool_owned.as_str();
-        let t = self.store.task(task_id)?;
-        let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
-        match tool {
-            "report" => {
-                let state = s("state");
-                if !["progress", "ready", "blocked", "failed", "dropped"].contains(&state.as_str()) {
-                    bail!("state must be progress, ready, blocked, failed or dropped");
-                }
-                if t.hold {
-                    return Ok(json!("This task was stopped by the owner; nothing more is needed."));
-                }
-                let options: Vec<String> = a["options"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|x| !x.is_empty())
-                    .take(6)
-                    .map(|x| truncate(x, 120))
-                    .collect();
-                let details = a["details"].as_str().map(str::trim).filter(|x| !x.is_empty()).map(|x| truncate(x, 4000));
-                let learned = a["learned"].as_str().map(str::trim).filter(|x| !x.is_empty()).map(|x| truncate(x, 300));
-                let mut report = json!({
-                    "state": state,
-                    "summary": s("summary"),
-                    "question": a["question"],
-                    "links": a["links"],
-                    "at": now_ms(),
-                });
-                if !options.is_empty() {
-                    report["options"] = json!(options);
-                }
-                if let Some(d) = &details {
-                    report["details"] = json!(d);
-                }
-                if let Some(l) = &learned {
-                    report["learned"] = json!(l);
-                }
-                let bot_cfg = self.store.bot(&t.bot_id).ok().map(|b| b.config);
-                let Some((t, sop_id, entering_review, hit_review_cap)) = self.store.update_task(task_id, |fresh| {
-                    if fresh.hold {
-                        return Ok(None);
-                    }
-                    fresh.last_report = Some(report);
-                    let sop_id = fresh.spec["sop"].as_str().map(str::to_string);
-                    let sop_has_delivery = sop_id
-                        .as_deref()
-                        .and_then(|id| bot_cfg.as_ref()?.sop_by_id(id))
-                        .is_some_and(|sop| sop.enabled && !sop.delivery.trim().is_empty());
-                    let review_count = fresh.spec["reviewCount"].as_u64().unwrap_or(0) as u32;
-                    let entering_review = state == "ready" && sop_has_delivery && review_count < MAX_SOP_REVIEWS;
-                    let hit_review_cap = state == "ready" && sop_has_delivery && review_count >= MAX_SOP_REVIEWS;
-                    match state.as_str() {
-                        "ready" => fresh.state = if entering_review { TaskState::Reviewing } else { TaskState::Ready },
-                        "blocked" => fresh.state = TaskState::NeedsYou,
-                        "failed" => fresh.state = TaskState::Failed,
-                        "dropped" => fresh.state = TaskState::Done,
-                        _ => {}
-                    }
-                    if matches!(state.as_str(), "failed" | "dropped") {
-                        fresh.ended_at = Some(now_ms());
-                    }
-                    Ok(Some((fresh.clone(), sop_id, entering_review, hit_review_cap)))
-                })? else {
-                    return Ok(json!("This task was stopped by the owner; nothing more is needed."));
-                };
-                if state == "blocked" {
-                    let q = a["question"].as_str().filter(|q| !q.is_empty()).map(str::to_string).unwrap_or(s("summary"));
-                    self.attention(&t.bot_id, Some(&t.id), &format!("{}: {q}", t.title), "normal");
-                } else if state == "failed" {
-                    self.attention(&t.bot_id, Some(&t.id), &format!("{}: {}", t.title, s("summary")), "normal");
-                } else if hit_review_cap {
-                    self.attention(
-                        &t.bot_id,
-                        Some(&t.id),
-                        &format!("{} (auto pre-review limit reached, ready for your review): {}", t.title, truncate(&s("summary"), 200)),
-                        "normal",
+    async fn bot_send_task(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let tid = str_arg(a, "task_id")?;
+        let text = str_arg(a, "text")?;
+        let mut t = self.store.task(tid)?;
+        if t.bot_id != c.id {
+            bail!("Task not found: {tid}");
+        }
+        if !t.state.accepts_messages() {
+            bail!("Task {tid} is already ended ({})", t.state);
+        }
+        if t.manual {
+            bail!("Owner has taken over task {tid} manually; do not send messages to it.");
+        }
+        if opt_str(a, "mode") == Some("worktree") {
+            let engine_turn = self.engine_turn(&c.id);
+            if c.dry_run && engine_turn {
+                return Ok(json!({
+                    "dryRun": true,
+                    "wouldUpgrade": { "taskId": t.id, "mode": "worktree", "text": text },
+                    "note": "Bot is in dryRun mode; recorded intent without upgrading task to worktree."
+                }));
+            }
+            if engine_turn {
+                let allowed = self
+                    .bots
+                    .lock()
+                    .unwrap()
+                    .get(&c.id)
+                    .map(|r| r.turn_allowed_task_modes.clone())
+                    .unwrap_or_default();
+                if !allowed.is_empty() && !allowed.iter().any(|m| m == "worktree") {
+                    bail!(
+                        "The matched L1 rule restricts task modes to [{}]; `worktree` is not allowed in this turn.",
+                        allowed.join(", ")
                     );
                 }
-                let links = a["links"].as_array().map(|l| l.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default();
-                let card_state = if entering_review { "reviewing" } else { state.as_str() };
-                let sop_attr = sop_id.as_deref().map(|id| format!(" sop=\"{}\"", attr(id))).unwrap_or_default();
-                let mut card = format!("<report task=\"{}\" title=\"{}\"{sop_attr} state=\"{card_state}\">\n{}", t.id, attr(&t.title), clip(&s("summary")));
-                if let Some(q) = a["question"].as_str().filter(|q| !q.is_empty()) {
-                    card.push_str(&format!("\nQuestion: {q}"));
-                }
-                if !options.is_empty() {
-                    card.push_str(&format!("\nOptions: {}", options.join(" | ")));
-                }
-                if !links.is_empty() {
-                    card.push_str(&format!("\nLinks: {links}"));
-                }
-                if let Some(l) = &learned {
-                    card.push_str(&format!("\nLearned: {l}"));
-                }
-                if hit_review_cap {
-                    card.push_str(&format!("\nNote: already returned for SOP fixes {MAX_SOP_REVIEWS} times; escalated directly to ready for the owner."));
-                }
-                card.push_str("\n</report>");
-                let ws_key = BotConfig::workspace_key(&t.host, &t.workspace);
-                let workspaces = if ws_key.is_empty() { vec![] } else { vec![ws_key] };
-                let reviewing = if entering_review { vec![t.id.clone()] } else { vec![] };
-                self.push_item(&t.bot_id, Inbox {
-                    text: card,
-                    events: vec![],
-                    wake: state != "progress",
-                    owner: false,
-                    trust: TurnTrust::TaskReport,
-                    workspaces,
-                    reviewing,
-                    run: None,
-                    db_id: None,
-                });
-                if !t.active() {
-                    self.release_task_desktop(&t).await;
-                    self.start_queued_for_host(&t.bot_id, &t.host).await;
-                }
-                Ok(json!(if entering_review { "Reported to the Bot for SOP pre-review." } else { "Reported to the Bot." }))
-            }
-            "ack" => {
-                let text = s("text");
-                let mut already_sent: Option<String> = None;
-                let updated = self.store.update_task(task_id, |fresh| {
-                    if let Some(sent) = fresh.spec["ack"].as_str().filter(|a| !a.is_empty()) {
-                        already_sent = Some(sent.to_string());
-                        return Ok(None);
+                match self.effective_policy(&c.id, c.policy.spawn_mutate_task, true) {
+                    PolicyDecision::Auto => {}
+                    PolicyDecision::Deny => {
+                        bail!("ActionPolicy denies upgrading to a mutating worktree task in external turns.");
                     }
-                    fresh.spec["ack"] = json!(text);
-                    Ok(Some(fresh.clone()))
-                })?;
-                if let Some(sent) = already_sent {
-                    return Ok(json!(format!("Already acknowledged when the task was created (\"{sent}\"); nothing sent.")));
+                    PolicyDecision::Confirm => {
+                        let inter = self
+                            .create_interaction(
+                                c,
+                                InteractionRow {
+                                    kind: "upgrade_worktree".into(),
+                                    task_id: Some(t.id.clone()),
+                                    title: format!("Upgrade \"{}\" to worktree", t.title),
+                                    summary: truncate(text, 240),
+                                    details: Some(truncate(text, 1200)),
+                                    allow_always: true,
+                                    payload: json!({
+                                        "policySlot": "spawnMutateTask",
+                                        "taskId": t.id,
+                                        "text": text,
+                                    }),
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                        return Ok(json!({
+                            "pendingConfirmation": true,
+                            "interactionId": inter.id,
+                            "note": "Waiting for owner confirmation before upgrading this task to worktree mode."
+                        }));
+                    }
                 }
-                let t = updated.ok_or_else(|| {
-                    AppError::coded(
-                        error_codes::NOT_FOUND,
-                        "bots.taskNotFound",
-                        format!("Task not found: {task_id}"),
+            }
+            return self.upgrade_task_to_worktree(c, &mut t, text).await;
+        }
+
+        if let Some(dry) = self.enforce_external_task_steer(c, &t, "send_task")? {
+            return Ok(dry);
+        }
+
+        if t.state == TaskState::Reviewing {
+            let prev_count = t.spec["reviewCount"].as_u64().unwrap_or(0) as u32;
+            if prev_count >= MAX_SOP_REVIEWS {
+                self.promote_reviewing_to_ready(&t.id, true, Some("Auto-promoted after max SOP review cycles"))
+                    .await?;
+                return Ok(json!({
+                    "promotedToReady": true,
+                    "note": "Max SOP review rounds reached; promoted to ready for owner review."
+                }));
+            }
+            let _ = self.store.update_task(&t.id, |fresh| {
+                fresh.spec["reviewCount"] = json!(prev_count + 1);
+                Ok(Some(()))
+            });
+            self.bots
+                .lock()
+                .unwrap()
+                .entry(c.id.clone())
+                .or_default()
+                .turn_reviewing
+                .retain(|id| id != &t.id);
+        }
+
+        self.send_to_task(&mut t, format!("<bot-message>\n{text}\n</bot-message>"))
+            .await?;
+        Ok(json!({ "sent": true, "taskId": tid }))
+    }
+
+    async fn bot_accept_ready(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let tid = str_arg(a, "task_id")?;
+        let t = self.store.task(tid)?;
+        if t.bot_id != c.id {
+            bail!("Task not found: {tid}");
+        }
+        if self.engine_turn(&c.id) {
+            if c.dry_run {
+                return Ok(json!({
+                    "dryRun": true,
+                    "wouldAcceptReady": tid,
+                    "note": "Bot is in dryRun mode; recorded intent without promoting task."
+                }));
+            }
+            let allowed_review = {
+                let bots = self.bots.lock().unwrap();
+                bots.get(&c.id).is_some_and(|rt| {
+                    rt.turn_trust >= TurnTrust::TaskReport && rt.turn_reviewing.iter().any(|id| id == tid)
+                })
+            };
+            if !allowed_review {
+                bail!("`accept_ready` is only allowed during owner turns or the task's own SOP review turn.");
+            }
+        }
+        if t.state != TaskState::Reviewing {
+            bail!("Task {tid} is not in reviewing state (current: {})", t.state);
+        }
+        let notify = a["notify"].as_bool().unwrap_or(true);
+        let summary = opt_str(a, "summary");
+        self.bots
+            .lock()
+            .unwrap()
+            .entry(c.id.clone())
+            .or_default()
+            .turn_reviewing
+            .retain(|id| id != tid);
+        self.promote_reviewing_to_ready(tid, notify, summary).await?;
+        Ok(json!({ "ready": true, "taskId": tid }))
+    }
+
+    async fn bot_close_task(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let tid = str_arg(a, "task_id")?;
+        let result = str_arg(a, "result")?;
+        let summary = str_arg(a, "summary")?;
+        let next_state = match result {
+            "done" => TaskState::Done,
+            "failed" => TaskState::Failed,
+            other => bail!("Invalid result `{other}`; expected done or failed"),
+        };
+        let t = self.store.task(tid)?;
+        if t.bot_id != c.id {
+            bail!("Task not found: {tid}");
+        }
+        if self.engine_turn(&c.id) {
+            if c.dry_run {
+                return Ok(json!({
+                    "dryRun": true,
+                    "wouldClose": { "taskId": tid, "result": result },
+                    "note": "Bot is in dryRun mode; recorded intent without closing task."
+                }));
+            }
+            let is_review_turn_for_task = {
+                let bots = self.bots.lock().unwrap();
+                bots.get(&c.id).is_some_and(|rt| {
+                    rt.turn_trust >= TurnTrust::TaskReport && rt.turn_reviewing.iter().any(|id| id == tid)
+                })
+            };
+            if !is_review_turn_for_task {
+                match self.effective_policy(&c.id, c.policy.spawn_mutate_task, true) {
+                    PolicyDecision::Auto => {}
+                    PolicyDecision::Deny => {
+                        bail!("ActionPolicy denies `close_task` on task `{tid}` in non-owner turns.");
+                    }
+                    PolicyDecision::Confirm => {
+                        bail!(
+                            "ActionPolicy requires owner confirmation before `close_task` can close task `{tid}` from a non-owner turn; call `ask_confirm` first."
+                        );
+                    }
+                }
+            }
+        }
+        if t.manual {
+            bail!("Owner has taken over task {tid} manually; do not close it.");
+        }
+        if !t.state.can_bot_close() {
+            bail!("Task {tid} cannot be closed from state {}", t.state);
+        }
+        if let Some(sid) = t.session_id.as_deref() {
+            let _ = self.rpc("session.interrupt", json!({ "sessionId": sid })).await;
+        }
+        let summary_owned = summary.to_string();
+        self.store.update_task(tid, |fresh| {
+            fresh.state = next_state;
+            fresh.ended_at = Some(now_ms());
+            fresh.last_report = Some(json!({
+                "state": result,
+                "summary": truncate(&summary_owned, 1200),
+                "at": now_ms(),
+            }));
+            Ok(Some(()))
+        })?;
+        self.store.resolve_attention(None, Some(tid), now_ms())?;
+        self.journal_task_completion(&c.id, tid, result, &t.title, summary);
+        self.release_task_desktop(&t).await;
+        self.start_queued(&c.id).await;
+        self.changed();
+        Ok(json!({ "closed": true, "taskId": tid, "state": next_state }))
+    }
+
+    fn bot_ignore(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let reason = str_arg(a, "reason")?;
+        let ids: Vec<&str> = a["event_ids"]
+            .as_array()
+            .ok_or_else(|| anyhow!("Missing `event_ids` array"))?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        if self.engine_turn(&c.id) {
+            if c.dry_run {
+                return Ok(json!({
+                    "dryRun": true,
+                    "ignored": 0,
+                    "wouldIgnore": ids,
+                    "note": "Bot is in dryRun mode; recorded intent without modifying event dispositions."
+                }));
+            }
+            let allowed_events = self
+                .bots
+                .lock()
+                .unwrap()
+                .get(&c.id)
+                .map(|rt| rt.turn_events.clone())
+                .unwrap_or_default();
+            if let Some(outside) = ids.iter().find(|id| !allowed_events.iter().any(|te| te == *id)) {
+                bail!("Event `{outside}` is outside the current turn's event scope and cannot be ignored in a non-owner turn.");
+            }
+        }
+        let mut count = 0;
+        for id in ids {
+            if let Ok(mut ev) = self.store.event(id) {
+                if ev.bot_id == c.id {
+                    ev.disposition = EventDisposition::Ignored;
+                    ev.note = truncate(reason, 200);
+                    self.store.update_event(&ev)?;
+                    count += 1;
+                }
+            }
+        }
+        self.changed();
+        Ok(json!({ "ignored": count }))
+    }
+
+    async fn bot_reply(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let eid = str_arg(a, "event_id")?;
+        let text = str_arg(a, "text")?;
+        let format = opt_str(a, "format").unwrap_or("plain");
+        let ev = self.store.event(eid)?;
+        if ev.bot_id != c.id {
+            bail!("Event not found: {eid}");
+        }
+        let binding = self.store.binding(&ev.connector_id, &c.id)?;
+        let Some(b) = binding else {
+            bail!("Connector `{}` is not bound to this Bot for outbound replies.", ev.connector_id);
+        };
+        if !b.enabled || !b.scopes.iter().any(|s| s == "outbox:write") {
+            bail!("Binding for `{}` does not grant `outbox:write` scope.", ev.connector_id);
+        }
+
+        let is_owner_reply = Self::is_owner_dm(c, &ev);
+
+        if c.dry_run && self.engine_turn(&c.id) {
+            let mut updated = ev.clone();
+            updated.disposition = EventDisposition::Observed;
+            updated.note = format!("dry-run: would reply ({})", truncate(text, 120));
+            let _ = self.store.update_event(&updated);
+            self.changed();
+            return Ok(json!({
+                "dryRun": true,
+                "wouldReply": { "connectorId": ev.connector_id, "threadId": ev.thread, "text": text }
+            }));
+        }
+
+        let (slot, base) = if is_owner_reply {
+            ("replyOwner", c.policy.reply_owner)
+        } else {
+            ("replyExternal", c.policy.reply_external)
+        };
+        match self.effective_policy(&c.id, base, true) {
+            PolicyDecision::Auto => {}
+            PolicyDecision::Deny => {
+                bail!("ActionPolicy denies `{slot}` in external turns.");
+            }
+            PolicyDecision::Confirm => {
+                let target_label = if ev.channel_name.is_empty() {
+                    ev.thread.clone()
+                } else {
+                    ev.channel_name.clone()
+                };
+                let inter = self
+                    .create_interaction(
+                        c,
+                        InteractionRow {
+                            kind: "reply".into(),
+                            event_id: Some(ev.id.clone()),
+                            title: format!("Reply on {} ({target_label})", self.connector_label(&ev.connector_id)),
+                            summary: truncate(text, 300),
+                            details: Some(text.to_string()),
+                            payload: json!({
+                                "connectorId": ev.connector_id,
+                                "threadId": ev.thread,
+                                "channelId": (!ev.channel_id.is_empty()).then_some(&ev.channel_id),
+                                "replyToId": ev.event_key,
+                                "text": text,
+                                "format": format,
+                                "policySlot": slot,
+                            }),
+                            allow_edit: true,
+                            allow_always: true,
+                            ..Default::default()
+                        },
                     )
-                    .param("id", task_id)
-                })?;
-                let bot = self.store.bot(&t.bot_id)?;
-                // The acknowledgement goes back to the source conversation, when there is one that takes replies
-                let event_id = a["event_id"].as_str().map(str::to_string).or(t.event_ids.first().cloned());
-                if let (Accept::Auto, Some(eid)) = (bot.config.accept, event_id) {
-                    if let Some(o) = self.store.event(&eid).ok().and_then(|e| self.ack_row(&t, &e, &text)) {
-                        self.send_out(o).await;
-                    }
-                }
-                Ok(json!("ok"))
+                    .await?;
+                return Ok(json!({
+                    "pendingConfirmation": true,
+                    "interactionId": inter.id,
+                    "note": "Reply queued for owner confirmation (editable). Do not resend."
+                }));
             }
-            "handback" => {
-                let reason = s("reason");
-                if let Some(eid) = a["event_id"].as_str() {
-                    if let Ok(mut e) = self.store.event(eid) {
-                        e.disposition = EventDisposition::Queued;
-                        e.task_id = None;
-                        let _ = self.store.update_event(&e);
-                    }
-                }
-                self.push(
-                    &t.bot_id,
-                    format!("<handback task=\"{}\" event=\"{}\">{reason}</handback>", t.id, a["event_id"].as_str().unwrap_or("")),
-                    true,
-                );
-                Ok(json!("Handed back to the Bot."))
-            }
-            "read_event" => {
-                let id = s("event_id");
-                let e = self.store.event(&id)?;
-                if e.bot_id != t.bot_id {
-                    return Err(AppError::coded(
-                        error_codes::NOT_FOUND,
-                        "bots.eventNotFound",
-                        format!("Event not found: {id}"),
+        }
+
+        let row = self
+            .enqueue_outbox(OutboxRow {
+                id: short_id("ob"),
+                idempotency_key: format!("reply:{}:{}", ev.id, short_id("k")),
+                connector_id: ev.connector_id.clone(),
+                bot_id: Some(c.id.clone()),
+                binding_id: Some(b.id),
+                action: "reply".into(),
+                target: OutboxTarget {
+                    thread_id: Some(ev.thread.clone()),
+                    channel_id: (!ev.channel_id.is_empty()).then(|| ev.channel_id.clone()),
+                    reply_to_id: Some(ev.event_key.clone()),
+                    external_message_id: None,
+                },
+                payload: OutboxPayload {
+                    text: text.to_string(),
+                    format: format.to_string(),
+                    interaction: None,
+                    attachments: vec![],
+                    meta: json!({}),
+                },
+                ..Default::default()
+            })
+            .await;
+        Ok(json!({ "queued": true, "outboxId": row.id, "state": row.state }))
+    }
+
+    async fn bot_send_message(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let cid = str_arg(a, "connector_id")?;
+        let text = str_arg(a, "text")?;
+        let format = opt_str(a, "format").unwrap_or("plain");
+        let channel_id = opt_str(a, "channel_id").map(str::to_string);
+        let thread_id = opt_str(a, "thread_id").map(str::to_string);
+        let Some(b) = self.store.binding(cid, &c.id)? else {
+            bail!("Connector `{cid}` is not bound to this Bot.");
+        };
+        if !b.enabled || !b.scopes.iter().any(|s| s == "outbox:write") {
+            bail!("Binding for `{cid}` does not grant `outbox:write` scope.");
+        }
+
+        if c.dry_run && self.engine_turn(&c.id) {
+            return Ok(json!({
+                "dryRun": true,
+                "wouldSend": { "connectorId": cid, "channelId": channel_id, "threadId": thread_id, "text": text }
+            }));
+        }
+
+        match self.effective_policy(&c.id, c.policy.send_external, true) {
+            PolicyDecision::Auto => {}
+            PolicyDecision::Deny => bail!("ActionPolicy denies `sendExternal` in external turns."),
+            PolicyDecision::Confirm => {
+                let inter = self
+                    .create_interaction(
+                        c,
+                        InteractionRow {
+                            kind: "send".into(),
+                            title: format!("Send message via {}", self.connector_label(cid)),
+                            summary: truncate(text, 300),
+                            details: Some(text.to_string()),
+                            payload: json!({
+                                "connectorId": cid,
+                                "channelId": channel_id,
+                                "threadId": thread_id,
+                                "text": text,
+                                "format": format,
+                                "policySlot": "sendExternal",
+                            }),
+                            allow_edit: true,
+                            allow_always: true,
+                            ..Default::default()
+                        },
                     )
-                    .param("id", id)
-                    .into());
-                }
-                Ok(serde_json::to_value(e)?)
+                    .await?;
+                return Ok(json!({
+                    "pendingConfirmation": true,
+                    "interactionId": inter.id,
+                    "note": "Message queued for owner confirmation. Do not resend."
+                }));
             }
-            "read_thread" => self.read_thread(&t.bot_id, &s("event_id"), a["cursor"].as_str()).await,
-            "connector_kit" => {
-                let dir = kit_dir(&t.cwd, a["dir"].as_str());
-                let mut written = vec![];
-                for (rel, content) in tools::connector_kit() {
-                    let path = format!("{dir}/{rel}");
-                    if let Some((parent, _)) = path.rsplit_once('/') {
-                        // "already exists" is fine
-                        let _ = self.rpc(&t.host, "fs.mkdir", json!({"path": parent})).await;
-                    }
-                    self.rpc(&t.host, "fs.write", json!({"path": path, "content": content})).await?;
-                    written.push(rel);
-                }
-                Ok(json!(format!(
-                    "Wrote {dir}: {}. Read GUIDE.md first. Add the connector as a new workspace member next to example/, build it with \
-                     `cargo build --release --target wasm32-wasip2 -p <crate>` (check `cargo --version` and `rustup target list \
-                     --installed` first; if Rust or the wasm32-wasip2 target is missing, report blocked with the install commands \
-                     and install them only after the person's yes), copy target/wasm32-wasip2/release/<crate_name>.wasm into a \
-                     folder with its connector.json (named as `main`) and prompt.md, then report ready with that folder's path \
-                     relative to your directory: the Bot checks it and submits it to the owner. Do not install it yourself.",
-                    written.join(", ")
-                )))
-            }
-            "sop_get" => {
-                let bound_id = t.spec["sop"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|v| !v.is_empty())
-                    .ok_or_else(|| anyhow!("This task is not bound to any SOP."))?;
-                let bot = self.store.bot(&t.bot_id)?;
-                let bound_sop = bot
-                    .config
-                    .sop_by_id(bound_id)
-                    .filter(|s| s.enabled)
-                    .ok_or_else(|| anyhow!("Bound SOP `{bound_id}` is disabled or no longer configured."))?;
-                if let Some(req_id) = a["id"].as_str().map(str::trim).filter(|v| !v.is_empty()) {
-                    if req_id != bound_sop.id && !bound_sop.name.eq_ignore_ascii_case(req_id) {
-                        bail!("Task may only read its bound SOP (`{bound_id}`).");
-                    }
-                }
-                let ref_arg = a["reference"].as_str().map(str::trim).filter(|v| !v.is_empty());
-                let res = crate::guides::render_sop_get(std::slice::from_ref(bound_sop), Some(bound_id), ref_arg)?;
-                if ref_arg.is_none() {
-                    if let (Some(fetched), Some(ver)) = (res["id"].as_str(), res["version"].as_u64()) {
-                        if fetched == bound_id {
-                            let expected_sid = t.session_id.clone();
-                            let _ = self.store.update_task(task_id, |fresh| {
-                                if fresh.session_id != expected_sid || fresh.spec["sop"].as_str() != Some(bound_id) {
-                                    return Ok(None);
-                                }
-                                let seen = fresh.spec["sopVersion"].as_u64().unwrap_or(0).max(ver);
-                                let notified = fresh.spec["sopNotifiedVersion"].as_u64().unwrap_or(0).max(ver);
-                                fresh.spec["sopVersion"] = json!(seen);
-                                fresh.spec["sopNotifiedVersion"] = json!(notified);
-                                Ok(Some(()))
-                            });
+        }
+
+        let row = self
+            .enqueue_outbox(OutboxRow {
+                id: short_id("ob"),
+                idempotency_key: format!("send:{cid}:{}", short_id("k")),
+                connector_id: cid.into(),
+                bot_id: Some(c.id.clone()),
+                binding_id: Some(b.id),
+                action: "send".into(),
+                target: OutboxTarget {
+                    thread_id,
+                    channel_id,
+                    reply_to_id: None,
+                    external_message_id: None,
+                },
+                payload: OutboxPayload {
+                    text: text.to_string(),
+                    format: format.to_string(),
+                    interaction: None,
+                    attachments: vec![],
+                    meta: json!({}),
+                },
+                ..Default::default()
+            })
+            .await;
+        Ok(json!({ "queued": true, "outboxId": row.id, "state": row.state }))
+    }
+
+    async fn bot_ask_confirm(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let title = truncate(str_arg(a, "title")?, 120);
+        let summary = truncate(str_arg(a, "summary")?, 600);
+        if self.engine_turn(&c.id) && c.dry_run {
+            return Ok(json!({
+                "dryRun": true,
+                "wouldAskConfirm": { "title": title, "summary": summary },
+                "note": "Bot is in dryRun mode; recorded intent without sending confirmation card."
+            }));
+        }
+        let details = opt_str(a, "details").map(|s| truncate(s, 2000));
+        let event_id = opt_str(a, "event_id").map(str::to_string);
+        let task_id = opt_str(a, "task_id").map(str::to_string);
+        let options: Vec<InteractionOption> = a["options"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|o| {
+                        let id = o["id"].as_str()?.trim();
+                        let label = o["label"].as_str()?.trim();
+                        if id.is_empty() || label.is_empty() {
+                            return None;
                         }
+                        let style = o["style"].as_str().unwrap_or("default").to_string();
+                        Some(InteractionOption {
+                            id: id.into(),
+                            label: label.into(),
+                            style,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let inter = self
+            .create_interaction(
+                c,
+                InteractionRow {
+                    kind: "confirm".into(),
+                    event_id,
+                    task_id,
+                    title,
+                    summary,
+                    details,
+                    options,
+                    allow_edit: false,
+                    allow_always: false,
+                    payload: json!({}),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(json!({
+            "interactionId": inter.id,
+            "state": inter.state,
+            "note": "Confirmation sent to the owner (App and external notify channels). Wait for the resolved <interaction> message."
+        }))
+    }
+
+    fn bot_routine_done(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let rid = str_arg(a, "run_id")?;
+        let result = str_arg(a, "result")?;
+        if !matches!(result, "done" | "nothing" | "failed") {
+            bail!("Invalid routine result `{result}`; expected done, nothing, or failed.");
+        }
+        if self.engine_turn(&c.id) {
+            if c.dry_run {
+                return Ok(json!({
+                    "dryRun": true,
+                    "ok": false,
+                    "runId": rid,
+                    "note": "Bot is in dryRun mode; recorded intent without updating routine run."
+                }));
+            }
+            let in_turn = self
+                .bots
+                .lock()
+                .unwrap()
+                .get(&c.id)
+                .is_some_and(|rt| rt.turn_runs.iter().any(|r| r == rid));
+            if !in_turn {
+                bail!("Routine run `{rid}` does not belong to the current turn.");
+            }
+        }
+        let mut run = self.store.run(rid)?;
+        if run.bot_id != c.id {
+            bail!("Routine run not found: {rid}");
+        }
+        run.state = result.into();
+        run.summary = opt_str(a, "summary").map(|s| truncate(s, 500)).unwrap_or_default();
+        run.ended_at = Some(now_ms());
+        self.store.save_run(&run)?;
+        self.changed();
+        Ok(json!({ "ok": true, "runId": rid, "state": result }))
+    }
+
+    fn resolve_mcp_caller(&self, session_id: &str) -> Result<(BotConfig, bool, Option<String>)> {
+        if let Some(bot) = self
+            .store
+            .bots()?
+            .into_iter()
+            .find(|b| b.session.as_ref().is_some_and(|s| s.session_id == session_id))
+        {
+            return Ok((bot.config, false, None));
+        }
+        if let Some(task) = self.store.task_by_session(session_id)? {
+            let bot = self.store.bot(&task.bot_id)?;
+            return Ok((bot.config, true, Some(task.id)));
+        }
+        bail!("No Bot or Task session is associated with {session_id}");
+    }
+
+    pub(super) fn connector_allow_stdio_mcp(&self, connector_id: &str) -> bool {
+        self.store
+            .external_connector(connector_id)
+            .map(|r| r.mode == "managed" || r.config.get("allowStdioMcp").and_then(Value::as_bool) == Some(true))
+            .unwrap_or(false)
+    }
+
+    pub(super) fn exposed_mcp_servers(&self, bot_id: &str, is_task: bool) -> Result<Vec<(String, String, bool, McpServerRef)>> {
+        let mut out = vec![];
+        for b in self.store.bindings_for_bot(bot_id)? {
+            if !b.enabled || !b.scopes.iter().any(|s| s == "mcp:expose") {
+                continue;
+            }
+            let Some(live) = self.ycp.live_of(&b.connector_id) else {
+                continue;
+            };
+            let ext_row = self.store.external_connector(&b.connector_id).ok();
+            let cname = ext_row
+                .as_ref()
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| b.connector_id.clone());
+            let allow_stdio = ext_row
+                .as_ref()
+                .map(|r| r.mode == "managed" || r.config.get("allowStdioMcp").and_then(Value::as_bool) == Some(true))
+                .unwrap_or(false);
+            for srv in live.mcp_servers_snapshot() {
+                if srv.allows_role(is_task) {
+                    out.push((b.connector_id.clone(), cname.clone(), allow_stdio, srv));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn resolve_exposed_mcp_server(
+        &self,
+        bot_id: &str,
+        is_task: bool,
+        query: &str,
+    ) -> Result<(String, bool, McpServerRef)> {
+        let servers = self.exposed_mcp_servers(bot_id, is_task)?;
+        let matches: Vec<_> = servers
+            .into_iter()
+            .filter(|(cid, _, _, s)| s.name == query || format!("{cid}:{}", s.name) == query)
+            .collect();
+        match matches.len() {
+            0 => bail!("MCP server `{query}` is not exposed by any online bound connector (call `mcp_guide()` to list available servers)."),
+            1 => {
+                let (cid, _, allow_stdio, srv) = matches.into_iter().next().unwrap();
+                Ok((cid, allow_stdio, srv))
+            }
+            _ => {
+                let names: Vec<String> = matches.iter().map(|(cid, _, _, s)| format!("{cid}:{}", s.name)).collect();
+                bail!("Ambiguous MCP server `{query}`; specify one of: {}", names.join(", "));
+            }
+        }
+    }
+
+    async fn ext_mcp_tool(
+        &self,
+        c: &BotConfig,
+        is_task: bool,
+        task_id: Option<&str>,
+        tool: &str,
+        args: Value,
+    ) -> Result<Value> {
+        match tool {
+            "mcp_guide" => {
+                let server_q = opt_str(&args, "server");
+                let tool_q = opt_str(&args, "tool");
+                let Some(sq) = server_q else {
+                    let servers: Vec<Value> = self
+                        .exposed_mcp_servers(&c.id, is_task)?
+                        .into_iter()
+                        .map(|(cid, cname, _, s)| {
+                            json!({
+                                "server": s.name,
+                                "qualifiedName": format!("{cid}:{}", s.name),
+                                "connectorId": cid,
+                                "connectorName": cname,
+                                "description": s.description,
+                                "transport": s.transport,
+                                "mount": s.mount,
+                            })
+                        })
+                        .collect();
+                    return Ok(json!({
+                        "servers": servers,
+                        "usage": "Progressive disclosure: call mcp_guide(server) for a compact tool directory, mcp_guide(server, tool) for full inputSchema, and mcp_call(server, tool, arguments) to invoke.",
+                    }));
+                };
+
+                let (cid, allow_stdio, srv) = self.resolve_exposed_mcp_server(&c.id, is_task, sq)?;
+                let tools_list = mcp_client::list_tools(&srv, allow_stdio).await?;
+
+                if let Some(tq) = tool_q {
+                    let selected: Vec<Value> = tools_list
+                        .into_iter()
+                        .filter(|t| tq == "all" || t.name == tq)
+                        .map(|t| {
+                            let (slot, base, allow_override) = c.policy.resolve_tool(&srv.name, &t.name, &t.risk);
+                            let eff = if is_task {
+                                base
+                            } else {
+                                self.effective_policy(&c.id, base, allow_override)
+                            };
+                            json!({
+                                "name": t.name,
+                                "description": t.description,
+                                "risk": t.risk,
+                                "policySlot": slot,
+                                "effectivePolicy": eff,
+                                "annotations": t.annotations,
+                                "inputSchema": t.input_schema,
+                            })
+                        })
+                        .collect();
+                    if selected.is_empty() {
+                        bail!("Tool `{tq}` not found on MCP server `{}`.", srv.name);
+                    }
+                    return Ok(json!({
+                        "server": srv.name,
+                        "connectorId": cid,
+                        "tools": selected,
+                    }));
+                }
+
+                // Compact directory (names + 1-line descriptions + risk, omitting bulky inputSchemas)
+                let compact: Vec<Value> = tools_list
+                    .into_iter()
+                    .map(|t| {
+                        json!({
+                            "name": t.name,
+                            "description": truncate(&t.description, 160),
+                            "risk": t.risk,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "server": srv.name,
+                    "connectorId": cid,
+                    "description": srv.description,
+                    "tools": compact,
+                    "note": "Call mcp_guide(server, tool) to inspect a tool's full inputSchema before calling mcp_call.",
+                }))
+            }
+            "mcp_call" => {
+                let sq = str_arg(&args, "server")?;
+                let tool_name = str_arg(&args, "tool")?;
+                let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                let (cid, allow_stdio, srv) = self.resolve_exposed_mcp_server(&c.id, is_task, sq)?;
+
+                let tools_list = mcp_client::list_tools(&srv, allow_stdio).await?;
+                let tool_info = tools_list
+                    .into_iter()
+                    .find(|t| t.name == tool_name)
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "Tool `{tool_name}` is not exported by MCP server `{}` (call `mcp_guide(server)` to inspect).",
+                            srv.name
+                        )
+                    })?;
+                let risk = tool_info.risk.as_str();
+
+                if !is_task && self.is_look_around_turn(&c.id) && risk != "read" {
+                    bail!(
+                        "Look Around runs in hard read-only mode; mutating MCP tool `{tool_name}` (risk={risk}) is forbidden."
+                    );
+                }
+
+                if c.dry_run && (is_task || self.engine_turn(&c.id)) && risk != "read" {
+                    return Ok(json!({
+                        "dryRun": true,
+                        "wouldCall": {
+                            "connectorId": cid,
+                            "server": srv.name,
+                            "tool": tool_name,
+                            "risk": risk,
+                            "arguments": arguments,
+                        }
+                    }));
+                }
+
+                let (slot, base, allow_rule_override) = c.policy.resolve_tool(&srv.name, tool_name, risk);
+                let tool_override_slot = format!("tool:{}:{tool_name}", srv.name);
+                let eff = if is_task {
+                    base
+                } else {
+                    self.effective_policy(&c.id, base, allow_rule_override)
+                };
+                match eff {
+                    PolicyDecision::Auto => {}
+                    PolicyDecision::Deny => {
+                        bail!("ActionPolicy denies `{slot}` (risk={risk}) for MCP tool `{}.{tool_name}`.", srv.name);
+                    }
+                    PolicyDecision::Confirm => {
+                        let summary = opt_str(&args, "summary")
+                            .map(|s| truncate(s, 300))
+                            .unwrap_or_else(|| format!("Call MCP tool `{}.{tool_name}` on {}", srv.name, self.connector_label(&cid)));
+                        let inter = self
+                            .create_interaction(
+                                c,
+                                InteractionRow {
+                                    kind: "tool".into(),
+                                    task_id: task_id.map(str::to_string),
+                                    title: format!("Run MCP tool: {}.{} ({risk})", srv.name, tool_name),
+                                    summary,
+                                    details: Some(truncate(
+                                        &serde_json::to_string_pretty(&arguments).unwrap_or_default(),
+                                        1500,
+                                    )),
+                                    payload: json!({
+                                        "connectorId": cid,
+                                        "server": srv.name,
+                                        "tool": tool_name,
+                                        "risk": risk,
+                                        "arguments": arguments,
+                                        "policySlot": tool_override_slot,
+                                        "taskId": task_id,
+                                    }),
+                                    allow_always: risk != "destructive",
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                        return Ok(json!({
+                            "pendingConfirmation": true,
+                            "interactionId": inter.id,
+                            "note": "Waiting for owner confirmation to invoke this MCP tool. Do not retry."
+                        }));
                     }
                 }
+
+                let res = mcp_client::call_tool(&srv, allow_stdio, tool_name, arguments).await?;
                 Ok(res)
             }
-            "task_guide" => {
-                let topic = s("topic");
-                if !topic.trim().is_empty() {
-                    crate::guides::render_task_guide(&topic)
-                } else {
-                    crate::tools::render_task_action_guide(a["action"].as_str())
+            other => bail!("Unknown yi_mcp tool: {other}"),
+        }
+    }
+
+    async fn bot_fetch_media(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let cid = str_arg(a, "connector_id")?;
+        let fetch_ref = str_arg(a, "fetch_ref")?;
+        let Some(b) = self.store.binding(cid, &c.id)? else {
+            bail!("Connector `{cid}` is not bound to this Bot.");
+        };
+        if !b.enabled || !b.scopes.iter().any(|s| s == "resources:read") {
+            bail!("Binding for `{cid}` does not grant `resources:read` scope.");
+        }
+        let live = self
+            .ycp
+            .live_of(cid)
+            .ok_or_else(|| anyhow!("Connector `{cid}` is offline."))?;
+        if !live.has_capability("resources.media") && !live.has_capability("media.fetch") {
+            bail!("Connector `{cid}` does not support `resources.media`.");
+        }
+        let max_bytes = a["max_bytes"]
+            .as_u64()
+            .or_else(|| a["maxBytes"].as_u64())
+            .unwrap_or(5 * 1024 * 1024)
+            .clamp(1024, 20 * 1024 * 1024);
+        live.request(
+            "media/fetch",
+            json!({
+                "botId": c.id,
+                "bindingMeta": b.meta,
+                "fetchRef": fetch_ref,
+                "maxBytes": max_bytes,
+            }),
+            Duration::from_secs(60),
+        )
+        .await
+    }
+
+    async fn bot_update_config(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        if self.engine_turn(&c.id) {
+            bail!("`update_config` is only available when talking directly with the owner.");
+        }
+        let reason = str_arg(a, "reason")?;
+        let changes = a
+            .get("changes")
+            .filter(|v| v.is_object())
+            .ok_or_else(|| anyhow!("`changes` must be a JSON object"))?;
+        let mut bad = vec![];
+        tools::unknown_keys(&tools::draft_schema(), changes, "", &mut bad);
+        if !bad.is_empty() {
+            bail!("Unknown config keys in `changes`: {}", bad.join(", "));
+        }
+
+        // Hold `save_lock` while reloading the latest config, validating, checking sensitive
+        // expansions, and saving so concurrent owner tightenings are never clobbered.
+        let pending_confirm = {
+            let _guard = self.save_lock.lock().await;
+            let latest = self.store.bot(&c.id)?.config;
+            let mut merged = serde_json::to_value(&latest)?;
+            merge_patch(&mut merged, changes);
+            let mut next_raw: BotConfig = serde_json::from_value(merged)
+                .map_err(|e| anyhow!("Merged configuration is invalid: {e}"))?;
+            next_raw.id = latest.id.clone();
+
+            let mut history: crate::config::SopHistory = self
+                .store
+                .kv_get(&format!("bot:{}", latest.id), "sop_history")
+                .ok()
+                .flatten()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            for s in &latest.sops {
+                history.record_sop_id(&s.id, s.version);
+            }
+            let mut next_preview = next_raw.clone();
+            next_preview.normalize_with_sop_history(&mut history);
+            next_preview.validate()?;
+
+            let sensitive = sensitive_changes(&latest, &next_preview);
+            if sensitive.is_empty() {
+                let saved = self.save_locked(next_raw, "bot", true).await?;
+                return Ok(json!({ "saved": true, "config": saved }));
+            }
+            (latest, next_preview, sensitive)
+        };
+
+        let (latest, next_preview, sensitive) = pending_confirm;
+        let inter = self
+            .create_interaction(
+                &latest,
+                InteractionRow {
+                    kind: "config_change".into(),
+                    title: format!("Confirm config update: {}", truncate(reason, 80)),
+                    summary: format!("Sensitive changes: {}", sensitive.join(", ")),
+                    details: Some(truncate(&serde_json::to_string_pretty(changes).unwrap_or_default(), 1500)),
+                    payload: json!({
+                        "config": next_preview,
+                        "changes": changes,
+                        "sensitive": sensitive,
+                        "reason": reason,
+                    }),
+                    allow_always: false,
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(json!({
+            "pendingConfirmation": true,
+            "interactionId": inter.id,
+            "sensitive": sensitive,
+            "note": "This configuration expands autonomy or permissions and requires owner confirmation."
+        }))
+    }
+
+    pub(super) fn run_test_rules(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        let rules: Vec<IngressRule> = if let Some(arr) = a.get("rules").filter(|v| !v.is_null()) {
+            let parsed: Vec<IngressRule> = serde_json::from_value(arr.clone())
+                .map_err(|e| anyhow!("Invalid candidate rules: {e}"))?;
+            for r in &parsed {
+                r.validate()?;
+            }
+            parsed
+        } else {
+            c.rules.clone()
+        };
+        let limit = a["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+        let events = self.store.events(&c.id, None, limit, None)?;
+        let mut counts = json!({ "route": 0, "record": 0, "drop": 0 });
+        let mut results = vec![];
+        for ev in &events {
+            let input = RuleInput {
+                connector_id: &ev.connector_id,
+                event_type: &ev.event_type,
+                thread_id: &ev.thread,
+                channel_id: &ev.channel_id,
+                channel_type: &ev.channel_type,
+                channel_name: &ev.channel_name,
+                sender_id: &ev.sender,
+                sender_name: &ev.sender_name,
+                sender_role: &ev.sender_role,
+                addressed: ev.addressed,
+                text: &ev.text,
+                meta: &ev.meta,
+            };
+            let eval = evaluate_rules(&rules, &input, false);
+            let action_str = match eval.action {
+                crate::rules::RuleAction::Route => "route",
+                crate::rules::RuleAction::Record => "record",
+                crate::rules::RuleAction::Drop => "drop",
+            };
+            counts[action_str] = json!(counts[action_str].as_u64().unwrap_or(0) + 1);
+            results.push(json!({
+                "eventId": ev.id,
+                "connectorId": ev.connector_id,
+                "channel": if ev.channel_name.is_empty() { &ev.channel_type } else { &ev.channel_name },
+                "sender": if ev.sender_name.is_empty() { &ev.sender } else { &ev.sender_name },
+                "senderRole": ev.sender_role,
+                "text": truncate(&ev.text, 140),
+                "action": action_str,
+                "matchedRuleId": eval.matched_rule_id,
+                "reason": eval.reason,
+                "policy": eval.route.policy,
+                "hintSop": eval.route.hint_sop,
+            }));
+        }
+        Ok(json!({
+            "tested": events.len(),
+            "counts": counts,
+            "results": results,
+        }))
+    }
+
+    /// Control-plane connectors overview with all `x-secret` / sensitive config values redacted.
+    pub(super) fn connectors_overview_json(&self) -> Value {
+        let gw = self.ycp.status();
+        let live_map = self.ycp.live_snapshot();
+        let last_events = self.store.last_event_at_by_connector().unwrap_or_default();
+        let manifests = crate::ycp::discover_local_manifests(&self.backend.data_dir(), None);
+        let externals: Vec<Value> = self
+            .store
+            .external_connectors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| {
+                let bindings = self.store.bindings_for_connector(&e.id).unwrap_or_default();
+                let live = live_map.get(&e.id).cloned();
+                let pending_outbox = self.store.outbox_pending_count(&e.id).unwrap_or(0);
+                let last_event_at = last_events.get(&e.id).copied();
+                let redacted = self.redacted_connector(&e, &manifests);
+                json!({
+                    "connector": redacted,
+                    "bindings": bindings,
+                    "live": live,
+                    "managedRunning": self.ycp.is_managed_running(&e.id),
+                    "pendingOutbox": pending_outbox,
+                    "lastEventAt": last_event_at,
+                })
+            })
+            .collect();
+        let builtins = builtin::specs();
+        let instances = self.store.builtin_instances().unwrap_or_default();
+        json!({
+            "gateway": gw,
+            "external": externals,
+            "builtins": builtins,
+            "instances": instances,
+            "manifests": manifests,
+        })
+    }
+
+    /// Minimal, Bot-scoped connector view exposed to `yi_bot`'s `list_connectors` tool.
+    /// Completely strips `config`, `command`, `cwd`, `tokenPrefix`, and other Bots' bindings.
+    /// Emit an inline one-click Connect card on the Bot's session timeline (`EventBody::ConnectorOffer`).
+    /// Strictly restricted to Owner turns (never external prompt-injection turns) and rate-limited per turn.
+    fn bot_offer_connector(&self, c: &BotConfig, a: &Value) -> Result<Value> {
+        if self.turn_trust(&c.id) != TurnTrust::Owner {
+            bail!("offer_connector is only allowed in direct owner turns");
+        }
+        let raw_app = str_arg(a, "app")?.trim().to_string();
+        if raw_app.is_empty() || raw_app.len() > 80 {
+            bail!("Invalid `app` value");
+        }
+        let app_lc = raw_app.to_ascii_lowercase();
+        let manifests = crate::ycp::discover_local_manifests(&self.backend.data_dir(), None);
+
+        // Check if an enabled external connector matching this app/group/id is already bound to this Bot.
+        let externals = self.store.external_connectors().unwrap_or_default();
+        for ext in &externals {
+            if !ext.enabled {
+                continue;
+            }
+            let bound = self
+                .store
+                .binding(&ext.id, &c.id)
+                .ok()
+                .flatten()
+                .is_some_and(|b| b.enabled);
+            if !bound {
+                continue;
+            }
+            let manifest = manifests.iter().find(|m| {
+                (!ext.manifest_dir.is_empty() && m.dir == ext.manifest_dir) || m.id == ext.id
+            });
+            let matches_ext = ext.id.eq_ignore_ascii_case(&app_lc)
+                || ext.name.to_ascii_lowercase().contains(&app_lc)
+                || manifest.is_some_and(|m| {
+                    m.id.eq_ignore_ascii_case(&app_lc)
+                        || (!m.group.is_empty() && m.group.eq_ignore_ascii_case(&app_lc))
+                        || m.name.to_ascii_lowercase().contains(&app_lc)
+                });
+            if matches_ext {
+                return Ok(json!({
+                    "offered": false,
+                    "alreadyConnected": true,
+                    "connectorId": ext.id,
+                    "name": ext.name,
+                    "online": self.ycp.live_of(&ext.id).is_some(),
+                }));
+            }
+        }
+
+        // Enforce max 2 connector offer cards per turn to keep chat focused.
+        {
+            let mut bots = self.bots.lock().unwrap();
+            let rt = bots.entry(c.id.clone()).or_default();
+            if rt.turn_connector_offers >= 2 {
+                return Ok(json!({
+                    "offered": false,
+                    "reason": "Offer at most two connectors in one turn; wait for the owner to connect one first."
+                }));
+            }
+            rt.turn_connector_offers += 1;
+            if !rt.offered_connectors.iter().any(|x| x.eq_ignore_ascii_case(&app_lc)) {
+                rt.offered_connectors.push(app_lc.clone());
+            }
+        }
+
+        let matched_manifest = manifests.iter().find(|m| {
+            m.id.eq_ignore_ascii_case(&app_lc)
+                || (!m.group.is_empty() && m.group.eq_ignore_ascii_case(&app_lc))
+        });
+        let manifest_id = opt_str(a, "manifest_id")
+            .map(str::to_string)
+            .or_else(|| matched_manifest.map(|m| m.id.clone()));
+        let title = opt_str(a, "title")
+            .map(|s| truncate(s, 80))
+            .or_else(|| {
+                matched_manifest.map(|m| {
+                    if !m.group_name.is_empty() {
+                        m.group_name.clone()
+                    } else {
+                        m.name.clone()
+                    }
+                })
+            });
+        let reason = opt_str(a, "reason").map(|s| truncate(s, 240));
+        let offer_id = short_id("offer");
+
+        let sid = self
+            .store
+            .bot(&c.id)?
+            .session
+            .map(|s| s.session_id)
+            .ok_or_else(|| anyhow!("Bot session is not active"))?;
+        self.backend.emit_session_event(
+            &sid,
+            yi_proto::EventBody::ConnectorOffer {
+                offer_id: offer_id.clone(),
+                bot_id: c.id.clone(),
+                app: raw_app.clone(),
+                manifest_id: manifest_id.clone(),
+                title: title.clone(),
+                reason: reason.clone(),
+            },
+        )?;
+
+        Ok(json!({
+            "offered": true,
+            "offerId": offer_id,
+            "app": raw_app,
+            "manifestId": manifest_id,
+            "note": "An inline Connect card is now shown to the owner in chat. Do not repeat manual setup menu directions; end your turn briefly and wait for them to click Connect."
+        }))
+    }
+
+    fn bot_list_connectors_json(&self, bot_id: &str) -> Value {
+        let externals: Vec<Value> = self
+            .store
+            .external_connectors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|e| {
+                let my_binding = self
+                    .store
+                    .binding(&e.id, bot_id)
+                    .ok()
+                    .flatten()
+                    .map(|b| {
+                        json!({
+                            "id": b.id,
+                            "enabled": b.enabled,
+                            "scopes": b.scopes,
+                        })
+                    });
+                let live = self.ycp.live_of(&e.id);
+                let capabilities = live
+                    .as_ref()
+                    .map(|l| l.capabilities.clone())
+                    .unwrap_or_default();
+                let mcp_servers: Vec<String> = live
+                    .as_ref()
+                    .map(|l| l.mcp_servers_snapshot().into_iter().map(|s| s.name).collect())
+                    .unwrap_or_default();
+                json!({
+                    "id": e.id,
+                    "name": e.name,
+                    "mode": e.mode,
+                    "enabled": e.enabled,
+                    "online": live.is_some(),
+                    "capabilities": capabilities,
+                    "mcpServers": mcp_servers,
+                    "binding": my_binding,
+                })
+            })
+            .collect();
+        let instances: Vec<Value> = self
+            .store
+            .builtin_instances()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| {
+                json!({
+                    "id": i.id,
+                    "connectorId": i.connector_id,
+                    "name": i.name,
+                    "enabled": i.enabled,
+                })
+            })
+            .collect();
+        json!({
+            "external": externals,
+            "instances": instances,
+        })
+    }
+
+    async fn read_thread_for_event(&self, bot_id: &str, eid: &str, cursor: Option<&str>) -> Result<Value> {
+        let ev = self.store.event(eid)?;
+        if ev.bot_id != bot_id {
+            bail!("Event not found: {eid}");
+        }
+        if let Some(live) = self.ycp.live_of(&ev.connector_id) {
+            let has_cap = live.has_capability("resources.context") || live.has_capability("context.read");
+            let binding = self.store.binding(&ev.connector_id, bot_id).ok().flatten();
+            let scope_ok = binding
+                .as_ref()
+                .is_some_and(|b| b.enabled && b.scopes.iter().any(|s| s == "resources:read"));
+            if has_cap && scope_ok {
+                let binding_meta = binding.map(|b| b.meta).unwrap_or_else(|| json!({}));
+                if let Ok(res) = live
+                    .request(
+                        "context/read",
+                        json!({
+                            "botId": bot_id,
+                            "bindingMeta": binding_meta,
+                            "threadId": ev.thread,
+                            "channelId": (!ev.channel_id.is_empty()).then_some(&ev.channel_id),
+                            "cursor": cursor,
+                            "limit": 30,
+                        }),
+                        Duration::from_secs(20),
+                    )
+                    .await
+                {
+                    return Ok(res);
                 }
             }
-            _ => bail!("Unknown tool: {tool}"),
+        }
+        let local = self.store.thread_events(bot_id, &ev.thread, 30)?;
+        let messages: Vec<Value> = local
+            .into_iter()
+            .map(|m| {
+                json!({
+                    "id": m.id,
+                    "sender": { "id": m.sender, "name": m.sender_name, "role": m.sender_role },
+                    "text": m.text,
+                    "occurredAt": m.at,
+                })
+            })
+            .collect();
+        Ok(json!({ "source": "local_history", "messages": messages }))
+    }
+
+    // ---------- Task MCP tools (`yi_task`) ----------
+
+    async fn task_tool(&self, mut t: TaskRow, tool: &str, args: Value) -> Result<Value> {
+        if tool == "task_guide" {
+            if let Some(topic) = opt_str(&args, "topic") {
+                return guides::render_task_guide(topic);
+            }
+            return tools::render_task_action_guide(opt_str(&args, "action"));
+        }
+
+        let (action, a) = tools::unwrap_task_call(tool, args)?;
+        match action.as_str() {
+            "ack" => {
+                let text = str_arg(&a, "text")?;
+                let target_eid = opt_str(&a, "event_id")
+                    .map(str::to_string)
+                    .or_else(|| t.event_ids.first().cloned());
+                let Some(eid) = target_eid else {
+                    return Ok(json!({ "sent": false, "reason": "No source event on this task" }));
+                };
+                if !t.event_ids.contains(&eid) {
+                    bail!("Event {eid} is not associated with this task.");
+                }
+                let ev = self.store.event(&eid)?;
+                if ev.bot_id != t.bot_id {
+                    bail!("Event not found: {eid}");
+                }
+                let bot = self.store.bot(&t.bot_id)?;
+                let c = &bot.config;
+                if c.dry_run {
+                    return Ok(json!({
+                        "sent": false,
+                        "dryRun": true,
+                        "wouldAck": { "connectorId": ev.connector_id, "threadId": ev.thread, "text": text }
+                    }));
+                }
+                let is_owner_dm = Self::is_owner_dm(c, &ev);
+                let (slot, decision) = if is_owner_dm {
+                    ("replyOwner", c.policy.reply_owner)
+                } else {
+                    ("replyExternal", c.policy.reply_external)
+                };
+                match decision {
+                    PolicyDecision::Auto => {}
+                    PolicyDecision::Deny => {
+                        bail!("ActionPolicy denies `{slot}` for outbound task ack.");
+                    }
+                    PolicyDecision::Confirm => {
+                        let Some(b) = self.store.binding(&ev.connector_id, &c.id)? else {
+                            return Ok(json!({ "sent": false, "reason": "Source connector is not bound" }));
+                        };
+                        if !b.enabled || !b.scopes.iter().any(|s| s == "outbox:write") {
+                            return Ok(json!({ "sent": false, "reason": "Binding does not grant outbox:write scope" }));
+                        }
+                        let inter = self
+                            .create_interaction(
+                                c,
+                                InteractionRow {
+                                    kind: "reply".into(),
+                                    task_id: Some(t.id.clone()),
+                                    event_id: Some(ev.id.clone()),
+                                    title: format!(
+                                        "Task ack on {} ({})",
+                                        self.connector_label(&ev.connector_id),
+                                        if ev.channel_name.is_empty() { &ev.thread } else { &ev.channel_name }
+                                    ),
+                                    summary: truncate(text, 300),
+                                    details: Some(text.to_string()),
+                                    payload: json!({
+                                        "connectorId": ev.connector_id,
+                                        "threadId": ev.thread,
+                                        "channelId": (!ev.channel_id.is_empty()).then_some(&ev.channel_id),
+                                        "replyToId": ev.event_key,
+                                        "text": text,
+                                        "format": "plain",
+                                        "policySlot": slot,
+                                    }),
+                                    allow_edit: true,
+                                    allow_always: true,
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                        return Ok(json!({
+                            "sent": false,
+                            "pendingConfirmation": true,
+                            "interactionId": inter.id,
+                            "note": "Ack queued for owner confirmation. Continue working without retrying ack."
+                        }));
+                    }
+                }
+                if let Some(row) = self.ack_row(&t, &ev, text) {
+                    let queued = self.enqueue_outbox(row).await;
+                    return Ok(json!({ "sent": true, "outboxId": queued.id, "state": queued.state }));
+                }
+                Ok(json!({ "sent": false, "reason": "Source connector does not support outbound replies or lacks outbox:write scope" }))
+            }
+            "report" => self.task_report(&mut t, &a).await,
+            "handback" => {
+                let reason = str_arg(&a, "reason")?;
+                let eid = opt_str(&a, "event_id");
+                let ev_text = match eid {
+                    Some(id) => {
+                        let ev = self.store.event(id)?;
+                        if ev.bot_id != t.bot_id {
+                            bail!("Event not found: {id}");
+                        }
+                        format!("Event `{}`: {}", ev.id, truncate(&ev.text, 400))
+                    }
+                    None => String::new(),
+                };
+                self.push_trusted(
+                    &t.bot_id,
+                    format!(
+                        "<handback task=\"{}\" title=\"{}\">\nReason: {reason}\n{ev_text}\n</handback>",
+                        t.id,
+                        attr(&t.title),
+                    ),
+                    true,
+                    TurnTrust::TaskReport,
+                );
+                Ok(json!({ "handedBack": true }))
+            }
+            "read_event" => {
+                let eid = str_arg(&a, "event_id")?;
+                let ev = self.store.event(eid)?;
+                if ev.bot_id != t.bot_id {
+                    bail!("Event not found: {eid}");
+                }
+                Ok(serde_json::to_value(ev)?)
+            }
+            "read_thread" => {
+                let eid = str_arg(&a, "event_id")?;
+                self.read_thread_for_event(&t.bot_id, eid, opt_str(&a, "cursor")).await
+            }
+            "sop_get" => {
+                let bot = self.store.bot(&t.bot_id)?;
+                let default_id = t.spec["sop"].as_str();
+                guides::render_sop_get(
+                    &bot.config.sops,
+                    opt_str(&a, "id").or(default_id),
+                    opt_str(&a, "reference"),
+                )
+            }
+            other => bail!("Unknown yi_task action `{other}`. Call task_guide() to inspect available actions."),
+        }
+    }
+
+    async fn task_report(&self, t: &mut TaskRow, a: &Value) -> Result<Value> {
+        let state_str = str_arg(a, "state")?;
+        let summary = str_arg(a, "summary")?;
+        let question = opt_str(a, "question");
+        let details = opt_str(a, "details");
+        let learned = opt_str(a, "learned");
+        let options: Vec<String> = a["options"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let links: Vec<String> = a["links"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let report_json = json!({
+            "state": state_str,
+            "summary": summary,
+            "question": question,
+            "options": options,
+            "details": details,
+            "links": links,
+            "learned": learned,
+            "at": now_ms(),
+        });
+
+        let bot = self.store.bot(&t.bot_id)?;
+        let c = &bot.config;
+
+        match state_str {
+            "progress" => {
+                if self
+                    .store
+                    .update_task(&t.id, |fresh| {
+                        if fresh.state.is_terminal() || fresh.manual {
+                            return Ok(None);
+                        }
+                        fresh.last_report = Some(report_json.clone());
+                        Ok(Some(()))
+                    })?
+                    .is_none()
+                {
+                    bail!("Task {} is already ended or under manual takeover.", t.id);
+                }
+                self.changed();
+                Ok(json!({ "recorded": true, "state": "progress" }))
+            }
+            "ready" => {
+                let has_sop = t.spec["sop"].as_str().is_some_and(|id| c.sop_by_id(id).is_some());
+                let review_count = t.spec["reviewCount"].as_u64().unwrap_or(0) as u32;
+                let need_review = has_sop && review_count < MAX_SOP_REVIEWS;
+                let next_state = if need_review { TaskState::Reviewing } else { TaskState::Ready };
+                if self
+                    .store
+                    .update_task(&t.id, |fresh| {
+                        if fresh.state.is_terminal() || fresh.manual {
+                            return Ok(None);
+                        }
+                        fresh.state = next_state;
+                        fresh.last_report = Some(report_json.clone());
+                        Ok(Some(()))
+                    })?
+                    .is_none()
+                {
+                    bail!("Task {} is already ended or under manual takeover.", t.id);
+                }
+                let mut body = format!("Summary: {}", clip(summary));
+                if let Some(d) = details {
+                    body.push_str(&format!("\nDetails: {}", clip(d)));
+                }
+                if let Some(l) = learned {
+                    body.push_str(&format!("\nLearned: {}", truncate(l, 300)));
+                }
+                if need_review {
+                    self.push_item(
+                        &c.id,
+                        Inbox {
+                            text: format!(
+                                "<report task=\"{}\" title=\"{}\" state=\"reviewing\" sop=\"{}\">\n{body}\nCheck SOP delivery criteria; call `accept_ready` if satisfied or `send_task` with concrete feedback.\n</report>",
+                                t.id,
+                                attr(&t.title),
+                                attr(t.spec["sop"].as_str().unwrap_or("")),
+                            ),
+                            events: vec![],
+                            wake: true,
+                            owner: false,
+                            trust: TurnTrust::TaskReport,
+                            workspaces: (!t.workspace.is_empty()).then(|| vec![t.workspace.clone()]).unwrap_or_default(),
+                            reviewing: vec![t.id.clone()],
+                            run: None,
+                            rule_policy: None,
+                            allowed_task_modes: vec![],
+                            look_around: false,
+                            db_id: None,
+                        },
+                    );
+                } else {
+                    self.attention(
+                        &c.id,
+                        Some(&t.id),
+                        &format!("{} (ready): {}", t.title, truncate(summary, 240)),
+                        "normal",
+                    );
+                    self.push_trusted(
+                        &c.id,
+                        format!("<report task=\"{}\" title=\"{}\" state=\"ready\">\n{body}\n</report>", t.id, attr(&t.title)),
+                        true,
+                        TurnTrust::TaskReport,
+                    );
+                    self.release_task_desktop(t).await;
+                    self.start_queued(&c.id).await;
+                }
+                self.changed();
+                Ok(json!({ "recorded": true, "state": next_state }))
+            }
+            "blocked" => {
+                if self
+                    .store
+                    .update_task(&t.id, |fresh| {
+                        if fresh.state.is_terminal() || fresh.manual {
+                            return Ok(None);
+                        }
+                        fresh.state = TaskState::NeedsYou;
+                        fresh.last_report = Some(report_json.clone());
+                        Ok(Some(()))
+                    })?
+                    .is_none()
+                {
+                    bail!("Task {} is already ended or under manual takeover.", t.id);
+                }
+                let q = question.unwrap_or(summary);
+                let inter_opts: Vec<InteractionOption> = options
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| InteractionOption {
+                        id: format!("opt_{}", i + 1),
+                        label: label.clone(),
+                        style: if i == 0 { "primary".into() } else { "default".into() },
+                    })
+                    .collect();
+                let _ = self
+                    .create_interaction(
+                        c,
+                        InteractionRow {
+                            kind: "task_decision".into(),
+                            task_id: Some(t.id.clone()),
+                            title: format!("Task needs decision: {}", t.title),
+                            summary: truncate(q, 500),
+                            details: details.map(|d| truncate(d, 1500)),
+                            options: inter_opts,
+                            allow_edit: true,
+                            allow_always: false,
+                            payload: json!({ "taskId": t.id, "mode": t.mode() }),
+                            ..Default::default()
+                        },
+                    )
+                    .await;
+                self.attention(&c.id, Some(&t.id), &format!("{} needs decision: {}", t.title, truncate(q, 220)), "high");
+                self.push_trusted(
+                    &c.id,
+                    format!(
+                        "<report task=\"{}\" title=\"{}\" state=\"blocked\">\nSummary: {}\nQuestion: {q}\n</report>",
+                        t.id,
+                        attr(&t.title),
+                        clip(summary),
+                    ),
+                    false,
+                    TurnTrust::TaskReport,
+                );
+                self.changed();
+                Ok(json!({ "recorded": true, "state": "needsYou" }))
+            }
+            "failed" | "dropped" => {
+                let next_state = if state_str == "failed" { TaskState::Failed } else { TaskState::Done };
+                if self
+                    .store
+                    .update_task(&t.id, |fresh| {
+                        if fresh.state.is_terminal() || fresh.manual {
+                            return Ok(None);
+                        }
+                        fresh.state = next_state;
+                        fresh.ended_at = Some(now_ms());
+                        fresh.last_report = Some(report_json.clone());
+                        Ok(Some(()))
+                    })?
+                    .is_none()
+                {
+                    bail!("Task {} is already ended or under manual takeover.", t.id);
+                }
+                if state_str == "failed" {
+                    self.attention(&c.id, Some(&t.id), &format!("{} failed: {}", t.title, truncate(summary, 240)), "high");
+                }
+                self.push_trusted(
+                    &c.id,
+                    format!(
+                        "<report task=\"{}\" title=\"{}\" state=\"{state_str}\">\n{}\n</report>",
+                        t.id,
+                        attr(&t.title),
+                        clip(summary),
+                    ),
+                    true,
+                    TurnTrust::TaskReport,
+                );
+                self.release_task_desktop(t).await;
+                self.start_queued(&c.id).await;
+                self.changed();
+                Ok(json!({ "recorded": true, "state": next_state }))
+            }
+            other => bail!("Invalid report state `{other}`; expected progress, ready, blocked, failed, or dropped"),
         }
     }
 }

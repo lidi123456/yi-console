@@ -1,0 +1,34 @@
+{
+  "id": "feishu-personal",
+  "name": "Feishu Personal Bridge",
+  "version": "1.0.0",
+  "category": "messaging",
+  "icon": "feishu-personal",
+  "group": "feishu",
+  "groupName": "Feishu / Lark",
+  "setup": {
+    "modeLabel": "Personal Bridge",
+    "experimental": true,
+    "authType": "bridge",
+    "summary": "Experimental local loopback bridge for personal Feishu accounts (requires a separate local forwarder).",
+    "steps": [
+      "Pick a local loopback port (default 19820) and bridge secret.",
+      "Configure your local forwarder/hook to POST personal messages to http://127.0.0.1:<port>/ingest."
+    ],
+    "supportsOwnerClaim": true
+  },
+  "description": "Local loopback bridge for connecting a Personal Feishu account (via local desktop/browser hook or forwarder): supports L1 filtering, anti-bleed DM routing, and text-code confirmations (`确认 #int_xxx`).",
+  "language": "python",
+  "capabilities": ["inbox", "outbox", "interactions", "mcp"],
+  "command": ["python3", "main.py"],
+  "configSchema": {
+    "type": "object",
+    "required": ["bridgeSecret"],
+    "properties": {
+      "listenPort": { "type": "integer", "title": "Local HTTP Bridge Port (127.0.0.1)", "default": 19820 },
+      "bridgeSecret": { "type": "string", "title": "Bridge Secret (X-Bridge-Secret header)", "x-secret": true },
+      "ownerId": { "type": "string", "title": "Your Personal Feishu User ID" },
+      "outboundWebhookUrl": { "type": "string", "title": "Optional local webhook URL to dispatch outbound messages" }
+    }
+  }
+}

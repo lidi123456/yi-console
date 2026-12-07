@@ -1,42 +1,45 @@
-// Bot details page (desktop app only, or a remote control of one): four-section overview
-// (Needs You -> SOPs & Prompt -> Memories & Notes -> Connectors, Workspaces, Routines & Outbox/Inbox).
-// Configuration, SOPs and routines are changed by talking to the Bot; memories and scratchpad notes can also be
-// added, edited or deleted directly here.
+// Bot details page: Needs You (Unified Interactions & Tasks) -> L1 Ingress Rules & Dry-Run Tester
+// -> Action Policy & Owners -> SOPs & Prompt -> Memories & Notes -> Connectors, Routines, Stats & Events.
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, navigate, toast } from '../store';
+import { errorToast, navigate, toast, useStore } from '../store';
+import { selectableTools } from '../newSessionTools';
 import { TOOL_LABEL } from '../types';
 import { permLabel } from '../perm';
 import {
+  CONNECTORS_CHANGED_EVENT,
+  normSrc,
+  requestConnectApp,
+  switchBotTool,
   useBotCall,
   useBotList,
   useBotSource,
+  type ActionPolicy,
   type BotConfig,
   type BotEntry,
+  type ConnectorsOverview,
   type EventRow,
+  type IngressRule,
   type MemoryItem,
   type OutboxRow,
-  type ConnectorInstance,
+  type PolicyDecision,
   type RoutineRun,
   type Sop,
   type SopRef,
 } from '../bots';
 import {
-  ApprovalCards,
-  PendingCard,
-  SecretCards,
+  InteractionCards,
   TaskAnsweredBanner,
   TaskQuestionCard,
   answeredWaitingTasks,
   botMenu,
   botStateLabel,
   deleteBotWithConfirm,
-  localHost,
   openOn,
+  pendingInteractions,
   questionTasks,
-  useSourceHosts,
   visibleAttention,
 } from './BotsSection';
 import { EventLine, fmtTime, PromptDiff, StatsCard } from './BotActivity';
@@ -78,6 +81,24 @@ interface PreviewData {
   stats?: { botStubChars: number; onDemandChars: number; savedPercent: number };
 }
 
+interface RuleTestResult {
+  tested: number;
+  counts: { route: number; record: number; drop: number };
+  results: {
+    eventId: string;
+    connectorId: string;
+    channel: string;
+    sender: string;
+    senderRole: string;
+    text: string;
+    action: string;
+    matchedRuleId?: string | null;
+    reason: string;
+    policy?: string | null;
+    hintSop?: string | null;
+  }[];
+}
+
 function originLabel(o: string) {
   return o === 'create' ? t('originCreate') : o === 'ai' || o === 'bot' ? t('originBot') : o === 'restore' ? t('originRestore') : t('originForm');
 }
@@ -99,6 +120,8 @@ function outboxStateLabel(s: string) {
   switch (s) {
     case 'sent':
       return t('outboxSent');
+    case 'leased':
+      return t('outboxLeased');
     case 'gone':
       return t('outboxGone');
     case 'failed':
@@ -108,21 +131,44 @@ function outboxStateLabel(s: string) {
   }
 }
 
+function policyBadge(d?: PolicyDecision) {
+  const val = d ?? 'confirm';
+  const label = val === 'auto' ? t('policyAuto') : val === 'deny' ? t('policyDeny') : t('policyConfirm');
+  const cls = val === 'auto' ? 'bot-sop-on' : val === 'deny' ? 'pill-err' : 'pill-attn';
+  return <span className={`pill ${cls}`}>{label}</span>;
+}
+
 function EventsCard({ botId }: { botId: string }) {
   const botCall = useBotCall();
   const [list, setList] = useState<EventRow[] | null>(null);
   const src = useBotSource();
-  const load = () => botCall<EventRow[]>('bots.events', { id: botId, limit: 20 }).then(setList).catch(errorToast);
+  const reqIdRef = useRef(0);
+  const load = () => {
+    const reqId = ++reqIdRef.current;
+    return botCall<{ events: EventRow[] }>('bots.events', { id: botId, limit: 20 })
+      .then((r) => {
+        if (reqId !== reqIdRef.current) return;
+        setList(r.events ?? []);
+      })
+      .catch((e) => {
+        if (reqId !== reqIdRef.current) return;
+        errorToast(e);
+      });
+  };
   useEffect(() => {
-    load();
+    setList(null);
+    void load();
+    return () => {
+      reqIdRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [botId]);
+  }, [botId, src]);
   return (
     <div className="card">
       <div className="card-title">
         {t('recentEvents')}
         <span className="row">
-          <button className="link-btn small" onClick={() => navigate({ kind: 'botEvents', botId, src: src || undefined })}>
+          <button className="link-btn small" onClick={() => navigate({ kind: 'botEvents', botId, src })}>
             {t('allEvents')}
           </button>
           <button className="icon-btn" title={t('refresh')} onClick={load}>
@@ -145,16 +191,148 @@ function EventsCard({ botId }: { botId: string }) {
   );
 }
 
-/** Outbox rows filtered to this Bot (`connectors.outbox { botId }`), loaded lazily when opened */
-function BotOutboxPanel({ botId, instName }: { botId: string; instName: (id: string) => string }) {
+/** L1 Ingress Rules card with one-click Dry-Run tester over recent stored events */
+function RulesCard({ botId, rules }: { botId: string; rules: IngressRule[] }) {
   const botCall = useBotCall();
+  const src = useBotSource();
+  const [testing, setTesting] = useState(false);
+  const [result, setResult] = useState<RuleTestResult | null>(null);
+  const reqIdRef = useRef(0);
+
+  useEffect(() => {
+    reqIdRef.current += 1;
+    setResult(null);
+    setTesting(false);
+    return () => {
+      reqIdRef.current += 1;
+    };
+  }, [botId, src]);
+
+  const runDryTest = async () => {
+    const reqId = ++reqIdRef.current;
+    setTesting(true);
+    try {
+      const r = await botCall<RuleTestResult>('bots.testRules', { id: botId, limit: 30 });
+      if (reqId !== reqIdRef.current) return;
+      setResult(r);
+    } catch (e) {
+      if (reqId !== reqIdRef.current) return;
+      errorToast(e);
+    } finally {
+      if (reqId === reqIdRef.current) setTesting(false);
+    }
+  };
+
+  const describeMatch = (r: IngressRule) => {
+    const m = r.match;
+    const parts: string[] = [];
+    if (m.connectors?.length) parts.push(`connector=${m.connectors.join('|')}`);
+    if (m.channelTypes?.length) parts.push(`channelType=${m.channelTypes.join('|')}`);
+    if (m.channels?.length) parts.push(`channel=${m.channels.join('|')}`);
+    if (m.senderRoles?.length) parts.push(`role=${m.senderRoles.join('|')}`);
+    if (m.senders?.length) parts.push(`sender=${m.senders.join('|')}`);
+    if (m.addressed === true) parts.push('@addressed');
+    if (m.addressed === false) parts.push('!addressed');
+    if (m.keywords?.length) parts.push(`keywords=[${m.keywords.join(', ')}]`);
+    if (m.excludeKeywords?.length) parts.push(`!keywords=[${m.excludeKeywords.join(', ')}]`);
+    if (m.regex) parts.push(`/${m.regex}/`);
+    return parts.length ? parts.join(' · ') : t('ruleMatchAll');
+  };
+
+  return (
+    <div className="card">
+      <div className="card-title">
+        <span>
+          {t('rulesTitle')} <span className="muted small">({rules.length})</span>
+        </span>
+        <button className="btn small" disabled={testing} onClick={runDryTest}>
+          <Icon name="play" size={12} /> {t('testRulesBtn')}
+        </button>
+      </div>
+      <p className="muted small">{t('rulesHint')}</p>
+      {rules.length === 0 ? (
+        <p className="muted small">{t('rulesEmpty')}</p>
+      ) : (
+        <div className="bot-rules-list">
+          {rules.map((r, i) => (
+            <div key={r.id} className={`bot-rule-row ${r.enabled ? '' : 'off'}`}>
+              <span className="muted small mono">#{i + 1}</span>
+              <span className={`pill ${r.action === 'route' ? 'bot-sop-on' : r.action === 'drop' ? 'pill-err' : ''}`}>
+                {r.action}
+              </span>
+              <strong>{r.name || r.id}</strong>
+              <span className="mono small muted truncate grow">{describeMatch(r)}</span>
+              {r.route?.policy && policyBadge(r.route.policy)}
+              {r.route?.hintSop && <span className="pill mono">{r.route.hintSop}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+      {result && (
+        <div className="bot-rule-test">
+          <div className="row wrap small">
+            <strong>{t('testRulesSummary', { n: result.tested })}</strong>
+            <span className="pill bot-sop-on">{t('ruleCountRoute', { n: result.counts.route })}</span>
+            <span className="pill">{t('ruleCountRecord', { n: result.counts.record })}</span>
+            <span className="pill pill-err">{t('ruleCountDrop', { n: result.counts.drop })}</span>
+            <span className="bot-bar-fill" />
+            <button className="link-btn small" onClick={() => setResult(null)}>
+              {t('close')}
+            </button>
+          </div>
+          {result.results.length === 0 ? (
+            <p className="muted small">{t('noEvents')}</p>
+          ) : (
+            <div className="bot-events">
+              {result.results.map((x) => (
+                <div key={x.eventId} className="bot-event">
+                  <span className={`pill ${x.action === 'route' ? 'bot-sop-on' : x.action === 'drop' ? 'pill-err' : ''}`}>
+                    {x.action}
+                  </span>
+                  <span className="bot-event-text">
+                    <b>{x.sender}</b> {t('ruleTestEventSenderRole', { role: x.senderRole })}
+                    {x.text}
+                  </span>
+                  <span className="muted small">{x.matchedRuleId || x.reason}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Outbox rows filtered to this Bot (`connectors.outbox { botId }`), loaded lazily when opened */
+function BotOutboxPanel({ botId, connName }: { botId: string; connName: (id: string) => string }) {
+  const botCall = useBotCall();
+  const src = useBotSource();
   const [open, setOpen] = useState(false);
   const [rows, setRows] = useState<OutboxRow[] | null>(null);
-  const load = () => botCall<OutboxRow[]>('connectors.outbox', { botId, limit: 30 }).then(setRows).catch(errorToast);
+  const reqIdRef = useRef(0);
+  const load = () => {
+    const reqId = ++reqIdRef.current;
+    return botCall<{ items: OutboxRow[] }>('connectors.outbox', { botId, limit: 30 })
+      .then((r) => {
+        if (reqId !== reqIdRef.current) return;
+        setRows(r.items ?? []);
+      })
+      .catch((e) => {
+        if (reqId !== reqIdRef.current) return;
+        errorToast(e);
+      });
+  };
   useEffect(() => {
-    if (open) load();
+    if (open) {
+      setRows(null);
+      void load();
+    }
+    return () => {
+      reqIdRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, botId]);
+  }, [open, botId, src]);
   return (
     <div className="bot-subpanel">
       <div className="row">
@@ -175,12 +353,12 @@ function BotOutboxPanel({ botId, instName }: { botId: string; instName: (id: str
             <p className="muted small">{t('outboxEmpty')}</p>
           ) : (
             rows.map((o) => (
-              <div key={o.key} className="bot-outbox-row">
+              <div key={o.id} className="bot-outbox-row">
                 <span className="muted small">{fmtTime(o.createdAt)}</span>
-                <span className="pill">{instName(o.instanceId)}</span>
+                <span className="pill">{connName(o.connectorId)}</span>
                 <span className={`pill bot-outbox-${o.state}`}>{outboxStateLabel(o.state)}</span>
-                <span className="bot-outbox-text truncate" title={o.text}>
-                  {o.text}
+                <span className="bot-outbox-text truncate" title={o.payload?.text ?? ''}>
+                  {o.payload?.text || o.action}
                 </span>
                 {o.attempts > 1 && <span className="muted small">{t('outboxRetry', { n: o.attempts })}</span>}
                 {o.error && (
@@ -214,23 +392,40 @@ export function runStateLabel(s: string) {
   }
 }
 
-/** Routines: schedule, linked SOP, last run, run now and run history. Changing them is done by talking to the Bot */
 function RoutinesCard({ entry }: { entry: BotEntry }) {
   const botCall = useBotCall();
+  const src = useBotSource();
   const [open, setOpen] = useState<string | null>(null);
   const [runs, setRuns] = useState<RoutineRun[]>([]);
+  const reqIdRef = useRef(0);
   const routines = entry.config.routines ?? [];
   const sops = entry.config.sops ?? [];
   const botId = entry.config.id;
   const last = entry.lastRuns ?? {};
   const stamp = JSON.stringify(last);
   useEffect(() => {
-    if (open) botCall<RoutineRun[]>('bots.routineRuns', { botId, routineId: open, limit: 20 }).then(setRuns).catch(errorToast);
+    const reqId = ++reqIdRef.current;
+    if (open) {
+      botCall<{ runs: RoutineRun[] }>('bots.routineRuns', { id: botId, routineId: open, limit: 20 })
+        .then((r) => {
+          if (reqId !== reqIdRef.current) return;
+          setRuns(r.runs ?? []);
+        })
+        .catch((e) => {
+          if (reqId !== reqIdRef.current) return;
+          errorToast(e);
+        });
+    } else {
+      setRuns([]);
+    }
+    return () => {
+      reqIdRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, botId, stamp]);
+  }, [open, botId, src, stamp]);
   const runNow = async (id: string, name: string) => {
     try {
-      await botCall('bots.runRoutine', { botId, routineId: id });
+      await botCall('bots.runRoutine', { id: botId, routineId: id });
       toast(t('runStarted', { name }), 'info');
     } catch (e) {
       errorToast(e);
@@ -294,13 +489,11 @@ function RoutinesCard({ entry }: { entry: BotEntry }) {
   );
 }
 
-/** Section 3: Durable tiered memories (global + per-workspace) and editable scratchpad notes */
 function MemoriesCard({
   botId,
   config,
   memories,
   notes,
-  hostName,
   onMemoriesChange,
   onNotesSaved,
 }: {
@@ -308,7 +501,6 @@ function MemoriesCard({
   config: BotConfig;
   memories: MemoryItem[];
   notes: string;
-  hostName: (id: string) => string;
   onMemoriesChange: () => void;
   onNotesSaved: (next: string) => void;
 }) {
@@ -319,8 +511,8 @@ function MemoriesCard({
   const [savingNotes, setSavingNotes] = useState(false);
 
   const wsOptions = config.workspaces.map((w) => ({
-    key: `${w.host}:${w.cwd}`,
-    label: w.name ? `${w.name} (${hostName(w.host)}: ${w.cwd})` : `${hostName(w.host)}: ${w.cwd}`,
+    key: `${w.host || 'local'}:${w.cwd}`,
+    label: w.name ? `${w.name} (${w.cwd})` : w.cwd,
   }));
   const scopeLabel = (scope: string) => wsOptions.find((x) => x.key === scope)?.label ?? scope;
 
@@ -338,8 +530,8 @@ function MemoriesCard({
     setSavingMem(true);
     try {
       await botCall('bots.saveMemory', {
-        botId,
-        id: editingMem.id ?? null,
+        id: botId,
+        memoryId: editingMem.id ?? undefined,
         scope: editingMem.scope,
         content: editingMem.content.trim(),
       });
@@ -355,7 +547,7 @@ function MemoriesCard({
 
   const deleteMemory = async (m: MemoryItem) => {
     try {
-      await botCall('bots.deleteMemory', { botId, id: m.id });
+      await botCall('bots.deleteMemory', { id: botId, memoryId: m.id });
       onMemoriesChange();
     } catch (e) {
       errorToast(e);
@@ -504,7 +696,6 @@ function MemoriesCard({
   );
 }
 
-/** One line of the details: a label and its value */
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
   return (
     <>
@@ -514,7 +705,6 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
   );
 }
 
-/** Tool, model and thinking level as one line */
 function toolLine(tool: string, model?: string | null, effort?: string | null) {
   return [TOOL_LABEL[tool as keyof typeof TOOL_LABEL] ?? tool, model || t('toolDefault'), effort].filter(Boolean).join(' · ');
 }
@@ -523,8 +713,12 @@ export function BotView({ botId }: { botId: string }) {
   useLang();
   const src = useBotSource();
   const botCall = useBotCall();
-  const hosts = useSourceHosts(src);
   const list = useBotList(src);
+  const hostEntry = useStore((s) => s.hosts.find((h) => h.config.id === src));
+  const botTools = selectableTools(
+    hostEntry?.status.status === 'connected' ? (hostEntry.status.hello?.tools ?? []) : [],
+    { isBot: true },
+  ).map((item) => item.kind);
   const entry = list?.find((b) => b.config.id === botId);
   const available = list !== null;
   const [row, setRow] = useState<BotRowFull | null>(null);
@@ -532,80 +726,130 @@ export function BotView({ botId }: { botId: string }) {
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [showRevs, setShowRevs] = useState(false);
   const [showBasePrompt, setShowBasePrompt] = useState(false);
-  /** revision whose diff against the one it was based on is open */
   const [diffOf, setDiffOf] = useState<number | null>(null);
-  const [instances, setInstances] = useState<ConnectorInstance[]>([]);
+  const [connOverview, setConnOverview] = useState<ConnectorsOverview | null>(null);
   const [previewData, setPreviewData] = useState<PreviewData | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const [previewTab, setPreviewTab] = useState<'stub' | 'guides'>('stub');
   const [selectedGuide, setSelectedGuide] = useState<string | null>(null);
   const [openRef, setOpenRef] = useState<{ sopName: string; sopVersion: number; item: SopRef } | null>(null);
-  const [defaults, setDefaults] = useState<Record<string, string>>({});
-  // The list changes whenever the Bot saves; reload the full row then
   const stamp = entry ? JSON.stringify(entry.config) : '';
+  const bindingSig = (entry?.bindings ?? []).map((b) => `${b.connectorId}:${b.enabled ? 1 : 0}`).join(',');
+
+  const mainReqIdRef = useRef(0);
+  const previewReqIdRef = useRef(0);
+  const memReqIdRef = useRef(0);
+  const connReqIdRef = useRef(0);
+  const prevTargetRef = useRef(`${src}:${botId}`);
 
   useBack(!!openRef, () => setOpenRef(null));
-  useEffect(() => {
-    if (!openRef) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenRef(null);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [openRef]);
 
   const loadMemories = () => {
-    botCall<MemoryItem[]>('bots.memories', { id: botId }).then(setMemories).catch(errorToast);
+    const reqId = ++memReqIdRef.current;
+    botCall<{ memories: MemoryItem[] }>('bots.memories', { id: botId })
+      .then((r) => {
+        if (reqId !== memReqIdRef.current) return;
+        setMemories(r.memories ?? []);
+      })
+      .catch((e) => {
+        if (reqId !== memReqIdRef.current) return;
+        errorToast(e);
+      });
+  };
+
+  const loadConnectors = () => {
+    const reqId = ++connReqIdRef.current;
+    botCall<ConnectorsOverview>('connectors.list')
+      .then((res) => {
+        if (reqId !== connReqIdRef.current) return;
+        setConnOverview(res);
+      })
+      .catch(() => {});
   };
 
   useEffect(() => {
+    const targetKey = `${src}:${botId}`;
+    if (prevTargetRef.current !== targetKey) {
+      prevTargetRef.current = targetKey;
+      setRow(null);
+      setPreviewData(null);
+      setRevisions([]);
+      setMemories([]);
+    }
     if (!available) return;
-    botCall<{ bot: BotRowFull; prompts: PromptRevision[]; memories?: MemoryItem[] }>('bots.get', { id: botId })
+    const reqId = ++mainReqIdRef.current;
+    const previewReqId = ++previewReqIdRef.current;
+    botCall<{ config: BotConfig; notes: string; session: { host: string; sessionId: string } | null }>('bots.get', { id: botId })
       .then((r) => {
-        setRow(r.bot);
-        setRevisions(r.prompts);
-        if (r.memories) setMemories(r.memories);
-        else loadMemories();
-        botCall<PreviewData>('bots.preview', { bot: r.bot.config })
-          .then(setPreviewData)
+        if (reqId !== mainReqIdRef.current) return;
+        setRow({ config: r.config, notes: r.notes ?? '', session: r.session });
+        botCall<PreviewData>('bots.preview', { config: r.config })
+          .then((p) => {
+            if (previewReqId !== previewReqIdRef.current) return;
+            setPreviewData(p);
+          })
           .catch(() => {});
       })
-      .catch(errorToast);
-    botCall<ConnectorInstance[]>('connectors.instances').then(setInstances).catch(() => {});
+      .catch((e) => {
+        if (reqId !== mainReqIdRef.current) return;
+        errorToast(e);
+      });
+    botCall<{ revisions: PromptRevision[] }>('bots.prompts', { id: botId })
+      .then((r) => {
+        if (reqId !== mainReqIdRef.current) return;
+        setRevisions(r.revisions ?? []);
+      })
+      .catch(() => {});
+    loadMemories();
+    return () => {
+      mainReqIdRef.current += 1;
+      previewReqIdRef.current += 1;
+      memReqIdRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [botId, available, src, stamp]);
+
+  // Reload connector overview on mount, binding updates, or when ConnectAppModalHost connects a new app
   useEffect(() => {
-    if (available) botCall<Record<string, string>>('bots.defaults').then(setDefaults).catch(() => {});
+    if (!available) return;
+    loadConnectors();
+    return () => {
+      connReqIdRef.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [botId, available, src, bindingSig]);
+
+  useEffect(() => {
+    if (!available) return;
+    const onChanged = (e: Event) => {
+      const hid = (e as CustomEvent<{ hostId?: string }>).detail?.hostId;
+      if (!hid || normSrc(hid) === normSrc(src)) loadConnectors();
+    };
+    window.addEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [available, src]);
 
-  if (!available) return <div className="page muted">{t('desktopOnly')}</div>;
+  if (!available) return <div className="page muted">{t('loading')}</div>;
   if (!row) return <div className="page muted">{t('loading')}</div>;
   const c = row.config;
   const sops = c.sops ?? [];
   const routines = c.routines ?? [];
-  const hostName = (id: string) => hosts.find((h) => h.config.id === id)?.config.name ?? id;
-  const instName = (id: string) => (id === 'app' ? t('notifyApp') : instances.find((i) => i.id === id)?.name ?? id);
-  const disabledInst = (id: string) => id !== 'app' && instances.some((i) => i.id === id && !i.enabled);
-  const names = (ids: string[]) =>
-    ids.length === 0 ? (
-      <span className="muted">{t('none')}</span>
-    ) : (
-      ids.map((id) => (
-        <span key={id} className={`pill bot-pick ${disabledInst(id) ? 'off' : ''}`} title={disabledInst(id) ? t('instanceDisabled') : id}>
-          {instName(id)}
-        </span>
-      ))
-    );
-  const approval = c.approval ?? { reply: false, write: false };
-  const approvalLabel =
-    approval.reply && approval.write
-      ? t('approvalBoth')
-      : approval.reply
-        ? t('approvalReplyOnly')
-        : approval.write
-          ? t('approvalWriteOnly')
-          : t('approvalNone');
+  const rules = c.rules ?? [];
+  const policy: Partial<ActionPolicy> = c.policy ?? {};
+
+  const connName = (id: string) => {
+    if (id === 'app') return t('notifyApp');
+    const ext = connOverview?.external.find((e) => e.connector.id === id);
+    if (ext) return ext.connector.name;
+    const bi = connOverview?.instances.find((i) => i.id === id);
+    return bi?.name ?? id;
+  };
+
+  const boundExternals = (connOverview?.external ?? []).filter((e) =>
+    e.bindings.some((b) => b.botId === botId),
+  );
+
   const weekdays = t('weekdays').split(',');
   const hours = c.activeHours;
   const hoursLine = hours
@@ -615,13 +859,20 @@ export function BotView({ botId }: { botId: string }) {
         end: hours.end,
       })
     : t('activeHoursAlways');
-  const acceptLabel = c.accept === 'off' ? t('acceptOff') : c.accept === 'auto' ? t('acceptAuto') : t('acceptObserve');
-  const acceptHint = c.accept === 'off' ? t('acceptOffHint') : c.accept === 'auto' ? t('acceptAutoHint') : t('acceptObserveHint');
   const openSession = () => entry?.session && openOn(src, entry.session.host, entry.session.sessionId);
 
   const setEnabled = async (enabled: boolean) => {
     try {
       await botCall('bots.setEnabled', { id: botId, enabled });
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const toggleDryRun = async () => {
+    try {
+      await botCall('bots.save', { config: { ...c, dryRun: !c.dryRun } });
+      toast(t('saved'), 'info');
     } catch (e) {
       errorToast(e);
     }
@@ -636,40 +887,36 @@ export function BotView({ botId }: { botId: string }) {
       setShowPreview(true);
       return;
     }
-    botCall<PreviewData>('bots.preview', { bot: c })
+    const reqId = ++previewReqIdRef.current;
+    botCall<PreviewData>('bots.preview', { config: c })
       .then((d) => {
+        if (reqId !== previewReqIdRef.current) return;
         setPreviewData(d);
         setShowPreview(true);
       })
-      .catch(errorToast);
+      .catch((e) => {
+        if (reqId !== previewReqIdRef.current) return;
+        errorToast(e);
+      });
   };
 
-  const sections: [string, string, string][] = [
-    [t('promptRole'), c.prompt.role, ''],
-    [t('promptCommunication'), c.prompt.communication, (defaults.communication ?? '').replace(/^#.*\n+/, '').trim()],
-    [t('promptDelivery'), c.prompt.delivery, ''],
+  const sections: [string, string][] = [
+    [t('promptRole'), c.prompt.role],
+    [t('promptCommunication'), c.prompt.communication],
+    [t('promptDelivery'), c.prompt.delivery],
   ];
 
-  // Section 1: Needs You aggregation (deduplicated against interactive decision cards)
+  const interactions = entry ? pendingInteractions(entry) : [];
   const questions = entry ? questionTasks(entry) : [];
   const answered = entry ? answeredWaitingTasks(entry) : [];
   const attn = entry ? visibleAttention(entry) : [];
   const readyTasks = entry ? entry.tasks.filter((x) => x.state === 'ready') : [];
-  const needsTotal =
-    (entry?.pendingChange ? 1 : 0) +
-    (entry?.secrets?.length ?? 0) +
-    questions.length +
-    (entry?.approvals?.length ?? 0) +
-    readyTasks.length +
-    attn.length;
+  const needsTotal = interactions.length + questions.length + readyTasks.length + attn.length;
 
   const openTaskDiff = (task: { host: string; sessionId?: string | null }) => {
     if (!task.sessionId) return;
-    const hostId = localHost(src, task.host);
     openOn(src, task.host, task.sessionId);
-    if (hostId) {
-      window.setTimeout(() => showChanges(hostId, task.sessionId!), 120);
-    }
+    window.setTimeout(() => showChanges(src, task.sessionId!), 120);
   };
 
   const baseVisible = showBasePrompt || sops.length === 0;
@@ -680,6 +927,7 @@ export function BotView({ botId }: { botId: string }) {
         <h2>
           {c.name || t('untitledBot')}
           {entry && <span className="pill bot-state">{botStateLabel(entry.state)}</span>}
+          {c.dryRun && <span className="pill pill-attn">{t('dryRunBadge')}</span>}
         </h2>
         <div className="row">
           {entry?.session && (
@@ -687,6 +935,9 @@ export function BotView({ botId }: { botId: string }) {
               <Icon name="chat" size={14} /> {t('openBotSession')}
             </button>
           )}
+          <button className="btn" onClick={toggleDryRun}>
+            {c.dryRun ? t('disableDryRun') : t('enableDryRun')}
+          </button>
           <button className="btn" onClick={() => setEnabled(!c.enabled)}>
             <Icon name={c.enabled ? 'pause' : 'play'} size={14} /> {c.enabled ? t('disable') : t('enable')}
           </button>
@@ -704,12 +955,13 @@ export function BotView({ botId }: { botId: string }) {
           )}
         </div>
       </div>
+
       <p className="muted small bot-talk-hint">
         <Icon name="chat" size={13} /> {t('changeByTalking')}
       </p>
       {entry?.error && <div className="card bot-error">{entry.error}</div>}
 
-      {/* Section 1: Needs You — single human-attention inbox */}
+      {/* Section 1: Needs You */}
       {entry && (needsTotal > 0 || answered.length > 0) && (
         <div className="card bot-needs-card">
           <div className="card-title">
@@ -717,15 +969,13 @@ export function BotView({ botId }: { botId: string }) {
               {t('needsYou')} <span className="pill pill-attn">{needsTotal}</span>
             </span>
           </div>
-          {entry.pendingChange && <PendingCard bot={entry} src={src} bare />}
-          <SecretCards bot={entry} src={src} inline />
+          {interactions.length > 0 && <InteractionCards bot={entry} src={src} inline />}
           {questions.map((qt) => (
-            <TaskQuestionCard key={qt.id} task={qt} src={src} showTaskLink />
+            <TaskQuestionCard key={`${qt.id}:${qt.lastReport?.at ?? 0}`} task={qt} src={src} showTaskLink />
           ))}
           {answered.map((at) => (
             <TaskAnsweredBanner key={at.id} task={at} />
           ))}
-          {(entry.approvals?.length ?? 0) > 0 && <ApprovalCards bot={entry} src={src} inline />}
           {readyTasks.map((rt) => (
             <div key={rt.id} className="bot-ready-row">
               <div className="bot-ready-main">
@@ -737,12 +987,6 @@ export function BotView({ botId }: { botId: string }) {
                     </button>
                   ) : (
                     <strong>{rt.title}</strong>
-                  )}
-                  {typeof rt.spec.sopName === 'string' && (
-                    <span className="pill bot-sop-pill">
-                      <Icon name="outline" size={11} /> {rt.spec.sopName}
-                      {typeof rt.spec.sopVersion === 'number' && ` · v${rt.spec.sopVersion}`}
-                    </span>
                   )}
                   {rt.worktree?.branch && <span className="muted small mono">{rt.worktree.branch}</span>}
                 </div>
@@ -771,7 +1015,199 @@ export function BotView({ botId }: { botId: string }) {
         </div>
       )}
 
-      {/* Section 2: SOPs & Baseline Prompt */}
+      {/* Section 2: L1 Ingress Rules & Dry-Run Tester */}
+      <RulesCard botId={botId} rules={rules} />
+
+      {/* Section 3: Action Policy Matrix, Connectors & Setup */}
+      <div className="card">
+        <div className="card-title">
+          {t('connectorsAndSetup')}
+          <span className="row">
+            <button className="btn small" onClick={() => requestConnectApp(src, botId)}>
+              <Icon name="plus" size={12} /> {t('connectAppBtn')}
+            </button>
+            <button className="link-btn small" onClick={() => navigate({ kind: 'botEvents', botId, src })}>
+              {t('viewInboxLog')}
+            </button>
+            <button className="link-btn small" onClick={() => navigate({ kind: 'connectors', src })}>
+              {t('managePlugins')}
+            </button>
+          </span>
+        </div>
+        <dl className="bot-kv">
+          <Row label={t('boundExternalConnectors')}>
+            {boundExternals.length === 0 ? (
+              <span className="muted">{t('noBoundConnectors')}</span>
+            ) : (
+              <div className="row wrap">
+                {boundExternals.map((e) => (
+                  <span key={e.connector.id} className="pill">
+                    <span className={`sdot ${e.live?.online ? 'sdot-ok' : 'sdot-idle'}`} /> {e.connector.name}
+                  </span>
+                ))}
+              </div>
+            )}
+          </Row>
+          {c.triggers.length > 0 && (
+            <Row label={t('triggersLabel')}>
+              <div className="row wrap">
+                {c.triggers.map((id) => (
+                  <span key={id} className="pill">
+                    {connName(id)}
+                  </span>
+                ))}
+              </div>
+            </Row>
+          )}
+          <Row label={t('notify')}>
+            <div className="row wrap">
+              {c.notify.map((id) => (
+                <span key={id} className="pill">
+                  {connName(id)}
+                </span>
+              ))}
+            </div>
+          </Row>
+          <Row label={t('policyMatrixLabel')}>
+            <div className="bot-policy-grid">
+              <span>{t('policyReplyOwner')}: {policyBadge(policy.replyOwner ?? 'auto')}</span>
+              <span>{t('policyReplyExternal')}: {policyBadge(policy.replyExternal)}</span>
+              <span>{t('policySendExternal')}: {policyBadge(policy.sendExternal)}</span>
+              <span>{t('policySpawnReadonly')}: {policyBadge(policy.spawnReadonlyTask ?? 'auto')}</span>
+              <span>{t('policySpawnMutate')}: {policyBadge(policy.spawnMutateTask)}</span>
+              <span>{t('policyToolRead')}: {policyBadge(policy.toolRead ?? 'auto')}</span>
+              <span>{t('policyToolWrite')}: {policyBadge(policy.toolWrite)}</span>
+              <span>{t('policyToolDestructive')}: {policyBadge(policy.toolDestructive)}</span>
+            </div>
+            {policy.toolOverrides && Object.keys(policy.toolOverrides).length > 0 && (
+              <div className="row wrap" style={{ marginTop: 6 }}>
+                {Object.entries(policy.toolOverrides).map(([k, dec]) => (
+                  <span key={k} className="pill mono small">
+                    {k}: {dec === 'auto' ? t('segAuto') : dec === 'deny' ? t('segDeny') : t('segConfirm')}
+                  </span>
+                ))}
+              </div>
+            )}
+          </Row>
+          <Row label={t('ownersLabel')}>
+            {!c.owners || c.owners.length === 0 ? (
+              <span className="muted">{t('ownersEmpty')}</span>
+            ) : (
+              c.owners.map((o) => (
+                <div key={o.connectorId} className="small">
+                  {connName(o.connectorId)}: <span className="mono">{o.ids.join(', ')}</span>
+                </div>
+              ))
+            )}
+          </Row>
+          <Row label={t('activeHoursLabel')}>
+            {hoursLine} {hours && <span className="muted small">{t('activeHoursNote')}</span>}
+          </Row>
+          <Row label={t('tokenReminderLabel')}>
+            {c.budget.tokensPerDay ? t('tokenReminderLine', { n: c.budget.tokensPerDay.toLocaleString() }) : t('tokenReminderOff')}
+          </Row>
+          <Row label={t('botSession')}>
+            <span className="row wrap">
+              <span>
+                {toolLine(c.bot.tool, c.bot.model, c.bot.effort)}
+                {c.bot.permissionMode && <span className="muted small"> · {permLabel(c.bot.permissionMode)}</span>}
+              </span>
+              {botTools.length > 1 && (
+                <button
+                  type="button"
+                  className="link-btn small"
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    openMenu(
+                      { clientX: r.left, clientY: r.bottom + 4 },
+                      botTools.map((tk) => ({
+                        label: TOOL_LABEL[tk],
+                        tool: tk,
+                        active: tk === c.bot.tool,
+                        run: () => {
+                          if (tk === c.bot.tool) return;
+                          void switchBotTool(src, botId, tk, 'bot')
+                            .then((res) => {
+                              setRow((prev) => (prev ? { ...prev, config: res.config, session: res.session ?? prev.session } : prev));
+                              toast(t('botToolSwitched', { tool: TOOL_LABEL[tk] }));
+                            })
+                            .catch(errorToast);
+                        },
+                      })),
+                    );
+                  }}
+                >
+                  {t('switchTool')}
+                </button>
+              )}
+            </span>
+          </Row>
+          <Row label={t('workspaces')}>
+            {c.workspaces.length === 0 ? (
+              <span className="muted">{t('none')}</span>
+            ) : (
+              c.workspaces.map((w, i) => (
+                <div key={i} className="small">
+                  {w.name && <strong>{w.name} · </strong>}
+                  <span className="mono">{w.cwd}</span>
+                  {w.about && <span className="muted"> — {w.about}</span>}
+                </div>
+              ))
+            )}
+          </Row>
+          <Row label={t('tasks')}>
+            <span className="row wrap">
+              <span>{toolLine(c.task.tool, c.task.model, c.task.effort)}</span>
+              {botTools.length > 1 && (
+                <button
+                  type="button"
+                  className="link-btn small"
+                  onClick={(e) => {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    openMenu(
+                      { clientX: r.left, clientY: r.bottom + 4 },
+                      botTools.map((tk) => ({
+                        label: TOOL_LABEL[tk],
+                        tool: tk,
+                        active: tk === c.task.tool,
+                        run: () => {
+                          if (tk === c.task.tool) return;
+                          void switchBotTool(src, botId, tk, 'task')
+                            .then((res) => {
+                              setRow((prev) => (prev ? { ...prev, config: res.config } : prev));
+                              toast(t('botToolSwitched', { tool: TOOL_LABEL[tk] }));
+                            })
+                            .catch(errorToast);
+                        },
+                      })),
+                    );
+                  }}
+                >
+                  {t('switchTool')}
+                </button>
+              )}
+            </span>
+            <div className="muted small">
+              {[
+                permLabel(c.task.permissionMode),
+                c.task.browserUse !== false ? t('browserUseEnabled') : null,
+                c.task.computerUse ? t('computerUseOnDemand') : null,
+                t('limitsLine', {
+                  n: c.task.maxConcurrent,
+                  timeout: c.task.timeoutMinutes ? t('minutes', { n: c.task.timeoutMinutes }) : t('never'),
+                  perDay: c.budget.tasksPerDay || t('unlimited'),
+                }),
+                (c.task.keepDays ?? 7) > 0 ? t('keepDays', { n: c.task.keepDays ?? 7 }) : t('keepForever'),
+              ]
+                .filter(Boolean)
+                .join(' · ')}
+            </div>
+          </Row>
+        </dl>
+        <BotOutboxPanel botId={botId} connName={connName} />
+      </div>
+
+      {/* Section 4: SOPs & Baseline Prompt */}
       <div className="card">
         <div className="card-title">
           <span>
@@ -875,13 +1311,13 @@ export function BotView({ botId }: { botId: string }) {
         )}
 
         {baseVisible &&
-          sections.map(([label, text, fallback]) => (
+          sections.map(([label, text]) => (
             <div key={label} className="bot-section">
               <div className="bot-section-label">{label}</div>
               {text.trim() ? (
                 <div className="bot-section-text">{text}</div>
               ) : (
-                <div className="bot-section-text muted">{fallback || t('notSet')}</div>
+                <div className="bot-section-text muted">{t('notSet')}</div>
               )}
             </div>
           ))}
@@ -907,10 +1343,11 @@ export function BotView({ botId }: { botId: string }) {
                       onClick={async () => {
                         if (!(await askConfirm({ title: t('restoreTitle', { n: r.revision }), message: t('restoreMessage') }))) return;
                         try {
-                          const saved = await botCall<BotConfig>('bots.promptRestore', { id: botId, revision: r.revision });
-                          setRow({ ...row, config: saved });
-                          setRevisions(await botCall<PromptRevision[]>('bots.prompts', { id: botId }));
-                          toast(t('restored', { n: saved.promptRevision }));
+                          const res = await botCall<{ config: BotConfig }>('bots.promptRestore', { id: botId, revision: r.revision });
+                          setRow({ ...row, config: res.config });
+                          const pr = await botCall<{ revisions: PromptRevision[] }>('bots.prompts', { id: botId });
+                          setRevisions(pr.revisions ?? []);
+                          toast(t('restored', { n: res.config.promptRevision }));
                         } catch (e) {
                           errorToast(e);
                         }
@@ -934,6 +1371,7 @@ export function BotView({ botId }: { botId: string }) {
             })}
           </div>
         )}
+
         {showPreview &&
           previewData &&
           (() => {
@@ -987,48 +1425,19 @@ export function BotView({ botId }: { botId: string }) {
                   </div>
                 ) : (
                   <div className="bot-preview-body">
-                    {botGuides.length > 0 && (
-                      <div className="bot-guide-group">
-                        <div className="muted small">{t('previewBotGuides')}</div>
-                        <div className="bot-guide-pills">
-                          {botGuides.map((g) => {
-                            const key = `bot:${g.topic}`;
-                            return (
-                              <button
-                                key={key}
-                                type="button"
-                                className={`pill mono bot-guide-pill ${active?.key === key ? 'active' : ''}`}
-                                onClick={() => setSelectedGuide(key)}
-                                title={g.title}
-                              >
-                                {g.topic} · {t('previewGuideChars', { n: g.chars })}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-                    {taskGuides.length > 0 && (
-                      <div className="bot-guide-group">
-                        <div className="muted small">{t('previewTaskGuides')}</div>
-                        <div className="bot-guide-pills">
-                          {taskGuides.map((g) => {
-                            const key = `task:${g.topic}`;
-                            return (
-                              <button
-                                key={key}
-                                type="button"
-                                className={`pill mono bot-guide-pill ${active?.key === key ? 'active' : ''}`}
-                                onClick={() => setSelectedGuide(key)}
-                                title={g.title}
-                              >
-                                {g.topic} · {t('previewGuideChars', { n: g.chars })}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
+                    <div className="bot-guide-pills">
+                      {allGuides.map(({ key, g }) => (
+                        <button
+                          key={key}
+                          type="button"
+                          className={`pill mono bot-guide-pill ${active?.key === key ? 'active' : ''}`}
+                          onClick={() => setSelectedGuide(key)}
+                          title={g.title}
+                        >
+                          {g.topic} · {t('previewGuideChars', { n: g.chars })}
+                        </button>
+                      ))}
+                    </div>
                     {active && (
                       <div className="field">
                         <div className="bot-guide-meta">
@@ -1045,105 +1454,18 @@ export function BotView({ botId }: { botId: string }) {
           })()}
       </div>
 
-      {/* Section 3: Tiered Memories & Scratchpad Notes */}
+      {/* Section 5: Memories & Notes */}
       <MemoriesCard
         botId={botId}
         config={c}
         memories={memories}
         notes={row.notes}
-        hostName={hostName}
         onMemoriesChange={loadMemories}
         onNotesSaved={(next) => setRow({ ...row, notes: next })}
       />
 
-      {/* Section 4: Connectors, Workspaces, Routines & Inbox/Outbox */}
-      <div className="card">
-        <div className="card-title">
-          {t('connectorsAndSetup')}
-          <span className="row">
-            <button className="link-btn small" onClick={() => navigate({ kind: 'botEvents', botId, src: src || undefined })}>
-              {t('viewInboxLog')}
-            </button>
-            <button className="link-btn small" onClick={() => navigate({ kind: 'connectors', src: src || undefined })}>
-              {t('managePlugins')}
-            </button>
-          </span>
-        </div>
-        <dl className="bot-kv">
-          <Row label={t('triggers')}>{c.triggers.length ? names(c.triggers) : <span className="muted">{t('onlyThisSession')}</span>}</Row>
-          <Row label={t('notify')}>{names(c.notify)}</Row>
-          <Row label={t('acceptLabel')}>
-            {acceptLabel} <span className="muted small">{acceptHint}</span>
-          </Row>
-          <Row label={t('ambientLabel')}>
-            {c.ambient === 'deliver' ? t('ambientDeliver') : t('ambientRecord')}{' '}
-            <span className="muted small">{c.ambient === 'deliver' ? t('ambientDeliverHint') : t('ambientRecordHint')}</span>
-          </Row>
-          <Row label={t('approvalLabel')}>
-            {approvalLabel} <span className="muted small">{t('approvalAutoOnly')}</span>
-          </Row>
-          <Row label={t('activeHoursLabel')}>
-            {hoursLine} {hours && <span className="muted small">{t('activeHoursNote')}</span>}
-          </Row>
-          <Row label={t('tokenReminderLabel')}>
-            {c.budget.tokensPerDay ? t('tokenReminderLine', { n: c.budget.tokensPerDay.toLocaleString() }) : t('tokenReminderOff')}
-          </Row>
-          {c.allow.length > 0 && (
-            <Row label={t('allowList')}>
-              {c.allow.map((a) => (
-                <div key={a.instance} className="small">
-                  {instName(a.instance)}: <span className="mono">{a.ids.join(', ')}</span>
-                </div>
-              ))}
-            </Row>
-          )}
-          <Row label={t('botSession')}>
-            {toolLine(c.bot.tool, c.bot.model, c.bot.effort)} · {hostName(c.bot.host)}
-            {c.bot.permissionMode && <span className="muted small"> · {permLabel(c.bot.permissionMode)}</span>}
-          </Row>
-          <Row label={t('workspaces')}>
-            {c.workspaces.length === 0 ? (
-              <span className="muted">{t('none')}</span>
-            ) : (
-              c.workspaces.map((w, i) => (
-                <div key={i} className="small">
-                  {w.name && <strong>{w.name} · </strong>}
-                  <span className="mono">
-                    {hostName(w.host)}: {w.cwd}
-                  </span>
-                  {w.about && <span className="muted"> — {w.about}</span>}
-                </div>
-              ))
-            )}
-          </Row>
-          <Row label={t('tasks')}>
-            {toolLine(c.task.tool, c.task.model, c.task.effort)}
-            {(c.task.tools ?? []).length > 0 && (
-              <span className="muted small"> + {(c.task.tools ?? []).map((x) => TOOL_LABEL[x] ?? x).join(', ')}</span>
-            )}
-            <div className="muted small">
-              {[
-                permLabel(c.task.permissionMode),
-                c.task.computerUse ? t('computerUseOnDemand') : null,
-                t('limitsLine', {
-                  n: c.task.maxConcurrent,
-                  timeout: c.task.timeoutMinutes ? t('minutes', { n: c.task.timeoutMinutes }) : t('never'),
-                  perDay: c.budget.tasksPerDay || t('unlimited'),
-                }),
-                (c.task.keepDays ?? 7) > 0 ? t('keepDays', { n: c.task.keepDays ?? 7 }) : t('keepForever'),
-              ]
-                .filter(Boolean)
-                .join(' · ')}
-            </div>
-          </Row>
-        </dl>
-        <BotOutboxPanel botId={botId} instName={instName} />
-      </div>
-
       {entry && <RoutinesCard entry={entry} />}
-
       <StatsCard botId={botId} />
-
       <EventsCard botId={botId} />
 
       <div className="card bot-danger">

@@ -45,7 +45,7 @@ export function getShortcuts(): [string, string][] {
 function newSession() {
   const s = getState();
   const v = s.view;
-  if (v.kind === 'new' && !v.hostId && !v.cwd && !v.resumeId && !v.handoff && !v.bot) return;
+  if (v.kind === 'new' && !v.hostId && !v.cwd && !v.resumeId && !v.handoff) return;
   const hostId =
     ('hostId' in v && v.hostId && s.hosts.some((h) => h.config.id === v.hostId && h.status.status === 'connected') ? v.hostId : null) ??
     s.hosts.find((h) => h.status.status === 'connected')?.config.id;

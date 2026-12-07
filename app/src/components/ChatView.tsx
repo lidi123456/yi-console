@@ -2,7 +2,7 @@ import { ChatMarkdown } from './ChatMarkdown';
 import { Fragment, createContext, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
-import { ENGINE_ORIGIN, EngineNote, OWNER_SYNC_ORIGIN, splitLeadingEngineBlocks } from './EngineNote';
+import { ENGINE_ORIGIN, EngineNote, OWNER_SYNC_ORIGIN, splitLeadingEngineBlocks, summarizeEngineText } from './EngineNote';
 import { ContextRefBar } from './ContextRefBar';
 import { parseContextMessage } from '../contextRefs';
 import { parseFindingFollowUp } from '../reviewState';
@@ -24,6 +24,7 @@ import {
   type ChatScrollSnapshot,
 } from '../chatScrollState';
 import { errorToast, navigate, skey, toast, useStore } from '../store';
+import { BotMemoryReceiptRow, ConnectorOfferCard } from './BotChatCards';
 import { unmapHost } from '../bots';
 import { effectiveNotesSrc, openQuickCapture } from '../notes';
 import { handoffSession } from './SessionActions';
@@ -45,6 +46,7 @@ import {
 } from '../gatewayFold';
 
 const t = getT('chatView');
+const tBots = getT('bots');
 
 type Item =
   | { k: 'desktop'; key: string; ev: GatewayEvent }
@@ -88,6 +90,8 @@ type Item =
   | { k: 'account_switched'; key: string; ev: HubEvent & { kind: 'account_switched' } }
   | { k: 'memory'; key: string; ev: HubEvent & { kind: 'memory' } }
   | { k: 'console_action'; key: string; ev: ConsoleActionEvent }
+  | { k: 'connector_offer'; key: string; ev: HubEvent & { kind: 'connector_offer' } }
+  | { k: 'bot_memory_receipt'; key: string; ev: HubEvent & { kind: 'bot_memory_receipt' } }
   | {
       k: 'turn';
       key: string;
@@ -360,6 +364,12 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
         break;
       case 'memory':
         items.push({ k: 'memory', key, ev: e });
+        break;
+      case 'connector_offer':
+        items.push({ k: 'connector_offer', key, ev: e });
+        break;
+      case 'bot_memory_receipt':
+        items.push({ k: 'bot_memory_receipt', key, ev: e });
         break;
       case 'console_action': {
         const existing = consoleActions.get(e.confirmId);
@@ -1927,7 +1937,21 @@ function ActGroup({
   );
 }
 
-type MBlock = Exclude<Item, RunItem> | { k: 'group'; key: string; items: RunItem[]; end: number | null };
+type BotProcessBlock = {
+  k: 'bot_process';
+  key: string;
+  items: Item[];
+  enginePrefixes: string[];
+  startTs: number | null;
+  endTs: number | null;
+  hasFinalReply: boolean;
+  running: boolean;
+};
+
+type MBlock =
+  | Exclude<Item, RunItem>
+  | { k: 'group'; key: string; items: RunItem[]; end: number | null }
+  | BotProcessBlock;
 
 /** Compact style: merge adjacent thinking and tool calls into groups; a group ends at the time of the next item that has a timestamp */
 function groupRuns(items: Item[]): MBlock[] {
@@ -1948,6 +1972,246 @@ function groupRuns(items: Item[]): MBlock[] {
   }
   flush();
   return out;
+}
+
+/**
+ * Bot chat style ("results only, process collapsed"):
+ * Folds engine triggers, thinking, tool calls, intermediate narration before tools, and auxiliary
+ * cards into one collapsed-by-default single-line disclosure per turn, leaving only human messages
+ * and each turn's final assistant reply visible cleanly in the conversation.
+ */
+function groupBotTurns(items: Item[], liveText: string, liveThought: string, busy: boolean): MBlock[] {
+  // Split timeline into logical turns
+  const turns: Item[][] = [];
+  let cur: Item[] = [];
+  for (const it of items) {
+    if (it.k === 'user' && cur.length > 0) {
+      turns.push(cur);
+      cur = [];
+    }
+    cur.push(it);
+    if (it.k === 'turn') {
+      turns.push(cur);
+      cur = [];
+    }
+  }
+  if (cur.length > 0) turns.push(cur);
+
+  const out: MBlock[] = [];
+  for (let ti = 0; ti < turns.length; ti++) {
+    const turn = turns[ti];
+    const hasTurnEnd = turn.some((x) => x.k === 'turn');
+    const isRunningTurn = ti === turns.length - 1 && busy && !hasTurnEnd;
+
+    // Decide which `text` item (if any) is the visible final reply of this turn
+    let finalTextIdx = -1;
+    if (!(isRunningTurn && liveText.trim())) {
+      for (let i = turn.length - 1; i >= 0; i--) {
+        if (turn[i].k === 'text') {
+          // If the turn is still running and thinking/tools happened after this text, treat it as intermediate narration
+          const hasWorkAfter =
+            isRunningTurn &&
+            (!!liveThought.trim() ||
+              turn.slice(i + 1).some((x) => x.k === 'tool' || x.k === 'thinking'));
+          if (!hasWorkAfter) finalTextIdx = i;
+          break;
+        }
+      }
+    }
+
+    const humanHeads: MBlock[] = [];
+    const procItems: Item[] = [];
+    const enginePrefixes: string[] = [];
+    const visibleTail: MBlock[] = [];
+    let startTs: number | null = null;
+    let endTs: number | null = null;
+
+    for (let i = 0; i < turn.length; i++) {
+      const it = turn[i];
+      if ('ts' in it && typeof it.ts === 'number') {
+        if (startTs === null) startTs = it.ts;
+        endTs = it.ts;
+      }
+
+      if (it.k === 'user') {
+        if (it.origin === ENGINE_ORIGIN) {
+          procItems.push(it);
+        } else {
+          if (it.origin === OWNER_SYNC_ORIGIN) {
+            const sp = splitLeadingEngineBlocks(it.text);
+            if (sp?.prefix) enginePrefixes.push(sp.prefix);
+          }
+          humanHeads.push(it);
+        }
+        continue;
+      }
+
+      if (i === finalTextIdx) {
+        visibleTail.push(it as Exclude<Item, RunItem>);
+        continue;
+      }
+
+      if (it.k === 'turn') {
+        // Keep turn footer only when there is a visible final reply or an abnormal stop reason
+        if (finalTextIdx >= 0 || it.reason) {
+          visibleTail.push(it);
+        }
+        continue;
+      }
+
+      // Unresolved interactive prompts and errors stay visible so user never misses required actions
+      if (it.k === 'perm' && !it.resolved) {
+        visibleTail.push(it);
+        continue;
+      }
+      if (it.k === 'text' && it.ask && it.ask.answer === undefined) {
+        visibleTail.push(it);
+        continue;
+      }
+      if (it.k === 'note' && it.tone === 'err') {
+        visibleTail.push(it);
+        continue;
+      }
+      if (it.k === 'handoff' || it.k === 'account_switched' || it.k === 'limit') {
+        visibleTail.push(it);
+        continue;
+      }
+      if (it.k === 'memory' && (it.ev.action === 'pending_save' || it.ev.action === 'pending_delete')) {
+        visibleTail.push(it);
+        continue;
+      }
+      if (it.k === 'console_action' && it.ev.status === 'pending') {
+        visibleTail.push(it);
+        continue;
+      }
+      if (it.k === 'connector_offer' || it.k === 'bot_memory_receipt') {
+        visibleTail.push(it);
+        continue;
+      }
+
+      // Everything else (thinking, tools, intermediate text, engine triggers, plan, bgdone, desktop, compact, resolved cards) folds into process
+      procItems.push(it);
+    }
+
+    for (const h of humanHeads) out.push(h);
+
+    // Hide pure `<onboarding>` trigger when no actual thinking/tools occurred, so new Bot greets cleanly with zero chrome
+    const onboardingOnly =
+      enginePrefixes.length === 0 &&
+      procItems.length === 1 &&
+      procItems[0].k === 'user' &&
+      procItems[0].origin === ENGINE_ORIGIN &&
+      summarizeEngineText(procItems[0].text).onboardingOnly;
+
+    const hasFinalReply = finalTextIdx >= 0 || (isRunningTurn && !!liveText.trim());
+    const needsFold =
+      (!onboardingOnly && (procItems.length > 0 || enginePrefixes.length > 0)) ||
+      (isRunningTurn && !!liveThought.trim());
+
+    if (needsFold) {
+      out.push({
+        k: 'bot_process',
+        key: `bp-${turn[0]?.key ?? ti}`,
+        items: procItems,
+        enginePrefixes,
+        startTs,
+        endTs,
+        hasFinalReply,
+        running: isRunningTurn && !liveText.trim(),
+      });
+    }
+
+    for (const v of visibleTail) out.push(v);
+  }
+  return out;
+}
+
+/** Single collapsed-by-default process line in Bot chat; expands on demand to inspect engine notes, thinking, tools & intermediate text. */
+function BotProcessFold({
+  block,
+  liveThought,
+  cwd,
+  hostId,
+  sessionId,
+}: {
+  block: BotProcessBlock;
+  liveThought?: string;
+  cwd?: string;
+  hostId?: string;
+  sessionId?: string;
+}) {
+  useLang();
+  const [open, setOpen] = useState(false);
+  const now = useNow(block.running);
+  const tools = block.items.filter((x): x is Item & { k: 'tool' } => x.k === 'tool');
+  const thoughts = block.items.filter((x) => x.k === 'thinking').length + (liveThought?.trim() ? 1 : 0);
+  const engineUser = block.items.find((x): x is Item & { k: 'user' } => x.k === 'user' && x.origin === ENGINE_ORIGIN);
+  const engineInfo = engineUser ? summarizeEngineText(engineUser.text) : null;
+  const stepCount =
+    tools.length +
+    thoughts +
+    block.items.filter((x) => x.k === 'text' || x.k === 'bgdone' || x.k === 'desktop').length;
+  const durMs = block.startTs != null ? Math.max(0, (block.running ? now : (block.endTs ?? block.startTs)) - block.startTs) : 0;
+
+  let label: string;
+  if (block.running) {
+    const activeTool = [...tools].reverse().find((x) => !x.result);
+    if (activeTool) {
+      const v = toolView(activeTool, cwd);
+      label = tBots('botProcessRunningTool', { tool: v.label });
+    } else if (stepCount > 0) {
+      label = tBots('botProcessRunningSteps', { n: stepCount });
+    } else {
+      label = tBots('botProcessRunning');
+    }
+  } else if (!block.hasFinalReply && engineInfo && !engineInfo.onboardingOnly) {
+    label =
+      stepCount > 0
+        ? tBots('botProcessBgSummarySteps', { summary: engineInfo.summary, n: stepCount })
+        : tBots('botProcessBgSummary', { summary: engineInfo.summary });
+  } else if (stepCount > 0) {
+    label = tBots('botProcessSteps', { n: stepCount });
+  } else if (engineInfo && !engineInfo.onboardingOnly) {
+    label = engineInfo.summary;
+  } else {
+    label = tBots('botProcessGeneric');
+  }
+
+  return (
+    <div className={`bot-proc ${open ? 'open' : ''} ${block.running ? 'running' : ''}`}>
+      <button type="button" className="bot-proc-head" onClick={() => setOpen((v) => !v)} aria-expanded={open}>
+        <span className="bot-proc-icon">
+          {block.running ? <span className="spinner mini" /> : <Icon name="chevron" size={11} />}
+        </span>
+        <span className="bot-proc-label truncate">{label}</span>
+        {durMs >= 1000 && <span className="bot-proc-dur">· {fmtDur(durMs)}</span>}
+      </button>
+      {open && (
+        <div className="bot-proc-body">
+          {block.enginePrefixes.map((p, i) => (
+            <EngineNote key={`ep-${i}`} text={p} compact />
+          ))}
+          {block.items.map((x) => {
+            if (x.k === 'user' && x.origin === ENGINE_ORIGIN) return <EngineNote key={x.key} text={x.text} compact />;
+            if (x.k === 'tool') return <ModernTool key={x.key} it={x} active={block.running} cwd={cwd} />;
+            if (x.k === 'thinking') return <ModernThinking key={x.key} text={x.text} />;
+            if (x.k === 'text')
+              return (
+                <div key={x.key} className="bot-proc-mid-text">
+                  <Markdown text={x.text} />
+                </div>
+              );
+            if (x.k === 'bgdone') return <BgTaskNote key={x.key} it={x} />;
+            if (x.k === 'desktop') return <DesktopAction key={x.key} ev={x.ev} hostId={hostId} sessionId={sessionId} />;
+            if (x.k === 'plan') return <Plan key={x.key} plan={x.plan} busy={block.running} />;
+            if (x.k === 'note') return <div key={x.key} className="muted small">{x.text}</div>;
+            return null;
+          })}
+          {block.running && liveThought?.trim() && <ModernThinking text={liveThought} live />}
+        </div>
+      )}
+    </div>
+  );
 }
 
 const WAITING_PHRASE_KEYS = [
@@ -2216,12 +2480,14 @@ export const ChatView = memo(function ChatView({
   const prevEventsStateRef = useRef<{ key: string | null; len: number }>({ key: scrollKey, len: events.length });
   const liveText = [...live.values()].join('').replace(INVISIBLE, '');
   const liveThought = [...(liveThinking?.values() ?? [])].join('');
+  const busy = info && (info.status === 'running' || info.status === 'starting');
+  const isBotChat = info?.bot?.role === 'bot';
   const shown = useMemo(() => items.slice(Math.max(0, items.length - limit)), [items, limit]);
   const blocks: MBlock[] = useMemo(() => {
     // Task-type tool calls are shown by the task list instead; failed ones are shown as usual
     const list = shown.filter((x) => !(x.k === 'tool' && isPlanTool(x.name, x.input) && !x.result?.isError));
-    return groupRuns(list);
-  }, [shown]);
+    return isBotChat ? groupBotTurns(list, liveText, liveThought, !!busy) : groupRuns(list);
+  }, [shown, isBotChat, liveText, liveThought, busy]);
   // Only tools in the last turn (which has no turn end yet) can still be running
   const lastLimitKey = useMemo(() => {
     for (let i = items.length - 1; i >= 0; i--) {
@@ -2233,7 +2499,6 @@ export const ChatView = memo(function ChatView({
   }, [items]);
   const lastTurnEnd = useMemo(() => shown.map((x) => x.k).lastIndexOf('turn'), [shown]);
   const liveKeys = useMemo(() => new Set(shown.slice(lastTurnEnd + 1).map((x) => x.key)), [shown, lastTurnEnd]);
-  const busy = info && (info.status === 'running' || info.status === 'starting');
   const compactingTail = info?.status === 'running' && isCompactingAtTail(blocks, activeCompactKey);
   // When new content last arrived (in local time, unaffected by the host's clock skew)
   const lastChange = useRef(Date.now());
@@ -2576,6 +2841,7 @@ export const ChatView = memo(function ChatView({
   // The last group counts as running (expanded, timed) while it's in this turn and the reply body hasn't started
   const lastBlock = blocks[blocks.length - 1];
   const tailGroup = lastBlock?.k === 'group' && !!busy && !liveText.trim() && liveKeys.has(lastBlock.items[0].key) ? lastBlock : null;
+  const tailBotProc = lastBlock?.k === 'bot_process' && lastBlock.running ? lastBlock : null;
   const lastTurnKey = useMemo(() => {
     for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].k === 'turn') return blocks[i].key;
     return '';
@@ -2583,6 +2849,54 @@ export const ChatView = memo(function ChatView({
 
 
   const host = useStore((st) => (hostId ? st.hosts.find((h) => h.config.id === hostId)?.config : undefined));
+
+  const ONBOARDING_WAIT_MS = 20_000;
+  const onboardingSeenRef = useRef<{ id: string; at: number } | null>(null);
+  if (info?.id && onboardingSeenRef.current?.id !== info.id) {
+    onboardingSeenRef.current = { id: info.id, at: Date.now() };
+  }
+  const [onboardingTick, setOnboardingTick] = useState(0);
+  const computeOnboardingElapsed = () => {
+    if (!info?.createdAt) return ONBOARDING_WAIT_MS;
+    const now = Date.now();
+    const seenAt = onboardingSeenRef.current?.id === info.id ? onboardingSeenRef.current.at : now;
+    const localElapsed = Math.max(0, now - seenAt);
+    const rawElapsed = now - info.createdAt;
+    // Host clock ahead of client clock: anchor on local first-seen time so the spinner cannot stick indefinitely.
+    if (info.createdAt > seenAt + 2_000 || rawElapsed < 0) {
+      return localElapsed;
+    }
+    const clampedElapsed = Math.max(0, rawElapsed);
+    // Remote host clock behind client clock by >20s: allow up to 20s local wait for a freshly created un-exited Bot session.
+    const hostSpan = Math.max(0, (info.updatedAt ?? info.createdAt) - info.createdAt);
+    if (
+      clampedElapsed >= ONBOARDING_WAIT_MS &&
+      host?.kind !== 'local' &&
+      info.status !== 'exited' &&
+      info.status !== 'error' &&
+      hostSpan < ONBOARDING_WAIT_MS
+    ) {
+      return localElapsed;
+    }
+    return Math.max(clampedElapsed, localElapsed);
+  };
+  const onboardingElapsed = computeOnboardingElapsed();
+  const onboardingWaiting =
+    blocks.length === 0 &&
+    !busy &&
+    !loading &&
+    !liveText.trim() &&
+    isBotChat &&
+    !!info?.createdAt &&
+    onboardingElapsed < ONBOARDING_WAIT_MS;
+  useEffect(() => {
+    if (!onboardingWaiting || !info?.createdAt) return;
+    const remaining = Math.min(ONBOARDING_WAIT_MS, Math.max(0, ONBOARDING_WAIT_MS - computeOnboardingElapsed()));
+    const timer = window.setTimeout(() => setOnboardingTick((n) => n + 1), remaining + 20);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onboardingWaiting, info?.id, info?.createdAt, onboardingTick]);
+
   const desktopCtx = useMemo(() => (hostId && info?.id ? { hostId, sessionId: info.id } : null), [hostId, info?.id]);
   const imgCtx = useMemo<ImgCtx | null>(
     () => (hostId ? { hostId, hostName: host?.name ?? hostId, local: host?.kind === 'local', cwd: info?.cwd, sessionId: info?.id } : null),
@@ -2620,6 +2934,17 @@ export const ChatView = memo(function ChatView({
         )}
         {blocks.map((it) => {
           switch (it.k) {
+            case 'bot_process':
+              return (
+                <BotProcessFold
+                  key={it.key}
+                  block={it}
+                  liveThought={it === tailBotProc && liveThought ? liveThought : undefined}
+                  cwd={info?.cwd}
+                  hostId={hostId}
+                  sessionId={info?.id}
+                />
+              );
             case 'group':
               return (
                 <ActGroup
@@ -2684,7 +3009,7 @@ export const ChatView = memo(function ChatView({
               );
               const userBubble = (
                 <div
-                  key={ownerSplit ? undefined : it.key}
+                  key={ownerSplit && !isBotChat ? undefined : it.key}
                   data-key={it.key}
                   data-prompt-seq={it.seq}
                   className="msg-user"
@@ -2718,7 +3043,7 @@ export const ChatView = memo(function ChatView({
                   </div>
                 </div>
               );
-              if (!ownerSplit) return userBubble;
+              if (!ownerSplit || isBotChat) return userBubble;
               return (
                 <Fragment key={it.key}>
                   <div className="msg-engine">
@@ -2808,14 +3133,37 @@ export const ChatView = memo(function ChatView({
               return <MemoryEventCard key={it.key} ev={it.ev} hostId={hostId} cwd={info?.cwd} />;
             case 'console_action':
               return <ConsoleActionCard key={it.key} ev={it.ev} hostId={hostId} />;
+            case 'connector_offer':
+              return <ConnectorOfferCard key={it.key} ev={it.ev} hostId={hostId} />;
+            case 'bot_memory_receipt':
+              return <BotMemoryReceiptRow key={it.key} ev={it.ev} hostId={hostId} />;
           }
         })}
-        {liveThought && !liveText && !tailGroup && <ActGroup key="live-think" items={[]} running end={null} liveThought={liveThought} />}
+        {!isBotChat && liveThought && !liveText && !tailGroup && <ActGroup key="live-think" items={[]} running end={null} liveThought={liveThought} />}
+        {isBotChat && liveThought && !liveText && !tailBotProc && (
+          <BotProcessFold
+            key="live-bot-think"
+            block={{ k: 'bot_process', key: 'live-bot-think', items: [], enginePrefixes: [], startTs: lastChange.current, endTs: null, hasFinalReply: false, running: true }}
+            liveThought={liveThought}
+            cwd={info?.cwd}
+            hostId={hostId}
+            sessionId={info?.id}
+          />
+        )}
         {liveText.trim() && <LiveMarkdown text={liveText} />}
-        {busy && !compactingTail && !liveText.trim() && !liveThought && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
+        {busy && !compactingTail && !liveText.trim() && !liveThought && !tailBotProc && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
           <ModernWaiting key={lastChange.current} since={lastChange.current} starting={info?.status === 'starting'} />
         )}
-        {items.length === 0 && !busy && !loading && <div className="empty">{t('sendAMessageToStart')}</div>}
+        {blocks.length === 0 && !busy && !loading && !liveText.trim() && (
+          onboardingWaiting ? (
+            <div className="empty bot-greeting-wait">
+              <span className="spinner mini" />
+              <span>{tBots('botOnboardingWaiting')}</span>
+            </div>
+          ) : (
+            <div className="empty">{isBotChat ? tBots('botEmptyChatHint') : t('sendAMessageToStart')}</div>
+          )
+        )}
         {away && (
           <button className="jump-bottom" title={t('jumpToBottom')} onClick={() => toBottom(true)}>
             <Icon name="arrow-down" size={16} />

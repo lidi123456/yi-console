@@ -1051,6 +1051,8 @@ impl Hub {
         self.memories.release_proxy(sid);
         self.session_mcp.release_proxy(sid);
         self.review_mcp.release_proxy(sid);
+        self.console_mcp.release_proxy(sid);
+        self.bot_mcp.release_proxy(sid);
         self.clients.release_proxies(sid);
         if let Some(h) = handoff {
             let mut turn_rt = rt.turn.lock().unwrap();

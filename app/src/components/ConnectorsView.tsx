@@ -1,372 +1,699 @@
-// Bot connectors page (desktop app only): installed connectors and their instances. A trigger or notify instance is a
-// configured copy of a connector (one schedule, one session watcher...); Bots pick instances in their editor.
-// Connectors other than the built-in ones are WASM packages (.yiconnector) installed here after a permission review.
+// Purified Global A2 External App Directory & Multi-Account Management Sheets (v4).
+// Shows ONLY external app connectors (built-in triggers & App notifications live in Bot Details;
+// developer-only connectors such as `example-echo` appear only when Developer Mode is enabled).
+// Developer controls (YCP gateway, custom standalone WS connector, install from folder/Git, dev mode)
+// live tucked inside the top-right `⋯` menu.
 
-import { useContext, useEffect, useState } from 'react';
-import { getT, isEn, useLang } from '../i18n';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { useBack } from '../back';
+import { getT, useLang } from '../i18n';
 import { errorToast, toast } from '../store';
-import { SourceHosts, useSourceHosts } from './BotsSection';
-import { useBotCall, useBotList, useBotSource, type OutboxRow, type ConnectorInstance, type ConnectorManifest, type SchemaProp } from '../bots';
-import { askConfirm, openMenu, type MenuItem } from './Overlay';
+import { lsGet, lsSet, timeAgo } from '../util';
+import {
+  CONNECTORS_CHANGED_EVENT,
+  formatCommandArgv,
+  normSrc,
+  parseCommandArgv,
+  refreshBots,
+  useBotCall,
+  useBotList,
+  useBotSource,
+  type ActionPolicy,
+  type BotEntry,
+  type ConnectorBinding,
+  type ConnectorToolDef,
+  type ConnectorsOverview,
+  type DiscoveredManifest,
+  type ExternalConnector,
+  type ExternalConnectorEntry,
+  type GatewayStatus,
+  type OutboxRow,
+  type PolicyDecision,
+  type SchemaProp,
+} from '../bots';
+import { fmtTime } from './BotActivity';
+import { askConfirm, askText, openMenu } from './Overlay';
 import { Icon } from './Icon';
-import { Switch } from './settings/primitives';
+import {
+  ConnectorAppIcon,
+  categorySortKey,
+  groupManifests,
+  matchManifestForEntry,
+  resolveExternalMeta,
+  type ManifestAppGroup,
+} from './ConnectorIcons';
+import {
+  ConnectAppModal,
+  SchemaField,
+  TokenRevealModal,
+  appGroupName,
+  appGroupValue,
+  parseConfigObject,
+  schemaDefaults,
+  type ConnectRevealInfo,
+} from './ConnectAppModal';
 
 const t = getT('bots');
+const ALL_SCOPES = ['inbox:write', 'outbox:write', 'mcp:expose', 'interactions:resolve'] as const;
+const DEV_MODE_KEY = 'conn-dev-mode';
 
-type Health = Record<string, { state: string; detail: string; at?: number }>;
-
-type LabelMap = Record<string, string>;
-export type LocalProp = SchemaProp & {
-  'x-en'?: { title?: string; description?: string; 'x-labels'?: LabelMap };
-  /** Either per-language arrays in enum order (built-ins) or a value → label map (zh), with x-en.x-labels in English */
-  'x-labels'?: { zh: string[]; en: string[] } | LabelMap;
-};
-
-const tr = (m: { zh: string; en: string }) => (isEn() ? m.en || m.zh : m.zh || m.en);
-
-function propTitle(k: string, p: LocalProp) {
-  return (isEn() ? p['x-en']?.title : undefined) ?? p.title ?? k;
-}
-
-function propHint(p: LocalProp) {
-  return (isEn() ? p['x-en']?.description : undefined) ?? p.description;
-}
-
-function optionLabel(p: LocalProp, opt: string, i: number) {
-  const l = p['x-labels'];
-  if (l && Array.isArray((l as { zh?: unknown }).zh)) {
-    const arrays = l as { zh: string[]; en: string[] };
-    return arrays[isEn() ? 'en' : 'zh']?.[i] ?? opt;
+async function copyClip(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast(t('copiedLabel', { label }), 'info');
+  } catch {
+    toast(t('copyFailed'), 'error');
   }
-  if (isEn()) return p['x-en']?.['x-labels']?.[opt] ?? opt;
-  return (l as LabelMap | undefined)?.[opt] ?? opt;
 }
 
-export function Field({ k, p, value, onChange }: { k: string; p: LocalProp; value: unknown; onChange: (v: unknown) => void }) {
-  const hosts = useContext(SourceHosts);
-  const title = propTitle(k, p);
-  const hint = propHint(p);
-  let input: React.ReactNode;
-  if (p.type === 'boolean') {
-    return (
-      <div className="row" style={{ justifyContent: 'space-between', padding: '2px 0' }}>
-        <div className="min0">
-          <div className="field-lbl">{title}</div>
-          {hint && <div className="muted small">{hint}</div>}
-        </div>
-        <Switch checked={!!value} onChange={(v) => onChange(v)} />
-      </div>
-    );
-  } else if (p.type === 'array' && p.items?.enum) {
-    const cur = Array.isArray(value) ? (value as string[]) : ((p.default as string[]) ?? []);
-    input = (
-      <div className="row wrap" style={{ gap: 6 }}>
-        {p.items.enum.map((opt, i) => {
-          const on = cur.includes(opt);
-          return (
-            <button
-              key={opt}
-              type="button"
-              aria-pressed={on}
-              className={`ui-chip ${on ? 'active' : ''}`}
-              onClick={() => onChange(on ? cur.filter((x) => x !== opt) : [...cur, opt])}
-            >
-              {on && <Icon name="check" size={11} />}
-              <span>{optionLabel(p, opt, i)}</span>
-            </button>
-          );
-        })}
-      </div>
-    );
-  } else if (p.type === 'array') {
-    // A list of strings, one per line
-    const cur = Array.isArray(value) ? (value as string[]).join('\n') : '';
-    input = (
-      <textarea
-        rows={3}
-        className="mono"
-        value={cur}
-        onChange={(e) =>
-          onChange(
-            e.target.value
-              .split('\n')
-              .map((x) => x.trim())
-              .filter(Boolean),
-          )
-        }
-      />
-    );
-  } else if (p.enum) {
-    input = (
-      <select value={String(value ?? p.default ?? '')} onChange={(e) => onChange(e.target.value)}>
-        {p.enum.map((o, i) => (
-          <option key={o} value={o}>
-            {optionLabel(p, o, i)}
-          </option>
-        ))}
-      </select>
-    );
-  } else if (p['x-ui'] === 'host') {
-    input = (
-      <select value={String(value ?? '')} onChange={(e) => onChange(e.target.value || undefined)}>
-        <option value="">{t('allHosts')}</option>
-        {hosts.map((h) => (
-          <option key={h.config.id} value={h.config.id}>
-            {h.config.name}
-          </option>
-        ))}
-      </select>
-    );
-  } else if (p['x-ui'] === 'textarea') {
-    input = <textarea rows={4} value={String(value ?? '')} onChange={(e) => onChange(e.target.value)} />;
-  } else if (p.type === 'number' || p.type === 'integer') {
-    input = (
-      <input
-        type="number"
-        step={p.type === 'integer' ? 1 : undefined}
-        value={value === undefined || value === null ? '' : String(value)}
-        onChange={(e) => {
-          if (e.target.value === '') return onChange(undefined);
-          const n = Number(e.target.value);
-          onChange(p.type === 'integer' ? Math.round(n) : n);
-        }}
-      />
-    );
-  } else {
-    input = (
-      <input
-        type={p['x-secret'] ? 'password' : 'text'}
-        className={p['x-ui'] === 'cron' ? 'mono' : undefined}
-        value={String(value ?? '')}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    );
+function capLabel(c: string): string {
+  switch (c) {
+    case 'inbox':
+      return t('capInbox');
+    case 'outbox':
+      return t('capOutbox');
+    case 'outbox.interactive':
+      return t('capInteractive');
+    case 'outbox.update':
+      return t('capUpdate');
+    case 'mcp':
+      return t('capMcp');
+    case 'tools':
+      return t('capTools');
+    case 'context.read':
+      return t('capContext');
+    case 'media.fetch':
+      return t('capMedia');
+    default:
+      return c;
   }
-  return (
-    <label>
-      {title}
-      {input}
-      {hint && <span className="muted small">{hint}</span>}
-    </label>
-  );
 }
 
-function InstanceEditor({
-  inst,
-  manifest,
-  health,
-  onDone,
-}: {
-  inst: ConnectorInstance;
-  manifest: ConnectorManifest;
-  health?: Health[string];
-  onDone: () => void;
-}) {
+function categoryLabel(cat: string): string {
+  switch (cat) {
+    case 'messaging':
+      return t('catMessaging');
+    case 'productivity':
+      return t('catProductivity');
+    case 'automation':
+      return t('catAutomation');
+    case 'developer':
+      return t('catDeveloper');
+    default:
+      return cat.charAt(0).toUpperCase() + cat.slice(1);
+  }
+}
+
+function outboxStateLabel(s: string) {
+  switch (s) {
+    case 'sent':
+      return t('outboxSent');
+    case 'leased':
+      return t('outboxLeased');
+    case 'gone':
+      return t('outboxGone');
+    case 'failed':
+      return t('outboxFailed');
+    default:
+      return t('outboxPending');
+  }
+}
+
+function riskLabel(r: string) {
+  if (r === 'read') return t('toolReadOnly');
+  if (r === 'destructive') return t('toolDestructive');
+  return t('toolWrites');
+}
+
+function defaultDecisionForRisk(policy: ActionPolicy | undefined, risk: string): PolicyDecision {
+  if (risk === 'read') return policy?.toolRead ?? 'auto';
+  if (risk === 'destructive') return policy?.toolDestructive ?? 'confirm';
+  return policy?.toolWrite ?? 'confirm';
+}
+
+/** Recent outbound deliveries & one-click retry */
+function DeliveriesPanel({ connectorId }: { connectorId: string }) {
   const botCall = useBotCall();
-  const [v, setV] = useState(inst);
-  const [saving, setSaving] = useState(false);
-  const props = (manifest.config.properties ?? {}) as Record<string, LocalProp>;
-  const save = async () => {
-    setSaving(true);
+  const [rows, setRows] = useState<OutboxRow[] | null>(null);
+  const [retrying, setRetrying] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+
+  const load = () => {
+    const reqId = ++reqIdRef.current;
+    return botCall<{ items: OutboxRow[] }>('connectors.outbox', { connectorId, limit: 40 })
+      .then((r) => {
+        if (reqId !== reqIdRef.current) return;
+        setRows(r.items ?? []);
+      })
+      .catch((e) => {
+        if (reqId !== reqIdRef.current) return;
+        errorToast(e);
+      });
+  };
+
+  useEffect(() => {
+    setRows(null);
+    void load();
+    return () => {
+      reqIdRef.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connectorId]);
+
+  const retry = async (id: string) => {
+    setRetrying(id);
     try {
-      await botCall('connectors.saveInstance', { instance: v });
-      toast(t('saved'));
-      onDone();
+      await botCall('connectors.retryOutbox', { id });
+      await load();
     } catch (e) {
       errorToast(e);
     } finally {
-      setSaving(false);
+      setRetrying(null);
     }
   };
-  const remove = async () => {
-    if (!(await askConfirm({ title: t('deleteInstanceTitle', { name: inst.name }), danger: true }))) return;
+
+  return (
+    <div className="conn-tab-panel">
+      <div className="conn-drawer-head">
+        <strong>{t('deliveriesTitle')}</strong>
+        <button type="button" className="icon-btn" title={t('refresh')} onClick={load}>
+          <Icon name="refresh" size={13} />
+        </button>
+      </div>
+      {!rows ? (
+        <p className="muted small">{t('loading')}</p>
+      ) : rows.length === 0 ? (
+        <p className="muted small">{t('outboxEmpty')}</p>
+      ) : (
+        <div className="bot-outbox-list">
+          {rows.map((o) => (
+            <div key={o.id} className="bot-outbox-row">
+              <span className="muted small">{fmtTime(o.createdAt)}</span>
+              <span className={`pill bot-outbox-${o.state}`}>{outboxStateLabel(o.state)}</span>
+              <span className="bot-outbox-text truncate" title={o.payload?.text ?? ''}>
+                {o.payload?.text || o.id}
+              </span>
+              {o.attempts > 1 && <span className="muted small">{t('outboxRetry', { n: o.attempts })}</span>}
+              {o.error && (
+                <span className="muted small truncate" title={o.error}>
+                  {o.error}
+                </span>
+              )}
+              {(o.state === 'failed' || o.state === 'pending') && (
+                <button
+                  type="button"
+                  className="btn small"
+                  disabled={retrying === o.id}
+                  onClick={() => retry(o.id)}
+                >
+                  {t('retryOutbox')}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** User-facing Capabilities & Per-Tool Autonomy switches (Auto / Confirm / Deny), with JSON debugger tucked away. */
+function CapabilitiesPanel({
+  entry,
+  bots,
+  src,
+  devMode,
+}: {
+  entry: ExternalConnectorEntry;
+  bots: BotEntry[];
+  src: string;
+  devMode: boolean;
+}) {
+  const botCall = useBotCall();
+  const servers = entry.live?.mcpServers ?? [];
+  const boundBots = useMemo(
+    () => bots.filter((b) => entry.bindings.some((x) => x.botId === b.config.id && x.enabled)),
+    [bots, entry.bindings],
+  );
+  const [targetBotId, setTargetBotId] = useState<string>(() => boundBots[0]?.config.id ?? '');
+  useEffect(() => {
+    if (!boundBots.some((b) => b.config.id === targetBotId)) {
+      setTargetBotId(boundBots[0]?.config.id ?? '');
+    }
+  }, [boundBots, targetBotId]);
+
+  const activeBot = useMemo(
+    () => boundBots.find((b) => b.config.id === targetBotId) ?? boundBots[0] ?? null,
+    [boundBots, targetBotId],
+  );
+
+  const [tools, setTools] = useState<ConnectorToolDef[] | null>(null);
+  const [errors, setErrors] = useState<{ name: string; error: string }[]>([]);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [showDebug, setShowDebug] = useState(devMode);
+  const [selectedTool, setSelectedTool] = useState<{ server: string; name: string } | null>(null);
+  const [inputJson, setInputJson] = useState('{}');
+  const [running, setRunning] = useState(false);
+  const [output, setOutput] = useState<string | null>(null);
+
+  const reqIdRef = useRef(0);
+
+  const loadTools = () => {
+    const reqId = ++reqIdRef.current;
+    if (servers.length === 0) {
+      setTools([]);
+      setErrors([]);
+      return;
+    }
+    setTools(null);
+    botCall<{
+      servers?: { server: { name: string }; tools: ConnectorToolDef[]; error?: string }[];
+      tools?: ConnectorToolDef[];
+    }>('connectors.tools', { connectorId: entry.connector.id })
+      .then((res) => {
+        if (reqId !== reqIdRef.current) return;
+        const list = res.tools ?? [];
+        setTools(list);
+        setErrors(
+          (res.servers ?? [])
+            .filter((s) => s.error)
+            .map((s) => ({ name: s.server.name, error: s.error! })),
+        );
+        if (list.length > 0) {
+          setSelectedTool((cur) => {
+            if (cur && list.some((tl) => (tl.server ?? servers[0]?.name ?? '') === cur.server && tl.name === cur.name)) {
+              return cur;
+            }
+            return { server: list[0].server ?? servers[0]?.name ?? '', name: list[0].name };
+          });
+        } else {
+          setSelectedTool(null);
+        }
+      })
+      .catch((e) => {
+        if (reqId !== reqIdRef.current) return;
+        setTools([]);
+        errorToast(e);
+      });
+  };
+
+  useEffect(() => {
+    loadTools();
+    return () => {
+      reqIdRef.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [entry.connector.id, servers.length]);
+
+  const setToolPolicy = async (toolKey: string, decision: PolicyDecision) => {
+    if (!activeBot) return;
+    setSavingKey(toolKey);
     try {
-      await botCall('connectors.deleteInstance', { id: inst.id });
-      onDone();
+      const nextPolicy: ActionPolicy = {
+        replyOwner: activeBot.config.policy?.replyOwner ?? 'auto',
+        replyExternal: activeBot.config.policy?.replyExternal ?? 'confirm',
+        sendExternal: activeBot.config.policy?.sendExternal ?? 'confirm',
+        spawnReadonlyTask: activeBot.config.policy?.spawnReadonlyTask ?? 'auto',
+        spawnMutateTask: activeBot.config.policy?.spawnMutateTask ?? 'confirm',
+        toolRead: activeBot.config.policy?.toolRead ?? 'auto',
+        toolWrite: activeBot.config.policy?.toolWrite ?? 'confirm',
+        toolDestructive: activeBot.config.policy?.toolDestructive ?? 'confirm',
+        toolOverrides: {
+          ...(activeBot.config.policy?.toolOverrides ?? {}),
+          [toolKey]: decision,
+        },
+      };
+      await botCall('bots.save', { config: { ...activeBot.config, policy: nextPolicy } });
+      await refreshBots(src);
     } catch (e) {
       errorToast(e);
+    } finally {
+      setSavingKey(null);
     }
   };
+
+  const runTool = async () => {
+    if (!selectedTool) return;
+    const parsed = parseConfigObject(inputJson);
+    if (!parsed) {
+      toast(t('invalidJson'), 'error');
+      return;
+    }
+    setRunning(true);
+    setOutput(null);
+    try {
+      const res = await botCall('connectors.callTool', {
+        connectorId: entry.connector.id,
+        server: selectedTool.server,
+        name: selectedTool.name,
+        arguments: parsed,
+      });
+      setOutput(JSON.stringify(res, null, 2));
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setRunning(false);
+    }
+  };
+
   return (
-    <div className="card">
-      <div className="card-title">
-        {inst.id ? inst.name : t('newInstance', { plugin: tr(manifest.name) })}
-        {health && health.state !== 'ok' && <span className="pill pill-err" title={health.detail}>{health.detail || health.state}</span>}
-      </div>
-      <div className="form">
-        <label>
-          {t('instanceName')}
-          <input value={v.name} placeholder={tr(manifest.name)} onChange={(e) => setV({ ...v, name: e.target.value })} />
-        </label>
-        <label className="check">
-          <input type="checkbox" checked={v.enabled} onChange={(e) => setV({ ...v, enabled: e.target.checked })} />
-          {t('instanceEnabled')}
-        </label>
-        {Object.entries(props).map(([k, p]) => (
-          <Field key={k} k={k} p={p} value={v.config[k]} onChange={(x) => setV({ ...v, config: { ...v.config, [k]: x } })} />
-        ))}
+    <div className="conn-tab-panel">
+      <div className="conn-drawer-head">
+        <strong>{t('capabilitiesAndPermsTitle')}</strong>
         <div className="row">
-          <button className="btn primary" disabled={saving} onClick={save}>
-            {t('save')}
+          {boundBots.length > 1 && (
+            <select
+              className="conn-bot-select"
+              value={activeBot?.config.id ?? ''}
+              onChange={(e) => setTargetBotId(e.target.value)}
+            >
+              {boundBots.map((b) => (
+                <option key={b.config.id} value={b.config.id}>
+                  {b.config.name}
+                </option>
+              ))}
+            </select>
+          )}
+          <button type="button" className="icon-btn" title={t('refresh')} onClick={loadTools}>
+            <Icon name="refresh" size={13} />
           </button>
-          <button className="btn" onClick={onDone}>
-            {t('cancel')}
+        </div>
+      </div>
+
+      <p className="muted small">
+        {activeBot
+          ? t('capabilitiesPolicyHint', { bot: activeBot.config.name })
+          : t('capabilitiesNoBotHint')}
+      </p>
+
+      {errors.map((e) => (
+        <div key={e.name} className="bot-card-err small">
+          {t('mcpServerError', { name: e.name, error: e.error })}
+        </div>
+      ))}
+
+      {servers.length === 0 ? (
+        <p className="muted small">{t('noMcpServers')}</p>
+      ) : tools === null ? (
+        <p className="muted small">{t('loading')}</p>
+      ) : tools.length === 0 ? (
+        <p className="muted small">{t('noTools')}</p>
+      ) : (
+        <div className="conn-cap-list">
+          {tools.map((tl) => {
+            const srvName = tl.server ?? servers[0]?.name ?? '';
+            const toolKey = `${srvName}:${tl.name}`;
+            const defDec = defaultDecisionForRisk(activeBot?.config.policy, tl.risk);
+            const curDec = activeBot?.config.policy?.toolOverrides?.[toolKey] ?? defDec;
+            const busy = savingKey === toolKey;
+            return (
+              <div key={toolKey} className="conn-cap-row">
+                <div className="conn-cap-info">
+                  <div className="row wrap">
+                    <strong className="mono conn-cap-name">{tl.name}</strong>
+                    <span className={`pill ${tl.risk === 'destructive' ? 'pill-attn' : ''}`}>{riskLabel(tl.risk)}</span>
+                  </div>
+                  {tl.description && <div className="muted small conn-cap-desc">{tl.description}</div>}
+                </div>
+                {activeBot && (
+                  <div className="conn-seg" role="radiogroup" aria-label={tl.name}>
+                    {(['auto', 'confirm', 'deny'] as const).map((dec) => (
+                      <button
+                        key={dec}
+                        type="button"
+                        disabled={busy}
+                        className={`conn-seg-btn ${curDec === dec ? `active tone-${dec}` : ''}`}
+                        onClick={() => void setToolPolicy(toolKey, dec)}
+                      >
+                        {dec === 'auto' ? t('segAuto') : dec === 'confirm' ? t('segConfirm') : t('segDeny')}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Tucked developer debug tool runner */}
+      {tools && tools.length > 0 && (
+        <div className="conn-dev-box">
+          <button
+            type="button"
+            className="link-btn small conn-adv-toggle"
+            onClick={() => setShowDebug((v) => !v)}
+          >
+            <Icon name={showDebug ? 'down' : 'chevron'} size={11} /> {t('devToolRunnerToggle')}
           </button>
-          {inst.id && (
-            <button className="btn danger-ghost" onClick={remove}>
-              {t('delete')}
-            </button>
+          {showDebug && (
+            <div className="conn-tool-runner">
+              <div className="field">
+                <label className="small muted">{t('selectToolLabel')}</label>
+                <select
+                  value={selectedTool ? `${selectedTool.server}:${selectedTool.name}` : ''}
+                  onChange={(e) => {
+                    const idx = e.target.value.indexOf(':');
+                    if (idx >= 0) {
+                      setSelectedTool({
+                        server: e.target.value.slice(0, idx),
+                        name: e.target.value.slice(idx + 1),
+                      });
+                    }
+                  }}
+                >
+                  {tools.map((tl) => {
+                    const srv = tl.server ?? servers[0]?.name ?? '';
+                    const key = `${srv}:${tl.name}`;
+                    return (
+                      <option key={key} value={key}>
+                        {key}
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+              <label className="small muted">{t('toolTestInput')}</label>
+              <textarea
+                className="mono"
+                rows={3}
+                value={inputJson}
+                onChange={(e) => setInputJson(e.target.value)}
+              />
+              <div className="row">
+                <button type="button" className="btn small primary" disabled={running || !selectedTool} onClick={runTool}>
+                  <Icon name="play" size={12} /> {t('runToolTest')}
+                </button>
+              </div>
+              {output !== null && <pre className="bot-approval-input">{output}</pre>}
+            </div>
           )}
         </div>
-      </div>
+      )}
     </div>
   );
 }
 
-function capLabel(c: string) {
-  const labels: Record<string, string> = {
-    trigger: t('capTrigger'),
-    notify: t('capNotify'),
-    reply: t('capReply'),
-    context: t('capContext'),
-    tools: t('capTools'),
-  };
-  return labels[c] ?? c;
-}
-
-const fmtTime = (ms: number) => new Date(ms).toLocaleString();
-
-/** Recent outgoing messages of one instance */
-function Outbox({ instanceId }: { instanceId: string }) {
+/** Inline Bot Bindings & Scopes editor tab */
+function BindingsTabPanel({
+  entry,
+  bots,
+  onSaved,
+}: {
+  entry: ExternalConnectorEntry;
+  bots: { id: string; name: string }[];
+  onSaved: () => void;
+}) {
   const botCall = useBotCall();
-  const [rows, setRows] = useState<OutboxRow[] | null>(null);
-  useEffect(() => {
-    botCall<OutboxRow[]>('connectors.outbox', { instanceId, limit: 30 }).then(setRows).catch(errorToast);
-  }, [instanceId]);
-  if (!rows) return <div className="muted small">{t('loading')}</div>;
-  if (!rows.length) return <div className="muted small">{t('outboxEmpty')}</div>;
-  const stateText: Record<string, string> = {
-    pending: t('outboxPending'),
-    sent: t('outboxSent'),
-    gone: t('outboxGone'),
-    failed: t('outboxFailed'),
-  };
-  return (
-    <div className="plugin-sub">
-      {rows.map((r) => (
-        <div key={r.key} className="bot-event" title={r.error ?? undefined}>
-          <span className="muted">{fmtTime(r.createdAt)}</span>
-          <span className={`pill${r.state === 'failed' ? ' pill-err' : ''}`}>{stateText[r.state] ?? r.state}</span>
-          <span className="bot-event-text">
-            {r.kind === 'notify' ? '🔔 ' : ''}
-            {r.text}
-          </span>
-          {r.state === 'pending' && r.attempts > 0 && <span className="muted small">{t('outboxRetry', { n: r.attempts })}</span>}
-        </div>
-      ))}
-    </div>
-  );
-}
+  type Draft = { botId: string; bound: boolean; enabled: boolean; scopes: string[]; metaStr: string };
+  const buildDrafts = (botList: { id: string; name: string }[], bindings: ConnectorBinding[]): Draft[] =>
+    botList.map((b) => {
+      const ex = bindings.find((x) => x.botId === b.id);
+      return {
+        botId: b.id,
+        bound: !!ex,
+        enabled: ex?.enabled ?? true,
+        scopes: ex?.scopes ?? [...ALL_SCOPES],
+        metaStr: JSON.stringify(ex?.meta ?? {}, null, 0),
+      };
+    });
 
-interface ToolInfo {
-  name: string;
-  description: string;
-  readOnly: boolean;
-}
-
-function Tools({ instanceId }: { instanceId: string }) {
-  const botCall = useBotCall();
-  const [tools, setTools] = useState<ToolInfo[] | null>(null);
-  useEffect(() => {
-    botCall<ToolInfo[]>('connectors.tools', { instanceId }).then(setTools).catch(errorToast);
-  }, [instanceId]);
-  if (!tools) return <div className="muted small">{t('loading')}</div>;
-  if (!tools.length) return <div className="muted small">{t('noTools')}</div>;
-  return (
-    <div className="plugin-sub">
-      {tools.map((x) => (
-        <div key={x.name} className="bot-event">
-          <span className="mono">{x.name}</span>
-          <span className="bot-event-text muted">{x.description}</span>
-          <span className="pill">{x.readOnly ? t('toolReadOnly') : t('toolWrites')}</span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-interface Inspected {
-  token: string;
-  manifest: ConnectorManifest;
-  installed: ConnectorManifest | null;
-  added: { net: string[]; exec: string[] };
-}
-
-/** The permission review before a package is written */
-function Review({ r, onDone }: { r: Inspected; onDone: (installed: boolean) => void }) {
-  const botCall = useBotCall();
-  const m = r.manifest;
+  const dirtyRef = useRef(false);
+  const prevConnectorIdRef = useRef(entry.connector.id);
+  const [drafts, setDrafts] = useState<Draft[]>(() => buildDrafts(bots, entry.bindings));
+  const [showScopes, setShowScopes] = useState(false);
   const [busy, setBusy] = useState(false);
-  const install = async () => {
+
+  useEffect(() => {
+    const switched = prevConnectorIdRef.current !== entry.connector.id;
+    if (switched) {
+      prevConnectorIdRef.current = entry.connector.id;
+      dirtyRef.current = false;
+    }
+    if (switched || !dirtyRef.current) {
+      setDrafts(buildDrafts(bots, entry.bindings));
+    }
+  }, [entry.connector.id, entry.bindings, bots]);
+
+  const patch = (botId: string, fn: (d: Draft) => Draft) => {
+    dirtyRef.current = true;
+    setDrafts((prev) => prev.map((d) => (d.botId === botId ? fn(d) : d)));
+  };
+
+  const save = async () => {
+    const payload: Array<Partial<ConnectorBinding>> = [];
+    for (const d of drafts) {
+      if (!d.bound) continue;
+      const meta = parseConfigObject(d.metaStr);
+      if (!meta) {
+        toast(t('invalidJson'), 'error');
+        return;
+      }
+      payload.push({ botId: d.botId, enabled: d.enabled, scopes: d.scopes, meta });
+    }
     setBusy(true);
     try {
-      await botCall('connectors.install', { token: r.token });
-      toast(t('pluginInstalled', { name: tr(m.name) }));
-      onDone(true);
+      await botCall('connectors.saveBindings', { connectorId: entry.connector.id, bindings: payload });
+      dirtyRef.current = false;
+      toast(t('saved'), 'info');
+      onSaved();
     } catch (e) {
       errorToast(e);
+    } finally {
       setBusy(false);
     }
   };
-  const isNew = (kind: 'net' | 'exec', v: string) => r.added[kind].includes(v);
+
   return (
-    <div className="card plugin-review">
-      <div className="card-title">
-        <Icon name="shield" size={14} />
-        {r.installed ? t('reviewUpdate', { name: tr(m.name), from: r.installed.version, to: m.version }) : t('reviewInstall', { name: tr(m.name), version: m.version })}
+    <div className="conn-tab-panel">
+      <div className="row">
+        <p className="muted small grow">{t('bindingsHint')}</p>
+        <button type="button" className="link-btn small" onClick={() => setShowScopes((v) => !v)}>
+          {showScopes ? t('hideAdvancedScopes') : t('showAdvancedScopes')}
+        </button>
       </div>
-      <p className="muted small">{tr(m.description)}</p>
-      <div className="form">
-        <div>
-          <div className="small">{t('permNet')}</div>
-          {m.permissions.net.length ? (
-            <div className="row wrap">
-              {m.permissions.net.map((h) => (
-                <span key={h} className={`pill mono${isNew('net', h) && r.installed ? ' pill-warn' : ''}`}>
-                  {h}
-                  {isNew('net', h) && r.installed ? ` · ${t('permNew')}` : ''}
-                </span>
-              ))}
-            </div>
-          ) : (
-            <div className="muted small">{t('permNone')}</div>
-          )}
-        </div>
-        <div>
-          <div className="small">{t('permExec')}</div>
-          {m.permissions.exec.length ? (
-            <>
-              <div className="row wrap">
-                {m.permissions.exec.map((c) => (
-                  <span key={c} className="pill pill-err mono">
-                    {c}
-                    {isNew('exec', c) && r.installed ? ` · ${t('permNew')}` : ''}
-                  </span>
-                ))}
+      {bots.length === 0 ? (
+        <p className="muted small">{t('noBots')}</p>
+      ) : (
+        <div className="conn-bindings-list">
+          {drafts.map((d) => {
+            const botName = bots.find((b) => b.id === d.botId)?.name ?? d.botId;
+            return (
+              <div key={d.botId} className={`conn-binding-card ${d.bound ? '' : 'off'}`}>
+                <div className="row">
+                  <label className="row check">
+                    <input
+                      type="checkbox"
+                      checked={d.bound}
+                      onChange={(e) => patch(d.botId, (x) => ({ ...x, bound: e.target.checked }))}
+                    />
+                    <strong>{botName}</strong>
+                  </label>
+                  <span className="bot-bar-fill" />
+                  {d.bound && (
+                    <label className="row check small">
+                      <input
+                        type="checkbox"
+                        checked={d.enabled}
+                        onChange={(e) => patch(d.botId, (x) => ({ ...x, enabled: e.target.checked }))}
+                      />
+                      {t('instanceEnabled')}
+                    </label>
+                  )}
+                </div>
+                {d.bound && showScopes && (
+                  <>
+                    <div className="row wrap">
+                      {ALL_SCOPES.map((sc) => {
+                        const has = d.scopes.includes(sc);
+                        return (
+                          <label key={sc} className="pill mono conn-check-pill">
+                            <input
+                              type="checkbox"
+                              checked={has}
+                              onChange={() =>
+                                patch(d.botId, (x) => ({
+                                  ...x,
+                                  scopes: has ? x.scopes.filter((s) => s !== sc) : [...x.scopes, sc],
+                                }))
+                              }
+                            />
+                            {sc}
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <input
+                      className="mono small"
+                      value={d.metaStr}
+                      onChange={(e) => patch(d.botId, (x) => ({ ...x, metaStr: e.target.value }))}
+                      placeholder='{"chatId": "..."}'
+                    />
+                  </>
+                )}
               </div>
-              <div className="small plugin-danger">{t('permExecWarn')}</div>
-            </>
-          ) : (
-            <div className="muted small">{t('permNone')}</div>
-          )}
+            );
+          })}
         </div>
-        <div className="muted small">{t('permSandbox')}</div>
+      )}
+      {bots.length > 0 && (
         <div className="row">
-          <button className="btn primary" disabled={busy} onClick={install}>
-            {r.installed ? t('update') : t('install')}
+          <span className="bot-bar-fill" />
+          <button type="button" className="btn small primary" disabled={busy} onClick={save}>
+            {t('save')}
           </button>
-          <button className="btn" disabled={busy} onClick={() => onDone(false)}>
-            {t('cancel')}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Focused YCP Gateway Settings Modal (opened from top-right `⋯` menu) */
+function GatewayModal({
+  gateway,
+  onEditPort,
+  onClose,
+}: {
+  gateway: GatewayStatus;
+  onEditPort: () => void;
+  onClose: () => void;
+}) {
+  useBack(true, onClose);
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal conn-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <div className="bot-ref-head">
+          <div className="row">
+            <span className={`conn-dot ${gateway.running ? 'ok' : 'err'}`} />
+            <strong>{t('ycpGatewayTitle')}</strong>
+            <span className="pill mono">{t('ycpVersionBadge', { v: gateway.protocolVersion })}</span>
+          </div>
+          <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+        <p className="muted small">{t('ycpOverviewHint')}</p>
+        <div className="conn-detail-box">
+          <dl className="bot-kv">
+            <dt>{t('gatewayUrl')}</dt>
+            <dd className="mono">{gateway.url || t('gatewayStopped')}</dd>
+            <dt>{t('discoveryFile')}</dt>
+            <dd className="mono small muted">{gateway.discoveryPath}</dd>
+          </dl>
+          {gateway.error && <div className="bot-card-err small">{gateway.error}</div>}
+        </div>
+        <div className="row wrap">
+          {gateway.url && (
+            <button type="button" className="btn small" onClick={() => copyClip(gateway.url, t('gatewayUrl'))}>
+              <Icon name="copy" size={12} /> {t('copyUrl')}
+            </button>
+          )}
+          <button type="button" className="btn small" onClick={onEditPort}>
+            {t('changePort')}
+          </button>
+          <span className="bot-bar-fill" />
+          <button type="button" className="btn small primary" onClick={onClose}>
+            {t('done')}
           </button>
         </div>
       </div>
@@ -374,62 +701,63 @@ function Review({ r, onDone }: { r: Inspected; onDone: (installed: boolean) => v
   );
 }
 
-function readBase64(f: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(String(r.result).replace(/^data:[^,]*,/, ''));
-    r.onerror = () => reject(r.error);
-    r.readAsDataURL(f);
-  });
-}
-
-/** Pick a package (file / URL / path on this computer) and inspect it */
-function InstallPanel({ onInspected, onClose }: { onInspected: (r: Inspected) => void; onClose: () => void }) {
+/** Install a third-party connector extension from a local directory or Git URL */
+function InstallExtensionModal({
+  onInstalled,
+  onClose,
+}: {
+  onInstalled: () => void;
+  onClose: () => void;
+}) {
+  useBack(true, onClose);
   const botCall = useBotCall();
   const [source, setSource] = useState('');
   const [busy, setBusy] = useState(false);
-  const inspect = async (args: Record<string, unknown>) => {
+
+  const install = async () => {
+    const src = source.trim();
+    if (!src) return;
     setBusy(true);
     try {
-      onInspected(await botCall<Inspected>('connectors.inspect', args));
+      const res = await botCall<{ manifest?: { name?: string; id?: string } }>('connectors.install', {
+        source: src,
+      });
+      toast(t('installExtensionOk', { name: res.manifest?.name || res.manifest?.id || src }), 'info');
+      onInstalled();
     } catch (e) {
       errorToast(e);
-    } finally {
       setBusy(false);
     }
   };
-  const fromText = () => {
-    const s = source.trim();
-    if (!s) return;
-    inspect(/^https?:\/\//i.test(s) ? { url: s } : { path: s });
-  };
+
   return (
-    <div className="card">
-      <div className="card-title">{t('installPlugin')}</div>
-      <div className="form">
-        <label>
-          {t('installFile')}
-          <input
-            type="file"
-            accept=".yiconnector,.yiplugin,.zip"
-            disabled={busy}
-            onChange={async (e) => {
-              const f = e.target.files?.[0];
-              e.target.value = '';
-              if (f) inspect({ data: await readBase64(f) });
-            }}
-          />
-        </label>
-        <label>
-          {t('installSource')}
-          <input value={source} placeholder={t('installSourcePlaceholder')} onChange={(e) => setSource(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && fromText()} />
-        </label>
-        <div className="row">
-          <button className="btn primary" disabled={busy || !source.trim()} onClick={fromText}>
-            {t('installNext')}
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal conn-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <div className="bot-ref-head">
+          <strong>{t('installExtensionTitle')}</strong>
+          <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
+            <Icon name="x" size={16} />
           </button>
-          <button className="btn" onClick={onClose}>
+        </div>
+        <p className="muted small">{t('installExtensionHint')}</p>
+        <div className="form">
+          <div className="field">
+            <label>{t('installSourceLabel')}</label>
+            <input
+              className="mono"
+              value={source}
+              onChange={(e) => setSource(e.target.value)}
+              placeholder={t('installSourcePlaceholder')}
+            />
+          </div>
+        </div>
+        <div className="row">
+          <span className="bot-bar-fill" />
+          <button type="button" className="btn" onClick={onClose}>
             {t('cancel')}
+          </button>
+          <button type="button" className="btn primary" disabled={busy || !source.trim()} onClick={() => void install()}>
+            {busy ? t('installingExtension') : t('installExtensionBtn')}
           </button>
         </div>
       </div>
@@ -437,196 +765,1072 @@ function InstallPanel({ onInspected, onClose }: { onInspected: (r: Inspected) =>
   );
 }
 
-export function ConnectorsView({ review: reviewToken }: { review?: string } = {}) {
-  useLang();
-  const src = useBotSource();
+/** Custom / Standalone Connector Create or Edit modal */
+function CustomConnectorModal({
+  initial,
+  manifest,
+  bots,
+  onSaved,
+  onClose,
+}: {
+  initial?: ExternalConnector;
+  manifest?: DiscoveredManifest;
+  bots: { id: string; name: string }[];
+  onSaved: (reveal?: ConnectRevealInfo) => void;
+  onClose: () => void;
+}) {
+  useBack(true, onClose);
   const botCall = useBotCall();
-  const hosts = useSourceHosts(src);
-  const available = useBotList(src) !== null;
-  const [manifests, setManifests] = useState<ConnectorManifest[]>([]);
-  const [health, setHealth] = useState<Health>({});
-  const [disabled, setDisabled] = useState<string[]>([]);
-  const [wasm, setWasm] = useState(true);
-  const [instances, setInstances] = useState<ConnectorInstance[]>([]);
-  const [editing, setEditing] = useState<ConnectorInstance | null>(null);
-  const [installing, setInstalling] = useState(false);
-  const [review, setReview] = useState<Inspected | null>(null);
-  useEffect(() => {
-    if (reviewToken) botCall<Inspected>('connectors.staged', { token: reviewToken }).then(setReview).catch(errorToast);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reviewToken]);
-  /** instance id → which detail is open */
-  const [detail, setDetail] = useState<{ id: string; kind: 'outbox' | 'tools' } | null>(null);
-  const load = () => {
-    botCall<{ connectors: ConnectorManifest[]; health: Health; disabled: string[]; wasm: boolean }>('connectors.list')
-      .then((r) => {
-        setManifests(r.connectors);
-        setHealth(r.health);
-        setDisabled(r.disabled ?? []);
-        setWasm(r.wasm !== false);
-      })
-      .catch(errorToast);
-    botCall<ConnectorInstance[]>('connectors.instances').then(setInstances).catch(errorToast);
-  };
-  useEffect(() => {
-    if (available) load();
-  }, [available, src]);
+  const isEdit = !!initial;
 
-  if (!available) return <div className="page muted">{t('desktopOnly')}</div>;
+  const { schemaProps, schemaReqSet } = useMemo(() => {
+    const schema = manifest?.configSchema as { required?: string[]; properties?: Record<string, SchemaProp> } | undefined;
+    const raw = schema?.properties;
+    return {
+      schemaProps: raw ? (Object.entries(raw) as [string, SchemaProp][]) : [],
+      schemaReqSet: new Set(schema?.required ?? []),
+    };
+  }, [manifest]);
 
-  const startNew = (m: ConnectorManifest) => {
-    const config: Record<string, unknown> = {};
-    for (const [k, p] of Object.entries(m.config.properties ?? {})) if (p.default !== undefined) config[k] = p.default;
-    setEditing({ id: '', connectorId: m.id, name: '', config, enabled: true });
-  };
+  const initialConfig = useMemo<Record<string, unknown>>(() => {
+    if (!initial) return schemaDefaults(manifest);
+    const base: Record<string, unknown> = { ...(initial.config ?? {}) };
+    for (const [k, prop] of schemaProps) {
+      if (prop.type === 'boolean' && schemaReqSet.has(k) && base[k] === undefined) {
+        base[k] = typeof prop.default === 'boolean' ? prop.default : false;
+      }
+    }
+    return base;
+  }, [initial, manifest, schemaProps, schemaReqSet]);
 
-  const setEnabled = async (m: ConnectorManifest, enabled: boolean) => {
+  const [name, setName] = useState(initial?.name ?? manifest?.name ?? '');
+  const [id, setId] = useState(initial?.id ?? '');
+  const [mode, setMode] = useState<'standalone' | 'managed'>(
+    (initial?.mode as 'standalone' | 'managed') ?? (manifest ? 'managed' : 'standalone'),
+  );
+  const [commandStr, setCommandStr] = useState(() => formatCommandArgv(initial?.command ?? manifest?.command ?? []));
+  const [cwd, setCwd] = useState(initial?.cwd ?? manifest?.dir ?? '');
+  const [cfgObj, setCfgObj] = useState<Record<string, unknown>>(() => initialConfig);
+  const [configStr, setConfigStr] = useState(() => JSON.stringify(initialConfig, null, 2));
+  const [rawJson, setRawJson] = useState(() => schemaProps.length === 0);
+  const [enabled, setEnabled] = useState(initial?.enabled ?? true);
+  const [selectedBots, setSelectedBots] = useState<string[]>(() => (!isEdit && bots.length === 1 ? [bots[0].id] : []));
+  const [busy, setBusy] = useState(false);
+
+  const toggleBot = (bid: string) =>
+    setSelectedBots((prev) => (prev.includes(bid) ? prev.filter((x) => x !== bid) : [...prev, bid]));
+
+  const submit = async () => {
+    if (!name.trim()) return;
+    let parsedConfig: Record<string, unknown> = {};
+    if (rawJson) {
+      const parsed = parseConfigObject(configStr);
+      if (!parsed) {
+        toast(t('invalidJson'), 'error');
+        return;
+      }
+      parsedConfig = parsed;
+    } else {
+      parsedConfig = cfgObj;
+    }
+    const command = parseCommandArgv(commandStr);
+    if (mode === 'managed' && command.length === 0) {
+      toast(t('managedCommandRequired'), 'error');
+      return;
+    }
+    setBusy(true);
     try {
-      await botCall('connectors.setEnabled', { id: m.id, enabled });
-      load();
+      if (isEdit && initial) {
+        await botCall('connectors.update', {
+          id: initial.id,
+          name: name.trim(),
+          mode,
+          enabled,
+          command,
+          cwd: cwd.trim(),
+          config: parsedConfig,
+        });
+        toast(t('saved'), 'info');
+        onSaved();
+      } else {
+        const res = await botCall<{
+          connector: ExternalConnector;
+          token: string;
+          gateway: { url: string };
+        }>('connectors.create', {
+          id: id.trim() || undefined,
+          name: name.trim(),
+          mode,
+          enabled,
+          command,
+          cwd: cwd.trim(),
+          config: parsedConfig,
+          manifestDir: manifest?.dir ?? '',
+          bindings: selectedBots.map((botId) => ({ botId, enabled: true })),
+        });
+        if (mode === 'standalone') {
+          onSaved({
+            connectorId: res.connector.id,
+            name: res.connector.name,
+            token: res.token,
+            gatewayUrl: res.gateway?.url ?? '',
+          });
+        } else {
+          toast(t('connectedAppToast', { app: res.connector.name }), 'info');
+          onSaved();
+        }
+      }
     } catch (e) {
       errorToast(e);
+      setBusy(false);
     }
   };
-
-  const uninstall = async (m: ConnectorManifest, keepData: boolean) => {
-    const ok = await askConfirm({
-      title: t('uninstallTitle', { name: tr(m.name) }),
-      message: keepData ? t('uninstallKeepMessage') : t('uninstallPurgeMessage'),
-      okText: t('uninstall'),
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      await botCall('connectors.uninstall', { id: m.id, keepData });
-      load();
-    } catch (e) {
-      errorToast(e);
-    }
-  };
-
-  const connectorMenu = (e: React.MouseEvent, m: ConnectorManifest) => {
-    const off = disabled.includes(m.id);
-    const items: (MenuItem | '-')[] = [{ label: off ? t('enable') : t('disable'), icon: 'power', run: () => setEnabled(m, off) }];
-    if (m.runtime === 'wasm' && !m.bundled) {
-      items.push('-', { label: t('uninstallKeep'), icon: 'trash', run: () => uninstall(m, true) });
-      items.push({ label: t('uninstallPurge'), icon: 'trash', danger: true, run: () => uninstall(m, false) });
-    }
-    openMenu(e, items);
-  };
-
-  const toggleDetail = (id: string, kind: 'outbox' | 'tools') => setDetail(detail?.id === id && detail.kind === kind ? null : { id, kind });
 
   return (
-    <SourceHosts.Provider value={hosts}>
-    <div className="page">
-      <div className="page-head">
-        <h2>{t('plugins')}</h2>
-        {wasm && !installing && !review && (
-          <button className="btn small" onClick={() => setInstalling(true)}>
-            <Icon name="download" size={13} /> {t('installPlugin')}
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal conn-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <div className="bot-ref-head">
+          <strong>{isEdit ? t('editConnectorTitle') : t('newCustomConnector')}</strong>
+          <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
+            <Icon name="x" size={16} />
           </button>
-        )}
-      </div>
-      <p className="muted small">{t('pluginsHint')}</p>
-      {!wasm && <p className="muted small">{t('wasmUnavailable')}</p>}
-      {installing && !review && (
-        <InstallPanel
-          onClose={() => setInstalling(false)}
-          onInspected={(r) => {
-            setReview(r);
-            setInstalling(false);
-          }}
-        />
-      )}
-      {review && (
-        <Review
-          r={review}
-          onDone={(done) => {
-            setReview(null);
-            if (done) load();
-          }}
-        />
-      )}
-      {manifests.map((m) => {
-        const list = instances.filter((i) => i.connectorId === m.id);
-        const off = disabled.includes(m.id);
-        return (
-          <div className={`card${off ? ' plugin-off' : ''}`} key={m.id}>
-            <div className="card-title">
-              <Icon name="plug" size={14} />
-              {tr(m.name)}
-              {m.runtime === 'wasm' && <span className="muted small">v{m.version}</span>}
-              {m.bundled && <span className="pill">{t('bundledPlugin')}</span>}
-              <span className="muted small">
-                {m.capabilities.map((c) => capLabel(c)).join(' · ')}
-              </span>
-              {!m.singleton && list.length > 0 && <span className="pill">{t('instanceCount', { n: list.length })}</span>}
-              {off && <span className="pill">{t('pluginDisabled')}</span>}
-              <span className="plugin-add row">
-                {!m.singleton && !off && (
-                  <button className="btn small" onClick={() => startNew(m)}>
-                    <Icon name="plus" size={13} /> {t('addInstance')}
-                  </button>
-                )}
-                {!m.singleton && (
-                  <button className="icon-btn" title={t('more')} onClick={(e) => connectorMenu(e, m)}>
-                    <Icon name="more" size={15} />
-                  </button>
-                )}
-              </span>
+        </div>
+
+        <div className="form">
+          <div className="field">
+            <label>{t('name')}</label>
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder={t('connectorNamePlaceholder')} />
+          </div>
+          {!isEdit && (
+            <div className="field">
+              <label>{t('connectorIdLabel')}</label>
+              <input className="mono" value={id} onChange={(e) => setId(e.target.value)} placeholder={t('connectorIdAuto')} />
             </div>
-            <p className="muted small">{tr(m.description)}</p>
-            {m.runtime === 'wasm' && (m.permissions.net.length > 0 || m.permissions.exec.length > 0) && (
-              <p className="muted small">
-                {m.permissions.net.length > 0 && t('permNetList', { hosts: m.permissions.net.join(', ') })}
-                {m.permissions.exec.length > 0 && <span className="plugin-danger"> {t('permExecList', { cmds: m.permissions.exec.join(', ') })}</span>}
-              </p>
-            )}
-            {!m.singleton &&
-              list.map((i) =>
-                editing?.id === i.id ? null : (
-                  <div key={i.id}>
-                    <div className="plugin-inst">
-                      <span className={`sdot sdot-${health[i.id]?.state === 'error' ? 'err' : i.enabled && !off ? 'ok' : 'off'}`} />
-                      <span className="truncate">{i.name}</span>
-                      {health[i.id]?.state === 'error' && <span className="muted small truncate">{health[i.id].detail}</span>}
-                      <span className="plugin-inst-actions">
-                        {(m.capabilities.includes('reply') || m.capabilities.includes('notify')) && (
-                          <button className="link-btn small" onClick={() => toggleDetail(i.id, 'outbox')}>
-                            {t('outbox')}
-                          </button>
-                        )}
-                        {m.capabilities.includes('tools') && (
-                          <button className="link-btn small" onClick={() => toggleDetail(i.id, 'tools')}>
-                            {t('tools')}
-                          </button>
-                        )}
-                        <button className="link-btn small" onClick={() => setEditing(i)}>
-                          {t('edit')}
-                        </button>
-                      </span>
-                    </div>
-                    {detail?.id === i.id && (detail.kind === 'outbox' ? <Outbox instanceId={i.id} /> : <Tools instanceId={i.id} />)}
-                  </div>
-                ),
+          )}
+          <div className="field">
+            <label>{t('transportMode')}</label>
+            <div className="row wrap">
+              <label className="row check small">
+                <input type="radio" checked={mode === 'standalone'} onChange={() => setMode('standalone')} />
+                {t('modeStandalone')}
+              </label>
+              <label className="row check small">
+                <input type="radio" checked={mode === 'managed'} onChange={() => setMode('managed')} />
+                {t('modeManaged')}
+              </label>
+            </div>
+          </div>
+          {mode === 'managed' && (
+            <>
+              <div className="field">
+                <label>{t('managedCommand')}</label>
+                <input className="mono" value={commandStr} onChange={(e) => setCommandStr(e.target.value)} placeholder="python3 main.py" />
+              </div>
+              <div className="field">
+                <label>{t('managedCwd')}</label>
+                <input className="mono" value={cwd} onChange={(e) => setCwd(e.target.value)} />
+              </div>
+            </>
+          )}
+          <div className="field">
+            <div className="row">
+              <label className="grow">{t('connectorConfigJson')}</label>
+              {schemaProps.length > 0 && (
+                <button
+                  type="button"
+                  className="link-btn small"
+                  onClick={() => {
+                    if (!rawJson) {
+                      setConfigStr(JSON.stringify(cfgObj, null, 2));
+                      setRawJson(true);
+                    } else {
+                      const parsed = parseConfigObject(configStr);
+                      if (!parsed) {
+                        toast(t('invalidJson'), 'error');
+                        return;
+                      }
+                      setCfgObj(parsed);
+                      setRawJson(false);
+                    }
+                  }}
+                >
+                  {rawJson ? t('formFieldsMode') : t('rawJsonMode')}
+                </button>
               )}
-            {editing && editing.connectorId === m.id && (
-              <InstanceEditor
-                key={editing.id || 'new'}
-                inst={editing}
-                manifest={m}
-                health={health[editing.id]}
-                onDone={() => {
-                  setEditing(null);
-                  load();
-                }}
-              />
+            </div>
+            {!rawJson && schemaProps.length > 0 ? (
+              <div className="conn-schema-fields">
+                {schemaProps.map(([k, prop]) => (
+                  <SchemaField
+                    key={`${initial?.id ?? manifest?.id ?? 'custom'}:${k}`}
+                    fieldKey={k}
+                    prop={prop}
+                    value={cfgObj[k]}
+                    required={schemaReqSet.has(k)}
+                    onChange={(nextVal) => setCfgObj((prev) => ({ ...prev, [k]: nextVal }))}
+                    onClear={() =>
+                      setCfgObj((prev) => {
+                        const next = { ...prev };
+                        delete next[k];
+                        return next;
+                      })
+                    }
+                  />
+                ))}
+              </div>
+            ) : (
+              <textarea className="mono" rows={4} value={configStr} onChange={(e) => setConfigStr(e.target.value)} />
             )}
           </div>
-        );
-      })}
+          {!isEdit && bots.length > 0 && (
+            <div className="field">
+              <label>{t('bindBotsLabel')}</label>
+              <div className="row wrap">
+                {bots.map((b) => (
+                  <label key={b.id} className="pill conn-check-pill">
+                    <input type="checkbox" checked={selectedBots.includes(b.id)} onChange={() => toggleBot(b.id)} />
+                    {b.name}
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+          <label className="row check small">
+            <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+            {t('instanceEnabled')}
+          </label>
+        </div>
+
+        <div className="row">
+          <span className="bot-bar-fill" />
+          <button type="button" className="btn" onClick={onClose}>
+            {t('cancel')}
+          </button>
+          <button type="button" className="btn primary" disabled={busy || !name.trim()} onClick={submit}>
+            {isEdit ? t('save') : t('createConnector')}
+          </button>
+        </div>
+      </div>
     </div>
-    </SourceHosts.Provider>
+  );
+}
+
+/** Helper computing actionable user-facing status for one external connector account */
+function entryHealth(entry: ExternalConnectorEntry): {
+  tone: 'ok' | 'warn' | 'err' | 'idle';
+  label: string;
+  reason?: string;
+} {
+  const c = entry.connector;
+  const live = entry.live;
+  const enabledBindings = entry.bindings.filter((b) => b.enabled);
+  if (!c.enabled) {
+    return { tone: 'err', label: t('tileDisabled'), reason: t('statusReasonDisabled') };
+  }
+  if (live?.health?.state === 'error') {
+    return { tone: 'err', label: t('statusError'), reason: live.health.detail || t('statusReasonCreds') };
+  }
+  if (c.mode === 'managed' && !entry.managedRunning && !live?.online) {
+    return { tone: 'err', label: t('statusStopped'), reason: t('statusReasonProcessDown') };
+  }
+  if (enabledBindings.length === 0) {
+    return { tone: 'warn', label: t('statusUnbound'), reason: t('statusReasonUnbound') };
+  }
+  if (live?.online) {
+    return { tone: 'ok', label: t('statusOnline') };
+  }
+  return { tone: 'idle', label: t('statusWaiting') };
+}
+
+/** Multi-Account Tabbed Detail Sheet for a connected External App group */
+function ExternalDetailModal({
+  entries,
+  initialId,
+  iconKey,
+  iconData,
+  group,
+  bots,
+  src,
+  devMode,
+  onReload,
+  onEdit,
+  onRotateToken,
+  onDelete,
+  onAddAccount,
+  onClose,
+}: {
+  entries: ExternalConnectorEntry[];
+  initialId: string;
+  iconKey: string;
+  iconData?: string;
+  group?: ManifestAppGroup;
+  bots: BotEntry[];
+  src: string;
+  devMode: boolean;
+  onReload: () => void;
+  onEdit: (entry: ExternalConnectorEntry) => void;
+  onRotateToken: (c: ExternalConnector) => void;
+  onDelete: (c: ExternalConnector) => void;
+  onAddAccount?: (groupId: string) => void;
+  onClose: () => void;
+}) {
+  useBack(true, onClose);
+  const botCall = useBotCall();
+  const [activeId, setActiveId] = useState(initialId);
+  const [tab, setTab] = useState<'overview' | 'capabilities' | 'bindings' | 'deliveries'>('overview');
+
+  const entry = useMemo(
+    () => entries.find((e) => e.connector.id === activeId) ?? entries[0],
+    [entries, activeId],
+  );
+  const botChoices = useMemo(() => bots.map((b) => ({ id: b.config.id, name: b.config.name })), [bots]);
+
+  if (!entry) return null;
+  const c = entry.connector;
+  const live = entry.live;
+  const health = entryHealth(entry);
+  const botNameOf = (bid: string) => bots.find((b) => b.config.id === bid)?.config.name ?? bid;
+
+  return (
+    <div className="modal-bg" onClick={onClose}>
+      <div className="modal conn-modal conn-detail-modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()}>
+        <div className="conn-detail-head">
+          <ConnectorAppIcon iconKey={iconKey} iconData={iconData} size="sm" />
+          <div className="conn-detail-title">
+            <strong>{group ? appGroupName(group) : c.name}</strong>
+            <div className="conn-detail-sub small">
+              <span className={`conn-dot ${health.tone}`} />
+              <span>{health.label}</span>
+              {entry.lastEventAt ? (
+                <>
+                  <span className="conn-sep">·</span>
+                  <span>{t('lastMessageAgo', { ago: timeAgo(entry.lastEventAt) })}</span>
+                </>
+              ) : null}
+            </div>
+          </div>
+          <button type="button" className="btn small" onClick={() => onEdit(entry)}>
+            <Icon name="edit" size={12} /> {t('edit')}
+          </button>
+          <button type="button" className="icon-btn" title={t('close')} onClick={onClose}>
+            <Icon name="x" size={16} />
+          </button>
+        </div>
+
+        {/* Multi-account switcher bar */}
+        {(entries.length > 1 || (group && onAddAccount)) && (
+          <div className="conn-acct-bar">
+            {entries.map((e) => {
+              const h = entryHealth(e);
+              const active = e.connector.id === c.id;
+              return (
+                <button
+                  key={e.connector.id}
+                  type="button"
+                  className={`conn-acct-pill ${active ? 'active' : ''}`}
+                  onClick={() => setActiveId(e.connector.id)}
+                >
+                  <span className={`conn-dot ${h.tone}`} />
+                  <span className="truncate">{e.connector.name}</span>
+                </button>
+              );
+            })}
+            {group && onAddAccount && (
+              <button
+                type="button"
+                className="conn-acct-pill add"
+                onClick={() => onAddAccount(group.groupId)}
+              >
+                <Icon name="plus" size={11} /> {t('addAnotherAccount')}
+              </button>
+            )}
+          </div>
+        )}
+
+        {/* Actionable warning/error callout when unbound or broken */}
+        {health.reason && (health.tone === 'warn' || health.tone === 'err') && (
+          <div className={`conn-alert-banner tone-${health.tone} small`}>
+            <Icon name="alert" size={14} />
+            <span className="grow">{health.reason}</span>
+            {health.tone === 'warn' && (
+              <button type="button" className="btn small" onClick={() => setTab('bindings')}>
+                {t('bindBotNow')}
+              </button>
+            )}
+          </div>
+        )}
+
+        <div className="conn-sheet-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'overview'}
+            className={`conn-sheet-tab ${tab === 'overview' ? 'active' : ''}`}
+            onClick={() => setTab('overview')}
+          >
+            {t('tabOverview')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'capabilities'}
+            className={`conn-sheet-tab ${tab === 'capabilities' ? 'active' : ''}`}
+            onClick={() => setTab('capabilities')}
+          >
+            {t('tabCapabilities')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'bindings'}
+            className={`conn-sheet-tab ${tab === 'bindings' ? 'active' : ''}`}
+            onClick={() => setTab('bindings')}
+          >
+            {t('bindingsBtn', { n: entry.bindings.length })}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === 'deliveries'}
+            className={`conn-sheet-tab ${tab === 'deliveries' ? 'active' : ''}`}
+            onClick={() => setTab('deliveries')}
+          >
+            {t('tabDeliveries')}
+            {entry.pendingOutbox > 0 ? ` (${entry.pendingOutbox})` : ''}
+          </button>
+        </div>
+
+        <div className="conn-sheet-body">
+          {tab === 'overview' && (
+            <div className="conn-tab-panel">
+              <div className="conn-detail-box">
+                <dl className="bot-kv">
+                  <dt>{t('accountAliasLabel')}</dt>
+                  <dd>{c.name}</dd>
+                  <dt>{t('boundBots')}</dt>
+                  <dd className="row wrap">
+                    {entry.bindings.length === 0 ? (
+                      <span className="muted small">{t('noBoundBotsShort')}</span>
+                    ) : (
+                      entry.bindings.map((b) => (
+                        <span key={b.id} className={`pill ${b.enabled ? '' : 'off'}`}>
+                          <Icon name="bot" size={11} /> {botNameOf(b.botId)}
+                        </span>
+                      ))
+                    )}
+                  </dd>
+                  {entry.lastEventAt ? (
+                    <>
+                      <dt>{t('lastMessageLabel')}</dt>
+                      <dd>{timeAgo(entry.lastEventAt)}</dd>
+                    </>
+                  ) : null}
+                  {live && live.capabilities.length > 0 && (
+                    <>
+                      <dt>{t('capabilitiesLabel')}</dt>
+                      <dd className="muted small">{live.capabilities.map(capLabel).join(' · ')}</dd>
+                    </>
+                  )}
+                  {(devMode || (c.mode === 'standalone' && !group)) && (
+                    <>
+                      <dt>{t('connectorIdReadOnly')}</dt>
+                      <dd className="mono small">{c.id}</dd>
+                      <dt>{t('tokenLabel')}</dt>
+                      <dd className="mono small">{c.tokenPrefix}</dd>
+                    </>
+                  )}
+                </dl>
+              </div>
+
+              <div className="conn-detail-actions row wrap">
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() =>
+                    botCall('connectors.setEnabled', { id: c.id, enabled: !c.enabled }).then(onReload).catch(errorToast)
+                  }
+                >
+                  <Icon name={c.enabled ? 'pause' : 'play'} size={12} /> {c.enabled ? t('disable') : t('enable')}
+                </button>
+                {c.mode === 'managed' &&
+                  (entry.managedRunning ? (
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => botCall('connectors.stopManaged', { id: c.id }).then(onReload).catch(errorToast)}
+                    >
+                      <Icon name="stop" size={12} /> {t('stopProcess')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn small"
+                      onClick={() => botCall('connectors.startManaged', { id: c.id }).then(onReload).catch(errorToast)}
+                    >
+                      <Icon name="play" size={12} /> {t('startProcess')}
+                    </button>
+                  ))}
+                {live?.online && (
+                  <button
+                    type="button"
+                    className="btn small"
+                    onClick={() => botCall('connectors.kick', { id: c.id }).then(onReload).catch(errorToast)}
+                  >
+                    {t('disconnectConn')}
+                  </button>
+                )}
+                {(devMode || (c.mode === 'standalone' && !group)) && (
+                  <button type="button" className="btn small" onClick={() => onRotateToken(c)}>
+                    <Icon name="key" size={12} /> {t('rotateToken')}
+                  </button>
+                )}
+                <span className="bot-bar-fill" />
+                <button type="button" className="btn small conn-btn-danger" onClick={() => onDelete(c)}>
+                  <Icon name="trash" size={12} /> {t('delete')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {tab === 'capabilities' && <CapabilitiesPanel key={c.id} entry={entry} bots={bots} src={src} devMode={devMode} />}
+          {tab === 'bindings' && <BindingsTabPanel key={c.id} entry={entry} bots={botChoices} onSaved={onReload} />}
+          {tab === 'deliveries' && <DeliveriesPanel key={c.id} connectorId={c.id} />}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+interface ConnectedAppTile {
+  groupId: string;
+  category: string;
+  icon: string;
+  iconData?: string;
+  name: string;
+  subtitle: string;
+  tone: 'ok' | 'warn' | 'err' | 'idle';
+  statusText: string;
+  entries: ExternalConnectorEntry[];
+  group?: ManifestAppGroup;
+  searchText: string;
+}
+
+export function ConnectorsView() {
+  const [, lang] = useLang();
+  const src = useBotSource();
+  const botCall = useBotCall();
+  const bots = useBotList(src) ?? [];
+  const botChoices = useMemo(() => bots.map((b) => ({ id: b.config.id, name: b.config.name })), [bots]);
+
+  const [data, setData] = useState<ConnectorsOverview | null>(null);
+  const [devMode, setDevMode] = useState<boolean>(() => lsGet(DEV_MODE_KEY, false));
+  const [activeCat, setActiveCat] = useState<string>('all');
+  const [query, setQuery] = useState('');
+  const [showGateway, setShowGateway] = useState(false);
+  const [showInstall, setShowInstall] = useState(false);
+  const [connectModal, setConnectModal] = useState<{ groupId?: string } | null>(null);
+  const [detailGroupId, setDetailGroupId] = useState<string | null>(null);
+  const [customModal, setCustomModal] = useState<{ edit?: ExternalConnector; manifest?: DiscoveredManifest } | null>(
+    null,
+  );
+  const [revealToken, setRevealToken] = useState<ConnectRevealInfo | null>(null);
+
+  const loadReqIdRef = useRef(0);
+  const load = () => {
+    const reqId = ++loadReqIdRef.current;
+    return botCall<ConnectorsOverview>('connectors.list')
+      .then((res) => {
+        if (reqId !== loadReqIdRef.current) return;
+        setData(res);
+      })
+      .catch((e) => {
+        if (reqId !== loadReqIdRef.current) return;
+        errorToast(e);
+      });
+  };
+
+  useEffect(() => {
+    void load();
+    return () => {
+      loadReqIdRef.current += 1;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src]);
+
+  useEffect(() => {
+    const onChanged = (e: Event) => {
+      const hid = (e as CustomEvent<{ hostId?: string }>).detail?.hostId;
+      if (!hid || normSrc(hid) === normSrc(src)) void load();
+    };
+    window.addEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
+    return () => window.removeEventListener(CONNECTORS_CHANGED_EVENT, onChanged);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [src]);
+
+  const toggleDevMode = () => {
+    const next = !devMode;
+    setDevMode(next);
+    lsSet(DEV_MODE_KEY, next);
+  };
+
+  const manifests = useMemo(() => data?.manifests ?? [], [data]);
+  const manifestGroups = useMemo(
+    () => groupManifests(manifests, devMode),
+    [manifests, devMode],
+  );
+  const groupById = useMemo(() => {
+    const map = new Map<string, ManifestAppGroup>();
+    for (const g of manifestGroups) map.set(g.groupId, g);
+    return map;
+  }, [manifestGroups]);
+
+  // 1. Connected External App cards (grouped by app so multiple Feishu accounts live under 1 card!)
+  const connectedTiles = useMemo<ConnectedAppTile[]>(() => {
+    if (!data) return [];
+    const buckets = new Map<string, { entries: ExternalConnectorEntry[]; icon: string; iconData?: string; category: string }>();
+    for (const entry of data.external) {
+      const meta = resolveExternalMeta(entry, manifests);
+      const cur = buckets.get(meta.groupId);
+      if (cur) {
+        cur.entries.push(entry);
+      } else {
+        buckets.set(meta.groupId, {
+          entries: [entry],
+          icon: meta.icon,
+          iconData: meta.iconData,
+          category: meta.category,
+        });
+      }
+    }
+
+    const out: ConnectedAppTile[] = [];
+    for (const [groupId, bucket] of buckets.entries()) {
+      const grp = groupById.get(groupId);
+      const entries = bucket.entries;
+      const healths = entries.map(entryHealth);
+      // Priority: err > warn > ok > idle
+      const topTone: 'ok' | 'warn' | 'err' | 'idle' = healths.some((h) => h.tone === 'err')
+        ? 'err'
+        : healths.some((h) => h.tone === 'warn')
+          ? 'warn'
+          : healths.some((h) => h.tone === 'ok')
+            ? 'ok'
+            : 'idle';
+      const topHealth = healths.find((h) => h.tone === topTone) ?? healths[0];
+
+      const uniqueBotIds = new Set<string>();
+      let latestEvent = 0;
+      for (const e of entries) {
+        for (const b of e.bindings) if (b.enabled) uniqueBotIds.add(b.botId);
+        if (e.lastEventAt && e.lastEventAt > latestEvent) latestEvent = e.lastEventAt;
+      }
+
+      const subParts: string[] = [];
+      if (entries.length > 1) subParts.push(t('accountsCountShort', { n: entries.length }));
+      if (uniqueBotIds.size > 0) {
+        subParts.push(t('tileBotsCount', { n: uniqueBotIds.size }));
+      } else if (topTone === 'warn') {
+        subParts.push(t('statusUnboundSub'));
+      }
+      if (latestEvent > 0) subParts.push(t('lastMessageAgo', { ago: timeAgo(latestEvent) }));
+
+      const name = entries.length === 1 ? entries[0].connector.name : grp ? appGroupName(grp) : entries[0].connector.name;
+      const botNames = [...uniqueBotIds].map((id) => bots.find((b) => b.config.id === id)?.config.name ?? id).join(' ');
+
+      const unboundCount = entries.filter(
+        (e) => e.connector.enabled && e.bindings.filter((b) => b.enabled).length === 0,
+      ).length;
+      const statusText =
+        topTone === 'warn' && entries.length > 1 && uniqueBotIds.size > 0 && unboundCount > 0
+          ? t('statusPartialUnbound', { n: unboundCount })
+          : topHealth.label;
+
+      out.push({
+        groupId,
+        category: bucket.category,
+        icon: bucket.icon,
+        iconData: bucket.iconData,
+        name,
+        subtitle: subParts.join(' · ') || (grp ? appGroupValue(grp) : ''),
+        tone: topTone,
+        statusText,
+        entries,
+        group: grp,
+        searchText: `${name} ${groupId} ${bucket.category} ${botNames} ${entries.map((e) => e.connector.name).join(' ')}`.toLowerCase(),
+      });
+    }
+    out.sort((a, b) => a.name.localeCompare(b.name));
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, manifests, groupById, bots, lang]);
+
+  const connectedGroupIds = useMemo(() => new Set(connectedTiles.map((x) => x.groupId)), [connectedTiles]);
+
+  // 2. Available (unconnected) External Apps
+  const availableGroups = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return manifestGroups.filter((g) => {
+      if (connectedGroupIds.has(g.groupId)) return false;
+      if (activeCat !== 'all' && g.category !== activeCat) return false;
+      if (q) {
+        const hay = `${appGroupName(g)} ${g.groupId} ${g.category} ${appGroupValue(g)} ${g.variants.map((v) => v.id).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [manifestGroups, connectedGroupIds, activeCat, query, lang]);
+
+  const filteredConnected = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return connectedTiles.filter((tile) => {
+      if (activeCat !== 'all' && tile.category !== activeCat) return false;
+      if (q && !tile.searchText.includes(q)) return false;
+      return true;
+    });
+  }, [connectedTiles, activeCat, query]);
+
+  const totalCatalogCount = connectedTiles.length + manifestGroups.filter((g) => !connectedGroupIds.has(g.groupId)).length;
+  const categories = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of connectedTiles) counts.set(c.category, (counts.get(c.category) ?? 0) + 1);
+    for (const g of manifestGroups) {
+      if (!connectedGroupIds.has(g.groupId)) counts.set(g.category, (counts.get(g.category) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort(([a], [b]) => {
+        const [wa, ka] = categorySortKey(a);
+        const [wb, kb] = categorySortKey(b);
+        return wa !== wb ? wa - wb : ka.localeCompare(kb);
+      })
+      .map(([id, count]) => ({ id, count }));
+  }, [connectedTiles, manifestGroups, connectedGroupIds]);
+
+  // Avoid over-structuring when there are only a handful of connectors
+  const showCategoryTabs = totalCatalogCount > 12 || (categories.length > 1 && activeCat !== 'all');
+  const showSearch = totalCatalogCount > 6 || query.trim().length > 0;
+
+  const editGatewayPort = async () => {
+    const cur = String(data?.gateway.preferredPort ?? 19800);
+    const next = await askText({ title: t('editGatewayPortTitle'), value: cur, placeholder: '19800' });
+    if (!next) return;
+    const port = Number(next.trim());
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+      toast(t('invalidPort'), 'error');
+      return;
+    }
+    try {
+      await botCall('connectors.setGateway', { port });
+      toast(t('gatewayUpdated'), 'info');
+      await load();
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const rotateToken = async (c: ExternalConnector) => {
+    if (!(await askConfirm({ title: t('rotateTokenTitle', { name: c.name }), message: t('rotateTokenMessage'), danger: true }))) {
+      return;
+    }
+    try {
+      const r = await botCall<{ connector: ExternalConnector; token: string }>('connectors.rotateToken', { id: c.id });
+      setRevealToken({
+        connectorId: c.id,
+        name: c.name,
+        token: r.token,
+        gatewayUrl: data?.gateway.url ?? '',
+      });
+      await load();
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const deleteExternal = async (c: ExternalConnector) => {
+    if (!(await askConfirm({ title: t('deleteConnectorTitle', { name: c.name }), message: t('deleteConnectorMessage'), danger: true }))) {
+      return;
+    }
+    try {
+      await botCall('connectors.delete', { id: c.id });
+      const curTile = detailGroupId ? connectedTiles.find((x) => x.groupId === detailGroupId) : null;
+      if (curTile && curTile.entries.every((e) => e.connector.id === c.id)) {
+        setDetailGroupId(null);
+      }
+      await load();
+      void refreshBots(src);
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  useEffect(() => {
+    if (data && detailGroupId && !connectedTiles.some((x) => x.groupId === detailGroupId)) {
+      setDetailGroupId(null);
+    }
+  }, [data, detailGroupId, connectedTiles]);
+
+  const detailTile = useMemo(
+    () => (detailGroupId ? connectedTiles.find((x) => x.groupId === detailGroupId) ?? null : null),
+    [connectedTiles, detailGroupId],
+  );
+
+  return (
+    <div className="page bot-page conn-hub-page">
+      <div className="page-head conn-hub-head">
+        <div>
+          <h2>{t('plugins')}</h2>
+          <p className="muted small conn-hub-sub">{t('connectorsHubSubtitle')}</p>
+        </div>
+        <div className="conn-head-actions">
+          <button type="button" className="btn small primary" onClick={() => setConnectModal({})}>
+            <Icon name="plus" size={13} /> {t('connectAppBtn')}
+          </button>
+          <button type="button" className="icon-btn" title={t('refresh')} onClick={load}>
+            <Icon name="refresh" size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title={t('more')}
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              const gwLabel = data?.gateway.running
+                ? t('menuYcpGatewayRunning', { port: data.gateway.port })
+                : t('menuYcpGatewayStopped');
+              openMenu({ clientX: r.left, clientY: r.bottom + 4 }, [
+                {
+                  label: t('installExtensionMenu'),
+                  icon: 'download',
+                  run: () => setShowInstall(true),
+                },
+                {
+                  label: t('newCustomConnector'),
+                  icon: 'code',
+                  run: () => setCustomModal({}),
+                },
+                '-',
+                {
+                  label: gwLabel,
+                  icon: 'server',
+                  run: () => setShowGateway(true),
+                },
+                {
+                  label: devMode ? t('devModeDisable') : t('devModeEnable'),
+                  icon: 'settings',
+                  active: devMode,
+                  run: toggleDevMode,
+                },
+              ]);
+            }}
+          >
+            <Icon name="more" size={16} />
+          </button>
+        </div>
+      </div>
+
+      {devMode && (
+        <div className="conn-dev-strip small">
+          <span className="pill">{t('devModeBadge')}</span>
+          {data && (
+            <button type="button" className="link-btn small mono" onClick={() => setShowGateway(true)}>
+              {data.gateway.running ? `YCP :${data.gateway.port}` : t('gatewayStopped')}
+            </button>
+          )}
+          <span className="bot-bar-fill" />
+          <button type="button" className="link-btn small" onClick={toggleDevMode}>
+            {t('exitDevMode')}
+          </button>
+        </div>
+      )}
+
+      {(showCategoryTabs || showSearch) && (
+        <div className="conn-toolbar">
+          {showCategoryTabs && (
+            <div className="conn-cat-tabs" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeCat === 'all'}
+                className={`conn-cat-tab ${activeCat === 'all' ? 'active' : ''}`}
+                onClick={() => setActiveCat('all')}
+              >
+                {t('catAll')}
+                <span className="conn-cat-n">{totalCatalogCount}</span>
+              </button>
+              {categories.map((cat) => (
+                <button
+                  type="button"
+                  key={cat.id}
+                  role="tab"
+                  aria-selected={activeCat === cat.id}
+                  className={`conn-cat-tab ${activeCat === cat.id ? 'active' : ''}`}
+                  onClick={() => setActiveCat(cat.id)}
+                >
+                  {categoryLabel(cat.id)}
+                  <span className="conn-cat-n">{cat.count}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {showSearch && (
+            <label className="conn-search">
+              <Icon name="search" size={13} />
+              <input
+                type="search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={t('searchConnectors')}
+              />
+            </label>
+          )}
+        </div>
+      )}
+
+      {!data ? (
+        <p className="muted small">{t('loading')}</p>
+      ) : filteredConnected.length === 0 && availableGroups.length === 0 ? (
+        <div className="conn-empty muted small">{t('noConnectorsMatch')}</div>
+      ) : (
+        <div className="conn-sections">
+          {/* Section 1: Connected Apps */}
+          {filteredConnected.length > 0 && (
+            <section className="conn-section">
+              <h3 className="conn-sec-title">
+                <span>{t('sectionConnectedApps')}</span>
+                <span className="conn-sec-count">{filteredConnected.length}</span>
+              </h3>
+              <div className="conn-a2-grid">
+                {filteredConnected.map((tile) => (
+                  <button
+                    type="button"
+                    key={tile.groupId}
+                    className={`conn-a2-tile is-connected tone-card-${tile.tone}`}
+                    onClick={() => setDetailGroupId(tile.groupId)}
+                  >
+                    <div className="conn-a2-top">
+                      <ConnectorAppIcon iconKey={tile.icon} iconData={tile.iconData} />
+                      <span className={`conn-a2-status tone-${tile.tone}`}>
+                        <span className={`conn-dot ${tile.tone}`} />
+                        <span className="conn-a2-status-text">{tile.statusText}</span>
+                      </span>
+                    </div>
+                    <div className="conn-a2-body">
+                      <div className="conn-a2-name">{tile.name}</div>
+                      <div className="conn-a2-sub">{tile.subtitle}</div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Section 2: Available Apps */}
+          {availableGroups.length > 0 && (
+            <section className="conn-section">
+              <h3 className="conn-sec-title">
+                <span>{t('sectionAvailableApps')}</span>
+                <span className="conn-sec-count">{availableGroups.length}</span>
+              </h3>
+              <div className="conn-a2-grid">
+                {availableGroups.map((g) => (
+                  <button
+                    type="button"
+                    key={g.groupId}
+                    className="conn-a2-tile"
+                    onClick={() => setConnectModal({ groupId: g.groupId })}
+                  >
+                    <div className="conn-a2-top">
+                      <ConnectorAppIcon iconKey={g.icon} iconData={g.iconData} />
+                      <span className="conn-a2-plus" aria-hidden="true">
+                        <Icon name="plus" size={15} />
+                      </span>
+                    </div>
+                    <div className="conn-a2-body">
+                      <div className="conn-a2-name">{appGroupName(g)}</div>
+                      <div className="conn-a2-sub">{appGroupValue(g)}</div>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
+      {connectModal && data && (
+        <ConnectAppModal
+          bots={botChoices}
+          overview={data}
+          initialGroupId={connectModal.groupId}
+          showDev={devMode}
+          onConnected={(reveal) => {
+            setConnectModal(null);
+            if (reveal) setRevealToken(reveal);
+            void load();
+            void refreshBots(src);
+          }}
+          onClose={() => setConnectModal(null)}
+        />
+      )}
+
+      {detailTile && (
+        <ExternalDetailModal
+          entries={detailTile.entries}
+          initialId={detailTile.entries[0].connector.id}
+          iconKey={detailTile.icon}
+          iconData={detailTile.iconData}
+          group={detailTile.group}
+          bots={bots}
+          src={src}
+          devMode={devMode}
+          onReload={() => {
+            void load();
+            void refreshBots(src);
+          }}
+          onEdit={(entry) => {
+            const manifest = matchManifestForEntry(entry, manifests);
+            setCustomModal({ edit: entry.connector, manifest });
+          }}
+          onRotateToken={rotateToken}
+          onDelete={deleteExternal}
+          onAddAccount={(gid) => {
+            setDetailGroupId(null);
+            setConnectModal({ groupId: gid });
+          }}
+          onClose={() => setDetailGroupId(null)}
+        />
+      )}
+
+      {showGateway && data && (
+        <GatewayModal gateway={data.gateway} onEditPort={editGatewayPort} onClose={() => setShowGateway(false)} />
+      )}
+
+      {showInstall && (
+        <InstallExtensionModal
+          onInstalled={() => {
+            setShowInstall(false);
+            void load();
+          }}
+          onClose={() => setShowInstall(false)}
+        />
+      )}
+
+      {customModal && (
+        <CustomConnectorModal
+          initial={customModal.edit}
+          manifest={customModal.manifest}
+          bots={botChoices}
+          onClose={() => setCustomModal(null)}
+          onSaved={(reveal) => {
+            setCustomModal(null);
+            if (reveal) setRevealToken(reveal);
+            void load();
+            void refreshBots(src);
+          }}
+        />
+      )}
+
+      {revealToken && <TokenRevealModal info={revealToken} onClose={() => setRevealToken(null)} />}
+    </div>
   );
 }

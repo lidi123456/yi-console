@@ -5,7 +5,89 @@
 
 import { useSyncExternalStore } from 'react';
 import { hubCall, rpc } from './transport';
-import { botsState, registerOwnClientId } from './bots';
+
+export interface RemoteDesktopClient {
+  key: string;
+  hostId: string;
+  clientId: string;
+  name: string;
+}
+
+let ownClientId: string | null = null;
+let remoteDesktops: RemoteDesktopClient[] = [];
+const remoteDesktopLoads = new Map<string, Promise<void>>();
+
+export function remoteDesktopKey(hostId: string, clientId: string): string {
+  return `${hostId}|${clientId}`;
+}
+
+function splitDesktopKey(src: string): [string, string] {
+  const i = src.indexOf('|');
+  return [src.slice(0, i), src.slice(i + 1)];
+}
+
+export function isOwnDesktopClient(clientId: string | null | undefined): boolean {
+  return !!clientId && !!ownClientId && clientId === ownClientId;
+}
+
+export function registerOwnClientId(clientId: string) {
+  if (!clientId) return;
+  if (ownClientId === clientId && !remoteDesktops.some((x) => x.clientId === clientId)) return;
+  ownClientId = ownClientId ?? clientId;
+  remoteDesktops = remoteDesktops.filter((x) => x.clientId !== clientId);
+  emit();
+}
+
+export function refreshRemoteDesktopHost(hostId: string): Promise<void> {
+  const running = remoteDesktopLoads.get(hostId);
+  if (running) return running;
+  const p = rpc<{ clientId: string; name: string }[]>(hostId, 'clients.list')
+    .catch(() => [] as { clientId: string; name: string }[])
+    .then((clients) => {
+      const found = clients.filter((c) => c.clientId !== ownClientId);
+      const keep = remoteDesktops.filter((r) => r.hostId !== hostId);
+      const mine: RemoteDesktopClient[] = found.map((c) => ({
+        key: remoteDesktopKey(hostId, c.clientId),
+        hostId,
+        clientId: c.clientId,
+        name: c.name,
+      }));
+      remoteDesktops = [...keep, ...mine];
+      emit();
+    })
+    .finally(() => remoteDesktopLoads.delete(hostId));
+  remoteDesktopLoads.set(hostId, p);
+  return p;
+}
+
+export function dropRemoteDesktopHost(hostId: string) {
+  if (remoteDesktops.some((r) => r.hostId === hostId)) {
+    remoteDesktops = remoteDesktops.filter((r) => r.hostId !== hostId);
+    emit();
+  }
+}
+
+/**
+ * A remote desktop's host id as seen from this client: the desktop's `local` is the host we reach it through, any
+ * other host X is the forwarded `<host id>~X` (shared with paired phones).
+ */
+export function mapHost(src: string, desktopHost: string, known: (id: string) => boolean): string | null {
+  if (!src) return desktopHost;
+  const [hostId] = splitDesktopKey(src);
+  if (desktopHost === 'local') return hostId;
+  const fwd = `${hostId}~${desktopHost}`;
+  if (known(fwd)) return fwd;
+  return hostId === 'local' && known(desktopHost) ? desktopHost : null;
+}
+
+/** Reverse of `mapHost`: this client's host id -> the id the remote desktop uses; null when unreachable. */
+export function unmapHost(src: string, clientHost: string): string | null {
+  if (!src) return clientHost;
+  const [hostId] = splitDesktopKey(src);
+  if (clientHost === hostId) return 'local';
+  if (clientHost.startsWith(`${hostId}~`)) return clientHost.slice(hostId.length + 1);
+  return hostId === 'local' ? clientHost : null;
+}
 
 export type NoteStatus = 'todo' | 'in_progress' | 'in_review' | 'done' | 'archived';
 export type NotePriority = 'low' | 'medium' | 'high';
@@ -232,7 +314,7 @@ export function getNotesState(): NotesStoreState {
 }
 
 export function listRemoteDesktopSources(): { key: string; name: string }[] {
-  return botsState().remotes.map((r) => ({ key: r.key, name: r.name }));
+  return remoteDesktops.map((r) => ({ key: r.key, name: r.name }));
 }
 
 /** Resolve the effective source: '' when local desktop engine is active, else first remote desktop source. */
