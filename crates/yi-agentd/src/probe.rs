@@ -585,58 +585,238 @@ fn codex_quota(account: &Value, rl: &Value) -> Value {
     .to_value()
 }
 
-/// Cursor / Kiro / Qoder / CodeBuddy / Antigravity: create an empty session to get the model list; Kiro then runs /usage
-async fn acp(tool: ToolKind, settings: &DaemonSettings, penv: &ProbeEnv, want_quota: bool) -> Result<Probe> {
-    let mut out = Probe::default();
-    let cwd = probe_dir().display().to_string();
-    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,
-        "clientCapabilities":adapters::acp::client_capabilities(tool),
-        "clientInfo":{"name":"yi-console","version":DAEMON_VERSION}}});
-    let kiro_usage = want_quota && tool == ToolKind::Kiro;
-    let mut sid = String::new();
-    // Every session Qoder creates shows up in its history, so delete it after asking
-    let delete = tool == ToolKind::Qoder;
-    let explicit_auth = penv.auth_method.clone();
-    let timeout = if want_quota { TIMEOUT } else { MODELS_TIMEOUT };
-    converse_in_env(tool, settings, penv, &[adapters::acp::acp_arg(tool)], &probe_dir(), timeout, vec![init], |v| {
+fn rpc_error_message(v: &Value) -> Option<String> {
+    fn non_empty(field: &Value) -> Option<&str> {
+        field.as_str().map(str::trim).filter(|s| !s.is_empty())
+    }
+    let e = v.get("error")?;
+    non_empty(&e["data"]["details"])
+        .or_else(|| non_empty(&e["data"]["message"]))
+        .or_else(|| non_empty(&e["message"]))
+        .map(str::to_string)
+        .or_else(|| Some(e.to_string()))
+}
+
+fn is_kiro_unsupported_method(v: &Value) -> bool {
+    let Some(e) = v.get("error") else {
+        return false;
+    };
+    if e["code"].as_i64() == Some(-32601) {
+        return true;
+    }
+    let details = e["data"]["details"].as_str().unwrap_or("");
+    let msg = e["message"].as_str().unwrap_or("");
+    details.contains("PersistenceClassification")
+        || details.contains("Unknown method")
+        || msg.to_ascii_lowercase().contains("method not found")
+}
+
+struct AcpProbe {
+    tool: ToolKind,
+    cwd: String,
+    want_quota: bool,
+    explicit_auth: Option<String>,
+    kiro_v3: bool,
+    kiro_tried_v3: bool,
+    kiro_tried_v2: bool,
+    sid: String,
+    out: Probe,
+    error: Option<String>,
+}
+
+impl AcpProbe {
+    fn new(tool: ToolKind, cwd: String, want_quota: bool, explicit_auth: Option<String>) -> Self {
+        Self {
+            tool,
+            cwd,
+            want_quota,
+            explicit_auth,
+            kiro_v3: false,
+            kiro_tried_v3: false,
+            kiro_tried_v2: false,
+            sid: String::new(),
+            out: Probe::default(),
+            error: None,
+        }
+    }
+
+    fn kiro_usage(&self) -> bool {
+        self.want_quota && self.tool == ToolKind::Kiro
+    }
+
+    fn send_session_new(&self) -> Step {
+        Step::Send(vec![json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": {"cwd": self.cwd, "mcpServers": []}
+        })])
+    }
+
+    fn send_kiro_v3_usage(&mut self) -> Step {
+        self.kiro_tried_v3 = true;
+        Step::Send(vec![json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "_kiro/account/getUsage",
+            "params": {}
+        })])
+    }
+
+    fn send_kiro_v2_usage(&mut self) -> Step {
+        self.kiro_tried_v2 = true;
+        Step::Send(vec![json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "_kiro.dev/commands/execute",
+            "params": {"sessionId": self.sid, "command": {"command": "usage", "args": {}}}
+        })])
+    }
+
+    fn next_after_auth(&mut self) -> Step {
+        if self.kiro_usage() && self.kiro_v3 {
+            // Kiro v3 (3.x KAS) removed `_kiro.dev/commands/execute` and exposes `_kiro/account/getUsage` without needing a session.
+            self.send_kiro_v3_usage()
+        } else {
+            self.send_session_new()
+        }
+    }
+
+    fn finish_or_delete(&self) -> Step {
+        if self.sid.is_empty() {
+            return Step::Done;
+        }
+        // Every session Qoder (and Kiro v3) creates shows up on disk, so delete it after asking
+        if self.tool == ToolKind::Qoder {
+            Step::Send(vec![json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "session/delete",
+                "params": {"sessionId": self.sid}
+            })])
+        } else if self.tool == ToolKind::Kiro && self.kiro_v3 {
+            Step::Send(vec![json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "_kiro/session/delete",
+                "params": {"sessionId": self.sid}
+            })])
+        } else {
+            Step::Done
+        }
+    }
+
+    fn handle_kiro_usage_result(&mut self, r: &Value) -> Step {
+        if r["success"].as_bool() == Some(false) && r["data"].is_null() {
+            let msg = r["message"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Failed to retrieve Kiro usage information");
+            self.error = Some(msg.to_string());
+        } else {
+            self.out.quota = Some(kiro_quota(r));
+        }
+        self.finish_or_delete()
+    }
+
+    fn on_message(&mut self, v: &Value) -> Step {
         let Some(id) = v["id"].as_u64().filter(|_| v.get("method").is_none()) else {
             return Step::Wait;
         };
         let r = &v["result"];
         match id {
             1 => {
-                if let Some(m) = explicit_auth.as_deref() {
-                    Step::Send(vec![json!({"jsonrpc":"2.0","id":99,"method":"authenticate","params":{"methodId":m}})])
-                } else {
-                    Step::Send(vec![json!({"jsonrpc":"2.0","id":2,"method":"session/new",
-                        "params":{"cwd":cwd,"mcpServers":[]}})])
-                }
-            }
-            99 => Step::Send(vec![json!({"jsonrpc":"2.0","id":2,"method":"session/new",
-                "params":{"cwd":cwd,"mcpServers":[]}})]),
-            2 => {
-                out.models = if tool == ToolKind::Antigravity { adapters::acp::antigravity_models(r) } else { adapters::acp::parse_models(r) };
-                sid = r["sessionId"].as_str().unwrap_or("").to_string();
-                if delete && !sid.is_empty() {
-                    return Step::Send(vec![json!({"jsonrpc":"2.0","id":4,"method":"session/delete",
-                        "params":{"sessionId":sid}})]);
-                }
-                if !kiro_usage {
+                if let Some(err) = rpc_error_message(v) {
+                    self.error = Some(err);
                     return Step::Done;
                 }
-                Step::Send(vec![json!({"jsonrpc":"2.0","id":3,"method":"_kiro.dev/commands/execute",
-                    "params":{"sessionId":sid,"command":{"command":"usage","args":{}}}})])
+                if self.tool == ToolKind::Kiro {
+                    self.kiro_v3 = r["agentCapabilities"]["_meta"]["kiro"].is_object();
+                }
+                if let Some(m) = self.explicit_auth.as_deref() {
+                    Step::Send(vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": 99,
+                        "method": "authenticate",
+                        "params": {"methodId": m}
+                    })])
+                } else {
+                    self.next_after_auth()
+                }
+            }
+            99 => self.next_after_auth(),
+            2 => {
+                if let Some(err) = rpc_error_message(v) {
+                    if self.kiro_usage() {
+                        self.error = Some(err);
+                    }
+                    return Step::Done;
+                }
+                self.out.models = if self.tool == ToolKind::Antigravity {
+                    adapters::acp::antigravity_models(r)
+                } else {
+                    adapters::acp::parse_models(r)
+                };
+                self.sid = r["sessionId"].as_str().unwrap_or("").to_string();
+                if self.kiro_usage() {
+                    self.send_kiro_v2_usage()
+                } else {
+                    self.finish_or_delete()
+                }
             }
             3 => {
-                out.quota = Some(kiro_quota(r));
-                Step::Done
+                if v.get("error").is_some() {
+                    if !self.kiro_tried_v3 && is_kiro_unsupported_method(v) {
+                        return self.send_kiro_v3_usage();
+                    }
+                    self.error = rpc_error_message(v);
+                    return self.finish_or_delete();
+                }
+                self.handle_kiro_usage_result(r)
+            }
+            5 => {
+                if v.get("error").is_some() {
+                    if is_kiro_unsupported_method(v) {
+                        if !self.kiro_tried_v2 {
+                            return if self.sid.is_empty() {
+                                self.send_session_new()
+                            } else {
+                                self.send_kiro_v2_usage()
+                            };
+                        }
+                        self.error = rpc_error_message(v);
+                        return self.finish_or_delete();
+                    }
+                    // The server recognized `_kiro/account/getUsage`, so it speaks v3; clean up any session created earlier.
+                    self.kiro_v3 = true;
+                    self.error = rpc_error_message(v);
+                    return self.finish_or_delete();
+                }
+                self.kiro_v3 = true;
+                self.handle_kiro_usage_result(r)
             }
             4 => Step::Done,
             _ => Step::Wait,
         }
+    }
+}
+
+/// Cursor / Kiro / Qoder / CodeBuddy / Antigravity: create an empty session to get the model list; Kiro queries `_kiro/account/getUsage` (v3) or `/usage` via `_kiro.dev/commands/execute` (v2)
+async fn acp(tool: ToolKind, settings: &DaemonSettings, penv: &ProbeEnv, want_quota: bool) -> Result<Probe> {
+    let cwd = probe_dir().display().to_string();
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,
+        "clientCapabilities":adapters::acp::client_capabilities(tool),
+        "clientInfo":{"name":"yi-console","version":DAEMON_VERSION}}});
+    let mut state = AcpProbe::new(tool, cwd, want_quota, penv.auth_method.clone());
+    let timeout = if want_quota { TIMEOUT } else { MODELS_TIMEOUT };
+    converse_in_env(tool, settings, penv, &[adapters::acp::acp_arg(tool)], &probe_dir(), timeout, vec![init], |v| {
+        state.on_message(v)
     })
     .await?;
-    Ok(out)
+    if let Some(err) = state.error {
+        bail!("{err}");
+    }
+    Ok(state.out)
 }
 
 /// Cursor lists a model's parameters only after a session switches to it. Switch an empty session to `model`,
@@ -708,7 +888,10 @@ pub async fn cursor_model_config(
 
 fn kiro_quota(r: &Value) -> Value {
     let d = &r["data"];
-    let reset = d["billingCycleReset"].clone();
+    let reset = match &d["billingCycleReset"] {
+        Value::String(s) if s.is_empty() || s.eq_ignore_ascii_case("unknown") => Value::Null,
+        v => v.clone(),
+    };
     let windows: Vec<QuotaWindow> = d["usageBreakdowns"]
         .as_array()
         .into_iter()
@@ -718,23 +901,30 @@ fn kiro_quota(r: &Value) -> Value {
                 Some(name) => (name.to_string(), None),
                 None => ("Usage".to_string(), Some("quota.usage".to_string())),
             };
-            let used = fmt_num(b["used"].as_f64().unwrap_or(0.0));
-            let (detail, detail_i18n) = if b["hasLimit"].as_bool().unwrap_or(true) {
-                (
-                    Some(format!("{used} / {}", fmt_num(b["limit"].as_f64().unwrap_or(0.0)))),
-                    None,
-                )
+            let used_f = b["used"].as_f64().unwrap_or(0.0);
+            let limit_f = b["limit"].as_f64().unwrap_or(0.0);
+            let has_limit = b["hasLimit"].as_bool().unwrap_or(true);
+            let used = fmt_num(used_f);
+            let (detail, detail_i18n) = if has_limit {
+                (Some(format!("{used} / {}", fmt_num(limit_f))), None)
             } else {
                 (
                     Some(format!("{used} / Unlimited")),
                     Some(ErrorDetail::new("quota.usedOfUnlimited").param("used", used)),
                 )
             };
+            let used_percent = if !b["percentage"].is_null() {
+                b["percentage"].clone()
+            } else if has_limit && limit_f > 0.0 {
+                json!((used_f / limit_f * 1000.0).round() / 10.0)
+            } else {
+                Value::Null
+            };
             QuotaWindow {
                 label,
                 label_key,
                 label_params: None,
-                used_percent: b["percentage"].clone(),
+                used_percent,
                 resets_at: reset.clone(),
                 detail,
                 detail_i18n,
@@ -746,8 +936,11 @@ fn kiro_quota(r: &Value) -> Value {
     } else {
         None
     };
+    let plan = d["planName"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"));
     QuotaInfo {
-        account: json!({"plan": d["planName"]}),
+        account: json!({"plan": plan}),
         windows,
         note,
         note_detail: None,
@@ -2600,6 +2793,221 @@ mod tests {
         let transient = json!({"id": 3, "error": {"code": -32000, "message": "temporary timeout"}});
         let err = parse_codex_skills_rpc(&transient, "/repo").unwrap_err();
         assert!(err.to_string().contains("temporary timeout"));
+    }
+
+    #[test]
+    fn kiro_v3_quota_uses_account_get_usage_without_creating_session() {
+        let mut st = AcpProbe::new(ToolKind::Kiro, "/tmp/probe".into(), true, None);
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "sessionCapabilities": {"delete": {}},
+                    "_meta": {"kiro": {"extensionMethods": ["_kiro/session/delete"]}}
+                }
+            }
+        })) else {
+            panic!("expected _kiro/account/getUsage request");
+        };
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["id"], 5);
+        assert_eq!(msgs[0]["method"], "_kiro/account/getUsage");
+
+        let step = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "result": {
+                "success": true,
+                "message": "Plan: KIRO PRO | 1 usage breakdowns",
+                "data": {
+                    "planName": "KIRO PRO",
+                    "billingCycleReset": "2027-01-01",
+                    "usageBreakdowns": [{
+                        "displayName": "Credits",
+                        "used": 121.47,
+                        "limit": 1000,
+                        "percentage": 12,
+                        "hasLimit": true
+                    }]
+                }
+            }
+        }));
+        assert!(matches!(step, Step::Done));
+        assert!(st.error.is_none());
+        let q = st.out.quota.expect("quota");
+        assert_eq!(q["account"]["plan"], "KIRO PRO");
+        assert_eq!(q["windows"][0]["detail"], "121.47 / 1000");
+        assert_eq!(q["windows"][0]["usedPercent"], 12);
+        assert_eq!(q["windows"][0]["resetsAt"], "2027-01-01");
+    }
+
+    #[test]
+    fn kiro_v2_quota_uses_commands_execute_and_falls_back_to_v3_when_unclassified() {
+        // Pure v2 path
+        let mut st = AcpProbe::new(ToolKind::Kiro, "/tmp/probe".into(), true, None);
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {"protocolVersion": 1, "agentCapabilities": {}}
+        })) else {
+            panic!("expected session/new");
+        };
+        assert_eq!(msgs[0]["method"], "session/new");
+
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {"sessionId": "sid-v2", "models": {"availableModels": [{"modelId": "auto"}]}}
+        })) else {
+            panic!("expected _kiro.dev/commands/execute");
+        };
+        assert_eq!(msgs[0]["method"], "_kiro.dev/commands/execute");
+        assert_eq!(msgs[0]["params"]["sessionId"], "sid-v2");
+
+        // Simulate v3 engine where _meta.kiro wasn't advertised: PersistenceClassification error triggers v3 fallback
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "error": {
+                "code": -32603,
+                "message": "Internal error",
+                "data": {"details": "[PersistenceClassification] Ext method \"_kiro.dev/commands/execute\" has no persistence classification."}
+            }
+        })) else {
+            panic!("expected fallback to _kiro/account/getUsage");
+        };
+        assert_eq!(msgs[0]["id"], 5);
+        assert_eq!(msgs[0]["method"], "_kiro/account/getUsage");
+
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "result": {
+                "success": true,
+                "data": {
+                    "planName": "KIRO PRO",
+                    "billingCycleReset": "Unknown",
+                    "usageBreakdowns": [{"displayName": "Credits", "used": 10, "limit": 100, "percentage": 10, "hasLimit": true}]
+                }
+            }
+        })) else {
+            panic!("expected _kiro/session/delete cleanup after v2->v3 fallback");
+        };
+        assert_eq!(msgs[0]["id"], 4);
+        assert_eq!(msgs[0]["method"], "_kiro/session/delete");
+        assert_eq!(msgs[0]["params"]["sessionId"], "sid-v2");
+        assert!(matches!(st.on_message(&json!({"jsonrpc": "2.0", "id": 4, "result": {"success": true}})), Step::Done));
+        let q = st.out.quota.expect("quota");
+        assert_eq!(q["windows"][0]["detail"], "10 / 100");
+        assert!(q["windows"][0]["resetsAt"].is_null());
+
+        // Same v2->v3 fallback also cleans up the temporary session when `_kiro/account/getUsage` returns an RPC error
+        let mut st_err = AcpProbe::new(ToolKind::Kiro, "/tmp/probe".into(), true, None);
+        let _ = st_err.on_message(&json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {}}}));
+        let _ = st_err.on_message(&json!({"jsonrpc": "2.0", "id": 2, "result": {"sessionId": "sid-v2-err"}}));
+        let _ = st_err.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "error": {"code": -32603, "message": "Internal error", "data": {"details": "[PersistenceClassification] unknown"}}
+        }));
+        let Step::Send(msgs) = st_err.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "error": {"code": -32000, "message": "Token expired", "data": {"details": "", "message": "   "}}
+        })) else {
+            panic!("expected _kiro/session/delete cleanup after v2->v3 fallback error");
+        };
+        assert_eq!(msgs[0]["method"], "_kiro/session/delete");
+        assert_eq!(msgs[0]["params"]["sessionId"], "sid-v2-err");
+        assert_eq!(st_err.error.as_deref(), Some("Token expired"));
+        assert!(matches!(st_err.on_message(&json!({"jsonrpc": "2.0", "id": 4, "result": {"success": true}})), Step::Done));
+    }
+
+    #[test]
+    fn kiro_v3_fallback_to_v2_and_cleanup_on_models_and_errors() {
+        // v3 falls back to v2 on -32601 and deletes the temporary probe session
+        let mut st = AcpProbe::new(ToolKind::Kiro, "/tmp/probe".into(), true, None);
+        let _ = st.on_message(&json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {"_meta": {"kiro": {}}}}}));
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "error": {"code": -32601, "message": "Method not found"}
+        })) else {
+            panic!("expected fallback session/new");
+        };
+        assert_eq!(msgs[0]["method"], "session/new");
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {"sessionId": "sess_tmp"}
+        })) else {
+            panic!("expected v2 execute");
+        };
+        assert_eq!(msgs[0]["method"], "_kiro.dev/commands/execute");
+        let Step::Send(msgs) = st.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {"success": true, "message": "Your plan is managed by admin"}
+        })) else {
+            panic!("expected _kiro/session/delete cleanup");
+        };
+        assert_eq!(msgs[0]["method"], "_kiro/session/delete");
+        assert_eq!(msgs[0]["params"]["sessionId"], "sess_tmp");
+        assert!(matches!(st.on_message(&json!({"jsonrpc": "2.0", "id": 4, "result": {"success": true}})), Step::Done));
+        assert!(st.error.is_none());
+        assert_eq!(st.out.quota.unwrap()["note"], "Your plan is managed by admin");
+
+        // Unauthenticated error on session/new surfaces error instead of empty quota
+        let mut unauth = AcpProbe::new(ToolKind::Kiro, "/tmp/probe".into(), true, None);
+        let _ = unauth.on_message(&json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {}}}));
+        let step = unauth.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "error": {"code": -32000, "message": "Authentication required. Not logged in."}
+        }));
+        assert!(matches!(step, Step::Done));
+        assert!(unauth.error.as_deref().unwrap().contains("Authentication required"));
+
+        // Explicit success: false with no data surfaces error instead of caching empty quota
+        let mut fail = AcpProbe::new(ToolKind::Kiro, "/tmp/probe".into(), true, None);
+        let _ = fail.on_message(&json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {"_meta": {"kiro": {}}}}}));
+        let step = fail.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "result": {"success": false, "message": "Failed to retrieve usage information: token expired"}
+        }));
+        assert!(matches!(step, Step::Done));
+        assert!(fail.out.quota.is_none());
+        assert!(fail.error.as_deref().unwrap().contains("token expired"));
+
+        // Models-only probe on Kiro v3 parses configOptions models and deletes the temporary session
+        let mut models_probe = AcpProbe::new(ToolKind::Kiro, "/tmp/probe".into(), false, None);
+        let Step::Send(msgs) = models_probe.on_message(&json!({"jsonrpc": "2.0", "id": 1, "result": {"agentCapabilities": {"_meta": {"kiro": {}}}}})) else {
+            panic!("expected session/new for models");
+        };
+        assert_eq!(msgs[0]["method"], "session/new");
+        let Step::Send(msgs) = models_probe.on_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "sessionId": "sess_models",
+                "configOptions": [{
+                    "id": "model",
+                    "options": [{"value": "claude-opus-5.5", "name": "claude-opus-5.5"}]
+                }]
+            }
+        })) else {
+            panic!("expected _kiro/session/delete after models probe");
+        };
+        assert_eq!(msgs[0]["method"], "_kiro/session/delete");
+        assert_eq!(models_probe.out.models.len(), 1);
+        assert_eq!(models_probe.out.models[0].id, "claude-opus-5.5");
+
+        // Unknown planName normalizes to null
+        let unk = kiro_quota(&json!({"success": true, "data": {"planName": "Unknown", "billingCycleReset": "Unknown", "usageBreakdowns": []}}));
+        assert!(unk["account"]["plan"].is_null());
     }
 }
 
