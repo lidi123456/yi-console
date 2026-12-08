@@ -487,6 +487,10 @@ impl Engine {
             "notes.save" => self.cmd_save(&args, "user"),
             "notes.create" => self.cmd_create(&args, "user"),
             "notes.folder.create" => self.cmd_folder_create(&args),
+            "notes.folder.rename" => self.cmd_folder_rename(&args),
+            "notes.folder.delete" => self.cmd_folder_delete(&args),
+            "notes.duplicate" => self.cmd_duplicate(&args),
+            "notes.graph" => self.cmd_graph(&args),
             "notes.daily" => self.cmd_daily(&args),
             "notes.rename" => self.cmd_rename(&args),
             "notes.delete" => self.cmd_delete(&args, "user"),
@@ -889,6 +893,255 @@ impl Engine {
         self.refresh_vault(&vault)?;
         self.emit_changed("folder", Some(&vault.id), Some(&clean));
         Ok(json!({ "folder": clean, "created": created }))
+    }
+
+    fn cmd_folder_rename(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let from_raw = req_str(args, "fromPath")?;
+        let to_raw = req_str(args, "toPath")?;
+        let from_folder = normalize_folder(&from_raw)?;
+        let to_folder = normalize_folder(&to_raw)?;
+        let update_links = args["updateLinks"].as_bool().unwrap_or(true);
+        if from_folder.is_empty() || to_folder.is_empty() {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidPath",
+                "Folder path cannot be empty",
+            ));
+        }
+        if from_folder.split('/').any(|s| s.starts_with('.')) || to_folder.split('/').any(|s| s.starts_with('.')) {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidPath",
+                "Hidden folder names starting with '.' are not allowed",
+            ));
+        }
+        if from_folder == to_folder {
+            return Ok(json!({
+                "fromFolder": from_folder,
+                "toFolder": to_folder,
+                "movedNotes": 0,
+                "updatedLinks": 0,
+            }));
+        }
+        let from_low = from_folder.to_ascii_lowercase();
+        let to_low = to_folder.to_ascii_lowercase();
+        if to_low.starts_with(&format!("{from_low}/")) {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.folderIntoSelf",
+                "Cannot move a folder inside itself",
+            ));
+        }
+        let root = Path::new(&vault.root_path);
+        let from_full = resolve_in_vault(root, &from_folder, false)?;
+        let to_full = resolve_in_vault(root, &to_folder, false)?;
+        if !from_full.is_dir() {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.folderNotFound",
+                format!("Folder not found: {from_folder}"),
+            ));
+        }
+        let case_only = from_low == to_low;
+        let same_entry = case_only && to_full.exists() && is_same_fs_entry(&from_full, &to_full);
+        if to_full.exists() && !same_entry {
+            bail!(AppError::coded(
+                error_codes::ALREADY_EXISTS,
+                "notes.folderAlreadyExists",
+                format!("A folder or file already exists at: {to_folder}"),
+            ));
+        }
+
+        // Snapshot notes inside `from_folder` before renaming so we can rewrite wikilinks across the vault
+        let from_prefix = format!("{from_folder}/");
+        let moved_pairs: Vec<(String, String)> = {
+            let g = self.indexes.read().unwrap();
+            g.get(&vault.id)
+                .map(|idx| {
+                    idx.notes
+                        .keys()
+                        .filter(|p| p.starts_with(&from_prefix))
+                        .map(|old_p| {
+                            let new_p = format!("{to_folder}/{}", &old_p[from_prefix.len()..]);
+                            (old_p.clone(), new_p)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        if let Some(parent) = to_full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if same_entry {
+            // Case-insensitive FS (Windows / macOS): rename through a temporary sibling with rollback on failure
+            let tmp_name = format!(
+                ".ren-dir-{}",
+                &uuid::Uuid::new_v4().to_string()[..8]
+            );
+            let tmp_full = from_full.parent().unwrap_or(root).join(tmp_name);
+            std::fs::rename(&from_full, &tmp_full)?;
+            if let Err(err) = std::fs::rename(&tmp_full, &to_full) {
+                let _ = std::fs::rename(&tmp_full, &from_full);
+                return Err(err.into());
+            }
+        } else {
+            std::fs::rename(&from_full, &to_full)?;
+        }
+
+        self.store.rename_folder_links(&vault.id, &from_folder, &to_folder)?;
+
+        let mut updated_links = 0usize;
+        if update_links && !moved_pairs.is_empty() {
+            let moved_map: HashMap<&str, &str> = moved_pairs
+                .iter()
+                .map(|(a, b)| (a.as_str(), b.as_str()))
+                .collect();
+            let all_paths: Vec<String> = {
+                let g = self.indexes.read().unwrap();
+                g.get(&vault.id)
+                    .map(|idx| idx.notes.keys().cloned().collect())
+                    .unwrap_or_default()
+            };
+            for orig_path in all_paths {
+                let cur_rel = moved_map
+                    .get(orig_path.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or(orig_path);
+                if let Ok(full_p) = resolve_in_vault(root, &cur_rel, false) {
+                    if let Ok(mut raw) = std::fs::read_to_string(&full_p) {
+                        let mut changed = false;
+                        for (old_p, new_p) in &moved_pairs {
+                            if let Some(rewritten) = rewrite_wikilinks(&raw, old_p, new_p) {
+                                raw = rewritten;
+                                changed = true;
+                            }
+                        }
+                        if changed && atomic_write(&full_p, raw.as_bytes()).is_ok() {
+                            updated_links += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.refresh_vault(&vault)?;
+        self.emit_changed("folder", Some(&vault.id), Some(&to_folder));
+        Ok(json!({
+            "fromFolder": from_folder,
+            "toFolder": to_folder,
+            "movedNotes": moved_pairs.len(),
+            "updatedLinks": updated_links,
+        }))
+    }
+
+    fn cmd_folder_delete(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let raw_path = args["path"]
+            .as_str()
+            .or_else(|| args["folder"].as_str())
+            .unwrap_or("");
+        let folder = normalize_folder(raw_path)?;
+        let permanent = args["permanent"].as_bool().unwrap_or(false);
+        if folder.is_empty() || folder.split('/').any(|s| s.starts_with('.')) {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidPath",
+                "Invalid folder path",
+            ));
+        }
+        let root = Path::new(&vault.root_path);
+        let full = resolve_in_vault(root, &folder, false)?;
+        if !full.is_dir() {
+            bail!(AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.folderNotFound",
+                format!("Folder not found: {folder}"),
+            ));
+        }
+        let prefix = format!("{folder}/");
+        let affected_notes: usize = {
+            let g = self.indexes.read().unwrap();
+            g.get(&vault.id)
+                .map(|idx| idx.notes.keys().filter(|p| p.starts_with(&prefix)).count())
+                .unwrap_or(0)
+        };
+
+        if permanent {
+            std::fs::remove_dir_all(&full)?;
+            let _ = self.store.delete_folder_metadata(&vault.id, &folder);
+        } else {
+            let mut trash_rel = format!(".trash/{folder}");
+            let mut trash_full = resolve_in_vault(root, &trash_rel, true)?;
+            if trash_full.exists() {
+                let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+                let short = &uuid::Uuid::new_v4().to_string()[..4];
+                trash_rel = format!(".trash/{folder}-{stamp}-{short}");
+                trash_full = resolve_in_vault(root, &trash_rel, true)?;
+            }
+            if let Some(p) = trash_full.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::rename(&full, &trash_full)?;
+        }
+
+        self.refresh_vault(&vault)?;
+        self.emit_changed("folder", Some(&vault.id), Some(&folder));
+        Ok(json!({
+            "deleted": true,
+            "folder": folder,
+            "movedToTrash": !permanent,
+            "affectedNotes": affected_notes,
+        }))
+    }
+
+    fn cmd_duplicate(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let src_path = ensure_markdown_path(&req_str(args, "path")?)?;
+        let (raw, _) = self.get_raw_file_with_etag(&vault, &src_path)?;
+        let (folder, file_name) = match src_path.rsplit_once('/') {
+            Some((f, n)) => (f, n),
+            None => ("", src_path.as_str()),
+        };
+        let stem = file_name
+            .strip_suffix(".md")
+            .or_else(|| file_name.strip_suffix(".MD"))
+            .unwrap_or(file_name);
+        let copy_title = format!("{stem} Copy");
+        self.create_locked(
+            &vault,
+            &json!({
+                "vaultId": vault.id,
+                "folder": folder,
+                "title": copy_title,
+                "raw": raw,
+            }),
+            "user",
+        )
+    }
+
+    fn cmd_graph(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let focus = args["path"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(ensure_markdown_path)
+            .transpose()?;
+        let depth = args["depth"].as_u64().unwrap_or(1) as usize;
+        let graph = {
+            let g = self.indexes.read().unwrap();
+            let empty = VaultIndex::default();
+            let idx = g.get(&vault.id).unwrap_or(&empty);
+            idx.graph(focus.as_deref(), depth)
+        };
+        Ok(serde_json::to_value(graph)?)
     }
 
     pub(crate) fn cmd_save(&self, args: &Value, actor: &str) -> Result<Value> {
@@ -2205,6 +2458,24 @@ impl Engine {
         }
         let raw = std::fs::read_to_string(&full).ok()?;
         Some(index_from_raw(&vault.id, &clean, &raw, &md, false).meta)
+    }
+}
+
+fn is_same_fs_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
     }
 }
 

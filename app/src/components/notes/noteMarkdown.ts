@@ -104,7 +104,7 @@ type InlinePiece =
 
 function pushTextWithWikilinks(raw: string, marks: MdMark[], out: InlinePiece[]) {
   if (!raw) return;
-  const re = /!\[\[([^\]|]+?\.(?:png|jpe?g|gif|webp))(?:\|([^\]]*))?\]\]|\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]/gi;
+  const re = /!\[\[([^\]|]+?\.(?:png|jpe?g|gif|webp))(?:\|([^\]]*))?\]\]|\[\[([^\]|]+?)(?:\|([^\]]*))?\]\]|==([^=\n]+?)==/gi;
   let last = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(raw)) !== null) {
@@ -133,6 +133,12 @@ function pushTextWithWikilinks(raw: string, marks: MdMark[], out: InlinePiece[])
           type: 'noteWikilink',
           attrs: { target, alias: alias || null },
         },
+      });
+    } else if (m[5]) {
+      const hlMarks = marks.some((mk) => mk.type === 'highlight') ? marks : [...marks, { type: 'highlight' }];
+      out.push({
+        kind: 'inline',
+        node: { type: 'text', text: m[5], marks: hlMarks },
       });
     }
     last = m.index + m[0].length;
@@ -331,6 +337,24 @@ function walkBlockTokens(tokens: Token[] | undefined): MdNode[] {
       }
       case 'blockquote': {
         const t = tok as Tokens.Blockquote;
+        const text = (t.text ?? '').replace(/\r\n/g, '\n');
+        const firstNl = text.indexOf('\n');
+        const firstLine = (firstNl >= 0 ? text.slice(0, firstNl) : text).trim();
+        const calloutMatch = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+(.+))?$/i.exec(firstLine);
+        if (calloutMatch) {
+          const kind = calloutMatch[1].toLowerCase();
+          const title = (calloutMatch[2] ?? '').trim();
+          const restMd = firstNl >= 0 ? text.slice(firstNl + 1) : '';
+          const inner = restMd.trim()
+            ? walkBlockTokens(marked.lexer(preprocessDisplayMath(restMd), { gfm: true, breaks: false }))
+            : [];
+          blocks.push({
+            type: 'noteCallout',
+            attrs: { kind, title },
+            content: inner.length ? inner : [{ type: 'paragraph' }],
+          });
+          break;
+        }
         const inner = walkBlockTokens(t.tokens);
         blocks.push({
           type: 'blockquote',
@@ -482,12 +506,14 @@ function serializeInline(nodes: MdNode[] | undefined, inTableCell = false): stri
       if (inTableCell) text = text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
       const marks = n.marks ?? [];
       const hasCode = marks.some((m) => m.type === 'code');
+      const hasHighlight = marks.some((m) => m.type === 'highlight');
       const hasBold = marks.some((m) => m.type === 'bold');
       const hasItalic = marks.some((m) => m.type === 'italic');
       const hasStrike = marks.some((m) => m.type === 'strike');
       const linkMark = marks.find((m) => m.type === 'link');
 
       if (hasCode) text = wrapInlineCode(text);
+      if (hasHighlight) text = `==${text}==`;
       if (hasStrike) text = `~~${text}~~`;
       if (hasItalic) text = `*${text}*`;
       if (hasBold) text = `**${text}**`;
@@ -584,6 +610,18 @@ function serializeBlock(node: MdNode, indent = ''): string {
         .split('\n')
         .map((l) => (l ? `> ${l}` : '>'))
         .join('\n');
+    }
+    case 'noteCallout': {
+      const kind = String(node.attrs?.kind ?? 'note').toUpperCase();
+      const title = String(node.attrs?.title ?? '').trim();
+      const header = title ? `> [!${kind}] ${title}` : `> [!${kind}]`;
+      const inner = (node.content ?? []).map((c) => serializeBlock(c)).join('\n\n').trimEnd();
+      if (!inner) return header;
+      const bodyLines = inner
+        .split('\n')
+        .map((l) => (l ? `> ${l}` : '>'))
+        .join('\n');
+      return `${header}\n${bodyLines}`;
     }
     case 'codeBlock': {
       const lang = typeof node.attrs?.language === 'string' ? node.attrs.language.trim() : '';

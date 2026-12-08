@@ -398,3 +398,35 @@ export function extractNoteHeadings(body: string): NoteHeadingItem[] {
   }
   return out;
 }
+
+export interface SearchHighlightPart {
+  text: string;
+  hit: boolean;
+}
+
+/** Split `text` into highlighted and plain spans matching whitespace-separated query tokens (case-insensitive). */
+export function highlightSearchMatches(text: string, query: string): SearchHighlightPart[] {
+  const clean = query.trim();
+  if (!text || !clean) return text ? [{ text, hit: false }] : [];
+  const rawTerms = Array.from(
+    new Set(
+      [clean, ...clean.split(/\s+/).filter((s) => s.length >= 1)].sort((a, b) => b.length - a.length),
+    ),
+  );
+  if (rawTerms.length === 0) return [{ text, hit: false }];
+  const re = new RegExp(`(${rawTerms.map(escapeRegexLiteral).join('|')})`, 'gi');
+  const out: SearchHighlightPart[] = [];
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    if (m[0].length === 0) {
+      re.lastIndex += 1;
+      continue;
+    }
+    if (m.index > last) out.push({ text: text.slice(last, m.index), hit: false });
+    out.push({ text: m[0], hit: true });
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push({ text: text.slice(last), hit: false });
+  return out.length > 0 ? out : [{ text, hit: false }];
+}

@@ -115,6 +115,10 @@ const paths: Record<string, string> = {
   swap: 'M7 7h13M16 3l4 4-4 4M17 17H4M8 13l-4 4 4 4',
   star: 'M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.3l-5.9 3.2 1.2-6.5-4.8-4.6 6.6-.9z',
   code: 'M16 18l6-6-6-6M8 6l-6 6 6 6',
+  graph: 'M12 12m-2.5 0a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0-5 0M5 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0M19 6m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0M6 19m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0M18 18m-2 0a2 2 0 1 0 4 0a2 2 0 1 0-4 0M6.6 7.4L10 10.4M17.4 7.4L14 10.4M7.5 17.5L10.3 13.9M16.5 16.5L13.8 13.8',
+  highlight: 'M15.2 3.8l5 5-9.8 9.8-5.2.6.6-5.2zM4 20h16',
+  template: 'M6 3h9l4 4v14H6zM15 3v4h4M9 11h6M9 15h4',
+  'chevron-left': 'M15 6l-6 6 6 6',
 };
 
 export function Icon({ name, size = 18 }: { name: keyof typeof paths | string; size?: number }) {

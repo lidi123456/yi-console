@@ -1541,3 +1541,179 @@ async fn board_review_fixes_leases_confirm_merge_undo_and_size_limit() {
     );
     assert_eq!(std::fs::read(root.join(&merged_board_rel)).unwrap(), mod_png);
 }
+
+#[tokio::test]
+async fn folder_rename_delete_duplicate_graph_and_unlinked_mentions() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(
+        tmp.path().join("client"),
+        None,
+        false,
+        Arc::new(|_| {}),
+    );
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // Create folder structure and interconnected notes
+    notes
+        .engine
+        .command("notes.folder.create", json!({ "path": "Specs/Sub" }))
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "folder": "Specs/Sub",
+                "title": "Alpha Spec",
+                "body": "Core design doc.\n"
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Overview",
+                "body": "See [[Specs/Sub/Alpha Spec]] for details.\n"
+            }),
+        )
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "title": "Plain Ref",
+                "body": "We discussed Alpha Spec during standup.\n```txt\nAlpha Spec in code\n```\n"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Link a session to the nested note
+    notes
+        .engine
+        .command(
+            "notes.links.add",
+            json!({
+                "path": "Specs/Sub/Alpha Spec.md",
+                "hostId": "local",
+                "sessionId": "sess-1",
+                "role": "implement"
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Unlinked mentions should pick up Plain Ref, but not Overview (already linked) or self
+    let det = notes
+        .engine
+        .command("notes.get", json!({ "path": "Specs/Sub/Alpha Spec.md" }))
+        .await
+        .unwrap();
+    let mentions = det["unlinkedMentions"].as_array().unwrap();
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(mentions[0]["sourcePath"], "Plain Ref.md");
+
+    // Reject moving folder into itself (exact case and cross-case)
+    assert!(notes
+        .engine
+        .command(
+            "notes.folder.rename",
+            json!({ "fromPath": "Specs", "toPath": "Specs/Child" }),
+        )
+        .await
+        .is_err());
+    assert!(notes
+        .engine
+        .command(
+            "notes.folder.rename",
+            json!({ "fromPath": "Specs", "toPath": "specs/Child" }),
+        )
+        .await
+        .is_err());
+
+    // Case-only rename succeeds cleanly without stranding files
+    let case_ren = notes
+        .engine
+        .command(
+            "notes.folder.rename",
+            json!({ "fromPath": "Specs", "toPath": "specs", "updateLinks": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(case_ren["toFolder"], "specs");
+    let case_back = notes
+        .engine
+        .command(
+            "notes.folder.rename",
+            json!({ "fromPath": "specs", "toPath": "Specs", "updateLinks": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(case_back["toFolder"], "Specs");
+
+    // Rename folder and verify links + wikilinks update
+    let renamed = notes
+        .engine
+        .command(
+            "notes.folder.rename",
+            json!({ "fromPath": "Specs", "toPath": "Design", "updateLinks": true }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed["movedNotes"], 1);
+    assert_eq!(renamed["updatedLinks"], 1);
+
+    let ov = notes
+        .engine
+        .command("notes.get", json!({ "path": "Overview.md" }))
+        .await
+        .unwrap();
+    assert!(ov["body"].as_str().unwrap().contains("[[Design/Sub/Alpha Spec]]"));
+
+    let moved_det = notes
+        .engine
+        .command("notes.get", json!({ "path": "Design/Sub/Alpha Spec.md" }))
+        .await
+        .unwrap();
+    assert_eq!(moved_det["meta"]["sessions"].as_array().unwrap().len(), 1);
+
+    // Local 1-hop graph centered on Overview should include Overview and Alpha Spec
+    let local_graph = notes
+        .engine
+        .command("notes.graph", json!({ "path": "Overview.md", "depth": 1 }))
+        .await
+        .unwrap();
+    assert_eq!(local_graph["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(local_graph["edges"].as_array().unwrap().len(), 1);
+
+    // Duplicate note creates a copy in the same folder
+    let dup = notes
+        .engine
+        .command("notes.duplicate", json!({ "path": "Design/Sub/Alpha Spec.md" }))
+        .await
+        .unwrap();
+    assert_eq!(dup["note"]["meta"]["path"], "Design/Sub/Alpha Spec Copy.md");
+
+    // Soft-delete folder moves its notes into Trash
+    let del = notes
+        .engine
+        .command("notes.folder.delete", json!({ "path": "Design", "permanent": false }))
+        .await
+        .unwrap();
+    assert_eq!(del["deleted"], true);
+    assert_eq!(del["movedToTrash"], true);
+    assert_eq!(del["affectedNotes"], 2);
+
+    let trash_list = notes
+        .engine
+        .command("notes.list", json!({ "trash": true }))
+        .await
+        .unwrap();
+    assert!(trash_list["notes"].as_array().unwrap().len() >= 2);
+}

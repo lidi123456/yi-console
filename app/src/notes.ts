@@ -6,6 +6,7 @@
 import { useSyncExternalStore } from 'react';
 import { hubCall, rpc } from './transport';
 import type { SessionClientMcp, SessionInfo } from './types';
+import { lsGet, lsSet } from './util';
 
 export interface RemoteDesktopClient {
   key: string;
@@ -177,7 +178,28 @@ export interface NoteDetail {
   outline: OutlineHeading[];
   outlinks: OutlinkRef[];
   backlinks: BacklinkHit[];
+  unlinkedMentions?: BacklinkHit[];
   frontmatterLines: number;
+}
+
+export interface GraphNode {
+  path: string;
+  title: string;
+  folder: string;
+  tags: string[];
+  status?: NoteStatus;
+  linkCount: number;
+  isFocus: boolean;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+}
+
+export interface VaultGraph {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
 }
 
 export interface FolderNode {
@@ -291,6 +313,7 @@ interface NotesStoreState {
   activities: NoteActivityEvent[];
   quickCapture: QuickCapturePrefill | null;
   quickSwitcherOpen: boolean;
+  focusRail: boolean;
 }
 
 let state: NotesStoreState = {
@@ -302,6 +325,7 @@ let state: NotesStoreState = {
   activities: [],
   quickCapture: null,
   quickSwitcherOpen: false,
+  focusRail: lsGet<boolean>('notes-focus-rail', false),
 };
 
 const listeners = new Set<() => void>();
@@ -490,6 +514,15 @@ export function openQuickSwitcher() {
 
 export function closeQuickSwitcher() {
   update({ quickSwitcherOpen: false });
+}
+
+export function setNotesFocusRail(next: boolean) {
+  lsSet('notes-focus-rail', next);
+  update({ focusRail: next });
+}
+
+export function toggleNotesFocusRail() {
+  setNotesFocusRail(!state.focusRail);
 }
 
 /** Return `yi_notes` ClientMcp spec if the notes engine is available and MCP is enabled. */

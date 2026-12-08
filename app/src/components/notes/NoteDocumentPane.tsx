@@ -1,0 +1,1106 @@
+// Self-contained Note Document Pane used for both Primary and Dual Split-View editing.
+// Owns per-pane loading, optimistic-etag debounced autosave, multi-line inline title,
+// clickable breadcrumbs, Back/Forward navigation buttons, Find & Replace, inline AI diff hunks,
+// floating TOC, upgraded PropertiesPanel, NoteEditor, inline bottom backlinks, and status bar.
+
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { getT, useLang } from '../../i18n';
+import {
+  loadNoteAssetUrl,
+  notesCall,
+  useNotesState,
+  type NoteDetail,
+  type NoteMeta,
+  type PendingWrite,
+  type TagCount,
+} from '../../notes';
+import { RPC_ERR, rpcErrorCode, rpcErrorDetail } from '../../rpcError';
+import { errorToast, toast } from '../../store';
+import { Icon } from '../Icon';
+import { openImage } from '../Lightbox';
+import { MOD } from '../Palette';
+import { NoteEditor, type NoteEditorHandle, type NoteEditorMode, type NoteSelectionContext } from './NoteEditor';
+import { NoteFindBar, type NoteFindBarHandle } from './NoteFindBar';
+import { NoteFloatingToc } from './NoteFloatingToc';
+import { PropertiesPanel } from './PropertiesPanel';
+import { computeNoteDiff, mergeFrontmatterWithBody, splitFrontmatter } from './noteDiff';
+import { EMPTY_FIND_STATE, type NoteFindQuery, type NoteFindState } from './noteSearch';
+import { computeNoteStats } from './noteWorkspace';
+
+const t = getT('notes');
+
+const scrollTopByNote = new Map<string, number>();
+
+export interface NoteDocumentPaneHandle {
+  flushPendingSaveAsync: () => Promise<NoteDetail | null>;
+  openFind: (expandReplace?: boolean) => void;
+  closeFind: () => void;
+  jumpToLine: (line: number) => void;
+  triggerWhiteboard: () => void;
+  focusTitle: () => void;
+  reload: (force?: boolean) => void;
+  getDetail: () => NoteDetail | null;
+}
+
+export interface NoteDocumentPaneProps {
+  paneId: 'primary' | 'secondary';
+  isActivePane: boolean;
+  isSplit: boolean;
+  src: string;
+  vaultId: string;
+  vaultName: string;
+  notePath: string | null;
+  version: number;
+  editorMode: NoteEditorMode;
+  wideCanvas: boolean;
+  narrow: boolean;
+  showListToggle?: boolean;
+  listOpen?: boolean;
+  onToggleList?: () => void;
+  onMobileBack?: () => void;
+  canBack: boolean;
+  canForward: boolean;
+  onBack: () => void;
+  onForward: () => void;
+  hideFloatingToc?: boolean;
+  allNotes: NoteMeta[];
+  allTags: TagCount[];
+  pendingWrite: PendingWrite | null;
+  pendingProposedRaw: string | null;
+  focusTitleSignal?: { path: string; seq: number } | null;
+  onFocusPane: () => void;
+  onDetailChange?: (detail: NoteDetail | null) => void;
+  onOpenNote: (path: string, opts?: { newTab?: boolean }) => void;
+  onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
+  onClickBreadcrumbVault: () => void;
+  onClickBreadcrumbFolder: (folder: string) => void;
+  onRenamedNote: (oldPath: string, nextNote: NoteDetail) => void;
+  onExtractSelection: (selectedText: string, replaceWith: (rep: string) => void) => void;
+  onAskAiSelection: (sel: NoteSelectionContext) => void;
+  onAskAi: () => void;
+  onAcceptAllPending: () => void;
+  onRejectAllPending: () => void;
+  onAcceptHunk: (hunkId: string) => void;
+  onRejectHunk: (hunkId: string) => void;
+  onOpenOverflowMenu: (e: React.MouseEvent, detail: NoteDetail) => void;
+  onCloseSplit?: () => void;
+  onSwapSplit?: () => void;
+  onClickStatusBacklinks?: () => void;
+  onClickStatusMode?: () => void;
+}
+
+export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentPaneProps>(function NoteDocumentPane(
+  {
+    paneId,
+    isActivePane,
+    isSplit,
+    src,
+    vaultId,
+    vaultName,
+    notePath,
+    version,
+    editorMode,
+    wideCanvas,
+    narrow,
+    showListToggle = false,
+    listOpen = true,
+    onToggleList,
+    onMobileBack,
+    canBack,
+    canForward,
+    onBack,
+    onForward,
+    hideFloatingToc = false,
+    allNotes,
+    allTags,
+    pendingWrite,
+    pendingProposedRaw,
+    focusTitleSignal,
+    onFocusPane,
+    onDetailChange,
+    onOpenNote,
+    onOpenWikilink,
+    onClickBreadcrumbVault,
+    onClickBreadcrumbFolder,
+    onRenamedNote,
+    onExtractSelection,
+    onAskAiSelection,
+    onAskAi,
+    onAcceptAllPending,
+    onRejectAllPending,
+    onAcceptHunk,
+    onRejectHunk,
+    onOpenOverflowMenu,
+    onCloseSplit,
+    onSwapSplit,
+    onClickStatusBacklinks,
+    onClickStatusMode,
+  },
+  ref,
+) {
+  useLang();
+  const [detail, setDetail] = useState<NoteDetail | null>(null);
+  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'conflict'>('idle');
+  const [titleDraft, setTitleDraft] = useState('');
+  const [historyState, setHistoryState] = useState<{ canUndo: boolean; canRedo: boolean }>({
+    canUndo: false,
+    canRedo: false,
+  });
+  const [whiteboardTrigger, setWhiteboardTrigger] = useState(0);
+  const [jumpLine, setJumpLine] = useState<{ line: number; seq: number } | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findReplaceOpen, setFindReplaceOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState<NoteFindQuery>({
+    search: '',
+    replace: '',
+    caseSensitive: false,
+    wholeWord: false,
+    regexp: false,
+  });
+  const [findState, setFindState] = useState<NoteFindState>(EMPTY_FIND_STATE);
+
+  const docScrollRef = useRef<HTMLDivElement>(null);
+  const titleRef = useRef<HTMLTextAreaElement>(null);
+  const editorRef = useRef<NoteEditorHandle>(null);
+  const findBarRef = useRef<NoteFindBarHandle>(null);
+
+  const detailRef = useRef<NoteDetail | null>(null);
+  detailRef.current = detail;
+  const titleCommitRef = useRef(false);
+  const saveTimerRef = useRef<number | null>(null);
+  const draftRawRef = useRef<{ src: string; vaultId: string; path: string; raw: string; etag: string } | null>(null);
+  const loadSeqRef = useRef(0);
+  const activeKeyRef = useRef<string>(`${src}::${vaultId}::${notePath ?? ''}`);
+  activeKeyRef.current = `${src}::${vaultId}::${notePath ?? ''}`;
+  const findOpenRef = useRef(findOpen);
+  findOpenRef.current = findOpen;
+  const findQueryRef = useRef(findQuery);
+  findQueryRef.current = findQuery;
+  const editorModeRef = useRef(editorMode);
+  editorModeRef.current = editorMode;
+
+  const isConflictError = (e: unknown) =>
+    rpcErrorCode(e) === RPC_ERR.CONFLICT || rpcErrorDetail(e)?.key === 'notes.conflict';
+
+  // Keep parent informed of the loaded detail for Right Dock sync
+  useEffect(() => {
+    onDetailChange?.(detail);
+  }, [detail, onDetailChange]);
+
+  // Auto-size multi-line title textarea height cleanly whenever draft changes
+  const resizeTitleTextarea = useCallback(() => {
+    const el = titleRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.max(36, el.scrollHeight)}px`;
+  }, []);
+
+  useEffect(() => {
+    resizeTitleTextarea();
+  }, [titleDraft, wideCanvas, isSplit, resizeTitleTextarea]);
+
+  const commitSave = useCallback(
+    async (
+      path: string,
+      raw: string,
+      expectedEtag?: string,
+      targetVaultId = vaultId,
+      targetSrc = src,
+    ): Promise<NoteDetail | null> => {
+      const reqKey = `${targetSrc}::${targetVaultId}::${path}`;
+      if (activeKeyRef.current === reqKey) setSaveState('saving');
+      try {
+        const res = await notesCall<{ note: NoteDetail; undoId: string }>(
+          'notes.save',
+          { vaultId: targetVaultId, path, raw, expectedEtag },
+          targetSrc,
+        );
+        const curDraft = draftRawRef.current;
+        const sameDraft =
+          curDraft && curDraft.src === targetSrc && curDraft.vaultId === targetVaultId && curDraft.path === path;
+        if (sameDraft && curDraft.raw !== raw) {
+          draftRawRef.current = { ...curDraft, etag: res.note.meta.etag };
+          if (activeKeyRef.current === reqKey) {
+            setDetail((prev) => (prev && prev.meta.path === path ? { ...res.note, raw: curDraft.raw } : prev));
+          }
+          if (!saveTimerRef.current) {
+            saveTimerRef.current = window.setTimeout(() => {
+              saveTimerRef.current = null;
+              const next = draftRawRef.current;
+              if (next) void commitSave(next.path, next.raw, next.etag, next.vaultId, next.src);
+            }, 300);
+          }
+          return res.note;
+        }
+        if (sameDraft) draftRawRef.current = null;
+        if (activeKeyRef.current === reqKey) {
+          setDetail(res.note);
+          setSaveState('saved');
+        }
+        return res.note;
+      } catch (e: unknown) {
+        if (isConflictError(e)) {
+          if (activeKeyRef.current === reqKey) setSaveState('conflict');
+        } else {
+          if (activeKeyRef.current === reqKey) setSaveState('idle');
+          errorToast(e);
+        }
+        return null;
+      }
+    },
+    [vaultId, src],
+  );
+
+  const clearDraftForNote = useCallback(
+    (path: string, targetVaultId = vaultId, targetSrc = src) => {
+      const cur = draftRawRef.current;
+      if (cur && cur.src === targetSrc && cur.vaultId === targetVaultId && cur.path === path) {
+        if (saveTimerRef.current) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        draftRawRef.current = null;
+      }
+    },
+    [vaultId, src],
+  );
+
+  const flushPendingSaveAsync = useCallback(async (): Promise<NoteDetail | null> => {
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const d = draftRawRef.current;
+    if (!d) return null;
+    return commitSave(d.path, d.raw, d.etag, d.vaultId, d.src);
+  }, [commitSave]);
+
+  useEffect(() => () => void flushPendingSaveAsync(), [flushPendingSaveAsync]);
+
+  const loadDetail = useCallback(
+    async (targetPath: string | null, force = false) => {
+      const seq = ++loadSeqRef.current;
+      if (!targetPath) {
+        setDetail(null);
+        return;
+      }
+      const reqKey = `${src}::${vaultId}::${targetPath}`;
+      try {
+        const d = await notesCall<NoteDetail>('notes.get', { vaultId, path: targetPath }, src);
+        if (seq !== loadSeqRef.current || activeKeyRef.current !== reqKey) return;
+        if (!force) {
+          const curDraft = draftRawRef.current;
+          if (curDraft && curDraft.src === src && curDraft.vaultId === vaultId && curDraft.path === targetPath) {
+            if (d.meta.etag !== curDraft.etag) setSaveState('conflict');
+            return;
+          }
+        }
+        setDetail(d);
+        setSaveState('saved');
+      } catch {
+        if (seq !== loadSeqRef.current || activeKeyRef.current !== reqKey) return;
+        setDetail(null);
+      }
+    },
+    [vaultId, src],
+  );
+
+  // Flush previous note's draft cleanly whenever (src, vaultId, notePath) changes
+  const prevTargetKeyRef = useRef<string>(`${src}::${vaultId}::${notePath ?? ''}`);
+  useEffect(() => {
+    const nextKey = `${src}::${vaultId}::${notePath ?? ''}`;
+    if (prevTargetKeyRef.current !== nextKey) {
+      prevTargetKeyRef.current = nextKey;
+      void flushPendingSaveAsync();
+    }
+    void loadDetail(notePath);
+  }, [src, vaultId, notePath, loadDetail, flushPendingSaveAsync]);
+
+  // Reload active note on external vault change
+  useEffect(() => {
+    if (!notePath) return;
+    const reqKey = `${src}::${vaultId}::${notePath}`;
+    if (
+      draftRawRef.current &&
+      draftRawRef.current.src === src &&
+      draftRawRef.current.vaultId === vaultId &&
+      draftRawRef.current.path === notePath
+    ) {
+      void notesCall<NoteDetail>('notes.get', { vaultId, path: notePath }, src)
+        .then((disk) => {
+          if (activeKeyRef.current !== reqKey) return;
+          const curDraft = draftRawRef.current;
+          if (curDraft && curDraft.path === notePath && disk.meta.etag !== curDraft.etag) {
+            setSaveState('conflict');
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    void loadDetail(notePath);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [version]);
+
+  useEffect(() => {
+    setTitleDraft(detail?.meta.title ?? '');
+  }, [detail?.meta.vaultId, detail?.meta.path, detail?.meta.title]);
+
+  // Focus & select inline title right after instant create
+  const lastFocusSeqRef = useRef(0);
+  useEffect(() => {
+    if (!focusTitleSignal || !detail) return;
+    if (focusTitleSignal.seq === lastFocusSeqRef.current) return;
+    if (focusTitleSignal.path !== detail.meta.path) return;
+    lastFocusSeqRef.current = focusTitleSignal.seq;
+    window.requestAnimationFrame(() => {
+      const el = titleRef.current;
+      if (el) {
+        el.focus();
+        el.select();
+      }
+    });
+  }, [focusTitleSignal, detail]);
+
+  // Restore scroll position per pane+note
+  useEffect(() => {
+    if (!detail) return;
+    const key = `${paneId}::${src}::${detail.meta.vaultId}::${detail.meta.path}`;
+    const savedTop = scrollTopByNote.get(key);
+    if (typeof savedTop === 'number' && savedTop > 0) {
+      window.requestAnimationFrame(() => {
+        if (docScrollRef.current) docScrollRef.current.scrollTop = savedTop;
+      });
+    } else if (docScrollRef.current) {
+      docScrollRef.current.scrollTop = 0;
+    }
+  }, [paneId, src, detail?.meta.vaultId, detail?.meta.path]);
+
+  const openNoteFind = useCallback((expandReplace = false) => {
+    if (!detailRef.current) return;
+    const seed = editorRef.current?.getSelectedFindSeed() ?? '';
+    const canReplace = editorModeRef.current !== 'read';
+    const wantReplace = expandReplace && canReplace;
+    if (seed) {
+      setFindQuery((prev) => (prev.search === seed ? prev : { ...prev, search: seed }));
+    }
+    setFindOpen(true);
+    if (wantReplace) setFindReplaceOpen(true);
+    else if (!findOpenRef.current) setFindReplaceOpen(false);
+    window.requestAnimationFrame(() => {
+      if (wantReplace && (seed || findQueryRef.current.search)) {
+        findBarRef.current?.focusReplace();
+      } else {
+        findBarRef.current?.focusSearch(true);
+      }
+    });
+  }, []);
+
+  const closeNoteFind = useCallback(() => {
+    setFindOpen(false);
+    setFindReplaceOpen(false);
+    editorRef.current?.setFindQuery(null, { jump: false });
+    setFindState(EMPTY_FIND_STATE);
+    editorRef.current?.focusEditor();
+  }, []);
+
+  useEffect(() => {
+    if (!findOpen || !detail) return;
+    const id = window.requestAnimationFrame(() => {
+      const next = editorRef.current?.setFindQuery(findQueryRef.current, { jump: true });
+      if (next) setFindState(next);
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [
+    findOpen,
+    findQuery.search,
+    findQuery.caseSensitive,
+    findQuery.wholeWord,
+    findQuery.regexp,
+    editorMode,
+    detail?.meta.vaultId,
+    detail?.meta.path,
+  ]);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      flushPendingSaveAsync,
+      openFind: openNoteFind,
+      closeFind: closeNoteFind,
+      jumpToLine(line: number) {
+        setJumpLine({ line, seq: Date.now() });
+      },
+      triggerWhiteboard() {
+        setWhiteboardTrigger((n) => n + 1);
+      },
+      focusTitle() {
+        const el = titleRef.current;
+        if (el) {
+          el.focus();
+          el.select();
+        }
+      },
+      reload(force = false) {
+        void loadDetail(notePath, force);
+      },
+      getDetail() {
+        return detailRef.current;
+      },
+    }),
+    [flushPendingSaveAsync, openNoteFind, closeNoteFind, loadDetail, notePath],
+  );
+
+  const handleChangeRaw = useCallback(
+    (nextRaw: string) => {
+      const curDetail = detailRef.current;
+      if (!curDetail) return;
+      const path = curDetail.meta.path;
+      const vid = curDetail.meta.vaultId;
+      const curDraft = draftRawRef.current;
+      const etag =
+        curDraft && curDraft.src === src && curDraft.vaultId === vid && curDraft.path === path
+          ? curDraft.etag
+          : curDetail.meta.etag;
+      draftRawRef.current = { src, vaultId: vid, path, raw: nextRaw, etag };
+      setDetail((prev) => (prev && prev.meta.path === path ? { ...prev, raw: nextRaw, body: splitFrontmatter(nextRaw).body } : prev));
+      setSaveState('saving');
+      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = window.setTimeout(() => {
+        saveTimerRef.current = null;
+        const cur = draftRawRef.current;
+        if (cur) void commitSave(cur.path, cur.raw, cur.etag, cur.vaultId, cur.src);
+      }, 480);
+    },
+    [src, commitSave],
+  );
+
+  const handlePatchProperties = async (patch: Record<string, unknown>) => {
+    if (!detail) return;
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const targetPath = detail.meta.path;
+    const targetVault = detail.meta.vaultId;
+    const targetSrc = src;
+    const reqKey = `${targetSrc}::${targetVault}::${targetPath}`;
+    const curDraft = draftRawRef.current;
+    const matchingDraft =
+      curDraft && curDraft.src === targetSrc && curDraft.vaultId === targetVault && curDraft.path === targetPath
+        ? curDraft
+        : null;
+    const sentRaw = matchingDraft?.raw;
+    const oldFmPrefix = splitFrontmatter(sentRaw ?? detail.raw).prefix;
+    const expectedEtag = matchingDraft?.etag ?? detail.meta.etag;
+    setSaveState('saving');
+    try {
+      const res = await notesCall<{ note: NoteDetail }>(
+        'notes.save',
+        {
+          vaultId: targetVault,
+          path: targetPath,
+          raw: sentRaw,
+          properties: patch,
+          expectedEtag,
+        },
+        targetSrc,
+      );
+      const latestDraft = draftRawRef.current;
+      const sameDraft =
+        latestDraft &&
+        latestDraft.src === targetSrc &&
+        latestDraft.vaultId === targetVault &&
+        latestDraft.path === targetPath;
+      if (sameDraft && latestDraft.raw !== sentRaw) {
+        const mergedRaw = mergeFrontmatterWithBody(res.note.raw, latestDraft.raw, oldFmPrefix);
+        draftRawRef.current = { ...latestDraft, raw: mergedRaw, etag: res.note.meta.etag };
+        if (activeKeyRef.current === reqKey) {
+          setDetail((prev) => (prev && prev.meta.path === targetPath ? { ...res.note, raw: mergedRaw } : prev));
+        }
+        if (!saveTimerRef.current) {
+          saveTimerRef.current = window.setTimeout(() => {
+            saveTimerRef.current = null;
+            const next = draftRawRef.current;
+            if (next) void commitSave(next.path, next.raw, next.etag, next.vaultId, next.src);
+          }, 300);
+        }
+        return;
+      }
+      if (sameDraft) draftRawRef.current = null;
+      if (activeKeyRef.current === reqKey) {
+        detailRef.current = res.note;
+        setDetail(res.note);
+        setSaveState('saved');
+      }
+    } catch (e: unknown) {
+      if (isConflictError(e)) {
+        if (activeKeyRef.current === reqKey) setSaveState('conflict');
+      } else {
+        if (activeKeyRef.current === reqKey) setSaveState('idle');
+        errorToast(e);
+      }
+    }
+  };
+
+  const commitInlineTitle = async () => {
+    const curDetail = detailRef.current;
+    if (!curDetail || titleCommitRef.current) return;
+    const clean = titleDraft.replace(/\r?\n/g, ' ').trim();
+    if (!clean || clean === curDetail.meta.title) {
+      setTitleDraft(curDetail.meta.title);
+      return;
+    }
+    titleCommitRef.current = true;
+    const curPath = curDetail.meta.path;
+    const curVault = curDetail.meta.vaultId;
+    const oldTitle = curDetail.meta.title;
+    const startKey = `${src}::${curVault}::${curPath}`;
+    try {
+      if (typeof curDetail.properties.title === 'string') {
+        await handlePatchProperties({ title: clean });
+        return;
+      }
+      const safeStem = clean.replace(/[\\/:*?"<>|]+/g, '-').replace(/^\.+/, '').trim();
+      if (!safeStem) {
+        setTitleDraft(oldTitle);
+        return;
+      }
+      const toPath = curDetail.meta.folder ? `${curDetail.meta.folder}/${safeStem}.md` : `${safeStem}.md`;
+      if (toPath === curPath) {
+        setTitleDraft(oldTitle);
+        return;
+      }
+      const pendingDraft = draftRawRef.current;
+      if (pendingDraft && pendingDraft.src === src && pendingDraft.vaultId === curVault && pendingDraft.path === curPath) {
+        const flushed = await flushPendingSaveAsync();
+        if (!flushed) {
+          if (activeKeyRef.current === startKey) setTitleDraft(oldTitle);
+          return;
+        }
+      }
+      const res = await notesCall<{ note: NoteDetail; updatedLinks: number }>(
+        'notes.rename',
+        { vaultId: curVault, fromPath: curPath, toPath, updateLinks: true },
+        src,
+      );
+      clearDraftForNote(curPath, curVault, src);
+      onRenamedNote(curPath, res.note);
+      if (activeKeyRef.current === startKey) {
+        detailRef.current = res.note;
+        activeKeyRef.current = `${src}::${res.note.meta.vaultId}::${res.note.meta.path}`;
+        setDetail(res.note);
+        setTitleDraft(res.note.meta.title);
+      }
+      if (res.updatedLinks > 0) {
+        toast(t('renamedNote', { count: res.updatedLinks }));
+      }
+    } catch (e) {
+      if (activeKeyRef.current === startKey) setTitleDraft(oldTitle);
+      errorToast(e);
+    } finally {
+      titleCommitRef.current = false;
+    }
+  };
+
+  const scrollToHeadingIndex = (headingIndex: number) => {
+    const scroller = docScrollRef.current;
+    if (!scroller) return;
+    const nodes = scroller.querySelectorAll<HTMLElement>(
+      '.nw-prosemirror h1, .nw-prosemirror h2, .nw-prosemirror h3, .nw-prosemirror h4, .nw-prosemirror h5, .nw-prosemirror h6, .note-read-view h1, .note-read-view h2, .note-read-view h3, .note-read-view h4, .note-read-view h5, .note-read-view h6',
+    );
+    const el = nodes[headingIndex];
+    if (!el) return;
+    const sr = scroller.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    const targetTop = Math.max(0, scroller.scrollTop + (er.top - sr.top) - 24);
+    scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
+  };
+
+  const activeDiffSummary = useMemo(() => {
+    if (!detail || !pendingWrite || !pendingProposedRaw) return null;
+    return computeNoteDiff(detail.raw, pendingProposedRaw);
+  }, [detail, pendingWrite, pendingProposedRaw]);
+
+  const assetRev = useNotesState((s) => s.assetRev);
+  const isBoardPending = Boolean(
+    pendingWrite &&
+      (pendingWrite.op === 'patch_board' || pendingWrite.op === 'create_board') &&
+      pendingWrite.proposedAssetBase64,
+  );
+  const [pendingBeforeBoardUrl, setPendingBeforeBoardUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isBoardPending || pendingWrite?.op !== 'patch_board' || !pendingWrite.assetRelPath) {
+      setPendingBeforeBoardUrl(null);
+      return;
+    }
+    let alive = true;
+    void loadNoteAssetUrl(pendingWrite.vaultId, pendingWrite.assetRelPath, detail?.meta.path, src).then((u) => {
+      if (alive) setPendingBeforeBoardUrl(u);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [isBoardPending, pendingWrite?.pendingId, pendingWrite?.op, pendingWrite?.vaultId, pendingWrite?.assetRelPath, detail?.meta.path, src, assetRev]);
+
+  const docStats = useMemo(() => computeNoteStats(detail?.body ?? ''), [detail?.body]);
+  const allTagNames = useMemo(() => allTags.map((x) => x.tag), [allTags]);
+  const folderParts = useMemo(
+    () => (detail?.meta.folder ? detail.meta.folder.split('/').filter(Boolean) : []),
+    [detail?.meta.folder],
+  );
+
+  const modeLabel =
+    editorMode === 'source' ? t('modeSource') : editorMode === 'read' ? t('modeRead') : t('modeLive');
+
+  return (
+    <div
+      className={`note-doc-pane${isSplit ? ' is-split' : ''}${isSplit && isActivePane ? ' is-pane-active' : ''}`}
+      data-pane={paneId}
+      onMouseDown={onFocusPane}
+    >
+      {!detail ? (
+        <div className="ne-empty">
+          <Icon name="note" size={28} />
+          <p>{t('selectNoteHint', { mod: MOD })}</p>
+        </div>
+      ) : (
+        <>
+          {/* Pane Sub-Toolbar: Back/Forward + Clickable Breadcrumb + Save + Undo/Redo + Find + More */}
+          <div className="ne-subbar">
+            {onMobileBack && (
+              <button
+                type="button"
+                className="icon-btn notes-mobile-back"
+                onClick={onMobileBack}
+                title={t('back')}
+                aria-label={t('back')}
+              >
+                <Icon name="back" size={15} />
+              </button>
+            )}
+
+            {showListToggle && !narrow && onToggleList && (
+              <button
+                type="button"
+                className={`icon-btn ne-hist-btn ne-list-toggle${listOpen ? ' active' : ''}`}
+                onClick={onToggleList}
+                title={listOpen ? t('hideList', { mod: MOD }) : t('showList', { mod: MOD })}
+                aria-label={listOpen ? t('hideList', { mod: MOD }) : t('showList', { mod: MOD })}
+                aria-pressed={listOpen}
+              >
+                <Icon name="sidebar" size={14} />
+              </button>
+            )}
+
+            <div className="ne-nav-arrows hide-mobile">
+              <button
+                type="button"
+                className="icon-btn ne-hist-btn"
+                disabled={!canBack}
+                title={t('navBack')}
+                aria-label={t('navBack')}
+                onClick={onBack}
+              >
+                <Icon name="chevron-left" size={14} />
+              </button>
+              <button
+                type="button"
+                className="icon-btn ne-hist-btn"
+                disabled={!canForward}
+                title={t('navForward')}
+                aria-label={t('navForward')}
+                onClick={onForward}
+              >
+                <Icon name="chevron" size={14} />
+              </button>
+            </div>
+
+            <nav className="ne-crumb truncate" aria-label={t('notes')}>
+              {!isSplit && (
+                <button type="button" className="ne-crumb-btn" onClick={onClickBreadcrumbVault}>
+                  {vaultName}
+                </button>
+              )}
+              {folderParts.map((seg, idx) => {
+                const folderPath = folderParts.slice(0, idx + 1).join('/');
+                return (
+                  <span key={folderPath} className="ne-crumb-seg hide-mobile">
+                    {(!isSplit || idx > 0) && <span className="ne-crumb-sep">/</span>}
+                    <button
+                      type="button"
+                      className="ne-crumb-btn"
+                      onClick={() => onClickBreadcrumbFolder(folderPath)}
+                    >
+                      {seg}
+                    </button>
+                  </span>
+                );
+              })}
+              {(!isSplit || folderParts.length > 0) && <span className="ne-crumb-sep hide-mobile">/</span>}
+              <button
+                type="button"
+                className="ne-crumb-btn ne-crumb-cur truncate hide-mobile"
+                onClick={() => {
+                  titleRef.current?.focus();
+                  titleRef.current?.select();
+                }}
+              >
+                {detail.meta.title}
+              </button>
+            </nav>
+
+            <span className={`ne-save-dot hide-mobile ${saveState}`}>
+              {saveState === 'saving' ? t('saving') : saveState === 'saved' ? t('saved') : ''}
+            </span>
+
+            <div className="ne-hist-group">
+              {editorMode !== 'read' && (
+                <>
+                  <button
+                    type="button"
+                    className="icon-btn ne-hist-btn"
+                    disabled={!historyState.canUndo}
+                    title={t('undoEdit', { mod: MOD })}
+                    aria-label={t('undoEdit', { mod: MOD })}
+                    onClick={() => editorRef.current?.undo()}
+                  >
+                    <Icon name="undo" size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn ne-hist-btn"
+                    disabled={!historyState.canRedo}
+                    title={t('redoEdit', { mod: MOD })}
+                    aria-label={t('redoEdit', { mod: MOD })}
+                    onClick={() => editorRef.current?.redo()}
+                  >
+                    <Icon name="redo" size={14} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                className={`icon-btn ne-hist-btn ne-find-btn${findOpen ? ' active' : ''}`}
+                title={t('findInNote', { mod: MOD })}
+                aria-label={t('findInNote', { mod: MOD })}
+                aria-pressed={findOpen}
+                onClick={() => {
+                  if (findOpen) closeNoteFind();
+                  else openNoteFind(false);
+                }}
+              >
+                <Icon name="search" size={14} />
+              </button>
+              {isSplit && paneId === 'secondary' && onSwapSplit && (
+                <button
+                  type="button"
+                  className="icon-btn ne-hist-btn"
+                  title={t('swapSplit')}
+                  aria-label={t('swapSplit')}
+                  onClick={onSwapSplit}
+                >
+                  <Icon name="swap" size={13} />
+                </button>
+              )}
+              {isSplit && paneId === 'secondary' && onCloseSplit && (
+                <button
+                  type="button"
+                  className="icon-btn ne-hist-btn"
+                  title={t('closeSplit')}
+                  aria-label={t('closeSplit')}
+                  onClick={onCloseSplit}
+                >
+                  <Icon name="x" size={13} />
+                </button>
+              )}
+              <button
+                type="button"
+                className="icon-btn ne-hist-btn"
+                title={t('more')}
+                aria-label={t('more')}
+                onClick={(e) => onOpenOverflowMenu(e, detail)}
+              >
+                <Icon name="more" size={15} />
+              </button>
+            </div>
+          </div>
+
+          {/* External Disk Conflict Banner */}
+          {saveState === 'conflict' && (
+            <div className="ne-conflict-bar">
+              <span>{t('conflictBanner')}</span>
+              <div className="ne-conflict-acts">
+                <button
+                  type="button"
+                  className="btn soft xs"
+                  onClick={() => {
+                    if (saveTimerRef.current) {
+                      window.clearTimeout(saveTimerRef.current);
+                      saveTimerRef.current = null;
+                    }
+                    draftRawRef.current = null;
+                    setSaveState('idle');
+                    void loadDetail(detail.meta.path, true);
+                  }}
+                >
+                  {t('conflictReload')}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary xs"
+                  onClick={() => {
+                    if (draftRawRef.current) {
+                      const d = draftRawRef.current;
+                      void commitSave(d.path, d.raw, undefined, d.vaultId, d.src);
+                    }
+                  }}
+                >
+                  {t('conflictKeepMine')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Top AI Visual Whiteboard Review Card (Confirm mode for patch_board / create_board) */}
+          {isBoardPending && pendingWrite && pendingWrite.proposedAssetBase64 ? (
+            <div className="ne-board-diff-bar">
+              <div className="ne-board-diff-head">
+                <span className="ne-diff-bar-title">
+                  <Icon name="spark" size={13} />
+                  <span>{pendingWrite.summary || t('aiBoardProposalTitle')}</span>
+                </span>
+                {activeDiffSummary && (
+                  <>
+                    <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>
+                    <span className="diff-del">{`-${activeDiffSummary.totalRemoved}`}</span>
+                  </>
+                )}
+                <div className="ne-diff-bar-acts">
+                  <button type="button" className="btn xs" onClick={onRejectAllPending}>
+                    {t('aiDiffRejectAll')}
+                  </button>
+                  <button type="button" className="btn xs note-btn-accept" onClick={onAcceptAllPending}>
+                    <Icon name="check" size={11} /> {t('aiDiffAcceptAll')}
+                  </button>
+                </div>
+              </div>
+              <div className={`ne-board-diff-grid${pendingWrite.op === 'create_board' ? ' is-single' : ''}`}>
+                {pendingWrite.op === 'patch_board' && (
+                  <div className="ne-board-diff-card">
+                    <div className="ne-board-diff-label">{t('aiBoardBefore')}</div>
+                    {pendingBeforeBoardUrl ? (
+                      <img
+                        className="ne-board-diff-img"
+                        src={pendingBeforeBoardUrl}
+                        alt={t('aiBoardBefore')}
+                        onClick={() => openImage(pendingBeforeBoardUrl)}
+                      />
+                    ) : (
+                      <div className="ne-board-diff-empty">…</div>
+                    )}
+                  </div>
+                )}
+                <div className="ne-board-diff-card is-after">
+                  <div className="ne-board-diff-label">
+                    {pendingWrite.op === 'create_board' ? t('aiBoardNewPreview') : t('aiBoardAfter')}
+                  </div>
+                  <img
+                    className="ne-board-diff-img"
+                    src={`data:image/png;base64,${pendingWrite.proposedAssetBase64}`}
+                    alt={pendingWrite.op === 'create_board' ? t('aiBoardNewPreview') : t('aiBoardAfter')}
+                    onClick={() => openImage(`data:image/png;base64,${pendingWrite.proposedAssetBase64}`)}
+                  />
+                </div>
+              </div>
+            </div>
+          ) : (
+            pendingWrite &&
+            activeDiffSummary && (
+              <div className="ne-diff-bar">
+                <span className="ne-diff-bar-title">
+                  <Icon name="spark" size={13} />
+                  <span>{t('aiDiffProposalCount', { count: Math.max(1, activeDiffSummary.hunks.length) })}</span>
+                </span>
+                <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>
+                <span className="diff-del">{`-${activeDiffSummary.totalRemoved}`}</span>
+                <div className="ne-diff-bar-acts">
+                  <button type="button" className="btn xs" onClick={onRejectAllPending}>
+                    {t('aiDiffRejectAll')}
+                  </button>
+                  <button type="button" className="btn xs note-btn-accept" onClick={onAcceptAllPending}>
+                    <Icon name="check" size={11} /> {t('aiDiffAcceptAll')}
+                  </button>
+                </div>
+              </div>
+            )
+          )}
+
+          {/* Unified Scrollable Document Canvas + Floating Find + Floating TOC */}
+          <div className="ne-body-wrap">
+            {findOpen && (
+              <NoteFindBar
+                ref={findBarRef}
+                query={findQuery}
+                state={findState}
+                replaceOpen={findReplaceOpen}
+                readOnly={editorMode === 'read'}
+                onChangeQuery={setFindQuery}
+                onToggleReplace={setFindReplaceOpen}
+                onPrev={() => {
+                  const next = editorRef.current?.findStep(-1);
+                  if (next) setFindState(next);
+                }}
+                onNext={() => {
+                  const next = editorRef.current?.findStep(1);
+                  if (next) setFindState(next);
+                }}
+                onReplace={() => {
+                  const next = editorRef.current?.replaceCurrent(findQueryRef.current);
+                  if (next) setFindState(next);
+                }}
+                onReplaceAll={() => {
+                  const next = editorRef.current?.replaceAll(findQueryRef.current);
+                  if (next) setFindState(next);
+                }}
+                onClose={closeNoteFind}
+              />
+            )}
+            {!narrow && !hideFloatingToc && !isSplit && editorMode !== 'source' && (
+              <NoteFloatingToc
+                body={detail.body}
+                scrollRef={docScrollRef}
+                belowFind={findOpen}
+                onJumpHeading={(idx) => scrollToHeadingIndex(idx)}
+              />
+            )}
+            <div
+              ref={docScrollRef}
+              className="ne-doc-scroll"
+              onScroll={(e) => {
+                scrollTopByNote.set(
+                  `${paneId}::${src}::${detail.meta.vaultId}::${detail.meta.path}`,
+                  e.currentTarget.scrollTop,
+                );
+              }}
+            >
+              <div className={`ne-doc-canvas${wideCanvas && !isSplit ? ' is-wide' : ''}`}>
+                <textarea
+                  ref={titleRef}
+                  rows={1}
+                  className="ne-title ne-title-input"
+                  value={titleDraft}
+                  placeholder={t('titlePlaceholder')}
+                  aria-label={t('titlePlaceholder')}
+                  title={detail.meta.path}
+                  onChange={(e) => setTitleDraft(e.target.value)}
+                  onBlur={() => void commitInlineTitle()}
+                  onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void commitInlineTitle().then(() => {
+                        window.requestAnimationFrame(() => editorRef.current?.focusStart());
+                      });
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setTitleDraft(detail.meta.title);
+                      e.currentTarget.blur();
+                    }
+                  }}
+                />
+
+                <PropertiesPanel
+                  meta={detail.meta}
+                  properties={detail.properties}
+                  allTags={allTags}
+                  onPatch={(p) => void handlePatchProperties(p)}
+                />
+
+                <NoteEditor
+                  ref={editorRef}
+                  src={src}
+                  detail={detail}
+                  mode={editorMode}
+                  allNotes={allNotes}
+                  allTags={allTagNames}
+                  jumpLine={jumpLine}
+                  pendingWrite={pendingProposedRaw ? pendingWrite : null}
+                  pendingProposedRaw={pendingProposedRaw}
+                  onChangeRaw={handleChangeRaw}
+                  onOpenWikilink={onOpenWikilink}
+                  onToggleReadCheck={(line, checked) => {
+                    void notesCall('notes.toggleCheck', { vaultId, path: detail.meta.path, line, checked }, src).catch(errorToast);
+                  }}
+                  onExtractSelection={onExtractSelection}
+                  onAskAiSelection={onAskAiSelection}
+                  onAskAi={onAskAi}
+                  onAcceptHunk={onAcceptHunk}
+                  onRejectHunk={onRejectHunk}
+                  onHistoryChange={setHistoryState}
+                  onFindStateChange={setFindState}
+                  whiteboardTrigger={whiteboardTrigger}
+                />
+
+                {detail.backlinks.length > 0 && (
+                  <section className="ne-backlinks-foot">
+                    <div className="ne-bl-hd">{`${t('backlinks')} · ${detail.backlinks.length}`}</div>
+                    <div className="ne-bl-list">
+                      {detail.backlinks.map((bl, idx) => (
+                        <button
+                          key={`${bl.sourcePath}:${bl.line}:${idx}`}
+                          type="button"
+                          className="ne-bl-row"
+                          onClick={(e) => onOpenNote(bl.sourcePath, { newTab: e.metaKey || e.ctrlKey })}
+                          onAuxClick={(e) => {
+                            if (e.button === 1) {
+                              e.preventDefault();
+                              onOpenNote(bl.sourcePath, { newTab: true });
+                            }
+                          }}
+                        >
+                          <Icon name="note" size={13} />
+                          <span className="ne-bl-src">{bl.sourceTitle}</span>
+                          <span className="ne-bl-snip truncate">{bl.snippet}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {/* Minimal Bottom Status Bar */}
+          <footer className="ne-status-bar hide-mobile">
+            <div className="ne-status-left">
+              <span>{t('statusWords', { count: docStats.words })}</span>
+              {docStats.readMins > 0 && (
+                <>
+                  <span className="ne-status-dot">·</span>
+                  <span>{t('statusReadTime', { mins: docStats.readMins })}</span>
+                </>
+              )}
+            </div>
+            <div className="ne-status-right">
+              <button
+                type="button"
+                className="ne-status-btn"
+                onClick={onClickStatusBacklinks}
+              >
+                {t('statusBacklinks', { count: detail.backlinks.length })}
+              </button>
+              <span className="ne-status-dot">·</span>
+              <button
+                type="button"
+                className="ne-status-btn"
+                onClick={onClickStatusMode}
+              >
+                {modeLabel}
+              </button>
+            </div>
+          </footer>
+        </>
+      )}
+    </div>
+  );
+});

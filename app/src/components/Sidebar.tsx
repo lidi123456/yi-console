@@ -3,7 +3,7 @@ import { useBack } from '../back';
 import { getT, trErr, useLang } from '../i18n';
 import { hubCall, rpc } from '../transport';
 import { errorToast, isSettingsView, leaveSettings, navigate, openCliImportModal, openNewSession, openSettings, setState, toast, useStore, type HostEntry } from '../store';
-import { useNotesState } from '../notes';
+import { setNotesFocusRail, useNotesState } from '../notes';
 import { isHostSession, isSideChatSession, sessionProjectDir, type SessionInfo } from '../types';
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
@@ -804,6 +804,10 @@ export function Sidebar() {
   const view = useStore((s) => s.view);
   const inSettings = isSettingsView(view);
   const open = useStore((s) => s.sidebarOpen);
+  const notesFocusRail = useNotesState((s) => s.focusRail);
+  const activeTodos = useNotesState((s) => s.bootstrap?.activeTodos ?? 0);
+  const tn = getT('notes');
+  const railActive = view.kind === 'notes' && notesFocusRail && !inSettings;
   useBack(open, () => setState({ sidebarOpen: false }));
   // Same rule as the overview's "Needs you" column: top-level host sessions plus valid side chats
   const attn = useStore((s) =>
@@ -841,9 +845,73 @@ export function Sidebar() {
     <>
       <div className={`scrim ${open ? 'show' : ''}`} onClick={() => setState({ sidebarOpen: false })} />
       <aside
-        className={`sidebar ${inSettings ? 'ss-sidebar' : ''} ${open ? 'open' : ''}`}
+        className={`sidebar ${inSettings ? 'ss-sidebar' : ''} ${railActive ? 'is-focus-rail' : ''} ${open ? 'open' : ''}`}
         style={{ '--side-w': `${sideW}px` } as React.CSSProperties}
       >
+        {railActive && (
+          <div className="side-rail hide-mobile" aria-label={tn('notes')}>
+            <div className="side-rail-top">
+              <button
+                type="button"
+                className="side-rail-btn"
+                title={attn > 0 ? tx('sessionsNeedYou', { n: attn }) : tx('overview')}
+                aria-label={tx('overview')}
+                onClick={() => navigate({ kind: 'home' })}
+              >
+                <Icon name="home" size={17} />
+                {attn > 0 && <span className="side-rail-dot" />}
+              </button>
+              <button
+                type="button"
+                className="side-rail-btn active"
+                title={tn('notes')}
+                aria-label={tn('notes')}
+                onClick={() => navigate({ kind: 'notes' })}
+              >
+                <Icon name="note" size={17} />
+                {activeTodos > 0 && <span className="side-rail-badge">{activeTodos > 9 ? '9+' : activeTodos}</span>}
+              </button>
+              <button
+                type="button"
+                className="side-rail-btn"
+                title={tx('newSession3')}
+                aria-label={tx('newSession3')}
+                onClick={() => openNewSession({})}
+              >
+                <Icon name="edit" size={16} />
+              </button>
+              <button
+                type="button"
+                className="side-rail-btn"
+                title={tx('commandPaletteJumpToSession')}
+                aria-label={tx('commandPaletteJumpToSession')}
+                onClick={() => setState({ palette: true })}
+              >
+                <Icon name="search" size={16} />
+              </button>
+            </div>
+            <div className="side-rail-foot">
+              <button
+                type="button"
+                className="side-rail-btn"
+                title={tn('focusRailExpand')}
+                aria-label={tn('focusRailExpand')}
+                onClick={() => setNotesFocusRail(false)}
+              >
+                <Icon name="sidebar" size={16} />
+              </button>
+              <button
+                type="button"
+                className="side-rail-btn"
+                title={tx('preferencesAppearanceLanguageNotificationsProxy')}
+                aria-label={tx('preferencesAppearanceLanguageNotificationsProxy')}
+                onClick={() => openSettings({ section: 'appearance' })}
+              >
+                <Icon name="settings" size={16} />
+              </button>
+            </div>
+          </div>
+        )}
         <div
           className="side-resizer hide-mobile"
           title={tx('dragToResizeDoubleClick')}

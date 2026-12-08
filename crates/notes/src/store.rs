@@ -291,6 +291,48 @@ impl Store {
         Ok(())
     }
 
+    pub fn rename_folder_links(&self, vault_id: &str, from_folder: &str, to_folder: &str) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        let from_prefix = format!("{from_folder}/");
+        let to_prefix = format!("{to_folder}/");
+        let prefix_len = from_prefix.chars().count() as i64;
+        g.execute(
+            "UPDATE OR REPLACE note_sessions
+             SET rel_path = ?3 || substr(rel_path, ?4 + 1)
+             WHERE vault_id = ?1 AND substr(rel_path, 1, ?4) = ?2",
+            params![vault_id, from_prefix, to_prefix, prefix_len],
+        )?;
+        g.execute(
+            "UPDATE pending_writes
+             SET rel_path = ?3 || substr(rel_path, ?4 + 1)
+             WHERE vault_id = ?1 AND substr(rel_path, 1, ?4) = ?2",
+            params![vault_id, from_prefix, to_prefix, prefix_len],
+        )?;
+        g.execute(
+            "UPDATE history
+             SET rel_path = ?3 || substr(rel_path, ?4 + 1)
+             WHERE vault_id = ?1 AND substr(rel_path, 1, ?4) = ?2",
+            params![vault_id, from_prefix, to_prefix, prefix_len],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_folder_metadata(&self, vault_id: &str, folder: &str) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        let clean = folder.trim_matches('/');
+        let p1 = format!("{clean}/");
+        let p2 = format!(".trash/{clean}/");
+        let l1 = p1.chars().count() as i64;
+        let l2 = p2.chars().count() as i64;
+        for table in ["note_sessions", "pending_writes", "history"] {
+            let sql = format!(
+                "DELETE FROM {table} WHERE vault_id = ?1 AND (substr(rel_path, 1, ?3) = ?2 OR substr(rel_path, 1, ?5) = ?4)"
+            );
+            g.execute(&sql, params![vault_id, p1, l1, p2, l2])?;
+        }
+        Ok(())
+    }
+
     pub fn delete_note_metadata(&self, vault_id: &str, rel_path: &str) -> Result<()> {
         let g = self.conn.lock().unwrap();
         let clean = rel_path.strip_prefix(".trash/").unwrap_or(rel_path);

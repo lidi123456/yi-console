@@ -3,7 +3,7 @@
 // KaTeX math, and Excalidraw whiteboards directly without raw Markdown syntax popping up on click,
 // while keeping clean Obsidian-compatible Markdown (.md) as the underlying disk format.
 
-import { textblockTypeInputRule } from '@tiptap/core';
+import { Mark, markInputRule, textblockTypeInputRule, type JSONContent } from '@tiptap/core';
 import {
   EditorContent,
   Extension,
@@ -36,13 +36,15 @@ import { writeClipboard } from '../../clipboard';
 import { getT, useLang } from '../../i18n';
 import { loadKatex } from '../../math';
 import { renderDiagram } from '../../mermaid';
-import { loadNoteAssetUrl, notesCall, type NoteMeta } from '../../notes';
+import { loadNoteAssetUrl, notesCall, type NoteDetail, type NoteMeta } from '../../notes';
 import { errorToast, toast } from '../../store';
 import { isAppDark } from '../../theme';
 import { Icon } from '../Icon';
 import { imageMenu } from '../ImageMenu';
 import { openImage } from '../Lightbox';
+import { askText, openMenu, type MenuItem } from '../Overlay';
 import type { WhiteboardPreset } from './diagramTemplates';
+import { highlightCodeSpans, subscribeCodeHighlight } from './noteCodeHighlight';
 import { markdownToTiptapDoc, tiptapDocToMarkdown, type MdNode } from './noteMarkdown';
 import {
   EMPTY_FIND_STATE,
@@ -85,7 +87,27 @@ export interface RichSelectionContext {
   toLine: number;
   fromPos: number;
   toPos: number;
+  x: number;
+  y: number;
+  below: boolean;
 }
+
+export type CalloutKind = 'note' | 'tip' | 'important' | 'warning' | 'caution';
+const CALLOUT_KINDS: readonly CalloutKind[] = ['note', 'tip', 'important', 'warning', 'caution'];
+
+interface WikilinkPreviewState {
+  target: string;
+  alias: string;
+  x: number;
+  y: number;
+  below: boolean;
+  loading: boolean;
+  note: NoteDetail | null;
+  editMode: boolean;
+  onSaveEdit: (nextTarget: string, nextAlias: string) => void;
+}
+
+const wikilinkPreviewCache = new Map<string, { detail: NoteDetail; ts: number }>();
 
 export interface RichNoteEditorHandle {
   focusStart: () => void;
@@ -108,12 +130,22 @@ interface RichEditorContextValue {
   notesSrc?: string;
   vaultId: string;
   notePath: string;
+  allNotes: NoteMeta[];
   assetRev: number;
   cardFindHits: ReadonlySet<number>;
   activeCardFindPos: number | null;
-  onOpenWikilink: (target: string) => void;
+  onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
   onEditWhiteboard: (src: string) => void;
   onConvertMermaid: (code: string, nodePos: number) => void;
+  onHoverWikilink: (
+    req: {
+      target: string;
+      alias: string;
+      rect: DOMRect;
+      editMode?: boolean;
+      onSaveEdit: (nextTarget: string, nextAlias: string) => void;
+    } | null,
+  ) => void;
 }
 
 const EMPTY_POS_SET: ReadonlySet<number> = new Set();
@@ -121,12 +153,14 @@ const EMPTY_POS_SET: ReadonlySet<number> = new Set();
 const RichEditorCtx = createContext<RichEditorContextValue>({
   vaultId: 'default',
   notePath: '',
+  allNotes: [],
   assetRev: 0,
   cardFindHits: EMPTY_POS_SET,
   activeCardFindPos: null,
   onOpenWikilink: () => {},
   onEditWhiteboard: () => {},
   onConvertMermaid: () => {},
+  onHoverWikilink: () => {},
 });
 
 // ---------------------------------------------------------------------------
@@ -510,11 +544,26 @@ function MathNodeView({ node, updateAttributes, deleteNode, selected, getPos }: 
   );
 }
 
-function WikilinkNodeView({ node }: NodeViewProps) {
+function WikilinkNodeView({ node, updateAttributes }: NodeViewProps) {
   const ctx = useContext(RichEditorCtx);
   const target = String(node.attrs.target ?? '');
   const alias = String(node.attrs.alias ?? '');
   const label = alias || target;
+  const hoverTimerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
+    },
+    [],
+  );
+
+  const saveEdit = (nextTarget: string, nextAlias: string) => {
+    const cleanTarget = nextTarget.trim();
+    if (!cleanTarget) return;
+    const cleanAlias = nextAlias.trim();
+    updateAttributes({ target: cleanTarget, alias: cleanAlias && cleanAlias !== cleanTarget ? cleanAlias : null });
+  };
 
   return (
     <NodeViewWrapper
@@ -522,13 +571,125 @@ function WikilinkNodeView({ node }: NodeViewProps) {
       className="cm-lp-wikilink nw-wikilink"
       data-wikilink={target}
       contentEditable={false}
+      onMouseEnter={(e: React.MouseEvent<HTMLSpanElement>) => {
+        if (!target) return;
+        const rect = e.currentTarget.getBoundingClientRect();
+        if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = window.setTimeout(() => {
+          ctx.onHoverWikilink({ target, alias, rect, onSaveEdit: saveEdit });
+        }, 280);
+      }}
+      onMouseLeave={() => {
+        if (hoverTimerRef.current) {
+          window.clearTimeout(hoverTimerRef.current);
+          hoverTimerRef.current = null;
+        }
+        ctx.onHoverWikilink(null);
+      }}
       onClick={(e: React.MouseEvent) => {
         e.preventDefault();
         e.stopPropagation();
-        if (target) ctx.onOpenWikilink(target);
+        if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
+        ctx.onHoverWikilink(null);
+        if (target) ctx.onOpenWikilink(target, { newTab: e.metaKey || e.ctrlKey });
+      }}
+      onAuxClick={(e: React.MouseEvent) => {
+        if (e.button === 1 && target) {
+          e.preventDefault();
+          e.stopPropagation();
+          ctx.onOpenWikilink(target, { newTab: true });
+        }
+      }}
+      onContextMenu={(e: React.MouseEvent<HTMLSpanElement>) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (hoverTimerRef.current) window.clearTimeout(hoverTimerRef.current);
+        const rect = e.currentTarget.getBoundingClientRect();
+        ctx.onHoverWikilink({ target, alias, rect, editMode: true, onSaveEdit: saveEdit });
       }}
     >
       {label}
+    </NodeViewWrapper>
+  );
+}
+
+function calloutKindLabel(kind: CalloutKind): string {
+  switch (kind) {
+    case 'tip':
+      return t('calloutTip');
+    case 'important':
+      return t('calloutImportant');
+    case 'warning':
+      return t('calloutWarning');
+    case 'caution':
+      return t('calloutCaution');
+    default:
+      return t('calloutNote');
+  }
+}
+
+function calloutKindIcon(kind: CalloutKind): string {
+  switch (kind) {
+    case 'tip':
+      return 'spark';
+    case 'important':
+      return 'star';
+    case 'warning':
+    case 'caution':
+      return 'alert';
+    default:
+      return 'note';
+  }
+}
+
+function CalloutNodeView({ node, updateAttributes, deleteNode }: NodeViewProps) {
+  useLang();
+  const rawKind = String(node.attrs.kind ?? 'note').toLowerCase();
+  const kind: CalloutKind = (CALLOUT_KINDS as readonly string[]).includes(rawKind) ? (rawKind as CalloutKind) : 'note';
+  const title = String(node.attrs.title ?? '');
+
+  return (
+    <NodeViewWrapper className={`nw-callout kind-${kind}`}>
+      <div className="nw-callout-hd" contentEditable={false}>
+        <button
+          type="button"
+          className="nw-callout-kind-btn"
+          title={calloutKindLabel(kind)}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={(e) => {
+            openMenu(
+              e,
+              CALLOUT_KINDS.map((k) => ({
+                label: calloutKindLabel(k),
+                icon: calloutKindIcon(k),
+                active: k === kind,
+                run: () => updateAttributes({ kind: k }),
+              })),
+            );
+          }}
+        >
+          <Icon name={calloutKindIcon(kind)} size={13} />
+          <span>{calloutKindLabel(kind)}</span>
+        </button>
+        <input
+          type="text"
+          className="nw-callout-title-in"
+          value={title}
+          placeholder={t('calloutTitlePh')}
+          onChange={(e) => updateAttributes({ title: e.target.value })}
+        />
+        <button
+          type="button"
+          className="nw-callout-del"
+          title={t('deleteBlock')}
+          aria-label={t('deleteBlock')}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => deleteNode()}
+        >
+          <Icon name="trash" size={11} />
+        </button>
+      </div>
+      <NodeViewContent className="nw-callout-body" />
     </NodeViewWrapper>
   );
 }
@@ -826,6 +987,94 @@ const NoteWikilinkNode = Node.create({
   },
 });
 
+const NoteHighlight = Mark.create({
+  name: 'highlight',
+  parseHTML() {
+    return [{ tag: 'mark' }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ['mark', { ...HTMLAttributes, class: 'nw-hl' }, 0];
+  },
+  addInputRules() {
+    return [
+      markInputRule({
+        find: /(?:^|\s)(==([^=\n]+?)==)$/,
+        type: this.type,
+      }),
+    ];
+  },
+  addKeyboardShortcuts() {
+    return {
+      'Mod-Shift-h': () => this.editor.commands.toggleMark(this.name),
+    };
+  },
+});
+
+const NoteCalloutNode = Node.create({
+  name: 'noteCallout',
+  group: 'block',
+  content: 'block+',
+  defining: true,
+  addAttributes() {
+    return {
+      kind: { default: 'note' },
+      title: { default: '' },
+    };
+  },
+  parseHTML() {
+    return [{ tag: 'div[data-note-callout]' }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ['div', { 'data-note-callout': '', ...HTMLAttributes }, 0];
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(CalloutNodeView);
+  },
+});
+
+const codeHighlightPluginKey = new PluginKey<DecorationSet>('noteCodeHighlight');
+
+function buildCodeHighlightDecos(doc: Parameters<typeof DecorationSet.create>[0]): DecorationSet {
+  const decos: Decoration[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name !== 'codeBlock') return;
+    const lang = typeof node.attrs.language === 'string' ? node.attrs.language.trim() : '';
+    if (!lang || !node.textContent) return false;
+    const spans = highlightCodeSpans(node.textContent, lang);
+    const base = pos + 1;
+    for (const s of spans) {
+      decos.push(Decoration.inline(base + s.from, base + s.to, { class: s.className }));
+    }
+    return false;
+  });
+  return decos.length ? DecorationSet.create(doc, decos) : DecorationSet.empty;
+}
+
+const NoteCodeHighlight = Extension.create({
+  name: 'noteCodeHighlight',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin<DecorationSet>({
+        key: codeHighlightPluginKey,
+        state: {
+          init: (_config, state) => buildCodeHighlightDecos(state.doc),
+          apply: (tr, old, _oldState, newState) => {
+            if (tr.docChanged || tr.getMeta(codeHighlightPluginKey)) {
+              return buildCodeHighlightDecos(newState.doc);
+            }
+            return old;
+          },
+        },
+        props: {
+          decorations(state) {
+            return codeHighlightPluginKey.getState(state) ?? DecorationSet.empty;
+          },
+        },
+      }),
+    ];
+  },
+});
+
 const tagPluginKey = new PluginKey('noteTagHighlight');
 
 interface FindPluginState {
@@ -1033,7 +1282,7 @@ export interface RichNoteEditorProps {
   allNotes: NoteMeta[];
   assetRev: number;
   onChangeBody: (nextBody: string) => void;
-  onOpenWikilink: (target: string) => void;
+  onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
   onOpenWhiteboard: (req: {
     editSrc?: string;
     preset?: WhiteboardPreset;
@@ -1076,7 +1325,16 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const [menu, setMenu] = useState<FloatingMenuState | null>(null);
   const [menuIdx, setMenuIdx] = useState(0);
   const [selectionCtx, setSelectionCtx] = useState<RichSelectionContext | null>(null);
-  const [inTable, setInTable] = useState(false);
+  const [tableBarPos, setTableBarPos] = useState<{ x: number; y: number } | null>(null);
+  const [hoveredBlock, setHoveredBlock] = useState<{ index: number; pos: number; size: number; top: number } | null>(
+    null,
+  );
+  const [dragBlockIdx, setDragBlockIdx] = useState<number | null>(null);
+  const [dropBlockLine, setDropBlockLine] = useState<{ top: number; insertIndex: number } | null>(null);
+  const [wikiPreview, setWikiPreview] = useState<WikilinkPreviewState | null>(null);
+  const [wikiEditTarget, setWikiEditTarget] = useState('');
+  const [wikiEditAlias, setWikiEditAlias] = useState('');
+  const wikiCloseTimerRef = useRef<number | null>(null);
   const [cardFind, setCardFind] = useState<{ hits: ReadonlySet<number>; active: number | null }>({
     hits: EMPTY_POS_SET,
     active: null,
@@ -1129,7 +1387,8 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       { id: 'todo', section: 'basic', badge: '☑', label: t('slashTodo'), cmd: '/todo', kw: 'todo task check checkbox' },
       { id: 'list', section: 'basic', badge: '•', label: t('slashList'), cmd: '/list', kw: 'list bullet ul' },
       { id: 'ol', section: 'basic', badge: '1.', label: t('slashOl'), cmd: '/ol', kw: 'ol ordered numbered list 1.' },
-      { id: 'quote', section: 'basic', badge: '❝', label: t('slashQuote'), cmd: '/quote', kw: 'quote blockquote callout' },
+      { id: 'callout', section: 'basic', badge: '!', badgeTone: 'diag', label: t('slashCallout'), cmd: '/callout', kw: 'callout note tip warning admonition alert box' },
+      { id: 'quote', section: 'basic', badge: '❝', label: t('slashQuote'), cmd: '/quote', kw: 'quote blockquote' },
       {
         id: 'draw',
         section: 'media',
@@ -1230,6 +1489,16 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const runSlashItemRef = useRef<(item: SlashCmdItem) => void>(() => {});
   const runWikiItemRef = useRef<(note: NoteMeta) => void>(() => {});
+  const gutterLeaveTimerRef = useRef<number | null>(null);
+
+  const cancelGutterLeave = useCallback(() => {
+    if (gutterLeaveTimerRef.current !== null) {
+      window.clearTimeout(gutterLeaveTimerRef.current);
+      gutterLeaveTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => cancelGutterLeave(), [cancelGutterLeave]);
 
   const editor = useEditor({
     extensions: [
@@ -1242,6 +1511,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         },
       }),
       NoteCodeBlock,
+      NoteCodeHighlight,
+      NoteHighlight,
+      NoteCalloutNode,
       TaskList,
       TaskItem.configure({ nested: true }),
       TableKit.configure({
@@ -1371,7 +1643,32 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         canUndo: ed.can().undo(),
         canRedo: ed.can().redo(),
       });
-      setInTable(ed.isActive('table'));
+      if (ed.isActive('table')) {
+        try {
+          const domAt = ed.view.domAtPos(ed.state.selection.from);
+          const el = domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement;
+          const tbl = el?.closest('table');
+          if (tbl) {
+            const tr = tbl.getBoundingClientRect();
+            const paneRect = rootRef.current?.closest('.note-doc-pane')?.getBoundingClientRect();
+            const barW = 348;
+            const minX = paneRect ? Math.max(12, paneRect.left + 8) : 12;
+            const maxX = paneRect
+              ? Math.min(window.innerWidth - barW - 12, paneRect.right - barW - 8)
+              : window.innerWidth - barW - 12;
+            const x = minX <= maxX ? Math.max(minX, Math.min(tr.left, maxX)) : Math.max(12, Math.min(tr.left, window.innerWidth - barW - 12));
+            const topFloor = paneRect ? Math.max(82, paneRect.top + 42) : 82;
+            const y = tr.top - 40 >= topFloor ? tr.top - 40 : Math.min(window.innerHeight - 48, tr.bottom + 8);
+            setTableBarPos({ x, y });
+          } else {
+            setTableBarPos(null);
+          }
+        } catch {
+          setTableBarPos(null);
+        }
+      } else {
+        setTableBarPos(null);
+      }
 
       const { from, to, empty } = ed.state.selection;
       if (!empty && !ed.isActive('codeBlock')) {
@@ -1380,7 +1677,24 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           const beforeText = ed.state.doc.textBetween(0, from, '\n');
           const fromLine = beforeText.split('\n').length + callbacksRef.current.prefixLines;
           const toLine = fromLine + text.split('\n').length - 1;
-          setSelectionCtx({ text, fromLine, toLine, fromPos: from, toPos: to });
+          try {
+            const startCoords = ed.view.coordsAtPos(from);
+            const endCoords = ed.view.coordsAtPos(to);
+            const midX = (startCoords.left + endCoords.right) / 2;
+            const halfW = 215;
+            const paneEl = rootRef.current?.closest('.note-doc-pane');
+            const paneRect = paneEl?.getBoundingClientRect();
+            const minX = paneRect ? Math.max(12 + halfW, paneRect.left + halfW + 8) : 12 + halfW;
+            const maxX = paneRect
+              ? Math.min(window.innerWidth - halfW - 12, paneRect.right - halfW - 8)
+              : window.innerWidth - halfW - 12;
+            const x = minX <= maxX ? Math.max(minX, Math.min(midX, maxX)) : Math.max(12 + halfW, Math.min(midX, window.innerWidth - halfW - 12));
+            const below = startCoords.top < 104;
+            const y = below ? Math.min(window.innerHeight - 48, endCoords.bottom + 8) : startCoords.top - 8;
+            setSelectionCtx({ text, fromLine, toLine, fromPos: from, toPos: to, x, y, below });
+          } catch {
+            setSelectionCtx(null);
+          }
           setMenu(null);
           return;
         }
@@ -1442,8 +1756,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     onBlur({ editor: ed }) {
       window.setTimeout(() => {
         if (ed.isFocused) return;
-        if (!document.activeElement?.closest('.nw-slash-pop, .note-selection-bar, .nw-prosemirror')) {
+        if (!document.activeElement?.closest('.nw-slash-pop, .note-selection-bar, .nw-table-bar, .nw-prosemirror')) {
           setMenu(null);
+          setSelectionCtx(null);
         }
       }, 120);
     },
@@ -1488,6 +1803,15 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           break;
         case 'ol':
           chain.toggleOrderedList().run();
+          break;
+        case 'callout':
+          chain
+            .insertContent({
+              type: 'noteCallout',
+              attrs: { kind: 'note', title: '' },
+              content: [{ type: 'paragraph' }],
+            })
+            .run();
           break;
         case 'quote':
           chain.toggleBlockquote().run();
@@ -1783,11 +2107,299 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     [editor, syncFindStateFromEditor],
   );
 
+  // Refresh syntax-highlight decorations whenever a lazy Lezer grammar finishes loading
+  useEffect(() => {
+    if (!editor) return;
+    return subscribeCodeHighlight(() => {
+      if (!editor.isDestroyed) {
+        editor.view.dispatch(editor.state.tr.setMeta(codeHighlightPluginKey, true));
+      }
+    });
+  }, [editor]);
+
+  // Dismiss floating selection/table bars on document scroll so fixed overlays stay grounded
+  useEffect(() => {
+    const scroller = rootRef.current?.closest('.ne-doc-scroll');
+    if (!scroller) return;
+    const onScroll = () => {
+      setSelectionCtx(null);
+      setTableBarPos(null);
+      setHoveredBlock(null);
+    };
+    scroller.addEventListener('scroll', onScroll, { passive: true });
+    return () => scroller.removeEventListener('scroll', onScroll);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (wikiCloseTimerRef.current) window.clearTimeout(wikiCloseTimerRef.current);
+    },
+    [],
+  );
+
+  const handleHoverWikilink = useCallback(
+    (
+      req: {
+        target: string;
+        alias: string;
+        rect: DOMRect;
+        editMode?: boolean;
+        onSaveEdit: (nextTarget: string, nextAlias: string) => void;
+      } | null,
+    ) => {
+      if (!req) {
+        if (wikiCloseTimerRef.current) window.clearTimeout(wikiCloseTimerRef.current);
+        wikiCloseTimerRef.current = window.setTimeout(() => {
+          setWikiPreview((cur) => (cur?.editMode ? cur : null));
+        }, 180);
+        return;
+      }
+      if (wikiCloseTimerRef.current) {
+        window.clearTimeout(wikiCloseTimerRef.current);
+        wikiCloseTimerRef.current = null;
+      }
+      const popW = 300;
+      const x = Math.max(12, Math.min(req.rect.left, window.innerWidth - popW - 12));
+      const below = req.rect.bottom + 210 < window.innerHeight || req.rect.top < 200;
+      const y = below ? req.rect.bottom + 8 : Math.max(12, req.rect.top - 8);
+      if (req.editMode) {
+        setWikiEditTarget(req.target);
+        setWikiEditAlias(req.alias);
+      }
+
+      const clean = req.target.trim().toLowerCase();
+      const match = allNotes.find(
+        (n) =>
+          !n.inTrash &&
+          (n.title.toLowerCase() === clean || n.path.toLowerCase().replace(/\.md$/, '') === clean),
+      );
+      if (!match) {
+        setWikiPreview({
+          target: req.target,
+          alias: req.alias,
+          x,
+          y,
+          below,
+          loading: false,
+          note: null,
+          editMode: Boolean(req.editMode),
+          onSaveEdit: req.onSaveEdit,
+        });
+        return;
+      }
+
+      const cacheKey = `${src ?? ''}::${vaultId}::${match.path}`;
+      const cached = wikilinkPreviewCache.get(cacheKey);
+      if (cached && Date.now() - cached.ts < 30_000) {
+        setWikiPreview({
+          target: req.target,
+          alias: req.alias,
+          x,
+          y,
+          below,
+          loading: false,
+          note: cached.detail,
+          editMode: Boolean(req.editMode),
+          onSaveEdit: req.onSaveEdit,
+        });
+        return;
+      }
+
+      setWikiPreview({
+        target: req.target,
+        alias: req.alias,
+        x,
+        y,
+        below,
+        loading: true,
+        note: null,
+        editMode: Boolean(req.editMode),
+        onSaveEdit: req.onSaveEdit,
+      });
+
+      void notesCall<NoteDetail>('notes.get', { vaultId, path: match.path }, src)
+        .then((det) => {
+          if (wikilinkPreviewCache.size > 60) {
+            const first = wikilinkPreviewCache.keys().next().value;
+            if (first) wikilinkPreviewCache.delete(first);
+          }
+          wikilinkPreviewCache.set(cacheKey, { detail: det, ts: Date.now() });
+          setWikiPreview((cur) => (cur && cur.target === req.target ? { ...cur, loading: false, note: det } : cur));
+        })
+        .catch(() => {
+          setWikiPreview((cur) => (cur && cur.target === req.target ? { ...cur, loading: false } : cur));
+        });
+    },
+    [allNotes, src, vaultId],
+  );
+
+  // Resolve top-level ProseMirror block metadata from an index
+  const getTopBlockRange = useCallback(
+    (index: number): { pos: number; size: number; type: string } | null => {
+      if (!editor) return null;
+      const doc = editor.state.doc;
+      if (index < 0 || index >= doc.childCount) return null;
+      let pos = 0;
+      for (let i = 0; i < index; i++) pos += doc.child(i).nodeSize;
+      const child = doc.child(index);
+      return { pos, size: child.nodeSize, type: child.type.name };
+    },
+    [editor],
+  );
+
+  const moveTopBlock = useCallback(
+    (fromIndex: number, toIndex: number) => {
+      if (!editor) return;
+      const doc = editor.state.doc;
+      if (fromIndex < 0 || fromIndex >= doc.childCount) return;
+      const clampedTo = Math.max(0, Math.min(toIndex, doc.childCount));
+      if (clampedTo === fromIndex || clampedTo === fromIndex + 1) return;
+
+      const srcRange = getTopBlockRange(fromIndex);
+      if (!srcRange) return;
+      const node = doc.child(fromIndex);
+      let tr = editor.state.tr.delete(srcRange.pos, srcRange.pos + srcRange.size);
+      const targetIdxAfterDelete = clampedTo > fromIndex ? clampedTo - 1 : clampedTo;
+      let insertPos = 0;
+      for (let i = 0; i < Math.min(targetIdxAfterDelete, tr.doc.childCount); i++) {
+        insertPos += tr.doc.child(i).nodeSize;
+      }
+      tr = tr.insert(insertPos, node);
+      editor.view.dispatch(tr.scrollIntoView());
+      editor.view.focus();
+    },
+    [editor, getTopBlockRange],
+  );
+
+  const handleRootMouseMove = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (!editor || dragBlockIdx !== null) return;
+      const root = rootRef.current;
+      const pm = root?.querySelector<HTMLElement>('.nw-prosemirror');
+      if (!root || !pm) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.nw-block-gutter')) return;
+      const rootRect = root.getBoundingClientRect();
+      const children = Array.from(pm.children) as HTMLElement[];
+      if (children.length === 0) return;
+
+      let hitIdx = -1;
+      for (let i = 0; i < children.length; i++) {
+        const r = children[i].getBoundingClientRect();
+        if (e.clientY >= r.top - 4 && e.clientY <= r.bottom + 4) {
+          hitIdx = i;
+          break;
+        }
+      }
+      if (hitIdx < 0) return;
+      const range = getTopBlockRange(hitIdx);
+      if (!range) return;
+      const top = Math.max(0, children[hitIdx].getBoundingClientRect().top - rootRect.top + 2);
+      setHoveredBlock((prev) => (prev && prev.index === hitIdx && Math.abs(prev.top - top) < 2 ? prev : { index: hitIdx, pos: range.pos, size: range.size, top }));
+    },
+    [editor, dragBlockIdx, getTopBlockRange],
+  );
+
+  const handleAddBlockBelow = useCallback(() => {
+    if (!editor || !hoveredBlock) return;
+    const range = getTopBlockRange(hoveredBlock.index);
+    if (!range) return;
+    const insertPos = range.pos + range.size;
+    editor
+      .chain()
+      .focus()
+      .insertContentAt(insertPos, { type: 'paragraph', content: [{ type: 'text', text: '/' }] })
+      .setTextSelection(insertPos + 2)
+      .run();
+  }, [editor, hoveredBlock, getTopBlockRange]);
+
+  const handleOpenBlockMenu = useCallback(
+    (e: React.MouseEvent) => {
+      if (!editor || !hoveredBlock) return;
+      const idx = hoveredBlock.index;
+      const range = getTopBlockRange(idx);
+      if (!range) return;
+      const targetNode = editor.state.doc.child(idx);
+      const canTextTransform = targetNode.isTextblock && targetNode.type.name !== 'codeBlock';
+      const selectBlock = () =>
+        editor.chain().focus().setTextSelection(Math.min(range.pos + 1, editor.state.doc.content.size));
+      const total = editor.state.doc.childCount;
+
+      const items: (MenuItem | '-')[] = [];
+      if (canTextTransform) {
+        items.push(
+          { label: `${t('blockTurnInto')}: ${t('blockParagraph')}`, icon: 'text', run: () => selectBlock().setParagraph().run() },
+          { label: `${t('blockTurnInto')}: ${t('slashH1')}`, icon: 'text', run: () => selectBlock().setHeading({ level: 1 }).run() },
+          { label: `${t('blockTurnInto')}: ${t('slashH2')}`, icon: 'text', run: () => selectBlock().setHeading({ level: 2 }).run() },
+          { label: `${t('blockTurnInto')}: ${t('slashH3')}`, icon: 'text', run: () => selectBlock().setHeading({ level: 3 }).run() },
+          { label: `${t('blockTurnInto')}: ${t('slashTodo')}`, icon: 'check-sq', run: () => selectBlock().toggleTaskList().run() },
+          { label: `${t('blockTurnInto')}: ${t('slashList')}`, icon: 'list', run: () => selectBlock().toggleBulletList().run() },
+          { label: `${t('blockTurnInto')}: ${t('slashQuote')}`, icon: 'comment', run: () => selectBlock().toggleBlockquote().run() },
+        );
+      }
+      if (targetNode.type.name !== 'noteCallout' && targetNode.type.name !== 'horizontalRule') {
+        items.push({
+          label: `${t('blockTurnInto')}: ${t('slashCallout')}`,
+          icon: 'alert',
+          run: () => {
+            const node = editor.state.doc.child(idx);
+            if (node.type.name === 'noteCallout') return;
+            const nodeJson = node.toJSON() as JSONContent;
+            let calloutContent: JSONContent[];
+            if (node.isTextblock && node.type.name !== 'codeBlock') {
+              calloutContent =
+                nodeJson.content && nodeJson.content.length > 0
+                  ? [{ type: 'paragraph', content: nodeJson.content }]
+                  : [{ type: 'paragraph' }];
+            } else if (node.type.name === 'blockquote' && Array.isArray(nodeJson.content) && nodeJson.content.length > 0) {
+              calloutContent = nodeJson.content;
+            } else {
+              // Wrap lists, tables, code blocks, images, diagrams, and math blocks losslessly
+              calloutContent = [nodeJson];
+            }
+            const calloutJson: JSONContent = { type: 'noteCallout', attrs: { kind: 'note', title: '' }, content: calloutContent };
+            editor.chain().focus().deleteRange({ from: range.pos, to: range.pos + range.size }).insertContentAt(range.pos, calloutJson).run();
+          },
+        });
+      }
+      if (items.length > 0) items.push('-');
+      items.push(
+        { label: t('blockMoveUp'), icon: 'up', disabled: idx === 0, run: () => moveTopBlock(idx, idx - 1) },
+        { label: t('blockMoveDown'), icon: 'down', disabled: idx >= total - 1, run: () => moveTopBlock(idx, idx + 2) },
+        {
+          label: t('blockDuplicate'),
+          icon: 'copy',
+          run: () => {
+            const node = editor.state.doc.child(idx);
+            editor.view.dispatch(editor.state.tr.insert(range.pos + range.size, node.copy(node.content)));
+          },
+        },
+        '-',
+        {
+          label: t('deleteBlock'),
+          icon: 'trash',
+          danger: true,
+          run: () => {
+            if (total <= 1) {
+              editor.chain().focus().clearContent().run();
+            } else {
+              editor.chain().focus().deleteRange({ from: range.pos, to: range.pos + range.size }).run();
+            }
+            setHoveredBlock(null);
+          },
+        },
+      );
+      openMenu(e, items);
+    },
+    [editor, hoveredBlock, getTopBlockRange, moveTopBlock],
+  );
+
   const ctxVal = useMemo<RichEditorContextValue>(
     () => ({
       notesSrc: src,
       vaultId,
       notePath,
+      allNotes,
       assetRev,
       cardFindHits: cardFind.hits,
       activeCardFindPos: cardFind.active,
@@ -1795,8 +2407,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       onEditWhiteboard: (wbSrc: string) => onOpenWhiteboard({ editSrc: wbSrc }),
       onConvertMermaid: (code: string, nodePos: number) =>
         onOpenWhiteboard({ initialMermaidCode: code, replaceMermaidPos: nodePos }),
+      onHoverWikilink: handleHoverWikilink,
     }),
-    [src, vaultId, notePath, assetRev, cardFind, onOpenWikilink, onOpenWhiteboard],
+    [src, vaultId, notePath, allNotes, assetRev, cardFind, onOpenWikilink, onOpenWhiteboard, handleHoverWikilink],
   );
 
   const aiSlash = filteredSlash.filter((it) => it.section === 'ai');
@@ -1825,10 +2438,106 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   return (
     <RichEditorCtx.Provider value={ctxVal}>
-      <div ref={rootRef} className="nw-editor-root">
-        {/* Contextual Table Mini-Toolbar */}
-        {editor && inTable && (
-          <div className="nw-table-bar" onMouseDown={(e) => e.preventDefault()}>
+      <div
+        ref={rootRef}
+        className="nw-editor-root"
+        onMouseEnter={cancelGutterLeave}
+        onMouseMove={(e) => {
+          cancelGutterLeave();
+          handleRootMouseMove(e);
+        }}
+        onMouseLeave={() => {
+          if (dragBlockIdx !== null) return;
+          cancelGutterLeave();
+          gutterLeaveTimerRef.current = window.setTimeout(() => {
+            gutterLeaveTimerRef.current = null;
+            setHoveredBlock(null);
+          }, 220);
+        }}
+        onDragOver={(e) => {
+          if (dragBlockIdx === null) return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          const root = rootRef.current;
+          const pm = root?.querySelector<HTMLElement>('.nw-prosemirror');
+          if (!root || !pm) return;
+          const rootRect = root.getBoundingClientRect();
+          const children = Array.from(pm.children) as HTMLElement[];
+          let insertIndex = children.length;
+          let lineTop = pm.getBoundingClientRect().bottom - rootRect.top;
+          for (let i = 0; i < children.length; i++) {
+            const r = children[i].getBoundingClientRect();
+            const mid = (r.top + r.bottom) / 2;
+            if (e.clientY < mid) {
+              insertIndex = i;
+              lineTop = r.top - rootRect.top;
+              break;
+            }
+          }
+          setDropBlockLine({ top: Math.max(0, lineTop), insertIndex });
+        }}
+        onDrop={(e) => {
+          if (dragBlockIdx === null) return;
+          e.preventDefault();
+          const targetIdx = dropBlockLine?.insertIndex;
+          const srcIdx = dragBlockIdx;
+          setDragBlockIdx(null);
+          setDropBlockLine(null);
+          if (typeof targetIdx === 'number') moveTopBlock(srcIdx, targetIdx);
+        }}
+      >
+        {/* Notion-style Hover Block Gutter Handle (`+` insert & `⋮⋮` drag/actions) */}
+        {editor && hoveredBlock && (
+          <div
+            className="nw-block-gutter hide-mobile"
+            style={{ top: hoveredBlock.top }}
+            contentEditable={false}
+            onMouseEnter={cancelGutterLeave}
+          >
+            <button
+              type="button"
+              className="nw-gutter-btn"
+              title={t('blockAddBelow')}
+              aria-label={t('blockAddBelow')}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={handleAddBlockBelow}
+            >
+              <Icon name="plus" size={12} />
+            </button>
+            <button
+              type="button"
+              className="nw-gutter-btn nw-gutter-drag"
+              title={t('blockActions')}
+              aria-label={t('blockActions')}
+              draggable
+              onDragStart={(e) => {
+                setDragBlockIdx(hoveredBlock.index);
+                e.dataTransfer.setData('text/plain', String(hoveredBlock.index));
+                e.dataTransfer.effectAllowed = 'move';
+              }}
+              onDragEnd={() => {
+                setDragBlockIdx(null);
+                setDropBlockLine(null);
+              }}
+              onMouseDown={(e) => e.stopPropagation()}
+              onClick={handleOpenBlockMenu}
+            >
+              <Icon name="grip" size={12} />
+            </button>
+          </div>
+        )}
+
+        {dropBlockLine && (
+          <div className="nw-block-drop-line" style={{ top: dropBlockLine.top }} aria-hidden="true" />
+        )}
+
+        {/* Floating Contextual Table Mini-Toolbar (fixed overlay, zero layout jump) */}
+        {editor && tableBarPos && (
+          <div
+            className="nw-table-bar is-floating"
+            style={{ left: tableBarPos.x, top: tableBarPos.y }}
+            onMouseDown={(e) => e.preventDefault()}
+          >
             <button type="button" className="nw-tbl-btn" onClick={() => editor.chain().focus().addRowAfter().run()}>
               {t('tableAddRow')}
             </button>
@@ -1845,16 +2554,23 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
             <button
               type="button"
               className="nw-tbl-btn danger"
-              onClick={() => editor.chain().focus().deleteTable().run()}
+              onClick={() => {
+                editor.chain().focus().deleteTable().run();
+                setTableBarPos(null);
+              }}
             >
               {t('tableDel')}
             </button>
           </div>
         )}
 
-        {/* Floating Selection Bubble Formatting + AI Bar */}
+        {/* Floating Selection Bubble Formatting + AI Bar (positioned right above selection, zero layout shift) */}
         {editor && selectionCtx && (
-          <div className="note-selection-bar" onMouseDown={(e) => e.preventDefault()}>
+          <div
+            className={`note-selection-bar is-floating ${selectionCtx.below ? 'is-below' : 'is-above'}`}
+            style={{ left: selectionCtx.x, top: selectionCtx.y }}
+            onMouseDown={(e) => e.preventDefault()}
+          >
             {onAskAiSelection && (
               <button
                 type="button"
@@ -1904,6 +2620,34 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
               onClick={() => editor.chain().focus().toggleCode().run()}
             >
               <Icon name="code" size={13} />
+            </button>
+            <button
+              type="button"
+              className={`nsb-btn ${editor.isActive('highlight') ? 'active' : ''}`}
+              title={t('fmtHighlight')}
+              onClick={() => editor.chain().focus().toggleMark('highlight').run()}
+            >
+              <Icon name="highlight" size={13} />
+            </button>
+            <button
+              type="button"
+              className={`nsb-btn ${editor.isActive('link') ? 'active' : ''}`}
+              title={t('fmtLink')}
+              onClick={() => {
+                if (editor.isActive('link')) {
+                  editor.chain().focus().unsetLink().run();
+                  return;
+                }
+                const savedFrom = selectionCtx.fromPos;
+                const savedTo = selectionCtx.toPos;
+                void askText({ title: t('fmtLink'), placeholder: t('linkUrlPrompt') }).then((url) => {
+                  const clean = url?.trim();
+                  if (!clean) return;
+                  editor.chain().focus().setTextSelection({ from: savedFrom, to: savedTo }).setLink({ href: clean }).run();
+                });
+              }}
+            >
+              <Icon name="external" size={12} />
             </button>
             <button
               type="button"
@@ -1958,6 +2702,136 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         )}
 
         <EditorContent editor={editor} className="nw-editor-host" />
+
+        {/* Obsidian-style Wikilink Hover Preview & In-Place Edit Popover */}
+        {wikiPreview && (
+          <div
+            className={`nw-wiki-preview ${wikiPreview.below ? 'is-below' : 'is-above'}`}
+            style={{ left: wikiPreview.x, top: wikiPreview.y }}
+            onMouseEnter={() => {
+              if (wikiCloseTimerRef.current) {
+                window.clearTimeout(wikiCloseTimerRef.current);
+                wikiCloseTimerRef.current = null;
+              }
+            }}
+            onMouseLeave={() => {
+              if (!wikiPreview.editMode) handleHoverWikilink(null);
+            }}
+          >
+            {wikiPreview.editMode ? (
+              <div className="nw-wp-edit">
+                <div className="nw-wp-edit-hd">
+                  <span>{t('wikilinkEdit')}</span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    style={{ width: 20, height: 20 }}
+                    onClick={() => setWikiPreview(null)}
+                    aria-label={t('close')}
+                  >
+                    <Icon name="x" size={11} />
+                  </button>
+                </div>
+                <input
+                  autoFocus
+                  className="nw-wp-in"
+                  value={wikiEditTarget}
+                  placeholder={t('wikilinkTargetPh')}
+                  onChange={(e) => setWikiEditTarget(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      wikiPreview.onSaveEdit(wikiEditTarget, wikiEditAlias);
+                      setWikiPreview(null);
+                    } else if (e.key === 'Escape') {
+                      setWikiPreview(null);
+                    }
+                  }}
+                />
+                <input
+                  className="nw-wp-in"
+                  value={wikiEditAlias}
+                  placeholder={t('wikilinkAliasPh')}
+                  onChange={(e) => setWikiEditAlias(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      wikiPreview.onSaveEdit(wikiEditTarget, wikiEditAlias);
+                      setWikiPreview(null);
+                    } else if (e.key === 'Escape') {
+                      setWikiPreview(null);
+                    }
+                  }}
+                />
+                <div className="nw-wp-edit-ft">
+                  <button type="button" className="btn xs" onClick={() => setWikiPreview(null)}>
+                    {t('cancel')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn primary xs"
+                    disabled={!wikiEditTarget.trim()}
+                    onClick={() => {
+                      wikiPreview.onSaveEdit(wikiEditTarget, wikiEditAlias);
+                      setWikiPreview(null);
+                    }}
+                  >
+                    {t('save')}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="nw-wp-hd">
+                  <span className="nw-wp-title truncate">{wikiPreview.note?.meta.title ?? wikiPreview.target}</span>
+                  {wikiPreview.note?.meta.folder && (
+                    <span className="nw-wp-folder truncate">{wikiPreview.note.meta.folder}</span>
+                  )}
+                </div>
+                {wikiPreview.note && wikiPreview.note.meta.tags.length > 0 && (
+                  <div className="nw-wp-tags">
+                    {wikiPreview.note.meta.tags.slice(0, 4).map((tg) => (
+                      <span key={tg} className="nw-wp-tag">{`#${tg}`}</span>
+                    ))}
+                  </div>
+                )}
+                <div className="nw-wp-body">
+                  {wikiPreview.loading
+                    ? '...'
+                    : wikiPreview.note
+                      ? (wikiPreview.note.body || wikiPreview.note.meta.excerpt).trim().slice(0, 260) || t('historyEmptySnapshot')
+                      : t('wikilinkPreviewMissing')}
+                </div>
+                <div className="nw-wp-ft">
+                  <button
+                    type="button"
+                    className="nw-wp-act"
+                    onClick={() => {
+                      const target = wikiPreview.target;
+                      setWikiPreview(null);
+                      onOpenWikilink(target, { newTab: true });
+                    }}
+                  >
+                    <Icon name="external" size={11} />
+                    <span>{t('openInNewTab')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="nw-wp-act"
+                    onClick={() => {
+                      setWikiEditTarget(wikiPreview.target);
+                      setWikiEditAlias(wikiPreview.alias);
+                      setWikiPreview((cur) => (cur ? { ...cur, editMode: true } : null));
+                    }}
+                  >
+                    <Icon name="edit" size={11} />
+                    <span>{t('wikilinkEdit')}</span>
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
 
         {/* Compact Single-Column Slash `/` Command Popover — ZERO scrollbar, ZERO clipping */}
         {menu && menu.kind === 'slash' && filteredSlash.length > 0 && (

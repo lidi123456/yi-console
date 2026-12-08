@@ -242,7 +242,7 @@ export interface NoteEditorProps {
   pendingWrite?: PendingWrite | null;
   pendingProposedRaw?: string | null;
   onChangeRaw: (nextRaw: string) => void;
-  onOpenWikilink: (target: string) => void;
+  onOpenWikilink: (target: string, opts?: { newTab?: boolean }) => void;
   onToggleReadCheck: (line: number, checked: boolean) => void;
   onExtractSelection?: (selectedText: string, replaceWith: (replacement: string) => void) => void;
   onAskAiSelection?: (sel: NoteSelectionContext) => void;
@@ -300,6 +300,17 @@ function replaceWikilinksOutsideCode(md: string): string {
         out += line.slice(i, i + n);
         i += n;
         continue;
+      }
+      if (line[i] === '=' && line[i + 1] === '=') {
+        const close = line.indexOf('==', i + 2);
+        if (close > i + 2) {
+          const inner = line.slice(i + 2, close);
+          if (inner && !inner.includes('\n')) {
+            out += `<mark class="nw-hl">${escapeHtml(inner)}</mark>`;
+            i = close + 2;
+            continue;
+          }
+        }
       }
       if (line[i] === '[' && line[i + 1] === '[' && (i === 0 || line[i - 1] !== '!')) {
         const close = line.indexOf(']]', i + 2);
@@ -444,6 +455,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
   const [selectionCtx, setSelectionCtx] = useState<NoteSelectionContext | null>(null);
   const [selectionRange, setSelectionRange] = useState<{ from: number; to: number } | null>(null);
+  const [selectionPos, setSelectionPos] = useState<{ x: number; y: number; below: boolean } | null>(null);
   const wbReqSeqRef = useRef(0);
   const [whiteboardReq, setWhiteboardReq] = useState<{
     reqId: number;
@@ -868,6 +880,16 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
               if (slice) {
                 const fromLine = u.state.doc.lineAt(sel.from).number;
                 const toLine = u.state.doc.lineAt(Math.max(sel.from, sel.to - 1)).number;
+                const cFrom = u.view.coordsAtPos(sel.from);
+                const cTo = u.view.coordsAtPos(sel.to);
+                if (cFrom && cTo) {
+                  const midX = (cFrom.left + cTo.right) / 2;
+                  const halfW = 190;
+                  const x = Math.max(12 + halfW, Math.min(midX, window.innerWidth - halfW - 12));
+                  const below = cFrom.top < 104;
+                  const y = below ? Math.min(window.innerHeight - 48, cTo.bottom + 8) : cFrom.top - 8;
+                  setSelectionPos({ x, y, below });
+                }
                 setSelectionCtx({ text: slice, fromLine, toLine });
                 setSelectionRange({ from: sel.from, to: sel.to });
                 return;
@@ -875,6 +897,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
             }
             setSelectionCtx(null);
             setSelectionRange(null);
+            setSelectionPos(null);
           }
         }),
       ],
@@ -1061,7 +1084,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     if (wl) {
       e.preventDefault();
       const dest = wl.dataset.wikilink;
-      if (dest) onOpenWikilink(dest);
+      if (dest) onOpenWikilink(dest, { newTab: e.metaKey || e.ctrlKey });
       return;
     }
     if (target instanceof HTMLImageElement && target.src && !target.classList.contains('cm-lp-board-img')) {
@@ -1196,9 +1219,12 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         </div>
       )}
 
-      {/* Selection Bubble Format + AI Rewrite Bar (Source mode CM6; Live mode renders its own inside RichNoteEditor) */}
-      {selectionCtx && selectionRange && effectiveMode === 'source' && (
-        <div className="note-selection-bar">
+      {/* Floating Selection Bubble Format + AI Bar (Source mode CM6; fixed above selection, zero layout shift) */}
+      {selectionCtx && selectionRange && selectionPos && effectiveMode === 'source' && (
+        <div
+          className={`note-selection-bar is-floating ${selectionPos.below ? 'is-below' : 'is-above'}`}
+          style={{ left: selectionPos.x, top: selectionPos.y }}
+        >
           {onAskAiSelection && (
             <button
               type="button"
@@ -1319,7 +1345,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
             lastEmittedRawRef.current = fullRaw;
             dataRef.current.onChangeRaw(fullRaw);
           }}
-          onOpenWikilink={(target) => dataRef.current.onOpenWikilink(target)}
+          onOpenWikilink={(target, opts) => dataRef.current.onOpenWikilink(target, opts)}
           onOpenWhiteboard={(req) => openWhiteboard(req)}
           onAskAi={onAskAi}
           onAskAiSelection={onAskAiSelection}

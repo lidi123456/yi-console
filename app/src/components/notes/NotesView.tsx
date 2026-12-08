@@ -1,13 +1,14 @@
-// Minimalist 3-Column Unified Notes & Requirements Workspace (`yi-notes`).
-// Layout discipline:
-// - Normal desktop: App Sidebar + Unified Note List (280px, vault switcher / search / scope tabs / bottom folders & tags) + Centered 700px Editor.
-// - With AI Side-Chat open: Note List auto-folds (toggleable via topbar button) so Editor + 380px AI Side-Chat stay at 3 calm columns.
-// - Right Inspector (Linked Sessions / Backlinks / Outline) is closed by default; Backlinks also render cleanly at bottom of the prose.
-// - Mobile: Clean single-column list -> detail with compact 1-line properties pill strip and bottom-sheet AI Side-Chat.
+// Plan A Hybrid Notes & Requirements Workspace (`yi-notes`):
+// Obsidian workbench skeleton × Notion WYSIWYG block canvas × Yi Console AI Copilot.
+// Features: collapsible 48px outer Focus Rail, streamlined Folder Tree + 2x2 Quick Access strip,
+// search snippet highlights, full folder/note CRUD, multi-tabs with pinning & reopen,
+// Back/Forward history stack, clickable breadcrumbs, side-by-side Dual Split View,
+// direct Live/Source/Read mode pill, and a single Unified Tabbed Right Dock (AI / Links / Outline / Graph).
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useBack } from '../../back';
 import { unmapHost } from '../../bots';
+import { writeClipboard } from '../../clipboard';
 import { addContextRefToChat, extractNoteImageRefs } from '../../contextRefs';
 import { getT, useLang } from '../../i18n';
 import {
@@ -15,14 +16,15 @@ import {
   effectiveNotesSrc,
   invalidateNoteAsset,
   listRemoteDesktopSources,
-  loadNoteAssetUrl,
   notesCall,
   openQuickCapture,
   openQuickSwitcher,
   pickLocalFolder,
   refreshNotesBootstrap,
   setNotesSource,
+  toggleNotesFocusRail,
   useNotesState,
+  type BacklinkHit,
   type FolderNode,
   type NoteDetail,
   type NoteHistoryEntry,
@@ -36,22 +38,14 @@ import { errorToast, navigate, openNewSession, toast, useStore } from '../../sto
 import { isHostSession, type SessionInfo } from '../../types';
 import { isMobile, lsGet, lsSet, timeAgo } from '../../util';
 import { Icon } from '../Icon';
-import { openImage } from '../Lightbox';
 import { MOD } from '../Palette';
 import { askConfirm, askText, openMenu, type MenuItem } from '../Overlay';
-import { NoteAiSidePane } from './NoteAiSidePane';
-import { NoteFindBar, type NoteFindBarHandle } from './NoteFindBar';
-import { NoteFloatingToc } from './NoteFloatingToc';
-import { EMPTY_FIND_STATE, type NoteFindQuery, type NoteFindState } from './noteSearch';
-import {
-  applySingleDiffHunk,
-  computeNoteDiff,
-  mergeFrontmatterWithBody,
-  rejectSingleDiffHunk,
-  splitFrontmatter,
-} from './noteDiff';
-import { NoteEditor, type NoteEditorHandle, type NoteEditorMode, type NoteSelectionContext } from './NoteEditor';
-import { NoteInspector } from './NoteInspector';
+import { NoteDocumentPane, type NoteDocumentPaneHandle } from './NoteDocumentPane';
+import type { NoteEditorMode, NoteSelectionContext } from './NoteEditor';
+import { NoteRightDock } from './NoteRightDock';
+import { NotesKanban } from './NotesKanban';
+import { statusLabel } from './PropertiesPanel';
+import { applySingleDiffHunk, computeNoteDiff, rejectSingleDiffHunk } from './noteDiff';
 import {
   ancestorFolders,
   buildNoteTree,
@@ -63,8 +57,28 @@ import {
   type TimeGroupKey,
   type TimelineDensity,
 } from './noteNav';
-import { NotesKanban } from './NotesKanban';
-import { PropertiesPanel, statusLabel } from './PropertiesPanel';
+import { highlightSearchMatches } from './noteSearch';
+import { BUILTIN_TEMPLATES, discoverVaultTemplates, expandTemplateVars, type NoteTemplateDef } from './noteTemplates';
+import {
+  closeNoteTab,
+  closeOtherNoteTabs,
+  closeRightNoteTabs,
+  emptyHistory,
+  mapPathOnRename,
+  openNoteTab,
+  pruneTabsOnDelete,
+  pushHistory,
+  replacePlainMentionInLine,
+  rewriteHistoryOnRename,
+  rewriteTabsOnRename,
+  stepHistoryBack,
+  stepHistoryForward,
+  togglePinNoteTab,
+  type NoteDockTab,
+  type NoteHistoryStack,
+  type NotePaneId,
+  type NoteTab,
+} from './noteWorkspace';
 
 const t = getT('notes');
 
@@ -118,18 +132,15 @@ const STATUS_DOT: Record<string, string> = {
   archived: 'dot-archived',
 };
 
-const WORKSPACE_STATE_KEY = 'notes-workspace-state';
+const WORKSPACE_STATE_KEY = 'notes-workspace-state-v2';
 
-const LIST_WIDTH_DEFAULT = 276;
+const LIST_WIDTH_DEFAULT = 256;
 const LIST_WIDTH_MIN = 200;
-const LIST_WIDTH_MAX = 480;
-const AI_WIDTH_DEFAULT = 380;
-const AI_WIDTH_MIN = 300;
-const AI_WIDTH_MAX = 680;
-const INSPECTOR_WIDTH_DEFAULT = 280;
-const INSPECTOR_WIDTH_MIN = 220;
-const INSPECTOR_WIDTH_MAX = 420;
-const EDITOR_MIN_WIDTH = 320;
+const LIST_WIDTH_MAX = 460;
+const DOCK_WIDTH_DEFAULT = 356;
+const DOCK_WIDTH_MIN = 270;
+const DOCK_WIDTH_MAX = 640;
+const EDITOR_MIN_WIDTH = 340;
 
 const clampNum = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, Math.round(v)));
 const NOTE_DRAG_MIME = 'application/x-yi-note-path';
@@ -143,18 +154,19 @@ interface PersistedWorkspaceState {
   expandedFolders?: string[];
   pinnedOpen?: boolean;
   tagsOpen?: boolean;
-  aiSideOpen?: boolean;
   listCollapsed?: boolean;
-  listPinnedWhileAi?: boolean;
-  inspectorOpen?: boolean;
+  dockOpen?: boolean;
+  dockTab?: NoteDockTab;
+  dockWidth?: number;
   wideCanvas?: boolean;
   listWidth?: number;
-  aiSideWidth?: number;
-  inspectorWidth?: number;
+  splitOpen?: boolean;
+  splitRatio?: number;
   lastPathByVault?: Record<string, string>;
+  tabsByVault?: Record<string, NoteTab[]>;
+  secondaryPathByVault?: Record<string, string>;
 }
 
-const scrollTopByNote = new Map<string, number>();
 let lastMobileDetailOpen = false;
 
 function isValidScope(s: unknown): s is ScopeFilter {
@@ -181,19 +193,21 @@ function readWorkspaceState(): PersistedWorkspaceState {
   }
   if (typeof raw.pinnedOpen === 'boolean') out.pinnedOpen = raw.pinnedOpen;
   if (typeof raw.tagsOpen === 'boolean') out.tagsOpen = raw.tagsOpen;
-  if (typeof raw.aiSideOpen === 'boolean') out.aiSideOpen = raw.aiSideOpen;
   if (typeof raw.listCollapsed === 'boolean') out.listCollapsed = raw.listCollapsed;
-  if (typeof raw.listPinnedWhileAi === 'boolean') out.listPinnedWhileAi = raw.listPinnedWhileAi;
-  if (typeof raw.inspectorOpen === 'boolean') out.inspectorOpen = raw.inspectorOpen;
+  if (typeof raw.dockOpen === 'boolean') out.dockOpen = raw.dockOpen;
+  if (raw.dockTab === 'ai' || raw.dockTab === 'links' || raw.dockTab === 'outline' || raw.dockTab === 'graph') {
+    out.dockTab = raw.dockTab;
+  }
   if (typeof raw.wideCanvas === 'boolean') out.wideCanvas = raw.wideCanvas;
+  if (typeof raw.splitOpen === 'boolean') out.splitOpen = raw.splitOpen;
+  if (typeof raw.splitRatio === 'number' && Number.isFinite(raw.splitRatio)) {
+    out.splitRatio = Math.max(0.28, Math.min(0.72, raw.splitRatio));
+  }
   if (typeof raw.listWidth === 'number' && Number.isFinite(raw.listWidth)) {
     out.listWidth = clampNum(raw.listWidth, LIST_WIDTH_MIN, LIST_WIDTH_MAX);
   }
-  if (typeof raw.aiSideWidth === 'number' && Number.isFinite(raw.aiSideWidth)) {
-    out.aiSideWidth = clampNum(raw.aiSideWidth, AI_WIDTH_MIN, AI_WIDTH_MAX);
-  }
-  if (typeof raw.inspectorWidth === 'number' && Number.isFinite(raw.inspectorWidth)) {
-    out.inspectorWidth = clampNum(raw.inspectorWidth, INSPECTOR_WIDTH_MIN, INSPECTOR_WIDTH_MAX);
+  if (typeof raw.dockWidth === 'number' && Number.isFinite(raw.dockWidth)) {
+    out.dockWidth = clampNum(raw.dockWidth, DOCK_WIDTH_MIN, DOCK_WIDTH_MAX);
   }
   if (raw.lastPathByVault && typeof raw.lastPathByVault === 'object') {
     const clean: Record<string, string> = {};
@@ -202,11 +216,42 @@ function readWorkspaceState(): PersistedWorkspaceState {
     }
     out.lastPathByVault = clean;
   }
+  if (raw.secondaryPathByVault && typeof raw.secondaryPathByVault === 'object') {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.secondaryPathByVault)) {
+      if (typeof v === 'string' && v) clean[k] = v;
+    }
+    out.secondaryPathByVault = clean;
+  }
+  if (raw.tabsByVault && typeof raw.tabsByVault === 'object') {
+    const clean: Record<string, NoteTab[]> = {};
+    for (const [k, v] of Object.entries(raw.tabsByVault)) {
+      if (Array.isArray(v)) {
+        clean[k] = v
+          .filter((item): item is NoteTab => Boolean(item && typeof item === 'object' && typeof (item as NoteTab).path === 'string' && (item as NoteTab).path))
+          .map((item) => ({ path: item.path, pinned: Boolean(item.pinned) }));
+      }
+    }
+    out.tabsByVault = clean;
+  }
   return out;
 }
 
 function writeWorkspaceState(updater: (cur: PersistedWorkspaceState) => PersistedWorkspaceState) {
   lsSet(WORKSPACE_STATE_KEY, updater(readWorkspaceState()));
+}
+
+function renderHighlightedText(text: string, query: string) {
+  const parts = highlightSearchMatches(text, query);
+  return parts.map((p, idx) =>
+    p.hit ? (
+      <mark key={idx} className="nl-search-hit">
+        {p.text}
+      </mark>
+    ) : (
+      <span key={idx}>{p.text}</span>
+    ),
+  );
 }
 
 export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }: NotesViewProps) {
@@ -223,8 +268,17 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const vaults = bootstrap?.vaults ?? [];
   const savedWs = useMemo(() => readWorkspaceState(), []);
   const initialVaultId = initVaultId || savedWs.vaultId || bootstrap?.activeVaultId || 'default';
-  const initialSelectedPath =
-    initPath ?? (resolvedSrc !== null ? savedWs.lastPathByVault?.[`${resolvedSrc}::${initialVaultId}`] ?? null : null);
+  const initialVaultKey = `${resolvedSrc ?? ''}::${initialVaultId}`;
+  const initialPrimaryPath =
+    initPath ?? (resolvedSrc !== null ? savedWs.lastPathByVault?.[initialVaultKey] ?? null : null);
+  const initialTabs = useMemo<NoteTab[]>(() => {
+    const saved = resolvedSrc !== null ? savedWs.tabsByVault?.[initialVaultKey] ?? [] : [];
+    if (initialPrimaryPath && !saved.some((tb) => tb.path === initialPrimaryPath)) {
+      return [...saved, { path: initialPrimaryPath }];
+    }
+    return saved;
+  }, [initialPrimaryPath, initialVaultKey, resolvedSrc, savedWs.tabsByVault]);
+
   const hydratedVaultKeyRef = useRef<string | null>(
     sourceReady && (Boolean(initVaultId) || !bootstrap?.activeVaultId || vaults.some((v) => v.id === initialVaultId))
       ? `${src}::${initialVaultId}`
@@ -233,8 +287,12 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
 
   const [vaultId, setVaultId] = useState<string>(initialVaultId);
   const [scope, setScope] = useState<ScopeFilter>(savedWs.scope ?? { kind: 'all' });
-  const [displayMode, setDisplayMode] = useState<'notes' | 'kanban'>(() => lsGet('notes-view-mode', 'notes') as 'notes' | 'kanban');
-  const [editorMode, setEditorMode] = useState<NoteEditorMode>(() => lsGet('notes-ed-mode', 'live') as NoteEditorMode);
+  const [displayMode, setDisplayMode] = useState<'notes' | 'kanban'>(
+    () => lsGet('notes-view-mode', 'notes') as 'notes' | 'kanban',
+  );
+  const [editorMode, setEditorMode] = useState<NoteEditorMode>(
+    () => lsGet('notes-ed-mode', 'live') as NoteEditorMode,
+  );
   const [sort, setSort] = useState<'updated' | 'created' | 'title'>(savedWs.sort ?? 'updated');
   const [navMode, setNavMode] = useState<NotesNavMode>(savedWs.navMode ?? 'tree');
   const [timelineDensity, setTimelineDensity] = useState<TimelineDensity>(savedWs.timelineDensity ?? 'card');
@@ -246,150 +304,170 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const [dropTargetFolder, setDropTargetFolder] = useState<string | null>(null);
   const [query, setQuery] = useState('');
 
-  const [listData, setListData] = useState<NotesListResult | null>(null);
-  const [searchNotes, setSearchNotes] = useState<NoteMeta[] | null>(null);
-  const [selectedPath, setSelectedPath] = useState<string | null>(initialSelectedPath);
-  const [detail, setDetail] = useState<NoteDetail | null>(null);
-  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'conflict'>('idle');
+  const [listSnapshot, setListSnapshot] = useState<{
+    data: NotesListResult;
+    src: string;
+    vaultId: string;
+    scopeKind: ScopeFilter['kind'];
+  } | null>(null);
+  const [vaultIndex, setVaultIndex] = useState<{
+    notes: NoteMeta[];
+    src: string;
+    vaultId: string;
+    gen: number;
+  } | null>(null);
+  const listReqSeqRef = useRef(0);
+  const vaultIndexReqSeqRef = useRef(0);
+  const indexGenRef = useRef(0);
+  const lastLocalMutationGenRef = useRef(0);
+  const [searchHits, setSearchHits] = useState<SearchHit[] | null>(null);
 
-  // Restore last open panes, collapse state, canvas width, and resizable pane widths across tab switches and restarts
-  const [inspectorOpen, setInspectorOpen] = useState<boolean>(savedWs.inspectorOpen ?? false);
-  const [aiSideOpen, setAiSideOpen] = useState<boolean>(savedWs.aiSideOpen ?? false);
+  const listData =
+    listSnapshot && listSnapshot.src === src && listSnapshot.vaultId === vaultId ? listSnapshot.data : null;
+  const vaultAllNotes = useMemo(
+    () => (vaultIndex && vaultIndex.src === src && vaultIndex.vaultId === vaultId ? vaultIndex.notes : listData?.notes ?? []),
+    [vaultIndex, src, vaultId, listData?.notes],
+  );
+
+  // Multi-tab, split-pane, and per-pane Back/Forward history state
+  const [tabs, setTabs] = useState<NoteTab[]>(initialTabs);
+  const [closedTabs, setClosedTabs] = useState<string[]>([]);
+  const [primaryPath, setPrimaryPath] = useState<string | null>(initialPrimaryPath);
+  const [secondaryPath, setSecondaryPath] = useState<string | null>(
+    resolvedSrc !== null ? savedWs.secondaryPathByVault?.[initialVaultKey] ?? null : null,
+  );
+  const [splitOpen, setSplitOpen] = useState<boolean>(savedWs.splitOpen ?? false);
+  const [splitRatio, setSplitRatio] = useState<number>(savedWs.splitRatio ?? 0.5);
+  const [activePane, setActivePane] = useState<NotePaneId>('primary');
+  const [primaryHistory, setPrimaryHistory] = useState<NoteHistoryStack>(emptyHistory);
+  const [secondaryHistory, setSecondaryHistory] = useState<NoteHistoryStack>(emptyHistory);
+
+  // Loaded details reported by each pane so Right Dock & modals always reflect the focused note
+  const [primaryDetail, setPrimaryDetail] = useState<NoteDetail | null>(null);
+  const [secondaryDetail, setSecondaryDetail] = useState<NoteDetail | null>(null);
+  const [focusTitleSignal, setFocusTitleSignal] = useState<{ path: string; seq: number } | null>(null);
+
+  // Layout state: independent left Explorer + unified Right Dock
   const [listCollapsed, setListCollapsed] = useState<boolean>(savedWs.listCollapsed ?? false);
-  const [listPinnedWhileAi, setListPinnedWhileAi] = useState<boolean>(savedWs.listPinnedWhileAi ?? false);
+  const [dockOpen, setDockOpen] = useState<boolean>(savedWs.dockOpen ?? false);
+  const [dockTab, setDockTab] = useState<NoteDockTab>(savedWs.dockTab ?? 'ai');
   const [wideCanvas, setWideCanvas] = useState<boolean>(savedWs.wideCanvas ?? false);
   const [listWidth, setListWidth] = useState<number>(savedWs.listWidth ?? LIST_WIDTH_DEFAULT);
-  const [aiSideWidth, setAiSideWidth] = useState<number>(savedWs.aiSideWidth ?? AI_WIDTH_DEFAULT);
-  const [inspectorWidth, setInspectorWidth] = useState<number>(savedWs.inspectorWidth ?? INSPECTOR_WIDTH_DEFAULT);
-  const [draggingPane, setDraggingPane] = useState<'list' | 'ai' | 'inspector' | null>(null);
-  const splitRef = useRef<HTMLDivElement>(null);
-  const paneResizeCleanupRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => paneResizeCleanupRef.current?.(), []);
+  const [dockWidth, setDockWidth] = useState<number>(savedWs.dockWidth ?? DOCK_WIDTH_DEFAULT);
+  const [draggingPane, setDraggingPane] = useState<'list' | 'dock' | 'split' | null>(null);
   const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(
-    Boolean(initPath) || (lastMobileDetailOpen && Boolean(initialSelectedPath)),
+    Boolean(initPath) || (lastMobileDetailOpen && Boolean(initialPrimaryPath)),
   );
-  const docScrollRef = useRef<HTMLDivElement>(null);
-  const titleInputRef = useRef<HTMLInputElement>(null);
-  const focusTitlePathRef = useRef<string | null>(null);
-  const aiSideOpenRef = useRef(aiSideOpen);
-  aiSideOpenRef.current = aiSideOpen;
+
+  // Modals & AI state
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyEntries, setHistoryEntries] = useState<NoteHistoryEntry[]>([]);
   const [restoringId, setRestoringId] = useState<string | null>(null);
-  const [whiteboardTrigger, setWhiteboardTrigger] = useState(0);
-  const [jumpLine, setJumpLine] = useState<{ line: number; seq: number } | null>(null);
   const [aiSelection, setAiSelection] = useState<NoteSelectionContext | null>(null);
-  // Local override for partial hunk rejection before final apply
   const [pendingOverrides, setPendingOverrides] = useState<Record<string, string>>({});
-  const [historyState, setHistoryState] = useState<{ canUndo: boolean; canRedo: boolean }>({
-    canUndo: false,
-    canRedo: false,
-  });
-  const [findOpen, setFindOpen] = useState(false);
-  const [findReplaceOpen, setFindReplaceOpen] = useState(false);
-  const [findQuery, setFindQuery] = useState<NoteFindQuery>({
-    search: '',
-    replace: '',
-    caseSensitive: false,
-    wholeWord: false,
-    regexp: false,
-  });
-  const [findState, setFindState] = useState<NoteFindState>(EMPTY_FIND_STATE);
-  const findBarRef = useRef<NoteFindBarHandle>(null);
-  const findOpenRef = useRef(findOpen);
-  findOpenRef.current = findOpen;
-  const findQueryRef = useRef(findQuery);
-  findQueryRef.current = findQuery;
-  const editorModeRef = useRef(editorMode);
-  editorModeRef.current = editorMode;
-
-  const [titleDraft, setTitleDraft] = useState('');
-  const editorRef = useRef<NoteEditorHandle>(null);
-  const titleCommitRef = useRef(false);
-  const detailRef = useRef<NoteDetail | null>(null);
-  useEffect(() => {
-    detailRef.current = detail;
-  }, [detail]);
-
-  const saveTimerRef = useRef<number | null>(null);
-  const draftRawRef = useRef<{ src: string; vaultId: string; path: string; raw: string; etag: string } | null>(null);
   const partialPendingEtagsRef = useRef<Record<string, string>>({});
-  const loadSeqRef = useRef(0);
-  const activeNoteKeyRef = useRef<string>(`${src}::${vaultId}::${selectedPath ?? ''}`);
-  activeNoteKeyRef.current = `${src}::${vaultId}::${selectedPath ?? ''}`;
+
+  const splitRef = useRef<HTMLDivElement>(null);
+  const panesRowRef = useRef<HTMLDivElement>(null);
+  const nlScrollRef = useRef<HTMLDivElement>(null);
+  const primaryPaneRef = useRef<NoteDocumentPaneHandle>(null);
+  const secondaryPaneRef = useRef<NoteDocumentPaneHandle>(null);
+  const paneResizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => paneResizeCleanupRef.current?.(), []);
+
+  const effectiveSplit = splitOpen && !narrow;
+  const activeDetail = effectiveSplit && activePane === 'secondary' ? secondaryDetail ?? primaryDetail : primaryDetail;
+  const activePath = effectiveSplit && activePane === 'secondary' ? secondaryPath ?? primaryPath : primaryPath;
+
+  const activePaneRef = () => (effectiveSplit && activePane === 'secondary' ? secondaryPaneRef : primaryPaneRef);
+
   const isConflictError = (e: unknown) =>
     rpcErrorCode(e) === RPC_ERR.CONFLICT || rpcErrorDetail(e)?.key === 'notes.conflict';
 
   useBack(settingsOpen, () => setSettingsOpen(false));
   useBack(historyOpen, () => setHistoryOpen(false));
-  useBack(inspectorOpen, () => setInspectorOpen(false));
-  useBack(mobileDetailOpen && !aiSideOpen, () => setMobileDetailOpen(false));
+  useBack(dockOpen && narrow, () => setDockOpen(false));
+  useBack(mobileDetailOpen && !dockOpen, () => setMobileDetailOpen(false));
 
   // Initial bootstrap
   useEffect(() => {
     void refreshNotesBootstrap(initSrc);
   }, [initSrc]);
 
-  // Sync active vaultId when bootstrap loads or remote source resolves, restoring remembered note per vault
+  // Restore remembered tabs & paths when switching vaults or after bootstrap resolves
+  const hydrateVaultState = useCallback(
+    (nextVid: string, explicitPath?: string) => {
+      const vk = `${src}::${nextVid}`;
+      hydratedVaultKeyRef.current = vk;
+      lastLocalMutationGenRef.current = ++indexGenRef.current;
+      const ws = readWorkspaceState();
+      const remembered = explicitPath ?? ws.lastPathByVault?.[vk] ?? null;
+      const savedTabs = ws.tabsByVault?.[vk] ?? [];
+      const nextTabs = remembered && !savedTabs.some((tb) => tb.path === remembered)
+        ? [...savedTabs, { path: remembered }]
+        : savedTabs;
+      setVaultId(nextVid);
+      setPrimaryPath(remembered);
+      setSecondaryPath(ws.secondaryPathByVault?.[vk] ?? null);
+      setTabs(nextTabs);
+      setPrimaryHistory(emptyHistory());
+      setSecondaryHistory(emptyHistory());
+    },
+    [src],
+  );
+
   useEffect(() => {
     if (!sourceReady) return;
     if (initVaultId) {
       const vk = `${src}::${initVaultId}`;
       if (vaultId !== initVaultId || hydratedVaultKeyRef.current !== vk) {
-        hydratedVaultKeyRef.current = vk;
-        setVaultId(initVaultId);
-        if (!initPath) {
-          setSelectedPath(readWorkspaceState().lastPathByVault?.[vk] ?? null);
-        }
+        hydrateVaultState(initVaultId, initPath);
       }
       return;
     }
     if (bootstrap?.activeVaultId && !vaults.some((v) => v.id === vaultId)) {
-      const nextVid = bootstrap.activeVaultId;
-      const vk = `${src}::${nextVid}`;
-      hydratedVaultKeyRef.current = vk;
-      setVaultId(nextVid);
-      if (!initPath) {
-        setSelectedPath(readWorkspaceState().lastPathByVault?.[vk] ?? null);
-      }
+      hydrateVaultState(bootstrap.activeVaultId, initPath);
       return;
     }
     const vk = `${src}::${vaultId}`;
     if (hydratedVaultKeyRef.current !== vk) {
-      hydratedVaultKeyRef.current = vk;
-      if (!initPath) {
-        setSelectedPath(readWorkspaceState().lastPathByVault?.[vk] ?? null);
-      }
+      hydrateVaultState(vaultId, initPath);
     }
-  }, [sourceReady, src, initVaultId, initPath, bootstrap?.activeVaultId, vaults, vaultId]);
+  }, [sourceReady, src, initVaultId, initPath, bootstrap?.activeVaultId, vaults, vaultId, hydrateVaultState]);
 
   useEffect(() => {
     if (initPath) {
-      setSelectedPath(initPath);
+      setPrimaryPath(initPath);
+      setTabs((cur) => openNoteTab(cur, initPath, { inNewTab: true }));
       setMobileDetailOpen(true);
     }
   }, [initPath]);
 
-  // Persist workspace view state so switching away and returning restores the exact note, vault, filters, and panes
   useEffect(() => {
     lastMobileDetailOpen = mobileDetailOpen;
   }, [mobileDetailOpen]);
 
+  // Persist workspace state across view switches and restarts
   useEffect(() => {
     if (!sourceReady) return;
     const vk = `${src}::${vaultId}`;
-    const canPersistPath = hydratedVaultKeyRef.current === vk;
+    const canPersist = hydratedVaultKeyRef.current === vk;
     writeWorkspaceState((cur) => {
-      const nextMap = { ...(cur.lastPathByVault ?? {}) };
-      if (canPersistPath) {
-        if (selectedPath) nextMap[vk] = selectedPath;
-        else delete nextMap[vk];
+      const nextLast = { ...(cur.lastPathByVault ?? {}) };
+      const nextSec = { ...(cur.secondaryPathByVault ?? {}) };
+      const nextTabs = { ...(cur.tabsByVault ?? {}) };
+      if (canPersist) {
+        if (primaryPath) nextLast[vk] = primaryPath;
+        else delete nextLast[vk];
+        if (secondaryPath) nextSec[vk] = secondaryPath;
+        else delete nextSec[vk];
+        nextTabs[vk] = tabs;
       }
       return {
         ...cur,
-        vaultId: canPersistPath ? vaultId : cur.vaultId,
+        vaultId: canPersist ? vaultId : cur.vaultId,
         scope,
         sort,
         navMode,
@@ -397,22 +475,26 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         expandedFolders,
         pinnedOpen,
         tagsOpen,
-        aiSideOpen,
         listCollapsed,
-        listPinnedWhileAi,
-        inspectorOpen,
+        dockOpen,
+        dockTab,
+        dockWidth,
         wideCanvas,
         listWidth,
-        aiSideWidth,
-        inspectorWidth,
-        lastPathByVault: nextMap,
+        splitOpen,
+        splitRatio,
+        lastPathByVault: nextLast,
+        secondaryPathByVault: nextSec,
+        tabsByVault: nextTabs,
       };
     });
   }, [
     sourceReady,
     src,
     vaultId,
-    selectedPath,
+    primaryPath,
+    secondaryPath,
+    tabs,
     scope,
     sort,
     navMode,
@@ -420,28 +502,27 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     expandedFolders,
     pinnedOpen,
     tagsOpen,
-    aiSideOpen,
     listCollapsed,
-    listPinnedWhileAi,
-    inspectorOpen,
+    dockOpen,
+    dockTab,
+    dockWidth,
     wideCanvas,
     listWidth,
-    aiSideWidth,
-    inspectorWidth,
+    splitOpen,
+    splitRatio,
   ]);
 
-  // Auto-expand ancestor folders whenever the active note changes (Quick Switcher, wikilinks, subfolder creation)
+  // Auto-expand ancestor folders whenever active note changes
   useEffect(() => {
-    if (!selectedPath) return;
-    const ancs = ancestorFolders(selectedPath);
+    if (!activePath) return;
+    const ancs = ancestorFolders(activePath);
     if (ancs.length === 0) return;
     setExpandedFolders((cur) => {
       const missing = ancs.filter((a) => !cur.includes(a));
       return missing.length > 0 ? [...cur, ...missing] : cur;
     });
-  }, [selectedPath]);
+  }, [activePath]);
 
-  // On first visit with no persisted folder state, open up to the first 3 top-level folders so structure is discoverable
   useEffect(() => {
     if (didSeedExpandedRef.current || !listData || listData.folders.length === 0) return;
     didSeedExpandedRef.current = true;
@@ -449,36 +530,34 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     setExpandedFolders((cur) => Array.from(new Set([...cur, ...seed])));
   }, [listData]);
 
-  // Auto-focus and select inline title immediately after instant note creation (`+`)
-  useEffect(() => {
-    if (!detail || focusTitlePathRef.current !== detail.meta.path) return;
-    focusTitlePathRef.current = null;
-    window.requestAnimationFrame(() => {
-      const el = titleInputRef.current;
-      if (el) {
-        el.focus();
-        el.select();
-      }
-    });
-  }, [detail]);
+  const primaryPathRef = useRef<string | null>(primaryPath);
+  primaryPathRef.current = primaryPath;
+  const secondaryPathRef = useRef<string | null>(secondaryPath);
+  secondaryPathRef.current = secondaryPath;
 
-  // Restore saved document scroll offset when returning to a previously viewed note
-  useEffect(() => {
-    if (!detail) return;
-    const key = `${src}::${detail.meta.vaultId}::${detail.meta.path}`;
-    const savedTop = scrollTopByNote.get(key);
-    if (typeof savedTop === 'number' && savedTop > 0) {
-      window.requestAnimationFrame(() => {
-        if (docScrollRef.current) docScrollRef.current.scrollTop = savedTop;
+  const registerLocalNote = useCallback(
+    (meta: NoteMeta) => {
+      const gen = ++indexGenRef.current;
+      lastLocalMutationGenRef.current = gen;
+      setVaultIndex((cur) => {
+        if (!cur || cur.src !== src || cur.vaultId !== vaultId) return cur;
+        const filtered = cur.notes.filter((n) => n.path !== meta.path);
+        return { ...cur, notes: [meta, ...filtered], gen };
       });
-    }
-  }, [src, detail?.meta.vaultId, detail?.meta.path]);
+    },
+    [src, vaultId],
+  );
 
-  // Fetch filtered note list for active vault
+  // Fetch filtered note list for active vault (sequence-guarded against stale out-of-order responses)
   const loadList = useCallback(
     async (refresh = false) => {
       if (!bootstrap) return;
-      const args: Record<string, unknown> = { vaultId, sort, refresh };
+      const reqSeq = ++listReqSeqRef.current;
+      const gen = ++indexGenRef.current;
+      const reqSrc = src;
+      const reqVaultId = vaultId;
+      const reqScopeKind = scope.kind;
+      const args: Record<string, unknown> = { vaultId: reqVaultId, sort, refresh };
       if (scope.kind === 'folder') args.folder = scope.folder;
       if (scope.kind === 'project') args.project = scope.project;
       if (scope.kind === 'tag') args.tag = scope.tag;
@@ -487,10 +566,14 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       if (scope.kind === 'inbox') args.inboxOnly = true;
       if (scope.kind === 'trash') args.trash = true;
       try {
-        const res = await notesCall<NotesListResult>('notes.list', args, src);
-        setListData(res);
+        const res = await notesCall<NotesListResult>('notes.list', args, reqSrc);
+        if (reqSeq !== listReqSeqRef.current) return;
+        setListSnapshot({ data: res, src: reqSrc, vaultId: reqVaultId, scopeKind: reqScopeKind });
+        if (reqScopeKind === 'all') {
+          setVaultIndex({ notes: res.notes, src: reqSrc, vaultId: reqVaultId, gen });
+        }
       } catch (e) {
-        errorToast(e);
+        if (reqSeq === listReqSeqRef.current) errorToast(e);
       }
     },
     [bootstrap, vaultId, scope, sort, src],
@@ -500,20 +583,35 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     void loadList(false);
   }, [loadList, ns.version]);
 
-  // Search debounce with stale-response cancellation
+  // Keep an unfiltered vault-wide index hydrated when viewing a filtered scope (for templates, wikilinks, and tab titles)
+  useEffect(() => {
+    if (!bootstrap || scope.kind === 'all') return;
+    const reqSeq = ++vaultIndexReqSeqRef.current;
+    const gen = ++indexGenRef.current;
+    const reqSrc = src;
+    const reqVaultId = vaultId;
+    void notesCall<NotesListResult>('notes.list', { vaultId: reqVaultId, sort: 'updated' }, reqSrc)
+      .then((res) => {
+        if (reqSeq !== vaultIndexReqSeqRef.current) return;
+        setVaultIndex({ notes: res.notes, src: reqSrc, vaultId: reqVaultId, gen });
+      })
+      .catch(() => {});
+  }, [bootstrap, vaultId, src, scope.kind, ns.version]);
+
+  // Debounced full-text search preserving snippets for highlight rendering
   useEffect(() => {
     const q = query.trim();
     if (!q) {
-      setSearchNotes(null);
+      setSearchHits(null);
       return;
     }
     let alive = true;
     const timer = window.setTimeout(async () => {
       try {
         const res = await notesCall<{ hits: SearchHit[] }>('notes.search', { vaultId, query: q, limit: 50 }, src);
-        if (alive) setSearchNotes(res.hits.map((h) => h.meta));
+        if (alive) setSearchHits(res.hits ?? []);
       } catch {
-        if (alive) setSearchNotes([]);
+        if (alive) setSearchHits([]);
       }
     }, 140);
     return () => {
@@ -522,161 +620,216 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     };
   }, [query, vaultId, src, ns.version]);
 
-  // Load selected note detail with monotonic sequence + active-key & in-flight draft guards
-  const loadDetail = useCallback(
-    async (targetPath: string | null, force = false) => {
-      const seq = ++loadSeqRef.current;
-      if (!targetPath || !bootstrap) {
-        setDetail(null);
+  const visibleNotes = useMemo(
+    () => (searchHits ? searchHits.map((h) => h.meta) : listData?.notes ?? []),
+    [searchHits, listData?.notes],
+  );
+
+  // Auto-select first note on desktop when none selected
+  useEffect(() => {
+    if (!primaryPath && visibleNotes.length > 0 && !narrow) {
+      const first = visibleNotes[0].path;
+      setPrimaryPath(first);
+      setTabs((cur) => openNoteTab(cur, first, { inNewTab: true }));
+    }
+  }, [visibleNotes, primaryPath, narrow]);
+
+  // Prune stale tab paths only when a fresh full-vault index arrives for the active (src, vaultId)
+  // after the last local create/rename/vault-switch mutation.
+  useEffect(() => {
+    if (!vaultIndex || vaultIndex.src !== src || vaultIndex.vaultId !== vaultId) return;
+    if (vaultIndex.gen <= lastLocalMutationGenRef.current) return;
+    const valid = new Set(vaultIndex.notes.map((n) => n.path));
+    setTabs((cur) => {
+      const next = cur.filter((tb) => valid.has(tb.path));
+      return next.length === cur.length ? cur : next;
+    });
+    const curPrimary = primaryPathRef.current;
+    if (curPrimary && !valid.has(curPrimary)) {
+      setPrimaryPath(vaultIndex.notes[0]?.path ?? null);
+    }
+    const curSecondary = secondaryPathRef.current;
+    if (curSecondary && !valid.has(curSecondary)) {
+      setSecondaryPath(null);
+      setSplitOpen(false);
+    }
+  }, [vaultIndex, src, vaultId]);
+
+  // Open a note into the target pane (primary by default, or active split pane), updating tabs + history
+  const openNote = useCallback(
+    (
+      path: string,
+      opts?: { newTab?: boolean; pane?: NotePaneId; skipHistory?: boolean; inSplit?: boolean },
+    ) => {
+      if (displayMode === 'kanban') {
+        setDisplayMode('notes');
+        lsSet('notes-view-mode', 'notes');
+      }
+      setAiSelection(null);
+      setMobileDetailOpen(true);
+
+      if (opts?.inSplit && !narrow) {
+        setSplitOpen(true);
+        if (!opts.skipHistory) setSecondaryHistory((h) => pushHistory(h, secondaryPath, path));
+        setSecondaryPath(path);
+        setActivePane('secondary');
+        setTabs((cur) => openNoteTab(cur, path, { inNewTab: true }));
         return;
       }
-      const reqKey = `${src}::${vaultId}::${targetPath}`;
-      try {
-        const d = await notesCall<NoteDetail>('notes.get', { vaultId, path: targetPath }, src);
-        if (seq !== loadSeqRef.current || activeNoteKeyRef.current !== reqKey) return;
-        // If the user started typing while this load was in flight, never clobber their local draft
-        if (!force) {
-          const curDraft = draftRawRef.current;
-          if (
-            curDraft &&
-            curDraft.src === src &&
-            curDraft.vaultId === vaultId &&
-            curDraft.path === targetPath
-          ) {
-            if (d.meta.etag !== curDraft.etag) {
-              setSaveState('conflict');
-            }
-            return;
-          }
-        }
-        setDetail(d);
-        setSaveState('saved');
-      } catch (e) {
-        if (seq !== loadSeqRef.current || activeNoteKeyRef.current !== reqKey) return;
-        setDetail(null);
-        // If a remembered note no longer exists on disk, clear selection so desktop falls back cleanly to the first note
-        if (rpcErrorCode(e) === RPC_ERR.NOT_FOUND || rpcErrorDetail(e)?.key === 'notes.notFound') {
-          setSelectedPath((cur) => (cur === targetPath ? null : cur));
-          setMobileDetailOpen(false);
+
+      const targetPane: NotePaneId = opts?.pane ?? (effectiveSplit ? activePane : 'primary');
+      if (targetPane === 'secondary' && effectiveSplit) {
+        if (!opts?.skipHistory) setSecondaryHistory((h) => pushHistory(h, secondaryPath, path));
+        setSecondaryPath(path);
+        setTabs((cur) => openNoteTab(cur, path, { inNewTab: true }));
+      } else {
+        if (!opts?.skipHistory) setPrimaryHistory((h) => pushHistory(h, primaryPath, path));
+        setPrimaryPath(path);
+        setTabs((cur) => openNoteTab(cur, path, { currentPath: primaryPath, inNewTab: opts?.newTab }));
+      }
+    },
+    [displayMode, narrow, effectiveSplit, activePane, primaryPath, secondaryPath],
+  );
+
+  const handleCloseTab = useCallback(
+    (targetPath: string) => {
+      const res = closeNoteTab(tabs, primaryPath, targetPath, closedTabs);
+      setTabs(res.tabs);
+      setClosedTabs(res.closedStack);
+      setPrimaryPath(res.activePath);
+      if (secondaryPath === targetPath) {
+        const alt = res.tabs.find((tb) => tb.path !== res.activePath)?.path ?? null;
+        if (alt) setSecondaryPath(alt);
+        else {
+          setSecondaryPath(null);
+          setSplitOpen(false);
+          setActivePane('primary');
         }
       }
     },
-    [bootstrap, vaultId, src],
+    [tabs, primaryPath, closedTabs, secondaryPath],
   );
 
-  useEffect(() => {
-    void loadDetail(selectedPath);
-  }, [selectedPath, loadDetail]);
+  const handleReopenClosedTab = useCallback(() => {
+    if (closedTabs.length === 0) return;
+    const [reopenPath, ...rest] = closedTabs;
+    setClosedTabs(rest);
+    openNote(reopenPath, { newTab: true, pane: 'primary' });
+  }, [closedTabs, openNote]);
 
-  // Keep inline title input synchronized with the active note's saved title
-  useEffect(() => {
-    setTitleDraft(detail?.meta.title ?? '');
-  }, [detail?.meta.vaultId, detail?.meta.path, detail?.meta.title]);
+  const handleStepBack = useCallback(
+    (pane: NotePaneId) => {
+      if (pane === 'secondary') {
+        const res = stepHistoryBack(secondaryHistory, secondaryPath);
+        if (res.target) {
+          setSecondaryHistory(res.stack);
+          setSecondaryPath(res.target);
+        }
+      } else {
+        const res = stepHistoryBack(primaryHistory, primaryPath);
+        if (res.target) {
+          setPrimaryHistory(res.stack);
+          setPrimaryPath(res.target);
+          setTabs((cur) => openNoteTab(cur, res.target!, { inNewTab: true }));
+        }
+      }
+    },
+    [primaryHistory, primaryPath, secondaryHistory, secondaryPath],
+  );
 
-  // Reload active note on external vault change (Obsidian, AI MCP direct write, etc.)
-  useEffect(() => {
-    if (!selectedPath || !bootstrap) return;
-    const reqKey = `${src}::${vaultId}::${selectedPath}`;
-    if (
-      draftRawRef.current &&
-      draftRawRef.current.src === src &&
-      draftRawRef.current.vaultId === vaultId &&
-      draftRawRef.current.path === selectedPath
-    ) {
-      void notesCall<NoteDetail>('notes.get', { vaultId, path: selectedPath }, src)
-        .then((disk) => {
-          if (activeNoteKeyRef.current !== reqKey) return;
-          const curDraft = draftRawRef.current;
-          if (curDraft && curDraft.path === selectedPath && disk.meta.etag !== curDraft.etag) {
-            setSaveState('conflict');
-          }
-        })
-        .catch(() => {});
+  const handleStepForward = useCallback(
+    (pane: NotePaneId) => {
+      if (pane === 'secondary') {
+        const res = stepHistoryForward(secondaryHistory, secondaryPath);
+        if (res.target) {
+          setSecondaryHistory(res.stack);
+          setSecondaryPath(res.target);
+        }
+      } else {
+        const res = stepHistoryForward(primaryHistory, primaryPath);
+        if (res.target) {
+          setPrimaryHistory(res.stack);
+          setPrimaryPath(res.target);
+          setTabs((cur) => openNoteTab(cur, res.target!, { inNewTab: true }));
+        }
+      }
+    },
+    [primaryHistory, primaryPath, secondaryHistory, secondaryPath],
+  );
+
+  const toggleSplitView = useCallback(() => {
+    if (narrow) return;
+    if (splitOpen) {
+      setSplitOpen(false);
+      setActivePane('primary');
       return;
     }
-    void loadDetail(selectedPath);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ns.version]);
+    const candidate =
+      (secondaryPath && secondaryPath !== primaryPath ? secondaryPath : null) ??
+      tabs.find((tb) => tb.path !== primaryPath)?.path ??
+      visibleNotes.find((n) => n.path !== primaryPath)?.path ??
+      primaryPath;
+    setSecondaryPath(candidate ?? null);
+    setSplitOpen(true);
+    setActivePane('secondary');
+  }, [narrow, splitOpen, secondaryPath, primaryPath, tabs, visibleNotes]);
 
-  // Auto-select first note on desktop when none selected
-  const visibleNotes = searchNotes ?? listData?.notes ?? [];
-  useEffect(() => {
-    if (!selectedPath && visibleNotes.length > 0 && !narrow) {
-      setSelectedPath(visibleNotes[0].path);
-    }
-  }, [visibleNotes, selectedPath, narrow]);
+  const swapSplitPanes = useCallback(() => {
+    if (!splitOpen) return;
+    const p = primaryPath;
+    const s = secondaryPath;
+    setPrimaryPath(s);
+    setSecondaryPath(p);
+    setPrimaryHistory(secondaryHistory);
+    setSecondaryHistory(primaryHistory);
+  }, [splitOpen, primaryPath, secondaryPath, primaryHistory, secondaryHistory]);
 
-  const openNoteFind = useCallback((expandReplace = false) => {
-    if (!detailRef.current) return;
-    const seed = editorRef.current?.getSelectedFindSeed() ?? '';
-    const canReplace = editorModeRef.current !== 'read';
-    const wantReplace = expandReplace && canReplace;
-    if (seed) {
-      setFindQuery((prev) => (prev.search === seed ? prev : { ...prev, search: seed }));
-    }
-    setFindOpen(true);
-    if (wantReplace) {
-      setFindReplaceOpen(true);
-    } else if (!findOpenRef.current) {
-      setFindReplaceOpen(false);
-    }
-    window.requestAnimationFrame(() => {
-      if (wantReplace && (seed || findQueryRef.current.search)) {
-        findBarRef.current?.focusReplace();
+  const toggleRightDock = useCallback(
+    (tab: NoteDockTab) => {
+      if (dockOpen && dockTab === tab) {
+        setDockOpen(false);
       } else {
-        findBarRef.current?.focusSearch(true);
+        setDockTab(tab);
+        setDockOpen(true);
       }
-    });
-  }, []);
+    },
+    [dockOpen, dockTab],
+  );
 
-  const closeNoteFind = useCallback(() => {
-    setFindOpen(false);
-    setFindReplaceOpen(false);
-    editorRef.current?.setFindQuery(null, { jump: false });
-    setFindState(EMPTY_FIND_STATE);
-    editorRef.current?.focusEditor();
-  }, []);
-
-  // Re-apply active in-note search whenever search terms, editor mode, or active note change
-  useEffect(() => {
-    if (!findOpen || !detail) return;
-    const id = window.requestAnimationFrame(() => {
-      const next = editorRef.current?.setFindQuery(findQueryRef.current, { jump: true });
-      if (next) setFindState(next);
-    });
-    return () => window.cancelAnimationFrame(id);
-  }, [
-    findOpen,
-    findQuery.search,
-    findQuery.caseSensitive,
-    findQuery.wholeWord,
-    findQuery.regexp,
-    editorMode,
-    detail?.meta.vaultId,
-    detail?.meta.path,
-  ]);
-
-  // Global keyboard shortcuts inside NotesView: Ctrl+F (Find), Ctrl+H/Cmd+Alt+F (Replace), Ctrl+O (Quick Switcher), Ctrl+E (Live/Source), Ctrl+J (AI Side-Chat)
+  // Global keyboard shortcuts inside NotesView
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (!(e.metaKey || e.ctrlKey)) return;
-      const k = e.key.toLowerCase();
-
       const hasModal = Boolean(
         document.querySelector(
-          '.excalidraw-modal-bg, .notes-qc-modal, .notes-history-modal, .notes-settings-modal, .modal.dlg, .nqs-modal',
+          '.excalidraw-modal-bg, .notes-qc-modal, .notes-history-modal, .notes-settings-modal, .modal.dlg, .notes-qs-modal',
         ),
       );
+
+      // Alt+Left / Alt+Right: Back / Forward in active pane history
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !hasModal) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          handleStepBack(effectiveSplit ? activePane : 'primary');
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          handleStepForward(effectiveSplit ? activePane : 'primary');
+          return;
+        }
+      }
+
+      if (!(e.metaKey || e.ctrlKey)) return;
+      const k = e.key.toLowerCase();
       const inAiSide = Boolean(
         document.activeElement instanceof HTMLElement && document.activeElement.closest('.nai-pane, .nai-sheet'),
       );
 
-      // In-note Find (Ctrl/Cmd+F) and Replace (Ctrl+H on Win/Linux, Cmd+Alt+F on Mac)
-      if (!hasModal && !inAiSide && detailRef.current) {
+      if (!hasModal && !inAiSide && activeDetail) {
         if (k === 'f' && !e.shiftKey && !e.altKey) {
           e.preventDefault();
-          openNoteFind(false);
+          activePaneRef().current?.openFind(false);
           return;
         }
         if (
@@ -684,7 +837,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           (e.metaKey && e.altKey && !e.shiftKey && (k === 'f' || e.code === 'KeyF'))
         ) {
           e.preventDefault();
-          openNoteFind(true);
+          activePaneRef().current?.openFind(true);
           return;
         }
       }
@@ -692,8 +845,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       if (e.altKey) return;
       if ((e.key === '\\' || e.code === 'Backslash') && !e.shiftKey && !hasModal) {
         e.preventDefault();
-        if (aiSideOpenRef.current) setListPinnedWhileAi((v) => !v);
-        else setListCollapsed((v) => !v);
+        setListCollapsed((v) => !v);
       } else if (k === 'o' && !e.shiftKey) {
         e.preventDefault();
         openQuickSwitcher();
@@ -706,240 +858,17 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         });
       } else if (k === 'j' && !e.shiftKey) {
         e.preventDefault();
-        setAiSideOpen((v) => !v);
+        toggleRightDock('ai');
+      } else if (k === 't' && e.shiftKey && !hasModal) {
+        e.preventDefault();
+        handleReopenClosedTab();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [openNoteFind]);
+  }, [activeDetail, effectiveSplit, activePane, handleStepBack, handleStepForward, toggleRightDock, handleReopenClosedTab]);
 
-  // Debounced autosave with optimistic concurrency etag, in-flight keystroke preservation, and note-switch guards
-  const commitSave = useCallback(
-    async (
-      path: string,
-      raw: string,
-      expectedEtag?: string,
-      targetVaultId = vaultId,
-      targetSrc = src,
-    ): Promise<NoteDetail | null> => {
-      const reqKey = `${targetSrc}::${targetVaultId}::${path}`;
-      if (activeNoteKeyRef.current === reqKey) {
-        setSaveState('saving');
-      }
-      try {
-        const res = await notesCall<{ note: NoteDetail; undoId: string }>(
-          'notes.save',
-          { vaultId: targetVaultId, path, raw, expectedEtag },
-          targetSrc,
-        );
-        const curDraft = draftRawRef.current;
-        const sameDraftNote =
-          curDraft &&
-          curDraft.src === targetSrc &&
-          curDraft.vaultId === targetVaultId &&
-          curDraft.path === path;
-        if (sameDraftNote && curDraft.raw !== raw) {
-          // User kept typing while this save was in flight: advance base etag and keep the latest draft intact
-          draftRawRef.current = { ...curDraft, etag: res.note.meta.etag };
-          if (activeNoteKeyRef.current === reqKey) {
-            setDetail((prev) =>
-              prev && prev.meta.path === path ? { ...res.note, raw: curDraft.raw } : prev,
-            );
-          }
-          if (!saveTimerRef.current) {
-            saveTimerRef.current = window.setTimeout(() => {
-              saveTimerRef.current = null;
-              const next = draftRawRef.current;
-              if (next) void commitSave(next.path, next.raw, next.etag, next.vaultId, next.src);
-            }, 300);
-          }
-          return res.note;
-        }
-        if (sameDraftNote) {
-          draftRawRef.current = null;
-        }
-        if (activeNoteKeyRef.current === reqKey) {
-          setDetail(res.note);
-          setSaveState('saved');
-        }
-        return res.note;
-      } catch (e: unknown) {
-        if (isConflictError(e)) {
-          if (activeNoteKeyRef.current === reqKey) {
-            setSaveState('conflict');
-          }
-        } else {
-          if (activeNoteKeyRef.current === reqKey) {
-            setSaveState('idle');
-          }
-          errorToast(e);
-        }
-        return null;
-      }
-    },
-    [vaultId, src],
-  );
-
-  const clearDraftForNote = useCallback((path: string, targetVaultId = vaultId, targetSrc = src) => {
-    const cur = draftRawRef.current;
-    if (cur && cur.src === targetSrc && cur.vaultId === targetVaultId && cur.path === path) {
-      if (saveTimerRef.current) {
-        window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = null;
-      }
-      draftRawRef.current = null;
-    }
-  }, [vaultId, src]);
-
-  const flushPendingSaveAsync = useCallback(async (): Promise<NoteDetail | null> => {
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    const d = draftRawRef.current;
-    if (!d) return null;
-    return commitSave(d.path, d.raw, d.etag, d.vaultId, d.src);
-  }, [commitSave]);
-
-  const flushPendingSave = useCallback(() => {
-    void flushPendingSaveAsync();
-  }, [flushPendingSaveAsync]);
-
-  useEffect(() => () => flushPendingSave(), [flushPendingSave]);
-
-  const handleChangeRaw = useCallback(
-    (nextRaw: string) => {
-      const curDetail = detailRef.current;
-      if (!curDetail) return;
-      const path = curDetail.meta.path;
-      const vid = curDetail.meta.vaultId;
-      const curDraft = draftRawRef.current;
-      const etag =
-        curDraft && curDraft.src === src && curDraft.vaultId === vid && curDraft.path === path
-          ? curDraft.etag
-          : curDetail.meta.etag;
-      draftRawRef.current = { src, vaultId: vid, path, raw: nextRaw, etag };
-      setDetail((prev) => (prev && prev.meta.path === path ? { ...prev, raw: nextRaw } : prev));
-      setSaveState('saving');
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = window.setTimeout(() => {
-        saveTimerRef.current = null;
-        const cur = draftRawRef.current;
-        if (cur) void commitSave(cur.path, cur.raw, cur.etag, cur.vaultId, cur.src);
-      }, 480);
-    },
-    [src, commitSave],
-  );
-
-  const handlePatchProperties = async (patch: Record<string, unknown>) => {
-    if (!detail) return;
-    if (saveTimerRef.current) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
-    }
-    const targetPath = detail.meta.path;
-    const targetVault = detail.meta.vaultId;
-    const targetSrc = src;
-    const reqKey = `${targetSrc}::${targetVault}::${targetPath}`;
-    const curDraft = draftRawRef.current;
-    const matchingDraft =
-      curDraft && curDraft.src === targetSrc && curDraft.vaultId === targetVault && curDraft.path === targetPath
-        ? curDraft
-        : null;
-    const sentRaw = matchingDraft?.raw;
-    const oldFmPrefix = splitFrontmatter(sentRaw ?? detail.raw).prefix;
-    const expectedEtag = matchingDraft?.etag ?? detail.meta.etag;
-    setSaveState('saving');
-    try {
-      const res = await notesCall<{ note: NoteDetail }>(
-        'notes.save',
-        {
-          vaultId: targetVault,
-          path: targetPath,
-          raw: sentRaw,
-          properties: patch,
-          expectedEtag,
-        },
-        targetSrc,
-      );
-      const latestDraft = draftRawRef.current;
-      const sameDraftNote =
-        latestDraft &&
-        latestDraft.src === targetSrc &&
-        latestDraft.vaultId === targetVault &&
-        latestDraft.path === targetPath;
-      if (sameDraftNote && latestDraft.raw !== sentRaw) {
-        // User typed while property patch was in flight: merge newly persisted frontmatter with latest body draft
-        const mergedRaw = mergeFrontmatterWithBody(res.note.raw, latestDraft.raw, oldFmPrefix);
-        draftRawRef.current = { ...latestDraft, raw: mergedRaw, etag: res.note.meta.etag };
-        if (activeNoteKeyRef.current === reqKey) {
-          setDetail((prev) => (prev && prev.meta.path === targetPath ? { ...res.note, raw: mergedRaw } : prev));
-        }
-        if (!saveTimerRef.current) {
-          saveTimerRef.current = window.setTimeout(() => {
-            saveTimerRef.current = null;
-            const next = draftRawRef.current;
-            if (next) void commitSave(next.path, next.raw, next.etag, next.vaultId, next.src);
-          }, 300);
-        }
-        return;
-      }
-      if (sameDraftNote) {
-        draftRawRef.current = null;
-      }
-      if (activeNoteKeyRef.current === reqKey) {
-        detailRef.current = res.note;
-        setDetail(res.note);
-        setSaveState('saved');
-      }
-    } catch (e: unknown) {
-      if (isConflictError(e)) {
-        if (activeNoteKeyRef.current === reqKey) {
-          setSaveState('conflict');
-        }
-      } else {
-        if (activeNoteKeyRef.current === reqKey) {
-          setSaveState('idle');
-        }
-        errorToast(e);
-      }
-    }
-  };
-
-  const selectNote = (path: string) => {
-    // Update active key BEFORE flushing so the previous note's save finishes on disk without clobbering the new view
-    activeNoteKeyRef.current = `${src}::${vaultId}::${path}`;
-    flushPendingSave();
-    setSelectedPath(path);
-    setAiSelection(null);
-    setMobileDetailOpen(true);
-    if (displayMode === 'kanban') {
-      setDisplayMode('notes');
-      lsSet('notes-view-mode', 'notes');
-    }
-  };
-
-  const handleQuickCreate = async (titleInput: string, status?: NoteStatus) => {
-    const title = titleInput.trim();
-    if (!title) return;
-    try {
-      const folder = scope.kind === 'folder' ? scope.folder : '';
-      const properties: Record<string, unknown> = {};
-      if (status) properties.status = status;
-      else if (scope.kind === 'todos') properties.status = 'todo';
-      if (scope.kind === 'project') properties.project = scope.project;
-      if (scope.kind === 'tag') properties.tags = [scope.tag];
-      const res = await notesCall<{ note: NoteDetail }>(
-        'notes.create',
-        { vaultId, folder, title, properties: Object.keys(properties).length ? properties : undefined },
-        src,
-      );
-      selectNote(res.note.meta.path);
-    } catch (e) {
-      errorToast(e);
-    }
-  };
-
+  // Folder expand & reveal active note helpers
   const expandFolderPath = useCallback((folderPath: string) => {
     const clean = folderPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
     if (!clean) return;
@@ -956,8 +885,24 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     );
   }, []);
 
-  // Zero-friction instant create on clicking `+`: creates a blank note immediately and focuses its inline title
-  const handleInstantCreate = async (folderOverride?: string) => {
+  const revealActiveNoteInTree = useCallback(() => {
+    if (!activePath) return;
+    setNavMode('tree');
+    setListCollapsed(false);
+    setScope({ kind: 'all' });
+    setQuery('');
+    const ancs = ancestorFolders(activePath);
+    if (ancs.length > 0) {
+      setExpandedFolders((cur) => Array.from(new Set([...cur, ...ancs])));
+    }
+    window.requestAnimationFrame(() => {
+      const row = nlScrollRef.current?.querySelector<HTMLElement>('.nl-tree-note.active');
+      row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+  }, [activePath]);
+
+  // Instant blank note creation + template creation
+  const handleInstantCreate = async (folderOverride?: string, inNewTab = true) => {
     try {
       const folder = folderOverride !== undefined ? folderOverride : scope.kind === 'folder' ? scope.folder : '';
       const properties: Record<string, unknown> = {};
@@ -977,10 +922,128 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         src,
       );
       if (folder) expandFolderPath(folder);
-      focusTitlePathRef.current = res.note.meta.path;
-      setDetail(res.note);
-      setTitleDraft(res.note.meta.title);
-      selectNote(res.note.meta.path);
+      registerLocalNote(res.note.meta);
+      setFocusTitleSignal({ path: res.note.meta.path, seq: Date.now() });
+      openNote(res.note.meta.path, { newTab: inNewTab, pane: 'primary' });
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleCreateFromTemplate = async (tpl: NoteTemplateDef) => {
+    try {
+      if (tpl.id === 'daily') {
+        await handleOpenDaily();
+        return;
+      }
+      const folder = scope.kind === 'folder' ? scope.folder : '';
+      if (scope.kind === 'trash') setScope({ kind: 'all' });
+
+      let body = tpl.body;
+      let properties: Record<string, unknown> | undefined = tpl.properties ? { ...tpl.properties } : undefined;
+      const now = new Date();
+      const title = expandTemplateVars(tpl.defaultTitle, tpl.customLabel || t('untitledNote'), now);
+
+      if (tpl.kind === 'vault' && tpl.vaultPath) {
+        const det = await notesCall<NoteDetail>('notes.get', { vaultId, path: tpl.vaultPath }, src);
+        body = expandTemplateVars(det.body, title, now);
+        const copiedProps: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(det.properties)) {
+          if (k !== 'title' && k !== 'created' && k !== 'updated') copiedProps[k] = v;
+        }
+        if (Object.keys(copiedProps).length > 0) properties = copiedProps;
+      } else {
+        body = expandTemplateVars(tpl.body, title, now);
+      }
+
+      const res = await notesCall<{ note: NoteDetail }>(
+        'notes.create',
+        { vaultId, folder, title, body, properties },
+        src,
+      );
+      if (folder) expandFolderPath(folder);
+      registerLocalNote(res.note.meta);
+      setFocusTitleSignal({ path: res.note.meta.path, seq: Date.now() });
+      openNote(res.note.meta.path, { newTab: true, pane: 'primary' });
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const vaultTemplates = useMemo(() => discoverVaultTemplates(vaultAllNotes), [vaultAllNotes]);
+
+  const openTemplatesMenu = (e: React.MouseEvent) => {
+    const items: (MenuItem | '-')[] = [];
+    if (vaultTemplates.length > 0) {
+      for (const vt of vaultTemplates) {
+        items.push({
+          label: vt.customLabel ?? vt.id,
+          icon: 'template',
+          run: () => void handleCreateFromTemplate(vt),
+        });
+      }
+      items.push('-');
+    }
+    const builtinLabel = (id: string) => {
+      switch (id) {
+        case 'blank':
+          return t('tplBlank');
+        case 'prd':
+          return t('tplPrd');
+        case 'daily':
+          return t('tplDaily');
+        case 'meeting':
+          return t('tplMeeting');
+        case 'adr':
+          return t('tplAdr');
+        default:
+          return id;
+      }
+    };
+    const builtinDesc = (id: string) => {
+      switch (id) {
+        case 'blank':
+          return t('tplBlankDesc');
+        case 'prd':
+          return t('tplPrdDesc');
+        case 'daily':
+          return t('tplDailyDesc');
+        case 'meeting':
+          return t('tplMeetingDesc');
+        case 'adr':
+          return t('tplAdrDesc');
+        default:
+          return undefined;
+      }
+    };
+    for (const bt of BUILTIN_TEMPLATES) {
+      items.push({
+        label: builtinLabel(bt.id),
+        hint: builtinDesc(bt.id),
+        icon: bt.icon,
+        run: () => void handleCreateFromTemplate(bt),
+      });
+    }
+    openMenu(e, items);
+  };
+
+  const handleQuickCreate = async (titleInput: string, status?: NoteStatus) => {
+    const title = titleInput.trim();
+    if (!title) return;
+    try {
+      const folder = scope.kind === 'folder' ? scope.folder : '';
+      const properties: Record<string, unknown> = {};
+      if (status) properties.status = status;
+      else if (scope.kind === 'todos') properties.status = 'todo';
+      if (scope.kind === 'project') properties.project = scope.project;
+      if (scope.kind === 'tag') properties.tags = [scope.tag];
+      const res = await notesCall<{ note: NoteDetail }>(
+        'notes.create',
+        { vaultId, folder, title, properties: Object.keys(properties).length ? properties : undefined },
+        src,
+      );
+      registerLocalNote(res.note.meta);
+      openNote(res.note.meta.path, { newTab: true, pane: 'primary' });
     } catch (e) {
       errorToast(e);
     }
@@ -1015,28 +1078,114 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     }
   };
 
+  const propagatePathRename = useCallback(
+    (fromPath: string, toPath: string, isFolder: boolean) => {
+      const gen = ++indexGenRef.current;
+      lastLocalMutationGenRef.current = gen;
+      setTabs((cur) => rewriteTabsOnRename(cur, fromPath, toPath, isFolder));
+      setPrimaryPath((cur) => (cur ? mapPathOnRename(cur, fromPath, toPath, isFolder) : cur));
+      setSecondaryPath((cur) => (cur ? mapPathOnRename(cur, fromPath, toPath, isFolder) : cur));
+      setPrimaryHistory((cur) => rewriteHistoryOnRename(cur, fromPath, toPath, isFolder));
+      setSecondaryHistory((cur) => rewriteHistoryOnRename(cur, fromPath, toPath, isFolder));
+      setVaultIndex((cur) => {
+        if (!cur || cur.src !== src || cur.vaultId !== vaultId) return cur;
+        return {
+          ...cur,
+          gen,
+          notes: cur.notes.map((n) => {
+            const nextPath = mapPathOnRename(n.path, fromPath, toPath, isFolder);
+            if (nextPath === n.path) return n;
+            const slash = nextPath.lastIndexOf('/');
+            return {
+              ...n,
+              path: nextPath,
+              folder: slash >= 0 ? nextPath.slice(0, slash) : '',
+            };
+          }),
+        };
+      });
+      if (isFolder) {
+        setExpandedFolders((cur) =>
+          cur.map((f) => {
+            if (f === fromPath) return toPath;
+            const prefix = `${fromPath}/`;
+            return f.startsWith(prefix) ? `${toPath}/${f.slice(prefix.length)}` : f;
+          }),
+        );
+      }
+    },
+    [src, vaultId],
+  );
+
+  const handleRenameFolder = async (folder: NoteTreeFolder) => {
+    const next = (
+      await askText({
+        title: t('renameFolder'),
+        value: folder.path,
+        placeholder: t('renameFolderPrompt'),
+      })
+    )?.trim();
+    if (!next || next === folder.path) return;
+    await primaryPaneRef.current?.flushPendingSaveAsync();
+    await secondaryPaneRef.current?.flushPendingSaveAsync();
+    try {
+      const res = await notesCall<{ fromFolder: string; toFolder: string; movedNotes: number; updatedLinks: number }>(
+        'notes.folder.rename',
+        { vaultId, fromPath: folder.path, toPath: next, updateLinks: true },
+        src,
+      );
+      propagatePathRename(res.fromFolder, res.toFolder, true);
+      expandFolderPath(res.toFolder);
+      if (scope.kind === 'folder' && scope.folder === res.fromFolder) {
+        setScope({ kind: 'folder', folder: res.toFolder });
+      }
+      await loadList(false);
+      toast(
+        res.updatedLinks > 0
+          ? t('folderRenamedWithLinks', { folder: res.toFolder, count: res.updatedLinks })
+          : t('folderRenamed', { folder: res.toFolder }),
+      );
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleDeleteFolder = async (folder: NoteTreeFolder) => {
+    if (!(await askConfirm({ title: t('deleteFolderConfirm', { folder: folder.path }), danger: true }))) return;
+    await primaryPaneRef.current?.flushPendingSaveAsync();
+    await secondaryPaneRef.current?.flushPendingSaveAsync();
+    try {
+      await notesCall('notes.folder.delete', { vaultId, path: folder.path, permanent: false }, src);
+      const pruned = pruneTabsOnDelete(tabs, primaryPath, folder.path, true);
+      setTabs(pruned.tabs);
+      setPrimaryPath(pruned.activePath);
+      if (secondaryPath && secondaryPath.startsWith(`${folder.path}/`)) {
+        setSecondaryPath(null);
+        setSplitOpen(false);
+        setActivePane('primary');
+      }
+      if (scope.kind === 'folder' && (scope.folder === folder.path || scope.folder.startsWith(`${folder.path}/`))) {
+        setScope({ kind: 'all' });
+      }
+      await loadList(false);
+      toast(t('folderDeleted', { folder: folder.path }));
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
   const handleMoveNote = async (fromPath: string, targetFolder: string) => {
     const toPath = computeMovedNotePath(fromPath, targetFolder);
     if (!toPath) return;
-    const pendingDraft = draftRawRef.current;
-    if (pendingDraft && pendingDraft.src === src && pendingDraft.vaultId === vaultId && pendingDraft.path === fromPath) {
-      const flushed = await flushPendingSaveAsync();
-      if (!flushed) return;
-    }
+    await primaryPaneRef.current?.flushPendingSaveAsync();
+    await secondaryPaneRef.current?.flushPendingSaveAsync();
     try {
       const res = await notesCall<{ note: NoteDetail; updatedLinks: number }>(
         'notes.rename',
         { vaultId, fromPath, toPath, updateLinks: true },
         src,
       );
-      clearDraftForNote(fromPath, vaultId, src);
-      if (activeNoteKeyRef.current === `${src}::${vaultId}::${fromPath}`) {
-        detailRef.current = res.note;
-        activeNoteKeyRef.current = `${src}::${res.note.meta.vaultId}::${res.note.meta.path}`;
-        setSelectedPath(res.note.meta.path);
-        setDetail(res.note);
-        setTitleDraft(res.note.meta.title);
-      }
+      propagatePathRename(fromPath, res.note.meta.path, false);
       if (targetFolder) expandFolderPath(targetFolder);
       const destLabel = targetFolder || t('vaultRoot');
       toast(
@@ -1049,9 +1198,177 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     }
   };
 
+  const handleRenameNotePrompt = async (meta: NoteMeta) => {
+    const next = (await askText({ title: t('renameNote'), value: meta.path, placeholder: t('renamePrompt') }))?.trim();
+    if (!next || next === meta.path) return;
+    await primaryPaneRef.current?.flushPendingSaveAsync();
+    await secondaryPaneRef.current?.flushPendingSaveAsync();
+    try {
+      const res = await notesCall<{ note: NoteDetail; updatedLinks: number }>(
+        'notes.rename',
+        { vaultId: meta.vaultId, fromPath: meta.path, toPath: next, updateLinks: true },
+        src,
+      );
+      propagatePathRename(meta.path, res.note.meta.path, false);
+      toast(t('renamedNote', { count: res.updatedLinks }));
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleDuplicateNote = async (meta: NoteMeta) => {
+    await primaryPaneRef.current?.flushPendingSaveAsync();
+    await secondaryPaneRef.current?.flushPendingSaveAsync();
+    try {
+      const res = await notesCall<{ note: NoteDetail }>('notes.duplicate', { vaultId: meta.vaultId, path: meta.path }, src);
+      registerLocalNote(res.note.meta);
+      toast(t('duplicatedNote', { title: res.note.meta.title }));
+      openNote(res.note.meta.path, { newTab: true, pane: 'primary' });
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleDelete = async (meta: NoteMeta, permanent = false) => {
+    if (permanent && !(await askConfirm({ title: t('deletePermanentConfirm', { title: meta.title }), danger: true }))) {
+      return;
+    }
+    try {
+      const res = await notesCall<{ undoId?: string }>(
+        'notes.delete',
+        { vaultId: meta.vaultId, path: meta.path, permanent },
+        src,
+      );
+      const pruned = pruneTabsOnDelete(tabs, primaryPath, meta.path, false);
+      setTabs(pruned.tabs);
+      setPrimaryPath(pruned.activePath);
+      if (secondaryPath === meta.path) {
+        setSecondaryPath(null);
+        setSplitOpen(false);
+        setActivePane('primary');
+      }
+      if (!pruned.activePath) setMobileDetailOpen(false);
+      if (!permanent && res.undoId) {
+        const uid = res.undoId;
+        toast(t('movedToTrash', { title: meta.title }), 'info', {
+          label: t('undo'),
+          run: () => {
+            void notesCall('notes.undo', { undoId: uid }, src).then(() => toast(t('undone')), errorToast);
+          },
+        });
+      }
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleRestore = async (meta: NoteMeta) => {
+    try {
+      await notesCall('notes.restore', { vaultId, path: meta.path }, src);
+      toast(t('restoredNote', { title: meta.title }));
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleOpenDaily = async () => {
+    try {
+      const res = await notesCall<{ note: NoteDetail }>('notes.daily', { vaultId }, src);
+      registerLocalNote(res.note.meta);
+      setScope({ kind: 'all' });
+      openNote(res.note.meta.path, { newTab: true, pane: 'primary' });
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleOpenWikilink = async (target: string, opts?: { newTab?: boolean }, pane?: NotePaneId) => {
+    const rawTarget = target.trim();
+    if (!rawTarget) return;
+    const clean = rawTarget.toLowerCase();
+    const cleanNoMd = clean.replace(/\.md$/, '');
+    const paneDetail = pane === 'secondary' ? secondaryDetail : pane === 'primary' ? primaryDetail : activeDetail;
+
+    // 1. Prefer backend-resolved outlink path from the active note detail
+    const resolvedOutlink = paneDetail?.outlinks.find(
+      (o) =>
+        o.resolvedPath &&
+        (o.target.trim().toLowerCase() === clean || o.target.trim().toLowerCase().replace(/\.md$/, '') === cleanNoMd),
+    );
+    if (resolvedOutlink?.resolvedPath) {
+      openNote(resolvedOutlink.resolvedPath, { newTab: opts?.newTab, pane });
+      return;
+    }
+
+    // 2. Match against the full unfiltered vault index (falls back to a fresh vault list if not hydrated yet)
+    const matchIn = (notes: readonly NoteMeta[]) =>
+      notes.find(
+        (n) =>
+          !n.inTrash &&
+          (n.title.toLowerCase() === clean ||
+            n.path.toLowerCase() === clean ||
+            n.path.toLowerCase().replace(/\.md$/, '') === cleanNoMd),
+      );
+    let pool = vaultAllNotes;
+    let hit = matchIn(pool);
+    if (!hit && (!vaultIndex || vaultIndex.src !== src || vaultIndex.vaultId !== vaultId)) {
+      try {
+        const fresh = await notesCall<NotesListResult>('notes.list', { vaultId, sort: 'updated' }, src);
+        pool = fresh.notes;
+        hit = matchIn(pool);
+      } catch {
+        // Proceed to creation only if lookup failed
+      }
+    }
+    if (hit) {
+      openNote(hit.path, { newTab: opts?.newTab, pane });
+      return;
+    }
+
+    try {
+      const res = await notesCall<{ note: NoteDetail }>('notes.create', { vaultId, title: rawTarget }, src);
+      registerLocalNote(res.note.meta);
+      openNote(res.note.meta.path, { newTab: opts?.newTab, pane });
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleLinkUnlinkedMention = async (hit: BacklinkHit) => {
+    if (!activeDetail) return;
+    const title = activeDetail.meta.title;
+    try {
+      // Flush any unsaved drafts across both split panes before editing the source note on disk
+      await Promise.all([
+        primaryPaneRef.current?.flushPendingSaveAsync(),
+        secondaryPaneRef.current?.flushPendingSaveAsync(),
+      ]);
+      const srcNote = await notesCall<NoteDetail>('notes.get', { vaultId, path: hit.sourcePath }, src);
+      const lines = srcNote.raw.split('\n');
+      const idx = Math.max(0, Math.min(lines.length - 1, hit.line - 1));
+      const replaced = replacePlainMentionInLine(lines[idx], title);
+      if (replaced === null) {
+        toast(t('noUnlinkedMentions'));
+        return;
+      }
+      lines[idx] = replaced;
+      await notesCall(
+        'notes.save',
+        { vaultId, path: hit.sourcePath, raw: lines.join('\n'), expectedEtag: srcNote.meta.etag },
+        src,
+      );
+      toast(t('linkedMentionDone', { title: hit.sourceTitle }));
+      primaryPaneRef.current?.reload(false);
+      secondaryPaneRef.current?.reload(false);
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  // Pane & split resizer
   const startPaneResize = (
     e: React.MouseEvent,
-    pane: 'list' | 'ai' | 'inspector',
+    pane: 'list' | 'dock',
     startW: number,
     minW: number,
     maxW: number,
@@ -1063,10 +1380,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     paneResizeCleanupRef.current?.();
     const startX = e.clientX;
     const splitW = splitRef.current?.getBoundingClientRect().width ?? window.innerWidth;
-    const otherW =
-      (pane !== 'list' && showListCol ? listWidth : 0) +
-      (pane !== 'ai' && aiSideOpen && detail ? aiSideWidth : 0) +
-      (pane !== 'inspector' && inspectorOpen && detail ? inspectorWidth : 0);
+    const otherW = (pane !== 'list' && !listCollapsed ? listWidth : 0) + (pane !== 'dock' && dockOpen && activeDetail ? dockWidth : 0);
     const dynamicMax = Math.max(minW, Math.min(maxW, splitW - otherW - EDITOR_MIN_WIDTH));
 
     setDraggingPane(pane);
@@ -1082,9 +1396,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       window.removeEventListener('blur', cleanup);
       document.body.classList.remove('resizing');
       setDraggingPane(null);
-      if (paneResizeCleanupRef.current === cleanup) {
-        paneResizeCleanupRef.current = null;
-      }
+      if (paneResizeCleanupRef.current === cleanup) paneResizeCleanupRef.current = null;
     };
     paneResizeCleanupRef.current = cleanup;
     window.addEventListener('mousemove', onMove);
@@ -1092,35 +1404,38 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     window.addEventListener('blur', cleanup);
   };
 
-  const scrollToHeadingIndex = (headingIndex: number) => {
-    const scroller = docScrollRef.current;
-    if (!scroller) return;
-    const nodes = scroller.querySelectorAll<HTMLElement>(
-      '.nw-prosemirror h1, .nw-prosemirror h2, .nw-prosemirror h3, .nw-prosemirror h4, .nw-prosemirror h5, .nw-prosemirror h6, .note-read-view h1, .note-read-view h2, .note-read-view h3, .note-read-view h4, .note-read-view h5, .note-read-view h6',
-    );
-    const el = nodes[headingIndex];
-    if (!el) return;
-    const sr = scroller.getBoundingClientRect();
-    const er = el.getBoundingClientRect();
-    const targetTop = Math.max(0, scroller.scrollTop + (er.top - sr.top) - 24);
-    scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
+  const startSplitRatioResize = (e: React.MouseEvent) => {
+    if (narrow || !panesRowRef.current) return;
+    e.preventDefault();
+    paneResizeCleanupRef.current?.();
+    const rect = panesRowRef.current.getBoundingClientRect();
+    if (rect.width <= 0) return;
+
+    setDraggingPane('split');
+    document.body.classList.add('resizing');
+
+    const onMove = (ev: MouseEvent) => {
+      const ratio = (ev.clientX - rect.left) / rect.width;
+      setSplitRatio(Math.max(0.28, Math.min(0.72, ratio)));
+    };
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('blur', cleanup);
+      document.body.classList.remove('resizing');
+      setDraggingPane(null);
+      if (paneResizeCleanupRef.current === cleanup) paneResizeCleanupRef.current = null;
+    };
+    paneResizeCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', cleanup);
+    window.addEventListener('blur', cleanup);
   };
 
-  const handleOpenDaily = async () => {
-    try {
-      const res = await notesCall<{ note: NoteDetail }>('notes.daily', { vaultId }, src);
-      setScope({ kind: 'all' });
-      selectNote(res.note.meta.path);
-    } catch (e) {
-      errorToast(e);
-    }
-  };
-
+  // Vault management
   const handleMountVault = async () => {
     let dir = !src ? await pickLocalFolder() : null;
-    if (!dir) {
-      dir = await askText({ title: t('mountVault'), placeholder: t('mountVaultPrompt') });
-    }
+    if (!dir) dir = await askText({ title: t('mountVault'), placeholder: t('mountVaultPrompt') });
     if (!dir?.trim()) return;
     const name = await askText({ title: t('mountVaultName'), placeholder: dir.split(/[/\\]/).filter(Boolean).pop() ?? 'Vault' });
     if (name === null) return;
@@ -1129,8 +1444,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       await notesCall('notes.settings.set', { activeVaultId: v.id }, src).catch(() => {});
       await refreshNotesBootstrap(src || undefined);
       toast(t('vaultMounted', { name: v.name }));
-      setVaultId(v.id);
-      setSelectedPath(null);
+      hydrateVaultState(v.id);
     } catch (e) {
       errorToast(e);
     }
@@ -1141,14 +1455,14 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     try {
       await notesCall('notes.vaults.remove', { vaultId: v.id }, src);
       toast(t('vaultUnmounted', { name: v.name }));
-      setVaultId('default');
-      setSelectedPath(null);
+      hydrateVaultState('default');
       void refreshNotesBootstrap(src || undefined);
     } catch (e) {
       errorToast(e);
     }
   };
 
+  // Dispatch to AI sessions
   const guessProjectTarget = (project?: string): { hostId?: string; cwd?: string } => {
     if (!project) return {};
     const pLow = project.toLowerCase();
@@ -1195,16 +1509,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     activeSessions.sort((a, b) => (b.s.updatedAt ?? 0) - (a.s.updatedAt ?? 0));
 
     return [
-      {
-        label: t('dispatchNewSession'),
-        icon: 'spark',
-        run: () => dispatchNoteToNewSession(target, false),
-      },
-      {
-        label: t('dispatchPlanMode'),
-        icon: 'book',
-        run: () => dispatchNoteToNewSession(target, true),
-      },
+      { label: t('dispatchNewSession'), icon: 'spark', run: () => dispatchNoteToNewSession(target, false) },
+      { label: t('dispatchPlanMode'), icon: 'book', run: () => dispatchNoteToNewSession(target, true) },
       ...(activeSessions.length > 0
         ? [
             '-' as const,
@@ -1244,17 +1550,18 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     ];
   };
 
-  const handleExtractSelection = async (selectedText: string, replaceWith: (rep: string) => void) => {
+  const handleExtractSelection = async (selectedText: string, replaceWith: (rep: string) => void, baseFolder?: string) => {
     const firstLine = selectedText.split('\n')[0].replace(/^#+\s*/, '').trim().slice(0, 48);
     const title = (await askText({ title: t('extractToNote'), value: firstLine || 'Extracted Note' }))?.trim();
     if (!title) return;
     try {
-      const folder = detail?.meta.folder ?? '';
+      const folder = baseFolder ?? activeDetail?.meta.folder ?? '';
       const res = await notesCall<{ note: NoteDetail }>(
         'notes.create',
         { vaultId, folder, title, body: `${selectedText}\n` },
         src,
       );
+      registerLocalNote(res.note.meta);
       replaceWith(`[[${res.note.meta.title}]]`);
       toast(t('extractedNote', { title: res.note.meta.title }));
     } catch (e) {
@@ -1262,157 +1569,17 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     }
   };
 
-  const commitInlineTitle = async () => {
-    const curDetail = detailRef.current;
-    if (!curDetail || titleCommitRef.current) return;
-    const clean = titleDraft.trim();
-    if (!clean || clean === curDetail.meta.title) {
-      setTitleDraft(curDetail.meta.title);
-      return;
-    }
-    titleCommitRef.current = true;
-    const curPath = curDetail.meta.path;
-    const curVault = curDetail.meta.vaultId;
-    const oldTitle = curDetail.meta.title;
-    try {
-      // If frontmatter explicitly defines a `title` property, patch it in place without renaming the file
-      if (typeof curDetail.properties.title === 'string') {
-        await handlePatchProperties({ title: clean });
-        return;
-      }
-      const safeStem = clean.replace(/[\\/:*?"<>|]+/g, '-').replace(/^\.+/, '').trim();
-      if (!safeStem) {
-        setTitleDraft(oldTitle);
-        return;
-      }
-      const toPath = curDetail.meta.folder ? `${curDetail.meta.folder}/${safeStem}.md` : `${safeStem}.md`;
-      if (toPath === curPath) {
-        setTitleDraft(oldTitle);
-        return;
-      }
-      const pendingDraft = draftRawRef.current;
-      if (pendingDraft && pendingDraft.src === src && pendingDraft.vaultId === curVault && pendingDraft.path === curPath) {
-        const flushed = await flushPendingSaveAsync();
-        if (!flushed) {
-          setTitleDraft(oldTitle);
-          return;
-        }
-      }
-      const res = await notesCall<{ note: NoteDetail; updatedLinks: number }>(
-        'notes.rename',
-        { vaultId: curVault, fromPath: curPath, toPath, updateLinks: true },
-        src,
-      );
-      clearDraftForNote(curPath, curVault, src);
-      const nextNote = res.note;
-      // Update ref synchronously so any follow-up onBlur before React commits sees the renamed title
-      detailRef.current = nextNote;
-      activeNoteKeyRef.current = `${src}::${nextNote.meta.vaultId}::${nextNote.meta.path}`;
-      setSelectedPath(nextNote.meta.path);
-      setDetail(nextNote);
-      setTitleDraft(nextNote.meta.title);
-      if (res.updatedLinks > 0) {
-        toast(t('renamedNote', { count: res.updatedLinks }));
-      }
-    } catch (e) {
-      setTitleDraft(oldTitle);
-      errorToast(e);
-    } finally {
-      titleCommitRef.current = false;
-    }
-  };
-
-  const handleRename = async () => {
-    if (!detail) return;
-    const curPath = detail.meta.path;
-    const curVault = detail.meta.vaultId;
-    const next = (await askText({ title: t('renameNote'), value: curPath, placeholder: t('renamePrompt') }))?.trim();
-    if (!next || next === curPath) return;
-    // Flush any debounced draft before renaming so recent keystrokes persist and won't save to the stale path
-    const pendingDraft = draftRawRef.current;
-    if (pendingDraft && pendingDraft.src === src && pendingDraft.vaultId === curVault && pendingDraft.path === curPath) {
-      const flushed = await flushPendingSaveAsync();
-      if (!flushed) return;
-    }
-    try {
-      const res = await notesCall<{ note: NoteDetail; updatedLinks: number }>(
-        'notes.rename',
-        { vaultId: curVault, fromPath: curPath, toPath: next, updateLinks: true },
-        src,
-      );
-      clearDraftForNote(curPath, curVault, src);
-      detailRef.current = res.note;
-      activeNoteKeyRef.current = `${src}::${res.note.meta.vaultId}::${res.note.meta.path}`;
-      toast(t('renamedNote', { count: res.updatedLinks }));
-      setSelectedPath(res.note.meta.path);
-      setDetail(res.note);
-    } catch (e) {
-      errorToast(e);
-    }
-  };
-
-  const handleDelete = async (meta: NoteMeta, permanent = false) => {
-    if (permanent && !(await askConfirm({ title: t('deletePermanentConfirm', { title: meta.title }), danger: true }))) return;
-    clearDraftForNote(meta.path, meta.vaultId, src);
-    try {
-      const res = await notesCall<{ undoId?: string }>('notes.delete', { vaultId: meta.vaultId, path: meta.path, permanent }, src);
-      if (selectedPath === meta.path) {
-        activeNoteKeyRef.current = `${src}::${vaultId}::`;
-        setSelectedPath(null);
-        setDetail(null);
-        setMobileDetailOpen(false);
-      }
-      if (!permanent && res.undoId) {
-        const uid = res.undoId;
-        toast(t('movedToTrash', { title: meta.title }), 'info', {
-          label: t('undo'),
-          run: () => {
-            void notesCall('notes.undo', { undoId: uid }, src).then(() => toast(t('undone')), errorToast);
-          },
-        });
-      }
-    } catch (e) {
-      errorToast(e);
-    }
-  };
-
-  const handleRestore = async (meta: NoteMeta) => {
-    try {
-      await notesCall('notes.restore', { vaultId, path: meta.path }, src);
-      toast(t('restoredNote', { title: meta.title }));
-    } catch (e) {
-      errorToast(e);
-    }
-  };
-
-  const handleOpenWikilink = async (target: string) => {
-    const clean = target.trim().toLowerCase();
-    const hit = (listData?.notes ?? []).find(
-      (n) => n.title.toLowerCase() === clean || n.path.toLowerCase().replace(/\.md$/, '') === clean,
-    );
-    if (hit) {
-      selectNote(hit.path);
-      return;
-    }
-    try {
-      const res = await notesCall<{ note: NoteDetail }>('notes.create', { vaultId, title: target.trim() }, src);
-      selectNote(res.note.meta.path);
-    } catch (e) {
-      errorToast(e);
-    }
-  };
-
-  // Active pending AI write for the currently open note (supports per-hunk & full Accept/Reject, plus visual board review)
+  // Pending AI writes per note path (including visual patch_board / create_board proposals referenced in note body)
   const pendingWrites = bootstrap?.pending ?? [];
-  const activePending = useMemo(() => {
-    if (!detail) return null;
-    const direct = pendingWrites.find((pw) => pw.vaultId === detail.meta.vaultId && pw.relPath === detail.meta.path);
+  const getPendingFor = (det: NoteDetail | null) => {
+    if (!det) return null;
+    const direct = pendingWrites.find((pw) => pw.vaultId === det.meta.vaultId && pw.relPath === det.meta.path);
     if (direct) return direct;
-    const imgRefs = extractNoteImageRefs(detail.body).map((r) => r.replace(/\\/g, '/').trim().toLowerCase());
+    const imgRefs = extractNoteImageRefs(det.body).map((r) => r.replace(/\\/g, '/').trim().toLowerCase());
     if (imgRefs.length === 0) return null;
     return (
       pendingWrites.find((pw) => {
-        if (pw.vaultId !== detail.meta.vaultId) return false;
+        if (pw.vaultId !== det.meta.vaultId) return false;
         if (pw.op !== 'patch_board' && pw.op !== 'create_board') return false;
         const asset = pw.assetRelPath?.replace(/\\/g, '/').trim().toLowerCase();
         if (!asset) return false;
@@ -1420,31 +1587,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         return imgRefs.some((r) => r === asset || r === base || r.endsWith(`/${base}`));
       }) ?? null
     );
-  }, [pendingWrites, detail]);
-  const isBoardPending = Boolean(
-    activePending &&
-      (activePending.op === 'patch_board' || activePending.op === 'create_board') &&
-      activePending.proposedAssetBase64,
-  );
-  const [pendingBeforeBoardUrl, setPendingBeforeBoardUrl] = useState<string | null>(null);
-  useEffect(() => {
-    if (!isBoardPending || activePending?.op !== 'patch_board' || !activePending.assetRelPath) {
-      setPendingBeforeBoardUrl(null);
-      return;
-    }
-    let alive = true;
-    void loadNoteAssetUrl(activePending.vaultId, activePending.assetRelPath, detail?.meta.path, src).then((u) => {
-      if (alive) setPendingBeforeBoardUrl(u);
-    });
-    return () => {
-      alive = false;
-    };
-  }, [isBoardPending, activePending?.pendingId, activePending?.op, activePending?.vaultId, activePending?.assetRelPath, detail?.meta.path, src, ns.assetRev]);
-  const activePendingProposed = activePending ? (pendingOverrides[activePending.pendingId] ?? activePending.proposedRaw ?? null) : null;
-  const activeDiffSummary = useMemo(() => {
-    if (!detail || !activePending || !activePendingProposed) return null;
-    return computeNoteDiff(detail.raw, activePendingProposed);
-  }, [detail, activePending, activePendingProposed]);
+  };
 
   const clearPendingOverride = (pid: string) => {
     delete partialPendingEtagsRef.current[pid];
@@ -1456,134 +1599,116 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     });
   };
 
-  const handleAcceptAllPending = async () => {
-    if (!activePending) return;
-    clearDraftForNote(activePending.relPath, activePending.vaultId, src);
-    const partialEtag = partialPendingEtagsRef.current[activePending.pendingId];
-    // Preserve backend base_etag protection unless we already applied partial hunks to this pendingId
-    const expectedEtag = partialEtag ?? activePending.baseEtag ?? undefined;
+  const handleAcceptAllPendingFor = async (det: NoteDetail | null) => {
+    const pw = getPendingFor(det);
+    if (!pw) return;
+    const proposed = pendingOverrides[pw.pendingId] ?? pw.proposedRaw ?? undefined;
+    const expectedEtag = partialPendingEtagsRef.current[pw.pendingId] ?? pw.baseEtag ?? undefined;
     try {
       await notesCall(
         'notes.resolvePending',
-        {
-          pendingId: activePending.pendingId,
-          approve: true,
-          editedRaw: activePendingProposed ?? undefined,
-          expectedEtag,
-        },
+        { pendingId: pw.pendingId, approve: true, editedRaw: proposed, expectedEtag },
         src,
       );
-      clearPendingOverride(activePending.pendingId);
-      if (activePending.assetRelPath) {
-        invalidateNoteAsset(activePending.vaultId, activePending.assetRelPath, src);
+      clearPendingOverride(pw.pendingId);
+      if (pw.assetRelPath) {
+        invalidateNoteAsset(pw.vaultId, pw.assetRelPath, src);
       }
       await refreshNotesBootstrap(src || undefined);
-      if (detail) void loadDetail(detail.meta.path);
+      primaryPaneRef.current?.reload(true);
+      secondaryPaneRef.current?.reload(true);
       toast(t('saved'));
     } catch (e) {
-      const errKey = rpcErrorDetail(e)?.key;
-      if (errKey === 'notes.conflict' || (!errKey && isConflictError(e))) {
-        setSaveState('conflict');
-      }
       errorToast(e);
     }
   };
 
-  const handleRejectAllPending = async () => {
-    if (!activePending) return;
+  const handleRejectAllPendingFor = async (det: NoteDetail | null) => {
+    const pw = getPendingFor(det);
+    if (!pw) return;
     try {
-      await notesCall('notes.resolvePending', { pendingId: activePending.pendingId, approve: false }, src);
-      clearPendingOverride(activePending.pendingId);
+      await notesCall('notes.resolvePending', { pendingId: pw.pendingId, approve: false }, src);
+      clearPendingOverride(pw.pendingId);
       await refreshNotesBootstrap(src || undefined);
     } catch (e) {
       errorToast(e);
     }
   };
 
-  const handleAcceptHunk = async (hunkId: string) => {
-    if (!detail || !activePending || !activePendingProposed) return;
-    clearDraftForNote(detail.meta.path, detail.meta.vaultId, src);
-    const nextRaw = applySingleDiffHunk(detail.raw, activePendingProposed, hunkId);
-    const remaining = computeNoteDiff(nextRaw, activePendingProposed);
-    const partialEtag = partialPendingEtagsRef.current[activePending.pendingId];
-    const expectedEtag = partialEtag ?? activePending.baseEtag ?? detail.meta.etag;
+  const handleAcceptHunkFor = async (det: NoteDetail | null, hunkId: string) => {
+    const pw = getPendingFor(det);
+    const proposed = pw ? pendingOverrides[pw.pendingId] ?? pw.proposedRaw ?? null : null;
+    if (!det || !pw || !proposed) return;
+    const nextRaw = applySingleDiffHunk(det.raw, proposed, hunkId);
+    const remaining = computeNoteDiff(nextRaw, proposed);
+    const expectedEtag = partialPendingEtagsRef.current[pw.pendingId] ?? pw.baseEtag ?? det.meta.etag;
     if (remaining.hunks.length === 0) {
       try {
         await notesCall(
           'notes.resolvePending',
-          {
-            pendingId: activePending.pendingId,
-            approve: true,
-            editedRaw: nextRaw,
-            expectedEtag,
-          },
+          { pendingId: pw.pendingId, approve: true, editedRaw: nextRaw, expectedEtag },
           src,
         );
-        clearPendingOverride(activePending.pendingId);
-        if (activePending.assetRelPath) {
-          invalidateNoteAsset(activePending.vaultId, activePending.assetRelPath, src);
+        clearPendingOverride(pw.pendingId);
+        if (pw.assetRelPath) {
+          invalidateNoteAsset(pw.vaultId, pw.assetRelPath, src);
         }
         await refreshNotesBootstrap(src || undefined);
-        void loadDetail(detail.meta.path);
+        primaryPaneRef.current?.reload(true);
+        secondaryPaneRef.current?.reload(true);
         toast(t('saved'));
       } catch (e) {
-        const errKey = rpcErrorDetail(e)?.key;
-        if (errKey === 'notes.conflict' || (!errKey && isConflictError(e))) {
-          setSaveState('conflict');
-        }
         errorToast(e);
       }
     } else {
-      const saved = await commitSave(detail.meta.path, nextRaw, expectedEtag, detail.meta.vaultId, src);
-      if (saved) {
-        partialPendingEtagsRef.current[activePending.pendingId] = saved.meta.etag;
+      try {
+        const res = await notesCall<{ note: NoteDetail }>(
+          'notes.save',
+          { vaultId: det.meta.vaultId, path: det.meta.path, raw: nextRaw, expectedEtag },
+          src,
+        );
+        partialPendingEtagsRef.current[pw.pendingId] = res.note.meta.etag;
+        primaryPaneRef.current?.reload(true);
+        secondaryPaneRef.current?.reload(true);
+      } catch (e) {
+        if (!isConflictError(e)) errorToast(e);
       }
     }
   };
 
-  const handleRejectHunk = async (hunkId: string) => {
-    if (!detail || !activePending || !activePendingProposed) return;
-    const nextProposed = rejectSingleDiffHunk(detail.raw, activePendingProposed, hunkId);
-    const remaining = computeNoteDiff(detail.raw, nextProposed);
+  const handleRejectHunkFor = async (det: NoteDetail | null, hunkId: string) => {
+    const pw = getPendingFor(det);
+    const proposed = pw ? pendingOverrides[pw.pendingId] ?? pw.proposedRaw ?? null : null;
+    if (!det || !pw || !proposed) return;
+    const nextProposed = rejectSingleDiffHunk(det.raw, proposed, hunkId);
+    const remaining = computeNoteDiff(det.raw, nextProposed);
     if (remaining.hunks.length === 0) {
-      const assetBase = activePending.assetRelPath?.split('/').pop() ?? '';
+      const assetBase = pw.assetRelPath?.split('/').pop() ?? '';
       const boardAlreadyInserted = Boolean(
-        activePending.op === 'create_board' &&
-          activePending.assetRelPath &&
-          assetBase &&
-          detail.raw.includes(assetBase),
+        pw.op === 'create_board' && pw.assetRelPath && assetBase && det.raw.includes(assetBase),
       );
       if (boardAlreadyInserted) {
-        const expectedEtag =
-          partialPendingEtagsRef.current[activePending.pendingId] ?? activePending.baseEtag ?? detail.meta.etag;
+        const expectedEtag = partialPendingEtagsRef.current[pw.pendingId] ?? pw.baseEtag ?? det.meta.etag;
         try {
           await notesCall(
             'notes.resolvePending',
-            {
-              pendingId: activePending.pendingId,
-              approve: true,
-              editedRaw: detail.raw,
-              expectedEtag,
-            },
+            { pendingId: pw.pendingId, approve: true, editedRaw: det.raw, expectedEtag },
             src,
           );
-          clearPendingOverride(activePending.pendingId);
-          invalidateNoteAsset(activePending.vaultId, activePending.assetRelPath!, src);
+          clearPendingOverride(pw.pendingId);
+          invalidateNoteAsset(pw.vaultId, pw.assetRelPath!, src);
           await refreshNotesBootstrap(src || undefined);
-          void loadDetail(detail.meta.path);
+          primaryPaneRef.current?.reload(true);
+          secondaryPaneRef.current?.reload(true);
           toast(t('saved'));
         } catch (e) {
-          const errKey = rpcErrorDetail(e)?.key;
-          if (errKey === 'notes.conflict' || (!errKey && isConflictError(e))) {
-            setSaveState('conflict');
-          }
           errorToast(e);
         }
       } else {
-        await handleRejectAllPending();
+        await handleRejectAllPendingFor(det);
       }
     } else {
-      setPendingOverrides((cur) => ({ ...cur, [activePending.pendingId]: nextProposed }));
+      setPendingOverrides((cur) => ({ ...cur, [pw.pendingId]: nextProposed }));
     }
   };
 
@@ -1591,27 +1716,23 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     try {
       await notesCall('notes.undo', { undoId }, src);
       dismissNoteActivity(actId);
-      if (detail) void loadDetail(detail.meta.path);
+      primaryPaneRef.current?.reload(true);
+      secondaryPaneRef.current?.reload(true);
       toast(t('undone'));
     } catch (e) {
       errorToast(e);
     }
   };
 
-  const openHistoryModal = async () => {
-    if (!detail) return;
-    const curPath = detail.meta.path;
-    const curVault = detail.meta.vaultId;
-    const pendingDraft = draftRawRef.current;
-    if (pendingDraft && pendingDraft.src === src && pendingDraft.vaultId === curVault && pendingDraft.path === curPath) {
-      await flushPendingSaveAsync();
-    }
+  const openHistoryModal = async (target: NoteDetail) => {
+    await primaryPaneRef.current?.flushPendingSaveAsync();
+    await secondaryPaneRef.current?.flushPendingSaveAsync();
     setHistoryOpen(true);
     setHistoryLoading(true);
     try {
       const res = await notesCall<{ entries: NoteHistoryEntry[] }>(
         'notes.history.list',
-        { vaultId: curVault, path: curPath, limit: 30 },
+        { vaultId: target.meta.vaultId, path: target.meta.path, limit: 30 },
         src,
       );
       setHistoryEntries(res.entries ?? []);
@@ -1624,27 +1745,60 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   };
 
   const handleRestoreSnapshot = async (undoId: string) => {
-    if (!detail || restoringId) return;
-    const curPath = detail.meta.path;
-    const curVault = detail.meta.vaultId;
+    if (!activeDetail || restoringId) return;
     setRestoringId(undoId);
     try {
-      clearDraftForNote(curPath, curVault, src);
-      const res = await notesCall<{ note: NoteDetail; undoId: string }>(
-        'notes.history.restore',
-        { undoId },
-        src,
-      );
-      detailRef.current = res.note;
-      setDetail(res.note);
-      setSaveState('saved');
+      await notesCall<{ note: NoteDetail; undoId: string }>('notes.history.restore', { undoId }, src);
       setHistoryOpen(false);
+      primaryPaneRef.current?.reload(true);
+      secondaryPaneRef.current?.reload(true);
       toast(t('historyRestored'));
     } catch (e) {
       errorToast(e);
     } finally {
       setRestoringId(null);
     }
+  };
+
+  const openPaneOverflowMenu = (e: React.MouseEvent, det: NoteDetail, pane: NotePaneId) => {
+    openMenu(e, [
+      ...buildDispatchMenuItems(det),
+      '-',
+      {
+        label: t('insertWhiteboard'),
+        icon: 'edit',
+        run: () => (pane === 'secondary' ? secondaryPaneRef : primaryPaneRef).current?.triggerWhiteboard(),
+      },
+      {
+        label: t('wideCanvas'),
+        icon: 'maximize',
+        active: wideCanvas,
+        run: () => setWideCanvas((v) => !v),
+      },
+      '-',
+      { label: t('historyTitle'), icon: 'clock', run: () => void openHistoryModal(det) },
+      { label: t('duplicateNote'), icon: 'copy', run: () => void handleDuplicateNote(det.meta) },
+      { label: t('renameNote'), icon: 'edit', run: () => void handleRenameNotePrompt(det.meta) },
+      {
+        label: t('copyWikilink'),
+        icon: 'link',
+        run: () => void writeClipboard(`[[${det.meta.title}]]`).then(() => toast(t('copiedText'))),
+      },
+      {
+        label: t('copyPath'),
+        icon: 'file',
+        run: () => void writeClipboard(det.meta.path).then(() => toast(t('copiedText'))),
+      },
+      {
+        label: det.meta.pinned ? t('unpinNote') : t('pinNote'),
+        icon: 'pin',
+        run: () =>
+          void notesCall('notes.save', { vaultId, path: det.meta.path, properties: { pinned: det.meta.pinned ? null : true } }, src),
+      },
+      { label: t('settingsTitle'), icon: 'settings', run: () => setSettingsOpen(true) },
+      '-',
+      { label: t('deleteNote'), icon: 'trash', danger: true, run: () => void handleDelete(det.meta, false) },
+    ]);
   };
 
   const expandedSet = useMemo(() => new Set(expandedFolders), [expandedFolders]);
@@ -1655,8 +1809,13 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const allTreeFolderPaths = useMemo(() => collectTreeFolderPaths(noteTree.folders), [noteTree.folders]);
   const anyFolderExpanded = allTreeFolderPaths.some((p) => expandedSet.has(p));
   const timeGroups = useMemo(() => groupNotesByTime(visibleNotes, sort), [visibleNotes, sort]);
+  const noteByPath = useMemo(() => {
+    const map = new Map<string, NoteMeta>();
+    for (const n of vaultAllNotes) map.set(n.path, n);
+    for (const n of listData?.notes ?? []) map.set(n.path, n);
+    return map;
+  }, [vaultAllNotes, listData?.notes]);
 
-  // Offline state (mobile when desktop app is disconnected)
   const remotes = listRemoteDesktopSources();
   if (!bootstrap) {
     return (
@@ -1667,7 +1826,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           </div>
           <h3>{t('offlineTitle')}</h3>
           <p>{t('offlineBody')}</p>
-          <button className="btn soft" onClick={() => void refreshNotesBootstrap(initSrc)}>
+          <button type="button" className="btn soft" onClick={() => void refreshNotesBootstrap(initSrc)}>
             <Icon name="refresh" size={14} /> {t('refresh')}
           </button>
         </div>
@@ -1676,14 +1835,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   }
 
   const activeVault = vaults.find((v) => v.id === vaultId) ?? vaults[0];
-  const allTagNames = (listData?.tags ?? []).map((x) => x.tag);
   const flatFolders = flattenFolders(listData?.folders ?? []);
-  const showListCol = aiSideOpen ? listPinnedWhileAi : !listCollapsed;
-  const toggleListCol = () => {
-    if (aiSideOpen) setListPinnedWhileAi((v) => !v);
-    else setListCollapsed((v) => !v);
-  };
-  const linkBadgeCount = detail ? detail.meta.sessions.filter((s) => s.role !== 'copilot').length + detail.backlinks.length : 0;
+  const showListCol = !listCollapsed;
 
   const timeGroupLabel = (key: TimeGroupKey): string => {
     switch (key) {
@@ -1738,6 +1891,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const openNoteContextMenu = (e: React.MouseEvent, n: NoteMeta) => {
     const pos = { clientX: e.clientX, clientY: e.clientY };
     openMenu(e, [
+      ...(!n.inTrash
+        ? [
+            { label: t('openInNewTab'), icon: 'external', run: () => openNote(n.path, { newTab: true, pane: 'primary' }) },
+            ...(!narrow
+              ? [{ label: t('openInSplit'), icon: 'columns', run: () => openNote(n.path, { inSplit: true }) }]
+              : []),
+            '-' as const,
+          ]
+        : []),
       {
         label: n.pinned ? t('unpinNote') : t('pinNote'),
         icon: 'pin',
@@ -1745,10 +1907,18 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       },
       ...(!n.inTrash
         ? [
+            { label: t('renameNote'), icon: 'edit', run: () => void handleRenameNotePrompt(n) },
+            { label: t('duplicateNote'), icon: 'copy', run: () => void handleDuplicateNote(n) },
+            { label: t('moveToFolder'), icon: 'folder', run: () => openMoveNoteMenu(pos, n) },
             {
-              label: t('moveToFolder'),
-              icon: 'folder',
-              run: () => openMoveNoteMenu(pos, n),
+              label: t('copyWikilink'),
+              icon: 'link',
+              run: () => void writeClipboard(`[[${n.title}]]`).then(() => toast(t('copiedText'))),
+            },
+            {
+              label: t('copyPath'),
+              icon: 'file',
+              run: () => void writeClipboard(n.path).then(() => toast(t('copiedText'))),
             },
           ]
         : []),
@@ -1769,6 +1939,12 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       { label: t('newNoteInFolder'), icon: 'plus', run: () => void handleInstantCreate(folder.path) },
       { label: t('newSubfolder'), icon: 'new-folder', run: () => void handleCreateFolder(folder.path) },
       '-',
+      { label: t('renameFolder'), icon: 'edit', run: () => void handleRenameFolder(folder) },
+      {
+        label: t('copyPath'),
+        icon: 'copy',
+        run: () => void writeClipboard(folder.path).then(() => toast(t('copiedText'))),
+      },
       {
         label: isExpanded ? t('collapseFolder') : t('expandFolder'),
         icon: isExpanded ? 'fold-all' : 'unfold-all',
@@ -1782,9 +1958,49 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           setNavMode('timeline');
         },
       },
+      '-',
+      { label: t('deleteFolder'), icon: 'trash', danger: true, run: () => void handleDeleteFolder(folder) },
     ]);
   };
 
+  const openTabContextMenu = (e: React.MouseEvent, tab: NoteTab) => {
+    openMenu(e, [
+      {
+        label: tab.pinned ? t('tabUnpin') : t('tabPin'),
+        icon: 'pin',
+        run: () => setTabs((cur) => togglePinNoteTab(cur, tab.path)),
+      },
+      ...(!narrow
+        ? [{ label: t('openInSplit'), icon: 'columns', run: () => openNote(tab.path, { inSplit: true }) }]
+        : []),
+      '-',
+      { label: t('tabClose'), icon: 'x', run: () => handleCloseTab(tab.path) },
+      {
+        label: t('tabCloseOthers'),
+        icon: 'x',
+        disabled: tabs.length <= 1,
+        run: () => {
+          const res = closeOtherNoteTabs(tabs, tab.path);
+          setTabs(res.tabs);
+          setPrimaryPath(res.activePath);
+        },
+      },
+      {
+        label: t('tabCloseRight'),
+        icon: 'x',
+        run: () => {
+          const res = closeRightNoteTabs(tabs, tab.path, primaryPath);
+          setTabs(res.tabs);
+          setPrimaryPath(res.activePath);
+        },
+      },
+      ...(closedTabs.length > 0
+        ? ['-' as const, { label: t('reopenTab'), icon: 'undo', run: handleReopenClosedTab }]
+        : []),
+    ]);
+  };
+
+  // Drag & drop notes into folders
   const onNoteDragStart = (e: React.DragEvent, n: NoteMeta) => {
     if (n.inTrash) return;
     e.dataTransfer.setData(NOTE_DRAG_MIME, n.path);
@@ -1824,7 +2040,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   };
 
   const renderTreeNoteRow = (n: NoteMeta, depth: number, keyPrefix: string, isPinnedRow = false) => {
-    const active = selectedPath === n.path;
+    const active = activePath === n.path;
     const dotCls = n.status ? STATUS_DOT[n.status] ?? 'dot-todo' : '';
     return (
       <div
@@ -1834,7 +2050,13 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         draggable={!n.inTrash}
         onDragStart={(e) => onNoteDragStart(e, n)}
         onDragEnd={onNoteDragEnd}
-        onClick={() => selectNote(n.path)}
+        onClick={(e) => openNote(n.path, { newTab: e.metaKey || e.ctrlKey })}
+        onAuxClick={(e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            openNote(n.path, { newTab: true });
+          }
+        }}
         onContextMenu={(e) => openNoteContextMenu(e, n)}
         title={n.folder ? `${n.folder}/${n.title}` : n.title}
       >
@@ -1852,9 +2074,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           </span>
         )}
         <span className="nl-tree-title truncate">{n.title}</span>
-        {n.checksTotal > 0 && (
-          <span className="nl-tree-checks">{`${n.checksDone}/${n.checksTotal}`}</span>
-        )}
+        {n.checksTotal > 0 && <span className="nl-tree-checks">{`${n.checksDone}/${n.checksTotal}`}</span>}
       </div>
     );
   };
@@ -1896,10 +2116,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           </button>
         </div>
         {isExpanded && (
-          <div
-            className="nl-tree-children"
-            style={{ '--tree-guide-x': `${13 + folder.depth * 14}px` } as CSSProperties}
-          >
+          <div className="nl-tree-children" style={{ '--tree-guide-x': `${13 + folder.depth * 14}px` } as CSSProperties}>
             {folder.subfolders.map((sub) => renderTreeFolderNode(sub))}
             {folder.notes.map((n) => renderTreeNoteRow(n, folder.depth + 1, 'node'))}
             {folder.subfolders.length === 0 && folder.notes.length === 0 && (
@@ -1913,8 +2130,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     );
   };
 
-  const renderNoteCard = (n: NoteMeta, showFolderBadge = false) => {
-    const active = selectedPath === n.path;
+  const renderNoteCard = (n: NoteMeta, showFolderBadge = false, searchSnippet?: string) => {
+    const active = activePath === n.path;
     const dotCls = n.status ? STATUS_DOT[n.status] ?? 'dot-todo' : '';
     const metaParts: string[] = [];
     if (showFolderBadge && n.folder) metaParts.push(n.folder);
@@ -1922,6 +2139,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     else if (n.tags.length > 0) metaParts.push(`#${n.tags[0]}`);
     if (n.checksTotal > 0) metaParts.push(`${n.checksDone}/${n.checksTotal}`);
     metaParts.push(timeAgo(n.updatedAt));
+    const q = query.trim();
+    const snippetText = searchSnippet ?? n.excerpt;
 
     return (
       <div
@@ -1930,14 +2149,24 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         draggable={!n.inTrash}
         onDragStart={(e) => onNoteDragStart(e, n)}
         onDragEnd={onNoteDragEnd}
-        onClick={() => selectNote(n.path)}
+        onClick={(e) => openNote(n.path, { newTab: e.metaKey || e.ctrlKey })}
+        onAuxClick={(e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            openNote(n.path, { newTab: true });
+          }
+        }}
         onContextMenu={(e) => openNoteContextMenu(e, n)}
       >
         <div className="nl-card-top">
-          <span className="nl-card-title truncate">{n.title}</span>
+          <span className="nl-card-title truncate">{q ? renderHighlightedText(n.title, q) : n.title}</span>
           {n.pinned && <Icon name="pin" size={11} />}
         </div>
-        {n.excerpt && <div className="nl-card-excerpt truncate">{n.excerpt}</div>}
+        {snippetText && (
+          <div className={`nl-card-excerpt ${q ? 'is-search-snip' : 'truncate'}`}>
+            {q ? renderHighlightedText(snippetText, q) : snippetText}
+          </div>
+        )}
         <div className="nl-card-meta">
           {dotCls && <span className={`note-dot ${dotCls}`} />}
           <span className="truncate">{metaParts.join(' · ')}</span>
@@ -1947,7 +2176,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   };
 
   const renderCompactRow = (n: NoteMeta) => {
-    const active = selectedPath === n.path;
+    const active = activePath === n.path;
     const dotCls = n.status ? STATUS_DOT[n.status] ?? 'dot-todo' : '';
     return (
       <div
@@ -1956,7 +2185,13 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         draggable={!n.inTrash}
         onDragStart={(e) => onNoteDragStart(e, n)}
         onDragEnd={onNoteDragEnd}
-        onClick={() => selectNote(n.path)}
+        onClick={(e) => openNote(n.path, { newTab: e.metaKey || e.ctrlKey })}
+        onAuxClick={(e) => {
+          if (e.button === 1) {
+            e.preventDefault();
+            openNote(n.path, { newTab: true });
+          }
+        }}
         onContextMenu={(e) => openNoteContextMenu(e, n)}
         title={n.folder ? `${n.folder}/${n.title}` : n.title}
       >
@@ -1983,11 +2218,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         icon: 'book',
         active: v.id === vaultId,
         run: () => {
-          const vk = `${src}::${v.id}`;
-          const remembered = readWorkspaceState().lastPathByVault?.[vk] ?? null;
-          hydratedVaultKeyRef.current = vk;
-          setVaultId(v.id);
-          setSelectedPath(remembered);
+          hydrateVaultState(v.id);
           setScope({ kind: 'all' });
           void notesCall('notes.settings.set', { activeVaultId: v.id }, src).catch(() => {});
         },
@@ -1998,6 +2229,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         ? [{ label: t('unmountVault'), icon: 'trash', danger: true, run: () => void handleUnmountVault(activeVault) }]
         : []),
       '-',
+      {
+        label: ns.focusRail ? t('focusRailExpand') : t('focusRailCollapse'),
+        icon: 'sidebar',
+        run: () => toggleNotesFocusRail(),
+      },
       { label: t('settingsTitle'), icon: 'settings', run: () => setSettingsOpen(true) },
       ...(remotes.length > 1 || (!ns.localAvailable && remotes.length > 0)
         ? [
@@ -2018,8 +2254,18 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       { label: t('sortCreated'), icon: 'calendar', active: sort === 'created', run: () => setSort('created') },
       { label: t('sortTitle'), icon: 'list', active: sort === 'title', run: () => setSort('title') },
       '-',
-      { label: `${t('inbox')} (${listData?.counts.inbox ?? 0})`, icon: 'inbox', active: scope.kind === 'inbox', run: () => setScope({ kind: 'inbox' }) },
-      { label: `${t('trash')} (${listData?.counts.trash ?? 0})`, icon: 'trash', active: scope.kind === 'trash', run: () => setScope({ kind: 'trash' }) },
+      {
+        label: `${t('inbox')} (${listData?.counts.inbox ?? 0})`,
+        icon: 'inbox',
+        active: scope.kind === 'inbox',
+        run: () => setScope({ kind: 'inbox' }),
+      },
+      {
+        label: `${t('trash')} (${listData?.counts.trash ?? 0})`,
+        icon: 'trash',
+        active: scope.kind === 'trash',
+        run: () => setScope({ kind: 'trash' }),
+      },
       ...((listData?.projects.length ?? 0) > 0
         ? [
             '-' as const,
@@ -2045,17 +2291,34 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
             ? t('inbox')
             : scope.kind === 'trash'
               ? t('trash')
-              : navMode === 'tree' && scope.kind === 'todos'
+              : scope.kind === 'todos'
                 ? t('tabTodos')
-                : navMode === 'tree' && scope.kind === 'pinned'
+                : scope.kind === 'pinned'
                   ? t('tabPinned')
                   : null;
+
+  const setModePersisted = (next: NoteEditorMode) => {
+    setEditorMode(next);
+    lsSet('notes-ed-mode', next);
+  };
+
+  const primaryPending = getPendingFor(primaryDetail);
+  const primaryPendingProposed = primaryPending
+    ? pendingOverrides[primaryPending.pendingId] ?? primaryPending.proposedRaw ?? null
+    : null;
+  const secondaryPending = getPendingFor(secondaryDetail);
+  const secondaryPendingProposed = secondaryPending
+    ? pendingOverrides[secondaryPending.pendingId] ?? secondaryPending.proposedRaw ?? null
+    : null;
+  const activePending = getPendingFor(activeDetail);
+  const activePendingProposed = activePending
+    ? pendingOverrides[activePending.pendingId] ?? activePending.proposedRaw ?? null
+    : null;
 
   return (
     <div className={`notes-shell ${mobileDetailOpen ? 'mobile-detail' : ''}`} data-lang={lang}>
       <div className="notes-main">
         {displayMode === 'kanban' ? (
-          /* Minimalist Opt-in Kanban Mode */
           <div className="notes-kanban-shell">
             <div className="nv-kanban-bar">
               <button type="button" className="nv-vault-inline" onClick={openVaultMenu}>
@@ -2096,7 +2359,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
 
             <NotesKanban
               notes={visibleNotes}
-              onOpenNote={(p) => selectNote(p)}
+              onOpenNote={(p) => openNote(p, { newTab: true, pane: 'primary' })}
               onMoveStatus={async (note, nextStatus) => {
                 try {
                   await notesCall('notes.save', { vaultId, path: note.path, properties: { status: nextStatus } }, src);
@@ -2105,25 +2368,33 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                 }
               }}
               onCreateInCol={async (st) => {
-                const title = (await askText({ title: `${t('newNote')} (${statusLabel(st)})`, placeholder: t('quickCaptureTitlePh') }))?.trim();
+                const title = (
+                  await askText({ title: `${t('newNote')} (${statusLabel(st)})`, placeholder: t('quickCaptureTitlePh') })
+                )?.trim();
                 if (title) void handleQuickCreate(title, st);
               }}
               onDispatchNote={(n) => dispatchNoteToNewSession(n, false)}
             />
           </div>
         ) : (
-          /* Minimalist 3-Column Notes Workspace */
+          /* Plan A Unified Hybrid Notes Workspace */
           <div ref={splitRef} className="notes-split">
-            {/* Unified Note List Column (collapsible in all desktop modes via Ctrl+\ or topbar toggle, resizable 200-480px) */}
+            {/* Left Notes Explorer Column */}
             {(showListCol || narrow) && (
-              <div
-                className="notes-list-col"
-                style={narrow ? undefined : { width: listWidth }}
-              >
+              <div className="notes-list-col" style={narrow ? undefined : { width: listWidth }}>
                 <div className="nl-top">
                   <button type="button" className="nv-vault-inline grow min0" onClick={openVaultMenu}>
                     <span className="nv-vault-title truncate">{activeVault?.name ?? t('defaultVault')}</span>
                     <Icon name="down" size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title={t('newNote')}
+                    aria-label={t('newNote')}
+                    onClick={() => void handleInstantCreate()}
+                  >
+                    <Icon name="plus" size={15} />
                   </button>
                   <button
                     type="button"
@@ -2137,18 +2408,17 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   <button
                     type="button"
                     className="icon-btn"
-                    title={t('newNote')}
-                    aria-label={t('newNote')}
-                    onClick={() => void handleInstantCreate()}
+                    disabled={!activePath}
+                    title={t('locateActiveNote')}
+                    aria-label={t('locateActiveNote')}
+                    onClick={revealActiveNoteInTree}
                   >
-                    <Icon name="plus" size={15} />
+                    <Icon name="locate" size={14} />
                   </button>
                 </div>
 
                 {activeVault?.isObsidian && (
-                  <div className="nl-vault-meta truncate">
-                    {`${t('obsidianVault')} · ${activeVault.rootPath}`}
-                  </div>
+                  <div className="nl-vault-meta truncate">{`${t('obsidianVault')} · ${activeVault.rootPath}`}</div>
                 )}
 
                 <div className="nl-search-wrap">
@@ -2160,7 +2430,13 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       onChange={(e) => setQuery(e.target.value)}
                     />
                     {query ? (
-                      <button type="button" className="icon-btn" style={{ width: 20, height: 20 }} onClick={() => setQuery('')} aria-label={t('close')}>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: 20, height: 20 }}
+                        onClick={() => setQuery('')}
+                        aria-label={t('close')}
+                      >
                         <Icon name="x" size={11} />
                       </button>
                     ) : (
@@ -2171,79 +2447,83 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   </div>
                 </div>
 
-                {/* Dual-View Switcher: Folder Tree (default) / Chronological Timeline */}
-                <div className="nl-mode-bar">
-                  <div className="nl-mode-seg" role="tablist" aria-label={t('navViewMode')}>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={navMode === 'tree'}
-                      className={`nl-mode-btn ${navMode === 'tree' ? 'active' : ''}`}
-                      onClick={() => setNavMode('tree')}
-                    >
-                      <Icon name="fileTree" size={12} />
-                      <span>{t('navTree')}</span>
+                {/* 2x2 Quick Access Strip (always available in both Tree and Timeline modes) */}
+                {!query.trim() && (
+                  <div className="nl-quick-grid">
+                    <button type="button" className="nl-quick-btn" onClick={() => void handleOpenDaily()}>
+                      <Icon name="calendar" size={13} />
+                      <span className="truncate">{t('today')}</span>
                     </button>
                     <button
                       type="button"
-                      role="tab"
-                      aria-selected={navMode === 'timeline'}
-                      className={`nl-mode-btn ${navMode === 'timeline' ? 'active' : ''}`}
-                      onClick={() => setNavMode('timeline')}
+                      className={`nl-quick-btn ${scope.kind === 'todos' ? 'active' : ''}`}
+                      onClick={() => setScope(scope.kind === 'todos' ? { kind: 'all' } : { kind: 'todos' })}
                     >
-                      <Icon name="clock" size={12} />
-                      <span>{t('navTimeline')}</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Scope Tabs + Density Toggle + Filter Menu (Timeline view) */}
-                {navMode === 'timeline' && !query.trim() && (
-                  <div className="nl-tabs">
-                    <button
-                      type="button"
-                      className={`nl-tab ${scope.kind === 'all' ? 'active' : ''}`}
-                      onClick={() => setScope({ kind: 'all' })}
-                    >
-                      {t('tabAll')}
-                    </button>
-                    <button
-                      type="button"
-                      className="nl-tab"
-                      onClick={() => void handleOpenDaily()}
-                    >
-                      {t('tabToday')}
-                    </button>
-                    <button
-                      type="button"
-                      className={`nl-tab ${scope.kind === 'todos' ? 'active' : ''}`}
-                      onClick={() => setScope({ kind: 'todos' })}
-                    >
-                      <span>{t('tabTodos')}</span>
+                      <Icon name="check-sq" size={13} />
+                      <span className="truncate">{t('tabTodos')}</span>
                       {(listData?.counts.todos ?? 0) > 0 && (
-                        <span className="nl-tab-cnt">{listData?.counts.todos}</span>
+                        <span className="nl-quick-cnt">{listData?.counts.todos}</span>
                       )}
                     </button>
                     <button
                       type="button"
-                      className={`nl-tab ${scope.kind === 'pinned' ? 'active' : ''}`}
-                      onClick={() => setScope({ kind: 'pinned' })}
+                      className="nl-quick-btn"
+                      onClick={() => {
+                        setDisplayMode('kanban');
+                        lsSet('notes-view-mode', 'kanban');
+                      }}
                     >
-                      {t('tabPinned')}
+                      <Icon name="kanban" size={13} />
+                      <span className="truncate">{t('viewKanban')}</span>
                     </button>
-                    <button
-                      type="button"
-                      className={`icon-btn nl-density-btn ${timelineDensity === 'compact' ? 'active' : ''}`}
-                      title={timelineDensity === 'compact' ? t('densityCard') : t('densityCompact')}
-                      aria-label={timelineDensity === 'compact' ? t('densityCard') : t('densityCompact')}
-                      onClick={() => setTimelineDensity((d) => (d === 'card' ? 'compact' : 'card'))}
-                    >
-                      <Icon name={timelineDensity === 'compact' ? 'rows' : 'list'} size={13} />
+                    <button type="button" className="nl-quick-btn" onClick={openTemplatesMenu}>
+                      <Icon name="template" size={13} />
+                      <span className="truncate">{t('quickTemplates')}</span>
                     </button>
+                  </div>
+                )}
+
+                {/* Dual-View Switcher + Sort/Filter Button */}
+                {!query.trim() && (
+                  <div className="nl-mode-bar">
+                    <div className="nl-mode-seg" role="tablist" aria-label={t('navViewMode')}>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={navMode === 'tree'}
+                        className={`nl-mode-btn ${navMode === 'tree' ? 'active' : ''}`}
+                        onClick={() => setNavMode('tree')}
+                      >
+                        <Icon name="fileTree" size={12} />
+                        <span>{t('navTree')}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={navMode === 'timeline'}
+                        className={`nl-mode-btn ${navMode === 'timeline' ? 'active' : ''}`}
+                        onClick={() => setNavMode('timeline')}
+                      >
+                        <Icon name="clock" size={12} />
+                        <span>{t('navTimeline')}</span>
+                      </button>
+                    </div>
+                    {navMode === 'timeline' && (
+                      <button
+                        type="button"
+                        className={`icon-btn nl-density-btn ${timelineDensity === 'compact' ? 'active' : ''}`}
+                        title={timelineDensity === 'compact' ? t('densityCard') : t('densityCompact')}
+                        aria-label={timelineDensity === 'compact' ? t('densityCard') : t('densityCompact')}
+                        onClick={() => setTimelineDensity((d) => (d === 'card' ? 'compact' : 'card'))}
+                      >
+                        <Icon name={timelineDensity === 'compact' ? 'rows' : 'list'} size={13} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className={`icon-btn nl-filter-btn ${activeScopeChip ? 'active' : ''}`}
-                      title={t('more')}
+                      title={t('sortLabel')}
+                      aria-label={t('sortLabel')}
                       onClick={openFilterMenu}
                     >
                       <Icon name="more" size={13} />
@@ -2254,24 +2534,33 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                 {activeScopeChip && !query.trim() && (
                   <div className="nl-active-filter">
                     <span className="truncate">{activeScopeChip}</span>
-                    <button type="button" className="icon-btn" style={{ width: 18, height: 18 }} onClick={() => setScope({ kind: 'all' })} aria-label={t('close')}>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      style={{ width: 18, height: 18 }}
+                      onClick={() => setScope({ kind: 'all' })}
+                      aria-label={t('close')}
+                    >
                       <Icon name="x" size={11} />
                     </button>
                   </div>
                 )}
 
-                <div className="nl-scroll">
+                <div ref={nlScrollRef} className="nl-scroll">
                   {query.trim() ? (
-                    /* Search Results: always flat across folders so matches are never hidden */
-                    visibleNotes.length === 0 ? (
-                      <div className="nl-empty">
-                        <p>{t('emptyList')}</p>
+                    <>
+                      <div className="nl-search-summary">
+                        {t('searchHitCount', { count: searchHits?.length ?? 0 })}
                       </div>
-                    ) : (
-                      visibleNotes.map((n) => renderNoteCard(n, true))
-                    )
+                      {(searchHits?.length ?? 0) === 0 ? (
+                        <div className="nl-empty">
+                          <p>{t('emptyList')}</p>
+                        </div>
+                      ) : (
+                        (searchHits ?? []).map((h) => renderNoteCard(h.meta, true, h.snippet))
+                      )}
+                    </>
                   ) : scope.kind === 'trash' ? (
-                    /* Trash list */
                     visibleNotes.length === 0 ? (
                       <div className="nl-empty">
                         <p>{t('emptyList')}</p>
@@ -2280,7 +2569,6 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       visibleNotes.map((n) => renderNoteCard(n, true))
                     )
                   ) : navMode === 'tree' ? (
-                    /* Folder & Notes Tree View */
                     <div className="nl-tree-wrap">
                       {noteTree.pinned.length > 0 && (
                         <div className="nl-tree-sec">
@@ -2316,15 +2604,6 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                                 <Icon name={anyFolderExpanded ? 'fold-all' : 'unfold-all'} size={12} />
                               </button>
                             )}
-                            <button
-                              type="button"
-                              className="icon-btn nl-tree-sec-btn"
-                              title={t('newFolder')}
-                              aria-label={t('newFolder')}
-                              onClick={() => void handleCreateFolder('')}
-                            >
-                              <Icon name="new-folder" size={12} />
-                            </button>
                           </div>
                         </div>
 
@@ -2357,7 +2636,6 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       <p>{t('emptyVault')}</p>
                     </div>
                   ) : (
-                    /* Chronological Grouped Timeline View */
                     <div className="nl-time-groups">
                       {timeGroups.map((group) => {
                         const label = timeGroupLabel(group.key);
@@ -2379,7 +2657,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   )}
                 </div>
 
-                {/* Bottom-anchored collapsible #Tags dock (stays accessible even with 500+ notes, zero dead space below) */}
+                {/* Collapsible #Tags Dock */}
                 {(listData?.tags.length ?? 0) > 0 && !query.trim() && scope.kind !== 'trash' && (
                   <div className={`nl-tags-dock ${tagsOpen ? 'open' : ''}`}>
                     <button
@@ -2412,21 +2690,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   </div>
                 )}
 
-                {/* Clean Bottom Footer: Kanban · Trash · Note Count */}
+                {/* Clean Bottom Footer */}
                 <div className="nl-foot">
-                  <button
-                    type="button"
-                    className="nl-foot-btn"
-                    title={t('viewKanban')}
-                    aria-label={t('viewKanban')}
-                    onClick={() => {
-                      setDisplayMode('kanban');
-                      lsSet('notes-view-mode', 'kanban');
-                    }}
-                  >
-                    <Icon name="kanban" size={12} />
-                    <span>{t('viewKanban')}</span>
-                  </button>
                   <button
                     type="button"
                     className={`nl-foot-btn ${scope.kind === 'trash' ? 'active' : ''}`}
@@ -2435,9 +2700,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   >
                     <Icon name="trash" size={12} />
                     <span>{t('trash')}</span>
-                    {(listData?.counts.trash ?? 0) > 0 && (
-                      <span className="nl-foot-badge">{listData?.counts.trash}</span>
-                    )}
+                    {(listData?.counts.trash ?? 0) > 0 && <span className="nl-foot-badge">{listData?.counts.trash}</span>}
                   </button>
                   <span className="nl-foot-cnt">{t('noteCount', { count: visibleNotes.length })}</span>
                 </div>
@@ -2468,513 +2731,398 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
               />
             )}
 
-            {/* Centered Editor Column */}
+            {/* Center Multi-Tab + Optional Dual Split Workspace */}
             <div className="notes-editor-area">
-              {!detail ? (
-                <>
-                  {!narrow && !showListCol && (
-                    <div className="ne-toolbar">
-                      <button
-                        type="button"
-                        className="icon-btn ne-hist-btn ne-list-toggle"
-                        onClick={toggleListCol}
-                        title={t('showList', { mod: MOD })}
-                        aria-label={t('showList', { mod: MOD })}
-                        aria-pressed={false}
-                      >
-                        <Icon name="sidebar" size={14} />
-                      </button>
-                    </div>
-                  )}
-                  <div className="ne-empty">
-                    <Icon name="note" size={28} />
-                    <p>{t('selectNoteHint', { mod: MOD })}</p>
-                  </div>
-                </>
-              ) : (
-                <>
-                  {/* Minimalist Topbar */}
-                  <div className="ne-toolbar">
+              {/* Top Multi-Tab Bar + Direct Mode Switcher + Split Toggle + Right Dock Pills */}
+              {!narrow && (
+                <div className="ne-tabs-bar">
+                  <div className="ne-tabs-strip" role="tablist">
+                    {tabs.map((tab) => {
+                      const meta = noteByPath.get(tab.path);
+                      const title =
+                        meta?.title ??
+                        tab.path
+                          .split('/')
+                          .pop()
+                          ?.replace(/\.md$/i, '') ??
+                        tab.path;
+                      const isTabActive =
+                        (effectiveSplit && activePane === 'secondary' && secondaryPath === tab.path) ||
+                        ((!effectiveSplit || activePane === 'primary') && primaryPath === tab.path);
+                      return (
+                        <div
+                          key={tab.path}
+                          role="tab"
+                          aria-selected={isTabActive}
+                          className={`ne-tab${isTabActive ? ' active' : ''}${tab.pinned ? ' pinned' : ''}`}
+                          title={tab.path}
+                          onClick={() => openNote(tab.path, { pane: effectiveSplit ? activePane : 'primary' })}
+                          onAuxClick={(e) => {
+                            if (e.button === 1 && !tab.pinned) {
+                              e.preventDefault();
+                              handleCloseTab(tab.path);
+                            }
+                          }}
+                          onContextMenu={(e) => openTabContextMenu(e, tab)}
+                        >
+                          {tab.pinned && (
+                            <span className="ne-tab-pin">
+                              <Icon name="pin" size={10} />
+                            </span>
+                          )}
+                          <span className="ne-tab-title truncate">{title}</span>
+                          {!tab.pinned && (
+                            <button
+                              type="button"
+                              className="ne-tab-x"
+                              aria-label={t('tabClose')}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleCloseTab(tab.path);
+                              }}
+                            >
+                              <Icon name="x" size={10} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                     <button
                       type="button"
-                      className="icon-btn notes-mobile-back"
-                      onClick={() => setMobileDetailOpen(false)}
-                      title={t('back')}
-                      aria-label={t('back')}
+                      className="icon-btn ne-tab-add"
+                      title={t('newNote')}
+                      aria-label={t('newNote')}
+                      onClick={() => void handleInstantCreate(undefined, true)}
                     >
-                      <Icon name="back" size={15} />
+                      <Icon name="plus" size={13} />
+                    </button>
+                  </div>
+
+                  <div className="ne-tabs-right">
+                    {/* Direct Live / Source / Read Segmented Mode Switcher */}
+                    <div className="ne-mode-seg" role="group" aria-label={t('modeLive')}>
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${editorMode === 'live' ? 'active' : ''}`}
+                        onClick={() => setModePersisted('live')}
+                      >
+                        {t('modeLive')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${editorMode === 'source' ? 'active' : ''}`}
+                        onClick={() => setModePersisted('source')}
+                      >
+                        {t('modeSource')}
+                      </button>
+                      <button
+                        type="button"
+                        className={`ne-mode-btn ${editorMode === 'read' ? 'active' : ''}`}
+                        onClick={() => setModePersisted('read')}
+                      >
+                        {t('modeRead')}
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      className={`icon-btn ne-hist-btn${effectiveSplit ? ' active' : ''}`}
+                      title={effectiveSplit ? t('closeSplit') : t('splitView')}
+                      aria-label={effectiveSplit ? t('closeSplit') : t('splitView')}
+                      aria-pressed={effectiveSplit}
+                      onClick={toggleSplitView}
+                    >
+                      <Icon name="columns" size={14} />
                     </button>
 
-                    {!narrow && (
-                      <button
-                        type="button"
-                        className={`icon-btn ne-hist-btn ne-list-toggle${showListCol ? ' active' : ''}`}
-                        onClick={toggleListCol}
-                        title={showListCol ? t('hideList', { mod: MOD }) : t('showList', { mod: MOD })}
-                        aria-label={showListCol ? t('hideList', { mod: MOD }) : t('showList', { mod: MOD })}
-                        aria-pressed={showListCol}
-                      >
-                        <Icon name="sidebar" size={14} />
-                      </button>
-                    )}
-
-                    <div className="ne-crumb truncate">
-                      <span>{activeVault?.name}</span>
-                      {detail.meta.folder && (
-                        <>
-                          <span className="hide-mobile">{'/'}</span>
-                          <span className="hide-mobile">{detail.meta.folder}</span>
-                        </>
-                      )}
-                      <span className="hide-mobile">{'/'}</span>
-                      <strong className="hide-mobile">{detail.meta.title}</strong>
-                    </div>
-
-                    <span className={`ne-save-dot hide-mobile ${saveState}`}>
-                      {saveState === 'saving' ? t('saving') : saveState === 'saved' ? t('saved') : ''}
-                    </span>
-
-                    {/* Direct Undo / Redo edit history + In-note Find buttons */}
-                    <div className="ne-hist-group">
-                      {editorMode !== 'read' && (
-                        <>
-                          <button
-                            type="button"
-                            className="icon-btn ne-hist-btn"
-                            disabled={!historyState.canUndo}
-                            title={t('undoEdit', { mod: MOD })}
-                            aria-label={t('undoEdit', { mod: MOD })}
-                            onClick={() => editorRef.current?.undo()}
-                          >
-                            <Icon name="undo" size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            className="icon-btn ne-hist-btn"
-                            disabled={!historyState.canRedo}
-                            title={t('redoEdit', { mod: MOD })}
-                            aria-label={t('redoEdit', { mod: MOD })}
-                            onClick={() => editorRef.current?.redo()}
-                          >
-                            <Icon name="redo" size={14} />
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        className={`icon-btn ne-hist-btn ne-find-btn${findOpen ? ' active' : ''}`}
-                        title={t('findInNote', { mod: MOD })}
-                        aria-label={t('findInNote', { mod: MOD })}
-                        aria-pressed={findOpen}
-                        onClick={() => {
-                          if (findOpen) closeNoteFind();
-                          else openNoteFind(false);
-                        }}
-                      >
-                        <Icon name="search" size={14} />
-                      </button>
-                    </div>
-
-                    {/* Calm outline AI Side-Chat button (Ctrl+J) */}
                     <button
                       type="button"
-                      className={`ne-outline-btn ne-ai-btn ${aiSideOpen ? 'active' : ''}`}
+                      className={`ne-outline-btn ne-ai-btn ${dockOpen && dockTab === 'ai' ? 'active' : ''}`}
                       title={`${t('aiSideTitle')} (${MOD}+J)`}
-                      onClick={() => setAiSideOpen((v) => !v)}
+                      onClick={() => toggleRightDock('ai')}
                     >
                       <Icon name="spark" size={13} />
-                      <span className="hide-mobile">{t('aiSideTitle')}</span>
+                      <span>{t('dockAi')}</span>
                     </button>
 
-                    {/* Links / Inspector toggle (closed by default) */}
                     <button
                       type="button"
-                      className={`ne-icon-pill ${inspectorOpen ? 'active' : ''}`}
+                      className={`icon-btn ne-hist-btn${dockOpen && dockTab !== 'ai' ? ' active' : ''}`}
                       title={t('inspector')}
-                      onClick={() => setInspectorOpen((v) => !v)}
+                      aria-label={t('inspector')}
+                      onClick={() => toggleRightDock(dockTab === 'ai' ? 'links' : dockTab)}
                     >
-                      <Icon name="link" size={13} />
-                      {linkBadgeCount > 0 && <span>{linkBadgeCount}</span>}
+                      <Icon name="panelRight" size={14} />
                     </button>
+                  </div>
+                </div>
+              )}
 
-                    {/* Compact Overflow Menu: Mode switch (Ctrl+E), Dispatch to New Session, Rename, Pin, Trash */}
+              {/* Mobile Compact Top Actions Bar for Mode Switcher + Right Dock Tabs */}
+              {narrow && activeDetail && (
+                <div className="ne-mobile-dock-bar">
+                  <div className="ne-mode-seg">
                     <button
                       type="button"
-                      className="icon-btn"
-                      title={t('more')}
-                      aria-label={t('more')}
-                      onClick={(e) => {
-                        openMenu(e, [
-                          ...buildDispatchMenuItems(detail),
-                          '-',
-                          {
-                            label: t('insertWhiteboard'),
-                            icon: 'edit',
-                            run: () => setWhiteboardTrigger((n) => n + 1),
-                          },
-                          '-',
-                          {
-                            label: t('modeLive'),
-                            icon: 'note',
-                            hint: `${MOD}+E`,
-                            active: editorMode === 'live',
-                            run: () => {
-                              setEditorMode('live');
-                              lsSet('notes-ed-mode', 'live');
-                            },
-                          },
-                          {
-                            label: t('modeSource'),
-                            icon: 'code',
-                            hint: `${MOD}+E`,
-                            active: editorMode === 'source',
-                            run: () => {
-                              setEditorMode('source');
-                              lsSet('notes-ed-mode', 'source');
-                            },
-                          },
-                          {
-                            label: t('modeRead'),
-                            icon: 'book',
-                            active: editorMode === 'read',
-                            run: () => {
-                              setEditorMode('read');
-                              lsSet('notes-ed-mode', 'read');
-                            },
-                          },
-                          {
-                            label: t('wideCanvas'),
-                            icon: 'maximize',
-                            active: wideCanvas,
-                            run: () => setWideCanvas((v) => !v),
-                          },
-                          '-',
-                          { label: t('historyTitle'), icon: 'clock', run: () => void openHistoryModal() },
-                          { label: t('renameNote'), icon: 'edit', run: () => void handleRename() },
-                          {
-                            label: detail.meta.pinned ? t('unpinNote') : t('pinNote'),
-                            icon: 'pin',
-                            run: () => void handlePatchProperties({ pinned: detail.meta.pinned ? null : true }),
-                          },
-                          { label: t('settingsTitle'), icon: 'settings', run: () => setSettingsOpen(true) },
-                          '-',
-                          { label: t('deleteNote'), icon: 'trash', danger: true, run: () => void handleDelete(detail.meta, false) },
-                        ]);
-                      }}
+                      className={`ne-mode-btn ${editorMode === 'live' ? 'active' : ''}`}
+                      onClick={() => setModePersisted('live')}
                     >
-                      <Icon name="more" size={15} />
+                      {t('modeLive')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`ne-mode-btn ${editorMode === 'source' ? 'active' : ''}`}
+                      onClick={() => setModePersisted('source')}
+                    >
+                      {t('modeSource')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`ne-mode-btn ${editorMode === 'read' ? 'active' : ''}`}
+                      onClick={() => setModePersisted('read')}
+                    >
+                      {t('modeRead')}
                     </button>
                   </div>
-
-                  {/* External Disk Conflict Banner */}
-                  {saveState === 'conflict' && (
-                    <div className="ne-conflict-bar">
-                      <span>{t('conflictBanner')}</span>
-                      <div className="ne-conflict-acts">
-                        <button
-                          type="button"
-                          className="btn soft xs"
-                          onClick={() => {
-                            if (saveTimerRef.current) {
-                              window.clearTimeout(saveTimerRef.current);
-                              saveTimerRef.current = null;
-                            }
-                            draftRawRef.current = null;
-                            setSaveState('idle');
-                            void loadDetail(detail.meta.path, true);
-                          }}
-                        >
-                          {t('conflictReload')}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn primary xs"
-                          onClick={() => {
-                            if (draftRawRef.current) {
-                              const d = draftRawRef.current;
-                              void commitSave(d.path, d.raw, undefined, d.vaultId, d.src);
-                            }
-                          }}
-                        >
-                          {t('conflictKeepMine')}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Top AI Visual Whiteboard Review Card (Confirm mode for patch_board / create_board) */}
-                  {isBoardPending && activePending && activePending.proposedAssetBase64 ? (
-                    <div className="ne-board-diff-bar">
-                      <div className="ne-board-diff-head">
-                        <span className="ne-diff-bar-title">
-                          <Icon name="spark" size={13} />
-                          <span>{activePending.summary || t('aiBoardProposalTitle')}</span>
-                        </span>
-                        {activeDiffSummary && (
-                          <>
-                            <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>
-                            <span className="diff-del">{`-${activeDiffSummary.totalRemoved}`}</span>
-                          </>
-                        )}
-                        <div className="ne-diff-bar-acts">
-                          <button type="button" className="btn xs" onClick={() => void handleRejectAllPending()}>
-                            {t('aiDiffRejectAll')}
-                          </button>
-                          <button type="button" className="btn xs note-btn-accept" onClick={() => void handleAcceptAllPending()}>
-                            <Icon name="check" size={11} /> {t('aiDiffAcceptAll')}
-                          </button>
-                        </div>
-                      </div>
-                      <div className={`ne-board-diff-grid${activePending.op === 'create_board' ? ' is-single' : ''}`}>
-                        {activePending.op === 'patch_board' && (
-                          <div className="ne-board-diff-card">
-                            <div className="ne-board-diff-label">{t('aiBoardBefore')}</div>
-                            {pendingBeforeBoardUrl ? (
-                              <img
-                                className="ne-board-diff-img"
-                                src={pendingBeforeBoardUrl}
-                                alt={t('aiBoardBefore')}
-                                onClick={() => openImage(pendingBeforeBoardUrl)}
-                              />
-                            ) : (
-                              <div className="ne-board-diff-empty">…</div>
-                            )}
-                          </div>
-                        )}
-                        <div className="ne-board-diff-card is-after">
-                          <div className="ne-board-diff-label">
-                            {activePending.op === 'create_board' ? t('aiBoardNewPreview') : t('aiBoardAfter')}
-                          </div>
-                          <img
-                            className="ne-board-diff-img"
-                            src={`data:image/png;base64,${activePending.proposedAssetBase64}`}
-                            alt={activePending.op === 'create_board' ? t('aiBoardNewPreview') : t('aiBoardAfter')}
-                            onClick={() => openImage(`data:image/png;base64,${activePending.proposedAssetBase64}`)}
-                          />
-                        </div>
-                      </div>
-                    </div>
-                  ) : (
-                    activePending &&
-                    activeDiffSummary && (
-                      <div className="ne-diff-bar">
-                        <span className="ne-diff-bar-title">
-                          <Icon name="spark" size={13} />
-                          <span>{t('aiDiffProposalCount', { count: Math.max(1, activeDiffSummary.hunks.length) })}</span>
-                        </span>
-                        <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>
-                        <span className="diff-del">{`-${activeDiffSummary.totalRemoved}`}</span>
-                        <div className="ne-diff-bar-acts">
-                          <button type="button" className="btn xs" onClick={() => void handleRejectAllPending()}>
-                            {t('aiDiffRejectAll')}
-                          </button>
-                          <button type="button" className="btn xs note-btn-accept" onClick={() => void handleAcceptAllPending()}>
-                            <Icon name="check" size={11} /> {t('aiDiffAcceptAll')}
-                          </button>
-                        </div>
-                      </div>
-                    )
-                  )}
-
-                  {/* Unified Scrollable Document Canvas + Floating Top-Right Find & Replace Overlay */}
-                  <div className="ne-body-wrap">
-                    {findOpen && (
-                      <NoteFindBar
-                        ref={findBarRef}
-                        query={findQuery}
-                        state={findState}
-                        replaceOpen={findReplaceOpen}
-                        readOnly={editorMode === 'read'}
-                        onChangeQuery={setFindQuery}
-                        onToggleReplace={setFindReplaceOpen}
-                        onPrev={() => {
-                          const next = editorRef.current?.findStep(-1);
-                          if (next) setFindState(next);
-                        }}
-                        onNext={() => {
-                          const next = editorRef.current?.findStep(1);
-                          if (next) setFindState(next);
-                        }}
-                        onReplace={() => {
-                          const next = editorRef.current?.replaceCurrent(findQueryRef.current);
-                          if (next) setFindState(next);
-                        }}
-                        onReplaceAll={() => {
-                          const next = editorRef.current?.replaceAll(findQueryRef.current);
-                          if (next) setFindState(next);
-                        }}
-                        onClose={closeNoteFind}
-                      />
-                    )}
-                    {!narrow && editorMode !== 'source' && (
-                      <NoteFloatingToc
-                        body={detail.body}
-                        scrollRef={docScrollRef}
-                        belowFind={findOpen}
-                        onJumpHeading={(idx) => scrollToHeadingIndex(idx)}
-                      />
-                    )}
-                    <div
-                      ref={docScrollRef}
-                      className="ne-doc-scroll"
-                      onScroll={(e) => {
-                        scrollTopByNote.set(
-                          `${src}::${detail.meta.vaultId}::${detail.meta.path}`,
-                          e.currentTarget.scrollTop,
-                        );
-                      }}
+                  <div className="ne-mobile-dock-acts">
+                    <button
+                      type="button"
+                      className={`icon-btn ne-hist-btn ${dockOpen && dockTab === 'links' ? 'active' : ''}`}
+                      title={t('dockLinks')}
+                      aria-label={t('dockLinks')}
+                      onClick={() => toggleRightDock('links')}
                     >
-                    <div className={`ne-doc-canvas${wideCanvas ? ' is-wide' : ''}`}>
-                      <input
-                        ref={titleInputRef}
-                        type="text"
-                        className="ne-title ne-title-input"
-                        value={titleDraft}
-                        placeholder={t('titlePlaceholder')}
-                        aria-label={t('titlePlaceholder')}
-                        title={detail.meta.path}
-                        onChange={(e) => setTitleDraft(e.target.value)}
-                        onBlur={() => void commitInlineTitle()}
-                        onKeyDown={(e) => {
-                          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void commitInlineTitle().then(() => {
-                              window.requestAnimationFrame(() => editorRef.current?.focusStart());
-                            });
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault();
-                            setTitleDraft(detail.meta.title);
-                            e.currentTarget.blur();
-                          }
-                        }}
-                      />
-
-                      <PropertiesPanel
-                        meta={detail.meta}
-                        properties={detail.properties}
-                        onPatch={(p) => void handlePatchProperties(p)}
-                      />
-
-                      <NoteEditor
-                        ref={editorRef}
-                        src={src}
-                        detail={detail}
-                        mode={editorMode}
-                        allNotes={listData?.notes ?? []}
-                        allTags={allTagNames}
-                        jumpLine={jumpLine}
-                        pendingWrite={activePendingProposed ? activePending : null}
-                        pendingProposedRaw={activePendingProposed}
-                        onChangeRaw={handleChangeRaw}
-                        onOpenWikilink={(target) => void handleOpenWikilink(target)}
-                        onToggleReadCheck={(line, checked) => {
-                          void notesCall('notes.toggleCheck', { vaultId, path: detail.meta.path, line, checked }, src).catch(errorToast);
-                        }}
-                        onExtractSelection={(sel, rep) => void handleExtractSelection(sel, rep)}
-                        onAskAiSelection={(sel) => {
-                          setAiSelection(sel);
-                          setAiSideOpen(true);
-                        }}
-                        onAskAi={() => setAiSideOpen(true)}
-                        onAcceptHunk={(hid) => void handleAcceptHunk(hid)}
-                        onRejectHunk={(hid) => void handleRejectHunk(hid)}
-                        onHistoryChange={setHistoryState}
-                        onFindStateChange={setFindState}
-                        whiteboardTrigger={whiteboardTrigger}
-                      />
-
-                      {/* Obsidian-style Inline Bottom Backlinks Footer */}
-                      {detail.backlinks.length > 0 && (
-                        <section className="ne-backlinks-foot">
-                          <div className="ne-bl-hd">
-                            {`${t('backlinks')} · ${detail.backlinks.length}`}
-                          </div>
-                          <div className="ne-bl-list">
-                            {detail.backlinks.map((bl, idx) => (
-                              <button
-                                key={`${bl.sourcePath}:${bl.line}:${idx}`}
-                                type="button"
-                                className="ne-bl-row"
-                                onClick={() => selectNote(bl.sourcePath)}
-                              >
-                                <Icon name="note" size={13} />
-                                <span className="ne-bl-src">{bl.sourceTitle}</span>
-                                <span className="ne-bl-snip truncate">{bl.snippet}</span>
-                              </button>
-                            ))}
-                          </div>
-                        </section>
-                      )}
-                    </div>
+                      <Icon name="link" size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`icon-btn ne-hist-btn ${dockOpen && dockTab === 'outline' ? 'active' : ''}`}
+                      title={t('dockOutline')}
+                      aria-label={t('dockOutline')}
+                      onClick={() => toggleRightDock('outline')}
+                    >
+                      <Icon name="outline" size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`icon-btn ne-hist-btn ${dockOpen && dockTab === 'graph' ? 'active' : ''}`}
+                      title={t('dockGraph')}
+                      aria-label={t('dockGraph')}
+                      onClick={() => toggleRightDock('graph')}
+                    >
+                      <Icon name="graph" size={14} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`ne-outline-btn ne-ai-btn ${dockOpen && dockTab === 'ai' ? 'active' : ''}`}
+                      onClick={() => toggleRightDock('ai')}
+                    >
+                      <Icon name="spark" size={13} />
+                      <span>{t('dockAi')}</span>
+                    </button>
                   </div>
-                  </div>
-                </>
+                </div>
               )}
+
+              {/* Primary + Optional Secondary Split Document Panes */}
+              <div ref={panesRowRef} className={`ne-panes-row${effectiveSplit ? ' is-split' : ''}`}>
+                <div
+                  className="ne-pane-slot"
+                  style={effectiveSplit ? { flex: `0 0 ${splitRatio * 100}%` } : undefined}
+                >
+                  <NoteDocumentPane
+                    ref={primaryPaneRef}
+                    paneId="primary"
+                    isActivePane={!effectiveSplit || activePane === 'primary'}
+                    isSplit={effectiveSplit}
+                    src={src}
+                    vaultId={vaultId}
+                    vaultName={activeVault?.name ?? t('defaultVault')}
+                    notePath={primaryPath}
+                    version={ns.version}
+                    editorMode={editorMode}
+                    wideCanvas={wideCanvas}
+                    narrow={narrow}
+                    showListToggle
+                    listOpen={showListCol}
+                    onToggleList={() => setListCollapsed((v) => !v)}
+                    onMobileBack={narrow ? () => setMobileDetailOpen(false) : undefined}
+                    canBack={primaryHistory.back.length > 0}
+                    canForward={primaryHistory.forward.length > 0}
+                    onBack={() => handleStepBack('primary')}
+                    onForward={() => handleStepForward('primary')}
+                    hideFloatingToc={dockOpen && dockTab === 'outline'}
+                    allNotes={vaultAllNotes}
+                    allTags={listData?.tags ?? []}
+                    pendingWrite={primaryPending}
+                    pendingProposedRaw={primaryPendingProposed}
+                    focusTitleSignal={focusTitleSignal}
+                    onFocusPane={() => setActivePane('primary')}
+                    onDetailChange={setPrimaryDetail}
+                    onOpenNote={(p, opts) => openNote(p, { ...opts, pane: 'primary' })}
+                    onOpenWikilink={(target, opts) => void handleOpenWikilink(target, opts, 'primary')}
+                    onClickBreadcrumbVault={() => {
+                      setListCollapsed(false);
+                      setScope({ kind: 'all' });
+                      setNavMode('tree');
+                    }}
+                    onClickBreadcrumbFolder={(folder) => {
+                      setListCollapsed(false);
+                      expandFolderPath(folder);
+                      setScope({ kind: 'folder', folder });
+                    }}
+                    onRenamedNote={(oldPath, nextNote) => propagatePathRename(oldPath, nextNote.meta.path, false)}
+                    onExtractSelection={(sel, rep) => void handleExtractSelection(sel, rep, primaryDetail?.meta.folder)}
+                    onAskAiSelection={(sel) => {
+                      setActivePane('primary');
+                      setAiSelection(sel);
+                      setDockTab('ai');
+                      setDockOpen(true);
+                    }}
+                    onAskAi={() => {
+                      setActivePane('primary');
+                      setDockTab('ai');
+                      setDockOpen(true);
+                    }}
+                    onAcceptAllPending={() => void handleAcceptAllPendingFor(primaryDetail)}
+                    onRejectAllPending={() => void handleRejectAllPendingFor(primaryDetail)}
+                    onAcceptHunk={(hid) => void handleAcceptHunkFor(primaryDetail, hid)}
+                    onRejectHunk={(hid) => void handleRejectHunkFor(primaryDetail, hid)}
+                    onOpenOverflowMenu={(e, det) => openPaneOverflowMenu(e, det, 'primary')}
+                    onClickStatusBacklinks={() => {
+                      setActivePane('primary');
+                      setDockTab('links');
+                      setDockOpen(true);
+                    }}
+                    onClickStatusMode={() =>
+                      setModePersisted(editorMode === 'live' ? 'source' : editorMode === 'source' ? 'read' : 'live')
+                    }
+                  />
+                </div>
+
+                {effectiveSplit && (
+                  <>
+                    <div
+                      className={`note-col-resizer note-split-resizer${draggingPane === 'split' ? ' dragging' : ''}`}
+                      role="separator"
+                      aria-orientation="vertical"
+                      aria-label={t('resizePane')}
+                      title={t('resizePaneHint')}
+                      onMouseDown={startSplitRatioResize}
+                      onDoubleClick={() => setSplitRatio(0.5)}
+                    />
+                    <div className="ne-pane-slot grow">
+                      <NoteDocumentPane
+                        ref={secondaryPaneRef}
+                        paneId="secondary"
+                        isActivePane={activePane === 'secondary'}
+                        isSplit
+                        src={src}
+                        vaultId={vaultId}
+                        vaultName={activeVault?.name ?? t('defaultVault')}
+                        notePath={secondaryPath}
+                        version={ns.version}
+                        editorMode={editorMode}
+                        wideCanvas={false}
+                        narrow={false}
+                        canBack={secondaryHistory.back.length > 0}
+                        canForward={secondaryHistory.forward.length > 0}
+                        onBack={() => handleStepBack('secondary')}
+                        onForward={() => handleStepForward('secondary')}
+                        hideFloatingToc
+                        allNotes={vaultAllNotes}
+                        allTags={listData?.tags ?? []}
+                        pendingWrite={secondaryPending}
+                        pendingProposedRaw={secondaryPendingProposed}
+                        onFocusPane={() => setActivePane('secondary')}
+                        onDetailChange={setSecondaryDetail}
+                        onOpenNote={(p, opts) => openNote(p, { ...opts, pane: 'secondary' })}
+                        onOpenWikilink={(target, opts) => void handleOpenWikilink(target, opts, 'secondary')}
+                        onClickBreadcrumbVault={() => {
+                          setListCollapsed(false);
+                          setScope({ kind: 'all' });
+                          setNavMode('tree');
+                        }}
+                        onClickBreadcrumbFolder={(folder) => {
+                          setListCollapsed(false);
+                          expandFolderPath(folder);
+                          setScope({ kind: 'folder', folder });
+                        }}
+                        onRenamedNote={(oldPath, nextNote) => propagatePathRename(oldPath, nextNote.meta.path, false)}
+                        onExtractSelection={(sel, rep) =>
+                          void handleExtractSelection(sel, rep, secondaryDetail?.meta.folder)
+                        }
+                        onAskAiSelection={(sel) => {
+                          setActivePane('secondary');
+                          setAiSelection(sel);
+                          setDockTab('ai');
+                          setDockOpen(true);
+                        }}
+                        onAskAi={() => {
+                          setActivePane('secondary');
+                          setDockTab('ai');
+                          setDockOpen(true);
+                        }}
+                        onAcceptAllPending={() => void handleAcceptAllPendingFor(secondaryDetail)}
+                        onRejectAllPending={() => void handleRejectAllPendingFor(secondaryDetail)}
+                        onAcceptHunk={(hid) => void handleAcceptHunkFor(secondaryDetail, hid)}
+                        onRejectHunk={(hid) => void handleRejectHunkFor(secondaryDetail, hid)}
+                        onOpenOverflowMenu={(e, det) => openPaneOverflowMenu(e, det, 'secondary')}
+                        onCloseSplit={() => {
+                          setSplitOpen(false);
+                          setActivePane('primary');
+                        }}
+                        onSwapSplit={swapSplitPanes}
+                        onClickStatusBacklinks={() => {
+                          setActivePane('secondary');
+                          setDockTab('links');
+                          setDockOpen(true);
+                        }}
+                        onClickStatusMode={() =>
+                          setModePersisted(editorMode === 'live' ? 'source' : editorMode === 'source' ? 'read' : 'live')
+                        }
+                      />
+                    </div>
+                  </>
+                )}
+              </div>
             </div>
 
-            {/* Right AI Side-Chat Pane (Desktop resizable 300-680px) or Bottom Sheet (Mobile) */}
-            {aiSideOpen && detail && !narrow && (
+            {/* Unified Tabbed Right Dock (AI / Links / Outline / Local Graph) */}
+            {dockOpen && activeDetail && !narrow && (
               <div
-                className={`note-col-resizer${draggingPane === 'ai' ? ' dragging' : ''}`}
+                className={`note-col-resizer${draggingPane === 'dock' ? ' dragging' : ''}`}
                 role="separator"
                 aria-orientation="vertical"
                 aria-label={t('resizePane')}
                 title={t('resizePaneHint')}
                 onMouseDown={(e) =>
-                  startPaneResize(e, 'ai', aiSideWidth, AI_WIDTH_MIN, AI_WIDTH_MAX, -1, setAiSideWidth)
+                  startPaneResize(e, 'dock', dockWidth, DOCK_WIDTH_MIN, DOCK_WIDTH_MAX, -1, setDockWidth)
                 }
-                onDoubleClick={() => setAiSideWidth(AI_WIDTH_DEFAULT)}
+                onDoubleClick={() => setDockWidth(DOCK_WIDTH_DEFAULT)}
               />
             )}
-            {aiSideOpen && detail && (
-              <NoteAiSidePane
-                detail={detail}
+            {dockOpen && activeDetail && (
+              <NoteRightDock
+                detail={activeDetail}
                 src={src}
+                version={ns.version}
+                activeTab={dockTab}
+                width={narrow ? undefined : dockWidth}
                 mobile={narrow}
-                width={narrow ? undefined : aiSideWidth}
                 selection={aiSelection}
-                onClearSelection={() => setAiSelection(null)}
                 pendingWrite={activePending}
                 pendingProposedRaw={activePendingProposed}
-                onAcceptPending={() => void handleAcceptAllPending()}
-                onRejectPending={() => void handleRejectAllPending()}
+                onChangeTab={setDockTab}
+                onClose={() => setDockOpen(false)}
+                onClearSelection={() => setAiSelection(null)}
+                onAcceptPending={() => void handleAcceptAllPendingFor(activeDetail)}
+                onRejectPending={() => void handleRejectAllPendingFor(activeDetail)}
                 onUndoActivity={(uid, aid) => void handleUndoActivity(uid, aid)}
-                onClose={() => setAiSideOpen(false)}
-              />
-            )}
-
-            {/* Right Inspector Drawer (Default CLOSED; resizable 220-420px on desktop) */}
-            {inspectorOpen && detail && !narrow && (
-              <div
-                className={`note-col-resizer${draggingPane === 'inspector' ? ' dragging' : ''}`}
-                role="separator"
-                aria-orientation="vertical"
-                aria-label={t('resizePane')}
-                title={t('resizePaneHint')}
-                onMouseDown={(e) =>
-                  startPaneResize(
-                    e,
-                    'inspector',
-                    inspectorWidth,
-                    INSPECTOR_WIDTH_MIN,
-                    INSPECTOR_WIDTH_MAX,
-                    -1,
-                    setInspectorWidth,
-                  )
-                }
-                onDoubleClick={() => setInspectorWidth(INSPECTOR_WIDTH_DEFAULT)}
-              />
-            )}
-            {inspectorOpen && detail && (
-              <NoteInspector
-                detail={detail}
-                src={src}
-                width={narrow ? undefined : inspectorWidth}
-                onOpenNote={(p) => selectNote(p)}
-                onOpenWikilink={(target) => void handleOpenWikilink(target)}
-                onJumpLine={(line) => setJumpLine({ line, seq: Date.now() })}
-                onNewLinkedSession={() => dispatchNoteToNewSession(detail, false)}
+                onOpenNote={(p, opts) => openNote(p, opts)}
+                onOpenWikilink={(target, opts) => void handleOpenWikilink(target, opts)}
+                onJumpLine={(line) => activePaneRef().current?.jumpToLine(line)}
+                onNewLinkedSession={() => dispatchNoteToNewSession(activeDetail, false)}
                 onUnlinkSession={async (link) => {
                   try {
                     await notesCall(
@@ -2992,6 +3140,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     errorToast(e);
                   }
                 }}
+                onLinkMention={(hit) => void handleLinkUnlinkedMention(hit)}
               />
             )}
           </div>
@@ -2999,11 +3148,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       </div>
 
       {/* Persistent Note Version History Modal */}
-      {historyOpen && detail && (
+      {historyOpen && activeDetail && (
         <div className="modal-bg" onClick={() => setHistoryOpen(false)}>
           <div className="modal ui-modal notes-history-modal" onClick={(e) => e.stopPropagation()}>
             <div className="ui-modal-hd">
-              <h3>{`${t('historyTitle')} · ${detail.meta.title}`}</h3>
+              <h3>{`${t('historyTitle')} · ${activeDetail.meta.title}`}</h3>
               <button type="button" className="icon-btn" onClick={() => setHistoryOpen(false)} aria-label={t('close')}>
                 <Icon name="x" size={14} />
               </button>
@@ -3029,9 +3178,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                         <div className="nh-row-main">
                           <div className="nh-row-meta">
                             <span className={`nh-actor ${actorCls}`}>{actorLabel}</span>
-                            <span className="nh-time" title={dateStr}>
-                              {`${timeAgo(entry.createdAt)} · ${dateStr}`}
-                            </span>
+                            <span className="nh-time" title={dateStr}>{`${timeAgo(entry.createdAt)} · ${dateStr}`}</span>
                             <span className="nh-bytes">{`${entry.bytes} B`}</span>
                           </div>
                           <div className={`nh-preview ${entry.preview ? '' : 'empty'}`}>

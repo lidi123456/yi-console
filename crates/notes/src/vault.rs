@@ -5,12 +5,12 @@ use crate::markdown::{
     parse_inline_tags, parse_outline, parse_wikilinks, prop_bool, prop_string, prop_tags,
 };
 use crate::types::{
-    BacklinkHit, FolderNode, NoteDetail, NoteMeta, NoteSessionLink, OutlinkRef, OutlineHeading,
-    ProjectCount, SearchHit, TagCount, VaultConfig,
+    BacklinkHit, FolderNode, GraphEdge, GraphNode, NoteDetail, NoteMeta, NoteSessionLink,
+    OutlinkRef, OutlineHeading, ProjectCount, SearchHit, TagCount, VaultConfig, VaultGraph,
 };
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use yi_proto::{error_codes, AppError};
@@ -463,7 +463,7 @@ impl VaultIndex {
                 if let Some(links) = sessions_by_path.get(path) {
                     meta.sessions = links.clone();
                 }
-                let snippet = build_match_snippet(&note.body_lower, &note.meta.excerpt, &q_low);
+                let snippet = build_match_snippet(&note.body_lower, &note.meta.excerpt, &q_low, &tokens);
                 hits.push(SearchHit { meta, score, snippet });
             }
         }
@@ -521,6 +521,7 @@ impl VaultIndex {
             l.resolved_path = self.resolve_wikilink(&l.target);
         }
         let backlinks = self.backlinks.get(&clean).cloned().unwrap_or_default();
+        let unlinked_mentions = self.unlinked_mentions(&clean, &meta.title);
         let doc = parse_doc(&raw);
         Ok(NoteDetail {
             meta,
@@ -530,9 +531,226 @@ impl VaultIndex {
             outline: indexed.outline,
             outlinks,
             backlinks,
+            unlinked_mentions,
             frontmatter_lines: doc.frontmatter_lines,
         })
     }
+
+    /// Find notes mentioning `target_title` in plain prose (outside code fences and `[[...]]` links)
+    /// that do not already link to `target_path`.
+    pub fn unlinked_mentions(&self, target_path: &str, target_title: &str) -> Vec<BacklinkHit> {
+        let needle = target_title.trim().to_lowercase();
+        if needle.chars().count() < 2 {
+            return vec![];
+        }
+        let linked_sources: HashSet<&str> = self
+            .backlinks
+            .get(target_path)
+            .map(|list| list.iter().map(|b| b.source_path.as_str()).collect())
+            .unwrap_or_default();
+        let needle_is_ascii = needle.is_ascii();
+        let mut out = Vec::new();
+        for (src_path, note) in &self.notes {
+            if src_path == target_path || linked_sources.contains(src_path.as_str()) {
+                continue;
+            }
+            if !note.body_lower.contains(&needle) {
+                continue;
+            }
+            let mut in_fence = false;
+            for (idx, line) in note.body_lower.lines().enumerate() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    in_fence = !in_fence;
+                    continue;
+                }
+                if in_fence {
+                    continue;
+                }
+                if let Some(pos) = find_plain_mention(line, &needle, needle_is_ascii) {
+                    let chars: Vec<(usize, char)> = line.char_indices().collect();
+                    let ci = chars.iter().position(|(b, _)| *b >= pos).unwrap_or(0);
+                    let start = ci.saturating_sub(24);
+                    let end = (ci + needle.chars().count() + 56).min(chars.len());
+                    let slice: String = chars[start..end].iter().map(|(_, c)| *c).collect();
+                    let snippet = format!(
+                        "{}{}{}",
+                        if start > 0 { "..." } else { "" },
+                        slice.trim(),
+                        if end < chars.len() { "..." } else { "" }
+                    );
+                    out.push(BacklinkHit {
+                        source_path: src_path.clone(),
+                        source_title: note.meta.title.clone(),
+                        line: note.frontmatter_lines + idx + 1,
+                        snippet,
+                    });
+                    break;
+                }
+            }
+            if out.len() >= 30 {
+                break;
+            }
+        }
+        out.sort_by(|a, b| a.source_title.cmp(&b.source_title));
+        out
+    }
+
+    /// Build either a full-vault or local N-hop note relation graph (nodes + deduplicated edges).
+    pub fn graph(&self, focus_path: Option<&str>, depth: usize) -> VaultGraph {
+        let mut adj: HashMap<String, Vec<String>> = HashMap::new();
+        let mut all_edges: BTreeSet<(String, String)> = BTreeSet::new();
+        for (src, note) in &self.notes {
+            for link in &note.outlinks {
+                if let Some(dst) = link.resolved_path.as_ref().filter(|d| *d != src && self.notes.contains_key(*d)) {
+                    adj.entry(src.clone()).or_default().push(dst.clone());
+                    adj.entry(dst.clone()).or_default().push(src.clone());
+                    all_edges.insert((src.clone(), dst.clone()));
+                }
+            }
+        }
+
+        let included: HashSet<String> = if let Some(focus) = focus_path.filter(|p| self.notes.contains_key(*p)) {
+            let max_depth = depth.clamp(1, 3);
+            let mut visited: HashSet<String> = HashSet::new();
+            let mut q: VecDeque<(String, usize)> = VecDeque::new();
+            visited.insert(focus.to_string());
+            q.push_back((focus.to_string(), 0));
+            while let Some((cur, d)) = q.pop_front() {
+                if d >= max_depth {
+                    continue;
+                }
+                if let Some(neighbors) = adj.get(&cur) {
+                    for nb in neighbors {
+                        if visited.len() >= 80 {
+                            break;
+                        }
+                        if visited.insert(nb.clone()) {
+                            q.push_back((nb.clone(), d + 1));
+                        }
+                    }
+                }
+            }
+            visited
+        } else {
+            // Cap full vault graph to the 160 most connected / recent notes to keep rendering snappy
+            let mut ranked: Vec<(&String, usize, i64)> = self
+                .notes
+                .iter()
+                .map(|(p, n)| {
+                    let deg = adj.get(p).map_or(0, |v| v.len());
+                    (p, deg, n.meta.updated_at)
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+            ranked.into_iter().take(160).map(|(p, _, _)| p.clone()).collect()
+        };
+
+        let mut deg_in_view: HashMap<&str, usize> = HashMap::new();
+        let mut edges = Vec::new();
+        for (s, t) in &all_edges {
+            if included.contains(s) && included.contains(t) {
+                *deg_in_view.entry(s.as_str()).or_default() += 1;
+                *deg_in_view.entry(t.as_str()).or_default() += 1;
+                edges.push(GraphEdge {
+                    source: s.clone(),
+                    target: t.clone(),
+                });
+            }
+        }
+
+        let mut nodes: Vec<GraphNode> = included
+            .iter()
+            .filter_map(|p| {
+                let n = self.notes.get(p)?;
+                Some(GraphNode {
+                    path: p.clone(),
+                    title: n.meta.title.clone(),
+                    folder: n.meta.folder.clone(),
+                    tags: n.meta.tags.clone(),
+                    status: n.meta.status.clone(),
+                    link_count: deg_in_view.get(p.as_str()).copied().unwrap_or(0),
+                    is_focus: focus_path == Some(p.as_str()),
+                })
+            })
+            .collect();
+        nodes.sort_by(|a, b| {
+            b.is_focus
+                .cmp(&a.is_focus)
+                .then(b.link_count.cmp(&a.link_count))
+                .then(a.title.cmp(&b.title))
+        });
+
+        VaultGraph { nodes, edges }
+    }
+}
+
+/// Find `needle` in `line` outside `[[...]]` links and inline `` `...` `` spans.
+fn find_plain_mention(line: &str, needle: &str, ascii_word_boundary: bool) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut masked = vec![false; bytes.len()];
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'`' {
+                i += 1;
+            }
+            let end = (i + 1).min(bytes.len());
+            for m in &mut masked[start..end] {
+                *m = true;
+            }
+            i = end;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' {
+            if let Some(rel_close) = line[i + 2..].find("]]") {
+                let end = i + 2 + rel_close + 2;
+                for m in &mut masked[i..end] {
+                    *m = true;
+                }
+                i = end;
+                continue;
+            }
+        }
+        if bytes[i] == b'[' || (bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[') {
+            let open_br = if bytes[i] == b'!' { i + 1 } else { i };
+            if let Some(rel_cb) = line[open_br + 1..].find(']') {
+                let cb = open_br + 1 + rel_cb;
+                if cb + 1 < bytes.len() && bytes[cb + 1] == b'(' {
+                    if let Some(rel_cp) = line[cb + 2..].find(')') {
+                        let end = cb + 2 + rel_cp + 1;
+                        for m in &mut masked[i..end] {
+                            *m = true;
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let mut search_from = 0;
+    while let Some(rel) = line[search_from..].find(needle) {
+        let pos = search_from + rel;
+        let end = pos + needle.len();
+        let inside_masked = masked[pos..end].iter().any(|&b| b);
+        if !inside_masked {
+            if !ascii_word_boundary {
+                return Some(pos);
+            }
+            let left_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+            let right_ok = end >= bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return Some(pos);
+            }
+        }
+        search_from = pos + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    None
 }
 
 fn build_folder_children(parent: &str, counts: &BTreeMap<String, usize>) -> Vec<FolderNode> {
@@ -1040,20 +1258,29 @@ fn tokenize_query(q: &str) -> Vec<String> {
     tokens
 }
 
-fn build_match_snippet(body_lower: &str, fallback_excerpt: &str, q_low: &str) -> String {
-    if let Some(pos) = body_lower.find(q_low) {
+fn build_match_snippet(body_lower: &str, fallback_excerpt: &str, q_low: &str, tokens: &[String]) -> String {
+    let hit = body_lower
+        .find(q_low)
+        .map(|pos| (pos, q_low.chars().count()))
+        .or_else(|| {
+            tokens
+                .iter()
+                .filter_map(|tok| body_lower.find(tok.as_str()).map(|pos| (pos, tok.chars().count())))
+                .min_by_key(|(pos, _)| *pos)
+        });
+    if let Some((pos, match_chars)) = hit {
         let chars: Vec<(usize, char)> = body_lower.char_indices().collect();
         let char_idx = chars.iter().position(|(b, _)| *b >= pos).unwrap_or(0);
         let start = char_idx.saturating_sub(28);
-        let end = (char_idx + q_low.chars().count() + 64).min(chars.len());
+        let end = (char_idx + match_chars + 64).min(chars.len());
         let slice: String = chars[start..end].iter().map(|(_, c)| *c).collect();
         let clean = slice.replace('\n', " ").trim().to_string();
         if !clean.is_empty() {
             return format!(
                 "{}{}{}",
-                if start > 0 { "…" } else { "" },
+                if start > 0 { "..." } else { "" },
                 clean,
-                if end < chars.len() { "…" } else { "" }
+                if end < chars.len() { "..." } else { "" }
             );
         }
     }

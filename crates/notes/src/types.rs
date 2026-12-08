@@ -143,7 +143,38 @@ pub struct NoteDetail {
     pub outline: Vec<OutlineHeading>,
     pub outlinks: Vec<OutlinkRef>,
     pub backlinks: Vec<BacklinkHit>,
+    #[serde(default)]
+    pub unlinked_mentions: Vec<BacklinkHit>,
     pub frontmatter_lines: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphNode {
+    pub path: String,
+    pub title: String,
+    pub folder: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    pub link_count: usize,
+    #[serde(default)]
+    pub is_focus: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultGraph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

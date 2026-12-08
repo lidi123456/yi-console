@@ -70,6 +70,7 @@ export interface NoteAiSidePaneProps {
   detail: NoteDetail;
   src: string;
   mobile?: boolean;
+  embedded?: boolean;
   width?: number;
   selection: NoteSelectionContext | null;
   onClearSelection: () => void;
@@ -103,6 +104,7 @@ export function NoteAiSidePane({
   detail,
   src,
   mobile = false,
+  embedded = false,
   width,
   selection,
   onClearSelection,
@@ -580,40 +582,42 @@ export function NoteAiSidePane({
         </button>
       )}
 
-      <div className="nai-hd">
-        <span className="nai-hd-title">
-          <Icon name="spark" size={14} />
-          <span>{t('aiSideTitle')}</span>
-        </span>
-        <div className="nai-hd-acts">
-          {activeRef && (
+      {(!embedded || mobile) && (
+        <div className="nai-hd">
+          <span className="nai-hd-title">
+            <Icon name="spark" size={14} />
+            <span>{t('aiSideTitle')}</span>
+          </span>
+          <div className="nai-hd-acts">
+            {activeRef && (
+              <button
+                type="button"
+                className="icon-btn"
+                title={t('aiSideNewThread')}
+                onClick={startNewThread}
+              >
+                <Icon name="plus" size={14} />
+              </button>
+            )}
             <button
               type="button"
               className="icon-btn"
-              title={t('aiSideNewThread')}
-              onClick={startNewThread}
+              title={t('aiSidePromote')}
+              onClick={promoteToFullSession}
             >
-              <Icon name="plus" size={14} />
+              <Icon name="external" size={13} />
             </button>
-          )}
-          <button
-            type="button"
-            className="icon-btn"
-            title={t('aiSidePromote')}
-            onClick={promoteToFullSession}
-          >
-            <Icon name="external" size={13} />
-          </button>
-          <button
-            type="button"
-            className="icon-btn"
-            title={t('close')}
-            onClick={onClose}
-          >
-            <Icon name="x" size={14} />
-          </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title={t('close')}
+              onClick={onClose}
+            >
+              <Icon name="x" size={14} />
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Compact Tool / Account / Project Directory / Policy Chips */}
       <div className="nai-subbar">
@@ -754,6 +758,31 @@ export function NoteAiSidePane({
         >
           <span>{policy === 'confirm' ? t('aiSidePolicyConfirm') : t('aiSidePolicyDirect')}</span>
         </button>
+
+        {embedded && !mobile && (
+          <div className="nai-sub-acts">
+            {activeRef && (
+              <button
+                type="button"
+                className="icon-btn"
+                style={{ width: 22, height: 22 }}
+                title={t('aiSideNewThread')}
+                onClick={startNewThread}
+              >
+                <Icon name="plus" size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 22, height: 22 }}
+              title={t('aiSidePromote')}
+              onClick={promoteToFullSession}
+            >
+              <Icon name="external" size={12} />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Main Message Stream or Empty Onboarding */}
@@ -1071,6 +1100,10 @@ export function NoteAiSidePane({
         </section>
       </div>
     );
+  }
+
+  if (embedded) {
+    return <div className="nai-pane is-embedded">{innerContent}</div>;
   }
 
   return (
