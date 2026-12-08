@@ -1880,14 +1880,8 @@ async fn side_chat_digest_captures_live_deltas_and_budget_prioritizes_first_and_
         id: "last-a".into(),
         text: "LATEST_ASSISTANT_TOKEN: updated invoices.ts".into(),
     });
-    hub.emit("parent", 0, EventBody::AssistantDelta {
-        id: "stream-1".into(),
-        delta: "STREAMING_NOW: running billing ".into(),
-    });
-    hub.emit("parent", 0, EventBody::AssistantDelta {
-        id: "stream-1".into(),
-        delta: "test suite...".into(),
-    });
+    hub.emit("parent", 0, EventBody::assistant_delta("stream-1", "STREAMING_NOW: running billing "));
+    hub.emit("parent", 0, EventBody::assistant_delta("stream-1", "test suite..."));
 
     let digest = hub.side_context_digest("parent");
     assert!(digest.contains("do NOT continue, finish, or redo the main conversation's task"), "{digest}");
@@ -1981,10 +1975,7 @@ async fn side_chat_native_fork_eligibility_and_session_mcp_family_isolation() {
         id: "a1".into(),
         text: long_reply.clone(),
     });
-    hub.emit("parent", 0, EventBody::AssistantDelta {
-        id: "live-1".into(),
-        delta: "Checking refresh token...".into(),
-    });
+    hub.emit("parent", 0, EventBody::assistant_delta("live-1", "Checking refresh token..."));
     hub.emit("unrelated", 0, EventBody::UserMessage {
         text: "TOP_SECRET_OTHER_SESSION".into(),
         images: vec![],
@@ -4070,7 +4061,8 @@ fn process_and_turn_rt_reset_clears_all_transient_fields_on_clear_and_mode_switc
             options: vec![],
         });
         turn.last_text = "reply".into();
-        turn.live_text.push(("m1".into(), "delta".into()));
+        turn.live_text.push("m1", "delta", 1, 0, LIVE_STREAM_MAX_BYTES);
+        turn.live_thinking.push("t1", "thought", 1, 0, LIVE_STREAM_MAX_BYTES);
         turn.turn_files.insert("a.rs".into());
         turn.active_checkpoint = Some(ActiveCheckpoint {
             turn: 2,
@@ -4109,6 +4101,7 @@ fn process_and_turn_rt_reset_clears_all_transient_fields_on_clear_and_mode_switc
         assert!(turn.pending_briefs.is_empty());
         assert!(turn.last_text.is_empty());
         assert!(turn.live_text.is_empty());
+        assert!(turn.live_thinking.is_empty());
         assert!(turn.turn_files.is_empty());
         assert!(turn.active_checkpoint.is_none());
         assert!(!turn.interrupted);
@@ -4204,14 +4197,7 @@ fn concurrent_emit_and_side_context_digest_no_deadlock() {
         let h1 = &hub;
         scope.spawn(move || {
             for i in 0..40 {
-                h1.emit(
-                    "parent",
-                    0,
-                    EventBody::AssistantDelta {
-                        id: format!("m-{i}"),
-                        delta: format!("chunk-{i} "),
-                    },
-                );
+                h1.emit("parent", 0, EventBody::assistant_delta(format!("m-{i}"), format!("chunk-{i} ")));
                 h1.emit(
                     "parent",
                     0,
@@ -7105,4 +7091,161 @@ fn task_events_validation_missing_and_memory_lifecycle() {
         })
         .collect();
     assert_eq!(ids, vec![("early", 1), ("late", 2)]);
+}
+
+#[test]
+fn live_buffer_tracks_text_and_thinking_with_delta_seq_after_seq_and_claude_id_cleanup() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx = live(&hub, "s-live", SessionMode::Structured, SessionStatus::Running, 1);
+    let mut bus_rx = hub.bus.subscribe();
+
+    let user_seq = hub.emit_returning_seq(
+        "s-live",
+        0,
+        EventBody::UserMessage {
+            text: "Explain live streams".into(),
+            images: vec![],
+            origin: None,
+        },
+    );
+    assert_eq!(user_seq, 1);
+
+    hub.emit("s-live", 0, EventBody::thinking_delta("msg_1", "Step 1 "));
+    hub.emit("s-live", 0, EventBody::thinking_delta("msg_1", "Step 2"));
+    hub.emit("s-live", 0, EventBody::assistant_delta("msg_1", "Hello "));
+    hub.emit("s-live", 0, EventBody::assistant_delta("msg_1", "world"));
+
+    // Verify monotonically assigned per-segment deltaSeq and causal afterSeq on published ephemeral events
+    let mut think_seqs = Vec::new();
+    let mut text_seqs = Vec::new();
+    let mut think_after = Vec::new();
+    let mut text_after = Vec::new();
+    while let Ok(ob) = bus_rx.try_recv() {
+        if ob.method != methods::EV_SESSION_EVENT {
+            continue;
+        }
+        let ev = &ob.params["event"];
+        match ev["kind"].as_str() {
+            Some("thinking_delta") => {
+                think_seqs.push(ev["deltaSeq"].as_u64());
+                think_after.push(ev["afterSeq"].as_i64());
+            }
+            Some("assistant_delta") => {
+                text_seqs.push(ev["deltaSeq"].as_u64());
+                text_after.push(ev["afterSeq"].as_i64());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(think_seqs, vec![Some(1), Some(2)]);
+    assert_eq!(text_seqs, vec![Some(1), Some(2)]);
+    assert_eq!(think_after, vec![Some(1), Some(1)]);
+    assert_eq!(text_after, vec![Some(1), Some(1)]);
+
+    let snap = hub.live_snapshot("s-live").unwrap();
+    assert_eq!(snap.thinking.len(), 1);
+    assert_eq!(snap.thinking[0].id, "msg_1");
+    assert_eq!(snap.thinking[0].text, "Step 1 Step 2");
+    assert_eq!(snap.thinking[0].seq, 2);
+    assert_eq!(snap.thinking[0].after_seq, 1);
+    assert!(snap.thinking[0].started_at > 0);
+    assert!(!snap.thinking[0].truncated);
+
+    assert_eq!(snap.text.len(), 1);
+    assert_eq!(snap.text[0].id, "msg_1");
+    assert_eq!(snap.text[0].text, "Hello world");
+    assert_eq!(snap.text[0].seq, 2);
+    assert_eq!(snap.text[0].after_seq, 1);
+
+    // Claude finalized block uses "<msg_id>:<block_index>": must clear matching thinking without touching live_text
+    hub.emit(
+        "s-live",
+        0,
+        EventBody::Thinking {
+            id: "msg_1:1".into(),
+            text: "Step 1 Step 2".into(),
+        },
+    );
+    let snap = hub.live_snapshot("s-live").unwrap();
+    assert!(snap.thinking.is_empty());
+    assert_eq!(snap.text.len(), 1);
+
+    // ToolCall clears live_thinking (without clearing live_text)
+    hub.emit("s-live", 0, EventBody::thinking_delta("t2", "More thought"));
+    assert_eq!(hub.live_snapshot("s-live").unwrap().thinking.len(), 1);
+    hub.emit(
+        "s-live",
+        0,
+        EventBody::ToolCall {
+            id: "tc1".into(),
+            name: "read_file".into(),
+            title: "Read".into(),
+            input: json!({}),
+            diffs: vec![],
+        },
+    );
+    let snap = hub.live_snapshot("s-live").unwrap();
+    assert!(snap.thinking.is_empty());
+    assert_eq!(snap.text.len(), 1);
+
+    // Claude finalized AssistantText "<msg_id>:<block_index>" clears live_text and live_thinking
+    hub.emit("s-live", 0, EventBody::thinking_delta("t3", "Final thought"));
+    hub.emit(
+        "s-live",
+        0,
+        EventBody::AssistantText {
+            id: "msg_1:2".into(),
+            text: "Hello world".into(),
+        },
+    );
+    assert!(hub.live_snapshot("s-live").unwrap().is_empty());
+
+    // Interrupted and Status::Error clear both live buffers
+    hub.emit("s-live", 0, EventBody::thinking_delta("t4", "abc"));
+    hub.emit("s-live", 0, EventBody::assistant_delta("a4", "xyz"));
+    hub.emit("s-live", 0, EventBody::Interrupted { reason: "restart".into() });
+    assert!(hub.live_snapshot("s-live").unwrap().is_empty());
+
+    hub.emit("s-live", 0, EventBody::thinking_delta("t5", "abc"));
+    hub.emit("s-live", 0, EventBody::assistant_delta("a5", "xyz"));
+    hub.emit(
+        "s-live",
+        0,
+        EventBody::Status {
+            status: SessionStatus::Error,
+            message: Some("boom".into()),
+            detail: None,
+        },
+    );
+    assert!(hub.live_snapshot("s-live").unwrap().is_empty());
+}
+
+#[test]
+fn live_buffer_sliding_window_truncates_utf8_cleanly_at_cap() {
+    let mut buf = LiveBuffer::default();
+    // 12 bytes max: each Chinese char is 3 bytes
+    assert_eq!(buf.push("seg1", "你好世界", 100, 5, 12), (1, 5));
+    assert_eq!(buf.segments.len(), 1);
+    assert_eq!(buf.segments[0].text, "你好世界");
+    assert!(!buf.segments[0].truncated);
+
+    // Adding 6 more bytes ("测试") overflows 12 bytes -> drops oldest 6 bytes ("你好"), keeps "世界测试"
+    assert_eq!(buf.push("seg1", "测试", 101, 5, 12), (2, 5));
+    assert_eq!(buf.segments[0].text, "世界测试");
+    assert!(buf.segments[0].truncated);
+    assert_eq!(buf.segments[0].seq, 2);
+    assert_eq!(buf.segments[0].started_at, 100);
+
+    // Boundary splits inside a 3-byte UTF-8 char: adding "!" (1 byte) forces cutting past the first char (3 bytes)
+    assert_eq!(buf.push("seg1", "!", 102, 5, 12), (3, 5));
+    assert_eq!(buf.segments[0].text, "界测试!");
+    assert!(buf.segments[0].text.len() <= 12);
+    assert!(buf.segments[0].truncated);
+
+    // Multi-segment overflow drops oldest segment and marks the next segment truncated
+    assert_eq!(buf.push("seg2", "ABCDEFGHIJKL", 200, 5, 12), (1, 5));
+    assert_eq!(buf.segments.len(), 1);
+    assert_eq!(buf.segments[0].id, "seg2");
+    assert_eq!(buf.segments[0].text, "ABCDEFGHIJKL");
+    assert!(buf.segments[0].truncated);
 }

@@ -1633,6 +1633,7 @@ export default interface Resources {
     "waitingPhrase5": "Considering",
     "waitingPhrase6": "Connecting the dots",
     "waitingPhrase7": "Mulling it over",
+    "streamTruncatedNotice": "Earlier streaming output was truncated; full text will appear once this section finishes.",
     "working": "Working",
     "worktreeToolRename": "Rename worktree branch"
   },

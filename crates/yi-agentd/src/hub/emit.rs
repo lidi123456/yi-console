@@ -639,18 +639,22 @@ impl Hub {
             }
         }
         let ts = now_ms();
-        if let EventBody::AssistantDelta { id, delta } = &body {
-            if !delta.is_empty() {
-                let mut turn_rt = rt.turn.lock().unwrap();
-                let total_bytes: usize = turn_rt.live_text.iter().map(|(_, s)| s.len()).sum();
-                if total_bytes < 32 * 1024 {
-                    if let Some((_, buf)) = turn_rt.live_text.iter_mut().find(|(k, _)| k == id) {
-                        buf.push_str(delta);
-                    } else {
-                        turn_rt.live_text.push((id.clone(), delta.clone()));
-                    }
-                }
+        match &mut body {
+            EventBody::AssistantDelta { id, delta, delta_seq, after_seq } if !delta.is_empty() => {
+                let cur_seq = rt.last_seq.load(Ordering::Acquire);
+                let (seq, seg_after_seq) =
+                    rt.turn.lock().unwrap().live_text.push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
+                *delta_seq = Some(seq);
+                *after_seq = Some(seg_after_seq);
             }
+            EventBody::ThinkingDelta { id, delta, delta_seq, after_seq } if !delta.is_empty() => {
+                let cur_seq = rt.last_seq.load(Ordering::Acquire);
+                let (seq, seg_after_seq) =
+                    rt.turn.lock().unwrap().live_thinking.push(id, delta, ts, cur_seq, LIVE_STREAM_MAX_BYTES);
+                *delta_seq = Some(seq);
+                *after_seq = Some(seg_after_seq);
+            }
+            _ => {}
         }
         if body.is_ephemeral() {
             self.publish(
@@ -712,7 +716,6 @@ impl Hub {
                     }
                     // The process is gone: so is the turn it was running (the next message starts a new one)
                     if matches!(status, SessionStatus::Exited | SessionStatus::Error) {
-                        rt.turn.lock().unwrap().live_text.clear();
                         update_activity_time = false;
                         if *status == SessionStatus::Error {
                             info.last_process_error_at = Some(ts);
@@ -826,11 +829,9 @@ impl Hub {
                     t.activity = Some(TurnActivity { name: name.clone(), title: one_line(title, 160), at: ts });
                     activity = true;
                 }
-                EventBody::AssistantText { id, text } => {
-                    let mut turn_rt = rt.turn.lock().unwrap();
-                    turn_rt.live_text.retain(|(k, _)| k != id);
+                EventBody::AssistantText { text, .. } => {
                     if !text.trim().is_empty() {
-                        turn_rt.last_text = text.clone();
+                        rt.turn.lock().unwrap().last_text = text.clone();
                     }
                 }
                 // Doesn't block the turn, so no pending or status change; only tell the user someone is waiting
@@ -852,8 +853,7 @@ impl Hub {
                         return (0, None, false);
                     }
                     let (reply, is_limited, failover_pending, limit_probing) = {
-                        let mut turn_rt = rt.turn.lock().unwrap();
-                        turn_rt.live_text.clear();
+                        let turn_rt = rt.turn.lock().unwrap();
                         (
                             turn_rt.last_text.clone(),
                             turn_rt.limited,
@@ -964,13 +964,54 @@ impl Hub {
             }
             return (0, None, false);
         }
-        if prepared_ckpt.is_some() || kind_turn_end {
-            let mut turn_rt = rt.turn.lock().unwrap();
-            if let Some(ref ckpt) = prepared_ckpt {
-                turn_rt.next_checkpoint_turn = turn_rt.next_checkpoint_turn.max(ckpt.turn);
-            }
-            if kind_turn_end {
-                turn_rt.last_text.clear();
+        rt.last_seq.store(ev.seq, Ordering::Release);
+        {
+            let needs_turn_update = prepared_ckpt.is_some()
+                || matches!(
+                    &ev.body,
+                    EventBody::Thinking { .. }
+                        | EventBody::AssistantText { .. }
+                        | EventBody::ToolCall { .. }
+                        | EventBody::TurnEnd { .. }
+                        | EventBody::Cleared {}
+                        | EventBody::Interrupted { .. }
+                        | EventBody::Status {
+                            status: SessionStatus::Exited | SessionStatus::Error,
+                            ..
+                        }
+                );
+            if needs_turn_update {
+                let mut turn_rt = rt.turn.lock().unwrap();
+                if let Some(ref ckpt) = prepared_ckpt {
+                    turn_rt.next_checkpoint_turn = turn_rt.next_checkpoint_turn.max(ckpt.turn);
+                }
+                match &ev.body {
+                    EventBody::Thinking { id, .. } => {
+                        turn_rt.live_thinking.remove_matching(id);
+                    }
+                    EventBody::AssistantText { id, .. } => {
+                        turn_rt.live_text.remove_matching(id);
+                        turn_rt.live_thinking.clear();
+                    }
+                    EventBody::ToolCall { .. } => {
+                        turn_rt.live_thinking.clear();
+                    }
+                    EventBody::TurnEnd { .. } => {
+                        turn_rt.live_text.clear();
+                        turn_rt.live_thinking.clear();
+                        turn_rt.last_text.clear();
+                    }
+                    EventBody::Cleared {}
+                    | EventBody::Interrupted { .. }
+                    | EventBody::Status {
+                        status: SessionStatus::Exited | SessionStatus::Error,
+                        ..
+                    } => {
+                        turn_rt.live_text.clear();
+                        turn_rt.live_thinking.clear();
+                    }
+                    _ => {}
+                }
             }
         }
         if changed {

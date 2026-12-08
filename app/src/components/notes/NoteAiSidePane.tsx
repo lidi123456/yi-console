@@ -759,7 +759,9 @@ export function NoteAiSidePane({
           <ChatView
             events={data.events}
             live={data.live}
+            liveMeta={data.liveMeta}
             liveThinking={data.liveThinking}
+            liveThinkingMeta={data.liveThinkingMeta}
             info={activeInfo}
             hostId={activeRef.hostId}
             onAnswer={(requestId, optionId, answers) =>

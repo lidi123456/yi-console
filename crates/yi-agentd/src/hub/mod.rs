@@ -23,7 +23,7 @@ use models::{base_model, models_path, sanitize_effort, SessionModels};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use terminal::{norm_cwd, start_when_sized};
 use tokio::sync::{broadcast, mpsc, watch};
@@ -32,6 +32,87 @@ use yi_proto::*;
 
 /// Terminal replay buffer limit
 const TERM_BUF_MAX: usize = 2 * 1024 * 1024;
+
+/// Per-stream in-memory sliding-window cap for unfinalized assistant text / thinking (512 KiB each)
+pub(super) const LIVE_STREAM_MAX_BYTES: usize = 512 * 1024;
+
+/// Matches a finalized `AssistantText` / `Thinking` id against a live streaming segment id
+/// (handles exact matches and Claude's `<msg_id>:<block_index>` suffixed finalized ids).
+pub(super) fn live_id_matches(live_id: &str, final_id: &str) -> bool {
+    final_id == live_id
+        || (final_id.len() > live_id.len()
+            && final_id.starts_with(live_id)
+            && final_id.as_bytes()[live_id.len()] == b':')
+}
+
+/// Bounded in-memory tail sliding-window buffer for one live stream kind (assistant text or thinking).
+#[derive(Debug, Default)]
+pub(super) struct LiveBuffer {
+    pub(super) segments: Vec<LiveStreamSegment>,
+    total_bytes: usize,
+}
+
+impl LiveBuffer {
+    pub(super) fn push(&mut self, id: &str, delta: &str, ts: i64, after_seq: i64, max_bytes: usize) -> (u64, i64) {
+        let idx = if let Some(i) = self.segments.iter().position(|s| s.id == id) {
+            i
+        } else {
+            self.segments.push(LiveStreamSegment {
+                id: id.to_string(),
+                text: String::new(),
+                seq: 0,
+                after_seq,
+                started_at: ts,
+                truncated: false,
+            });
+            self.segments.len() - 1
+        };
+        let seg = &mut self.segments[idx];
+        seg.seq += 1;
+        let seq = seg.seq;
+        let seg_after_seq = seg.after_seq;
+        seg.text.push_str(delta);
+        self.total_bytes += delta.len();
+
+        while self.total_bytes > max_bytes && !self.segments.is_empty() {
+            let excess = self.total_bytes - max_bytes;
+            if self.segments.len() > 1 && self.segments[0].text.len() <= excess {
+                let dropped = self.segments.remove(0);
+                self.total_bytes -= dropped.text.len();
+                self.segments[0].truncated = true;
+            } else {
+                let first = &mut self.segments[0];
+                let mut cut = excess.min(first.text.len());
+                while cut < first.text.len() && !first.text.is_char_boundary(cut) {
+                    cut += 1;
+                }
+                first.text.drain(..cut);
+                first.truncated = true;
+                self.total_bytes -= cut;
+                break;
+            }
+        }
+        (seq, seg_after_seq)
+    }
+
+    pub(super) fn remove_matching(&mut self, final_id: &str) {
+        self.segments.retain(|s| !live_id_matches(&s.id, final_id));
+        self.total_bytes = self.segments.iter().map(|s| s.text.len()).sum();
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.segments.clear();
+        self.total_bytes = 0;
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<LiveStreamSegment> {
+        self.segments.clone()
+    }
+}
 
 /// Per-image size limit
 pub const IMAGE_MAX: usize = 5 * 1024 * 1024;
@@ -247,8 +328,10 @@ struct TurnRt {
     pending_briefs: Vec<PendingBrief>,
     /// Last reply segment of this turn; its beginning goes into the turn-finished notification
     last_text: String,
-    /// In-progress streaming assistant deltas `(message_id, accumulated_text)`, cleared once finalized or turn ends
-    live_text: Vec<(String, String)>,
+    /// In-progress streaming assistant deltas (sliding window up to 512 KiB), cleared once finalized or turn ends
+    live_text: LiveBuffer,
+    /// In-progress streaming thinking deltas (sliding window up to 512 KiB), cleared once finalized or superseded
+    live_thinking: LiveBuffer,
     /// Files edited in the current turn (`info.turn.files_changed` is its size)
     turn_files: HashSet<String>,
     /// Active turn's pre-turn hidden git checkpoint awaiting TurnEnd finalization
@@ -285,7 +368,8 @@ impl TurnRt {
             pending: HashSet::new(),
             pending_briefs: vec![],
             last_text: String::new(),
-            live_text: Vec::new(),
+            live_text: LiveBuffer::default(),
+            live_thinking: LiveBuffer::default(),
             turn_files: HashSet::new(),
             active_checkpoint: None,
             side_context_pending: false,
@@ -309,6 +393,7 @@ impl TurnRt {
             pending_briefs,
             last_text,
             live_text,
+            live_thinking,
             turn_files,
             active_checkpoint,
             side_context_pending,
@@ -332,6 +417,7 @@ impl TurnRt {
         turn_files.clear();
         last_text.clear();
         live_text.clear();
+        live_thinking.clear();
         *interrupted = false;
         *qoder_plan = None;
         *pending_failover = None;
@@ -423,6 +509,8 @@ struct SessionRt {
     clearing: AtomicBool,
     /// Guards in-flight mode transitions (`set_mode`) against concurrent operations
     transitioning: AtomicBool,
+    /// Latest committed persisted event seq (mirrors `info.last_seq` for lock-free causal tagging of live segments)
+    last_seq: AtomicI64,
     /// Set synchronously on session deletion so delayed broadcasts or DB writes cannot resurrect it
     deleted: AtomicBool,
 }
@@ -479,6 +567,7 @@ impl SessionRt {
             branch_naming_hint_sent,
             clearing: _,
             transitioning: _,
+            last_seq: _,
             deleted: _,
         } = self;
         queue.lock().unwrap().clear();
@@ -3746,6 +3835,16 @@ impl Hub {
         Ok([a, b].concat())
     }
 
+    /// Snapshot of currently in-progress (unfinalized) assistant text and thinking streams for `session.subscribe`.
+    pub fn live_snapshot(&self, id: &str) -> Result<LiveStreamSnapshot> {
+        let rt = self.get(id)?;
+        let turn_rt = rt.turn.lock().unwrap();
+        Ok(LiveStreamSnapshot {
+            text: turn_rt.live_text.snapshot(),
+            thinking: turn_rt.live_thinking.snapshot(),
+        })
+    }
+
     pub fn publish(&self, session_id: Option<String>, method: &'static str, params: Value) {
         let _ = self.bus.send(Arc::new(Outbound {
             session_id,
@@ -4500,6 +4599,7 @@ fn url_host_label(url: &str) -> Option<String> {
 fn new_rt(info: SessionInfo) -> SessionRt {
     let max_checkpoint_turn = info.checkpoints.iter().map(|c| c.turn).max().unwrap_or(0);
     let title_auto = info.title_auto || info.title.trim().is_empty();
+    let last_seq = info.last_seq;
     SessionRt {
         info: Mutex::new(info),
         proc: Mutex::new(ProcessRt::new()),
@@ -4518,6 +4618,7 @@ fn new_rt(info: SessionInfo) -> SessionRt {
         branch_naming_hint_sent: AtomicBool::new(false),
         clearing: AtomicBool::new(false),
         transitioning: AtomicBool::new(false),
+        last_seq: AtomicI64::new(last_seq),
         deleted: AtomicBool::new(false),
     }
 }

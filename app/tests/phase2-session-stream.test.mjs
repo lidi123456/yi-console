@@ -15,7 +15,9 @@ import {
   createSessionStream,
   createUnsubscribeQueue,
   drainTermBacklog,
+  earliestLiveStartLocal,
   hydrateStreamFromCache,
+  invalidateStaleLivePlaceholder,
   isStaleHistoryResponse,
   mergeCatchUpTimerSpec,
   nextStaleBackoff,
@@ -25,10 +27,13 @@ import {
   pushTermChunk,
   releaseInactiveStreamBuffers,
   resolveChatSyncState,
+  resolveWaitingSince,
+  serverTsToLocal,
   sessionCacheFingerprint,
   shouldApplySessionInfoSnapshot,
   shouldCancelCatchUpTimer,
   trimStreamToTail,
+  updateHostClockSample,
 } from '../src/sessionStream.ts';
 
 const userEv = (seq, text, ts = seq * 1000) => ({
@@ -918,5 +923,414 @@ describe('sessionStream', () => {
     const rel = releaseInactiveStreamBuffers(stream, 400);
     assert.equal(stream.syncError, null);
     assert.equal(rel.changed, true);
+  });
+
+  test('restores daemon live streaming snapshot on switch-back and deduplicates concurrent deltas by deltaSeq', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    d.subscribed = true;
+    applyEventsToStream(d, [userEv(234, 'render spec', 100_000)], {
+      authoritative: true,
+      sinceSeq: 0,
+      reset: true,
+    });
+
+    // User saw initial thinking, then switched away (>5s): same-step running session keeps placeholder
+    applyEventsToStream(d, [
+      { kind: 'thinking_delta', seq: 0, ts: 101_000, id: 's-28', delta: 'Part 1. ', deltaSeq: 1 },
+    ]);
+    const rel = releaseInactiveStreamBuffers(d, 400, { preserveLiveForRunning: true });
+    assert.equal(rel.wasSubscribed, true);
+    assert.equal(d.subscribed, false);
+    assert.equal(d.liveThinking.get('s-28'), 'Part 1. ');
+    assert.equal(d.livePlaceholderSeq, 234);
+
+    // User switches back; catchUp starts (syncing = true) and concurrent live deltas arrive before RPC resolves:
+    // deltaSeq=2 overlaps with the daemon snapshot, deltaSeq=3 is strictly newer than the snapshot.
+    d.syncing = true;
+    applyEventsToStream(d, [
+      { kind: 'thinking_delta', seq: 0, ts: 102_000, id: 's-28', delta: 'Part 2. ', deltaSeq: 2 },
+      { kind: 'thinking_delta', seq: 0, ts: 103_000, id: 's-28', delta: 'Part 3.', deltaSeq: 3 },
+    ]);
+
+    // Subscribe response returns snapshot up to deltaSeq=2 (with truncated=true) and empty new persisted events
+    const res = applySnapshotToStream(d, [], {
+      authoritative: true,
+      sinceSeq: 234,
+      reset: false,
+      live: {
+        thinking: [
+          {
+            id: 's-28',
+            text: 'Part 1. Part 2. ',
+            seq: 2,
+            afterSeq: 234,
+            startedAt: 101_000,
+            truncated: true,
+          },
+        ],
+      },
+      infoStatus: 'running',
+    });
+    d.syncing = false;
+    d.subscribed = true;
+
+    assert.equal(res.changed, true);
+    assert.equal(d.livePlaceholderSeq, null);
+    assert.equal(d.liveThinking.get('s-28'), 'Part 1. Part 2. Part 3.');
+    assert.equal(d.liveThinkingMeta.get('s-28')?.seq, 3);
+    assert.equal(d.liveThinkingMeta.get('s-28')?.startedAt, 101_000);
+    assert.equal(d.liveThinkingMeta.get('s-28')?.truncated, true);
+
+    // A duplicate re-delivery of deltaSeq=3 is ignored; deltaSeq=4 appends cleanly
+    const dup = applyEventsToStream(d, [
+      { kind: 'thinking_delta', seq: 0, ts: 103_000, id: 's-28', delta: 'Part 3.', deltaSeq: 3 },
+    ]);
+    assert.equal(dup.changed, false);
+    applyEventsToStream(d, [
+      { kind: 'thinking_delta', seq: 0, ts: 104_000, id: 's-28', delta: ' Part 4.', deltaSeq: 4 },
+    ]);
+    assert.equal(d.liveThinking.get('s-28'), 'Part 1. Part 2. Part 3. Part 4.');
+  });
+
+  test('causally supersedes live snapshot segments using afterSeq and trailing persisted events', () => {
+    const d = createSessionStream();
+    d.loading = true;
+
+    // While cold loadSession is in flight, seq=11 (tool_call) and a newer thinking segment s-29 arrive live
+    applyEventsToStream(d, [
+      { kind: 'thinking_delta', seq: 0, ts: 2000, id: 's-28', delta: 'stale', deltaSeq: 5 },
+      { kind: 'tool_call', seq: 11, ts: 2100, id: 'tc1', name: 'read_file', title: 'Read' },
+      { kind: 'thinking_delta', seq: 0, ts: 2200, id: 's-29', delta: 'fresh ', deltaSeq: 1 },
+    ]);
+
+    // Subscribe response returns persisted events 1..10 and live snapshot containing stale s-28 (afterSeq=10)
+    // plus newer s-29 (afterSeq=11)
+    applySnapshotToStream(d, [userEv(10, 'go', 1000)], {
+      authoritative: true,
+      sinceSeq: 0,
+      reset: true,
+      clearHistoryBeforeApply: true,
+      live: {
+        thinking: [
+          { id: 's-28', text: 'stale', seq: 5, afterSeq: 10, startedAt: 1500 },
+          { id: 's-29', text: 'fresh ', seq: 1, afterSeq: 11, startedAt: 2200 },
+        ],
+      },
+      infoStatus: 'running',
+    });
+
+    // seq=11 tool_call supersedes s-28 (11 > 10) but preserves s-29 (11 <= 11) without duplication
+    assert.equal(d.liveThinking.has('s-28'), false);
+    assert.equal(d.liveThinking.get('s-29'), 'fresh ');
+
+    // A trailing turn_end supersedes everything
+    const d2 = createSessionStream();
+    d2.loading = true;
+    applyEventsToStream(d2, [
+      { kind: 'assistant_delta', seq: 0, ts: 3000, id: 'a1', delta: 'half', deltaSeq: 1 },
+      { kind: 'turn_end', seq: 12, ts: 3100, stopReason: 'end_turn' },
+    ]);
+    applySnapshotToStream(d2, [userEv(10, 'hi', 1000)], {
+      authoritative: true,
+      sinceSeq: 0,
+      reset: true,
+      clearHistoryBeforeApply: true,
+      live: {
+        text: [{ id: 'a1', text: 'half', seq: 1, afterSeq: 10, startedAt: 3000 }],
+      },
+      infoStatus: 'running',
+    });
+    assert.equal(d2.live.size, 0);
+  });
+
+  test('invalidates stale inactive live placeholder and degrades cleanly on legacy daemons', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    d.subscribed = true;
+    applyEventsToStream(d, [userEv(5, 'run', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(d, [{ kind: 'thinking_delta', seq: 0, ts: 1100, id: 't1', delta: 'thinking...' }]);
+
+    releaseInactiveStreamBuffers(d, 400, { preserveLiveForRunning: true });
+    assert.equal(d.livePlaceholderSeq, 5);
+    assert.equal(d.liveThinking.get('t1'), 'thinking...');
+
+    // Same running step keeps placeholder
+    assert.equal(invalidateStaleLivePlaceholder(d, { status: 'running', lastSeq: 5 }), false);
+    assert.equal(d.liveThinking.get('t1'), 'thinking...');
+
+    // Advancing lastSeq immediately clears placeholder
+    assert.equal(invalidateStaleLivePlaceholder(d, { status: 'running', lastSeq: 6 }), true);
+    assert.equal(d.liveThinking.size, 0);
+    assert.equal(d.livePlaceholderSeq, null);
+
+    // Legacy daemon (live === undefined) keeps running placeholder on catchUp and clears when no longer running
+    d.subscribed = true;
+    applyEventsToStream(d, [{ kind: 'thinking_delta', seq: 0, ts: 1200, id: 't2', delta: 'legacy thought' }]);
+    releaseInactiveStreamBuffers(d, 400, { preserveLiveForRunning: true });
+    applySnapshotToStream(d, [], {
+      authoritative: true,
+      sinceSeq: 5,
+      reset: false,
+      infoStatus: 'running',
+    });
+    assert.equal(d.liveThinking.get('t2'), 'legacy thought');
+
+    releaseInactiveStreamBuffers(d, 400, { preserveLiveForRunning: true });
+    applySnapshotToStream(d, [], {
+      authoritative: true,
+      sinceSeq: 5,
+      reset: false,
+      infoStatus: 'idle',
+    });
+    assert.equal(d.liveThinking.size, 0);
+
+    // New daemon returning empty live `{}` authoritatively clears stale placeholder even while running
+    d.subscribed = true;
+    applyEventsToStream(d, [{ kind: 'thinking_delta', seq: 0, ts: 1300, id: 't3', delta: 'ghost' }]);
+    releaseInactiveStreamBuffers(d, 400, { preserveLiveForRunning: true });
+    applySnapshotToStream(d, [], {
+      authoritative: true,
+      sinceSeq: 5,
+      reset: false,
+      live: {},
+      infoStatus: 'running',
+    });
+    assert.equal(d.liveThinking.size, 0);
+  });
+
+  test('calibrates waiting and live-thinking timestamps against remote host clock offset', () => {
+    // Remote clock is 30s ahead of local clock (`serverNow - localNow = +30_000`)
+    const localNow = 1_000_000;
+    const offset = 30_000;
+    // Event happened 87s ago on the remote daemon -> serverTs = (localNow + 30_000) - 87_000
+    const serverEventTs = localNow + offset - 87_000;
+    assert.equal(serverTsToLocal(serverEventTs, offset, localNow), localNow - 87_000);
+
+    const waitingSince = resolveWaitingSince({
+      events: [userEv(234, 'hi', serverEventTs)],
+      turnStartedAt: serverEventTs,
+      turnEndedAt: null,
+      clockOffsetMs: offset,
+      localNow,
+    });
+    assert.equal(localNow - waitingSince, 87_000);
+
+    // After a newer persisted event arrives at 5s ago, waiting anchor advances to 5s ago
+    const newerTs = localNow + offset - 5_000;
+    const afterToolSince = resolveWaitingSince({
+      events: [
+        userEv(234, 'hi', serverEventTs),
+        { kind: 'tool_result', seq: 235, ts: newerTs, id: 'tc1', output: 'ok', isError: false },
+      ],
+      turnStartedAt: serverEventTs,
+      turnEndedAt: null,
+      clockOffsetMs: offset,
+      localNow,
+    });
+    assert.equal(localNow - afterToolSince, 5_000);
+
+    // Uncalibrated future server clock clamps to localNow rather than going negative
+    assert.equal(serverTsToLocal(localNow + 60_000, undefined, localNow), localNow);
+
+    // earliestLiveStartLocal converts server startedAt via clockOffsetMs
+    const meta = new Map([
+      [
+        's-28',
+        {
+          seq: 2,
+          afterSeq: 234,
+          startedAt: localNow + offset - 42_000,
+          startedAtServer: true,
+          truncated: false,
+          contiguous: true,
+        },
+      ],
+    ]);
+    assert.equal(earliestLiveStartLocal(meta, offset, localNow), localNow - 42_000);
+  });
+
+  test('ri-0: pendingLiveDeltas never resurrect finished or superseded streams when RPC beats broadcast', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    d.subscribed = false;
+    d.syncing = true;
+    applyEventsToStream(d, [userEv(10, 'run', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+
+    // While catchUp is in flight, client receives live thinking/text deltas at afterSeq=10
+    applyEventsToStream(d, [
+      { kind: 'thinking_delta', seq: 0, ts: 1100, id: 't1', delta: 'draft thought', deltaSeq: 1, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1150, id: 'a1', delta: 'draft reply', deltaSeq: 1, afterSeq: 10 },
+    ]);
+
+    // Subscribe RPC returns turn_end (seq=11) + empty live `{}` BEFORE the live broadcast of seq=11 arrives
+    applySnapshotToStream(d, [{ kind: 'turn_end', seq: 11, ts: 1200, stopReason: 'end_turn' }], {
+      authoritative: true,
+      sinceSeq: 10,
+      reset: false,
+      live: {},
+      infoStatus: 'idle',
+      infoLastSeq: 11,
+    });
+    assert.equal(d.live.size, 0, 'turn_end in snapshot must drop pending assistant deltas');
+    assert.equal(d.liveThinking.size, 0, 'turn_end in snapshot must drop pending thinking deltas');
+
+    // Same for tool_call (still running): must drop pending thinking_delta from before the tool_call
+    const d2 = createSessionStream();
+    d2.loaded = true;
+    d2.subscribed = false;
+    d2.syncing = true;
+    applyEventsToStream(d2, [userEv(20, 'run', 2000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(d2, [
+      { kind: 'thinking_delta', seq: 0, ts: 2100, id: 't2', delta: 'pre-tool thought', deltaSeq: 1, afterSeq: 20 },
+    ]);
+    applySnapshotToStream(
+      d2,
+      [{ kind: 'tool_call', seq: 21, ts: 2200, id: 'tc1', name: 'read_file', title: 'Read' }],
+      {
+        authoritative: true,
+        sinceSeq: 20,
+        reset: false,
+        live: {},
+        infoStatus: 'running',
+        infoLastSeq: 21,
+      },
+    );
+    assert.equal(d2.liveThinking.size, 0, 'tool_call in snapshot must drop pending thinking deltas');
+
+    // Even if snapshotEvents is empty, an idle infoStatus at seq 21 drops stale pending deltas from <= 21,
+    // while preserving a brand-new turn's pending delta starting at afterSeq=22 (> 21)
+    const d3 = createSessionStream();
+    d3.loaded = true;
+    d3.subscribed = false;
+    d3.syncing = true;
+    applyEventsToStream(d3, [userEv(21, 'old', 2000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(d3, [
+      { kind: 'assistant_delta', seq: 0, ts: 2100, id: 'stale', delta: 'ghost', deltaSeq: 1, afterSeq: 21 },
+      { kind: 'assistant_delta', seq: 0, ts: 2300, id: 'fresh', delta: 'new turn', deltaSeq: 1, afterSeq: 22 },
+    ]);
+    applySnapshotToStream(d3, [], {
+      authoritative: true,
+      sinceSeq: 21,
+      reset: false,
+      live: {},
+      infoStatus: 'idle',
+      infoLastSeq: 21,
+    });
+    assert.equal(d3.live.has('stale'), false);
+    assert.equal(d3.live.get('fresh'), 'new turn');
+  });
+
+  test('ri-1: subscribed session.backlog preserves contiguous fresher local deltas while healing lag gaps', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    d.subscribed = true;
+    applyEventsToStream(d, [userEv(10, 'stream', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+
+    // Continuously subscribed client receives contiguous deltas 1..3 + a brand-new segment a2
+    applyEventsToStream(d, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'a1', delta: 'Part1 ', deltaSeq: 1, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1110, id: 'a1', delta: 'Part2 ', deltaSeq: 2, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1120, id: 'a1', delta: 'Part3', deltaSeq: 3, afterSeq: 10 },
+      { kind: 'thinking_delta', seq: 0, ts: 1130, id: 't2', delta: 'New thought', deltaSeq: 1, afterSeq: 10 },
+    ]);
+
+    // Late session.backlog arrives with an older snapshot (a1 at seq=1, no t2 yet)
+    applySnapshotToStream(d, [], {
+      authoritative: true,
+      sinceSeq: 10,
+      reset: false,
+      live: {
+        text: [{ id: 'a1', text: 'Part1 ', seq: 1, afterSeq: 10, startedAt: 1100 }],
+      },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    assert.equal(d.live.get('a1'), 'Part1 Part2 Part3', 'must not regress fresher contiguous local text');
+    assert.equal(d.liveMeta.get('a1')?.seq, 3);
+    assert.equal(d.liveThinking.get('t2'), 'New thought', 'must retain contiguous local segment started after snapshot');
+
+    // Conversely, if broadcast lag dropped deltaSeq=2 (client saw 1 then 3 -> contiguous=false),
+    // resync session.backlog MUST heal with the authoritative daemon snapshot
+    const lagged = createSessionStream();
+    lagged.loaded = true;
+    lagged.subscribed = true;
+    applyEventsToStream(lagged, [userEv(10, 'stream', 1000)], { authoritative: true, sinceSeq: 0, reset: true });
+    applyEventsToStream(lagged, [
+      { kind: 'assistant_delta', seq: 0, ts: 1100, id: 'a1', delta: 'Part1 ', deltaSeq: 1, afterSeq: 10 },
+      { kind: 'assistant_delta', seq: 0, ts: 1120, id: 'a1', delta: 'Part3', deltaSeq: 3, afterSeq: 10 },
+    ]);
+    assert.equal(lagged.liveMeta.get('a1')?.contiguous, false);
+    applySnapshotToStream(lagged, [], {
+      authoritative: true,
+      sinceSeq: 10,
+      reset: false,
+      live: {
+        text: [{ id: 'a1', text: 'Part1 Part2 ', seq: 2, afterSeq: 10, startedAt: 1100 }],
+      },
+      infoStatus: 'running',
+      infoLastSeq: 10,
+    });
+    assert.equal(lagged.live.get('a1'), 'Part1 Part2 ', 'lagged gapped local state must be healed by snapshot');
+    assert.equal(lagged.liveMeta.get('a1')?.contiguous, true);
+    assert.equal(lagged.liveMeta.get('a1')?.seq, 2);
+  });
+
+  test('ri-2: historical finalized block sharing Claude msg_id prefix does not supersede newer block', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    d.subscribed = false;
+    // Block 1 finalized at seq=10 with id "msg_1:1" and empty-prefix ":1" at seq=5
+    applySnapshotToStream(
+      d,
+      [
+        textEv(5, ':1', 'old empty-prefix block', 500),
+        textEv(10, 'msg_1:1', 'first text block', 1000),
+      ],
+      {
+        authoritative: true,
+        sinceSeq: 0,
+        reset: true,
+        clearHistoryBeforeApply: true,
+        live: {
+          text: [
+            { id: 'msg_1', text: 'second streaming block', seq: 2, afterSeq: 10, startedAt: 1100 },
+            { id: '', text: 'empty-id streaming block', seq: 1, afterSeq: 10, startedAt: 1150 },
+          ],
+        },
+        infoStatus: 'running',
+        infoLastSeq: 10,
+      },
+    );
+    assert.equal(d.live.get('msg_1'), 'second streaming block');
+    assert.equal(d.live.get(''), 'empty-id streaming block');
+  });
+
+  test('ri-4: updateHostClockSample uses RTT midpoint and prevents slow bulk fetches from poisoning calibration', () => {
+    // Fast incremental catch-up: t0=1000, t1=1040 (RTT=40ms), midpoint=1020, serverNow=6020 -> offset=+5000
+    const fast = updateHostClockSample(undefined, { serverNow: 6020, t0: 1000, t1: 1040, isBulk: false });
+    assert.equal(fast?.offsetMs, 5000);
+    assert.equal(fast?.rttMs, 40);
+
+    // Slow bulk history load (4s transfer): must NOT overwrite the recent low-RTT sample
+    const afterBulk = updateHostClockSample(fast, { serverNow: 10_050, t0: 5000, t1: 9000, isBulk: true });
+    assert.deepEqual(afterBulk, fast);
+
+    // Unmeasured push notification (session.backlog) must NOT overwrite a recent low-RTT sample
+    const afterPush = updateHostClockSample(fast, { serverNow: 12_000, t1: 8000 });
+    assert.deepEqual(afterPush, fast);
+
+    // First-ever calibration from a slow bulk load anchors near t0 (not t1) to avoid multi-second bulk bias
+    const firstBulk = updateHostClockSample(undefined, { serverNow: 10_100, t0: 5000, t1: 9000, isBulk: true });
+    assert.ok(firstBulk && Math.abs(firstBulk.offsetMs - 5000) <= 300, `got offset=${firstBulk?.offsetMs}`);
+
+    // Once sample is older than 5 minutes, a fresh sample refreshes it
+    const aged = updateHostClockSample(fast, {
+      serverNow: 406_050,
+      t0: 400_000,
+      t1: 400_100,
+      isBulk: false,
+    });
+    assert.equal(aged?.offsetMs, 6000);
   });
 });

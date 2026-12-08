@@ -822,18 +822,12 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                 }
                 "content_block_delta" if e["delta"]["type"] == "text_delta" => {
                     if let Some(t) = e["delta"]["text"].as_str() {
-                        em.event(EventBody::AssistantDelta {
-                            id: st.msg_id.clone(),
-                            delta: t.to_string(),
-                        });
+                        em.event(EventBody::assistant_delta(st.msg_id.clone(), t));
                     }
                 }
                 "content_block_delta" if e["delta"]["type"] == "thinking_delta" => {
                     if let Some(t) = e["delta"]["thinking"].as_str() {
-                        em.event(EventBody::ThinkingDelta {
-                            id: st.msg_id.clone(),
-                            delta: t.to_string(),
-                        });
+                        em.event(EventBody::thinking_delta(st.msg_id.clone(), t));
                     }
                 }
                 _ => {}

@@ -642,9 +642,9 @@ export type EventBody =
   | { kind: 'assistant_text'; id: string; text: string }
   /** Questions on the reply `id` that don't block the turn (Codex request_user_input_async); answered with an ordinary message */
   | { kind: 'async_question'; id: string; questions: Question[] }
-  | { kind: 'assistant_delta'; id: string; delta: string }
+  | { kind: 'assistant_delta'; id: string; delta: string; deltaSeq?: number; afterSeq?: number }
   | { kind: 'thinking'; id: string; text: string }
-  | { kind: 'thinking_delta'; id: string; delta: string }
+  | { kind: 'thinking_delta'; id: string; delta: string; deltaSeq?: number; afterSeq?: number }
   | { kind: 'tool_call'; id: string; name: string; title: string; input?: unknown; diffs?: FileDiff[] }
   | { kind: 'tool_result'; id: string; output: string; isError: boolean }
   | {
@@ -699,6 +699,22 @@ export type EventBody =
     };
 
 export type HubEvent = EventBody & { seq: number; ts: number };
+
+/** One in-progress (unfinalized) streaming segment returned by `session.subscribe` / `session.backlog`. */
+export interface LiveStreamSegment {
+  id: string;
+  text: string;
+  seq: number;
+  afterSeq?: number;
+  startedAt: number;
+  truncated?: boolean;
+}
+
+/** In-progress streaming text/thinking snapshot attached to structured `session.subscribe` / `session.backlog` responses. */
+export interface LiveStreamSnapshot {
+  text?: LiveStreamSegment[];
+  thinking?: LiveStreamSegment[];
+}
 
 export interface ToolInfo {
   kind: ToolKind;

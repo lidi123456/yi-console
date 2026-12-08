@@ -2065,7 +2065,9 @@ export function ReviewSidePane({
           <ChatView
             events={data.events}
             live={data.live}
+            liveMeta={data.liveMeta}
             liveThinking={data.liveThinking}
+            liveThinkingMeta={data.liveThinkingMeta}
             info={info}
             hostId={hostId}
             onAnswer={answer}

@@ -1173,8 +1173,9 @@ impl Hub {
         }
         let parts: Vec<&str> = turn_rt
             .live_text
+            .segments
             .iter()
-            .map(|(_, s)| s.trim())
+            .map(|s| s.text.trim())
             .filter(|s| !s.is_empty())
             .collect();
         parts.join("\n\n")

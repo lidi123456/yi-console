@@ -194,5 +194,6 @@
   "waitingPhrase4": "稍等片刻",
   "waitingPhrase5": "推敲中",
   "waitingPhrase6": "连点成线",
-  "waitingPhrase7": "酝酿中"
+  "waitingPhrase7": "酝酿中",
+  "streamTruncatedNotice": "较早的流式内容已省略，本段完成后将显示完整内容。"
 }

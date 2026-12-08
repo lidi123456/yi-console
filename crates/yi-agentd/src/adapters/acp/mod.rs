@@ -1065,22 +1065,16 @@ fn chunk(st: &mut State, em: &Emitter, seg: Seg, text: &str) {
                     // Diverged from pre-turn history: disarm guard and emit the buffered text as the first delta.
                     st.agy.replay = None;
                     match seg {
-                        Seg::Agent => em.event(EventBody::AssistantDelta { id: id.clone(), delta: buf.clone() }),
-                        Seg::Thought => em.event(EventBody::ThinkingDelta { id: id.clone(), delta: buf.clone() }),
+                        Seg::Agent => em.event(EventBody::assistant_delta(id.clone(), buf.clone())),
+                        Seg::Thought => em.event(EventBody::thinking_delta(id.clone(), buf.clone())),
                         Seg::User => {}
                     }
                     return;
                 }
             }
             match seg {
-                Seg::Agent => em.event(EventBody::AssistantDelta {
-                    id: id.clone(),
-                    delta: text.to_string(),
-                }),
-                Seg::Thought => em.event(EventBody::ThinkingDelta {
-                    id: id.clone(),
-                    delta: text.to_string(),
-                }),
+                Seg::Agent => em.event(EventBody::assistant_delta(id.clone(), text)),
+                Seg::Thought => em.event(EventBody::thinking_delta(id.clone(), text)),
                 Seg::User => {}
             }
         }

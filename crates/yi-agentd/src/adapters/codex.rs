@@ -1258,18 +1258,12 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
     match method {
         "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
             if let (Some(id), Some(d)) = (params["itemId"].as_str(), params["delta"].as_str()) {
-                em.event(EventBody::ThinkingDelta {
-                    id: id.to_string(),
-                    delta: d.to_string(),
-                });
+                em.event(EventBody::thinking_delta(id, d));
             }
         }
         "item/agentMessage/delta" => {
             if let (Some(id), Some(d)) = (params["itemId"].as_str(), params["delta"].as_str()) {
-                em.event(EventBody::AssistantDelta {
-                    id: id.to_string(),
-                    delta: d.to_string(),
-                });
+                em.event(EventBody::assistant_delta(id, d));
             }
         }
         "item/started" => {

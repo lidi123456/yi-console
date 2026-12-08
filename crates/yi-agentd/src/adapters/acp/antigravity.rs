@@ -2505,7 +2505,7 @@ impl AgyWatch {
         let Some(text) = step["content"].as_str().filter(|text| !text.trim().is_empty()) else { return };
         let previous = self.preview.as_ref().filter(|(i, _)| *i == index).map_or("", |(_, text)| text.as_str());
         if let Some(delta) = text.strip_prefix(previous).filter(|delta| !delta.is_empty()) {
-            self.out.push(EventBody::AssistantDelta { id: self.reply_id(step, index), delta: delta.to_string() });
+            self.out.push(EventBody::assistant_delta(self.reply_id(step, index), delta));
             self.preview = Some((index, text.to_string()));
         }
     }

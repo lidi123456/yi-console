@@ -1,4 +1,4 @@
-import type { HubEvent, UserMessageSummary } from './types';
+import type { HubEvent, LiveStreamSegment, LiveStreamSnapshot, UserMessageSummary } from './types';
 
 export const MAX_TERM_BACKLOG_BYTES = 2 * 1024 * 1024;
 export const CATCH_UP_COOLDOWN_MS = 5_000;
@@ -99,6 +99,40 @@ export interface ChatSyncState {
   error?: string;
 }
 
+export interface LiveSegmentMeta {
+  /** Highest per-segment deltaSeq applied (0 if unknown / legacy daemon). */
+  seq: number;
+  /** Persisted event seq committed before this segment began. */
+  afterSeq: number;
+  /** Daemon wall-clock ms (when `startedAtServer` is true) or local ms otherwise. */
+  startedAt: number;
+  /** True when `startedAt` is a daemon-clock timestamp needing host clock-offset conversion. */
+  startedAtServer: boolean;
+  /** True when older prefix bytes were dropped by the daemon's sliding-window cap. */
+  truncated: boolean;
+  /** True when this client has observed every delta contiguously since start or last daemon snapshot (no deltaSeq gap). */
+  contiguous: boolean;
+}
+
+export interface PendingLiveDelta {
+  kind: 'assistant_delta' | 'thinking_delta';
+  id: string;
+  delta: string;
+  deltaSeq?: number;
+  /** Causal persisted seq committed before this segment started (from daemon or local watermark fallback). */
+  afterSeq: number;
+  ts: number;
+}
+
+export interface HostClockSample {
+  /** Estimated `serverNow - localNow` (ms). */
+  offsetMs: number;
+  /** Effective RTT uncertainty (ms) of the calibration sample (`Infinity` for unmeasured push events). */
+  rttMs: number;
+  /** Local wall-clock ms when this sample was recorded. */
+  recordedAt: number;
+}
+
 export interface SessionStreamState {
   events: HubEvent[];
   seqs: Set<number>;
@@ -117,8 +151,16 @@ export interface SessionStreamState {
   resetEpoch: number;
   /** Streaming assistant text: id -> text received so far */
   live: Map<string, string>;
+  /** Per-segment metadata for `live` (sequence numbers, start timestamps, truncation flags) */
+  liveMeta: Map<string, LiveSegmentMeta>;
   /** Streaming thinking */
   liveThinking: Map<string, string>;
+  /** Per-segment metadata for `liveThinking` */
+  liveThinkingMeta: Map<string, LiveSegmentMeta>;
+  /** In-flight streaming deltas captured while subscribing/syncing for race-free snapshot merge */
+  pendingLiveDeltas: PendingLiveDelta[];
+  /** Non-null when inactive `running` stream retained same-step live state as a switch-back placeholder */
+  livePlaceholderSeq: number | null;
   loaded: boolean;
   loading: boolean;
   /** True while hydrating an unloaded session from local disk cache. */
@@ -154,7 +196,11 @@ export function createSessionStream(): SessionStreamState {
     clearSeq: 0,
     resetEpoch: 0,
     live: new Map(),
+    liveMeta: new Map(),
     liveThinking: new Map(),
+    liveThinkingMeta: new Map(),
+    pendingLiveDeltas: [],
+    livePlaceholderSeq: null,
     loaded: false,
     loading: false,
     hydrating: false,
@@ -168,6 +214,144 @@ export function createSessionStream(): SessionStreamState {
     termBacklog: [],
     termBacklogBytes: 0,
   };
+}
+
+export function liveIdMatches(liveId: string, finalId: string): boolean {
+  return finalId === liveId || finalId.startsWith(`${liveId}:`);
+}
+
+function clearLiveText(d: SessionStreamState): void {
+  d.live.clear();
+  d.liveMeta.clear();
+}
+
+function clearLiveThinking(d: SessionStreamState): void {
+  d.liveThinking.clear();
+  d.liveThinkingMeta.clear();
+}
+
+function clearAllLive(d: SessionStreamState): void {
+  clearLiveText(d);
+  clearLiveThinking(d);
+}
+
+function liveStateFingerprint(d: SessionStreamState): string {
+  const fmt = (map: Map<string, string>, meta: Map<string, LiveSegmentMeta>) => {
+    let out = '';
+    for (const [id, text] of map) {
+      const m = meta.get(id);
+      out += `${id}:${text.length}:${m?.seq ?? 0}:${m?.truncated ? 1 : 0}:${m?.startedAt ?? 0}|`;
+    }
+    return out;
+  };
+  return `${fmt(d.live, d.liveMeta)}#${fmt(d.liveThinking, d.liveThinkingMeta)}`;
+}
+
+const HOST_CLOCK_MAX_AGE_MS = 5 * 60 * 1000;
+
+/**
+ * Decide whether to accept a new `serverNow` clock-offset calibration sample for a host.
+ * Uses the RTT midpoint `(t0 + t1) / 2` for normal RPCs, anchors bulk history fetches (`sinceSeq === 0`)
+ * near `t0` (since `serverNow` is stamped before bulk history transfer), and avoids letting high-RTT
+ * or unmeasured push samples overwrite a recent low-RTT calibration.
+ */
+export function updateHostClockSample(
+  prev: HostClockSample | undefined,
+  params: {
+    serverNow: unknown;
+    t0?: number;
+    t1?: number;
+    isBulk?: boolean;
+  },
+): HostClockSample | undefined {
+  if (typeof params.serverNow !== 'number' || !Number.isFinite(params.serverNow) || params.serverNow <= 0) {
+    return prev;
+  }
+  const t1 = params.t1 ?? Date.now();
+  const hasT0 = typeof params.t0 === 'number' && Number.isFinite(params.t0) && params.t0 <= t1;
+  const rttMs = hasT0 ? Math.max(0, t1 - params.t0!) : Infinity;
+  const localRef = hasT0
+    ? params.isBulk
+      ? params.t0! + Math.min(rttMs / 2, 250)
+      : (params.t0! + t1) / 2
+    : t1;
+  const candidate: HostClockSample = {
+    offsetMs: Math.round(params.serverNow - localRef),
+    rttMs: params.isBulk ? Math.max(rttMs, 1_000) : rttMs,
+    recordedAt: t1,
+  };
+  if (!prev) return candidate;
+  if (t1 - prev.recordedAt > HOST_CLOCK_MAX_AGE_MS) return candidate;
+  if (candidate.rttMs > prev.rttMs * 1.5 + 200) return prev;
+  return candidate;
+}
+
+/**
+ * Convert a daemon timestamp (ms) into local browser clock ms using the measured `serverNow - localNow` offset.
+ * Clamps future timestamps to `localNow` to stay resilient when clock offset has not yet been calibrated.
+ */
+export function serverTsToLocal(
+  serverTs: number | null | undefined,
+  clockOffsetMs: number | undefined,
+  localNow = Date.now(),
+): number | null {
+  if (serverTs == null || !Number.isFinite(serverTs) || serverTs <= 0) return null;
+  if (clockOffsetMs !== undefined && Number.isFinite(clockOffsetMs)) {
+    return Math.min(serverTs - clockOffsetMs, localNow);
+  }
+  // Uncalibrated remote host: ignore wildly skewed future/stale timestamps.
+  if (serverTs > localNow + 2_000) return localNow;
+  if (localNow - serverTs > 12 * 3600 * 1000) return null;
+  return serverTs;
+}
+
+/**
+ * Earliest start timestamp (in local clock ms) across currently active streaming segments.
+ */
+export function earliestLiveStartLocal(
+  metaMap: Map<string, LiveSegmentMeta> | undefined,
+  clockOffsetMs: number | undefined,
+  localNow = Date.now(),
+): number | null {
+  if (!metaMap || metaMap.size === 0) return null;
+  let earliest: number | null = null;
+  for (const m of metaMap.values()) {
+    const t = m.startedAtServer
+      ? serverTsToLocal(m.startedAt, clockOffsetMs, localNow)
+      : Math.min(m.startedAt, localNow);
+    if (t != null && (earliest === null || t < earliest)) earliest = t;
+  }
+  return earliest;
+}
+
+/**
+ * Resolve the initial waiting-timer start (in local clock ms) when mounting or resuming a busy chat turn,
+ * anchoring on the latest persisted activity in the current open turn (or `turn.startedAt`) rather than resetting to 0s.
+ */
+export function resolveWaitingSince(params: {
+  events: HubEvent[];
+  turnStartedAt?: number | null;
+  turnEndedAt?: number | null;
+  clockOffsetMs?: number;
+  localNow?: number;
+}): number {
+  const localNow = params.localNow ?? Date.now();
+  let anchorServerTs: number | null = null;
+  if (params.turnStartedAt && params.turnEndedAt == null) {
+    anchorServerTs = params.turnStartedAt;
+  }
+  for (let i = params.events.length - 1; i >= 0; i--) {
+    const e = params.events[i];
+    if (e.kind === 'turn_end' || e.kind === 'cleared' || e.kind === 'interrupted') break;
+    if (e.seq > 0 && typeof e.ts === 'number' && e.ts > 0) {
+      if (anchorServerTs === null || e.ts > anchorServerTs) {
+        anchorServerTs = e.ts;
+      }
+      break;
+    }
+  }
+  const local = serverTsToLocal(anchorServerTs, params.clockOffsetMs, localNow);
+  return local ?? localNow;
 }
 
 export function mergeUserMessages(cur: UserMessageSummary[], incoming: UserMessageSummary[], clearSeq: number): UserMessageSummary[] {
@@ -238,24 +422,52 @@ export function trimStreamToTail(d: SessionStreamState, maxEvents: number): bool
 }
 
 /**
- * Release transient buffers on an inactive session stream (live streaming text/thinking,
- * buffered terminal bytes, and excess historical events) while keeping watermarks intact.
+ * Release transient buffers on an inactive session stream (buffered terminal bytes, excess historical
+ * events, and live streaming buffers unless retained as a same-step placeholder for a running turn).
  */
 export function releaseInactiveStreamBuffers(
   d: SessionStreamState,
   maxEvents: number,
+  opts?: { preserveLiveForRunning?: boolean },
 ): { wasSubscribed: boolean; changed: boolean } {
   const wasSubscribed = d.subscribed;
   d.subscribed = false;
   const hadSyncError = d.syncError !== null;
   d.syncError = null;
-  const hadLive = d.live.size > 0 || d.liveThinking.size > 0;
-  d.live.clear();
-  d.liveThinking.clear();
+  d.pendingLiveDeltas = [];
+  const hasLive = d.live.size > 0 || d.liveThinking.size > 0;
+  let clearedLive = false;
+  if (opts?.preserveLiveForRunning && hasLive) {
+    d.livePlaceholderSeq = d.contiguousSeq;
+  } else {
+    d.livePlaceholderSeq = null;
+    if (hasLive) {
+      clearAllLive(d);
+      clearedLive = true;
+    }
+  }
   const hadTerm = d.termBacklog.length > 0;
   drainTermBacklog(d);
   const trimmed = trimStreamToTail(d, maxEvents);
-  return { wasSubscribed, changed: wasSubscribed || hadSyncError || hadLive || hadTerm || trimmed };
+  return { wasSubscribed, changed: wasSubscribed || hadSyncError || clearedLive || hadTerm || trimmed };
+}
+
+/**
+ * Clear a retained inactive live-stream placeholder as soon as `session.updated` reports that
+ * the session left `running` or committed newer persisted events beyond the placeholder seq.
+ */
+export function invalidateStaleLivePlaceholder(
+  d: SessionStreamState,
+  info: { status?: string; lastSeq?: number },
+): boolean {
+  if (d.livePlaceholderSeq === null) return false;
+  const stillSameStep =
+    info.status === 'running' && (info.lastSeq == null || info.lastSeq <= d.livePlaceholderSeq);
+  if (stillSameStep) return false;
+  d.livePlaceholderSeq = null;
+  const had = d.live.size > 0 || d.liveThinking.size > 0;
+  clearAllLive(d);
+  return had;
 }
 
 export interface UnsubscribeQueue {
@@ -471,12 +683,113 @@ export function planGapCatchUp(params: {
   return { action: 'delay', delayMs: remaining };
 }
 
+const MAX_PENDING_LIVE_DELTAS = 4096;
+
+function applyLiveDelta(
+  d: SessionStreamState,
+  e: {
+    kind: 'assistant_delta' | 'thinking_delta';
+    id: string;
+    delta: string;
+    deltaSeq?: number;
+    afterSeq?: number;
+    ts: number;
+  },
+  recordPending: boolean,
+): boolean {
+  const afterSeq = e.afterSeq ?? Math.max(d.contiguousSeq, d.maxSeq);
+  if (recordPending && (!d.subscribed || d.loading || d.syncing)) {
+    if (d.pendingLiveDeltas.length < MAX_PENDING_LIVE_DELTAS) {
+      d.pendingLiveDeltas.push({
+        kind: e.kind,
+        id: e.id,
+        delta: e.delta,
+        deltaSeq: e.deltaSeq,
+        afterSeq,
+        ts: e.ts,
+      });
+    }
+  }
+  const isThink = e.kind === 'thinking_delta';
+  const textMap = isThink ? d.liveThinking : d.live;
+  const metaMap = isThink ? d.liveThinkingMeta : d.liveMeta;
+  const prevMeta = metaMap.get(e.id);
+  // If a newer incarnation of the same id starts after a higher persisted seq (e.g. Claude multi-block msg_id),
+  // start a clean segment rather than deduping against the earlier incarnation's deltaSeq.
+  const isNewIncarnation = prevMeta != null && e.afterSeq != null && e.afterSeq > prevMeta.afterSeq;
+  if (!isNewIncarnation && e.deltaSeq != null && prevMeta && prevMeta.seq > 0 && e.deltaSeq <= prevMeta.seq) {
+    return false;
+  }
+  if (!prevMeta || isNewIncarnation) {
+    const hasServerTs = typeof e.ts === 'number' && e.ts > 0;
+    textMap.set(e.id, e.delta);
+    metaMap.set(e.id, {
+      seq: e.deltaSeq ?? 0,
+      afterSeq,
+      startedAt: hasServerTs ? e.ts : Date.now(),
+      startedAtServer: hasServerTs,
+      truncated: false,
+      contiguous: e.deltaSeq == null || e.deltaSeq === 1,
+    });
+  } else {
+    textMap.set(e.id, (textMap.get(e.id) ?? '') + e.delta);
+    if (e.deltaSeq != null) {
+      if (prevMeta.seq > 0 && e.deltaSeq !== prevMeta.seq + 1) {
+        prevMeta.contiguous = false;
+      } else if (prevMeta.seq === 0 && e.deltaSeq > 1) {
+        prevMeta.contiguous = false;
+      }
+      if (e.deltaSeq > prevMeta.seq) prevMeta.seq = e.deltaSeq;
+    }
+  }
+  return true;
+}
+
+function prunePendingDeltas(
+  d: SessionStreamState,
+  predicate: (pd: PendingLiveDelta) => boolean,
+): void {
+  if (d.pendingLiveDeltas.length === 0) return;
+  d.pendingLiveDeltas = d.pendingLiveDeltas.filter((pd) => !predicate(pd));
+}
+
+function isLiveSegmentSuperseded(
+  kind: 'text' | 'thinking',
+  seg: { id: string; afterSeq?: number },
+  events: HubEvent[],
+  clearSeq: number,
+): boolean {
+  const afterSeq = seg.afterSeq ?? 0;
+  if (clearSeq > afterSeq) return true;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e.seq <= 0) continue;
+    // `events` is ordered by ascending seq; events at or before `afterSeq` preceded this segment.
+    if (e.seq <= afterSeq) break;
+    if (kind === 'text' && e.kind === 'assistant_text' && liveIdMatches(seg.id, e.id)) return true;
+    if (kind === 'thinking' && e.kind === 'thinking' && liveIdMatches(seg.id, e.id)) return true;
+    if (
+      e.kind === 'turn_end' ||
+      e.kind === 'cleared' ||
+      e.kind === 'interrupted' ||
+      (e.kind === 'status' && (e.status === 'exited' || e.status === 'error'))
+    ) {
+      return true;
+    }
+    if (kind === 'thinking' && (e.kind === 'assistant_text' || e.kind === 'tool_call')) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function applyEventsToStream(
   d: SessionStreamState,
   evs: HubEvent[],
-  opts?: { authoritative?: boolean; sinceSeq?: number; reset?: boolean; onClear?: () => void },
+  opts?: { authoritative?: boolean; sinceSeq?: number; reset?: boolean; replay?: boolean; onClear?: () => void },
 ): { changed: boolean; diffChanged: boolean; gapDetected: boolean } {
   if (evs.length === 0) return { changed: false, diffChanged: false, gapDetected: false };
+  const recordPending = !opts?.authoritative && !opts?.replay;
 
   // O(1) fast path for streaming text/thinking deltas (seq === 0): skip sorting, maxSeq scans, and clear scans.
   let deltaOnly = true;
@@ -491,12 +804,8 @@ export function applyEventsToStream(
     let changed = false;
     for (let i = 0; i < evs.length; i++) {
       const e = evs[i];
-      if (e.kind === 'assistant_delta') {
-        d.live.set(e.id, (d.live.get(e.id) ?? '') + e.delta);
-        changed = true;
-      } else if (e.kind === 'thinking_delta') {
-        d.liveThinking.set(e.id, (d.liveThinking.get(e.id) ?? '') + e.delta);
-        changed = true;
+      if (e.kind === 'assistant_delta' || e.kind === 'thinking_delta') {
+        if (applyLiveDelta(d, e, recordPending)) changed = true;
       }
     }
     return { changed, diffChanged: false, gapDetected: false };
@@ -511,14 +820,8 @@ export function applyEventsToStream(
   const addedUsers: UserMessageSummary[] = [];
 
   for (const e of evs) {
-    if (e.kind === 'assistant_delta') {
-      d.live.set(e.id, (d.live.get(e.id) ?? '') + e.delta);
-      changed = true;
-      continue;
-    }
-    if (e.kind === 'thinking_delta') {
-      d.liveThinking.set(e.id, (d.liveThinking.get(e.id) ?? '') + e.delta);
-      changed = true;
+    if (e.kind === 'assistant_delta' || e.kind === 'thinking_delta') {
+      if (applyLiveDelta(d, e, recordPending)) changed = true;
       continue;
     }
     if (e.seq > 0) {
@@ -532,15 +835,34 @@ export function applyEventsToStream(
       else lastSeq = e.seq;
     }
     if (e.kind === 'assistant_text' || e.kind === 'thinking') {
-      const m = e.kind === 'thinking' ? d.liveThinking : d.live;
+      const isThink = e.kind === 'thinking';
+      const m = isThink ? d.liveThinking : d.live;
+      const meta = isThink ? d.liveThinkingMeta : d.liveMeta;
       for (const id of [...m.keys()]) {
-        if (e.id === id || e.id.startsWith(id + ':')) m.delete(id);
+        if (liveIdMatches(id, e.id)) {
+          m.delete(id);
+          meta.delete(id);
+        }
+      }
+      if (recordPending) {
+        const targetKind = isThink ? 'thinking_delta' : 'assistant_delta';
+        prunePendingDeltas(d, (pd) => pd.kind === targetKind && liveIdMatches(pd.id, e.id));
       }
     }
-    if (e.kind === 'assistant_text' || e.kind === 'tool_call') d.liveThinking.clear();
-    if (e.kind === 'turn_end' || (e.kind === 'status' && (e.status === 'exited' || e.status === 'error'))) {
-      d.live.clear();
-      d.liveThinking.clear();
+    if (e.kind === 'assistant_text' || e.kind === 'tool_call') {
+      clearLiveThinking(d);
+      if (recordPending) {
+        prunePendingDeltas(d, (pd) => pd.kind === 'thinking_delta');
+      }
+    }
+    if (
+      e.kind === 'turn_end' ||
+      e.kind === 'interrupted' ||
+      (e.kind === 'status' && (e.status === 'exited' || e.status === 'error'))
+    ) {
+      clearAllLive(d);
+      d.livePlaceholderSeq = null;
+      if (recordPending) d.pendingLiveDeltas = [];
     }
     if (e.kind === 'user_message' && e.seq > 0 && e.seq > d.clearSeq) {
       addedUsers.push({
@@ -580,8 +902,9 @@ export function applyEventsToStream(
       d.hasMore = false;
       d.userMessages = d.userMessages.filter((um) => um.seq > d.clearSeq);
       d.userMessagesLoaded = true;
-      d.live.clear();
-      d.liveThinking.clear();
+      clearAllLive(d);
+      d.livePlaceholderSeq = null;
+      d.pendingLiveDeltas = [];
       d.syncError = null;
       opts?.onClear?.();
     }
@@ -601,8 +924,8 @@ export function applyEventsToStream(
 }
 
 /**
- * Apply a `session.subscribe` snapshot while preserving sequenced events and in-flight live deltas
- * that arrived after the snapshot boundary before the RPC response returned.
+ * Apply a `session.subscribe` / `session.backlog` snapshot while preserving sequenced events and
+ * reconciling daemon in-flight streaming snapshots (`opts.live`) with concurrent live deltas without duplication.
  */
 export function applySnapshotToStream(
   d: SessionStreamState,
@@ -612,6 +935,9 @@ export function applySnapshotToStream(
     reset: boolean;
     authoritative: boolean;
     clearHistoryBeforeApply?: boolean;
+    live?: LiveStreamSnapshot;
+    infoStatus?: string;
+    infoLastSeq?: number;
     onClear?: () => void;
   },
 ): { changed: boolean; diffChanged: boolean; gapDetected: boolean } {
@@ -619,25 +945,46 @@ export function applySnapshotToStream(
   let diffChanged = false;
   let trailingEvents: HubEvent[] = [];
   let savedLive = new Map<string, string>();
+  let savedLiveMeta = new Map<string, LiveSegmentMeta>();
   let savedLiveThinking = new Map<string, string>();
+  let savedLiveThinkingMeta = new Map<string, LiveSegmentMeta>();
+
+  const pendingDeltas = d.pendingLiveDeltas;
+  d.pendingLiveDeltas = [];
+  const prevLiveKey = liveStateFingerprint(d);
+  const hadPlaceholder = d.livePlaceholderSeq !== null;
+  d.livePlaceholderSeq = null;
+  // When already subscribed (e.g. unexpected `session.backlog` from reconnect retry or resync),
+  // preserve contiguous local live state that is strictly fresher than the incoming daemon snapshot.
+  const preserveFresherLocal = d.subscribed && !hadPlaceholder;
+  const existingLive = preserveFresherLocal ? new Map(d.live) : null;
+  const existingLiveMeta = preserveFresherLocal
+    ? new Map([...d.liveMeta.entries()].map(([k, v]) => [k, { ...v }]))
+    : null;
+  const existingLiveThinking = preserveFresherLocal ? new Map(d.liveThinking) : null;
+  const existingLiveThinkingMeta = preserveFresherLocal
+    ? new Map([...d.liveThinkingMeta.entries()].map(([k, v]) => [k, { ...v }]))
+    : null;
+
+  let snapshotMax = 0;
+  for (const e of snapshotEvents) {
+    if (e.seq > snapshotMax) snapshotMax = e.seq;
+  }
 
   if (opts.clearHistoryBeforeApply) {
-    let snapshotMax = 0;
-    for (const e of snapshotEvents) {
-      if (e.seq > snapshotMax) snapshotMax = e.seq;
-    }
     const floor = Math.max(snapshotMax, d.clearSeq);
     trailingEvents = d.events.filter((e) => e.seq > floor);
-    if (!d.loaded) {
+    if (!d.loaded && opts.live === undefined) {
       savedLive = new Map(d.live);
+      savedLiveMeta = new Map(d.liveMeta);
       savedLiveThinking = new Map(d.liveThinking);
+      savedLiveThinkingMeta = new Map(d.liveThinkingMeta);
     }
     d.events = [];
     d.seqs.clear();
     d.maxSeq = 0;
     d.contiguousSeq = 0;
-    d.live.clear();
-    d.liveThinking.clear();
+    clearAllLive(d);
     d.resetEpoch++;
     d.diffVersion++;
     changed = true;
@@ -648,6 +995,7 @@ export function applySnapshotToStream(
     authoritative: opts.authoritative,
     sinceSeq: opts.sinceSeq,
     reset: opts.reset,
+    replay: true,
     onClear: opts.onClear,
   });
   changed = changed || snapRes.changed;
@@ -655,26 +1003,129 @@ export function applySnapshotToStream(
 
   const trailRes =
     trailingEvents.length > 0
-      ? applyEventsToStream(d, trailingEvents, { onClear: opts.onClear })
+      ? applyEventsToStream(d, trailingEvents, { replay: true, onClear: opts.onClear })
       : { changed: false, diffChanged: false, gapDetected: false };
   changed = changed || trailRes.changed;
   diffChanged = diffChanged || trailRes.diffChanged;
 
-  if (savedLive.size > 0 || savedLiveThinking.size > 0) {
-    const hasFinalInSnapshot = (kind: 'assistant_text' | 'thinking', id: string) =>
-      snapshotEvents.some((e) => e.kind === kind && (e.id === id || e.id.startsWith(id + ':')));
+  if (opts.live !== undefined) {
+    const settledStatus =
+      opts.infoStatus === 'idle' || opts.infoStatus === 'exited' || opts.infoStatus === 'error';
+    const snapshotSeqBound = Math.max(snapshotMax, opts.sinceSeq, opts.infoLastSeq ?? 0);
+    const isStale = (kind: 'text' | 'thinking', id: string, afterSeq: number) =>
+      isLiveSegmentSuperseded(kind, { id, afterSeq }, d.events, d.clearSeq) ||
+      (settledStatus && afterSeq <= snapshotSeqBound);
+
+    clearAllLive(d);
+    const supersededTextIds = new Set<string>();
+    const supersededThinkIds = new Set<string>();
+
+    const applySnapshotSegments = (
+      kind: 'text' | 'thinking',
+      segs: LiveStreamSegment[] | undefined,
+      targetMap: Map<string, string>,
+      targetMeta: Map<string, LiveSegmentMeta>,
+      superseded: Set<string>,
+      localMap: Map<string, string> | null,
+      localMeta: Map<string, LiveSegmentMeta> | null,
+    ) => {
+      for (const seg of segs ?? []) {
+        const segAfter = seg.afterSeq ?? 0;
+        if (isStale(kind, seg.id, segAfter)) {
+          superseded.add(seg.id);
+          continue;
+        }
+        const exText = localMap?.get(seg.id);
+        const exMeta = localMeta?.get(seg.id);
+        if (
+          exText !== undefined &&
+          exMeta &&
+          exMeta.contiguous &&
+          exMeta.seq > seg.seq &&
+          exMeta.afterSeq >= segAfter
+        ) {
+          targetMap.set(seg.id, exText);
+          targetMeta.set(seg.id, {
+            ...exMeta,
+            startedAt: exMeta.startedAtServer ? exMeta.startedAt : seg.startedAt,
+            startedAtServer: true,
+            truncated: exMeta.truncated || !!seg.truncated,
+          });
+        } else {
+          targetMap.set(seg.id, seg.text);
+          targetMeta.set(seg.id, {
+            seq: seg.seq,
+            afterSeq: segAfter,
+            startedAt: seg.startedAt,
+            startedAtServer: true,
+            truncated: !!seg.truncated,
+            contiguous: true,
+          });
+        }
+      }
+      if (localMap && localMeta) {
+        for (const [id, text] of localMap) {
+          if (targetMap.has(id) || superseded.has(id)) continue;
+          const exMeta = localMeta.get(id);
+          if (!exMeta || !exMeta.contiguous) continue;
+          if (isStale(kind, id, exMeta.afterSeq)) continue;
+          targetMap.set(id, text);
+          targetMeta.set(id, exMeta);
+        }
+      }
+    };
+
+    applySnapshotSegments(
+      'text',
+      opts.live.text,
+      d.live,
+      d.liveMeta,
+      supersededTextIds,
+      existingLive,
+      existingLiveMeta,
+    );
+    applySnapshotSegments(
+      'thinking',
+      opts.live.thinking,
+      d.liveThinking,
+      d.liveThinkingMeta,
+      supersededThinkIds,
+      existingLiveThinking,
+      existingLiveThinkingMeta,
+    );
+
+    for (const pd of pendingDeltas) {
+      const kind = pd.kind === 'assistant_delta' ? 'text' : 'thinking';
+      const superseded = kind === 'text' ? supersededTextIds : supersededThinkIds;
+      if (superseded.has(pd.id)) continue;
+      if (isStale(kind, pd.id, pd.afterSeq)) continue;
+      applyLiveDelta(d, pd, false);
+    }
+  } else if (savedLive.size > 0 || savedLiveThinking.size > 0) {
+    const hasFinalInSnapshot = (kind: 'assistant_text' | 'thinking', id: string, afterSeq: number) =>
+      snapshotEvents.some((e) => e.seq > afterSeq && e.kind === kind && liveIdMatches(id, e.id));
     for (const [id, text] of savedLive) {
-      if (!hasFinalInSnapshot('assistant_text', id) && !d.live.has(id)) {
+      const meta = savedLiveMeta.get(id);
+      if (!hasFinalInSnapshot('assistant_text', id, meta?.afterSeq ?? 0) && !d.live.has(id)) {
         d.live.set(id, text);
+        if (meta) d.liveMeta.set(id, meta);
         changed = true;
       }
     }
     for (const [id, text] of savedLiveThinking) {
-      if (!hasFinalInSnapshot('thinking', id) && !d.liveThinking.has(id)) {
+      const meta = savedLiveThinkingMeta.get(id);
+      if (!hasFinalInSnapshot('thinking', id, meta?.afterSeq ?? 0) && !d.liveThinking.has(id)) {
         d.liveThinking.set(id, text);
+        if (meta) d.liveThinkingMeta.set(id, meta);
         changed = true;
       }
     }
+  } else if (hadPlaceholder && opts.infoStatus && opts.infoStatus !== 'running') {
+    clearAllLive(d);
+  }
+
+  if (liveStateFingerprint(d) !== prevLiveKey) {
+    changed = true;
   }
 
   if (opts.authoritative && d.syncError !== null) {

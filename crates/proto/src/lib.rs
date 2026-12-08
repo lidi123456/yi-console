@@ -1124,6 +1124,12 @@ pub enum EventBody {
     AssistantDelta {
         id: String,
         delta: String,
+        /// Per-segment monotonic sequence assigned by `yi-agentd` for race-free snapshot/delta deduplication
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_seq: Option<u64>,
+        /// Persisted event seq committed before this streaming segment began (for causal snapshot reconciliation)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<i64>,
     },
     Thinking {
         id: String,
@@ -1133,6 +1139,12 @@ pub enum EventBody {
     ThinkingDelta {
         id: String,
         delta: String,
+        /// Per-segment monotonic sequence assigned by `yi-agentd` for race-free snapshot/delta deduplication
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delta_seq: Option<u64>,
+        /// Persisted event seq committed before this streaming segment began (for causal snapshot reconciliation)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_seq: Option<i64>,
     },
     /// Desktop action metadata; images use the session's existing image endpoint.
     ComputerUse {
@@ -1351,6 +1363,24 @@ impl EventBody {
         matches!(self, EventBody::AssistantDelta { .. } | EventBody::ThinkingDelta { .. })
     }
 
+    pub fn assistant_delta(id: impl Into<String>, delta: impl Into<String>) -> Self {
+        EventBody::AssistantDelta {
+            id: id.into(),
+            delta: delta.into(),
+            delta_seq: None,
+            after_seq: None,
+        }
+    }
+
+    pub fn thinking_delta(id: impl Into<String>, delta: impl Into<String>) -> Self {
+        EventBody::ThinkingDelta {
+            id: id.into(),
+            delta: delta.into(),
+            delta_seq: None,
+            after_seq: None,
+        }
+    }
+
     pub fn error(message: impl Into<String>) -> Self {
         EventBody::Error {
             message: message.into(),
@@ -1377,6 +1407,41 @@ impl EventBody {
             text: text.into(),
             detail: Some(detail),
         }
+    }
+}
+
+/// One in-progress streaming segment (unfinalized assistant text or thinking) cached in daemon memory
+/// so reconnecting, refreshing, or switching sessions restores active output without DB write amplification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveStreamSegment {
+    pub id: String,
+    pub text: String,
+    /// Monotonic per-segment delta sequence number (1, 2, 3...) matching `EventBody::*Delta.delta_seq`.
+    pub seq: u64,
+    /// Persisted event seq already committed before this streaming segment began.
+    #[serde(default)]
+    pub after_seq: i64,
+    /// Daemon wall-clock timestamp (ms) when the first delta of this segment arrived.
+    pub started_at: i64,
+    /// Set when older bytes were dropped to stay within the in-memory sliding-window budget.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+/// Snapshot of all currently in-progress streaming segments for a structured session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveStreamSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub text: Vec<LiveStreamSegment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking: Vec<LiveStreamSegment>,
+}
+
+impl LiveStreamSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.thinking.is_empty()
     }
 }
 

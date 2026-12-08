@@ -835,7 +835,11 @@ async fn subscribe_backlog(hub: &Arc<Hub>, p: &Value) -> Result<Value> {
             }
             None => json!({ "info": info, "events": hub2.backlog(&sid, since)? }),
         };
-        if info.mode == SessionMode::Terminal {
+        r["serverNow"] = json!(crate::util::now_ms());
+        if info.mode == SessionMode::Structured {
+            let live = hub2.live_snapshot(&sid)?;
+            r["live"] = json!(live);
+        } else if info.mode == SessionMode::Terminal {
             let snap = hub2.term_snapshot(&sid)?;
             r["terminal"] = json!(base64::engine::general_purpose::STANDARD.encode(snap));
         }
@@ -3388,5 +3392,72 @@ mod tests {
         subs.remove("s1");
         rollback_failed_subscribe(&mut subs, "s1", 5, Some(1), false);
         assert!(!subs.contains_key("s1"));
+    }
+
+    #[tokio::test]
+    async fn session_subscribe_returns_live_snapshot_and_server_now() {
+        let store = crate::store::Store::open_memory().unwrap();
+        let sid = "s-live-sub".to_string();
+        let sess: yi_proto::SessionInfo = serde_json::from_value(json!({
+            "id": sid,
+            "tool": "claude",
+            "mode": "structured",
+            "cwd": "/tmp",
+            "title": "s-live-sub",
+            "status": "running",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "lastSeq": 0,
+            "pendingPermissions": 0,
+            "usage": {}
+        }))
+        .unwrap();
+        store.save_session(&sess).unwrap();
+        let hub = Hub::new(store, DaemonSettings::default());
+
+        hub.emit(
+            &sid,
+            0,
+            EventBody::UserMessage {
+                text: "render mockup".into(),
+                images: vec![],
+                origin: None,
+            },
+        );
+        hub.emit(&sid, 0, EventBody::thinking_delta("seg-1", "First thought. "));
+        hub.emit(&sid, 0, EventBody::thinking_delta("seg-1", "Second thought."));
+        hub.emit(&sid, 0, EventBody::assistant_delta("seg-2", "Partial reply"));
+
+        // Incremental catch-up from latest persisted seq still restores in-flight streaming segments
+        let last_seq = hub.info(&sid).unwrap().last_seq;
+        let resp = subscribe_backlog(&hub, &json!({ "sessionId": sid, "sinceSeq": last_seq }))
+            .await
+            .unwrap();
+        assert_eq!(resp["events"].as_array().unwrap().len(), 0);
+        assert!(resp["serverNow"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(resp["live"]["thinking"][0]["id"], "seg-1");
+        assert_eq!(resp["live"]["thinking"][0]["text"], "First thought. Second thought.");
+        assert_eq!(resp["live"]["thinking"][0]["seq"], 2);
+        assert_eq!(resp["live"]["thinking"][0]["afterSeq"], last_seq);
+        assert!(resp["live"]["thinking"][0]["startedAt"].as_i64().unwrap_or(0) > 0);
+        assert_eq!(resp["live"]["text"][0]["id"], "seg-2");
+        assert_eq!(resp["live"]["text"][0]["text"], "Partial reply");
+        assert_eq!(resp["live"]["text"][0]["seq"], 1);
+
+        // Once the turn finishes, `live` is returned as an empty object `{}` (distinguishable from legacy daemons)
+        hub.emit(
+            &sid,
+            0,
+            EventBody::TurnEnd {
+                stop_reason: Some("end_turn".into()),
+                model: None,
+            },
+        );
+        let after = subscribe_backlog(&hub, &json!({ "sessionId": sid, "sinceSeq": last_seq }))
+            .await
+            .unwrap();
+        assert!(after["live"].is_object(), "resp={after}");
+        assert!(after["live"]["text"].is_null());
+        assert!(after["live"]["thinking"].is_null());
     }
 }

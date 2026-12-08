@@ -25,11 +25,15 @@ import {
   type ChatScrollSnapshot,
 } from '../chatScrollState';
 import {
+  earliestLiveStartLocal,
   resolveChatSyncState,
+  resolveWaitingSince,
+  serverTsToLocal,
   type ChatSyncPhase,
   type ChatSyncState,
+  type LiveSegmentMeta,
 } from '../sessionStream';
-import { errorToast, navigate, skey, toast, useStore } from '../store';
+import { errorToast, getHostClockOffset, navigate, skey, toast, useStore } from '../store';
 import { BotMemoryReceiptRow, ConnectorOfferCard } from './BotChatCards';
 import { unmapHost } from '../bots';
 import { effectiveNotesSrc, openQuickCapture } from '../notes';
@@ -625,7 +629,8 @@ function selectingIn(el: HTMLElement | null, pointerDown: boolean) {
 }
 
 /** Streaming body: don't refresh while the user is selecting text (or holding touch), otherwise each new chunk redraws the block and breaks selection */
-function LiveMarkdown({ text }: { text: string }) {
+function LiveMarkdown({ text, truncated }: { text: string; truncated?: boolean }) {
+  useLang();
   const ref = useRef<HTMLDivElement>(null);
   const latest = useRef(text);
   const down = useRef(false);
@@ -658,6 +663,7 @@ function LiveMarkdown({ text }: { text: string }) {
       onPointerDown={() => (down.current = true)}
     >
       <span className="tl-dot" />
+      {truncated && <div className="muted small">… {t('streamTruncatedNotice')}</div>}
       <Markdown text={shown} streaming />
     </div>
   );
@@ -1953,7 +1959,8 @@ const ModernTool = memo(function ModernTool({ it, active, cwd }: { it: Item & { 
 });
 
 /** One thinking block in a group: spinner or check + "thought" · first sentence; click to see it all */
-function ModernThinking({ text, live }: { text: string; live?: boolean }) {
+function ModernThinking({ text, live, truncated }: { text: string; live?: boolean; truncated?: boolean }) {
+  useLang();
   const [open, setOpen] = useState(false);
   const has = !!text.trim();
   const box = useRef<HTMLDivElement>(null);
@@ -1969,6 +1976,7 @@ function ModernThinking({ text, live }: { text: string; live?: boolean }) {
       </button>
       {has && (open || live) && (
         <div className="mt-box mono mt-think-box" ref={box}>
+          {live && truncated && <div className="muted small">… {t('streamTruncatedNotice')}</div>}
           <pre>{text}</pre>
         </div>
       )}
@@ -1982,6 +1990,9 @@ function ActGroup({
   running,
   end,
   liveThought,
+  liveThoughtTruncated,
+  liveStartLocal,
+  clockOffsetMs,
   cwd,
 }: {
   items: RunItem[];
@@ -1989,6 +2000,10 @@ function ActGroup({
   /** Time of the first item after this group, used to compute the duration */
   end: number | null;
   liveThought?: string;
+  liveThoughtTruncated?: boolean;
+  /** Local-clock start timestamp for a pure live-thinking group (when `items` is empty) */
+  liveStartLocal?: number | null;
+  clockOffsetMs?: number;
   cwd?: string;
 }) {
   useLang();
@@ -1997,9 +2012,17 @@ function ActGroup({
   const tools = items.filter((x): x is Item & { k: 'tool' } => x.k === 'tool');
   const failed = tools.filter((t) => toolView(t, cwd).err).length;
   const allSubagentTools = tools.length > 0 && tools.every(isSubagentTool);
-  const start = items[0]?.ts;
+  const rawStart = items[0]?.ts;
   const now = useNow(running);
-  const dur = start ? (running ? now : end) : null;
+  const durMs = running
+    ? (() => {
+        const startLocal =
+          rawStart != null ? serverTsToLocal(rawStart, clockOffsetMs, now) : (liveStartLocal ?? null);
+        return startLocal != null && now > startLocal ? now - startLocal : null;
+      })()
+    : rawStart != null && end != null && end > rawStart
+      ? end - rawStart
+      : null;
   let summary: string;
   if (running) {
     const cur = [...tools].reverse().find((t) => !t.result);
@@ -2027,7 +2050,7 @@ function ActGroup({
         </span>
         <span className="ag-sum">
           {summary}
-          {start && dur != null && dur > start && <span className="ag-dur"> · {fmtDur(dur - start)}</span>}
+          {durMs != null && durMs >= 1000 && <span className="ag-dur"> · {fmtDur(durMs)}</span>}
         </span>
       </button>
       {open && (
@@ -2035,7 +2058,7 @@ function ActGroup({
           {items.map((x) =>
             x.k === 'tool' ? <ModernTool key={x.key} it={x} active={running} cwd={cwd} /> : <ModernThinking key={x.key} text={x.text} />,
           )}
-          {liveThought != null && <ModernThinking text={liveThought} live />}
+          {liveThought != null && <ModernThinking text={liveThought} live truncated={liveThoughtTruncated} />}
         </div>
       )}
     </div>
@@ -2235,12 +2258,18 @@ function groupBotTurns(items: Item[], liveText: string, liveThought: string, bus
 function BotProcessFold({
   block,
   liveThought,
+  liveThoughtTruncated,
+  clockOffsetMs,
+  startTsIsLocal,
   cwd,
   hostId,
   sessionId,
 }: {
   block: BotProcessBlock;
   liveThought?: string;
+  liveThoughtTruncated?: boolean;
+  clockOffsetMs?: number;
+  startTsIsLocal?: boolean;
   cwd?: string;
   hostId?: string;
   sessionId?: string;
@@ -2256,7 +2285,12 @@ function BotProcessFold({
     tools.length +
     thoughts +
     block.items.filter((x) => x.k === 'text' || x.k === 'bgdone' || x.k === 'desktop').length;
-  const durMs = block.startTs != null ? Math.max(0, (block.running ? now : (block.endTs ?? block.startTs)) - block.startTs) : 0;
+  const durMs = (() => {
+    if (block.startTs == null) return 0;
+    if (!block.running) return Math.max(0, (block.endTs ?? block.startTs) - block.startTs);
+    const startLocal = startTsIsLocal ? block.startTs : serverTsToLocal(block.startTs, clockOffsetMs, now);
+    return startLocal != null ? Math.max(0, now - startLocal) : 0;
+  })();
 
   let label: string;
   if (block.running) {
@@ -2312,7 +2346,7 @@ function BotProcessFold({
             if (x.k === 'note') return <div key={x.key} className="muted small">{x.text}</div>;
             return null;
           })}
-          {block.running && liveThought?.trim() && <ModernThinking text={liveThought} live />}
+          {block.running && liveThought?.trim() && <ModernThinking text={liveThought} live truncated={liveThoughtTruncated} />}
         </div>
       )}
     </div>
@@ -2558,7 +2592,9 @@ function useDelayedSyncState(raw: ChatSyncState, resetKey: string | null): ChatS
 export const ChatView = memo(function ChatView({
   events,
   live,
+  liveMeta,
   liveThinking,
+  liveThinkingMeta,
   info,
   hostId,
   onAnswer,
@@ -2588,7 +2624,9 @@ export const ChatView = memo(function ChatView({
 }: {
   events: HubEvent[];
   live: Map<string, string>;
+  liveMeta?: Map<string, LiveSegmentMeta>;
   liveThinking?: Map<string, string>;
+  liveThinkingMeta?: Map<string, LiveSegmentMeta>;
   info?: SessionInfo;
   /** Needed to show images in user messages */
   hostId?: string;
@@ -2688,6 +2726,10 @@ export const ChatView = memo(function ChatView({
   const prevEventsStateRef = useRef<{ key: string | null; len: number }>({ key: scrollKey, len: events.length });
   const liveText = [...live.values()].join('').replace(INVISIBLE, '');
   const liveThought = [...(liveThinking?.values() ?? [])].join('');
+  const clockOffsetMs = getHostClockOffset(hostId);
+  const liveTextTruncated = [...(liveMeta?.values() ?? [])].some((m) => m.truncated);
+  const liveThoughtTruncated = [...(liveThinkingMeta?.values() ?? [])].some((m) => m.truncated);
+  const liveThoughtStartLocal = earliestLiveStartLocal(liveThinkingMeta, clockOffsetMs);
   const busy = info && (info.status === 'running' || info.status === 'starting');
   const isBotChat = info?.bot?.role === 'bot';
   const shown = useMemo(() => items.slice(Math.max(0, items.length - limit)), [items, limit]);
@@ -2708,13 +2750,59 @@ export const ChatView = memo(function ChatView({
   const lastTurnEnd = useMemo(() => shown.map((x) => x.k).lastIndexOf('turn'), [shown]);
   const liveKeys = useMemo(() => new Set(shown.slice(lastTurnEnd + 1).map((x) => x.key)), [shown, lastTurnEnd]);
   const compactingTail = info?.status === 'running' && isCompactingAtTail(blocks, activeCompactKey);
-  // When new content last arrived (in local time, unaffected by the host's clock skew)
-  const lastChange = useRef(Date.now());
-  const changeKey = `${events.length}:${liveText.length}:${liveThought.length}:${busy}`;
-  const prevKey = useRef(changeKey);
-  if (prevKey.current !== changeKey) {
-    prevKey.current = changeKey;
+  // When new content last arrived (in local clock ms, anchored to daemon activity on mount/switch-back via `clockOffsetMs`)
+  const lastEventSeq = events.length > 0 ? events[events.length - 1].seq : 0;
+  const lastChange = useRef(
+    resolveWaitingSince({
+      events,
+      turnStartedAt: info?.turn?.startedAt,
+      turnEndedAt: info?.turn?.endedAt,
+      clockOffsetMs,
+    }),
+  );
+  const prevWaitRef = useRef({
+    scrollKey,
+    eventsLen: events.length,
+    lastEventSeq,
+    liveTextLen: liveText.length,
+    liveThoughtLen: liveThought.length,
+    busy: !!busy,
+    clockOffsetMs,
+  });
+  const pw = prevWaitRef.current;
+  if (
+    pw.scrollKey !== scrollKey ||
+    pw.eventsLen !== events.length ||
+    pw.lastEventSeq !== lastEventSeq ||
+    pw.busy !== !!busy ||
+    (pw.clockOffsetMs === undefined && clockOffsetMs !== undefined)
+  ) {
+    lastChange.current = resolveWaitingSince({
+      events,
+      turnStartedAt: info?.turn?.startedAt,
+      turnEndedAt: info?.turn?.endedAt,
+      clockOffsetMs,
+    });
+    prevWaitRef.current = {
+      scrollKey,
+      eventsLen: events.length,
+      lastEventSeq,
+      liveTextLen: liveText.length,
+      liveThoughtLen: liveThought.length,
+      busy: !!busy,
+      clockOffsetMs,
+    };
+  } else if (pw.liveTextLen !== liveText.length || pw.liveThoughtLen !== liveThought.length) {
     lastChange.current = Date.now();
+    prevWaitRef.current = {
+      scrollKey,
+      eventsLen: events.length,
+      lastEventSeq,
+      liveTextLen: liveText.length,
+      liveThoughtLen: liveThought.length,
+      busy: !!busy,
+      clockOffsetMs,
+    };
   }
 
   // When paging back, remember the content height before, and restore the scroll position after inserting older messages so the view doesn't jump
@@ -3213,6 +3301,8 @@ export const ChatView = memo(function ChatView({
                   key={it.key}
                   block={it}
                   liveThought={it === tailBotProc && liveThought ? liveThought : undefined}
+                  liveThoughtTruncated={it === tailBotProc ? liveThoughtTruncated : undefined}
+                  clockOffsetMs={clockOffsetMs}
                   cwd={info?.cwd}
                   hostId={hostId}
                   sessionId={info?.id}
@@ -3226,6 +3316,8 @@ export const ChatView = memo(function ChatView({
                   running={it === tailGroup}
                   end={it.end}
                   liveThought={it === tailGroup && liveThought ? liveThought : undefined}
+                  liveThoughtTruncated={it === tailGroup ? liveThoughtTruncated : undefined}
+                  clockOffsetMs={clockOffsetMs}
                   cwd={info?.cwd}
                 />
               );
@@ -3412,20 +3504,42 @@ export const ChatView = memo(function ChatView({
               return <BotMemoryReceiptRow key={it.key} ev={it.ev} hostId={hostId} />;
           }
         })}
-        {!isBotChat && liveThought && !liveText && !tailGroup && <ActGroup key="live-think" items={[]} running end={null} liveThought={liveThought} />}
+        {!isBotChat && liveThought && !liveText && !tailGroup && (
+          <ActGroup
+            key="live-think"
+            items={[]}
+            running
+            end={null}
+            liveThought={liveThought}
+            liveThoughtTruncated={liveThoughtTruncated}
+            liveStartLocal={liveThoughtStartLocal}
+            clockOffsetMs={clockOffsetMs}
+          />
+        )}
         {isBotChat && liveThought && !liveText && !tailBotProc && (
           <BotProcessFold
             key="live-bot-think"
-            block={{ k: 'bot_process', key: 'live-bot-think', items: [], enginePrefixes: [], startTs: lastChange.current, endTs: null, hasFinalReply: false, running: true }}
+            block={{
+              k: 'bot_process',
+              key: 'live-bot-think',
+              items: [],
+              enginePrefixes: [],
+              startTs: liveThoughtStartLocal ?? lastChange.current,
+              endTs: null,
+              hasFinalReply: false,
+              running: true,
+            }}
             liveThought={liveThought}
+            liveThoughtTruncated={liveThoughtTruncated}
+            startTsIsLocal
             cwd={info?.cwd}
             hostId={hostId}
             sessionId={info?.id}
           />
         )}
-        {liveText.trim() && <LiveMarkdown text={liveText} />}
+        {liveText.trim() && <LiveMarkdown text={liveText} truncated={liveTextTruncated} />}
         {busy && !compactingTail && !liveText.trim() && !liveThought && !tailBotProc && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
-          <ModernWaiting key={lastChange.current} since={lastChange.current} starting={info?.status === 'starting'} />
+          <ModernWaiting key={`${scrollKey ?? ''}:${lastEventSeq}`} since={lastChange.current} starting={info?.status === 'starting'} />
         )}
         {hasVisibleContent && shownSyncState.phase !== 'none' && (
           shownSyncState.phase === 'error' ? (
