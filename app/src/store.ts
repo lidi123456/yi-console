@@ -44,7 +44,7 @@ import { getLang, getT, onLangChange, trErr } from './i18n';
 import { fmtAt } from './limit';
 import { isUnknownMethod, rpcErrorDetail, type ErrorDetail } from './rpcError';
 import { hubCall, onHubEvent, rpc, isTauri } from './transport';
-import { markSeen, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
+import { forgetHost, forgetSessions, markSeen, pruneHostSessions, recordChange, seedSideChatBaseline, unseenTurn } from './overview';
 import { dropHostBots, findBot, refreshBots } from './bots';
 import {
   dropRemoteDesktopHost,
@@ -1292,6 +1292,7 @@ function evictHost(hostId: string) {
     return { sessions, deploy, upgrades, toolJobs };
   });
   applySessionRemoval((r) => r.hostId === hostId);
+  forgetHost(hostId);
 }
 
 export async function refreshHosts() {
@@ -1371,6 +1372,7 @@ function isMainSessionVisible(hostId: string, sessionId: string): boolean {
 export async function refreshSessions(hostId: string) {
   try {
     const list = await rpc<SessionInfo[]>(hostId, 'session.list');
+    pruneHostSessions(hostId, list);
     seedSideChatBaseline(hostId, list);
     const before = new Map((state.sessions[hostId] ?? []).map((x) => [x.id, x]));
     const seenNow: { hostId: string; sessionId: string; endedAt: number }[] = [];
@@ -1999,7 +2001,7 @@ function applySessionRemoval(isRemovedSession: (ref: SessionRef) => boolean) {
   recentSessions = res.recent;
   past.splice(0, past.length, ...res.past);
   future.splice(0, future.length, ...res.future);
-  if (res.changedView) show(res.nextView);
+  if (res.changedView) show(res.nextView, { skipPrevSeen: true });
   syncNav();
 }
 
@@ -2008,6 +2010,7 @@ export function handleSessionsRemoved(hostId: string, sessionIds: string[]) {
   if (!sessionIds.length) return;
   const removed = new Set(sessionIds);
   applySessionRemoval((r) => r.hostId === hostId && removed.has(r.sessionId));
+  forgetSessions(hostId, sessionIds);
 }
 
 export function goBack() {
@@ -2083,11 +2086,13 @@ export function closeCliImportModal() {
   setState({ cliImportModal: null });
 }
 
-function show(view: View) {
+function show(view: View, opts?: { skipPrevSeen?: boolean }) {
   const prevView = state.view;
-  // A turn that ended while its session was open, or that the user opens now, has been seen (overview board)
+  // A turn that ended while its session was open, or that the user opens now, has been seen (overview board).
+  // Skip `prevView` when leaving a deleted or evicted session so it is not re-inserted into `ov-seen`.
+  const seenTargets = opts?.skipPrevSeen ? [view] : [prevView, view];
   markSeen(
-    [prevView, view].flatMap((v) => {
+    seenTargets.flatMap((v) => {
       if (v.kind !== 'session') return [];
       const info = sessionInfo(v.hostId, v.sessionId);
       if (info) return info.turn?.endedAt ? [{ hostId: v.hostId, sessionId: v.sessionId, endedAt: info.turn.endedAt }] : [];

@@ -3,7 +3,7 @@
 // (`markSeen` on navigation, `recordChange` on session.updated).
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { trErr } from './i18n';
-import { applyMarkSeen, applyMarkUnread, isTurnUnseen } from './sidebarStatus';
+import { applyMarkSeen, applyMarkUnread, isTurnUnseen, pruneHostSeen, pruneSeenKeys } from './sidebarStatus';
 import { isHostSession, isSideChatSession, type SessionInfo } from './types';
 import { lsGet, lsSet } from './util';
 
@@ -38,10 +38,13 @@ function signal() {
 const SEEN_KEY = 'ov-seen';
 const UNREAD_KEY = 'ov-unread';
 const SIDE_INIT_KEY = 'ov-seen-side-hosts';
+const FLOOR_KEY = 'ov-seen-floor';
 const seenSig = signal();
 let seen: Record<string, number> = lsGet(SEEN_KEY, {});
 /** Manual "Mark as Unread" overrides kept separate from `ov-seen` so SEEN_MAX eviction never drops older unread sessions */
 let manualUnread: Record<string, number> = lsGet(UNREAD_KEY, {});
+/** Per-host timestamp up to which turns count as seen after their `ov-seen` entries were evicted */
+let seenFloor: Record<string, number> = lsGet(FLOOR_KEY, {});
 /** Hosts whose existing side chats have been baselined on first sync (avoids client/host clock skew on upgrade) */
 let sideHostInit: Record<string, boolean> = lsGet(SIDE_INIT_KEY, {});
 /** Turns that ended before this device first ran this version count as seen, so old sessions don't flood the column */
@@ -55,13 +58,16 @@ const since: number = (() => {
 
 export function markSeen(items: { hostId: string; sessionId: string; endedAt?: number }[]) {
   if (!items.length) return;
-  const { seenChanged, unreadChanged } = applyMarkSeen(
+  const { seenChanged, unreadChanged, floorChanged } = applyMarkSeen(
     seen,
     manualUnread,
     items.map((it) => ({ key: key(it.hostId, it.sessionId), endedAt: it.endedAt })),
     Date.now(),
+    seenFloor,
   );
-  if (!seenChanged && !unreadChanged) return;
+  if (!seenChanged && !unreadChanged && !floorChanged) return;
+  // Write the floor before `seen` so another window never reads the shrunken `seen` without it
+  if (floorChanged) lsSet(FLOOR_KEY, seenFloor);
   if (seenChanged) lsSet(SEEN_KEY, seen);
   if (unreadChanged) lsSet(UNREAD_KEY, manualUnread);
   seenSig.bump();
@@ -71,6 +77,47 @@ export function markSeen(items: { hostId: string; sessionId: string; endedAt?: n
 export function markUnread(hostId: string, sessionId: string, endedAt: number) {
   if (!applyMarkUnread(manualUnread, key(hostId, sessionId), endedAt)) return;
   lsSet(UNREAD_KEY, manualUnread);
+  seenSig.bump();
+}
+
+/** Drop read/unread records for deleted sessions so they stop occupying `ov-seen` / `ov-unread` slots */
+export function forgetSessions(hostId: string, sessionIds: readonly string[]) {
+  if (!sessionIds.length) return;
+  const { seenChanged, unreadChanged } = pruneSeenKeys(
+    seen,
+    manualUnread,
+    sessionIds.map((id) => key(hostId, id)),
+  );
+  if (!seenChanged && !unreadChanged) return;
+  if (seenChanged) lsSet(SEEN_KEY, seen);
+  if (unreadChanged) lsSet(UNREAD_KEY, manualUnread);
+  seenSig.bump();
+}
+
+/** Reconcile one host's read/unread records against its full `session.list`, removing sessions deleted elsewhere */
+export function pruneHostSessions(hostId: string, sessions: readonly SessionInfo[]) {
+  const live = new Set(sessions.map((s) => key(hostId, s.id)));
+  const { seenChanged, unreadChanged } = pruneHostSeen(seen, manualUnread, seenFloor, sideHostInit, hostId, live);
+  if (!seenChanged && !unreadChanged) return;
+  if (seenChanged) lsSet(SEEN_KEY, seen);
+  if (unreadChanged) lsSet(UNREAD_KEY, manualUnread);
+  seenSig.bump();
+}
+
+/** Drop all per-host read/unread state when a host is removed */
+export function forgetHost(hostId: string) {
+  const { seenChanged, unreadChanged, floorChanged, sideInitChanged } = pruneHostSeen(
+    seen,
+    manualUnread,
+    seenFloor,
+    sideHostInit,
+    hostId,
+  );
+  if (!seenChanged && !unreadChanged && !floorChanged && !sideInitChanged) return;
+  if (seenChanged) lsSet(SEEN_KEY, seen);
+  if (unreadChanged) lsSet(UNREAD_KEY, manualUnread);
+  if (floorChanged) lsSet(FLOOR_KEY, seenFloor);
+  if (sideInitChanged) lsSet(SIDE_INIT_KEY, sideHostInit);
   seenSig.bump();
 }
 
@@ -97,6 +144,7 @@ export function unseenTurn(hostId: string, s: SessionInfo): boolean {
     endedAt: s.turn?.endedAt,
     seenAt: seen[k],
     manualUnreadAt: manualUnread[k],
+    floorAt: seenFloor[hostId],
     since,
     isSideChat: isSideChatSession(s),
     sideHostInitialized: !!sideHostInit[hostId],
@@ -172,6 +220,9 @@ if (typeof window !== 'undefined') {
       seenSig.bump();
     } else if (e.key === UNREAD_KEY) {
       manualUnread = lsGet(UNREAD_KEY, {});
+      seenSig.bump();
+    } else if (e.key === FLOOR_KEY) {
+      seenFloor = lsGet(FLOOR_KEY, {});
       seenSig.bump();
     } else if (e.key === SIDE_INIT_KEY) {
       sideHostInit = lsGet(SIDE_INIT_KEY, {});

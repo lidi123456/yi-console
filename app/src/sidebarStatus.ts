@@ -88,19 +88,30 @@ export function pickGroupSummary(cur: GroupSummaryKind | null, next: GroupSummar
   return cur;
 }
 
-export const SEEN_MAX = 400;
+export const SEEN_MAX = 1000;
 export const MANUAL_UNREAD_MAX = 200;
 
-/** Record seen timestamps and clear any matching manual unread marks; caps `seen` at `maxEntries`. */
+/** Host part of an `ov-seen` key (`${hostId}::${sessionId}`); session ids never contain `::`. */
+export function seenKeyHost(k: string): string {
+  const i = k.lastIndexOf('::');
+  return i < 0 ? '' : k.slice(0, i);
+}
+
+/** Record seen timestamps and clear any matching manual unread marks; caps `seen` at `maxEntries`.
+ *  Evicting an entry would make its session unread again (and a just-marked old turn would be evicted at once,
+ *  so "Mark read" appeared to do nothing), so `floor` keeps, per host, the newest evicted timestamp:
+ *  every turn of that host ending at or before it counts as seen. */
 export function applyMarkSeen(
   seen: Record<string, number>,
   manualUnread: Record<string, number>,
   items: readonly { key: string; endedAt?: number }[],
   now: number,
+  floor: Record<string, number> = {},
   maxEntries = SEEN_MAX,
-): { seenChanged: boolean; unreadChanged: boolean } {
+): { seenChanged: boolean; unreadChanged: boolean; floorChanged: boolean } {
   let seenChanged = false;
   let unreadChanged = false;
+  let floorChanged = false;
   for (const it of items) {
     const val = Math.max(seen[it.key] ?? 0, it.endedAt ?? now);
     if (seen[it.key] !== val) {
@@ -116,10 +127,17 @@ export function applyMarkSeen(
     const keys = Object.keys(seen);
     if (keys.length > maxEntries) {
       keys.sort((a, b) => seen[a] - seen[b]);
-      for (const k of keys.slice(0, keys.length - maxEntries)) delete seen[k];
+      for (const k of keys.slice(0, keys.length - maxEntries)) {
+        const h = seenKeyHost(k);
+        if (h && seen[k] > (floor[h] ?? 0)) {
+          floor[h] = seen[k];
+          floorChanged = true;
+        }
+        delete seen[k];
+      }
     }
   }
-  return { seenChanged, unreadChanged };
+  return { seenChanged, unreadChanged, floorChanged };
 }
 
 /** Record a manual unread mark in a dedicated map so `ov-seen` LRU eviction never drops older unread sessions. */
@@ -140,21 +158,84 @@ export function applyMarkUnread(
   return true;
 }
 
+/** Drop specific `hostId::sessionId` entries from `seen` and `manualUnread` (e.g. after session deletion). */
+export function pruneSeenKeys(
+  seen: Record<string, number>,
+  manualUnread: Record<string, number>,
+  keys: readonly string[],
+): { seenChanged: boolean; unreadChanged: boolean } {
+  let seenChanged = false;
+  let unreadChanged = false;
+  for (const k of keys) {
+    if (k in seen) {
+      delete seen[k];
+      seenChanged = true;
+    }
+    if (k in manualUnread) {
+      delete manualUnread[k];
+      unreadChanged = true;
+    }
+  }
+  return { seenChanged, unreadChanged };
+}
+
+/** Drop stale entries for one host when syncing its full `session.list` (`liveKeys` provided),
+ *  or drop all per-host read/unread state when the host itself is removed (`liveKeys` omitted). */
+export function pruneHostSeen(
+  seen: Record<string, number>,
+  manualUnread: Record<string, number>,
+  floor: Record<string, number>,
+  sideHostInit: Record<string, boolean>,
+  hostId: string,
+  liveKeys?: ReadonlySet<string>,
+): { seenChanged: boolean; unreadChanged: boolean; floorChanged: boolean; sideInitChanged: boolean } {
+  let seenChanged = false;
+  let unreadChanged = false;
+  let floorChanged = false;
+  let sideInitChanged = false;
+  for (const k of Object.keys(seen)) {
+    if (seenKeyHost(k) === hostId && (!liveKeys || !liveKeys.has(k))) {
+      delete seen[k];
+      seenChanged = true;
+    }
+  }
+  for (const k of Object.keys(manualUnread)) {
+    if (seenKeyHost(k) === hostId && (!liveKeys || !liveKeys.has(k))) {
+      delete manualUnread[k];
+      unreadChanged = true;
+    }
+  }
+  if (!liveKeys) {
+    if (hostId in floor) {
+      delete floor[hostId];
+      floorChanged = true;
+    }
+    if (hostId in sideHostInit) {
+      delete sideHostInit[hostId];
+      sideInitChanged = true;
+    }
+  }
+  return { seenChanged, unreadChanged, floorChanged, sideInitChanged };
+}
+
 /** Whether a session's latest completed turn is unseen on this device (explicit manual unread overrides `since` and `seen`). */
 export function isTurnUnseen(params: {
   endedAt?: number;
   seenAt?: number;
   manualUnreadAt?: number;
+  /** Per-host floor left by `ov-seen` eviction (see `applyMarkSeen`) */
+  floorAt?: number;
   since: number;
   isSideChat: boolean;
   sideHostInitialized: boolean;
 }): boolean {
-  const { endedAt, seenAt, manualUnreadAt, since, isSideChat, sideHostInitialized } = params;
+  const { endedAt, seenAt, manualUnreadAt, floorAt, since, isSideChat, sideHostInitialized } = params;
   if (!endedAt) return false;
   if (manualUnreadAt !== undefined && endedAt >= manualUnreadAt) return true;
+  const mark = Math.max(seenAt ?? 0, floorAt ?? 0);
   if (isSideChat) {
     if (!sideHostInitialized) return false;
-    return endedAt > (seenAt ?? 0);
+    return endedAt > mark;
   }
-  return endedAt > Math.max(since, seenAt ?? 0);
+  return endedAt > Math.max(since, mark);
 }

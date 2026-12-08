@@ -9,6 +9,8 @@ import {
   isTerminalLiveSession,
   isTurnUnseen,
   pickGroupSummary,
+  pruneHostSeen,
+  pruneSeenKeys,
   resolveMainStatus,
   SEEN_MAX,
   sessionStatusClass,
@@ -202,5 +204,84 @@ describe('sidebarStatus', () => {
       isTurnUnseen({ endedAt: oldEndedAt, seenAt: seen[oldKey], manualUnreadAt: manualUnread[oldKey], since, isSideChat: false, sideHostInitialized: true }),
       false,
     );
+  });
+
+  test('marking an old turn read survives SEEN_MAX eviction, and evicted sessions stay read', () => {
+    assert.equal(SEEN_MAX, 1000);
+    const since = 2_000_000;
+    const seen = {};
+    const manualUnread = {};
+    const floor = {};
+    const batch = [];
+    for (let i = 0; i < SEEN_MAX; i++) batch.push({ key: `h1::s-${i}`, endedAt: since + 1_000 + i });
+    applyMarkSeen(seen, manualUnread, batch, since + 10_000, floor);
+    assert.equal(Object.keys(seen).length, SEEN_MAX);
+
+    // An unseen turn older than every recorded one (but after `since`)
+    const oldKey = 'h1::old';
+    const oldEndedAt = since + 500;
+    const unseen = (k, endedAt, isSideChat = false) =>
+      isTurnUnseen({ endedAt, seenAt: seen[k], manualUnreadAt: manualUnread[k], floorAt: floor.h1, since, isSideChat, sideHostInitialized: true });
+    assert.equal(unseen(oldKey, oldEndedAt), true);
+
+    // Marking it read evicts its own entry immediately; the floor keeps it read (for both main and side chats)
+    const res = applyMarkSeen(seen, manualUnread, [{ key: oldKey, endedAt: oldEndedAt }], since + 20_000, floor);
+    assert.equal(oldKey in seen, false);
+    assert.equal(res.floorChanged, true);
+    assert.equal(unseen(oldKey, oldEndedAt), false);
+    assert.equal(unseen(oldKey, oldEndedAt, true), false);
+
+    // Sessions evicted by newer marks stay read, while a newer turn on them is unread again
+    applyMarkSeen(seen, manualUnread, [{ key: 'h1::new', endedAt: since + 9_000 }], since + 30_000, floor);
+    assert.equal('h1::s-0' in seen, false);
+    assert.equal(unseen('h1::s-0', since + 1_000), false);
+    assert.equal(unseen('h1::s-0', since + 50_000), true);
+
+    // Floors are per host
+    assert.equal(floor.h2, undefined);
+  });
+
+  test('pruneSeenKeys removes deleted sessions from seen and manualUnread idempotently', () => {
+    const seen = { 'h1::a': 100, 'h1::b': 200, 'h2::a': 300 };
+    const manualUnread = { 'h1::a': 100, 'h1::c': 250, 'h2::a': 300 };
+
+    const first = pruneSeenKeys(seen, manualUnread, ['h1::a', 'h1::c']);
+    assert.deepEqual(first, { seenChanged: true, unreadChanged: true });
+    assert.deepEqual(seen, { 'h1::b': 200, 'h2::a': 300 });
+    assert.deepEqual(manualUnread, { 'h2::a': 300 });
+
+    const second = pruneSeenKeys(seen, manualUnread, ['h1::a', 'h1::missing']);
+    assert.deepEqual(second, { seenChanged: false, unreadChanged: false });
+  });
+
+  test('pruneHostSeen reconciles a host against liveKeys and clears all host state on host removal', () => {
+    const seen = { 'h1::live': 100, 'h1::dead': 90, 'h2::keep': 200 };
+    const manualUnread = { 'h1::live': 100, 'h1::dead': 90, 'h2::keep': 200 };
+    const floor = { h1: 80, h2: 50 };
+    const sideHostInit = { h1: true, h2: true };
+
+    // Full session.list sync drops deleted entries for h1 only and keeps floor + sideHostInit
+    const synced = pruneHostSeen(seen, manualUnread, floor, sideHostInit, 'h1', new Set(['h1::live']));
+    assert.deepEqual(synced, { seenChanged: true, unreadChanged: true, floorChanged: false, sideInitChanged: false });
+    assert.deepEqual(seen, { 'h1::live': 100, 'h2::keep': 200 });
+    assert.deepEqual(manualUnread, { 'h1::live': 100, 'h2::keep': 200 });
+    assert.deepEqual(floor, { h1: 80, h2: 50 });
+    assert.deepEqual(sideHostInit, { h1: true, h2: true });
+
+    // Re-running with the same liveKeys is a no-op
+    assert.deepEqual(pruneHostSeen(seen, manualUnread, floor, sideHostInit, 'h1', new Set(['h1::live'])), {
+      seenChanged: false,
+      unreadChanged: false,
+      floorChanged: false,
+      sideInitChanged: false,
+    });
+
+    // Host removal drops every per-host structure for h1 while leaving h2 untouched
+    const evicted = pruneHostSeen(seen, manualUnread, floor, sideHostInit, 'h1');
+    assert.deepEqual(evicted, { seenChanged: true, unreadChanged: true, floorChanged: true, sideInitChanged: true });
+    assert.deepEqual(seen, { 'h2::keep': 200 });
+    assert.deepEqual(manualUnread, { 'h2::keep': 200 });
+    assert.deepEqual(floor, { h2: 50 });
+    assert.deepEqual(sideHostInit, { h2: true });
   });
 });
