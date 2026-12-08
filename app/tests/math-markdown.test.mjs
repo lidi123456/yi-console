@@ -35,7 +35,7 @@ describe('mathMarkdown and CJK bold punctuation extensions', () => {
     const md = [
       '比如 $12 = 2 \\times 2 \\times 3$，以及单数字 $0$ 到 $1$。',
       '',
-      '行内括号公式 \\(E = mc^2\\)，还有**黎曼 $\\zeta$ 函数**和 $-2, -4, -6 \\dots$。',
+      '还有**黎曼 $\\zeta$ 函数**和 $-2, -4, -6 \\dots$。',
       '',
       '- 高斯：约为 $\\frac{N}{\\ln N}$。',
       '- 欧拉：把所有自然数的倒数次方加起来：',
@@ -47,9 +47,9 @@ describe('mathMarkdown and CJK bold punctuation extensions', () => {
       '> \\sum_{n=1}^{\\infty} \\frac{1}{n^s}',
       '> $$',
       '',
-      '\\[',
+      '$$',
       '\\int_{-\\infty}^{\\infty} e^{-x^2} dx = \\sqrt{\\pi}',
-      '\\]',
+      '$$',
       '',
       '```math',
       'a^2 + b^2 = c^2',
@@ -63,7 +63,6 @@ describe('mathMarkdown and CJK bold punctuation extensions', () => {
         [false, '12 = 2 \\times 2 \\times 3'],
         [false, '0'],
         [false, '1'],
-        [false, 'E = mc^2'],
         [false, '\\zeta'],
         [false, '-2, -4, -6 \\dots'],
         [false, '\\frac{N}{\\ln N}'],
@@ -78,6 +77,29 @@ describe('mathMarkdown and CJK bold punctuation extensions', () => {
     assert.doesNotMatch(html, /加起来：<br>\s*<span class="md-math-block"/);
     assert.doesNotMatch(html, /<span class="md-math-block"[^>]+><\/span>\s*<br>\s*欧拉惊奇地发现/);
     assert.match(html, /<blockquote>[\s\S]*<div class="md-math-block"/);
+  });
+
+  test('leaves CommonMark escaped brackets and parens as literal text', () => {
+    const md = [
+      '4. **\\[LOW\\] ri-3：重连 `refreshSessions` 同步清理过期非活跃占位**',
+      '   - `store.ts`：清理过期占位',
+      '',
+      '5. \\[LOW\\] **ri-4：RTT 中点时钟校准，防止慢速 bulk 历史拉取污染偏移**',
+      '   - `sessionStream.ts`：校准偏移',
+      '',
+      '索引 arr\\[i\\]，说明 \\(optional\\) 与 \\(E = mc^2\\)，中文**\\[LOW\\]**标签。',
+      '',
+      '\\[',
+      '\\int_{-\\infty}^{\\infty} e^{-x^2} dx = \\sqrt{\\pi}',
+      '\\]',
+    ].join('\n');
+
+    const { html, maths } = parseWithMath(md);
+    assert.equal(maths.length, 0);
+    assert.doesNotMatch(html, /md-math-block|md-math-inline/);
+    assert.match(html, /<strong>\[LOW\] ri-3：重连 <code>refreshSessions<\/code> 同步清理过期非活跃占位<\/strong>/);
+    assert.match(html, /\[LOW\] <strong>ri-4：RTT 中点时钟校准，防止慢速 bulk 历史拉取污染偏移<\/strong>/);
+    assert.match(html, /索引 arr\[i\]，说明 \(optional\) 与 \(E = mc\^2\)，中文<strong>\[LOW\]<\/strong>标签。/);
   });
 
   test('keeps unclosed math fences and latex/tex code fences as code blocks', () => {

@@ -45,20 +45,6 @@ function findClosingDoubleDollar(src: string, start: number): number {
   return -1;
 }
 
-function findClosingBracketCommand(src: string, start: number, closeChar: ']' | ')', singleBlock: boolean): number {
-  for (let i = start; i < src.length - 1; i++) {
-    if (singleBlock && src[i] === '\n') {
-      const rest = src.slice(i + 1);
-      if (/^[ \t]*\r?\n/.test(rest)) return -1;
-    }
-    if (src[i] === '\\') {
-      if (src[i + 1] === closeChar) return i;
-      i++;
-    }
-  }
-  return -1;
-}
-
 function findClosingBackticksOnLine(src: string, idx: number): number {
   let ticks = 0;
   while (src[idx + ticks] === '`') ticks++;
@@ -115,17 +101,6 @@ function matchBlockMath(src: string): { raw: string; tex: string } | null {
     return { raw: src.slice(0, close + 2 + tail[0].length), tex: body };
   }
 
-  const br = /^ {0,3}\\\[/.exec(src);
-  if (br) {
-    const close = findClosingBracketCommand(src, br[0].length, ']', false);
-    if (close < 0) return null;
-    const body = src.slice(br[0].length, close).trim();
-    if (!body) return null;
-    const tail = /^[ \t]*(?:\r?\n|$)/.exec(src.slice(close + 2));
-    if (!tail) return null;
-    return { raw: src.slice(0, close + 2 + tail[0].length), tex: body };
-  }
-
   return null;
 }
 
@@ -141,7 +116,7 @@ function prevTokenInfo(tokens?: Token[]): { char: string; escapedDollar: boolean
 function matchInlineMath(src: string, tokens?: Token[]): { raw: string; tex: string; display: boolean } | null {
   const prev = prevTokenInfo(tokens);
 
-  // Consume single surrounding newlines around inline-context $$...$$ or \[...\] (e.g. inside list items) so breaks:true does not emit <br>
+  // Consume single surrounding newlines around inline-context $$...$$ (e.g. inside list items) so breaks:true does not emit <br>
   const leadMatch = /^\r?\n[ \t]*/.exec(src);
   const afterLeadIdx = leadMatch ? leadMatch[0].length : 0;
   const bodySlice = afterLeadIdx ? src.slice(afterLeadIdx) : src;
@@ -161,31 +136,7 @@ function matchInlineMath(src: string, tokens?: Token[]): { raw: string; tex: str
     }
   }
 
-  if (bodySlice.startsWith('\\[') && (leadMatch || !prev.escapedDollar)) {
-    const close = findClosingBracketCommand(bodySlice, 2, ']', false);
-    if (close >= 0) {
-      const tex = bodySlice.slice(2, close).trim();
-      if (tex) {
-        const tail = /^(?:[ \t]*\r?\n(?![ \t]*\r?\n))?/.exec(bodySlice.slice(close + 2));
-        return {
-          raw: src.slice(0, afterLeadIdx + close + 2 + (tail?.[0].length ?? 0)),
-          tex,
-          display: true,
-        };
-      }
-    }
-  }
-
   if (leadMatch) return null;
-
-  if (src.startsWith('\\(')) {
-    const close = findClosingBracketCommand(src, 2, ')', true);
-    if (close >= 0) {
-      const tex = src.slice(2, close).trim();
-      if (tex) return { raw: src.slice(0, close + 2), tex, display: false };
-    }
-    return null;
-  }
 
   if (src[0] === '$' && !prev.escapedDollar) {
     const end = findInlineSingleDollarEnd(src, prev.char);
@@ -204,16 +155,6 @@ function maskMathForEmStrong(src: string): string {
   let i = 0;
   while (i < src.length) {
     if (src[i] === '\\') {
-      if (src[i + 1] === '[' || src[i + 1] === '(') {
-        const closeChar = src[i + 1] === '[' ? ']' : ')';
-        const close = findClosingBracketCommand(src, i + 2, closeChar, closeChar === ')');
-        if (close >= 0) {
-          const len = close + 2 - i;
-          out += '[' + 'a'.repeat(len - 2) + ']';
-          i = close + 2;
-          continue;
-        }
-      }
       out += src.slice(i, i + 2);
       i += 2;
       continue;
@@ -268,14 +209,6 @@ function findCjkStrongClose(src: string): number {
   while (i < src.length - 1) {
     const ch = src[i];
     if (ch === '\\') {
-      if (src[i + 1] === '[' || src[i + 1] === '(') {
-        const closeChar = src[i + 1] === '[' ? ']' : ')';
-        const close = findClosingBracketCommand(src, i + 2, closeChar, closeChar === ')');
-        if (close >= 0) {
-          i = close + 2;
-          continue;
-        }
-      }
       i += 2;
       continue;
     }
@@ -324,13 +257,13 @@ export function isClosedMathFence(raw: string): boolean {
   );
 }
 
-/** Build marked extensions and hooks for LaTeX math ($...$, $$...$$, \(...\), \[...\]) and CJK bold punctuation (**“...”**) */
+/** Build marked extensions and hooks for LaTeX math ($...$, $$...$$) and CJK bold punctuation (**“...”**) */
 export function createMathMarkdownExtensions(marker: string, maths: MathItem[]): MarkedExtension {
   const mathBlock: TokenizerAndRendererExtension = {
     name: 'mathBlock',
     level: 'block',
     start(src: string) {
-      const re = /\r?\n(?= {0,3}(?:\$\$|\\\[))/g;
+      const re = /\r?\n(?= {0,3}\$\$)/g;
       let m: RegExpExecArray | null;
       while ((m = re.exec(src))) {
         if (matchBlockMath(src.slice(m.index + m[0].length))) return m.index;
@@ -354,7 +287,7 @@ export function createMathMarkdownExtensions(marker: string, maths: MathItem[]):
     level: 'inline',
     start(src: string) {
       let best = Infinity;
-      const nlRe = /\r?\n[ \t]*(?:\$\$|\\\[)/g;
+      const nlRe = /\r?\n[ \t]*\$\$/g;
       let nlMatch: RegExpExecArray | null;
       while ((nlMatch = nlRe.exec(src))) {
         if (matchInlineMath(src.slice(nlMatch.index))) {
@@ -364,10 +297,6 @@ export function createMathMarkdownExtensions(marker: string, maths: MathItem[]):
       }
       for (let i = 0; i < src.length && i < best; i++) {
         if (src[i] === '$' && !isEscaped(src, i)) {
-          best = i;
-          break;
-        }
-        if (src[i] === '\\' && (src[i + 1] === '[' || src[i + 1] === '(') && !isEscaped(src, i)) {
           best = i;
           break;
         }

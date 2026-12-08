@@ -173,6 +173,9 @@ try {
     const ANTI_FP_AND_TABLE = [
       'Price $5 to $20, $5 with `$`, env $HOME/$USER, code `$x$`, math $x = 1$.',
       '',
+      '4. **\\[LOW\\] ri-3：重连 `refreshSessions` 同步清理过期非活跃占位**',
+      '5. \\[LOW\\] **ri-4：RTT 中点时钟校准（\\(optional\\)）**',
+      '',
       '| 函数 | 公式 |',
       '| :--- | :--- |',
       '| 素数计数 | $\\frac{N}{\\ln N}$ |',
@@ -181,6 +184,24 @@ try {
 
     await set(ANTI_FP_AND_TABLE, false);
     await page.waitForFunction(() => document.querySelectorAll('.msg-assistant .katex').length === 3);
+    const escapedBracketCheck = await page.evaluate(() => {
+      const root = document.querySelector('.msg-assistant');
+      const items = Array.from(root.querySelectorAll('ol > li')).map((li) => ({
+        text: li.textContent?.trim() ?? '',
+        mathBlocks: li.querySelectorAll('.md-math-wrap, .md-math-block, .katex').length,
+      }));
+      return {
+        katexCount: root.querySelectorAll('.katex').length,
+        displayCount: root.querySelectorAll('.md-math-wrap').length,
+        items,
+      };
+    });
+    assert.equal(escapedBracketCheck.katexCount, 3);
+    assert.equal(escapedBracketCheck.displayCount, 0);
+    assert.deepEqual(escapedBracketCheck.items, [
+      { text: '[LOW] ri-3：重连 refreshSessions 同步清理过期非活跃占位', mathBlocks: 0 },
+      { text: '[LOW] ri-4：RTT 中点时钟校准（(optional)）', mathBlocks: 0 },
+    ]);
     const tableWrap = page.locator('.msg-assistant .md-table-wrap');
     await tableWrap.hover();
     const tableCopyBtn = tableWrap.locator('.table-copy-btn');
