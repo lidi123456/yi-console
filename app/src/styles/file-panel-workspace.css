@@ -107,7 +107,15 @@
 .wp-ftab.active {
   color: var(--text);
   border-bottom-color: var(--accent);
-  /* When the tab bar is narrower than the current tab, shrink the tab to the bar width and ellipsize the name so the whole tab stays visible */
+}
+/* Keep a single active tab shrinkable on very narrow bars without using a % max-width (a % inside min(180px, 100%)
+   causes Chromium's intrinsic sizing of flex: 0 1 auto .wp-filetabs to expand to the untruncated label width, pushing `+` away) */
+.wp-ftab.active:only-child {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+/* When multiple tabs already overflow the strip, .wp-filetabs has a definite squeezed width so 100% safely caps an active tab on ultra-narrow bars */
+.wp-filetabs.is-overflow .wp-ftab.active {
   max-width: min(180px, 100%);
 }
 .wp-ftab > svg,
@@ -1490,6 +1498,9 @@ body.resizing .wp-merge-sash {
   }
   .wp-ftab {
     max-width: 140px;
+  }
+  .wp-filetabs.is-overflow .wp-ftab.active {
+    max-width: min(140px, 100%);
   }
   .wp-ftab-x {
     visibility: visible;

@@ -103,7 +103,7 @@ export function TabBar({
   return (
     <div className="wp-top wp-tabbar" onDoubleClick={(e) => e.target === e.currentTarget && newUntitled()}>
       <div
-        className={`wp-filetabs ${tabsMoreRight ? 'fade-r' : ''}`}
+        className={`wp-filetabs ${tabsOverflow ? 'is-overflow' : ''} ${tabsMoreRight ? 'fade-r' : ''}`}
         role="tablist"
         aria-label={tx('openFiles')}
         ref={tabsRef}

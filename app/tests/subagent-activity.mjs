@@ -87,6 +87,11 @@ try {
     await page.locator('.sub-pane').waitFor();
     await page.locator('.wp-ftab-subagent').waitFor();
     assert.equal(await page.locator('.wp-ftab').count(), 2, 'subagent tab coexists with code file tab');
+    const lastTabBox = await page.locator('.wp-ftab').last().boundingBox();
+    const plusBtnBox = await page.locator('.wp-tab-new').boundingBox();
+    assert.ok(lastTabBox && plusBtnBox, 'expected tab and plus button bounding boxes');
+    const plusGap = plusBtnBox.x - (lastTabBox.x + lastTabBox.width);
+    assert.ok(plusGap >= 0 && plusGap <= 12, `expected '+' right next to last tab, got gap=${plusGap}px`);
     const panelBox = await page.locator('.file-panel').boundingBox();
     assert.ok(panelBox && panelBox.width >= 480, `expected FilePanel width >= 480px, got ${panelBox?.width}`);
     assert.match(await page.locator('.bg-inspect-btn').first().innerText(), /查看中/);
@@ -182,6 +187,17 @@ try {
     await page.evaluate(() => window.fixtureSetTheme('dark'));
     await page.waitForTimeout(100);
     await saveShot(page, '03-subagent-desktop-dark.png');
+
+    // Single long active subagent tab: '+' must still sit right next to the tab (no ghost gap from % max-width)
+    while ((await page.locator('.wp-ftab').count()) > 1) {
+      await page.locator('.wp-ftab:not(.active) .wp-ftab-x').first().click({ force: true });
+    }
+    assert.equal(await page.locator('.wp-ftab').count(), 1);
+    const soloTabBox = await page.locator('.wp-ftab').first().boundingBox();
+    const soloPlusBox = await page.locator('.wp-tab-new').boundingBox();
+    assert.ok(soloTabBox && soloPlusBox, 'expected solo tab and plus button bounding boxes');
+    const soloGap = soloPlusBox.x - (soloTabBox.x + soloTabBox.width);
+    assert.ok(soloGap >= 0 && soloGap <= 12, `expected '+' right next to solo long tab, got gap=${soloGap}px`);
 
     assert.deepEqual(errors, [], `desktop page errors: ${errors.join('; ')}`);
     await ctx.close();
