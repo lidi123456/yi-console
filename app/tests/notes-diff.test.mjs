@@ -9,6 +9,7 @@ import {
   splitLiveDoc,
 } from '../src/components/notes/noteDiff.ts';
 import { markdownToTiptapDoc, tiptapDocToMarkdown } from '../src/components/notes/noteMarkdown.ts';
+import { buildDiagramPresetSkeletons, mermaidToExcalidrawSkeletons } from '../src/components/notes/diagramTemplates.ts';
 
 describe('notes noteDiff and splitLiveDoc', () => {
   it('promotes existing leading H1 when enabled and preserves newly typed H1 when promoteLeadingH1 is false', () => {
@@ -85,6 +86,9 @@ describe('notes rich WYSIWYG Markdown <-> Tiptap codec', () => {
       '- [x] Completed task',
       '- [ ] Pending task',
       '',
+      '1. First ordered item',
+      '2. Second ordered item',
+      '',
       '![Whiteboard](attachments/board-1.excalidraw.png)',
       '',
       '![[../assets/board-2.excalidraw.png]]',
@@ -116,6 +120,7 @@ describe('notes rich WYSIWYG Markdown <-> Tiptap codec', () => {
       'heading',
       'paragraph',
       'taskList',
+      'orderedList',
       'noteWhiteboard',
       'noteWhiteboard',
       'noteMermaid',
@@ -130,6 +135,7 @@ describe('notes rich WYSIWYG Markdown <-> Tiptap codec', () => {
     assert.ok(out.includes('**bold with **') || out.includes('**`inlineCode`**') || out.includes('`inlineCode`'), out);
     assert.ok(out.includes('[[Roadmap]]') && out.includes('[[Spec|Full Spec]]'), out);
     assert.ok(out.includes('- [x] Completed task') && out.includes('- [ ] Pending task'), out);
+    assert.ok(out.includes('1. First ordered item') && out.includes('2. Second ordered item'), out);
     assert.ok(out.includes('![Whiteboard](attachments/board-1.excalidraw.png)'), out);
     assert.ok(out.includes('![[../assets/board-2.excalidraw.png]]'), out);
     assert.ok(out.includes('```mermaid\nflowchart LR\n  A --> B\n```'), out);
@@ -137,5 +143,42 @@ describe('notes rich WYSIWYG Markdown <-> Tiptap codec', () => {
     assert.ok(out.includes('const ignored = "$$not_math$$ [[NotALink]]";'), out);
     assert.ok(out.includes('| Name | Value |\n| --- | --- |\n| alpha | 1 |'), out);
     assert.ok(out.includes('---'), out);
+  });
+});
+
+describe('notes draggable Excalidraw diagram presets and Mermaid converter', () => {
+  it('builds bound engineering-style flowchart and sequence presets', () => {
+    const flow = buildDiagramPresetSkeletons('flowchart', { dark: false });
+    const flowShapes = flow.filter((e) => e.type === 'rectangle' || e.type === 'diamond');
+    const flowArrows = flow.filter((e) => e.type === 'arrow');
+    assert.equal(flowShapes.length, 5);
+    assert.equal(flowArrows.length, 5);
+    assert.ok(flowShapes.every((e) => e.roughness === 0));
+    assert.ok(flowArrows.every((e) => Boolean(e.start) && Boolean(e.end)));
+
+    const seq = buildDiagramPresetSkeletons('sequence', { dark: true });
+    assert.equal(seq.filter((e) => e.type === 'rectangle').length, 3);
+    assert.equal(seq.filter((e) => e.type === 'line').length, 3);
+    assert.equal(seq.filter((e) => e.type === 'arrow').length, 4);
+  });
+
+  it('converts Mermaid flowcharts and sequence diagrams into draggable Excalidraw skeletons', () => {
+    const fc = mermaidToExcalidrawSkeletons(
+      'flowchart LR\n  A[Start] --> B{Auth?}\n  B -->|Yes| C[Run]\n  B -->|No| D[Reject]\n',
+    );
+    assert.equal(fc.filter((e) => e.type === 'rectangle').length, 3);
+    assert.equal(fc.filter((e) => e.type === 'diamond').length, 1);
+    const arrows = fc.filter((e) => e.type === 'arrow');
+    assert.equal(arrows.length, 3);
+    assert.ok(arrows.some((a) => a.label?.text === 'Yes'));
+
+    const sq = mermaidToExcalidrawSkeletons(
+      'sequenceDiagram\n  participant C as Client\n  participant S as Server\n  C->>S: Request\n  S-->>C: Response\n',
+    );
+    assert.equal(sq.filter((e) => e.type === 'rectangle').length, 2);
+    assert.equal(sq.filter((e) => e.type === 'line').length, 2);
+    const seqArrows = sq.filter((e) => e.type === 'arrow');
+    assert.equal(seqArrows.length, 2);
+    assert.equal(seqArrows[1].strokeStyle, 'dashed');
   });
 });

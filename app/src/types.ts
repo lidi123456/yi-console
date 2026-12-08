@@ -137,8 +137,8 @@ export interface SessionInfo {
   /** Selected account profile id and display label for AI sessions */
   accountId?: string | null;
   accountLabel?: string | null;
-  /** MCP servers served by a desktop client (the Bot tools) */
-  clientMcp?: { name: string; clientId: string }[];
+  /** MCP servers served by a desktop client (e.g. `yi_notes` or Bot tools) */
+  clientMcp?: SessionClientMcp[];
   appendSystemPrompt?: string;
   /** Per-turn hidden git checkpoints captured around structured turns */
   checkpoints?: TurnCheckpoint[];
@@ -187,6 +187,13 @@ export interface TurnCheckpoint {
   added: number;
   deleted: number;
   paths?: string[];
+}
+
+export interface SessionClientMcp {
+  name: string;
+  clientId: string;
+  tools?: unknown[];
+  offline?: Record<string, string>;
 }
 
 export interface BotLink {

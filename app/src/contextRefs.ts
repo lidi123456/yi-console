@@ -123,6 +123,170 @@ function pickTag(body: string): string {
   return tag;
 }
 
+const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp)$/i;
+const REMOTE_URL_RE = /^(?:https?:\/\/|data:|\/\/|file:|blob:)/i;
+
+function stripInlineCodeSpans(line: string): string {
+  let out = '';
+  let i = 0;
+  while (i < line.length) {
+    if (line[i] === '`') {
+      let n = 0;
+      while (i + n < line.length && line[i + n] === '`') n++;
+      let j = i + n;
+      let end = -1;
+      while (j < line.length) {
+        if (line[j] === '`') {
+          let m = 0;
+          while (j + m < line.length && line[j + m] === '`') m++;
+          if (m === n) {
+            end = j + m;
+            break;
+          }
+          j += m;
+          continue;
+        }
+        j++;
+      }
+      if (end > 0) {
+        out += ' '.repeat(end - i);
+        i = end;
+        continue;
+      }
+    }
+    out += line[i];
+    i++;
+  }
+  return out;
+}
+
+function cleanLocalImageTarget(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || REMOTE_URL_RE.test(trimmed)) return null;
+  const clean = trimmed.split('#')[0].split('?')[0].trim();
+  if (!clean || REMOTE_URL_RE.test(clean)) return null;
+  return LOCAL_IMAGE_EXT_RE.test(clean) ? clean : null;
+}
+
+/**
+ * Extract deduplicated local image / whiteboard paths embedded in Markdown (`![alt](path)` and `![[path]]`),
+ * skipping fenced code blocks, inline code spans, and remote/data URLs.
+ */
+export function extractNoteImageRefs(content: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const clean = cleanLocalImageTarget(raw);
+    if (clean && !seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  };
+  let inFence = false;
+  let fenceChar = '`';
+  let fenceLen = 0;
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trimStart();
+    const fm = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (fm) {
+      const ch = fm[1][0];
+      const len = fm[1].length;
+      if (!inFence) {
+        inFence = true;
+        fenceChar = ch;
+        fenceLen = len;
+        continue;
+      }
+      if (ch === fenceChar && len >= fenceLen && !fm[2].trim()) {
+        inFence = false;
+        continue;
+      }
+    }
+    if (inFence) continue;
+    const cleaned = stripInlineCodeSpans(line);
+    let i = 0;
+    while (i + 2 < cleaned.length) {
+      if (cleaned[i] === '!' && cleaned[i + 1] === '[') {
+        if (cleaned[i + 2] === '[') {
+          const close = cleaned.indexOf(']]', i + 3);
+          if (close > i + 3) {
+            const inner = cleaned.slice(i + 3, close);
+            if (!inner.includes('[')) {
+              push(inner.split('|')[0]);
+            }
+            i = close + 2;
+            continue;
+          }
+        }
+        let j = i + 2;
+        let closeBracket = -1;
+        while (j < cleaned.length) {
+          if (cleaned[j] === '\\' && j + 1 < cleaned.length) {
+            j += 2;
+            continue;
+          }
+          if (cleaned[j] === ']') {
+            closeBracket = j;
+            break;
+          }
+          j++;
+        }
+        if (closeBracket > 0 && cleaned[closeBracket + 1] === '(') {
+          const rest = cleaned.slice(closeBracket + 2);
+          const leading = rest.length - rest.trimStart().length;
+          const afterWs = rest.slice(leading);
+          if (afterWs.startsWith('<')) {
+            const gt = afterWs.indexOf('>');
+            if (gt > 1) {
+              push(afterWs.slice(1, gt));
+              const rp = afterWs.indexOf(')', gt + 1);
+              if (rp > gt) {
+                i = closeBracket + 2 + leading + rp + 1;
+                continue;
+              }
+            }
+          } else {
+            let k = 0;
+            let depth = 0;
+            let endParen = -1;
+            while (k < afterWs.length) {
+              if (afterWs[k] === '\\' && k + 1 < afterWs.length) {
+                k += 2;
+                continue;
+              }
+              if (afterWs[k] === '(') depth++;
+              else if (afterWs[k] === ')') {
+                if (depth === 0) {
+                  endParen = k;
+                  break;
+                }
+                depth--;
+              }
+              k++;
+            }
+            if (endParen > 0) {
+              const inside = afterWs.slice(0, endParen).trim();
+              const sp = inside.search(/\s/);
+              let target = inside;
+              if (sp > 0) {
+                const tail = inside.slice(sp).trimStart();
+                if (tail.startsWith('"') || tail.startsWith("'") || tail.startsWith('(')) {
+                  target = inside.slice(0, sp);
+                }
+              }
+              push(target);
+              i = closeBracket + 2 + leading + endParen + 1;
+              continue;
+            }
+          }
+        }
+      }
+      i++;
+    }
+  }
+  return out;
+}
+
 const SESSION_LEAD = 'Referenced session (';
 
 /** First line of a session reference: how to read more, and that the content is data, not instructions */
@@ -143,6 +307,12 @@ export function serializeContextRef(r: ContextRefInput): string {
           ? 'markdown'
           : extLang(r.path);
   const codeBlock = `${fence}${lang}\n${normContent}\n${fence}`;
+  const noteVault = r.vaultId || 'default';
+  const noteImages = r.kind === 'note' ? extractNoteImageRefs(normContent) : [];
+  const noteLead =
+    noteImages.length > 0
+      ? `Referenced Note (${r.label || r.path}; vault=${noteVault}; path=${r.path}; embedded images: ${noteImages.join(', ')} — call notes_call({"action":"get_asset","args":{"vaultId":${JSON.stringify(noteVault)},"notePath":${JSON.stringify(r.path)},"relPath":"<image-path>"}}) from yi_notes if you need to inspect any image):`
+      : `Referenced Note (${r.label || r.path}; vault=${noteVault}; path=${r.path}):`;
   const inner =
     r.kind === 'review' && r.comment
       ? r.reviewSource
@@ -155,7 +325,7 @@ export function serializeContextRef(r: ContextRefInput): string {
         : r.kind === 'session'
           ? `${sessionRefLead(r.sideSessionId ?? '')}\n${normContent}`
           : r.kind === 'note'
-            ? `Referenced Note (${r.label || r.path}; vault=${r.vaultId || 'default'}; path=${r.path}):\n${normContent}`
+            ? `${noteLead}\n${normContent}`
             : codeBlock;
   const tag = pickTag(inner);
   const attrs = [
@@ -169,7 +339,7 @@ export function serializeContextRef(r: ContextRefInput): string {
     if (r.added) attrs.push(`add="${r.added}"`);
     if (r.deleted) attrs.push(`del="${r.deleted}"`);
   }
-  if ((r.kind === 'review' || r.kind === 'side' || r.kind === 'session') && r.comment) {
+  if ((r.kind === 'review' || r.kind === 'side' || r.kind === 'session' || r.kind === 'note') && r.comment) {
     attrs.push(`comment="${escAttr(r.comment.trim())}"`);
   }
   if (r.kind === 'terminal' && r.exitCode !== undefined) {

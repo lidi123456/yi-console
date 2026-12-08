@@ -5,6 +5,7 @@
 
 import { useSyncExternalStore } from 'react';
 import { hubCall, rpc } from './transport';
+import type { SessionClientMcp, SessionInfo } from './types';
 
 export interface RemoteDesktopClient {
   key: string;
@@ -464,6 +465,74 @@ export function closeQuickSwitcher() {
 /** Return `yi_notes` ClientMcp spec if the notes engine is available and MCP is enabled. */
 export function getNotesClientMcpSpec(): ClientMcpSpec | null {
   return state.bootstrap?.mcpSpec ?? null;
+}
+
+const syncedNotesMcp = new Map<string, string>();
+
+/** Return true when `info.clientMcp` already carries an up-to-date registration matching `spec`. */
+export function hasCurrentNotesMcp(
+  info: Pick<SessionInfo, 'clientMcp'> | null | undefined,
+  spec: ClientMcpSpec | null,
+): boolean {
+  if (!info || !spec) return false;
+  const cur = (info.clientMcp ?? []).find((m) => m.name === spec.name);
+  return Boolean(
+    cur &&
+      cur.clientId === spec.clientId &&
+      JSON.stringify(cur.tools ?? []) === JSON.stringify(spec.tools),
+  );
+}
+
+/**
+ * Pure helper: compute the updated `clientMcp` array if `info` is missing `yi_notes` or has an outdated spec,
+ * preserving all other client MCP servers. Returns `null` when no update is needed or session is ineligible.
+ */
+export function mergeSessionNotesMcp(
+  info: Pick<SessionInfo, 'mode' | 'tool' | 'bot' | 'clientMcp'> | null | undefined,
+  spec: ClientMcpSpec | null,
+  opts?: { onCite?: boolean },
+): SessionClientMcp[] | null {
+  if (!info || !spec) return null;
+  if (info.mode !== 'structured') return null;
+  if (info.tool === 'shell' || info.tool === 'files' || info.tool === 'browser') return null;
+  if (info.bot && !opts?.onCite) return null;
+  if (hasCurrentNotesMcp(info, spec)) return null;
+  const existing = info.clientMcp ?? [];
+  return [...existing.filter((m) => m.name !== spec.name), spec];
+}
+
+/**
+ * Silently backfill or refresh `yi_notes` ClientMcp on an existing structured chat session (via `session.setClientMcp`).
+ * Deduplicated per `(hostId, sessionId, specSignature)` so opening or streaming a session never spams RPCs,
+ * without caching ineligible states (such as terminal mode or passive Bot views).
+ */
+export async function ensureSessionNotesMcp(
+  hostId: string,
+  info: Pick<SessionInfo, 'id' | 'mode' | 'tool' | 'bot' | 'clientMcp'> | null | undefined,
+  opts?: { onCite?: boolean },
+): Promise<boolean> {
+  if (!hostId || !info?.id) return false;
+  const spec = getNotesClientMcpSpec();
+  if (!spec) return false;
+  const key = `${hostId}|${info.id}`;
+  const sig = `${spec.clientId}|${JSON.stringify(spec.tools)}`;
+  if (hasCurrentNotesMcp(info, spec)) {
+    syncedNotesMcp.set(key, sig);
+    return false;
+  }
+  const next = mergeSessionNotesMcp(info, spec, opts);
+  if (!next) {
+    return false;
+  }
+  if (!opts?.onCite && syncedNotesMcp.get(key) === sig) return false;
+  syncedNotesMcp.set(key, sig);
+  try {
+    await rpc(hostId, 'session.setClientMcp', { sessionId: info.id, clientMcp: next });
+    return true;
+  } catch {
+    if (opts?.onCite) syncedNotesMcp.delete(key);
+    return false;
+  }
 }
 
 /** Desktop-only native OS folder picker for mounting local / Obsidian vaults. */

@@ -8,8 +8,11 @@ use crate::markdown::{
 };
 use crate::store::now_ms;
 use crate::types::{NotesSettings, PendingWrite, VaultConfig};
-use crate::vault::{ensure_markdown_path, normalize_folder, resolve_in_vault, sanitize_filename};
+use crate::vault::{
+    ensure_markdown_path, normalize_folder, read_image_asset, resolve_in_vault, sanitize_filename,
+};
 use anyhow::Result;
+use base64::Engine as _;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,6 +20,8 @@ use std::sync::Arc;
 use yi_proto::ClientMcp;
 
 pub const NOTES_SERVER: &str = "yi_notes";
+/// Safety cap for images returned via MCP content blocks (6 MiB raw -> ~8 MiB base64).
+const MAX_MCP_ASSET_BYTES: usize = 6 * 1024 * 1024;
 
 /// Build the `ClientMcp` registration spec passed in `session.create` / `session.setClientMcp`.
 pub fn client_mcp_spec(client_id: &str, settings: &NotesSettings) -> ClientMcp {
@@ -30,7 +35,7 @@ pub fn client_mcp_spec(client_id: &str, settings: &NotesSettings) -> ClientMcp {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "Optional action name (e.g. 'list', 'get', 'search', 'create', 'patch_text', 'update', 'append', 'toggle_check', 'daily', 'link_session') for detailed arguments."
+                        "description": "Optional action name (e.g. 'list', 'get', 'get_asset', 'search', 'create', 'patch_text', 'update', 'append', 'toggle_check', 'daily', 'link_session') for detailed arguments."
                     }
                 }
             }
@@ -38,14 +43,14 @@ pub fn client_mcp_spec(client_id: &str, settings: &NotesSettings) -> ClientMcp {
         json!({
             "name": "notes_call",
             "description": if readonly {
-                "Execute a read-only yi_notes action (vaults, list, get, search, daily). Call notes_guide first if unsure of parameters."
+                "Execute a read-only yi_notes action (vaults, list, get, get_asset, search, daily). Call notes_guide first if unsure of parameters."
             } else {
-                "Execute a yi_notes action (read: vaults/list/get/search/daily; write: create/patch_text/update/append/toggle_check/link_session/delete/undo). Prefer patch_text for surgical edits to existing notes. Call notes_guide first if unsure."
+                "Execute a yi_notes action (read: vaults/list/get/get_asset/search/daily; write: create/patch_text/update/append/toggle_check/link_session/delete/undo). Prefer patch_text for surgical edits to existing notes. Call notes_guide first if unsure."
             },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "Action name, e.g. 'list', 'get', 'search', 'create', 'append', 'toggle_check'." },
+                    "action": { "type": "string", "description": "Action name, e.g. 'list', 'get', 'get_asset', 'search', 'create', 'append', 'toggle_check'." },
                     "args": { "type": "object", "description": "Arguments for the action." }
                 },
                 "required": ["action"]
@@ -90,7 +95,8 @@ fn guide_text(action: Option<&str>, readonly: bool) -> String {
         return match a {
             "vaults" => "notes_call({ action: \"vaults\" }) -> Lists registered vaults (id, name, rootPath, isObsidian).".into(),
             "list" => "notes_call({ action: \"list\", args: { vaultId?, folder?, status?, tag?, project?, todosOnly? } }) -> Lists note metadata, folders, tags, and task counts.".into(),
-            "get" => "notes_call({ action: \"get\", args: { vaultId?, path, includeBacklinks?: true, followLinksDepth?: 0|1 } }) -> Reads full Markdown, YAML properties, outline, wikilinks, backlinks, and optionally linked note summaries.".into(),
+            "get" => "notes_call({ action: \"get\", args: { vaultId?, path, includeBacklinks?: true, followLinksDepth?: 0|1 } }) -> Reads full Markdown, YAML properties, outline, wikilinks, backlinks, embedded local image paths (attachments), and optionally linked note summaries.".into(),
+            "get_asset" => "notes_call({ action: \"get_asset\", args: { vaultId?, notePath?, relPath } }) -> Reads an embedded local image or whiteboard attachment (.png/.jpg/.jpeg/.gif/.webp, <= 6 MiB) inside the vault and returns an MCP image block for visual inspection.".into(),
             "search" => "notes_call({ action: \"search\", args: { vaultId?, query, limit?: 20 } }) -> Weighted CJK + ASCII search across titles, tags, properties, and content.".into(),
             "daily" => "notes_call({ action: \"daily\", args: { vaultId?, date?: \"YYYY-MM-DD\" } }) -> Opens or creates the daily note.".into(),
             "create" if !readonly => "notes_call({ action: \"create\", args: { vaultId?, folder?, title, body?, properties?: { status?, priority?, project?, tags? }, linkCurrentSession?: true } }) -> Creates a Markdown note and returns its path and undoId.".into(),
@@ -110,7 +116,8 @@ fn guide_text(action: Option<&str>, readonly: bool) -> String {
          Read actions:\n\
          - vaults: list registered vaults\n\
          - list: list notes by folder/status/tag/project/todosOnly\n\
-         - get: read a note (supports includeBacklinks and followLinksDepth: 1)\n\
+         - get: read a note (supports includeBacklinks and followLinksDepth: 1; lists embedded local images in attachments)\n\
+         - get_asset: visually read an embedded local image or whiteboard attachment (.png/.jpg/.jpeg/.gif/.webp, <= 6 MiB)\n\
          - search: full-text CJK/ASCII search across notes\n\
          - daily: open or create today's daily note\n",
     );
@@ -225,10 +232,62 @@ fn dispatch_action(
                 if args["includeBacklinks"].as_bool() == Some(false) {
                     v["backlinks"] = json!([]);
                 }
+                if let Some(body_str) = v["body"].as_str() {
+                    let attachments = crate::markdown::parse_image_refs(body_str);
+                    if !attachments.is_empty() {
+                        let note_path = v["meta"]["path"].as_str().unwrap_or("");
+                        v["attachmentsHint"] = json!(format!(
+                            "This note embeds {} local image(s). Call notes_call({{ action: \"get_asset\", args: {{ vaultId: {:?}, notePath: {:?}, relPath: \"<path>\" }} }}) if you need to inspect any of them visually.",
+                            attachments.len(),
+                            vault.id,
+                            note_path
+                        ));
+                        v["attachments"] = json!(attachments);
+                    }
+                }
                 Ok(ok_text(serde_json::to_string_pretty(&v)?))
             }
             Err(e) => Ok(err_text(format!("{e:#}"))),
         },
+        "get_asset" => {
+            let vault = engine.resolve_vault(args["vaultId"].as_str())?;
+            let rel_path = args["relPath"]
+                .as_str()
+                .or_else(|| args["path"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(rel) = rel_path else {
+                return Ok(err_text("Missing required 'relPath' argument."));
+            };
+            let note_path = args["notePath"].as_str().filter(|s| !s.trim().is_empty());
+            match read_image_asset(&vault, note_path, rel) {
+                Ok((bytes, mime)) => {
+                    if bytes.len() > MAX_MCP_ASSET_BYTES {
+                        return Ok(err_text(format!(
+                            "Image asset '{rel}' is {} bytes, exceeding the {} MiB MCP transfer limit.",
+                            bytes.len(),
+                            MAX_MCP_ASSET_BYTES / (1024 * 1024)
+                        )));
+                    }
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    Ok(json!({
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": format!("Note image attachment: {rel} ({mime}, {} bytes)", bytes.len())
+                            },
+                            {
+                                "type": "image",
+                                "data": b64,
+                                "mimeType": mime
+                            }
+                        ],
+                        "isError": false
+                    }))
+                }
+                Err(e) => Ok(err_text(format!("{e:#}"))),
+            }
+        }
         "search" => match engine.cmd_search(&args) {
             Ok(v) => Ok(ok_text(serde_json::to_string_pretty(&v)?)),
             Err(e) => Ok(err_text(format!("{e:#}"))),

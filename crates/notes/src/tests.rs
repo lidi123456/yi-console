@@ -649,3 +649,189 @@ async fn security_mcp_confirm_stacking_etag_undo_and_todos_consistency() {
         .unwrap();
     assert_eq!(restored["note"]["raw"].as_str().unwrap(), "Version 1\n");
 }
+
+#[test]
+fn parses_local_image_refs_and_skips_code_and_remote_urls() {
+    let md = "\
+# Shots
+
+![first](attachments/shot-1.png)
+![spaced](<attachments/my shot.webp>)
+![titled](attachments/board.excalidraw.png \"Whiteboard\")
+![frag](attachments/photo.jpg#center)
+![[attachments/wiki-img.gif|320]]
+![[shot-1.png]]
+![dup](attachments/shot-1.png)
+![remote](https://example.com/a.png)
+![inline](data:image/png;base64,AAAA)
+![[Other Note]]
+`![code](attachments/in-code.png)`
+
+```md
+![fenced](attachments/in-fence.png)
+![[attachments/in-fence-2.png]]
+```
+";
+    let refs = crate::markdown::parse_image_refs(md);
+    assert_eq!(
+        refs,
+        vec![
+            "attachments/shot-1.png",
+            "attachments/my shot.webp",
+            "attachments/board.excalidraw.png",
+            "attachments/photo.jpg",
+            "attachments/wiki-img.gif",
+            "shot-1.png",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn folder_create_empty_folders_and_mcp_get_asset() {
+    use base64::Engine as _;
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(tmp.path().join("client"), None, false, Arc::new(|_| {}));
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // 1. Create empty folder and nested empty subfolder
+    let f1 = notes
+        .engine
+        .command("notes.folder.create", json!({ "vaultId": "default", "path": "Projects/Alpha" }))
+        .await
+        .unwrap();
+    assert_eq!(f1["folder"], "Projects/Alpha");
+    assert_eq!(f1["created"], true);
+
+    // Re-creating same folder is idempotent
+    let f1_again = notes
+        .engine
+        .command("notes.folder.create", json!({ "vaultId": "default", "path": "Projects/Alpha" }))
+        .await
+        .unwrap();
+    assert_eq!(f1_again["created"], false);
+
+    // Reject hidden or escaping folder paths
+    assert!(notes.engine.command("notes.folder.create", json!({ "path": ".secret" })).await.is_err());
+    assert!(notes.engine.command("notes.folder.create", json!({ "path": "../escape" })).await.is_err());
+
+    // Empty folders appear in notes.list folders tree with noteCount == 0
+    let listed = notes.engine.command("notes.list", json!({ "vaultId": "default" })).await.unwrap();
+    let folders = listed["folders"].as_array().unwrap();
+    let proj = folders.iter().find(|f| f["path"] == "Projects").expect("Projects folder missing");
+    assert_eq!(proj["noteCount"], 0);
+    let alpha = proj["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["path"] == "Projects/Alpha")
+        .expect("Projects/Alpha child missing");
+    assert_eq!(alpha["noteCount"], 0);
+
+    // 2. Upload an image and create a note embedding it (attachments dir must NOT appear as empty folder)
+    let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x01];
+    png.extend_from_slice(b"mcp-visual-payload");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let up = notes
+        .engine
+        .command("notes.uploadAsset", json!({ "vaultId": "default", "filename": "diagram.png", "dataBase64": b64 }))
+        .await
+        .unwrap();
+    let rel_img = up["relPath"].as_str().unwrap().to_string();
+
+    let listed2 = notes.engine.command("notes.list", json!({ "vaultId": "default" })).await.unwrap();
+    assert!(
+        !listed2["folders"].as_array().unwrap().iter().any(|f| f["path"] == "attachments"),
+        "attachments folder should not appear as a user folder"
+    );
+
+    let created = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "vaultId": "default",
+                "folder": "Projects/Alpha",
+                "title": "Visual Spec",
+                "body": format!("# Visual Spec\n\n![Flow](../../{rel_img})\n"),
+            }),
+        )
+        .await
+        .unwrap();
+    let note_path = created["note"]["meta"]["path"].as_str().unwrap().to_string();
+
+    // 3. Switch to readonly mode and verify MCP `get` surfaces attachments + `get_asset` still works!
+    notes
+        .engine
+        .command("notes.settings.set", json!({ "writePolicy": "readonly" }))
+        .await
+        .unwrap();
+
+    let mcp_get = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "remote-host",
+        json!({
+            "sessionId": "s-ro",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": { "action": "get", "args": { "vaultId": "default", "path": note_path } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_get["isError"], false);
+    let get_payload: Value = serde_json::from_str(mcp_get["content"][0]["text"].as_str().unwrap()).unwrap();
+    let atts = get_payload["attachments"].as_array().unwrap();
+    assert_eq!(atts.len(), 1);
+    assert_eq!(atts[0], format!("../../{rel_img}"));
+    assert!(get_payload["attachmentsHint"].as_str().unwrap().contains("get_asset"));
+
+    let mcp_img = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "remote-host",
+        json!({
+            "sessionId": "s-ro",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "get_asset",
+                "args": { "vaultId": "default", "notePath": note_path, "relPath": format!("../../{rel_img}") }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp_img["isError"], false);
+    let blocks = mcp_img["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["mimeType"], "image/png");
+    assert_eq!(blocks[1]["data"], b64);
+
+    // 4. Reject path escape and non-image reads via MCP get_asset
+    let esc = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "remote-host",
+        json!({
+            "sessionId": "s-ro",
+            "tool": "notes_call",
+            "arguments": { "action": "get_asset", "args": { "relPath": "../../../etc/passwd" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(esc["isError"], true);
+
+    let non_img = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "remote-host",
+        json!({
+            "sessionId": "s-ro",
+            "tool": "notes_call",
+            "arguments": { "action": "get_asset", "args": { "relPath": "Welcome.md" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(non_img["isError"], true);
+}

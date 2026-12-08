@@ -1,6 +1,6 @@
-// Notion/Obsidian-style borderless YAML Frontmatter properties panel.
-// Desktop: clean one-property-per-row borderless layout (click any value to edit in place).
-// Mobile: collapses into a single horizontal pill strip above the prose, expanding on tap.
+// Notion/Obsidian-style smart collapsible YAML Frontmatter properties panel.
+// Default collapsed state shows a compact 1-line summary strip (only filled pills + subtle `+ Properties` trigger)
+// so pure notes start prose immediately below the title; clicking any pill or trigger expands the full borderless form.
 
 import { useEffect, useMemo, useState } from 'react';
 import { getT, useLang } from '../../i18n';
@@ -77,13 +77,14 @@ function extractFrontmatterTags(properties: Record<string, unknown>): string[] {
 
 export function PropertiesPanel({ meta, properties, onPatch }: PropertiesPanelProps) {
   useLang();
-  const [mobileOpen, setMobileOpen] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const [tagDraft, setTagDraft] = useState('');
   const [addingTag, setAddingTag] = useState(false);
   const [projectDraft, setProjectDraft] = useState<string | null>(null);
 
-  // Reset transient drafts when switching to another note so stale text never commits to the new note
+  // Reset transient drafts and collapse back to the airy summary strip when switching notes
   useEffect(() => {
+    setExpanded(false);
     setProjectDraft(null);
     setTagDraft('');
     setAddingTag(false);
@@ -127,48 +128,71 @@ export function PropertiesPanel({ meta, properties, onPatch }: PropertiesPanelPr
   };
 
   const statusDotCls = meta.status ? STATUS_DOT[meta.status] ?? 'dot-todo' : 'dot-none';
+  const allSummaryTags = useMemo(() => [...fmTags, ...inlineTags], [fmTags, inlineTags]);
+  const hasAnyFilled = Boolean(
+    meta.status || meta.priority || meta.project || meta.due || allSummaryTags.length > 0 || customEntries.length > 0,
+  );
 
   return (
-    <div className={`notes-props ${mobileOpen ? 'mob-open' : ''}`}>
-      {/* Mobile-only compact 1-line pill strip so prose starts immediately above the fold */}
-      <div className="np-mobile-strip">
-        {meta.status && (
-          <button type="button" className="np-mob-pill" onClick={() => setMobileOpen((v) => !v)}>
-            <span className={`note-dot ${statusDotCls}`} />
-            <span>{statusLabel(meta.status)}</span>
-          </button>
-        )}
-        {meta.priority && (
+    <div className={`notes-props ${expanded ? 'is-expanded' : 'is-collapsed'}`}>
+      {!expanded ? (
+        <div className="np-summary-strip">
+          {meta.status && (
+            <button type="button" className="np-sum-pill np-sum-status" onClick={() => setExpanded(true)}>
+              <span className={`note-dot ${statusDotCls}`} />
+              <span>{statusLabel(meta.status)}</span>
+            </button>
+          )}
+          {meta.priority && (
+            <button
+              type="button"
+              className={`np-sum-pill prio-${meta.priority}`}
+              onClick={() => setExpanded(true)}
+            >
+              {meta.priority === 'high' ? `↑ ${priorityLabel(meta.priority)}` : priorityLabel(meta.priority)}
+            </button>
+          )}
+          {meta.project && (
+            <button type="button" className="np-sum-pill" onClick={() => setExpanded(true)}>
+              <Icon name="folder" size={11} />
+              <span>{meta.project}</span>
+            </button>
+          )}
+          {meta.due && (
+            <button type="button" className="np-sum-pill" onClick={() => setExpanded(true)}>
+              <Icon name="calendar" size={11} />
+              <span>{meta.due}</span>
+            </button>
+          )}
+          {allSummaryTags.slice(0, 5).map((tag) => (
+            <button key={tag} type="button" className="np-sum-pill np-sum-tag" onClick={() => setExpanded(true)}>
+              {`#${tag}`}
+            </button>
+          ))}
+          {allSummaryTags.length > 5 && (
+            <button type="button" className="np-sum-pill np-sum-tag" onClick={() => setExpanded(true)}>
+              {`+${allSummaryTags.length - 5}`}
+            </button>
+          )}
+          {customEntries.slice(0, 2).map(([k, v]) => (
+            <button key={k} type="button" className="np-sum-pill" onClick={() => setExpanded(true)}>
+              <span className="np-sum-k">{`${k}:`}</span>
+              <span>{Array.isArray(v) ? v.join(', ') : String(v ?? '')}</span>
+            </button>
+          ))}
           <button
             type="button"
-            className={`np-mob-pill prio-${meta.priority}`}
-            onClick={() => setMobileOpen((v) => !v)}
+            className="np-expand-btn"
+            onClick={() => setExpanded(true)}
+            aria-expanded={false}
           >
-            {meta.priority === 'high' ? `↑ ${priorityLabel(meta.priority)}` : priorityLabel(meta.priority)}
+            <Icon name="plus" size={11} />
+            <span>{hasAnyFilled ? t('propsTrigger') : t('addProperty')}</span>
+            {hasAnyFilled && <Icon name="down" size={11} />}
           </button>
-        )}
-        {meta.due && (
-          <button type="button" className="np-mob-pill" onClick={() => setMobileOpen((v) => !v)}>
-            {meta.due}
-          </button>
-        )}
-        {meta.project && (
-          <button type="button" className="np-mob-pill" onClick={() => setMobileOpen((v) => !v)}>
-            {meta.project}
-          </button>
-        )}
-        <button
-          type="button"
-          className="np-mob-more"
-          onClick={() => setMobileOpen((v) => !v)}
-          aria-expanded={mobileOpen}
-        >
-          <span>{mobileOpen ? t('lessProps') : t('moreProps')}</span>
-          <Icon name={mobileOpen ? 'up' : 'down'} size={11} />
-        </button>
-      </div>
-
-      {/* Notion-style borderless one-property-per-row grid */}
+        </div>
+      ) : (
+      /* Notion-style borderless one-property-per-row grid */
       <div className="notes-props-rows">
         <div className="np-row">
           <div className="np-key">
@@ -330,8 +354,18 @@ export function PropertiesPanel({ meta, properties, onPatch }: PropertiesPanelPr
             <Icon name="plus" size={12} />
             <span>{t('addProperty')}</span>
           </button>
+          <button
+            type="button"
+            className="np-collapse-btn"
+            onClick={() => setExpanded(false)}
+            aria-expanded={true}
+          >
+            <span>{t('collapseProps')}</span>
+            <Icon name="up" size={11} />
+          </button>
         </div>
       </div>
+      )}
     </div>
   );
 }

@@ -203,7 +203,7 @@ export function ContextRefBar({
               )}
               <span className="cref-name truncate">{name}</span>
               {isNote ? (
-                <span className="cref-lines">{tn('notes')}</span>
+                <span className="cref-lines">{r.comment || tn('notes')}</span>
               ) : isSide ? (
                 r.comment ? <span className="cref-comment truncate">{r.comment}</span> : <span className="cref-lines">{t('sideChatRefBadge')}</span>
               ) : isSession ? (

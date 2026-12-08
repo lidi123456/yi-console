@@ -3,11 +3,13 @@
 // KaTeX math, and Excalidraw whiteboards directly without raw Markdown syntax popping up on click,
 // while keeping clean Obsidian-compatible Markdown (.md) as the underlying disk format.
 
+import { textblockTypeInputRule } from '@tiptap/core';
 import {
   EditorContent,
   Extension,
   InputRule,
   Node,
+  NodeViewContent,
   NodeViewWrapper,
   ReactNodeViewRenderer,
   useEditor,
@@ -30,6 +32,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { writeClipboard } from '../../clipboard';
 import { getT, useLang } from '../../i18n';
 import { loadKatex } from '../../math';
 import { renderDiagram } from '../../mermaid';
@@ -37,11 +40,44 @@ import { loadNoteAssetUrl, notesCall, type NoteMeta } from '../../notes';
 import { errorToast, toast } from '../../store';
 import { isAppDark } from '../../theme';
 import { Icon } from '../Icon';
+import { imageMenu } from '../ImageMenu';
+import { openImage } from '../Lightbox';
+import type { WhiteboardPreset } from './diagramTemplates';
 import { markdownToTiptapDoc, tiptapDocToMarkdown, type MdNode } from './noteMarkdown';
+import {
+  EMPTY_FIND_STATE,
+  computeNoteReplacement,
+  findMatchesInDoc,
+  pickNearestMatchIndex,
+  type NoteFindMatch,
+  type NoteFindQuery,
+  type NoteFindState,
+  type SearchableDocNode,
+} from './noteSearch';
 
 const t = getT('notes');
 const BADGE_H2 = 'H2';
 const BADGE_WIKI = '[[';
+const CODE_LANGS = [
+  'typescript',
+  'javascript',
+  'python',
+  'rust',
+  'go',
+  'bash',
+  'sql',
+  'json',
+  'yaml',
+  'html',
+  'css',
+  'markdown',
+  'cpp',
+  'java',
+  'kotlin',
+  'swift',
+  'dockerfile',
+  'diff',
+] as const;
 
 export interface RichSelectionContext {
   text: string;
@@ -53,11 +89,19 @@ export interface RichSelectionContext {
 
 export interface RichNoteEditorHandle {
   focusStart: () => void;
+  focusEditor: () => void;
   undo: () => void;
   redo: () => void;
   insertWhiteboard: (src: string, alt: string, range?: { from: number; to: number }) => void;
+  deleteWhiteboardBySrc: (src: string) => void;
+  replaceNodeWithWhiteboard: (pos: number, src: string, alt: string, expectedMermaidCode?: string) => void;
   jumpToHeadingIndex: (headingIndex: number) => void;
   replaceRangeWithWikilink: (from: number, to: number, target: string) => void;
+  getSelectedFindSeed: () => string;
+  setFindQuery: (query: NoteFindQuery | null, opts?: { jump?: boolean }) => NoteFindState;
+  findStep: (delta: 1 | -1) => NoteFindState;
+  replaceCurrent: (query: NoteFindQuery) => NoteFindState;
+  replaceAll: (query: NoteFindQuery) => NoteFindState;
 }
 
 interface RichEditorContextValue {
@@ -65,16 +109,24 @@ interface RichEditorContextValue {
   vaultId: string;
   notePath: string;
   assetRev: number;
+  cardFindHits: ReadonlySet<number>;
+  activeCardFindPos: number | null;
   onOpenWikilink: (target: string) => void;
   onEditWhiteboard: (src: string) => void;
+  onConvertMermaid: (code: string, nodePos: number) => void;
 }
+
+const EMPTY_POS_SET: ReadonlySet<number> = new Set();
 
 const RichEditorCtx = createContext<RichEditorContextValue>({
   vaultId: 'default',
   notePath: '',
   assetRev: 0,
+  cardFindHits: EMPTY_POS_SET,
+  activeCardFindPos: null,
   onOpenWikilink: () => {},
   onEditWhiteboard: () => {},
+  onConvertMermaid: () => {},
 });
 
 // ---------------------------------------------------------------------------
@@ -179,13 +231,42 @@ function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
     <NodeViewWrapper className={`nw-block-wrap ${selected ? 'is-selected' : ''}`} contentEditable={false}>
       <div className="nw-img-card">
         {url ? (
-          <img className="cm-lp-img" src={url} alt={alt} draggable={false} />
+          <img
+            className="cm-lp-img nw-zoomable-img"
+            src={url}
+            alt={alt}
+            title={t('zoomImage')}
+            draggable={false}
+            onClick={(e) => {
+              e.stopPropagation();
+              openImage(url);
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              imageMenu(e, url);
+            }}
+          />
         ) : failed ? (
           <span className="cm-lp-img-missing">{`[img: ${src}]`}</span>
         ) : (
           <span className="cm-lp-img-loading">{alt || src}</span>
         )}
         <div className="nw-card-acts">
+          {url && (
+            <button
+              type="button"
+              className="nw-card-act-btn"
+              title={t('zoomImage')}
+              aria-label={t('zoomImage')}
+              onClick={(e) => {
+                e.stopPropagation();
+                openImage(url);
+              }}
+            >
+              <Icon name="zoom" size={11} />
+            </button>
+          )}
           <button
             type="button"
             className="nw-card-act-btn danger"
@@ -201,8 +282,9 @@ function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
   );
 }
 
-function MermaidNodeView({ node, updateAttributes, deleteNode, selected }: NodeViewProps) {
+function MermaidNodeView({ node, updateAttributes, deleteNode, selected, getPos }: NodeViewProps) {
   useLang();
+  const ctx = useContext(RichEditorCtx);
   const code = String(node.attrs.code ?? '');
   const [editing, setEditing] = useState(!code.trim());
   const [svgUrl, setSvgUrl] = useState<string | null>(null);
@@ -237,9 +319,16 @@ function MermaidNodeView({ node, updateAttributes, deleteNode, selected }: NodeV
     };
   }, [code]);
 
+  const nodePos = typeof getPos === 'function' ? getPos() : undefined;
+  const isFindHit = typeof nodePos === 'number' && ctx.cardFindHits.has(nodePos);
+  const isFindActive = typeof nodePos === 'number' && ctx.activeCardFindPos === nodePos;
+
   return (
     <NodeViewWrapper className={`nw-block-wrap ${selected ? 'is-selected' : ''}`} contentEditable={false}>
-      <div className="nw-mermaid-card cm-lp-diagram">
+      <div
+        className={`nw-mermaid-card cm-lp-diagram${isFindHit ? ' is-find-hit' : ''}${isFindActive ? ' is-find-active' : ''}`}
+        data-find-active={isFindActive ? '1' : undefined}
+      >
         <div
           className="nw-mermaid-stage"
           onClick={() => setEditing(true)}
@@ -254,6 +343,18 @@ function MermaidNodeView({ node, updateAttributes, deleteNode, selected }: NodeV
           )}
         </div>
         <div className="nw-card-acts">
+          <button
+            type="button"
+            className="nw-card-act-btn"
+            title={t('mermaidToBoard')}
+            onClick={() => {
+              const pos = typeof getPos === 'function' ? getPos() : undefined;
+              if (typeof pos === 'number') ctx.onConvertMermaid(code, pos);
+            }}
+          >
+            <Icon name="edit" size={11} />
+            <span>{t('mermaidToBoard')}</span>
+          </button>
           <button
             type="button"
             className="nw-card-act-btn"
@@ -294,8 +395,9 @@ function MermaidNodeView({ node, updateAttributes, deleteNode, selected }: NodeV
   );
 }
 
-function MathNodeView({ node, updateAttributes, deleteNode, selected }: NodeViewProps) {
+function MathNodeView({ node, updateAttributes, deleteNode, selected, getPos }: NodeViewProps) {
   useLang();
+  const ctx = useContext(RichEditorCtx);
   const tex = String(node.attrs.tex ?? '');
   const [editing, setEditing] = useState(!tex.trim());
   const [html, setHtml] = useState('');
@@ -326,9 +428,16 @@ function MathNodeView({ node, updateAttributes, deleteNode, selected }: NodeView
     };
   }, [tex]);
 
+  const nodePos = typeof getPos === 'function' ? getPos() : undefined;
+  const isFindHit = typeof nodePos === 'number' && ctx.cardFindHits.has(nodePos);
+  const isFindActive = typeof nodePos === 'number' && ctx.activeCardFindPos === nodePos;
+
   return (
     <NodeViewWrapper className={`nw-block-wrap ${selected ? 'is-selected' : ''}`} contentEditable={false}>
-      <div className="nw-math-card cm-lp-math">
+      <div
+        className={`nw-math-card cm-lp-math${isFindHit ? ' is-find-hit' : ''}${isFindActive ? ' is-find-active' : ''}`}
+        data-find-active={isFindActive ? '1' : undefined}
+      >
         <div
           className="nw-math-stage"
           onClick={() => setEditing(true)}
@@ -399,6 +508,169 @@ function WikilinkNodeView({ node }: NodeViewProps) {
 // ---------------------------------------------------------------------------
 // Custom Tiptap Nodes & Plugins
 // ---------------------------------------------------------------------------
+
+function CodeBlockNodeView({ node, updateAttributes }: NodeViewProps) {
+  useLang();
+  const lang = typeof node.attrs.language === 'string' ? node.attrs.language.trim() : '';
+  const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const hasCustomLang = Boolean(lang && !(CODE_LANGS as readonly string[]).includes(lang));
+
+  const copyCode = async () => {
+    const ok = await writeClipboard(node.textContent);
+    if (ok) {
+      setCopied(true);
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setCopied(false), 1600);
+    }
+  };
+
+  return (
+    <NodeViewWrapper className="nw-code-wrap">
+      <div className="nw-code-bar" contentEditable={false}>
+        <select
+          className="nw-code-lang"
+          aria-label={t('codeLanguage')}
+          value={lang}
+          onChange={(e) => updateAttributes({ language: e.target.value || null })}
+        >
+          <option value="">{t('codePlainText')}</option>
+          {hasCustomLang && <option value={lang}>{lang}</option>}
+          {CODE_LANGS.map((l) => (
+            <option key={l} value={l}>
+              {l}
+            </option>
+          ))}
+        </select>
+        <button
+          type="button"
+          className={`nw-code-copy${copied ? ' copied' : ''}`}
+          title={t('copyCode')}
+          aria-label={t('copyCode')}
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => void copyCode()}
+        >
+          <Icon name={copied ? 'check' : 'copy'} size={12} />
+          <span>{copied ? t('codeCopied') : t('copyCode')}</span>
+        </button>
+      </div>
+      <pre className="nw-code-pre">
+        <NodeViewContent />
+      </pre>
+    </NodeViewWrapper>
+  );
+}
+
+const NoteCodeBlock = Node.create({
+  name: 'codeBlock',
+  content: 'text*',
+  marks: '',
+  group: 'block',
+  code: true,
+  defining: true,
+  addAttributes() {
+    return {
+      language: {
+        default: null,
+        parseHTML: (el) => {
+          const explicit = el.getAttribute('data-language');
+          if (explicit) return explicit;
+          const codeEl = el.querySelector('code');
+          const cls = codeEl?.getAttribute('class') ?? el.getAttribute('class') ?? '';
+          const m = /language-([a-zA-Z0-9_+#.-]+)/.exec(cls);
+          return m ? m[1] : null;
+        },
+        renderHTML: (attrs) => (attrs.language ? { 'data-language': attrs.language } : {}),
+      },
+    };
+  },
+  parseHTML() {
+    return [{ tag: 'pre', preserveWhitespace: 'full' }];
+  },
+  renderHTML({ HTMLAttributes }) {
+    return ['pre', HTMLAttributes, ['code', 0]];
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(CodeBlockNodeView);
+  },
+  addCommands() {
+    return {
+      setCodeBlock:
+        (attributes) =>
+        ({ commands }) =>
+          commands.setNode(this.name, attributes),
+      toggleCodeBlock:
+        (attributes) =>
+        ({ commands }) =>
+          commands.toggleNode(this.name, 'paragraph', attributes),
+    };
+  },
+  addKeyboardShortcuts() {
+    return {
+      'Mod-Alt-c': () => this.editor.commands.toggleCodeBlock(),
+      'Mod-Enter': ({ editor }) => {
+        if (!editor.isActive(this.name)) return false;
+        return editor.commands.exitCode();
+      },
+      Enter: ({ editor }) => {
+        const { state } = editor;
+        const { $from, empty } = state.selection;
+        if (!empty || $from.parent.type.name !== this.name) return false;
+        const isAtEnd = $from.parentOffset === $from.parent.nodeSize - 2;
+        const endsWithDoubleNewline = $from.parent.textContent.endsWith('\n\n');
+        if (!isAtEnd || !endsWithDoubleNewline) return false;
+        return editor
+          .chain()
+          .command(({ tr }) => {
+            tr.delete($from.pos - 2, $from.pos);
+            return true;
+          })
+          .exitCode()
+          .run();
+      },
+      ArrowDown: ({ editor }) => {
+        const { state } = editor;
+        const { selection, doc } = state;
+        const { $from, empty } = selection;
+        if (!empty || $from.parent.type.name !== this.name) return false;
+        const isAtEnd = $from.parentOffset === $from.parent.nodeSize - 2;
+        if (!isAtEnd) return false;
+        const after = $from.after();
+        if (after === undefined || doc.nodeAt(after)) return false;
+        return editor.commands.exitCode();
+      },
+      Tab: () => {
+        if (!this.editor.isActive(this.name)) return false;
+        return this.editor.commands.insertContent('  ');
+      },
+      Backspace: () => {
+        const { empty, $anchor } = this.editor.state.selection;
+        if (!empty || $anchor.parent.type.name !== this.name) return false;
+        if ($anchor.parentOffset === 0 && $anchor.parent.textContent.length === 0) {
+          return this.editor.commands.clearNodes();
+        }
+        return false;
+      },
+    };
+  },
+  addInputRules() {
+    return [
+      textblockTypeInputRule({
+        find: /^```([a-zA-Z0-9_+#.-]*)\s$/,
+        type: this.type,
+        getAttributes: (m) => ({ language: m[1] || null }),
+      }),
+    ];
+  },
+});
 
 const NoteWhiteboardNode = Node.create({
   name: 'noteWhiteboard',
@@ -528,6 +800,146 @@ const NoteWikilinkNode = Node.create({
 
 const tagPluginKey = new PluginKey('noteTagHighlight');
 
+interface FindPluginState {
+  query: NoteFindQuery | null;
+  matches: NoteFindMatch[];
+  current: number;
+  capped: boolean;
+  invalidRegex: boolean;
+  decorations: DecorationSet;
+}
+
+type FindPluginAction =
+  | { type: 'setQuery'; query: NoteFindQuery | null; anchor?: number }
+  | { type: 'setIndex'; index: number };
+
+const findPluginKey = new PluginKey<FindPluginState>('noteFindHighlight');
+
+const EMPTY_FIND_PLUGIN: FindPluginState = {
+  query: null,
+  matches: [],
+  current: -1,
+  capped: false,
+  invalidRegex: false,
+  decorations: DecorationSet.empty,
+};
+
+function buildFindDecorations(doc: Parameters<typeof DecorationSet.create>[0], matches: readonly NoteFindMatch[], current: number): DecorationSet {
+  if (!matches.length) return DecorationSet.empty;
+  const decos: Decoration[] = [];
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    if (m.kind !== 'text') continue;
+    const active = i === current;
+    decos.push(
+      Decoration.inline(m.from, m.to, {
+        class: active ? 'nw-find-hit active' : 'nw-find-hit',
+        ...(active ? { 'data-find-active': '1' } : {}),
+      }),
+    );
+  }
+  return decos.length ? DecorationSet.create(doc, decos) : DecorationSet.empty;
+}
+
+function summarizeFindPlugin(st: FindPluginState | undefined): NoteFindState {
+  if (!st || !st.query?.search) return EMPTY_FIND_STATE;
+  let replaceable = 0;
+  for (const m of st.matches) {
+    if (m.kind === 'text') replaceable += 1;
+  }
+  return {
+    total: st.matches.length,
+    current: st.current,
+    replaceable,
+    capped: st.capped,
+    invalidRegex: st.invalidRegex,
+  };
+}
+
+const NoteFindHighlight = Extension.create({
+  name: 'noteFindHighlight',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin<FindPluginState>({
+        key: findPluginKey,
+        state: {
+          init: () => EMPTY_FIND_PLUGIN,
+          apply(tr, prev, _oldState, newState) {
+            const meta = tr.getMeta(findPluginKey) as FindPluginAction | undefined;
+            if (meta?.type === 'setQuery') {
+              const q = meta.query;
+              if (!q || !q.search) return EMPTY_FIND_PLUGIN;
+              const res = findMatchesInDoc(newState.doc as unknown as SearchableDocNode, q);
+              const anchor = meta.anchor ?? newState.selection.from;
+              const current = res.matches.length > 0 ? pickNearestMatchIndex(res.matches, anchor) : -1;
+              return {
+                query: q,
+                matches: res.matches,
+                current,
+                capped: res.capped,
+                invalidRegex: res.invalid,
+                decorations: buildFindDecorations(newState.doc, res.matches, current),
+              };
+            }
+            if (meta?.type === 'setIndex') {
+              if (!prev.matches.length) return prev;
+              const len = prev.matches.length;
+              const current = ((meta.index % len) + len) % len;
+              return {
+                ...prev,
+                current,
+                decorations: buildFindDecorations(newState.doc, prev.matches, current),
+              };
+            }
+            if (tr.docChanged && prev.query?.search) {
+              const res = findMatchesInDoc(newState.doc as unknown as SearchableDocNode, prev.query);
+              const prevMatch = prev.current >= 0 ? prev.matches[prev.current] : null;
+              const anchor = prevMatch ? tr.mapping.map(prevMatch.from) : newState.selection.from;
+              const current = res.matches.length > 0 ? pickNearestMatchIndex(res.matches, anchor) : -1;
+              return {
+                query: prev.query,
+                matches: res.matches,
+                current,
+                capped: res.capped,
+                invalidRegex: res.invalid,
+                decorations: buildFindDecorations(newState.doc, res.matches, current),
+              };
+            }
+            return prev;
+          },
+        },
+        props: {
+          decorations(state) {
+            return findPluginKey.getState(state)?.decorations ?? DecorationSet.empty;
+          },
+        },
+      }),
+    ];
+  },
+});
+
+function scrollActiveFindIntoView(root: HTMLElement | null) {
+  if (!root) return;
+  window.requestAnimationFrame(() => {
+    const el = root.querySelector<HTMLElement>('[data-find-active="1"]');
+    if (!el) return;
+    const scroller = root.closest<HTMLElement>('.ne-doc-scroll');
+    if (scroller) {
+      const sr = scroller.getBoundingClientRect();
+      const er = el.getBoundingClientRect();
+      // Keep active match clear of the floating Find bar at top-right (top margin >= 96px)
+      const topClear = 104;
+      const botClear = 48;
+      if (er.top < sr.top + topClear || er.bottom > sr.bottom - botClear) {
+        const targetTop = scroller.scrollTop + (er.top - sr.top) - Math.max(topClear, (sr.height - er.height) * 0.35);
+        scroller.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+      }
+    } else {
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  });
+}
+
 const NoteTagHighlight = Extension.create({
   name: 'noteTagHighlight',
   addProseMirrorPlugins() {
@@ -594,11 +1006,18 @@ export interface RichNoteEditorProps {
   assetRev: number;
   onChangeBody: (nextBody: string) => void;
   onOpenWikilink: (target: string) => void;
-  onOpenWhiteboard: (req: { editSrc?: string; insertRange?: { from: number; to: number } }) => void;
+  onOpenWhiteboard: (req: {
+    editSrc?: string;
+    preset?: WhiteboardPreset;
+    initialMermaidCode?: string;
+    replaceMermaidPos?: number;
+    insertRange?: { from: number; to: number };
+  }) => void;
   onAskAi?: () => void;
   onAskAiSelection?: (sel: { text: string; fromLine: number; toLine: number }) => void;
   onExtractSelection?: (selectedText: string, replaceWith: (replacement: string) => void) => void;
   onHistoryChange?: (state: { canUndo: boolean; canRedo: boolean }) => void;
+  onFindStateChange?: (state: NoteFindState) => void;
 }
 
 export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorProps>(function RichNoteEditor(
@@ -617,10 +1036,12 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     onAskAiSelection,
     onExtractSelection,
     onHistoryChange,
+    onFindStateChange,
   },
   ref,
 ) {
   const lang = useLang();
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const externalSyncRef = useRef(false);
   const lastEmittedBodyRef = useRef<string | null>(null);
 
@@ -628,6 +1049,10 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const [menuIdx, setMenuIdx] = useState(0);
   const [selectionCtx, setSelectionCtx] = useState<RichSelectionContext | null>(null);
   const [inTable, setInTable] = useState(false);
+  const [cardFind, setCardFind] = useState<{ hits: ReadonlySet<number>; active: number | null }>({
+    hits: EMPTY_POS_SET,
+    active: null,
+  });
 
   const callbacksRef = useRef({
     src,
@@ -639,6 +1064,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     onOpenWhiteboard,
     onAskAi,
     onHistoryChange,
+    onFindStateChange,
   });
   callbacksRef.current = {
     src,
@@ -650,6 +1076,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     onOpenWhiteboard,
     onAskAi,
     onHistoryChange,
+    onFindStateChange,
   };
 
   const slashItems = useMemo<SlashCmdItem[]>(() => {
@@ -673,6 +1100,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       { id: 'h3', section: 'basic', badge: 'H3', label: t('slashH3'), cmd: '/h3', kw: 'h3 heading sub 3' },
       { id: 'todo', section: 'basic', badge: '☑', label: t('slashTodo'), cmd: '/todo', kw: 'todo task check checkbox' },
       { id: 'list', section: 'basic', badge: '•', label: t('slashList'), cmd: '/list', kw: 'list bullet ul' },
+      { id: 'ol', section: 'basic', badge: '1.', label: t('slashOl'), cmd: '/ol', kw: 'ol ordered numbered list 1.' },
       { id: 'quote', section: 'basic', badge: '❝', label: t('slashQuote'), cmd: '/quote', kw: 'quote blockquote callout' },
       {
         id: 'draw',
@@ -684,13 +1112,13 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         kw: 'draw whiteboard excalidraw sketch canvas board paint diagram',
       },
       {
-        id: 'mermaid',
+        id: 'flow',
         section: 'media',
         badge: '◇',
         badgeTone: 'diag',
-        label: t('slashMermaid'),
-        cmd: '/mermaid',
-        kw: 'mermaid flowchart diagram graph draw chart',
+        label: t('slashFlow'),
+        cmd: '/flow',
+        kw: 'flow flowchart diagram graph draw drag visual chart',
       },
       {
         id: 'sequence',
@@ -699,7 +1127,16 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         badgeTone: 'diag',
         label: t('slashSequence'),
         cmd: '/sequence',
-        kw: 'sequence mermaid diagram interaction api',
+        kw: 'sequence diagram interaction api drag visual',
+      },
+      {
+        id: 'mermaid',
+        section: 'media',
+        badge: 'M',
+        badgeTone: 'diag',
+        label: t('slashMermaid'),
+        cmd: '/mermaid',
+        kw: 'mermaid code flowchart sequence diagram graph chart',
       },
       { id: 'code', section: 'media', badge: '</>', label: t('slashCode'), cmd: '/code', kw: 'code fence snippet' },
       { id: 'table', section: 'media', badge: '⊞', label: t('slashTable'), cmd: '/table', kw: 'table grid markdown' },
@@ -733,6 +1170,30 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       .slice(0, 8);
   }, [menu, allNotes]);
 
+  const lastFindPluginRef = useRef<FindPluginState | undefined>(undefined);
+  const syncFindStateFromEditor = useCallback((ed: { state: Parameters<typeof findPluginKey.getState>[0] }) => {
+    const st = findPluginKey.getState(ed.state);
+    if (st === lastFindPluginRef.current) return summarizeFindPlugin(st);
+    lastFindPluginRef.current = st;
+    if (!st || !st.matches.length) {
+      setCardFind((prev) => (prev.hits.size === 0 && prev.active === null ? prev : { hits: EMPTY_POS_SET, active: null }));
+    } else {
+      const hits = new Set<number>();
+      let active: number | null = null;
+      for (let i = 0; i < st.matches.length; i++) {
+        const m = st.matches[i];
+        if (m.kind === 'card') {
+          hits.add(m.from);
+          if (i === st.current) active = m.from;
+        }
+      }
+      setCardFind({ hits, active });
+    }
+    const summary = summarizeFindPlugin(st);
+    callbacksRef.current.onFindStateChange?.(summary);
+    return summary;
+  }, []);
+
   const menuStateRef = useRef({ menu, menuIdx, filteredSlash, filteredWiki });
   menuStateRef.current = { menu, menuIdx, filteredSlash, filteredWiki };
 
@@ -745,12 +1206,14 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
+        codeBlock: false,
         heading: { levels: [1, 2, 3, 4, 5, 6] },
         link: {
           openOnClick: false,
           HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' },
         },
       }),
+      NoteCodeBlock,
       TaskList,
       TaskItem.configure({ nested: true }),
       TableKit.configure({
@@ -765,6 +1228,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       NoteMathNode,
       NoteWikilinkNode,
       NoteTagHighlight,
+      NoteFindHighlight,
     ],
     content: initialContent,
     editorProps: {
@@ -904,7 +1368,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           const triggerOffset = slashMatch.index + (slashMatch[0].startsWith('/') ? 0 : 1);
           const absFrom = $pos.start() + triggerOffset;
           const coords = ed.view.coordsAtPos(from);
-          const popHeight = 468;
+          const popHeight = 524;
           const above = coords.bottom + popHeight > window.innerHeight - 16 && coords.top > popHeight;
           const x = Math.max(12, Math.min(coords.left, window.innerWidth - 304));
           const y = above
@@ -944,9 +1408,13 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       }
       setMenu(null);
     },
-    onBlur() {
+    onTransaction({ editor: ed }) {
+      syncFindStateFromEditor(ed);
+    },
+    onBlur({ editor: ed }) {
       window.setTimeout(() => {
-        if (!document.activeElement?.closest('.nw-slash-pop, .note-selection-bar')) {
+        if (ed.isFocused) return;
+        if (!document.activeElement?.closest('.nw-slash-pop, .note-selection-bar, .nw-prosemirror')) {
           setMenu(null);
         }
       }, 120);
@@ -965,9 +1433,11 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         callbacksRef.current.onAskAi?.();
         return;
       }
-      if (item.id === 'draw') {
+      if (item.id === 'draw' || item.id === 'flow' || item.id === 'sequence') {
         editor.chain().focus().deleteRange({ from, to }).run();
-        callbacksRef.current.onOpenWhiteboard({ insertRange: { from, to: from } });
+        const preset: WhiteboardPreset =
+          item.id === 'flow' ? 'flowchart' : item.id === 'sequence' ? 'sequence' : 'blank';
+        callbacksRef.current.onOpenWhiteboard({ preset, insertRange: { from, to: from } });
         return;
       }
 
@@ -988,6 +1458,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         case 'list':
           chain.toggleBulletList().run();
           break;
+        case 'ol':
+          chain.toggleOrderedList().run();
+          break;
         case 'quote':
           chain.toggleBlockquote().run();
           break;
@@ -1007,19 +1480,6 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
                 type: 'noteMermaid',
                 attrs: {
                   code: 'flowchart LR\n  A[Start] --> B{Decision}\n  B -->|Yes| C[Execute]\n  B -->|No| D[Done]',
-                },
-              },
-              { type: 'paragraph' },
-            ])
-            .run();
-          break;
-        case 'sequence':
-          chain
-            .insertContent([
-              {
-                type: 'noteMermaid',
-                attrs: {
-                  code: 'sequenceDiagram\n  participant U as User\n  participant S as Service\n  U->>S: Request\n  S-->>U: Response',
                 },
               },
               { type: 'paragraph' },
@@ -1096,6 +1556,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       focusStart() {
         editor?.commands.focus('start');
       },
+      focusEditor() {
+        editor?.commands.focus();
+      },
       undo() {
         editor?.chain().focus().undo().run();
       },
@@ -1113,6 +1576,60 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
             { type: 'paragraph' },
           ])
           .run();
+      },
+      deleteWhiteboardBySrc(wbSrc: string) {
+        if (!editor) return;
+        let found: { from: number; to: number } | null = null;
+        editor.state.doc.descendants((node, pos) => {
+          if (found) return false;
+          if (node.type.name === 'noteWhiteboard' && String(node.attrs.src ?? '') === wbSrc) {
+            found = { from: pos, to: pos + node.nodeSize };
+            return false;
+          }
+        });
+        if (found) {
+          editor.chain().focus().deleteRange(found).run();
+        }
+      },
+      replaceNodeWithWhiteboard(pos: number, wbSrc: string, alt: string, expectedMermaidCode?: string) {
+        if (!editor) return;
+        const { state, view } = editor;
+        const boardType = state.schema.nodes.noteWhiteboard;
+        const paraType = state.schema.nodes.paragraph;
+        if (!boardType) return;
+        const boardNode = boardType.create({ src: wbSrc, alt, wiki: false });
+
+        let targetPos: number | null = null;
+        let targetSize = 0;
+        const direct = pos >= 0 && pos <= state.doc.content.size ? state.doc.nodeAt(pos) : null;
+        if (
+          direct &&
+          direct.type.name === 'noteMermaid' &&
+          (expectedMermaidCode === undefined || String(direct.attrs.code ?? '') === expectedMermaidCode)
+        ) {
+          targetPos = pos;
+          targetSize = direct.nodeSize;
+        } else if (expectedMermaidCode !== undefined) {
+          state.doc.descendants((node, p) => {
+            if (targetPos !== null) return false;
+            if (node.type.name === 'noteMermaid' && String(node.attrs.code ?? '') === expectedMermaidCode) {
+              targetPos = p;
+              targetSize = node.nodeSize;
+              return false;
+            }
+          });
+        }
+
+        if (targetPos !== null) {
+          const tr = state.tr.replaceWith(targetPos, targetPos + targetSize, boardNode);
+          view.dispatch(tr.scrollIntoView());
+          view.focus();
+        } else {
+          const content = paraType ? [boardNode, paraType.create()] : [boardNode];
+          const tr = state.tr.insert(state.selection.to, content);
+          view.dispatch(tr.scrollIntoView());
+          view.focus();
+        }
       },
       jumpToHeadingIndex(headingIndex: number) {
         if (!editor) return;
@@ -1144,8 +1661,98 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           .insertContent({ type: 'noteWikilink', attrs: { target, alias: null } })
           .run();
       },
+      getSelectedFindSeed() {
+        if (!editor) return '';
+        const { from, to, empty } = editor.state.selection;
+        if (empty || to <= from) return '';
+        const text = editor.state.doc.textBetween(from, to, '\n');
+        if (!text || text.includes('\n') || text.length > 160) return '';
+        return text;
+      },
+      setFindQuery(query: NoteFindQuery | null, opts?: { jump?: boolean }) {
+        if (!editor) return EMPTY_FIND_STATE;
+        const tr = editor.state.tr.setMeta(findPluginKey, {
+          type: 'setQuery',
+          query,
+          anchor: editor.state.selection.from,
+        } satisfies FindPluginAction);
+        editor.view.dispatch(tr);
+        const summary = syncFindStateFromEditor(editor);
+        if (opts?.jump !== false && summary.total > 0) {
+          scrollActiveFindIntoView(rootRef.current);
+        }
+        return summary;
+      },
+      findStep(delta: 1 | -1) {
+        if (!editor) return EMPTY_FIND_STATE;
+        const cur = findPluginKey.getState(editor.state);
+        if (!cur || !cur.matches.length) return summarizeFindPlugin(cur);
+        const base = cur.current >= 0 ? cur.current : delta > 0 ? -1 : 0;
+        const nextIdx = ((base + delta) % cur.matches.length + cur.matches.length) % cur.matches.length;
+        const tr = editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: nextIdx } satisfies FindPluginAction);
+        editor.view.dispatch(tr);
+        const summary = syncFindStateFromEditor(editor);
+        scrollActiveFindIntoView(rootRef.current);
+        return summary;
+      },
+      replaceCurrent(query: NoteFindQuery) {
+        if (!editor || !query.search) return EMPTY_FIND_STATE;
+        const st = findPluginKey.getState(editor.state);
+        if (!st || !st.matches.length) return summarizeFindPlugin(st);
+        const curIdx = st.current >= 0 ? st.current : 0;
+        const curMatch = st.matches[curIdx];
+        if (!curMatch) return summarizeFindPlugin(st);
+        if (curMatch.kind !== 'text') {
+          // Active hit is a Mermaid/Math card: advance to the next editable text match instead of altering diagram source
+          const n = st.matches.length;
+          for (let step = 1; step < n; step++) {
+            const idx = (curIdx + step) % n;
+            if (st.matches[idx].kind === 'text') {
+              editor.view.dispatch(editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: idx } satisfies FindPluginAction));
+              const summary = syncFindStateFromEditor(editor);
+              scrollActiveFindIntoView(rootRef.current);
+              return summary;
+            }
+          }
+          return summarizeFindPlugin(st);
+        }
+        const matchedText = editor.state.doc.textBetween(curMatch.from, curMatch.to, '\n');
+        const replacement = computeNoteReplacement(matchedText, query, curMatch.matchContext);
+        const tr = editor.state.tr.insertText(replacement, curMatch.from, curMatch.to);
+        editor.view.dispatch(tr);
+        // Position active match on the next hit at or after the replacement end
+        const afterPos = curMatch.from + replacement.length;
+        const refreshed = findPluginKey.getState(editor.state);
+        if (refreshed && refreshed.matches.length > 0) {
+          const nextIdx = pickNearestMatchIndex(refreshed.matches, afterPos);
+          if (nextIdx !== refreshed.current) {
+            editor.view.dispatch(editor.state.tr.setMeta(findPluginKey, { type: 'setIndex', index: nextIdx } satisfies FindPluginAction));
+          }
+        }
+        const summary = syncFindStateFromEditor(editor);
+        if (summary.total > 0) scrollActiveFindIntoView(rootRef.current);
+        return summary;
+      },
+      replaceAll(query: NoteFindQuery) {
+        if (!editor || !query.search) return EMPTY_FIND_STATE;
+        const st = findPluginKey.getState(editor.state);
+        if (!st || !st.matches.length) return summarizeFindPlugin(st);
+        const textMatches = st.matches.filter((m) => m.kind === 'text');
+        if (!textMatches.length) return summarizeFindPlugin(st);
+        let tr = editor.state.tr;
+        for (let i = textMatches.length - 1; i >= 0; i--) {
+          const m = textMatches[i];
+          const matchedText = editor.state.doc.textBetween(m.from, m.to, '\n');
+          const replacement = computeNoteReplacement(matchedText, query, m.matchContext);
+          tr = tr.insertText(replacement, m.from, m.to);
+        }
+        editor.view.dispatch(tr);
+        const summary = syncFindStateFromEditor(editor);
+        if (summary.total > 0) scrollActiveFindIntoView(rootRef.current);
+        return summary;
+      },
     }),
-    [editor],
+    [editor, syncFindStateFromEditor],
   );
 
   const ctxVal = useMemo<RichEditorContextValue>(
@@ -1154,10 +1761,14 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       vaultId,
       notePath,
       assetRev,
+      cardFindHits: cardFind.hits,
+      activeCardFindPos: cardFind.active,
       onOpenWikilink,
       onEditWhiteboard: (wbSrc: string) => onOpenWhiteboard({ editSrc: wbSrc }),
+      onConvertMermaid: (code: string, nodePos: number) =>
+        onOpenWhiteboard({ initialMermaidCode: code, replaceMermaidPos: nodePos }),
     }),
-    [src, vaultId, notePath, assetRev, onOpenWikilink, onOpenWhiteboard],
+    [src, vaultId, notePath, assetRev, cardFind, onOpenWikilink, onOpenWhiteboard],
   );
 
   const aiSlash = filteredSlash.filter((it) => it.section === 'ai');
@@ -1186,7 +1797,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   return (
     <RichEditorCtx.Provider value={ctxVal}>
-      <div className="nw-editor-root">
+      <div ref={rootRef} className="nw-editor-root">
         {/* Contextual Table Mini-Toolbar */}
         {editor && inTable && (
           <div className="nw-table-bar" onMouseDown={(e) => e.preventDefault()}>

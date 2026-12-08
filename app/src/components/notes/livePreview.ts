@@ -782,6 +782,7 @@ function makeAutocomplete(cb: LivePreviewCallbacks): Extension {
             { label: '/h3', displayLabel: tn('slashH3'), detail: '/h3', badge: 'H3', section: secBasic, kw: 'h3 heading sub 3', apply: '### ' },
             { label: '/todo', displayLabel: tn('slashTodo'), detail: '/todo', badge: '☑', section: secBasic, kw: 'todo task check checkbox', apply: '- [ ] ' },
             { label: '/list', displayLabel: tn('slashList'), detail: '/list', badge: '•', section: secBasic, kw: 'list bullet ul', apply: '- ' },
+            { label: '/ol', displayLabel: tn('slashOl'), detail: '/ol', badge: '1.', section: secBasic, kw: 'ol ordered numbered list 1.', apply: '1. ' },
             { label: '/quote', displayLabel: tn('slashQuote'), detail: '/quote', badge: '❝', section: secBasic, kw: 'quote blockquote callout', apply: '> ' },
             ...(cb.onOpenWhiteboard
               ? [

@@ -5,7 +5,7 @@
 // - Right Inspector (Linked Sessions / Backlinks / Outline) is closed by default; Backlinks also render cleanly at bottom of the prose.
 // - Mobile: Clean single-column list -> detail with compact 1-line properties pill strip and bottom-sheet AI Side-Chat.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useBack } from '../../back';
 import { unmapHost } from '../../bots';
 import { addContextRefToChat } from '../../contextRefs';
@@ -37,6 +37,9 @@ import { Icon } from '../Icon';
 import { MOD } from '../Palette';
 import { askConfirm, askText, openMenu, type MenuItem } from '../Overlay';
 import { NoteAiSidePane } from './NoteAiSidePane';
+import { NoteFindBar, type NoteFindBarHandle } from './NoteFindBar';
+import { NoteFloatingToc } from './NoteFloatingToc';
+import { EMPTY_FIND_STATE, type NoteFindQuery, type NoteFindState } from './noteSearch';
 import {
   applySingleDiffHunk,
   computeNoteDiff,
@@ -46,6 +49,17 @@ import {
 } from './noteDiff';
 import { NoteEditor, type NoteEditorHandle, type NoteEditorMode, type NoteSelectionContext } from './NoteEditor';
 import { NoteInspector } from './NoteInspector';
+import {
+  ancestorFolders,
+  buildNoteTree,
+  collectTreeFolderPaths,
+  computeMovedNotePath,
+  groupNotesByTime,
+  type NotesNavMode,
+  type NoteTreeFolder,
+  type TimeGroupKey,
+  type TimelineDensity,
+} from './noteNav';
 import { NotesKanban } from './NotesKanban';
 import { PropertiesPanel, statusLabel } from './PropertiesPanel';
 
@@ -101,6 +115,97 @@ const STATUS_DOT: Record<string, string> = {
   archived: 'dot-archived',
 };
 
+const WORKSPACE_STATE_KEY = 'notes-workspace-state';
+
+const LIST_WIDTH_DEFAULT = 276;
+const LIST_WIDTH_MIN = 200;
+const LIST_WIDTH_MAX = 480;
+const AI_WIDTH_DEFAULT = 380;
+const AI_WIDTH_MIN = 300;
+const AI_WIDTH_MAX = 680;
+const INSPECTOR_WIDTH_DEFAULT = 280;
+const INSPECTOR_WIDTH_MIN = 220;
+const INSPECTOR_WIDTH_MAX = 420;
+const EDITOR_MIN_WIDTH = 320;
+
+const clampNum = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, Math.round(v)));
+const NOTE_DRAG_MIME = 'application/x-yi-note-path';
+
+interface PersistedWorkspaceState {
+  vaultId?: string;
+  scope?: ScopeFilter;
+  sort?: 'updated' | 'created' | 'title';
+  navMode?: NotesNavMode;
+  timelineDensity?: TimelineDensity;
+  expandedFolders?: string[];
+  pinnedOpen?: boolean;
+  tagsOpen?: boolean;
+  aiSideOpen?: boolean;
+  listCollapsed?: boolean;
+  listPinnedWhileAi?: boolean;
+  inspectorOpen?: boolean;
+  wideCanvas?: boolean;
+  listWidth?: number;
+  aiSideWidth?: number;
+  inspectorWidth?: number;
+  lastPathByVault?: Record<string, string>;
+}
+
+const scrollTopByNote = new Map<string, number>();
+let lastMobileDetailOpen = false;
+
+function isValidScope(s: unknown): s is ScopeFilter {
+  if (!s || typeof s !== 'object') return false;
+  const k = (s as { kind?: unknown }).kind;
+  if (k === 'all' || k === 'todos' || k === 'pinned' || k === 'inbox' || k === 'trash') return true;
+  if (k === 'folder') return typeof (s as { folder?: unknown }).folder === 'string';
+  if (k === 'project') return typeof (s as { project?: unknown }).project === 'string';
+  if (k === 'tag') return typeof (s as { tag?: unknown }).tag === 'string';
+  return false;
+}
+
+function readWorkspaceState(): PersistedWorkspaceState {
+  const raw = lsGet<PersistedWorkspaceState | null>(WORKSPACE_STATE_KEY, null);
+  if (!raw || typeof raw !== 'object') return {};
+  const out: PersistedWorkspaceState = {};
+  if (typeof raw.vaultId === 'string' && raw.vaultId) out.vaultId = raw.vaultId;
+  if (isValidScope(raw.scope)) out.scope = raw.scope;
+  if (raw.sort === 'updated' || raw.sort === 'created' || raw.sort === 'title') out.sort = raw.sort;
+  if (raw.navMode === 'tree' || raw.navMode === 'timeline') out.navMode = raw.navMode;
+  if (raw.timelineDensity === 'card' || raw.timelineDensity === 'compact') out.timelineDensity = raw.timelineDensity;
+  if (Array.isArray(raw.expandedFolders)) {
+    out.expandedFolders = raw.expandedFolders.filter((x): x is string => typeof x === 'string' && x.length > 0);
+  }
+  if (typeof raw.pinnedOpen === 'boolean') out.pinnedOpen = raw.pinnedOpen;
+  if (typeof raw.tagsOpen === 'boolean') out.tagsOpen = raw.tagsOpen;
+  if (typeof raw.aiSideOpen === 'boolean') out.aiSideOpen = raw.aiSideOpen;
+  if (typeof raw.listCollapsed === 'boolean') out.listCollapsed = raw.listCollapsed;
+  if (typeof raw.listPinnedWhileAi === 'boolean') out.listPinnedWhileAi = raw.listPinnedWhileAi;
+  if (typeof raw.inspectorOpen === 'boolean') out.inspectorOpen = raw.inspectorOpen;
+  if (typeof raw.wideCanvas === 'boolean') out.wideCanvas = raw.wideCanvas;
+  if (typeof raw.listWidth === 'number' && Number.isFinite(raw.listWidth)) {
+    out.listWidth = clampNum(raw.listWidth, LIST_WIDTH_MIN, LIST_WIDTH_MAX);
+  }
+  if (typeof raw.aiSideWidth === 'number' && Number.isFinite(raw.aiSideWidth)) {
+    out.aiSideWidth = clampNum(raw.aiSideWidth, AI_WIDTH_MIN, AI_WIDTH_MAX);
+  }
+  if (typeof raw.inspectorWidth === 'number' && Number.isFinite(raw.inspectorWidth)) {
+    out.inspectorWidth = clampNum(raw.inspectorWidth, INSPECTOR_WIDTH_MIN, INSPECTOR_WIDTH_MAX);
+  }
+  if (raw.lastPathByVault && typeof raw.lastPathByVault === 'object') {
+    const clean: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.lastPathByVault)) {
+      if (typeof v === 'string' && v) clean[k] = v;
+    }
+    out.lastPathByVault = clean;
+  }
+  return out;
+}
+
+function writeWorkspaceState(updater: (cur: PersistedWorkspaceState) => PersistedWorkspaceState) {
+  lsSet(WORKSPACE_STATE_KEY, updater(readWorkspaceState()));
+}
+
 export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }: NotesViewProps) {
   const [, lang] = useLang();
   const narrow = useIsNarrow();
@@ -108,27 +213,63 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const hosts = useStore((s) => s.hosts);
   const sessionsByHost = useStore((s) => s.sessions);
 
-  const src = initSrc ?? effectiveNotesSrc() ?? '';
+  const resolvedSrc = initSrc !== undefined ? initSrc : effectiveNotesSrc();
+  const src = resolvedSrc ?? '';
   const bootstrap = ns.bootstrap;
+  const sourceReady = Boolean(bootstrap && resolvedSrc !== null);
   const vaults = bootstrap?.vaults ?? [];
-  const [vaultId, setVaultId] = useState<string>(initVaultId || bootstrap?.activeVaultId || 'default');
-  const [scope, setScope] = useState<ScopeFilter>({ kind: 'all' });
+  const savedWs = useMemo(() => readWorkspaceState(), []);
+  const initialVaultId = initVaultId || savedWs.vaultId || bootstrap?.activeVaultId || 'default';
+  const initialSelectedPath =
+    initPath ?? (resolvedSrc !== null ? savedWs.lastPathByVault?.[`${resolvedSrc}::${initialVaultId}`] ?? null : null);
+  const hydratedVaultKeyRef = useRef<string | null>(
+    sourceReady && (Boolean(initVaultId) || !bootstrap?.activeVaultId || vaults.some((v) => v.id === initialVaultId))
+      ? `${src}::${initialVaultId}`
+      : null,
+  );
+
+  const [vaultId, setVaultId] = useState<string>(initialVaultId);
+  const [scope, setScope] = useState<ScopeFilter>(savedWs.scope ?? { kind: 'all' });
   const [displayMode, setDisplayMode] = useState<'notes' | 'kanban'>(() => lsGet('notes-view-mode', 'notes') as 'notes' | 'kanban');
   const [editorMode, setEditorMode] = useState<NoteEditorMode>(() => lsGet('notes-ed-mode', 'live') as NoteEditorMode);
-  const [sort, setSort] = useState<'updated' | 'created' | 'title'>('updated');
+  const [sort, setSort] = useState<'updated' | 'created' | 'title'>(savedWs.sort ?? 'updated');
+  const [navMode, setNavMode] = useState<NotesNavMode>(savedWs.navMode ?? 'tree');
+  const [timelineDensity, setTimelineDensity] = useState<TimelineDensity>(savedWs.timelineDensity ?? 'card');
+  const [expandedFolders, setExpandedFolders] = useState<string[]>(savedWs.expandedFolders ?? []);
+  const didSeedExpandedRef = useRef<boolean>(savedWs.expandedFolders !== undefined);
+  const [pinnedOpen, setPinnedOpen] = useState<boolean>(savedWs.pinnedOpen ?? true);
+  const [tagsOpen, setTagsOpen] = useState<boolean>(savedWs.tagsOpen ?? true);
+  const [draggedNotePath, setDraggedNotePath] = useState<string | null>(null);
+  const [dropTargetFolder, setDropTargetFolder] = useState<string | null>(null);
   const [query, setQuery] = useState('');
 
   const [listData, setListData] = useState<NotesListResult | null>(null);
   const [searchNotes, setSearchNotes] = useState<NoteMeta[] | null>(null);
-  const [selectedPath, setSelectedPath] = useState<string | null>(initPath ?? null);
+  const [selectedPath, setSelectedPath] = useState<string | null>(initialSelectedPath);
   const [detail, setDetail] = useState<NoteDetail | null>(null);
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved' | 'conflict'>('idle');
 
-  // Calm defaults: Right Inspector closed by default; Note List visible unless AI Side-Chat is open
-  const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [aiSideOpen, setAiSideOpen] = useState(false);
-  const [listPinnedWhileAi, setListPinnedWhileAi] = useState(false);
-  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(!!initPath);
+  // Restore last open panes, collapse state, canvas width, and resizable pane widths across tab switches and restarts
+  const [inspectorOpen, setInspectorOpen] = useState<boolean>(savedWs.inspectorOpen ?? false);
+  const [aiSideOpen, setAiSideOpen] = useState<boolean>(savedWs.aiSideOpen ?? false);
+  const [listCollapsed, setListCollapsed] = useState<boolean>(savedWs.listCollapsed ?? false);
+  const [listPinnedWhileAi, setListPinnedWhileAi] = useState<boolean>(savedWs.listPinnedWhileAi ?? false);
+  const [wideCanvas, setWideCanvas] = useState<boolean>(savedWs.wideCanvas ?? false);
+  const [listWidth, setListWidth] = useState<number>(savedWs.listWidth ?? LIST_WIDTH_DEFAULT);
+  const [aiSideWidth, setAiSideWidth] = useState<number>(savedWs.aiSideWidth ?? AI_WIDTH_DEFAULT);
+  const [inspectorWidth, setInspectorWidth] = useState<number>(savedWs.inspectorWidth ?? INSPECTOR_WIDTH_DEFAULT);
+  const [draggingPane, setDraggingPane] = useState<'list' | 'ai' | 'inspector' | null>(null);
+  const splitRef = useRef<HTMLDivElement>(null);
+  const paneResizeCleanupRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => paneResizeCleanupRef.current?.(), []);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(
+    Boolean(initPath) || (lastMobileDetailOpen && Boolean(initialSelectedPath)),
+  );
+  const docScrollRef = useRef<HTMLDivElement>(null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const focusTitlePathRef = useRef<string | null>(null);
+  const aiSideOpenRef = useRef(aiSideOpen);
+  aiSideOpenRef.current = aiSideOpen;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
@@ -143,6 +284,24 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     canUndo: false,
     canRedo: false,
   });
+  const [findOpen, setFindOpen] = useState(false);
+  const [findReplaceOpen, setFindReplaceOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState<NoteFindQuery>({
+    search: '',
+    replace: '',
+    caseSensitive: false,
+    wholeWord: false,
+    regexp: false,
+  });
+  const [findState, setFindState] = useState<NoteFindState>(EMPTY_FIND_STATE);
+  const findBarRef = useRef<NoteFindBarHandle>(null);
+  const findOpenRef = useRef(findOpen);
+  findOpenRef.current = findOpen;
+  const findQueryRef = useRef(findQuery);
+  findQueryRef.current = findQuery;
+  const editorModeRef = useRef(editorMode);
+  editorModeRef.current = editorMode;
+
   const [titleDraft, setTitleDraft] = useState('');
   const editorRef = useRef<NoteEditorHandle>(null);
   const titleCommitRef = useRef(false);
@@ -170,14 +329,38 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     void refreshNotesBootstrap(initSrc);
   }, [initSrc]);
 
-  // Sync active vaultId when bootstrap loads
+  // Sync active vaultId when bootstrap loads or remote source resolves, restoring remembered note per vault
   useEffect(() => {
+    if (!sourceReady) return;
     if (initVaultId) {
-      setVaultId(initVaultId);
-    } else if (bootstrap?.activeVaultId && !vaults.some((v) => v.id === vaultId)) {
-      setVaultId(bootstrap.activeVaultId);
+      const vk = `${src}::${initVaultId}`;
+      if (vaultId !== initVaultId || hydratedVaultKeyRef.current !== vk) {
+        hydratedVaultKeyRef.current = vk;
+        setVaultId(initVaultId);
+        if (!initPath) {
+          setSelectedPath(readWorkspaceState().lastPathByVault?.[vk] ?? null);
+        }
+      }
+      return;
     }
-  }, [initVaultId, bootstrap?.activeVaultId, vaults, vaultId]);
+    if (bootstrap?.activeVaultId && !vaults.some((v) => v.id === vaultId)) {
+      const nextVid = bootstrap.activeVaultId;
+      const vk = `${src}::${nextVid}`;
+      hydratedVaultKeyRef.current = vk;
+      setVaultId(nextVid);
+      if (!initPath) {
+        setSelectedPath(readWorkspaceState().lastPathByVault?.[vk] ?? null);
+      }
+      return;
+    }
+    const vk = `${src}::${vaultId}`;
+    if (hydratedVaultKeyRef.current !== vk) {
+      hydratedVaultKeyRef.current = vk;
+      if (!initPath) {
+        setSelectedPath(readWorkspaceState().lastPathByVault?.[vk] ?? null);
+      }
+    }
+  }, [sourceReady, src, initVaultId, initPath, bootstrap?.activeVaultId, vaults, vaultId]);
 
   useEffect(() => {
     if (initPath) {
@@ -185,6 +368,108 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       setMobileDetailOpen(true);
     }
   }, [initPath]);
+
+  // Persist workspace view state so switching away and returning restores the exact note, vault, filters, and panes
+  useEffect(() => {
+    lastMobileDetailOpen = mobileDetailOpen;
+  }, [mobileDetailOpen]);
+
+  useEffect(() => {
+    if (!sourceReady) return;
+    const vk = `${src}::${vaultId}`;
+    const canPersistPath = hydratedVaultKeyRef.current === vk;
+    writeWorkspaceState((cur) => {
+      const nextMap = { ...(cur.lastPathByVault ?? {}) };
+      if (canPersistPath) {
+        if (selectedPath) nextMap[vk] = selectedPath;
+        else delete nextMap[vk];
+      }
+      return {
+        ...cur,
+        vaultId: canPersistPath ? vaultId : cur.vaultId,
+        scope,
+        sort,
+        navMode,
+        timelineDensity,
+        expandedFolders,
+        pinnedOpen,
+        tagsOpen,
+        aiSideOpen,
+        listCollapsed,
+        listPinnedWhileAi,
+        inspectorOpen,
+        wideCanvas,
+        listWidth,
+        aiSideWidth,
+        inspectorWidth,
+        lastPathByVault: nextMap,
+      };
+    });
+  }, [
+    sourceReady,
+    src,
+    vaultId,
+    selectedPath,
+    scope,
+    sort,
+    navMode,
+    timelineDensity,
+    expandedFolders,
+    pinnedOpen,
+    tagsOpen,
+    aiSideOpen,
+    listCollapsed,
+    listPinnedWhileAi,
+    inspectorOpen,
+    wideCanvas,
+    listWidth,
+    aiSideWidth,
+    inspectorWidth,
+  ]);
+
+  // Auto-expand ancestor folders whenever the active note changes (Quick Switcher, wikilinks, subfolder creation)
+  useEffect(() => {
+    if (!selectedPath) return;
+    const ancs = ancestorFolders(selectedPath);
+    if (ancs.length === 0) return;
+    setExpandedFolders((cur) => {
+      const missing = ancs.filter((a) => !cur.includes(a));
+      return missing.length > 0 ? [...cur, ...missing] : cur;
+    });
+  }, [selectedPath]);
+
+  // On first visit with no persisted folder state, open up to the first 3 top-level folders so structure is discoverable
+  useEffect(() => {
+    if (didSeedExpandedRef.current || !listData || listData.folders.length === 0) return;
+    didSeedExpandedRef.current = true;
+    const seed = listData.folders.slice(0, 3).map((f) => f.path);
+    setExpandedFolders((cur) => Array.from(new Set([...cur, ...seed])));
+  }, [listData]);
+
+  // Auto-focus and select inline title immediately after instant note creation (`+`)
+  useEffect(() => {
+    if (!detail || focusTitlePathRef.current !== detail.meta.path) return;
+    focusTitlePathRef.current = null;
+    window.requestAnimationFrame(() => {
+      const el = titleInputRef.current;
+      if (el) {
+        el.focus();
+        el.select();
+      }
+    });
+  }, [detail]);
+
+  // Restore saved document scroll offset when returning to a previously viewed note
+  useEffect(() => {
+    if (!detail) return;
+    const key = `${src}::${detail.meta.vaultId}::${detail.meta.path}`;
+    const savedTop = scrollTopByNote.get(key);
+    if (typeof savedTop === 'number' && savedTop > 0) {
+      window.requestAnimationFrame(() => {
+        if (docScrollRef.current) docScrollRef.current.scrollTop = savedTop;
+      });
+    }
+  }, [src, detail?.meta.vaultId, detail?.meta.path]);
 
   // Fetch filtered note list for active vault
   const loadList = useCallback(
@@ -263,9 +548,14 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         }
         setDetail(d);
         setSaveState('saved');
-      } catch {
+      } catch (e) {
         if (seq !== loadSeqRef.current || activeNoteKeyRef.current !== reqKey) return;
         setDetail(null);
+        // If a remembered note no longer exists on disk, clear selection so desktop falls back cleanly to the first note
+        if (rpcErrorCode(e) === RPC_ERR.NOT_FOUND || rpcErrorDetail(e)?.key === 'notes.notFound') {
+          setSelectedPath((cur) => (cur === targetPath ? null : cur));
+          setMobileDetailOpen(false);
+        }
       }
     },
     [bootstrap, vaultId, src],
@@ -313,13 +603,95 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     }
   }, [visibleNotes, selectedPath, narrow]);
 
-  // Global keyboard shortcuts inside NotesView: Ctrl+O (Quick Switcher), Ctrl+E (Live/Source), Ctrl+J (AI Side-Chat)
+  const openNoteFind = useCallback((expandReplace = false) => {
+    if (!detailRef.current) return;
+    const seed = editorRef.current?.getSelectedFindSeed() ?? '';
+    const canReplace = editorModeRef.current !== 'read';
+    const wantReplace = expandReplace && canReplace;
+    if (seed) {
+      setFindQuery((prev) => (prev.search === seed ? prev : { ...prev, search: seed }));
+    }
+    setFindOpen(true);
+    if (wantReplace) {
+      setFindReplaceOpen(true);
+    } else if (!findOpenRef.current) {
+      setFindReplaceOpen(false);
+    }
+    window.requestAnimationFrame(() => {
+      if (wantReplace && (seed || findQueryRef.current.search)) {
+        findBarRef.current?.focusReplace();
+      } else {
+        findBarRef.current?.focusSearch(true);
+      }
+    });
+  }, []);
+
+  const closeNoteFind = useCallback(() => {
+    setFindOpen(false);
+    setFindReplaceOpen(false);
+    editorRef.current?.setFindQuery(null, { jump: false });
+    setFindState(EMPTY_FIND_STATE);
+    editorRef.current?.focusEditor();
+  }, []);
+
+  // Re-apply active in-note search whenever search terms, editor mode, or active note change
+  useEffect(() => {
+    if (!findOpen || !detail) return;
+    const id = window.requestAnimationFrame(() => {
+      const next = editorRef.current?.setFindQuery(findQueryRef.current, { jump: true });
+      if (next) setFindState(next);
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [
+    findOpen,
+    findQuery.search,
+    findQuery.caseSensitive,
+    findQuery.wholeWord,
+    findQuery.regexp,
+    editorMode,
+    detail?.meta.vaultId,
+    detail?.meta.path,
+  ]);
+
+  // Global keyboard shortcuts inside NotesView: Ctrl+F (Find), Ctrl+H/Cmd+Alt+F (Replace), Ctrl+O (Quick Switcher), Ctrl+E (Live/Source), Ctrl+J (AI Side-Chat)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      if (!(e.metaKey || e.ctrlKey)) return;
       const k = e.key.toLowerCase();
-      if (k === 'o' && !e.shiftKey) {
+
+      const hasModal = Boolean(
+        document.querySelector(
+          '.excalidraw-modal-bg, .notes-qc-modal, .notes-history-modal, .notes-settings-modal, .modal.dlg, .nqs-modal',
+        ),
+      );
+      const inAiSide = Boolean(
+        document.activeElement instanceof HTMLElement && document.activeElement.closest('.nai-pane, .nai-sheet'),
+      );
+
+      // In-note Find (Ctrl/Cmd+F) and Replace (Ctrl+H on Win/Linux, Cmd+Alt+F on Mac)
+      if (!hasModal && !inAiSide && detailRef.current) {
+        if (k === 'f' && !e.shiftKey && !e.altKey) {
+          e.preventDefault();
+          openNoteFind(false);
+          return;
+        }
+        if (
+          (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && k === 'h') ||
+          (e.metaKey && e.altKey && !e.shiftKey && (k === 'f' || e.code === 'KeyF'))
+        ) {
+          e.preventDefault();
+          openNoteFind(true);
+          return;
+        }
+      }
+
+      if (e.altKey) return;
+      if ((e.key === '\\' || e.code === 'Backslash') && !e.shiftKey && !hasModal) {
+        e.preventDefault();
+        if (aiSideOpenRef.current) setListPinnedWhileAi((v) => !v);
+        else setListCollapsed((v) => !v);
+      } else if (k === 'o' && !e.shiftKey) {
         e.preventDefault();
         openQuickSwitcher();
       } else if (k === 'e' && !e.shiftKey) {
@@ -336,7 +708,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, []);
+  }, [openNoteFind]);
 
   // Debounced autosave with optimistic concurrency etag, in-flight keystroke preservation, and note-switch guards
   const commitSave = useCallback(
@@ -563,6 +935,172 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     } catch (e) {
       errorToast(e);
     }
+  };
+
+  const expandFolderPath = useCallback((folderPath: string) => {
+    const clean = folderPath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!clean) return;
+    const toOpen = [...ancestorFolders(`${clean}/_`), clean];
+    setExpandedFolders((cur) => {
+      const missing = toOpen.filter((p) => !cur.includes(p));
+      return missing.length > 0 ? [...cur, ...missing] : cur;
+    });
+  }, []);
+
+  const toggleFolderExpanded = useCallback((folderPath: string) => {
+    setExpandedFolders((cur) =>
+      cur.includes(folderPath) ? cur.filter((p) => p !== folderPath) : [...cur, folderPath],
+    );
+  }, []);
+
+  // Zero-friction instant create on clicking `+`: creates a blank note immediately and focuses its inline title
+  const handleInstantCreate = async (folderOverride?: string) => {
+    try {
+      const folder = folderOverride !== undefined ? folderOverride : scope.kind === 'folder' ? scope.folder : '';
+      const properties: Record<string, unknown> = {};
+      if (scope.kind === 'todos') properties.status = 'todo';
+      if (scope.kind === 'project') properties.project = scope.project;
+      if (scope.kind === 'tag') properties.tags = [scope.tag];
+      if (scope.kind === 'trash') setScope({ kind: 'all' });
+      const res = await notesCall<{ note: NoteDetail }>(
+        'notes.create',
+        {
+          vaultId,
+          folder,
+          title: t('untitledNote'),
+          body: '',
+          properties: Object.keys(properties).length ? properties : undefined,
+        },
+        src,
+      );
+      if (folder) expandFolderPath(folder);
+      focusTitlePathRef.current = res.note.meta.path;
+      setDetail(res.note);
+      setTitleDraft(res.note.meta.title);
+      selectNote(res.note.meta.path);
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const handleCreateFolder = async (parentFolder = ''): Promise<string | null> => {
+    const raw = (
+      await askText({
+        title: parentFolder ? t('newSubfolderTitle', { folder: parentFolder }) : t('newFolder'),
+        placeholder: t('newFolderPrompt'),
+      })
+    )?.trim();
+    if (!raw) return null;
+    const cleanChild = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (!cleanChild) return null;
+    const targetPath = parentFolder ? `${parentFolder}/${cleanChild}` : cleanChild;
+    try {
+      const res = await notesCall<{ folder: string; created: boolean }>(
+        'notes.folder.create',
+        { vaultId, path: targetPath },
+        src,
+      );
+      expandFolderPath(res.folder);
+      if (scope.kind === 'trash') setScope({ kind: 'all' });
+      setNavMode('tree');
+      await loadList(false);
+      toast(t('folderCreated', { folder: res.folder }));
+      return res.folder;
+    } catch (e) {
+      errorToast(e);
+      return null;
+    }
+  };
+
+  const handleMoveNote = async (fromPath: string, targetFolder: string) => {
+    const toPath = computeMovedNotePath(fromPath, targetFolder);
+    if (!toPath) return;
+    const pendingDraft = draftRawRef.current;
+    if (pendingDraft && pendingDraft.src === src && pendingDraft.vaultId === vaultId && pendingDraft.path === fromPath) {
+      const flushed = await flushPendingSaveAsync();
+      if (!flushed) return;
+    }
+    try {
+      const res = await notesCall<{ note: NoteDetail; updatedLinks: number }>(
+        'notes.rename',
+        { vaultId, fromPath, toPath, updateLinks: true },
+        src,
+      );
+      clearDraftForNote(fromPath, vaultId, src);
+      if (activeNoteKeyRef.current === `${src}::${vaultId}::${fromPath}`) {
+        detailRef.current = res.note;
+        activeNoteKeyRef.current = `${src}::${res.note.meta.vaultId}::${res.note.meta.path}`;
+        setSelectedPath(res.note.meta.path);
+        setDetail(res.note);
+        setTitleDraft(res.note.meta.title);
+      }
+      if (targetFolder) expandFolderPath(targetFolder);
+      const destLabel = targetFolder || t('vaultRoot');
+      toast(
+        res.updatedLinks > 0
+          ? t('movedNoteWithLinks', { folder: destLabel, count: res.updatedLinks })
+          : t('movedNote', { folder: destLabel }),
+      );
+    } catch (e) {
+      errorToast(e);
+    }
+  };
+
+  const startPaneResize = (
+    e: React.MouseEvent,
+    pane: 'list' | 'ai' | 'inspector',
+    startW: number,
+    minW: number,
+    maxW: number,
+    dir: 1 | -1,
+    apply: (w: number) => void,
+  ) => {
+    if (narrow) return;
+    e.preventDefault();
+    paneResizeCleanupRef.current?.();
+    const startX = e.clientX;
+    const splitW = splitRef.current?.getBoundingClientRect().width ?? window.innerWidth;
+    const otherW =
+      (pane !== 'list' && showListCol ? listWidth : 0) +
+      (pane !== 'ai' && aiSideOpen && detail ? aiSideWidth : 0) +
+      (pane !== 'inspector' && inspectorOpen && detail ? inspectorWidth : 0);
+    const dynamicMax = Math.max(minW, Math.min(maxW, splitW - otherW - EDITOR_MIN_WIDTH));
+
+    setDraggingPane(pane);
+    document.body.classList.add('resizing');
+
+    const onMove = (ev: MouseEvent) => {
+      const delta = (ev.clientX - startX) * dir;
+      apply(clampNum(startW + delta, minW, dynamicMax));
+    };
+    const cleanup = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', cleanup);
+      window.removeEventListener('blur', cleanup);
+      document.body.classList.remove('resizing');
+      setDraggingPane(null);
+      if (paneResizeCleanupRef.current === cleanup) {
+        paneResizeCleanupRef.current = null;
+      }
+    };
+    paneResizeCleanupRef.current = cleanup;
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', cleanup);
+    window.addEventListener('blur', cleanup);
+  };
+
+  const scrollToHeadingIndex = (headingIndex: number) => {
+    const scroller = docScrollRef.current;
+    if (!scroller) return;
+    const nodes = scroller.querySelectorAll<HTMLElement>(
+      '.nw-prosemirror h1, .nw-prosemirror h2, .nw-prosemirror h3, .nw-prosemirror h4, .nw-prosemirror h5, .nw-prosemirror h6, .note-read-view h1, .note-read-view h2, .note-read-view h3, .note-read-view h4, .note-read-view h5, .note-read-view h6',
+    );
+    const el = nodes[headingIndex];
+    if (!el) return;
+    const sr = scroller.getBoundingClientRect();
+    const er = el.getBoundingClientRect();
+    const targetTop = Math.max(0, scroller.scrollTop + (er.top - sr.top) - 24);
+    scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
   };
 
   const handleOpenDaily = async () => {
@@ -1034,6 +1572,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     }
   };
 
+  const expandedSet = useMemo(() => new Set(expandedFolders), [expandedFolders]);
+  const noteTree = useMemo(
+    () => buildNoteTree(listData?.folders ?? [], visibleNotes, sort, scope.kind === 'all'),
+    [listData?.folders, visibleNotes, sort, scope.kind],
+  );
+  const allTreeFolderPaths = useMemo(() => collectTreeFolderPaths(noteTree.folders), [noteTree.folders]);
+  const anyFolderExpanded = allTreeFolderPaths.some((p) => expandedSet.has(p));
+  const timeGroups = useMemo(() => groupNotesByTime(visibleNotes, sort), [visibleNotes, sort]);
+
   // Offline state (mobile when desktop app is disconnected)
   const remotes = listRemoteDesktopSources();
   if (!bootstrap) {
@@ -1056,8 +1603,303 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const activeVault = vaults.find((v) => v.id === vaultId) ?? vaults[0];
   const allTagNames = (listData?.tags ?? []).map((x) => x.tag);
   const flatFolders = flattenFolders(listData?.folders ?? []);
-  const showListCol = !aiSideOpen || listPinnedWhileAi;
+  const showListCol = aiSideOpen ? listPinnedWhileAi : !listCollapsed;
+  const toggleListCol = () => {
+    if (aiSideOpen) setListPinnedWhileAi((v) => !v);
+    else setListCollapsed((v) => !v);
+  };
   const linkBadgeCount = detail ? detail.meta.sessions.filter((s) => s.role !== 'copilot').length + detail.backlinks.length : 0;
+
+  const timeGroupLabel = (key: TimeGroupKey): string => {
+    switch (key) {
+      case 'pinned':
+        return t('groupPinned');
+      case 'today':
+        return t('groupToday');
+      case 'last7d':
+        return t('groupLast7d');
+      case 'last30d':
+        return t('groupLast30d');
+      case 'older':
+        return t('groupOlder');
+      default:
+        return '';
+    }
+  };
+
+  const openMoveNoteMenu = (pos: { clientX: number; clientY: number }, n: NoteMeta) => {
+    const curFolder = n.folder || '';
+    const items: (MenuItem | '-')[] = [
+      {
+        label: t('vaultRoot'),
+        icon: 'home',
+        active: curFolder === '',
+        disabled: curFolder === '',
+        run: () => void handleMoveNote(n.path, ''),
+      },
+      ...(flatFolders.length > 0 ? (['-'] as const) : []),
+      ...flatFolders.map((f) => ({
+        label: f.label,
+        icon: 'folder',
+        active: curFolder === f.path,
+        disabled: curFolder === f.path,
+        run: () => void handleMoveNote(n.path, f.path),
+      })),
+      '-',
+      {
+        label: t('moveToNewFolder'),
+        icon: 'new-folder',
+        run: () => {
+          void (async () => {
+            const created = await handleCreateFolder('');
+            if (created) await handleMoveNote(n.path, created);
+          })();
+        },
+      },
+    ];
+    openMenu(pos, items);
+  };
+
+  const openNoteContextMenu = (e: React.MouseEvent, n: NoteMeta) => {
+    const pos = { clientX: e.clientX, clientY: e.clientY };
+    openMenu(e, [
+      {
+        label: n.pinned ? t('unpinNote') : t('pinNote'),
+        icon: 'pin',
+        run: () => void notesCall('notes.save', { vaultId, path: n.path, properties: { pinned: n.pinned ? null : true } }, src),
+      },
+      ...(!n.inTrash
+        ? [
+            {
+              label: t('moveToFolder'),
+              icon: 'folder',
+              run: () => openMoveNoteMenu(pos, n),
+            },
+          ]
+        : []),
+      { label: t('dispatchNewSession'), icon: 'spark', run: () => dispatchNoteToNewSession(n, false) },
+      '-',
+      n.inTrash
+        ? { label: t('restoreNote'), icon: 'undo', run: () => void handleRestore(n) }
+        : { label: t('deleteNote'), icon: 'trash', danger: true, run: () => void handleDelete(n, false) },
+      ...(n.inTrash
+        ? [{ label: t('deletePermanent'), icon: 'trash', danger: true, run: () => void handleDelete(n, true) }]
+        : []),
+    ]);
+  };
+
+  const openFolderContextMenu = (e: React.MouseEvent, folder: NoteTreeFolder) => {
+    const isExpanded = expandedSet.has(folder.path);
+    openMenu(e, [
+      { label: t('newNoteInFolder'), icon: 'plus', run: () => void handleInstantCreate(folder.path) },
+      { label: t('newSubfolder'), icon: 'new-folder', run: () => void handleCreateFolder(folder.path) },
+      '-',
+      {
+        label: isExpanded ? t('collapseFolder') : t('expandFolder'),
+        icon: isExpanded ? 'fold-all' : 'unfold-all',
+        run: () => toggleFolderExpanded(folder.path),
+      },
+      {
+        label: t('filterFolderTimeline'),
+        icon: 'clock',
+        run: () => {
+          setScope({ kind: 'folder', folder: folder.path });
+          setNavMode('timeline');
+        },
+      },
+    ]);
+  };
+
+  const onNoteDragStart = (e: React.DragEvent, n: NoteMeta) => {
+    if (n.inTrash) return;
+    e.dataTransfer.setData(NOTE_DRAG_MIME, n.path);
+    e.dataTransfer.setData('text/plain', n.path);
+    e.dataTransfer.effectAllowed = 'move';
+    setDraggedNotePath(n.path);
+  };
+
+  const onNoteDragEnd = () => {
+    setDraggedNotePath(null);
+    setDropTargetFolder(null);
+  };
+
+  const extractDraggedNotePath = (e: React.DragEvent): string =>
+    e.dataTransfer.getData(NOTE_DRAG_MIME) || draggedNotePath || '';
+
+  const onFolderDragOver = (e: React.DragEvent, targetFolder: string) => {
+    const hasNote = Boolean(draggedNotePath) || e.dataTransfer.types.includes(NOTE_DRAG_MIME);
+    if (!hasNote) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    if (dropTargetFolder !== targetFolder) setDropTargetFolder(targetFolder);
+  };
+
+  const onFolderDragLeave = (e: React.DragEvent, targetFolder: string) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null) && dropTargetFolder === targetFolder) {
+      setDropTargetFolder(null);
+    }
+  };
+
+  const onFolderDrop = (e: React.DragEvent, targetFolder: string) => {
+    e.preventDefault();
+    const from = extractDraggedNotePath(e);
+    setDraggedNotePath(null);
+    setDropTargetFolder(null);
+    if (from) void handleMoveNote(from, targetFolder);
+  };
+
+  const renderTreeNoteRow = (n: NoteMeta, depth: number, keyPrefix: string, isPinnedRow = false) => {
+    const active = selectedPath === n.path;
+    const dotCls = n.status ? STATUS_DOT[n.status] ?? 'dot-todo' : '';
+    return (
+      <div
+        key={`${keyPrefix}-${n.path}`}
+        className={`nl-tree-note ${active ? 'active' : ''}${draggedNotePath === n.path ? ' dragging' : ''}`}
+        style={{ paddingLeft: 10 + depth * 14 }}
+        draggable={!n.inTrash}
+        onDragStart={(e) => onNoteDragStart(e, n)}
+        onDragEnd={onNoteDragEnd}
+        onClick={() => selectNote(n.path)}
+        onContextMenu={(e) => openNoteContextMenu(e, n)}
+        title={n.folder ? `${n.folder}/${n.title}` : n.title}
+      >
+        {isPinnedRow ? (
+          <span className="nl-tree-pin-ic">
+            <Icon name="pin" size={11} />
+          </span>
+        ) : dotCls ? (
+          <span className="nl-tree-file-ic">
+            <span className={`note-dot ${dotCls}`} />
+          </span>
+        ) : (
+          <span className="nl-tree-file-ic">
+            <Icon name="note" size={12} />
+          </span>
+        )}
+        <span className="nl-tree-title truncate">{n.title}</span>
+        {n.checksTotal > 0 && (
+          <span className="nl-tree-checks">{`${n.checksDone}/${n.checksTotal}`}</span>
+        )}
+      </div>
+    );
+  };
+
+  const renderTreeFolderNode = (folder: NoteTreeFolder): React.ReactNode => {
+    const isExpanded = expandedSet.has(folder.path);
+    const isDropTarget = dropTargetFolder === folder.path;
+    return (
+      <div key={`dir-${folder.path}`} className="nl-tree-branch">
+        <div
+          className={`nl-tree-folder ${isExpanded ? 'expanded' : ''}${isDropTarget ? ' drag-over' : ''}`}
+          style={{ paddingLeft: 6 + folder.depth * 14 }}
+          data-folder-path={folder.path}
+          onClick={() => toggleFolderExpanded(folder.path)}
+          onContextMenu={(e) => openFolderContextMenu(e, folder)}
+          onDragOver={(e) => onFolderDragOver(e, folder.path)}
+          onDragLeave={(e) => onFolderDragLeave(e, folder.path)}
+          onDrop={(e) => onFolderDrop(e, folder.path)}
+        >
+          <span className="nl-tree-chev">
+            <Icon name={isExpanded ? 'down' : 'chevron'} size={11} />
+          </span>
+          <span className="nl-tree-dir-ic">
+            <Icon name="folder" size={13} />
+          </span>
+          <span className="nl-tree-dir-name truncate">{folder.name}</span>
+          <span className="nl-tree-cnt">{folder.totalCount}</span>
+          <button
+            type="button"
+            className="nl-tree-add"
+            title={t('newNoteInFolder')}
+            aria-label={t('newNoteInFolder')}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleInstantCreate(folder.path);
+            }}
+          >
+            <Icon name="plus" size={12} />
+          </button>
+        </div>
+        {isExpanded && (
+          <div
+            className="nl-tree-children"
+            style={{ '--tree-guide-x': `${13 + folder.depth * 14}px` } as CSSProperties}
+          >
+            {folder.subfolders.map((sub) => renderTreeFolderNode(sub))}
+            {folder.notes.map((n) => renderTreeNoteRow(n, folder.depth + 1, 'node'))}
+            {folder.subfolders.length === 0 && folder.notes.length === 0 && (
+              <div className="nl-tree-empty-dir" style={{ paddingLeft: 26 + folder.depth * 14 }}>
+                {t('emptyFolder')}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderNoteCard = (n: NoteMeta, showFolderBadge = false) => {
+    const active = selectedPath === n.path;
+    const dotCls = n.status ? STATUS_DOT[n.status] ?? 'dot-todo' : '';
+    const metaParts: string[] = [];
+    if (showFolderBadge && n.folder) metaParts.push(n.folder);
+    if (n.status) metaParts.push(statusLabel(n.status));
+    else if (n.tags.length > 0) metaParts.push(`#${n.tags[0]}`);
+    if (n.checksTotal > 0) metaParts.push(`${n.checksDone}/${n.checksTotal}`);
+    metaParts.push(timeAgo(n.updatedAt));
+
+    return (
+      <div
+        key={n.path}
+        className={`nl-card ${active ? 'active' : ''}`}
+        draggable={!n.inTrash}
+        onDragStart={(e) => onNoteDragStart(e, n)}
+        onDragEnd={onNoteDragEnd}
+        onClick={() => selectNote(n.path)}
+        onContextMenu={(e) => openNoteContextMenu(e, n)}
+      >
+        <div className="nl-card-top">
+          <span className="nl-card-title truncate">{n.title}</span>
+          {n.pinned && <Icon name="pin" size={11} />}
+        </div>
+        {n.excerpt && <div className="nl-card-excerpt truncate">{n.excerpt}</div>}
+        <div className="nl-card-meta">
+          {dotCls && <span className={`note-dot ${dotCls}`} />}
+          <span className="truncate">{metaParts.join(' · ')}</span>
+        </div>
+      </div>
+    );
+  };
+
+  const renderCompactRow = (n: NoteMeta) => {
+    const active = selectedPath === n.path;
+    const dotCls = n.status ? STATUS_DOT[n.status] ?? 'dot-todo' : '';
+    return (
+      <div
+        key={n.path}
+        className={`nl-compact-row ${active ? 'active' : ''}`}
+        draggable={!n.inTrash}
+        onDragStart={(e) => onNoteDragStart(e, n)}
+        onDragEnd={onNoteDragEnd}
+        onClick={() => selectNote(n.path)}
+        onContextMenu={(e) => openNoteContextMenu(e, n)}
+        title={n.folder ? `${n.folder}/${n.title}` : n.title}
+      >
+        {dotCls ? (
+          <span className="nl-tree-file-ic">
+            <span className={`note-dot ${dotCls}`} />
+          </span>
+        ) : (
+          <span className="nl-tree-file-ic">
+            <Icon name="note" size={12} />
+          </span>
+        )}
+        <span className="nl-compact-title truncate">{n.title}</span>
+        {n.folder && <span className="nl-compact-folder truncate">{n.folder.split('/').pop()}</span>}
+        <span className="nl-compact-time">{timeAgo(n.updatedAt)}</span>
+      </div>
+    );
+  };
 
   const openVaultMenu = (e: React.MouseEvent) => {
     openMenu(e, [
@@ -1066,8 +1908,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         icon: 'book',
         active: v.id === vaultId,
         run: () => {
+          const vk = `${src}::${v.id}`;
+          const remembered = readWorkspaceState().lastPathByVault?.[vk] ?? null;
+          hydratedVaultKeyRef.current = vk;
           setVaultId(v.id);
-          setSelectedPath(null);
+          setSelectedPath(remembered);
           setScope({ kind: 'all' });
           void notesCall('notes.settings.set', { activeVaultId: v.id }, src).catch(() => {});
         },
@@ -1125,7 +1970,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
             ? t('inbox')
             : scope.kind === 'trash'
               ? t('trash')
-              : null;
+              : navMode === 'tree' && scope.kind === 'todos'
+                ? t('tabTodos')
+                : navMode === 'tree' && scope.kind === 'pinned'
+                  ? t('tabPinned')
+                  : null;
 
   return (
     <div className={`notes-shell ${mobileDetailOpen ? 'mobile-detail' : ''}`} data-lang={lang}>
@@ -1189,10 +2038,13 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           </div>
         ) : (
           /* Minimalist 3-Column Notes Workspace */
-          <div className="notes-split">
-            {/* Unified Note List Column (auto-folds when AI Side-Chat is open on desktop) */}
+          <div ref={splitRef} className="notes-split">
+            {/* Unified Note List Column (collapsible in all desktop modes via Ctrl+\ or topbar toggle, resizable 200-480px) */}
             {(showListCol || narrow) && (
-              <div className="notes-list-col">
+              <div
+                className="notes-list-col"
+                style={narrow ? undefined : { width: listWidth }}
+              >
                 <div className="nl-top">
                   <button type="button" className="nv-vault-inline grow min0" onClick={openVaultMenu}>
                     <span className="nv-vault-title truncate">{activeVault?.name ?? t('defaultVault')}</span>
@@ -1201,21 +2053,18 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   <button
                     type="button"
                     className="icon-btn"
-                    title={t('viewKanban')}
-                    aria-label={t('viewKanban')}
-                    onClick={() => {
-                      setDisplayMode('kanban');
-                      lsSet('notes-view-mode', 'kanban');
-                    }}
+                    title={t('newFolder')}
+                    aria-label={t('newFolder')}
+                    onClick={() => void handleCreateFolder('')}
                   >
-                    <Icon name="kanban" size={15} />
+                    <Icon name="new-folder" size={15} />
                   </button>
                   <button
                     type="button"
                     className="icon-btn"
                     title={t('newNote')}
                     aria-label={t('newNote')}
-                    onClick={() => openQuickCapture({ folder: scope.kind === 'folder' ? scope.folder : undefined })}
+                    onClick={() => void handleInstantCreate()}
                   >
                     <Icon name="plus" size={15} />
                   </button>
@@ -1247,50 +2096,87 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   </div>
                 </div>
 
-                {/* Single-row calm scope tabs: All · Today · Todos · Pinned + Filter */}
-                <div className="nl-tabs">
-                  <button
-                    type="button"
-                    className={`nl-tab ${scope.kind === 'all' ? 'active' : ''}`}
-                    onClick={() => setScope({ kind: 'all' })}
-                  >
-                    {t('tabAll')}
-                  </button>
-                  <button
-                    type="button"
-                    className="nl-tab"
-                    onClick={() => void handleOpenDaily()}
-                  >
-                    {t('tabToday')}
-                  </button>
-                  <button
-                    type="button"
-                    className={`nl-tab ${scope.kind === 'todos' ? 'active' : ''}`}
-                    onClick={() => setScope({ kind: 'todos' })}
-                  >
-                    <span>{t('tabTodos')}</span>
-                    {(listData?.counts.todos ?? 0) > 0 && (
-                      <span className="nl-tab-cnt">{listData?.counts.todos}</span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    className={`nl-tab ${scope.kind === 'pinned' ? 'active' : ''}`}
-                    onClick={() => setScope({ kind: 'pinned' })}
-                  >
-                    {t('tabPinned')}
-                  </button>
-                  <button
-                    type="button"
-                    className={`icon-btn nl-filter-btn ${activeScopeChip ? 'active' : ''}`}
-                    title={t('more')}
-                    onClick={openFilterMenu}
-                  >
-                    <Icon name="list" size={13} />
-                  </button>
+                {/* Dual-View Switcher: Folder Tree (default) / Chronological Timeline */}
+                <div className="nl-mode-bar">
+                  <div className="nl-mode-seg" role="tablist" aria-label={t('navViewMode')}>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={navMode === 'tree'}
+                      className={`nl-mode-btn ${navMode === 'tree' ? 'active' : ''}`}
+                      onClick={() => setNavMode('tree')}
+                    >
+                      <Icon name="fileTree" size={12} />
+                      <span>{t('navTree')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={navMode === 'timeline'}
+                      className={`nl-mode-btn ${navMode === 'timeline' ? 'active' : ''}`}
+                      onClick={() => setNavMode('timeline')}
+                    >
+                      <Icon name="clock" size={12} />
+                      <span>{t('navTimeline')}</span>
+                    </button>
+                  </div>
                 </div>
 
-                {activeScopeChip && (
+                {/* Scope Tabs + Density Toggle + Filter Menu (Timeline view) */}
+                {navMode === 'timeline' && !query.trim() && (
+                  <div className="nl-tabs">
+                    <button
+                      type="button"
+                      className={`nl-tab ${scope.kind === 'all' ? 'active' : ''}`}
+                      onClick={() => setScope({ kind: 'all' })}
+                    >
+                      {t('tabAll')}
+                    </button>
+                    <button
+                      type="button"
+                      className="nl-tab"
+                      onClick={() => void handleOpenDaily()}
+                    >
+                      {t('tabToday')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`nl-tab ${scope.kind === 'todos' ? 'active' : ''}`}
+                      onClick={() => setScope({ kind: 'todos' })}
+                    >
+                      <span>{t('tabTodos')}</span>
+                      {(listData?.counts.todos ?? 0) > 0 && (
+                        <span className="nl-tab-cnt">{listData?.counts.todos}</span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      className={`nl-tab ${scope.kind === 'pinned' ? 'active' : ''}`}
+                      onClick={() => setScope({ kind: 'pinned' })}
+                    >
+                      {t('tabPinned')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`icon-btn nl-density-btn ${timelineDensity === 'compact' ? 'active' : ''}`}
+                      title={timelineDensity === 'compact' ? t('densityCard') : t('densityCompact')}
+                      aria-label={timelineDensity === 'compact' ? t('densityCard') : t('densityCompact')}
+                      onClick={() => setTimelineDensity((d) => (d === 'card' ? 'compact' : 'card'))}
+                    >
+                      <Icon name={timelineDensity === 'compact' ? 'rows' : 'list'} size={13} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`icon-btn nl-filter-btn ${activeScopeChip ? 'active' : ''}`}
+                      title={t('more')}
+                      onClick={openFilterMenu}
+                    >
+                      <Icon name="more" size={13} />
+                    </button>
+                  </div>
+                )}
+
+                {activeScopeChip && !query.trim() && (
                   <div className="nl-active-filter">
                     <span className="truncate">{activeScopeChip}</span>
                     <button type="button" className="icon-btn" style={{ width: 18, height: 18 }} onClick={() => setScope({ kind: 'all' })} aria-label={t('close')}>
@@ -1300,93 +2186,183 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                 )}
 
                 <div className="nl-scroll">
-                  {visibleNotes.length === 0 ? (
-                    <div className="nl-empty">
-                      <p>{query ? t('emptyList') : t('emptyVault')}</p>
-                    </div>
-                  ) : (
-                    visibleNotes.map((n) => {
-                      const active = selectedPath === n.path;
-                      const dotCls = n.status ? STATUS_DOT[n.status] ?? 'dot-todo' : '';
-                      const metaParts: string[] = [];
-                      if (n.status) metaParts.push(statusLabel(n.status));
-                      else if (n.tags.length > 0) metaParts.push(`#${n.tags[0]}`);
-                      if (n.checksTotal > 0) metaParts.push(`${n.checksDone}/${n.checksTotal}`);
-                      metaParts.push(timeAgo(n.updatedAt));
+                  {query.trim() ? (
+                    /* Search Results: always flat across folders so matches are never hidden */
+                    visibleNotes.length === 0 ? (
+                      <div className="nl-empty">
+                        <p>{t('emptyList')}</p>
+                      </div>
+                    ) : (
+                      visibleNotes.map((n) => renderNoteCard(n, true))
+                    )
+                  ) : scope.kind === 'trash' ? (
+                    /* Trash list */
+                    visibleNotes.length === 0 ? (
+                      <div className="nl-empty">
+                        <p>{t('emptyList')}</p>
+                      </div>
+                    ) : (
+                      visibleNotes.map((n) => renderNoteCard(n, true))
+                    )
+                  ) : navMode === 'tree' ? (
+                    /* Folder & Notes Tree View */
+                    <div className="nl-tree-wrap">
+                      {noteTree.pinned.length > 0 && (
+                        <div className="nl-tree-sec">
+                          <button
+                            type="button"
+                            className="nl-tree-sec-head"
+                            onClick={() => setPinnedOpen((v) => !v)}
+                          >
+                            <Icon name={pinnedOpen ? 'down' : 'chevron'} size={11} />
+                            <span>{t('groupPinned')}</span>
+                            <span className="nl-tree-sec-cnt">{noteTree.pinned.length}</span>
+                          </button>
+                          {pinnedOpen && (
+                            <div className="nl-tree-sec-body">
+                              {noteTree.pinned.map((n) => renderTreeNoteRow(n, 0, 'pin', true))}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
-                      return (
-                        <div
-                          key={n.path}
-                          className={`nl-card ${active ? 'active' : ''}`}
-                          onClick={() => selectNote(n.path)}
-                          onContextMenu={(e) => {
-                            openMenu(e, [
-                              { label: n.pinned ? t('unpinNote') : t('pinNote'), icon: 'pin', run: () => void notesCall('notes.save', { vaultId, path: n.path, properties: { pinned: n.pinned ? null : true } }, src) },
-                              { label: t('dispatchNewSession'), icon: 'spark', run: () => dispatchNoteToNewSession(n, false) },
-                              '-',
-                              n.inTrash
-                                ? { label: t('restoreNote'), icon: 'undo', run: () => void handleRestore(n) }
-                                : { label: t('deleteNote'), icon: 'trash', danger: true, run: () => void handleDelete(n, false) },
-                              ...(n.inTrash
-                                ? [{ label: t('deletePermanent'), icon: 'trash', danger: true, run: () => void handleDelete(n, true) }]
-                                : []),
-                            ]);
-                          }}
-                        >
-                          <div className="nl-card-top">
-                            <span className="nl-card-title truncate">{n.title}</span>
-                            {n.pinned && <Icon name="pin" size={11} />}
-                          </div>
-                          {n.excerpt && <div className="nl-card-excerpt truncate">{n.excerpt}</div>}
-                          <div className="nl-card-meta">
-                            {dotCls && <span className={`note-dot ${dotCls}`} />}
-                            <span className="truncate">{metaParts.join(' · ')}</span>
+                      <div className="nl-tree-sec">
+                        <div className="nl-tree-sec-bar">
+                          <span className="nl-tree-sec-label">{t('treeDirectory')}</span>
+                          <div className="nl-tree-sec-actions">
+                            {allTreeFolderPaths.length > 0 && (
+                              <button
+                                type="button"
+                                className="icon-btn nl-tree-sec-btn"
+                                title={anyFolderExpanded ? t('collapseAllFolders') : t('expandAllFolders')}
+                                aria-label={anyFolderExpanded ? t('collapseAllFolders') : t('expandAllFolders')}
+                                onClick={() => setExpandedFolders(anyFolderExpanded ? [] : allTreeFolderPaths)}
+                              >
+                                <Icon name={anyFolderExpanded ? 'fold-all' : 'unfold-all'} size={12} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="icon-btn nl-tree-sec-btn"
+                              title={t('newFolder')}
+                              aria-label={t('newFolder')}
+                              onClick={() => void handleCreateFolder('')}
+                            >
+                              <Icon name="new-folder" size={12} />
+                            </button>
                           </div>
                         </div>
-                      );
-                    })
+
+                        {noteTree.folders.length === 0 && noteTree.rootNotes.length === 0 ? (
+                          <div className="nl-empty">
+                            <p>{scope.kind === 'all' ? t('emptyVault') : t('emptyList')}</p>
+                          </div>
+                        ) : (
+                          <div className="nl-tree-body">
+                            {noteTree.folders.map((folder) => renderTreeFolderNode(folder))}
+                            {noteTree.rootNotes.map((n) => renderTreeNoteRow(n, 0, 'root'))}
+                          </div>
+                        )}
+
+                        {draggedNotePath && draggedNotePath.includes('/') && (
+                          <div
+                            className={`nl-root-dropzone${dropTargetFolder === '' ? ' drag-over' : ''}`}
+                            onDragOver={(e) => onFolderDragOver(e, '')}
+                            onDragLeave={(e) => onFolderDragLeave(e, '')}
+                            onDrop={(e) => onFolderDrop(e, '')}
+                          >
+                            <Icon name="home" size={12} />
+                            <span>{t('dropToRootHint')}</span>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : visibleNotes.length === 0 ? (
+                    <div className="nl-empty">
+                      <p>{t('emptyVault')}</p>
+                    </div>
+                  ) : (
+                    /* Chronological Grouped Timeline View */
+                    <div className="nl-time-groups">
+                      {timeGroups.map((group) => {
+                        const label = timeGroupLabel(group.key);
+                        return (
+                          <div key={group.key} className="nl-time-group">
+                            {label && (
+                              <div className="nl-time-head">
+                                <span>{label}</span>
+                                <span className="nl-time-cnt">{group.notes.length}</span>
+                              </div>
+                            )}
+                            {group.notes.map((n) =>
+                              timelineDensity === 'compact' ? renderCompactRow(n) : renderNoteCard(n, true),
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
 
-                {/* Compact Bottom Footer: Folders · Tags · Note Count */}
+                {/* Bottom-anchored collapsible #Tags dock (stays accessible even with 500+ notes, zero dead space below) */}
+                {(listData?.tags.length ?? 0) > 0 && !query.trim() && scope.kind !== 'trash' && (
+                  <div className={`nl-tags-dock ${tagsOpen ? 'open' : ''}`}>
+                    <button
+                      type="button"
+                      className="nl-tree-sec-head nl-tags-dock-head"
+                      onClick={() => setTagsOpen((v) => !v)}
+                    >
+                      <Icon name={tagsOpen ? 'down' : 'chevron'} size={11} />
+                      <span>{t('tags')}</span>
+                      <span className="nl-tree-sec-cnt">{listData?.tags.length ?? 0}</span>
+                    </button>
+                    {tagsOpen && (
+                      <div className="nl-tag-cloud">
+                        {(listData?.tags ?? []).map((tg) => {
+                          const isActive = scope.kind === 'tag' && scope.tag === tg.tag;
+                          return (
+                            <button
+                              key={tg.tag}
+                              type="button"
+                              className={`nl-tag-pill ${isActive ? 'active' : ''}`}
+                              onClick={() => setScope(isActive ? { kind: 'all' } : { kind: 'tag', tag: tg.tag })}
+                            >
+                              <span>{`#${tg.tag}`}</span>
+                              <span className="nl-tag-pill-cnt">{tg.count}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Clean Bottom Footer: Kanban · Trash · Note Count */}
                 <div className="nl-foot">
                   <button
                     type="button"
-                    className={`nl-foot-btn ${scope.kind === 'folder' ? 'active' : ''}`}
-                    onClick={(e) => {
-                      openMenu(e, [
-                        { label: `${t('allNotes')} (${listData?.counts.all ?? 0})`, icon: 'note', active: scope.kind === 'all', run: () => setScope({ kind: 'all' }) },
-                        ...(flatFolders.length > 0 ? (['-'] as const) : []),
-                        ...flatFolders.map((f) => ({
-                          label: `${f.label} (${f.count})`,
-                          icon: 'folder',
-                          active: scope.kind === 'folder' && scope.folder === f.path,
-                          run: () => setScope({ kind: 'folder', folder: f.path }),
-                        })),
-                      ]);
+                    className="nl-foot-btn"
+                    title={t('viewKanban')}
+                    aria-label={t('viewKanban')}
+                    onClick={() => {
+                      setDisplayMode('kanban');
+                      lsSet('notes-view-mode', 'kanban');
                     }}
                   >
-                    <Icon name="folder" size={12} />
-                    <span>{t('folders')}</span>
+                    <Icon name="kanban" size={12} />
+                    <span>{t('viewKanban')}</span>
                   </button>
                   <button
                     type="button"
-                    className={`nl-foot-btn ${scope.kind === 'tag' ? 'active' : ''}`}
-                    onClick={(e) => {
-                      openMenu(e, [
-                        { label: t('allNotes'), icon: 'note', active: scope.kind === 'all', run: () => setScope({ kind: 'all' }) },
-                        ...((listData?.tags.length ?? 0) > 0 ? (['-'] as const) : []),
-                        ...(listData?.tags ?? []).map((tg) => ({
-                          label: `#${tg.tag} (${tg.count})`,
-                          icon: 'tag',
-                          active: scope.kind === 'tag' && scope.tag === tg.tag,
-                          run: () => setScope({ kind: 'tag', tag: tg.tag }),
-                        })),
-                      ]);
-                    }}
+                    className={`nl-foot-btn ${scope.kind === 'trash' ? 'active' : ''}`}
+                    title={t('trash')}
+                    onClick={() => setScope(scope.kind === 'trash' ? { kind: 'all' } : { kind: 'trash' })}
                   >
-                    <Icon name="tag" size={12} />
-                    <span>{t('tags')}</span>
+                    <Icon name="trash" size={12} />
+                    <span>{t('trash')}</span>
+                    {(listData?.counts.trash ?? 0) > 0 && (
+                      <span className="nl-foot-badge">{listData?.counts.trash}</span>
+                    )}
                   </button>
                   <span className="nl-foot-cnt">{t('noteCount', { count: visibleNotes.length })}</span>
                 </div>
@@ -1394,7 +2370,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                 <button
                   type="button"
                   className="notes-mobile-fab"
-                  onClick={() => openQuickCapture({})}
+                  onClick={() => void handleInstantCreate()}
                   aria-label={t('newNote')}
                 >
                   <Icon name="plus" size={16} />
@@ -1403,13 +2379,43 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
               </div>
             )}
 
+            {showListCol && !narrow && (
+              <div
+                className={`note-col-resizer${draggingPane === 'list' ? ' dragging' : ''}`}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t('resizePane')}
+                title={t('resizePaneHint')}
+                onMouseDown={(e) =>
+                  startPaneResize(e, 'list', listWidth, LIST_WIDTH_MIN, LIST_WIDTH_MAX, 1, setListWidth)
+                }
+                onDoubleClick={() => setListWidth(LIST_WIDTH_DEFAULT)}
+              />
+            )}
+
             {/* Centered Editor Column */}
             <div className="notes-editor-area">
               {!detail ? (
-                <div className="ne-empty">
-                  <Icon name="note" size={28} />
-                  <p>{t('selectNoteHint', { mod: MOD })}</p>
-                </div>
+                <>
+                  {!narrow && !showListCol && (
+                    <div className="ne-toolbar">
+                      <button
+                        type="button"
+                        className="icon-btn ne-hist-btn ne-list-toggle"
+                        onClick={toggleListCol}
+                        title={t('showList', { mod: MOD })}
+                        aria-label={t('showList', { mod: MOD })}
+                        aria-pressed={false}
+                      >
+                        <Icon name="sidebar" size={14} />
+                      </button>
+                    </div>
+                  )}
+                  <div className="ne-empty">
+                    <Icon name="note" size={28} />
+                    <p>{t('selectNoteHint', { mod: MOD })}</p>
+                  </div>
+                </>
               ) : (
                 <>
                   {/* Minimalist Topbar */}
@@ -1424,20 +2430,27 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       <Icon name="back" size={15} />
                     </button>
 
-                    {aiSideOpen && !narrow && (
+                    {!narrow && (
                       <button
                         type="button"
-                        className={`ne-outline-btn ${listPinnedWhileAi ? 'active' : ''}`}
-                        onClick={() => setListPinnedWhileAi((v) => !v)}
-                        title={t('toggleList')}
+                        className={`icon-btn ne-hist-btn ne-list-toggle${showListCol ? ' active' : ''}`}
+                        onClick={toggleListCol}
+                        title={showListCol ? t('hideList', { mod: MOD }) : t('showList', { mod: MOD })}
+                        aria-label={showListCol ? t('hideList', { mod: MOD }) : t('showList', { mod: MOD })}
+                        aria-pressed={showListCol}
                       >
-                        <Icon name="sidebar" size={13} />
-                        <span>{t('viewNotes')}</span>
+                        <Icon name="sidebar" size={14} />
                       </button>
                     )}
 
                     <div className="ne-crumb truncate">
                       <span>{activeVault?.name}</span>
+                      {detail.meta.folder && (
+                        <>
+                          <span className="hide-mobile">{'/'}</span>
+                          <span className="hide-mobile">{detail.meta.folder}</span>
+                        </>
+                      )}
                       <span className="hide-mobile">{'/'}</span>
                       <strong className="hide-mobile">{detail.meta.title}</strong>
                     </div>
@@ -1446,31 +2459,46 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       {saveState === 'saving' ? t('saving') : saveState === 'saved' ? t('saved') : ''}
                     </span>
 
-                    {/* Direct Undo / Redo edit history buttons */}
-                    {editorMode !== 'read' && (
-                      <div className="ne-hist-group">
-                        <button
-                          type="button"
-                          className="icon-btn ne-hist-btn"
-                          disabled={!historyState.canUndo}
-                          title={t('undoEdit', { mod: MOD })}
-                          aria-label={t('undoEdit', { mod: MOD })}
-                          onClick={() => editorRef.current?.undo()}
-                        >
-                          <Icon name="undo" size={14} />
-                        </button>
-                        <button
-                          type="button"
-                          className="icon-btn ne-hist-btn"
-                          disabled={!historyState.canRedo}
-                          title={t('redoEdit', { mod: MOD })}
-                          aria-label={t('redoEdit', { mod: MOD })}
-                          onClick={() => editorRef.current?.redo()}
-                        >
-                          <Icon name="redo" size={14} />
-                        </button>
-                      </div>
-                    )}
+                    {/* Direct Undo / Redo edit history + In-note Find buttons */}
+                    <div className="ne-hist-group">
+                      {editorMode !== 'read' && (
+                        <>
+                          <button
+                            type="button"
+                            className="icon-btn ne-hist-btn"
+                            disabled={!historyState.canUndo}
+                            title={t('undoEdit', { mod: MOD })}
+                            aria-label={t('undoEdit', { mod: MOD })}
+                            onClick={() => editorRef.current?.undo()}
+                          >
+                            <Icon name="undo" size={14} />
+                          </button>
+                          <button
+                            type="button"
+                            className="icon-btn ne-hist-btn"
+                            disabled={!historyState.canRedo}
+                            title={t('redoEdit', { mod: MOD })}
+                            aria-label={t('redoEdit', { mod: MOD })}
+                            onClick={() => editorRef.current?.redo()}
+                          >
+                            <Icon name="redo" size={14} />
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        className={`icon-btn ne-hist-btn ne-find-btn${findOpen ? ' active' : ''}`}
+                        title={t('findInNote', { mod: MOD })}
+                        aria-label={t('findInNote', { mod: MOD })}
+                        aria-pressed={findOpen}
+                        onClick={() => {
+                          if (findOpen) closeNoteFind();
+                          else openNoteFind(false);
+                        }}
+                      >
+                        <Icon name="search" size={14} />
+                      </button>
+                    </div>
 
                     {/* Calm outline AI Side-Chat button (Ctrl+J) */}
                     <button
@@ -1538,6 +2566,12 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                               setEditorMode('read');
                               lsSet('notes-ed-mode', 'read');
                             },
+                          },
+                          {
+                            label: t('wideCanvas'),
+                            icon: 'maximize',
+                            active: wideCanvas,
+                            run: () => setWideCanvas((v) => !v),
                           },
                           '-',
                           { label: t('historyTitle'), icon: 'clock', run: () => void openHistoryModal() },
@@ -1613,10 +2647,57 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     </div>
                   )}
 
-                  {/* Unified Scrollable Document Canvas (Title + Borderless Properties + Live Editor + Bottom Backlinks) */}
-                  <div className="ne-doc-scroll">
-                    <div className="ne-doc-canvas">
+                  {/* Unified Scrollable Document Canvas + Floating Top-Right Find & Replace Overlay */}
+                  <div className="ne-body-wrap">
+                    {findOpen && (
+                      <NoteFindBar
+                        ref={findBarRef}
+                        query={findQuery}
+                        state={findState}
+                        replaceOpen={findReplaceOpen}
+                        readOnly={editorMode === 'read'}
+                        onChangeQuery={setFindQuery}
+                        onToggleReplace={setFindReplaceOpen}
+                        onPrev={() => {
+                          const next = editorRef.current?.findStep(-1);
+                          if (next) setFindState(next);
+                        }}
+                        onNext={() => {
+                          const next = editorRef.current?.findStep(1);
+                          if (next) setFindState(next);
+                        }}
+                        onReplace={() => {
+                          const next = editorRef.current?.replaceCurrent(findQueryRef.current);
+                          if (next) setFindState(next);
+                        }}
+                        onReplaceAll={() => {
+                          const next = editorRef.current?.replaceAll(findQueryRef.current);
+                          if (next) setFindState(next);
+                        }}
+                        onClose={closeNoteFind}
+                      />
+                    )}
+                    {!narrow && editorMode !== 'source' && (
+                      <NoteFloatingToc
+                        body={detail.body}
+                        scrollRef={docScrollRef}
+                        belowFind={findOpen}
+                        onJumpHeading={(idx) => scrollToHeadingIndex(idx)}
+                      />
+                    )}
+                    <div
+                      ref={docScrollRef}
+                      className="ne-doc-scroll"
+                      onScroll={(e) => {
+                        scrollTopByNote.set(
+                          `${src}::${detail.meta.vaultId}::${detail.meta.path}`,
+                          e.currentTarget.scrollTop,
+                        );
+                      }}
+                    >
+                    <div className={`ne-doc-canvas${wideCanvas ? ' is-wide' : ''}`}>
                       <input
+                        ref={titleInputRef}
                         type="text"
                         className="ne-title ne-title-input"
                         value={titleDraft}
@@ -1670,6 +2751,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                         onAcceptHunk={(hid) => void handleAcceptHunk(hid)}
                         onRejectHunk={(hid) => void handleRejectHunk(hid)}
                         onHistoryChange={setHistoryState}
+                        onFindStateChange={setFindState}
                         whiteboardTrigger={whiteboardTrigger}
                       />
 
@@ -1697,16 +2779,31 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       )}
                     </div>
                   </div>
+                  </div>
                 </>
               )}
             </div>
 
-            {/* Right AI Side-Chat Pane (Desktop) or Bottom Sheet (Mobile) */}
+            {/* Right AI Side-Chat Pane (Desktop resizable 300-680px) or Bottom Sheet (Mobile) */}
+            {aiSideOpen && detail && !narrow && (
+              <div
+                className={`note-col-resizer${draggingPane === 'ai' ? ' dragging' : ''}`}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t('resizePane')}
+                title={t('resizePaneHint')}
+                onMouseDown={(e) =>
+                  startPaneResize(e, 'ai', aiSideWidth, AI_WIDTH_MIN, AI_WIDTH_MAX, -1, setAiSideWidth)
+                }
+                onDoubleClick={() => setAiSideWidth(AI_WIDTH_DEFAULT)}
+              />
+            )}
             {aiSideOpen && detail && (
               <NoteAiSidePane
                 detail={detail}
                 src={src}
                 mobile={narrow}
+                width={narrow ? undefined : aiSideWidth}
                 selection={aiSelection}
                 onClearSelection={() => setAiSelection(null)}
                 pendingWrite={activePending}
@@ -1718,11 +2815,33 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
               />
             )}
 
-            {/* Right Inspector Drawer (Default CLOSED; opens on clicking 🔗 pill) */}
+            {/* Right Inspector Drawer (Default CLOSED; resizable 220-420px on desktop) */}
+            {inspectorOpen && detail && !narrow && (
+              <div
+                className={`note-col-resizer${draggingPane === 'inspector' ? ' dragging' : ''}`}
+                role="separator"
+                aria-orientation="vertical"
+                aria-label={t('resizePane')}
+                title={t('resizePaneHint')}
+                onMouseDown={(e) =>
+                  startPaneResize(
+                    e,
+                    'inspector',
+                    inspectorWidth,
+                    INSPECTOR_WIDTH_MIN,
+                    INSPECTOR_WIDTH_MAX,
+                    -1,
+                    setInspectorWidth,
+                  )
+                }
+                onDoubleClick={() => setInspectorWidth(INSPECTOR_WIDTH_DEFAULT)}
+              />
+            )}
             {inspectorOpen && detail && (
               <NoteInspector
                 detail={detail}
                 src={src}
+                width={narrow ? undefined : inspectorWidth}
                 onOpenNote={(p) => selectNote(p)}
                 onOpenWikilink={(target) => void handleOpenWikilink(target)}
                 onJumpLine={(line) => setJumpLine({ line, seq: Date.now() })}

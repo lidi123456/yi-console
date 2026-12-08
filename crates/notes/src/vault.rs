@@ -10,7 +10,7 @@ use crate::types::{
 };
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use yi_proto::{error_codes, AppError};
@@ -221,6 +221,8 @@ pub struct IndexedNote {
 pub struct VaultIndex {
     pub notes: HashMap<String, IndexedNote>,
     pub trash: HashMap<String, NoteMeta>,
+    /// All non-hidden, non-attachment subdirectories in the vault (including empty folders).
+    pub folders: BTreeSet<String>,
     pub backlinks: HashMap<String, Vec<BacklinkHit>>,
     /// Lightweight fingerprint map for external change detection: `rel_path -> (size, mtime_ms)`
     pub fingerprint: HashMap<String, (u64, i64)>,
@@ -235,10 +237,10 @@ impl VaultIndex {
         }
         let canon_root = std::fs::canonicalize(root)?;
         let mut idx = Self::default();
-        walk_vault_dir(&canon_root, &canon_root, &vault.id, false, &mut idx)?;
+        walk_vault_dir(&canon_root, &canon_root, &vault.id, &vault.attachment_folder, false, &mut idx)?;
         let trash_dir = canon_root.join(".trash");
         if trash_dir.is_dir() {
-            walk_vault_dir(&canon_root, &trash_dir, &vault.id, true, &mut idx)?;
+            walk_vault_dir(&canon_root, &trash_dir, &vault.id, &vault.attachment_folder, true, &mut idx)?;
         }
         idx.rebuild_links();
         Ok(idx)
@@ -251,10 +253,10 @@ impl VaultIndex {
         let Ok(canon_root) = std::fs::canonicalize(root) else {
             return fp;
         };
-        walk_fingerprint(&canon_root, &canon_root, false, &mut fp);
+        walk_fingerprint(&canon_root, &canon_root, &vault.attachment_folder, false, &mut fp);
         let trash_dir = canon_root.join(".trash");
         if trash_dir.is_dir() {
-            walk_fingerprint(&canon_root, &trash_dir, true, &mut fp);
+            walk_fingerprint(&canon_root, &trash_dir, &vault.attachment_folder, true, &mut fp);
         }
         fp
     }
@@ -348,9 +350,19 @@ impl VaultIndex {
         self.backlinks = backlinks;
     }
 
-    /// Build a hierarchical folder tree with recursive note counts.
+    /// Build a hierarchical folder tree with recursive note counts (including empty user folders).
     pub fn folder_tree(&self) -> Vec<FolderNode> {
         let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for folder in &self.folders {
+            let mut acc = String::new();
+            for seg in folder.split('/') {
+                if !acc.is_empty() {
+                    acc.push('/');
+                }
+                acc.push_str(seg);
+                counts.entry(acc.clone()).or_insert(0);
+            }
+        }
         for note in self.notes.values() {
             if note.meta.folder.is_empty() {
                 continue;
@@ -547,10 +559,22 @@ fn build_folder_children(parent: &str, counts: &BTreeMap<String, usize>) -> Vec<
     nodes
 }
 
+fn is_attachment_dir(rel_dir: &str, attachment_folder: &str) -> bool {
+    let af = attachment_folder.trim().replace('\\', "/");
+    let af = af.trim_matches('/');
+    if af.is_empty() {
+        return false;
+    }
+    let rel_low = rel_dir.to_lowercase();
+    let af_low = af.to_lowercase();
+    rel_low == af_low || rel_low.starts_with(&format!("{af_low}/"))
+}
+
 fn walk_vault_dir(
     canon_root: &Path,
     dir: &Path,
     vault_id: &str,
+    attachment_folder: &str,
     in_trash: bool,
     idx: &mut VaultIndex,
 ) -> Result<()> {
@@ -574,7 +598,16 @@ fn walk_vault_dir(
             if !in_trash && (IGNORED_DIRS.contains(&name.as_str()) || name.starts_with('.')) {
                 continue;
             }
-            walk_vault_dir(canon_root, &path, vault_id, in_trash, idx)?;
+            if !in_trash {
+                if let Ok(rel_os) = path.strip_prefix(canon_root) {
+                    let rel_dir = rel_os.to_string_lossy().replace('\\', "/");
+                    if !rel_dir.is_empty() && !is_attachment_dir(&rel_dir, attachment_folder) {
+                        idx.folders.insert(rel_dir.clone());
+                        idx.fingerprint.insert(format!("dir:{rel_dir}"), (0, 0));
+                    }
+                }
+            }
+            walk_vault_dir(canon_root, &path, vault_id, attachment_folder, in_trash, idx)?;
         } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") {
             let Ok(md) = entry.metadata() else { continue };
             if md.len() as usize > MAX_NOTE_BYTES {
@@ -597,7 +630,13 @@ fn walk_vault_dir(
     Ok(())
 }
 
-fn walk_fingerprint(canon_root: &Path, dir: &Path, in_trash: bool, fp: &mut HashMap<String, (u64, i64)>) {
+fn walk_fingerprint(
+    canon_root: &Path,
+    dir: &Path,
+    attachment_folder: &str,
+    in_trash: bool,
+    fp: &mut HashMap<String, (u64, i64)>,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -615,7 +654,15 @@ fn walk_fingerprint(canon_root: &Path, dir: &Path, in_trash: bool, fp: &mut Hash
             if !in_trash && (IGNORED_DIRS.contains(&name.as_str()) || name.starts_with('.')) {
                 continue;
             }
-            walk_fingerprint(canon_root, &path, in_trash, fp);
+            if !in_trash {
+                if let Ok(rel_os) = path.strip_prefix(canon_root) {
+                    let rel_dir = rel_os.to_string_lossy().replace('\\', "/");
+                    if !rel_dir.is_empty() && !is_attachment_dir(&rel_dir, attachment_folder) {
+                        fp.insert(format!("dir:{rel_dir}"), (0, 0));
+                    }
+                }
+            }
+            walk_fingerprint(canon_root, &path, attachment_folder, in_trash, fp);
         } else if ft.is_file() && name.to_ascii_lowercase().ends_with(".md") {
             let Ok(md) = entry.metadata() else { continue };
             if md.len() as usize > MAX_NOTE_BYTES {
@@ -775,25 +822,32 @@ pub fn save_image_asset(vault: &VaultConfig, filename: &str, bytes: &[u8]) -> Re
 }
 
 fn asset_candidates(vault: &VaultConfig, note_path: Option<&str>, asset_ref: &str) -> Vec<String> {
-    let clean_ref = asset_ref.trim().replace('\\', "/");
+    let raw_clean = asset_ref.trim().replace('\\', "/");
+    let decoded = raw_clean.replace("%20", " ");
+    let mut refs: Vec<&str> = vec![raw_clean.as_str()];
+    if decoded != raw_clean {
+        refs.push(decoded.as_str());
+    }
     let mut candidates: Vec<String> = Vec::new();
     let mut push_unique = |cand: String| {
         if !candidates.contains(&cand) {
             candidates.push(cand);
         }
     };
-    if let Ok(norm) = normalize_rel_path(&clean_ref) {
-        push_unique(norm);
-    }
-    if let Some(np) = note_path {
-        if let Some(resolved) = resolve_relative_asset_path(np, &clean_ref) {
-            push_unique(resolved);
-        }
-    }
-    if !clean_ref.contains('/') && !vault.attachment_folder.is_empty() {
-        let joined = format!("{}/{}", vault.attachment_folder.trim_matches('/'), clean_ref);
-        if let Ok(norm) = normalize_rel_path(&joined) {
+    for clean_ref in refs {
+        if let Ok(norm) = normalize_rel_path(clean_ref) {
             push_unique(norm);
+        }
+        if let Some(np) = note_path {
+            if let Some(resolved) = resolve_relative_asset_path(np, clean_ref) {
+                push_unique(resolved);
+            }
+        }
+        if !clean_ref.contains('/') && !vault.attachment_folder.is_empty() {
+            let joined = format!("{}/{}", vault.attachment_folder.trim_matches('/'), clean_ref);
+            if let Ok(norm) = normalize_rel_path(&joined) {
+                push_unique(norm);
+            }
         }
     }
     candidates

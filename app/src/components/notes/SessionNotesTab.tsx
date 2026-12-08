@@ -7,6 +7,7 @@ import { addContextRefToChat } from '../../contextRefs';
 import { getT, useLang } from '../../i18n';
 import {
   effectiveNotesSrc,
+  ensureSessionNotesMcp,
   notesCall,
   openQuickCapture,
   useNotesState,
@@ -16,7 +17,7 @@ import {
   type NoteStatus,
   type NotesListResult,
 } from '../../notes';
-import { errorToast, navigate, toast } from '../../store';
+import { errorToast, getState, navigate, toast } from '../../store';
 import { Icon } from '../Icon';
 import { openMenu } from '../Overlay';
 
@@ -278,6 +279,8 @@ export function SessionNotesTab({ hostId, sessionId, projectName }: SessionNotes
                       content: activeDetail.body,
                       vaultId: activeDetail.meta.vaultId,
                     });
+                    const sess = getState().sessions[hostId]?.find((s) => s.id === sessionId);
+                    if (sess) void ensureSessionNotesMcp(hostId, sess, { onCite: true });
                     toast(t('insertIntoChat'));
                   }}
                 >

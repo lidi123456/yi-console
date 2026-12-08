@@ -849,6 +849,159 @@ fn looks_like_binary_asset(target: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+fn is_remote_image_url(target: &str) -> bool {
+    let lower = target.trim().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("//")
+        || lower.starts_with("file:")
+        || lower.starts_with("blob:")
+}
+
+fn clean_local_image_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_remote_image_url(trimmed) {
+        return None;
+    }
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed).trim();
+    let no_query = no_frag.split('?').next().unwrap_or(no_frag).trim();
+    if no_query.is_empty() || is_remote_image_url(no_query) {
+        return None;
+    }
+    if crate::vault::is_supported_image_ext(no_query) {
+        Some(no_query.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract deduplicated local image/whiteboard asset paths embedded in Markdown (`![alt](path)` and `![[path]]`),
+/// skipping fenced code blocks, inline code spans, and remote/data URLs.
+pub fn parse_image_refs(body: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |cand: Option<String>| {
+        if let Some(p) = cand {
+            if !out.iter().any(|x| x == &p) {
+                out.push(p);
+            }
+        }
+    };
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
+
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if let Some((ch, n)) = fence_marker(trimmed) {
+            if !in_fence {
+                in_fence = true;
+                fence_char = ch;
+                fence_len = n;
+                continue;
+            } else if ch == fence_char && n >= fence_len && trimmed[n..].trim().is_empty() {
+                in_fence = false;
+                continue;
+            }
+        }
+        if in_fence {
+            continue;
+        }
+        let cleaned = strip_inline_code(line);
+        let bytes = cleaned.as_bytes();
+        let mut i = 0;
+        while i + 2 < bytes.len() {
+            if bytes[i] == b'!' && bytes[i + 1] == b'[' {
+                // Obsidian wiki embed: ![[target.png|alias]]
+                if i + 4 < bytes.len() && bytes[i + 2] == b'[' {
+                    if let Some(rel_end) = cleaned[i + 3..].find("]]") {
+                        let inner = &cleaned[i + 3..i + 3 + rel_end];
+                        if !inner.contains('[') && !inner.contains('\n') {
+                            let target = inner.split('|').next().unwrap_or(inner).trim();
+                            push_unique(clean_local_image_target(target));
+                        }
+                        i = i + 3 + rel_end + 2;
+                        continue;
+                    }
+                }
+                // Standard Markdown image: ![alt](target "optional title")
+                let mut j = i + 2;
+                let mut found_close = None;
+                while j < bytes.len() {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 2;
+                        continue;
+                    }
+                    if bytes[j] == b']' {
+                        found_close = Some(j);
+                        break;
+                    }
+                    j += 1;
+                }
+                if let Some(close_bracket) = found_close {
+                    if close_bracket + 1 < bytes.len() && bytes[close_bracket + 1] == b'(' {
+                        let start_url = close_bracket + 2;
+                        let rest = &cleaned[start_url..];
+                        let leading_ws = rest.len() - rest.trim_start().len();
+                        let after_ws = &rest[leading_ws..];
+                        if let Some(angle_rest) = after_ws.strip_prefix('<') {
+                            if let Some(gt) = angle_rest.find('>') {
+                                let target = &angle_rest[..gt];
+                                push_unique(clean_local_image_target(target));
+                                if let Some(rp) = angle_rest[gt + 1..].find(')') {
+                                    i = start_url + leading_ws + 1 + gt + 1 + rp + 1;
+                                    continue;
+                                }
+                            }
+                        } else {
+                            // Read until unescaped matching `)` while supporting optional title after whitespace
+                            let rbytes = after_ws.as_bytes();
+                            let mut k = 0;
+                            let mut depth = 0usize;
+                            let mut end_paren = None;
+                            while k < rbytes.len() {
+                                if rbytes[k] == b'\\' && k + 1 < rbytes.len() {
+                                    k += 2;
+                                    continue;
+                                }
+                                if rbytes[k] == b'(' {
+                                    depth += 1;
+                                } else if rbytes[k] == b')' {
+                                    if depth == 0 {
+                                        end_paren = Some(k);
+                                        break;
+                                    }
+                                    depth -= 1;
+                                }
+                                k += 1;
+                            }
+                            if let Some(ep) = end_paren {
+                                let inside = after_ws[..ep].trim();
+                                // Strip trailing optional `"title"` or `'title'`
+                                let target = if let Some(sp) = inside.find(|c: char| c.is_whitespace()) {
+                                    let tail = inside[sp..].trim_start();
+                                    if tail.starts_with('"') || tail.starts_with('\'') || tail.starts_with('(') {
+                                        &inside[..sp]
+                                    } else {
+                                        inside
+                                    }
+                                } else {
+                                    inside
+                                };
+                                push_unique(clean_local_image_target(target));
+                                i = start_url + leading_ws + ep + 1;
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
 fn strip_inline_code(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let chars: Vec<char> = line.chars().collect();

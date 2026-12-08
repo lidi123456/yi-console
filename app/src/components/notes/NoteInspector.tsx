@@ -13,6 +13,7 @@ const t = getT('notes');
 export interface NoteInspectorProps {
   detail: NoteDetail;
   src: string;
+  width?: number;
   onNewLinkedSession: () => void;
   onUnlinkSession: (link: NoteSessionLink) => void;
   onOpenNote: (path: string, line?: number) => void;
@@ -23,6 +24,7 @@ export interface NoteInspectorProps {
 export function NoteInspector({
   detail,
   src,
+  width,
   onNewLinkedSession,
   onUnlinkSession,
   onOpenNote,
@@ -44,7 +46,7 @@ export function NoteInspector({
   };
 
   return (
-    <aside className="note-inspector">
+    <aside className="note-inspector" style={width ? { width } : undefined}>
       <div className="ni-tabs">
         <button className={`ni-tab ${tab === 'links' ? 'active' : ''}`} onClick={() => setTab('links')}>
           <Icon name="link" size={13} />

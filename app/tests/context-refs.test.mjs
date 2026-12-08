@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseContextMessage, sameContextRef, serializeContextMessage } from '../src/contextRefs.ts';
+import { extractNoteImageRefs, parseContextMessage, sameContextRef, serializeContextMessage } from '../src/contextRefs.ts';
 
 test('serializes and parses diff and code context refs cleanly without leaking raw code into user text', () => {
   const refs = [
@@ -59,4 +59,90 @@ test('handles messages with only context refs and plain messages untouched', () 
   const plain = parseContextMessage('普通消息没有上下文块');
   assert.equal(plain.text, '普通消息没有上下文块');
   assert.deepEqual(plain.refs, []);
+});
+
+test('serializes and parses note context refs with vault, label, and optional excerpt range', () => {
+  const wholeNote = {
+    kind: 'note',
+    path: 'account.md',
+    vaultId: 'default',
+    label: 'Account',
+    fromLine: 1,
+    toLine: 12,
+    content: '## Credentials\n\n- [ ] Check SSO',
+  };
+  const excerptNote = {
+    kind: 'note',
+    path: 'account.md',
+    vaultId: 'default',
+    label: 'Account',
+    fromLine: 3,
+    toLine: 5,
+    comment: 'L3-5',
+    content: '- [ ] Check SSO',
+  };
+
+  const msg1 = serializeContextMessage('Please polish this document', [wholeNote]);
+  assert.equal(msg1.split('\n')[0], 'Please polish this document');
+  const p1 = parseContextMessage(msg1);
+  assert.equal(p1.text, 'Please polish this document');
+  assert.equal(p1.refs.length, 1);
+  assert.equal(p1.refs[0].kind, 'note');
+  assert.equal(p1.refs[0].vaultId, 'default');
+  assert.equal(p1.refs[0].label, 'Account');
+  assert.equal(p1.refs[0].comment, undefined);
+  assert.equal(p1.refs[0].content, wholeNote.content);
+
+  const msg2 = serializeContextMessage('Rewrite this excerpt', [excerptNote]);
+  const p2 = parseContextMessage(msg2);
+  assert.equal(p2.text, 'Rewrite this excerpt');
+  assert.equal(p2.refs.length, 1);
+  assert.equal(p2.refs[0].kind, 'note');
+  assert.equal(p2.refs[0].fromLine, 3);
+  assert.equal(p2.refs[0].toLine, 5);
+  assert.equal(p2.refs[0].comment, 'L3-5');
+  assert.equal(p2.refs[0].content, excerptNote.content);
+});
+
+test('extracts local note image refs and emits lazy yi_notes get_asset hint with lossless roundtrip', () => {
+  const md = [
+    '# Feature Spec',
+    '',
+    '1. Drag divider:',
+    '![shot](attachments/image-20261207-200618.png)',
+    '![whiteboard](attachments/arch.excalidraw.png "Architecture")',
+    '![[attachments/spaced shot.webp|400]]',
+    '![remote](https://example.com/skip.png)',
+    '![data](data:image/png;base64,AAA)',
+    '`![inline](attachments/ignore-code.png)`',
+    '```md',
+    '![fenced](attachments/ignore-fence.png)',
+    '```',
+  ].join('\n');
+
+  assert.deepEqual(extractNoteImageRefs(md), [
+    'attachments/image-20261207-200618.png',
+    'attachments/arch.excalidraw.png',
+    'attachments/spaced shot.webp',
+  ]);
+
+  const ref = {
+    kind: 'note',
+    path: 'Specs/Feature.md',
+    vaultId: 'v-main',
+    label: 'Feature',
+    fromLine: 1,
+    toLine: 12,
+    content: md,
+  };
+  const msg = serializeContextMessage('Review these mockups', [ref]);
+  assert.ok(msg.includes('embedded images: attachments/image-20261207-200618.png, attachments/arch.excalidraw.png, attachments/spaced shot.webp'));
+  assert.ok(msg.includes('"action":"get_asset"'));
+  assert.ok(msg.includes('"vaultId":"v-main"'));
+  assert.ok(msg.includes('"notePath":"Specs/Feature.md"'));
+
+  const parsed = parseContextMessage(msg);
+  assert.equal(parsed.text, 'Review these mockups');
+  assert.equal(parsed.refs.length, 1);
+  assert.equal(parsed.refs[0].content, md);
 });

@@ -50,6 +50,7 @@ import {
 import { unmapHost } from '../bots';
 import {
   effectiveNotesSrc,
+  ensureSessionNotesMcp,
   notesCall,
   useNotesState,
   type NoteDetail,
@@ -614,6 +615,7 @@ export function Composer({
                 content: detail.body,
               };
               setRefs((cur) => (cur.some((x) => sameContextRef(x, refInput)) ? cur : [...cur, { ...refInput, id: nextContextRefId() }]));
+              void ensureSessionNotesMcp(hostId, info, { onCite: true });
               const src = effectiveNotesSrc() ?? '';
               const linkHost = src ? unmapHost(src, hostId) ?? hostId : hostId;
               void notesCall('notes.links.add', {
@@ -990,6 +992,9 @@ export function Composer({
         await settleSessionRefs(curRefs);
         const ids = new Set(curRefs.map((r) => r.id));
         curRefs = getComposerSnapshot(from).refs.filter((r) => ids.has(r.id));
+      }
+      if (curRefs.some((r) => r.kind === 'note')) {
+        await ensureSessionNotesMcp(hId, curInfo, { onCite: true });
       }
       const transformed = transform ? transform(trimmed) : trimmed;
       let payload = transformed;

@@ -358,6 +358,7 @@ impl Engine {
             "notes.get" => self.cmd_get(&args),
             "notes.save" => self.cmd_save(&args, "user"),
             "notes.create" => self.cmd_create(&args, "user"),
+            "notes.folder.create" => self.cmd_folder_create(&args),
             "notes.daily" => self.cmd_daily(&args),
             "notes.rename" => self.cmd_rename(&args),
             "notes.delete" => self.cmd_delete(&args, "user"),
@@ -716,6 +717,44 @@ impl Engine {
         let detail = self.get_detail_after_refresh(vault, &candidate, vec![])?;
         self.emit_changed("note", Some(&vault.id), Some(&candidate));
         Ok(json!({ "note": detail, "created": true, "undoId": undo_id }))
+    }
+
+    fn cmd_folder_create(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let raw_path = args["path"]
+            .as_str()
+            .or_else(|| args["folder"].as_str())
+            .unwrap_or("");
+        let clean = normalize_folder(raw_path)?;
+        if clean.is_empty() {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidPath",
+                "Folder path cannot be empty",
+            ));
+        }
+        if clean.split('/').any(|seg| seg.starts_with('.')) {
+            bail!(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "notes.invalidPath",
+                "Hidden folder names starting with '.' are not allowed",
+            ));
+        }
+        let full = resolve_in_vault(Path::new(&vault.root_path), &clean, false)?;
+        if full.is_file() {
+            bail!(AppError::coded(
+                error_codes::ALREADY_EXISTS,
+                "notes.alreadyExists",
+                format!("A file already exists at: {clean}"),
+            ));
+        }
+        let created = !full.is_dir();
+        std::fs::create_dir_all(&full)?;
+        self.refresh_vault(&vault)?;
+        self.emit_changed("folder", Some(&vault.id), Some(&clean));
+        Ok(json!({ "folder": clean, "created": created }))
     }
 
     pub(crate) fn cmd_save(&self, args: &Value, actor: &str) -> Result<Value> {

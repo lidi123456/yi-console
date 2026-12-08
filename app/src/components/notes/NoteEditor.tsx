@@ -7,9 +7,8 @@
 import { defaultKeymap, history, historyKeymap, indentWithTab, redo, redoDepth, undo, undoDepth } from '@codemirror/commands';
 import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
-import { searchKeymap } from '@codemirror/search';
-import { Compartment, EditorState } from '@codemirror/state';
-import { EditorView, keymap } from '@codemirror/view';
+import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state';
+import { Decoration, type DecorationSet, EditorView, keymap } from '@codemirror/view';
 import { Suspense, forwardRef, lazy, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../../i18n';
 import { loadKatex } from '../../math';
@@ -27,10 +26,23 @@ import { errorToast, toast } from '../../store';
 import { isAppDark } from '../../theme';
 import { renderDiagramMarkdown } from '../../util';
 import { Icon } from '../Icon';
+import { imageMenu } from '../ImageMenu';
+import { openImage } from '../Lightbox';
 import type { WhiteboardSaveResult } from './ExcalidrawModal';
+import type { WhiteboardPreset } from './diagramTemplates';
 import { RichNoteEditor, type RichNoteEditorHandle } from './RichNoteEditor';
 import { createLivePreviewExtension, refreshAssetsEffect, wrapSelection } from './livePreview';
 import { computeNoteDiff, splitFrontmatter } from './noteDiff';
+import {
+  EMPTY_FIND_STATE,
+  NOTE_SEARCH_MAX_MATCHES,
+  computeNoteReplacement,
+  findMatchesInString,
+  pickNearestMatchIndex,
+  type NoteFindQuery,
+  type NoteFindState,
+  type RegexMatchContext,
+} from './noteSearch';
 
 const ExcalidrawModal = lazy(() => {
   if (typeof window !== 'undefined') {
@@ -56,8 +68,167 @@ export interface NoteSelectionContext {
 
 export interface NoteEditorHandle {
   focusStart: () => void;
+  focusEditor: () => void;
   undo: () => void;
   redo: () => void;
+  getSelectedFindSeed: () => string;
+  setFindQuery: (query: NoteFindQuery | null, opts?: { jump?: boolean }) => NoteFindState;
+  findStep: (delta: 1 | -1) => NoteFindState;
+  replaceCurrent: (query: NoteFindQuery) => NoteFindState;
+  replaceAll: (query: NoteFindQuery) => NoteFindState;
+}
+
+interface CmFindState {
+  query: NoteFindQuery | null;
+  matches: Array<{ from: number; to: number; matchContext?: RegexMatchContext }>;
+  current: number;
+  capped: boolean;
+  invalidRegex: boolean;
+  decorations: DecorationSet;
+}
+
+type CmFindEffectValue =
+  | { type: 'setQuery'; query: NoteFindQuery | null; anchor?: number }
+  | { type: 'setIndex'; index: number };
+
+const setCmFindEffect = StateEffect.define<CmFindEffectValue>();
+
+const EMPTY_CM_FIND: CmFindState = {
+  query: null,
+  matches: [],
+  current: -1,
+  capped: false,
+  invalidRegex: false,
+  decorations: Decoration.none,
+};
+
+function buildCmFindDecorations(matches: readonly { from: number; to: number }[], current: number): DecorationSet {
+  if (!matches.length) return Decoration.none;
+  return Decoration.set(
+    matches.map((m, i) => {
+      const active = i === current;
+      return Decoration.mark({
+        class: active ? 'nw-find-hit active' : 'nw-find-hit',
+        attributes: active ? { 'data-find-active': '1' } : undefined,
+      }).range(m.from, m.to);
+    }),
+    true,
+  );
+}
+
+function summarizeCmFind(st: CmFindState): NoteFindState {
+  if (!st.query?.search) return EMPTY_FIND_STATE;
+  return {
+    total: st.matches.length,
+    current: st.current,
+    replaceable: st.matches.length,
+    capped: st.capped,
+    invalidRegex: st.invalidRegex,
+  };
+}
+
+const cmFindField = StateField.define<CmFindState>({
+  create: () => EMPTY_CM_FIND,
+  update(prev, tr) {
+    let next = prev;
+    for (const eff of tr.effects) {
+      if (eff.is(setCmFindEffect)) {
+        const val = eff.value;
+        if (val.type === 'setQuery') {
+          if (!val.query?.search) {
+            next = EMPTY_CM_FIND;
+          } else {
+            const res = findMatchesInString(tr.state.doc.toString(), val.query);
+            const matches = res.matches.map((m) => ({ from: m.start, to: m.end, matchContext: m.matchContext }));
+            const anchor = val.anchor ?? tr.state.selection.main.from;
+            const current = matches.length ? pickNearestMatchIndex(matches, anchor) : -1;
+            next = {
+              query: val.query,
+              matches,
+              current,
+              capped: res.capped,
+              invalidRegex: res.invalid,
+              decorations: buildCmFindDecorations(matches, current),
+            };
+          }
+        } else if (val.type === 'setIndex' && next.matches.length > 0) {
+          const len = next.matches.length;
+          const current = ((val.index % len) + len) % len;
+          next = {
+            ...next,
+            current,
+            decorations: buildCmFindDecorations(next.matches, current),
+          };
+        }
+      }
+    }
+    if (tr.docChanged && next === prev && prev.query?.search) {
+      const res = findMatchesInString(tr.state.doc.toString(), prev.query);
+      const matches = res.matches.map((m) => ({ from: m.start, to: m.end, matchContext: m.matchContext }));
+      const prevHit = prev.current >= 0 ? prev.matches[prev.current] : null;
+      const anchor = prevHit ? tr.changes.mapPos(prevHit.from) : tr.state.selection.main.from;
+      const current = matches.length ? pickNearestMatchIndex(matches, anchor) : -1;
+      next = {
+        query: prev.query,
+        matches,
+        current,
+        capped: res.capped,
+        invalidRegex: res.invalid,
+        decorations: buildCmFindDecorations(matches, current),
+      };
+    }
+    return next;
+  },
+  provide: (f) => EditorView.decorations.from(f, (s) => s.decorations),
+});
+
+function scrollActiveFindEl(container: HTMLElement | null) {
+  if (!container) return;
+  window.requestAnimationFrame(() => {
+    const el = container.querySelector<HTMLElement>('[data-find-active="1"]');
+    if (!el) return;
+    const scroller = container.closest<HTMLElement>('.ne-doc-scroll');
+    if (scroller) {
+      const sr = scroller.getBoundingClientRect();
+      const er = el.getBoundingClientRect();
+      const topClear = 104;
+      const botClear = 48;
+      if (er.top < sr.top + topClear || er.bottom > sr.bottom - botClear) {
+        const targetTop = scroller.scrollTop + (er.top - sr.top) - Math.max(topClear, (sr.height - er.height) * 0.35);
+        scroller.scrollTo({ top: Math.max(0, targetTop), behavior: 'smooth' });
+      }
+    } else {
+      el.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    }
+  });
+}
+
+function clearReadFindMarks(root: HTMLElement) {
+  const marks = root.querySelectorAll('mark.nw-find-hit');
+  marks.forEach((mark) => {
+    const parent = mark.parentNode;
+    if (!parent) return;
+    parent.replaceChild(document.createTextNode(mark.textContent ?? ''), mark);
+    parent.normalize();
+  });
+  root.querySelectorAll<HTMLElement>('.is-find-hit, .is-find-active, [data-find-active], [data-read-find-idx]').forEach((el) => {
+    el.classList.remove('is-find-hit', 'is-find-active');
+    el.removeAttribute('data-find-active');
+    el.removeAttribute('data-read-find-idx');
+  });
+}
+
+function setActiveReadFindHit(root: HTMLElement, idx: number) {
+  root.querySelectorAll<HTMLElement>('[data-find-active="1"]').forEach((el) => {
+    el.classList.remove('active', 'is-find-active');
+    el.removeAttribute('data-find-active');
+  });
+  const target = root.querySelector<HTMLElement>(`[data-read-find-idx="${idx}"]`);
+  if (target) {
+    if (target.tagName === 'MARK') target.classList.add('active');
+    else target.classList.add('is-find-active');
+    target.setAttribute('data-find-active', '1');
+  }
 }
 
 export interface NoteEditorProps {
@@ -78,6 +249,7 @@ export interface NoteEditorProps {
   onAcceptHunk?: (hunkId: string) => void;
   onRejectHunk?: (hunkId: string) => void;
   onHistoryChange?: (state: { canUndo: boolean; canRedo: boolean }) => void;
+  onFindStateChange?: (state: NoteFindState) => void;
   whiteboardTrigger?: number;
 }
 
@@ -192,12 +364,27 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     onAcceptHunk,
     onRejectHunk,
     onHistoryChange,
+    onFindStateChange,
     whiteboardTrigger,
   },
   ref,
 ) {
   useLang();
   const hostRef = useRef<HTMLDivElement>(null);
+  const readRef = useRef<HTMLDivElement>(null);
+  const readFindRef = useRef<{ query: NoteFindQuery | null; total: number; current: number; capped: boolean; invalidRegex: boolean }>({
+    query: null,
+    total: 0,
+    current: -1,
+    capped: false,
+    invalidRegex: false,
+  });
+  const readRenderedRef = useRef<{
+    html: string;
+    diagrams: { source: string; closed: boolean }[];
+    maths: { tex: string; display: boolean }[];
+    marker: string;
+  }>({ html: '', diagrams: [], maths: [], marker: '' });
   const viewRef = useRef<EditorView | null>(null);
   const richRef = useRef<RichNoteEditorHandle>(null);
   const lpCompRef = useRef(new Compartment());
@@ -256,10 +443,24 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
   const [selectionCtx, setSelectionCtx] = useState<NoteSelectionContext | null>(null);
   const [selectionRange, setSelectionRange] = useState<{ from: number; to: number } | null>(null);
+  const wbReqSeqRef = useRef(0);
   const [whiteboardReq, setWhiteboardReq] = useState<{
+    reqId: number;
     editSrc?: string;
+    preset?: WhiteboardPreset;
+    initialMermaidCode?: string;
+    replaceMermaidPos?: number;
     insertRange?: { from: number; to: number };
   } | null>(null);
+  const openWhiteboard = (req: {
+    editSrc?: string;
+    preset?: WhiteboardPreset;
+    initialMermaidCode?: string;
+    replaceMermaidPos?: number;
+    insertRange?: { from: number; to: number };
+  }) => {
+    setWhiteboardReq({ ...req, reqId: ++wbReqSeqRef.current });
+  };
   const [assetRev, setAssetRev] = useState(() => getNoteAssetRev());
   const prevTriggerRef = useRef(whiteboardTrigger ?? 0);
 
@@ -269,7 +470,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       prevTriggerRef.current = next;
       const view = viewRef.current;
       const sel = view?.state.selection.main;
-      setWhiteboardReq(sel ? { insertRange: { from: sel.from, to: sel.to } } : {});
+      openWhiteboard(sel ? { insertRange: { from: sel.from, to: sel.to } } : {});
     }
   }, [whiteboardTrigger]);
 
@@ -286,6 +487,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     onOpenWikilink,
     onAskAi,
     onHistoryChange,
+    onFindStateChange,
   });
   dataRef.current = {
     src,
@@ -298,6 +500,108 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     onOpenWikilink,
     onAskAi,
     onHistoryChange,
+    onFindStateChange,
+  };
+
+  const applyReadSearch = (query: NoteFindQuery | null, jump = true): NoteFindState => {
+    const root = readRef.current;
+    if (!root) {
+      readFindRef.current = { query, total: 0, current: -1, capped: false, invalidRegex: false };
+      return EMPTY_FIND_STATE;
+    }
+    clearReadFindMarks(root);
+    if (!query?.search) {
+      readFindRef.current = { query: null, total: 0, current: -1, capped: false, invalidRegex: false };
+      dataRef.current.onFindStateChange?.(EMPTY_FIND_STATE);
+      return EMPTY_FIND_STATE;
+    }
+
+    const probe = findMatchesInString('a', query, 1);
+    if (probe.invalid) {
+      const invalidState: NoteFindState = { total: 0, current: -1, replaceable: 0, capped: false, invalidRegex: true };
+      readFindRef.current = { query, total: 0, current: -1, capped: false, invalidRegex: true };
+      dataRef.current.onFindStateChange?.(invalidState);
+      return invalidState;
+    }
+
+    const rr = readRenderedRef.current;
+    let count = 0;
+    let capped = false;
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    const items: Array<{ kind: 'text'; node: Text } | { kind: 'card'; el: HTMLElement; src: string }> = [];
+    let cur = walker.nextNode();
+    while (cur) {
+      if (cur.nodeType === Node.ELEMENT_NODE) {
+        const el = cur as HTMLElement;
+        if (el.dataset.diagram === rr.marker) {
+          const idx = Number(el.dataset.index);
+          const item = rr.diagrams[idx];
+          if (item?.source) items.push({ kind: 'card', el, src: item.source });
+        } else if (el.dataset.math === rr.marker) {
+          const idx = Number(el.dataset.index);
+          const item = rr.maths[idx];
+          if (item?.tex) items.push({ kind: 'card', el, src: item.tex });
+        }
+      } else if (cur.nodeType === Node.TEXT_NODE) {
+        const parentEl = cur.parentElement;
+        if (
+          cur.nodeValue &&
+          parentEl &&
+          !parentEl.closest('[data-diagram], [data-math], .cm-lp-diagram, svg, style, script, button')
+        ) {
+          items.push({ kind: 'text', node: cur as Text });
+        }
+      }
+      cur = walker.nextNode();
+    }
+
+    for (const item of items) {
+      if (capped) break;
+      if (item.kind === 'card') {
+        const res = findMatchesInString(item.src, query, 1);
+        if (res.matches.length > 0) {
+          if (count >= NOTE_SEARCH_MAX_MATCHES) {
+            capped = true;
+            break;
+          }
+          item.el.classList.add('is-find-hit');
+          item.el.setAttribute('data-read-find-idx', String(count));
+          count += 1;
+        }
+      } else {
+        const text = item.node.nodeValue ?? '';
+        const res = findMatchesInString(text, query, NOTE_SEARCH_MAX_MATCHES - count);
+        if (res.capped) capped = true;
+        if (res.matches.length > 0 && item.node.parentNode) {
+          const frag = document.createDocumentFragment();
+          let cursor = 0;
+          for (const m of res.matches) {
+            if (m.start > cursor) frag.appendChild(document.createTextNode(text.slice(cursor, m.start)));
+            const mark = document.createElement('mark');
+            mark.className = 'nw-find-hit';
+            mark.setAttribute('data-read-find-idx', String(count));
+            mark.textContent = text.slice(m.start, m.end);
+            frag.appendChild(mark);
+            count += 1;
+            cursor = m.end;
+          }
+          if (cursor < text.length) frag.appendChild(document.createTextNode(text.slice(cursor)));
+          item.node.parentNode.replaceChild(frag, item.node);
+        }
+      }
+    }
+
+    const prevIdx = readFindRef.current.current;
+    const current = count > 0 ? (!jump && prevIdx >= 0 ? Math.min(prevIdx, count - 1) : 0) : -1;
+    if (current >= 0) {
+      setActiveReadFindHit(root, current);
+      if (jump) scrollActiveFindEl(root);
+    }
+    const nextState: NoteFindState = { total: count, current, replaceable: 0, capped, invalidRegex: false };
+    readFindRef.current = { query, total: count, current, capped, invalidRegex: false };
+    dataRef.current.onFindStateChange?.(nextState);
+    return nextState;
   };
 
   useImperativeHandle(
@@ -306,6 +610,13 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       focusStart() {
         if (effectiveMode === 'live') {
           richRef.current?.focusStart();
+        } else if (viewRef.current) {
+          viewRef.current.focus();
+        }
+      },
+      focusEditor() {
+        if (effectiveMode === 'live') {
+          richRef.current?.focusEditor();
         } else if (viewRef.current) {
           viewRef.current.focus();
         }
@@ -326,7 +637,130 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           viewRef.current.focus();
         }
       },
+      getSelectedFindSeed() {
+        if (effectiveMode === 'live') {
+          return richRef.current?.getSelectedFindSeed() ?? '';
+        }
+        if (effectiveMode === 'source' && viewRef.current) {
+          const sel = viewRef.current.state.selection.main;
+          if (!sel.empty) {
+            const slice = viewRef.current.state.doc.sliceString(sel.from, sel.to);
+            if (slice && !slice.includes('\n') && slice.length <= 160) return slice;
+          }
+          return '';
+        }
+        const domSel = window.getSelection()?.toString() ?? '';
+        return domSel && !domSel.includes('\n') && domSel.length <= 160 ? domSel : '';
+      },
+      setFindQuery(query: NoteFindQuery | null, opts?: { jump?: boolean }) {
+        if (effectiveMode === 'live') {
+          return richRef.current?.setFindQuery(query, opts) ?? EMPTY_FIND_STATE;
+        }
+        if (effectiveMode === 'source' && viewRef.current) {
+          const view = viewRef.current;
+          view.dispatch({
+            effects: setCmFindEffect.of({ type: 'setQuery', query, anchor: view.state.selection.main.from }),
+          });
+          const summary = summarizeCmFind(view.state.field(cmFindField));
+          dataRef.current.onFindStateChange?.(summary);
+          if (opts?.jump !== false && summary.total > 0) {
+            scrollActiveFindEl(hostRef.current);
+          }
+          return summary;
+        }
+        if (effectiveMode === 'read') {
+          return applyReadSearch(query, opts?.jump !== false);
+        }
+        return EMPTY_FIND_STATE;
+      },
+      findStep(delta: 1 | -1) {
+        if (effectiveMode === 'live') {
+          return richRef.current?.findStep(delta) ?? EMPTY_FIND_STATE;
+        }
+        if (effectiveMode === 'source' && viewRef.current) {
+          const view = viewRef.current;
+          const cur = view.state.field(cmFindField);
+          if (!cur.matches.length) return summarizeCmFind(cur);
+          const base = cur.current >= 0 ? cur.current : delta > 0 ? -1 : 0;
+          const nextIdx = ((base + delta) % cur.matches.length + cur.matches.length) % cur.matches.length;
+          view.dispatch({ effects: setCmFindEffect.of({ type: 'setIndex', index: nextIdx }) });
+          const summary = summarizeCmFind(view.state.field(cmFindField));
+          dataRef.current.onFindStateChange?.(summary);
+          scrollActiveFindEl(hostRef.current);
+          return summary;
+        }
+        if (effectiveMode === 'read' && readRef.current) {
+          const st = readFindRef.current;
+          if (st.total <= 0) return EMPTY_FIND_STATE;
+          const base = st.current >= 0 ? st.current : delta > 0 ? -1 : 0;
+          const nextIdx = ((base + delta) % st.total + st.total) % st.total;
+          st.current = nextIdx;
+          setActiveReadFindHit(readRef.current, nextIdx);
+          scrollActiveFindEl(readRef.current);
+          const summary: NoteFindState = {
+            total: st.total,
+            current: nextIdx,
+            replaceable: 0,
+            capped: st.capped,
+            invalidRegex: st.invalidRegex,
+          };
+          dataRef.current.onFindStateChange?.(summary);
+          return summary;
+        }
+        return EMPTY_FIND_STATE;
+      },
+      replaceCurrent(query: NoteFindQuery) {
+        if (effectiveMode === 'live') {
+          return richRef.current?.replaceCurrent(query) ?? EMPTY_FIND_STATE;
+        }
+        if (effectiveMode === 'source' && viewRef.current && query.search) {
+          const view = viewRef.current;
+          const st = view.state.field(cmFindField);
+          if (!st.matches.length) return summarizeCmFind(st);
+          const idx = st.current >= 0 ? st.current : 0;
+          const hit = st.matches[idx];
+          if (!hit) return summarizeCmFind(st);
+          const matchedText = view.state.doc.sliceString(hit.from, hit.to);
+          const replacement = computeNoteReplacement(matchedText, query, hit.matchContext);
+          view.dispatch({
+            changes: { from: hit.from, to: hit.to, insert: replacement },
+          });
+          const refreshed = view.state.field(cmFindField);
+          if (refreshed.matches.length > 0) {
+            const nextIdx = pickNearestMatchIndex(refreshed.matches, hit.from + replacement.length);
+            if (nextIdx !== refreshed.current) {
+              view.dispatch({ effects: setCmFindEffect.of({ type: 'setIndex', index: nextIdx }) });
+            }
+          }
+          const summary = summarizeCmFind(view.state.field(cmFindField));
+          dataRef.current.onFindStateChange?.(summary);
+          if (summary.total > 0) scrollActiveFindEl(hostRef.current);
+          return summary;
+        }
+        return EMPTY_FIND_STATE;
+      },
+      replaceAll(query: NoteFindQuery) {
+        if (effectiveMode === 'live') {
+          return richRef.current?.replaceAll(query) ?? EMPTY_FIND_STATE;
+        }
+        if (effectiveMode === 'source' && viewRef.current && query.search) {
+          const view = viewRef.current;
+          const st = view.state.field(cmFindField);
+          if (!st.matches.length) return summarizeCmFind(st);
+          const changes = st.matches.map((hit) => ({
+            from: hit.from,
+            to: hit.to,
+            insert: computeNoteReplacement(view.state.doc.sliceString(hit.from, hit.to), query, hit.matchContext),
+          }));
+          view.dispatch({ changes });
+          const summary = summarizeCmFind(view.state.field(cmFindField));
+          dataRef.current.onFindStateChange?.(summary);
+          return summary;
+        }
+        return EMPTY_FIND_STATE;
+      },
     }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [effectiveMode],
   );
 
@@ -393,7 +827,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       onPasteImage: handlePasteImage,
       onAskAi: () => dataRef.current.onAskAi?.(),
       onOpenWhiteboard: (req: { editSrc?: string; insertRange?: { from: number; to: number } }) => {
-        setWhiteboardReq(req);
+        openWhiteboard(req);
       },
     };
 
@@ -404,13 +838,17 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         markdown({ base: markdownLanguage }),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         EditorView.lineWrapping,
-        keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap, ...searchKeymap]),
+        cmFindField,
+        keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
         lpCompRef.current.of(createLivePreviewExtension(cb, false, false)),
         EditorView.updateListener.of((u) => {
           if (u.docChanged && !externalSyncRef.current) {
             const docText = u.state.doc.toString();
             lastEmittedRawRef.current = docText;
             dataRef.current.onChangeRaw(docText);
+          }
+          if (u.docChanged && u.state.field(cmFindField).query?.search) {
+            dataRef.current.onFindStateChange?.(summarizeCmFind(u.state.field(cmFindField)));
           }
           if (u.docChanged || u.selectionSet) {
             dataRef.current.onHistoryChange?.({
@@ -502,16 +940,17 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   }, [detail.raw, pendingWrite, pendingProposedRaw]);
 
   // Read-only HTML rendering (uses split.body so promoted leading # H1 is not duplicated; supports Mermaid + KaTeX math)
-  const readRef = useRef<HTMLDivElement>(null);
   const readRendered = useMemo(() => {
     if (effectiveMode !== 'read') return { html: '', diagrams: [] as { source: string; closed: boolean }[], maths: [] as { tex: string; display: boolean }[], marker: '' };
     const withLinks = replaceWikilinksOutsideCode(split.body);
     return renderDiagramMarkdown(withLinks);
   }, [split.body, effectiveMode]);
+  readRenderedRef.current = readRendered;
 
   useEffect(() => {
     if (effectiveMode !== 'read' || !readRef.current) return;
     let alive = true;
+    const createdBlobUrls: string[] = [];
     const root = readRef.current;
     root.querySelectorAll<HTMLElement>('.md-rimg').forEach((el) => {
       const srcAttr = el.dataset.src ?? '';
@@ -542,18 +981,18 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         const idx = Number(el.dataset.index);
         const item = readRendered.diagrams[idx];
         if (!item) return;
-        el.className = 'cm-lp-diagram';
+        el.classList.add('cm-lp-diagram');
         el.textContent = 'Mermaid…';
         void renderDiagram(item.source, isAppDark(), 'Inter, sans-serif', 13)
           .then((res) => {
             if (!alive || !res.svg) return;
             const blob = new Blob([res.svg], { type: 'image/svg+xml' });
             const url = URL.createObjectURL(blob);
+            createdBlobUrls.push(url);
             const img = document.createElement('img');
             img.src = url;
             img.alt = 'Mermaid diagram';
             img.className = 'cm-lp-diagram-img';
-            img.onload = () => URL.revokeObjectURL(url);
             el.replaceChildren(img);
           })
           .catch(() => {
@@ -580,8 +1019,12 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         })
         .catch(() => {});
     }
+    if (readFindRef.current.query?.search) {
+      applyReadSearch(readFindRef.current.query, false);
+    }
     return () => {
       alive = false;
+      for (const u of createdBlobUrls) URL.revokeObjectURL(u);
     };
   }, [readRendered, effectiveMode, src, detail.meta.vaultId, detail.meta.path, assetRev]);
 
@@ -606,7 +1049,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     const wb = target.closest<HTMLElement>('[data-whiteboard-src]');
     if (wb?.dataset.whiteboardSrc) {
       e.preventDefault();
-      setWhiteboardReq({ editSrc: wb.dataset.whiteboardSrc });
+      openWhiteboard({ editSrc: wb.dataset.whiteboardSrc });
       return;
     }
     const wl = target.closest<HTMLElement>('[data-wikilink]');
@@ -616,11 +1059,24 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       if (dest) onOpenWikilink(dest);
       return;
     }
+    if (target instanceof HTMLImageElement && target.src && !target.classList.contains('cm-lp-board-img')) {
+      e.preventDefault();
+      openImage(target.src);
+      return;
+    }
     if (target instanceof HTMLInputElement && target.type === 'checkbox') {
       const boxes = Array.from(readRef.current?.querySelectorAll<HTMLInputElement>('input[type="checkbox"]') ?? []);
       const idx = boxes.indexOf(target);
       const lineNo = checkboxLines[idx];
       if (lineNo) onToggleReadCheck(lineNo, target.checked);
+    }
+  };
+
+  const onReadContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement;
+    if (target instanceof HTMLImageElement && target.src) {
+      e.preventDefault();
+      imageMenu(e, target.src);
     }
   };
 
@@ -634,7 +1090,16 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       return;
     }
     if (effectiveMode === 'live' && richRef.current) {
-      richRef.current.insertWhiteboard(res.relPath, t('whiteboardAlt'), req?.insertRange);
+      if (typeof req?.replaceMermaidPos === 'number') {
+        richRef.current.replaceNodeWithWhiteboard(
+          req.replaceMermaidPos,
+          res.relPath,
+          t('whiteboardAlt'),
+          req.initialMermaidCode,
+        );
+      } else {
+        richRef.current.insertWhiteboard(res.relPath, t('whiteboardAlt'), req?.insertRange);
+      }
       return;
     }
     const view = viewRef.current;
@@ -654,6 +1119,23 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     } else {
       const sep = detail.raw.endsWith('\n') ? '\n' : '\n\n';
       dataRef.current.onChangeRaw(`${detail.raw}${sep}${res.markdown}\n`);
+    }
+  };
+
+  const handleWhiteboardDeleted = () => {
+    const editSrc = whiteboardReq?.editSrc;
+    setWhiteboardReq(null);
+    if (!editSrc) return;
+    if (effectiveMode === 'live' && richRef.current) {
+      richRef.current.deleteWhiteboardBySrc(editSrc);
+      return;
+    }
+    // Remove matching markdown / wikilink embed from raw note in Source or Read mode
+    const escaped = editSrc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`^\\s*(?:!\\[[^\\]]*\\]\\(${escaped}\\)|!\\[\\[${escaped}(?:\\|[^\\]]*)?\\]\\])\\s*$\\n?`, 'm');
+    const nextRaw = detail.raw.replace(re, '');
+    if (nextRaw !== detail.raw) {
+      dataRef.current.onChangeRaw(nextRaw);
     }
   };
 
@@ -816,6 +1298,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           ref={readRef}
           className="note-read-view md"
           onClick={onReadClick}
+          onContextMenu={onReadContextMenu}
           dangerouslySetInnerHTML={{ __html: readRendered.html }}
         />
       ) : effectiveMode === 'live' ? (
@@ -835,11 +1318,12 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
             dataRef.current.onChangeRaw(fullRaw);
           }}
           onOpenWikilink={(target) => dataRef.current.onOpenWikilink(target)}
-          onOpenWhiteboard={(req) => setWhiteboardReq(req)}
+          onOpenWhiteboard={(req) => openWhiteboard(req)}
           onAskAi={onAskAi}
           onAskAiSelection={onAskAiSelection}
           onExtractSelection={onExtractSelection}
           onHistoryChange={(st) => dataRef.current.onHistoryChange?.(st)}
+          onFindStateChange={(st) => dataRef.current.onFindStateChange?.(st)}
         />
       ) : (
         <div
@@ -857,11 +1341,15 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           }
         >
           <ExcalidrawModal
+            key={whiteboardReq.reqId}
             src={src}
             vaultId={detail.meta.vaultId}
             notePath={detail.meta.path}
             editSrc={whiteboardReq.editSrc}
+            preset={whiteboardReq.preset}
+            initialMermaidCode={whiteboardReq.initialMermaidCode}
             onSaved={handleWhiteboardSaved}
+            onDelete={whiteboardReq.editSrc ? handleWhiteboardDeleted : undefined}
             onClose={() => setWhiteboardReq(null)}
           />
         </Suspense>

@@ -7,6 +7,7 @@ import {
   Excalidraw,
   MainMenu,
   THEME,
+  convertToExcalidrawElements,
   exportToBlob,
   getNonDeletedElements,
   getSceneVersion,
@@ -20,6 +21,12 @@ import { errorToast, toast } from '../../store';
 import { isAppDark } from '../../theme';
 import { Icon } from '../Icon';
 import { askConfirm } from '../Overlay';
+import {
+  buildDiagramPresetSkeletons,
+  mermaidToExcalidrawSkeletons,
+  type DiagramPresetLabels,
+  type WhiteboardPreset,
+} from './diagramTemplates';
 
 // Point Excalidraw at local bundled core fonts (`dist/excalidraw-assets/fonts`) to satisfy strict CSP (`font-src 'self' data:`)
 if (typeof window !== 'undefined') {
@@ -44,8 +51,33 @@ export interface ExcalidrawModalProps {
   notePath: string;
   /** When set, restores the embedded vector scene from this `.excalidraw.png` and overwrites it in place on save. */
   editSrc?: string | null;
+  /** Optional starting template (`blank`, `flowchart`, or `sequence`) when creating a new diagram. */
+  preset?: WhiteboardPreset;
+  /** Optional Mermaid diagram source to convert into editable draggable Excalidraw elements. */
+  initialMermaidCode?: string | null;
   onSaved: (res: WhiteboardSaveResult) => void;
+  /** Called when the user empties an existing whiteboard and confirms deleting it from the note. */
+  onDelete?: () => void;
   onClose: () => void;
+}
+
+function localizedPresetLabels(): DiagramPresetLabels {
+  return {
+    flowStart: t('diagFlowStart'),
+    flowCondition: t('diagFlowCondition'),
+    flowExecute: t('diagFlowExecute'),
+    flowError: t('diagFlowError'),
+    flowDone: t('diagFlowDone'),
+    flowYes: t('diagFlowYes'),
+    flowNo: t('diagFlowNo'),
+    seqClient: t('diagSeqClient'),
+    seqGateway: t('diagSeqGateway'),
+    seqService: t('diagSeqService'),
+    seqMsg1: t('diagSeqMsg1'),
+    seqMsg2: t('diagSeqMsg2'),
+    seqMsg3: t('diagSeqMsg3'),
+    seqMsg4: t('diagSeqMsg4'),
+  };
 }
 
 function blobToBase64(blob: Blob): Promise<string> {
@@ -67,30 +99,63 @@ export default function ExcalidrawModal({
   vaultId,
   notePath,
   editSrc,
+  preset = 'blank',
+  initialMermaidCode,
   onSaved,
+  onDelete,
   onClose,
 }: ExcalidrawModalProps) {
   const [, lang] = useLang();
   const dark = isAppDark();
   const darkRef = useRef(dark);
   darkRef.current = dark;
+  const modalRef = useRef<HTMLDivElement | null>(null);
   const apiRef = useRef<ExcalidrawApi | null>(null);
   const initialVersionRef = useRef<number>(0);
   const dirtyRef = useRef(false);
 
+  // Pull keyboard focus out of the underlying note editor immediately on open
+  useEffect(() => {
+    modalRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const isEngineeringDiagram = Boolean(initialMermaidCode) || preset === 'flowchart' || preset === 'sequence';
   const [ready, setReady] = useState(!editSrc);
   const [canOverwrite, setCanOverwrite] = useState(Boolean(editSrc));
-  const [initialData, setInitialData] = useState<ExcalidrawInitialData>(() =>
-    editSrc
-      ? null
-      : {
-          appState: {
-            theme: dark ? THEME.DARK : THEME.LIGHT,
-            viewBackgroundColor: dark ? '#121212' : '#ffffff',
-          },
-        },
-  );
+  const [initialData, setInitialData] = useState<ExcalidrawInitialData>(() => {
+    if (editSrc) return null;
+    const baseAppState = {
+      theme: dark ? THEME.DARK : THEME.LIGHT,
+      viewBackgroundColor: dark ? '#121212' : '#ffffff',
+      ...(isEngineeringDiagram
+        ? {
+            currentItemRoughness: 0,
+            currentItemFontFamily: 2,
+            currentItemStrokeWidth: 1.5,
+          }
+        : {}),
+    };
+    const skeletons = initialMermaidCode
+      ? mermaidToExcalidrawSkeletons(initialMermaidCode, { dark, labels: localizedPresetLabels() })
+      : preset !== 'blank'
+        ? buildDiagramPresetSkeletons(preset, { dark, labels: localizedPresetLabels() })
+        : [];
+    if (skeletons.length > 0) {
+      const elements = convertToExcalidrawElements(
+        skeletons as Parameters<typeof convertToExcalidrawElements>[0],
+        { regenerateIds: false },
+      );
+      initialVersionRef.current = getSceneVersion(elements);
+      return {
+        elements,
+        appState: baseAppState,
+        scrollToContent: true,
+      };
+    }
+    return { appState: baseAppState };
+  });
   const [saving, setSaving] = useState(false);
+  const [emptyNotice, setEmptyNotice] = useState<string | null>(null);
 
   // Load existing embedded scene when editing an `.excalidraw.png` (do NOT depend on `dark` so theme switches never clear unsaved drawings)
   useEffect(() => {
@@ -162,9 +227,22 @@ export default function ExcalidrawModal({
     if (!api || saving) return;
     const nonDeleted = getNonDeletedElements(api.getSceneElements());
     if (nonDeleted.length === 0) {
-      toast(t('whiteboardEmpty'), 'info');
+      if (canOverwrite && editSrc && onDelete) {
+        const ok = await askConfirm({ title: t('whiteboardEmptyDeleteConfirm'), danger: true });
+        if (ok) {
+          dirtyRef.current = false;
+          setEmptyNotice(null);
+          onDelete();
+          toast(t('whiteboardDeleted'));
+        }
+        return;
+      }
+      const msg = t('whiteboardEmpty');
+      setEmptyNotice(msg);
+      toast(msg, 'info');
       return;
     }
+    setEmptyNotice(null);
     setSaving(true);
     try {
       const appState = api.getAppState();
@@ -208,7 +286,7 @@ export default function ExcalidrawModal({
     } finally {
       setSaving(false);
     }
-  }, [canOverwrite, editSrc, notePath, onSaved, saving, src, vaultId]);
+  }, [canOverwrite, editSrc, notePath, onDelete, onSaved, saving, src, vaultId]);
 
   // Support Ctrl/Cmd+S inside the whiteboard modal
   useEffect(() => {
@@ -225,19 +303,40 @@ export default function ExcalidrawModal({
 
   const isInPlaceEdit = Boolean(canOverwrite && editSrc);
   const fileLabel = isInPlaceEdit && editSrc ? editSrc.split('/').pop() ?? editSrc : null;
+  const modalTitle = isInPlaceEdit
+    ? t('whiteboardEditTitle')
+    : initialMermaidCode
+      ? t('whiteboardConvertTitle')
+      : preset === 'flowchart'
+        ? t('whiteboardFlowTitle')
+        : preset === 'sequence'
+          ? t('whiteboardSeqTitle')
+          : t('whiteboardTitle');
 
   return (
-    <div className="excalidraw-modal-bg" role="dialog" aria-modal="true" aria-label={t('whiteboardTitle')}>
+    <div
+      ref={modalRef}
+      tabIndex={-1}
+      className="excalidraw-modal-bg"
+      role="dialog"
+      aria-modal="true"
+      aria-label={modalTitle}
+    >
       <div className="excalidraw-modal">
         <div className="excalidraw-modal-hd">
           <div className="excalidraw-modal-title">
             <Icon name="edit" size={14} />
-            <strong>{isInPlaceEdit ? t('whiteboardEditTitle') : t('whiteboardTitle')}</strong>
+            <strong>{modalTitle}</strong>
             <span className="excalidraw-modal-pill hide-mobile">
               {fileLabel ?? t('whiteboardEditableHint')}
             </span>
           </div>
           <div className="excalidraw-modal-acts">
+            {emptyNotice && (
+              <span className="excalidraw-empty-hint" role="status">
+                {emptyNotice}
+              </span>
+            )}
             <button
               type="button"
               className="btn small"
@@ -278,6 +377,9 @@ export default function ExcalidrawModal({
               onChange={(elements) => {
                 if (getSceneVersion(elements) !== initialVersionRef.current) {
                   dirtyRef.current = true;
+                }
+                if (getNonDeletedElements(elements).length > 0) {
+                  setEmptyNotice((prev) => (prev ? null : prev));
                 }
               }}
               UIOptions={{

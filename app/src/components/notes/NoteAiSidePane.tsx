@@ -6,9 +6,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../../back';
 import { mapHost, unmapHost } from '../../bots';
+import { serializeContextMessage, type ContextRefInput } from '../../contextRefs';
 import { getT, useLang } from '../../i18n';
 import {
   dismissNoteActivity,
+  ensureSessionNotesMcp,
   getNotesClientMcpSpec,
   notesCall,
   useNotesState,
@@ -67,6 +69,7 @@ export interface NoteAiSidePaneProps {
   detail: NoteDetail;
   src: string;
   mobile?: boolean;
+  width?: number;
   selection: NoteSelectionContext | null;
   onClearSelection: () => void;
   pendingWrite: PendingWrite | null;
@@ -98,6 +101,7 @@ export function NoteAiSidePane({
   detail,
   src,
   mobile = false,
+  width,
   selection,
   onClearSelection,
   pendingWrite,
@@ -248,6 +252,12 @@ export function NoteAiSidePane({
   const connected = activeRef
     ? hosts.some((h) => h.config.id === activeRef.hostId && h.status.status === 'connected')
     : connectedHosts.length > 0;
+  const notesMcpSpec = useNotesState((s) => s.bootstrap?.mcpSpec ?? null);
+
+  useEffect(() => {
+    if (!activeRef || !activeInfo || !connected || !notesMcpSpec) return;
+    void ensureSessionNotesMcp(activeRef.hostId, activeInfo);
+  }, [activeRef, activeInfo, connected, notesMcpSpec]);
 
   const effectiveHostId = activeRef ? activeRef.hostId : hostId;
   const effectiveTool: ToolKind | '' = activeInfo ? activeInfo.tool : tool;
@@ -391,18 +401,34 @@ export function NoteAiSidePane({
 
   const formatPromptWithSelection = (rawText: string): string => {
     const clean = rawText.trim();
-    if (!selection) {
-      return `[Note: ${detail.meta.path}]\n${clean}`;
+    if (!selection && clean.includes(`kind="note" path="${detail.meta.path}"`)) {
+      return clean;
     }
-    return [
-      `[Note: ${detail.meta.path}, Lines ${selection.fromLine}-${selection.toLine}]`,
-      'Selected excerpt:',
-      '```markdown',
-      selection.text,
-      '```',
-      '',
-      clean,
-    ].join('\n');
+    const totalLines = Math.max(1, detail.body.split('\n').length);
+    const ref: ContextRefInput = selection
+      ? {
+          kind: 'note',
+          path: detail.meta.path,
+          vaultId: detail.meta.vaultId,
+          label: detail.meta.title,
+          fromLine: selection.fromLine,
+          toLine: selection.toLine,
+          comment:
+            selection.fromLine === selection.toLine
+              ? `L${selection.fromLine}`
+              : `L${selection.fromLine}-${selection.toLine}`,
+          content: selection.text,
+        }
+      : {
+          kind: 'note',
+          path: detail.meta.path,
+          vaultId: detail.meta.vaultId,
+          label: detail.meta.title,
+          fromLine: 1,
+          toLine: totalLines,
+          content: detail.body.trim() || '(empty note)',
+        };
+    return serializeContextMessage(clean, [ref]);
   };
 
   const startAndSend = async (promptText: string) => {
@@ -1023,5 +1049,9 @@ export function NoteAiSidePane({
     );
   }
 
-  return <aside className="nai-pane">{innerContent}</aside>;
+  return (
+    <aside className="nai-pane" style={width ? { width } : undefined}>
+      {innerContent}
+    </aside>
+  );
 }

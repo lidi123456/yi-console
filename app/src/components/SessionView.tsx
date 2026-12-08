@@ -33,7 +33,7 @@ import { BgTasks } from './BgTasks';
 import { UsageDialog } from './UsageDialog';
 import { SessionMemoryDrawer } from './MemoryView';
 import { SessionNotesTab } from './notes/SessionNotesTab';
-import { dismissNoteActivity, notesCall, useNotesState } from '../notes';
+import { dismissNoteActivity, ensureSessionNotesMcp, notesCall, useNotesState } from '../notes';
 import { SessionBotBar } from './BotsSection';
 import { BrowserSessionView } from './BrowserSessionView';
 import { NATIVE_WEB } from './NativeWeb';
@@ -226,6 +226,11 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
   const noteActivities = useNotesState((s) => s.activities);
+  const notesMcpSpec = useNotesState((s) => s.bootstrap?.mcpSpec ?? null);
+  useEffect(() => {
+    if (!connected || !info || !notesMcpSpec) return;
+    void ensureSessionNotesMcp(hostId, info);
+  }, [connected, hostId, info?.id, info?.mode, info?.tool, info?.clientMcp, notesMcpSpec]);
   const sessionNoteActivities = useMemo(
     () => noteActivities.filter((a) => !a.dismissed && a.sessionId === sessionId),
     [noteActivities, sessionId],
