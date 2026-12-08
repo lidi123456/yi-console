@@ -116,6 +116,14 @@ import {
   sideTabSession,
   startSideChat,
 } from './SideChatTab';
+import {
+  getSubagentMeta,
+  isSubagentTab,
+  setDesktopActiveSubagent,
+  subagentTabTaskId,
+  useSubagentUiVersion,
+} from '../subagentTab';
+import { SubagentView } from './SubagentTab';
 import { Breadcrumbs } from './filepanel/Breadcrumbs';
 import { TabBar } from './filepanel/TabBar';
 import { Rows } from './filepanel/TreeRows';
@@ -169,6 +177,7 @@ export { beginWidthDrag } from './filepanel/utils';
 
 const tx = getT('filePanel');
 const aiT = getT('browserUse');
+const tBg = getT('bgTasks');
 
 // The "workspace files" panel on the right of the session page, modeled on the VS Code / Cursor explorer:
 // - on desktop the panel always shows the preview area on the left and the tree on the right (collapsible), with a placeholder until a file is opened;
@@ -414,6 +423,7 @@ export function FilePanel({
   const isNavPathAvailableRef = useRef<(path: string) => boolean>(() => true);
   isNavPathAvailableRef.current = (p: string) => {
     if (isSideTab(p)) return !rawHostSessions || hostSessions.some((s) => s.id === sideTabSession(p));
+    if (isSubagentTab(p)) return true;
     if (isReviewTab(p)) return !rawHostSessions || hostSessions.some((s) => s.id === reviewTabSession(p)) || !!getReviewMeta(reviewTabSession(p));
     return true;
   };
@@ -452,6 +462,8 @@ export function FilePanel({
   const isLocal = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind === 'local');
   const connected = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
   const reviewVer = useReviewStoreVersion();
+  const subagentUiVer = useSubagentUiVersion();
+  void subagentUiVer;
   const [reviewOnlyFilter, setReviewOnlyFilter] = useState(false);
   const [showInlineReviews, setShowInlineReviews] = useState(true);
   const [highlightedFindingId, setHighlightedFindingId] = useState<string | null>(null);
@@ -800,6 +812,7 @@ export function FilePanel({
     force = false,
   ): Promise<{ file: OpenDiskFile; fromCache: true } | { file: OpenFile; fromCache: false } | null> => {
     if (isSideTab(path)) return { file: { kind: 'side', path, rev: nextFileRev() }, fromCache: false };
+    if (isSubagentTab(path)) return { file: { kind: 'subagent', path, rev: nextFileRev() }, fromCache: false };
     if (isReviewTab(path)) return { file: { kind: 'review', path, rev: nextFileRev() }, fromCache: false };
     if (isWebTab(path)) return { file: { kind: 'web', path, rev: nextFileRev() }, fromCache: false };
     if (isUntitled(path)) {
@@ -1339,7 +1352,7 @@ export function FilePanel({
     const seq = ++openSeqRef.current;
     setOpeningPath(null);
     const rawPath = unverbatim(path0);
-    const isSpecial = isSideTab(rawPath) || isReviewTab(rawPath) || isWebTab(rawPath) || isUntitled(rawPath) || isCommitTab(rawPath);
+    const isSpecial = isSideTab(rawPath) || isSubagentTab(rawPath) || isReviewTab(rawPath) || isWebTab(rawPath) || isUntitled(rawPath) || isCommitTab(rawPath);
     const diskPath = isSpecial ? rawPath : stripDiffTabPrefix(rawPath);
     const g = isSpecial ? undefined : diffGitOf(diskPath);
     const isDel = !!g && gitMark(g.status)[0] === 'D';
@@ -1371,7 +1384,7 @@ export function FilePanel({
     const prevPoint =
       !curOpen
         ? null
-        : cur.kind === 'side' || cur.kind === 'review'
+        : cur.kind === 'side' || cur.kind === 'review' || cur.kind === 'subagent'
           ? { path: cur.path, line: 1, col: 0, diff: false }
           : cur.kind !== 'web' && cur.kind !== 'untitled'
             ? {
@@ -1503,13 +1516,13 @@ export function FilePanel({
       ) {
         recordNavJump(
           prevPoint,
-          finalFile.kind === 'side' || finalFile.kind === 'review'
+          finalFile.kind === 'side' || finalFile.kind === 'review' || finalFile.kind === 'subagent'
             ? { path: tabPath, line: 1, col: 0, diff: false }
             : { path: tabPath, line: at?.line ?? 1, col: at?.col ?? 0, diff: tabIsDiff, side: at?.side, comparePath: nextCompare?.path },
         );
       }
       curPosRef.current =
-        finalFile.kind === 'side' || finalFile.kind === 'review'
+        finalFile.kind === 'side' || finalFile.kind === 'review' || finalFile.kind === 'subagent'
           ? { path: tabPath, line: 1, col: 0, side: undefined }
           : { path: tabPath, line: at?.line ?? 1, col: at?.col ?? 0, side: at?.side };
       commitFile(finalFile);
@@ -1519,7 +1532,7 @@ export function FilePanel({
         commitTabs((t) => upsertOpenTab(t, tabPath, path));
       }
       // The live picture / side chat needs the room: hide the tree for this session
-      if (isAiTab(tabPath) || isSideTab(tabPath)) setTree(false);
+      if (isAiTab(tabPath) || isSideTab(tabPath) || isSubagentTab(tabPath)) setTree(false);
       setSaveState(null);
       if (isDiffTab(tabPath)) {
         setPreview(false);
@@ -1610,7 +1623,7 @@ export function FilePanel({
           for (const r of reqs) {
             if (!active) return;
             const isVirtual =
-              isWebTab(r.path) || isAiTab(r.path) || isSideTab(r.path) || isReviewTab(r.path) || isUntitled(r.path) || isCommitTab(r.path);
+              isWebTab(r.path) || isAiTab(r.path) || isSideTab(r.path) || isSubagentTab(r.path) || isReviewTab(r.path) || isUntitled(r.path) || isCommitTab(r.path);
             const likelyFile = !/[\\/]$/.test(r.path) && hasFileExt(r.path);
             if (!r.line && !r.diff && !isVirtual && !likelyFile && (await revealRef.current(r.path))) continue;
             const res = await openFileInternalRef.current(
@@ -1692,19 +1705,29 @@ export function FilePanel({
         const dp = isDiffT ? stripDiffTabPrefix(t) : t;
         const dirHint = rel(parentOf(dp)) === '.' ? '' : rel(parentOf(dp));
         return {
-          label: isSideTab(t) ? sideTabLabel(t) : isReviewTab(t) ? reviewTabLabel(t) : isWebTab(t) ? webTabTitle(t) : commitTabLabel(t) ?? nameOf(t),
+          label: isSideTab(t)
+            ? sideTabLabel(t)
+            : isSubagentTab(t)
+              ? subagentTabInfo(t).label
+              : isReviewTab(t)
+                ? reviewTabLabel(t)
+                : isWebTab(t)
+                  ? webTabTitle(t)
+                  : commitTabLabel(t) ?? nameOf(t),
           icon: isSideTab(t)
             ? isRevSide
               ? 'sparkles'
               : 'sideChat'
-            : isReviewTab(t)
-              ? 'sparkles'
-              : isWebTab(t)
-                ? 'globe'
-                : isCommitTab(t) || isDiffT
-                  ? 'diff'
-                  : 'file',
-          hint: isSideTab(t) || isReviewTab(t) || isWebTab(t) || isCommitTab(t) || isUntitled(t)
+            : isSubagentTab(t)
+              ? 'chat'
+              : isReviewTab(t)
+                ? 'sparkles'
+                : isWebTab(t)
+                  ? 'globe'
+                  : isCommitTab(t) || isDiffT
+                    ? 'diff'
+                    : 'file',
+          hint: isSideTab(t) || isSubagentTab(t) || isReviewTab(t) || isWebTab(t) || isCommitTab(t) || isUntitled(t)
             ? undefined
             : isDiffT
               ? (dirHint ? `${tx('diffTabBadge')} · ${dirHint}` : tx('diffTabBadge'))
@@ -1761,6 +1784,17 @@ export function FilePanel({
   };
   const sideTabInfo = (t: string) => hostSessions.find((x) => x.id === sideTabSession(t));
   const sideTabLabel = (t: string) => sideChatTitle(sideTabInfo(t));
+  const subagentTabInfo = (t: string) => {
+    const tid = subagentTabTaskId(t);
+    const parentSess = hostSessions.find((x) => x.id === sessionId);
+    const liveTask = parentSess?.backgroundTasks?.find((b) => b.id === tid);
+    const meta = getSubagentMeta(hostId, sessionId, tid);
+    const running = !!liveTask;
+    const status = running ? 'running' : meta?.status ?? 'completed';
+    const raw = liveTask?.description || meta?.title || tid.slice(0, 8);
+    const label = running ? tBg('tabLabelLive', { title: raw }) : tBg('tabLabelHistory', { title: raw });
+    return { label, running, status };
+  };
   const reviewTabLabel = (t: string) => {
     const rsid = reviewTabSession(t);
     const meta = getReviewMeta(rsid);
@@ -1816,7 +1850,7 @@ export function FilePanel({
         },
         load: async (target) => {
           const isSpecial =
-            isSideTab(target) || isReviewTab(target) || isWebTab(target) || isUntitled(target) || !!parseCommitTab(target);
+            isSideTab(target) || isSubagentTab(target) || isReviewTab(target) || isWebTab(target) || isUntitled(target) || !!parseCommitTab(target);
           const diskTarget = isSpecial ? target : stripDiffTabPrefix(target);
           const g = !isSpecial ? diffGitOf(diskTarget) : undefined;
           const isDel = !!g && gitMark(g.status)[0] === 'D';
@@ -2039,7 +2073,7 @@ export function FilePanel({
       if (isUntitled(t)) return untitled.has(t);
       if (isAiTab(t)) return aiTabSession(t) === sessionId;
       if (isWebTab(t)) return !webTabFile(t) || inRoot(webTabFile(t)!);
-      if (isCommitTab(t) || isReviewTab(t)) return false;
+      if (isCommitTab(t) || isReviewTab(t) || isSubagentTab(t)) return false;
       const dp = stripDiffTabPrefix(t);
       return inRoot(dp) || (isAbsPath(dp) && !isOtherSessionUpload(dp, sessionId));
     });
@@ -2092,10 +2126,20 @@ export function FilePanel({
   }, [root]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!restored.current || restoring.current || !root) return;
-    const persistTabs = tabs.filter((t) => !isReviewTab(t));
-    const persistCur = file?.path && !isReviewTab(file.path) && persistTabs.includes(file.path) ? file.path : null;
+    const persistTabs = tabs.filter((t) => !isReviewTab(t) && !isSubagentTab(t));
+    const persistCur =
+      file?.path && !isReviewTab(file.path) && !isSubagentTab(file.path) && persistTabs.includes(file.path)
+        ? file.path
+        : null;
     lsSet(tabsKey, { tabs: persistTabs, current: persistCur });
   }, [tabs.join('|'), file?.path, root]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Track which subagent tab is active on desktop so BgTasks highlights "Viewing"
+  useEffect(() => {
+    const activeSubId = visible && file?.kind === 'subagent' ? subagentTabTaskId(file.path) : null;
+    setDesktopActiveSubagent(hostId, sessionId, activeSubId);
+    return () => setDesktopActiveSubagent(hostId, sessionId, null);
+  }, [hostId, sessionId, visible, file?.kind, file?.path]);
 
   // Drop side chat tabs and history entries whose underlying session was deleted elsewhere (e.g. from the topbar side chat menu)
   useEffect(() => {
@@ -2478,7 +2522,7 @@ export function FilePanel({
   };
   const isUntrackedGit = (f: GitFile) => f.status === 'new' || f.status === '??';
   const tabDiskPath = (t: string): string | null => {
-    if (isSideTab(t) || isReviewTab(t) || isCommitTab(t) || isUntitled(t)) return null;
+    if (isSideTab(t) || isSubagentTab(t) || isReviewTab(t) || isCommitTab(t) || isUntitled(t)) return null;
     if (isWebTab(t)) return webTabFile(t);
     return stripDiffTabPrefix(t);
   };
@@ -4931,6 +4975,14 @@ export function FilePanel({
       onOpenFile={(relPath, line) => openReviewFile(sideTabSession(file.path), relPath, line)}
       onDeleted={() => void closeTab(file.path)}
     />
+  ) : file.kind === 'subagent' ? (
+    <SubagentView
+      key={subagentTabTaskId(file.path)}
+      hostId={hostId}
+      sessionId={sessionId}
+      taskId={subagentTabTaskId(file.path)}
+      navBtns={navBtns}
+    />
   ) : file.kind === 'review' ? (
     <ReviewPane
       key={reviewTabSession(file.path)}
@@ -5189,6 +5241,7 @@ export function FilePanel({
           setTree={setTree}
           sideTabInfo={sideTabInfo}
           sideTabLabel={sideTabLabel}
+          subagentTabInfo={subagentTabInfo}
           reviewTabLabel={reviewTabLabel}
           nameOf={nameOf}
           rel={rel}

@@ -1,0 +1,383 @@
+// Full-app Playwright E2E fixture mounting the real <App /> (Sidebar + SessionView + ChatView + BgTasks + FilePanel + MobileSubagentDrawer)
+// against an in-page stubbed WebSocket transport, so screenshots and assertions reflect the exact production layout.
+import { createRoot } from 'react-dom/client';
+import '@fontsource-variable/inter';
+import { App } from '../src/App';
+import { handleBack } from '../src/back';
+import { setLangPref } from '../src/i18n';
+import { setState } from '../src/store';
+import { setTheme } from '../src/theme';
+import type { HubEvent, SessionInfo, TaskEventsResponse, Usage } from '../src/types';
+import '../src/styles.css';
+
+const query = new URLSearchParams(location.search);
+const NOW = Date.now();
+const ZERO_USAGE: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 0 };
+
+const calls: Array<{ method: string; params: Record<string, unknown> }> = [];
+const finishedTasks = new Set<string>();
+
+function makeInitialSessions(): SessionInfo[] {
+  return [
+    {
+      id: 'main-sub-1',
+      tool: 'claude',
+      mode: 'structured',
+      cwd: '/repo/hardware-eda',
+      title: 'PCB 符号、封装与 3D 导出验证',
+      status: 'running',
+      model: 'claude-opus-4-6',
+      permissionMode: 'acceptEdits',
+      externalId: 'ext-main-1',
+      createdAt: NOW - 3600_000,
+      updatedAt: NOW,
+      lastSeq: 6,
+      pendingPermissions: 0,
+      usage: { ...ZERO_USAGE, inputTokens: 42000, outputTokens: 8900, costUsd: 11.04 },
+      backgroundTasks: [
+        {
+          id: 'a90b1234',
+          kind: 'local_agent',
+          description: 'Footprint and 3D features',
+          startedAt: NOW - 50 * 60_000 - 31_000,
+          toolUseId: 'toolu_live_1',
+          activity: 'Bash',
+          activityDetail: 'pytest tests/test_3d_exporter.py -q',
+          toolUses: 18,
+          totalTokens: 42600,
+          inspectable: true,
+        },
+        {
+          id: 'b12c5678',
+          kind: 'local_agent',
+          description: 'Exemplar gallery, evidence audit',
+          startedAt: NOW - 49 * 60_000 - 50_000,
+          toolUseId: 'toolu_live_2',
+          activity: 'Read',
+          activityDetail: 'src/gallery/render_cards.ts',
+          toolUses: 9,
+          totalTokens: 19200,
+          inspectable: true,
+        },
+        {
+          id: 'bash_99',
+          kind: 'local_bash',
+          description: 'pytest full python suite',
+          startedAt: NOW - 26_000,
+          outputFile: '/tmp/bash_99.output',
+        },
+      ],
+    },
+    {
+      id: 'other-sess-2',
+      tool: 'codex',
+      mode: 'structured',
+      cwd: '/repo/hardware-eda',
+      title: 'DRC 规则矩阵梳理',
+      status: 'idle',
+      model: 'gpt-5.3-codex',
+      externalId: 'ext-other-2',
+      createdAt: NOW - 7200_000,
+      updatedAt: NOW - 1800_000,
+      lastSeq: 4,
+      pendingPermissions: 0,
+      usage: { ...ZERO_USAGE },
+    },
+  ];
+}
+
+const MAIN_EVENTS: HubEvent[] = [
+  { seq: 1, ts: NOW - 120_000, kind: 'user_message', text: '并行验证封装、3D 导出和模板图库，顺便复查 DRC 规则矩阵。' },
+  {
+    seq: 2,
+    ts: NOW - 115_000,
+    kind: 'tool_call',
+    id: 'toolu_hist_codex',
+    name: 'spawn_agent',
+    title: 'Verify DRC rule matrix',
+    input: { description: 'Verify DRC rule matrix', agentThreadId: 'hist-codex-1', _yiTaskId: 'hist-codex-1' },
+    diffs: [],
+  },
+  {
+    seq: 3,
+    ts: NOW - 95_000,
+    kind: 'tool_result',
+    id: 'toolu_hist_codex',
+    output: 'DRC matrix verified across 42 rules.',
+    isError: false,
+  },
+  {
+    seq: 4,
+    ts: NOW - 90_000,
+    kind: 'system',
+    text: 'Background task completed: subagent Legacy footprint check',
+    detail: { key: 'bgTask.completed', params: { what: 'Legacy footprint check', subagent: true, taskId: 'hist-missing-2' } },
+  },
+  {
+    seq: 5,
+    ts: NOW - 60_000,
+    kind: 'assistant_text',
+    id: 'msg-1',
+    text: '已完成 DRC 规则矩阵复查，并在后台并行拉起了 **Footprint / 3D 导出** 与 **Exemplar gallery** 两个子代理以及完整 Python 测试套件。\n\n有三点当前限制：\n- Xpedition 的多单元符号导出暂不支持；Altium 和 PADS 导出正常。\n- 功能分区 IC 的 NC 引脚保持可见，固定类型 NC 引脚继续隐藏。\n- 等两项后台子代理完成后，我会汇总回归测试并交付最终流程。',
+  },
+  { seq: 6, ts: NOW - 58_000, kind: 'turn_end' },
+];
+
+function taskEventsFor(taskId: string): TaskEventsResponse {
+  if (taskId === 'a90b1234') {
+    const done = finishedTasks.has(taskId);
+    return {
+      taskId,
+      tool: 'claude',
+      status: done ? 'completed' : 'running',
+      description: 'Footprint and 3D features',
+      prompt:
+        'Audit the 3D STEP/VRML exporter across Altium, PADS, and Xpedition outputs.\nConfirm pin-1 markers, silkscreen orientation, and model transforms pass every regression test.',
+      startedAt: NOW - 50 * 60_000 - 31_000,
+      endedAt: done ? NOW : undefined,
+      toolUses: done ? 20 : 18,
+      totalTokens: done ? 45100 : 42600,
+      missing: false,
+      truncated: false,
+      source: 'subagents/agent-a90b1234.jsonl',
+      events: [
+        { seq: 1, ts: NOW - 45_000, kind: 'thinking', id: 'th1', text: 'Checking STEP bounding-box tolerances before running pytest.' },
+        {
+          seq: 2,
+          ts: NOW - 40_000,
+          kind: 'tool_call',
+          id: 'sub-c1',
+          name: 'Read',
+          title: 'src/export.py',
+          input: { file_path: 'src/export.py' },
+          diffs: [],
+        },
+        { seq: 3, ts: NOW - 39_000, kind: 'tool_result', id: 'sub-c1', output: 'def export_step(board):\n    return True', isError: false },
+        {
+          seq: 4,
+          ts: NOW - 10_000,
+          kind: 'tool_call',
+          id: 'sub-c2',
+          name: 'Bash',
+          title: 'pytest tests/test_3d_exporter.py -q',
+          input: { command: 'pytest tests/test_3d_exporter.py -q' },
+          diffs: [],
+        },
+        ...(done
+          ? [
+              { seq: 5, ts: NOW - 2_000, kind: 'tool_result' as const, id: 'sub-c2', output: '14 passed in 3.2s', isError: false },
+              { seq: 6, ts: NOW - 1_000, kind: 'assistant_text' as const, id: 'sub-m1', text: 'All 14 3D exporter regression tests passed with zero geometry drift.' },
+            ]
+          : []),
+      ],
+    };
+  }
+  if (taskId === 'b12c5678') {
+    return {
+      taskId,
+      tool: 'claude',
+      status: 'running',
+      description: 'Exemplar gallery, evidence audit',
+      prompt: 'Inspect gallery card thumbnails and verify evidence links.',
+      startedAt: NOW - 49 * 60_000 - 50_000,
+      toolUses: 9,
+      totalTokens: 19200,
+      missing: false,
+      truncated: false,
+      source: 'subagents/agent-b12c5678.jsonl',
+      events: [
+        {
+          seq: 1,
+          ts: NOW - 20_000,
+          kind: 'tool_call',
+          id: 'sub2-c1',
+          name: 'Read',
+          title: 'src/gallery/render_cards.ts',
+          input: { file_path: 'src/gallery/render_cards.ts' },
+          diffs: [],
+        },
+      ],
+    };
+  }
+  if (taskId === 'hist-codex-1') {
+    return {
+      taskId,
+      tool: 'codex',
+      status: 'completed',
+      description: 'Verify DRC rule matrix',
+      startedAt: NOW - 115_000,
+      endedAt: NOW - 95_000,
+      toolUses: 3,
+      totalTokens: 8400,
+      missing: false,
+      truncated: false,
+      source: 'thread:hist-codex-1',
+      events: [
+        {
+          seq: 1,
+          ts: NOW - 110_000,
+          kind: 'tool_call',
+          id: 'cx-1',
+          name: 'shell',
+          title: 'python scripts/verify_drc.py',
+          input: { command: 'python scripts/verify_drc.py' },
+          diffs: [],
+        },
+        { seq: 2, ts: NOW - 98_000, kind: 'tool_result', id: 'cx-1', output: '42/42 DRC rules verified.', isError: false },
+        { seq: 3, ts: NOW - 96_000, kind: 'assistant_text', id: 'cx-m1', text: 'DRC rule matrix verified cleanly across Altium, PADS, and Xpedition.' },
+      ],
+    };
+  }
+  return {
+    taskId,
+    tool: 'claude',
+    status: 'completed',
+    description: 'Legacy footprint check',
+    missing: true,
+    truncated: false,
+    events: [],
+  };
+}
+
+let currentSessions = makeInitialSessions();
+
+class FixtureSocket {
+  readyState = 0;
+  onopen?: () => void;
+  onmessage?: (event: { data: string }) => void;
+  constructor() {
+    setTimeout(() => {
+      this.readyState = 1;
+      this.onopen?.();
+    }, 5);
+  }
+  send(raw: string) {
+    const req = JSON.parse(raw);
+    const cmd = req.cmd as string;
+    const args = (req.args ?? {}) as Record<string, unknown>;
+    let result: unknown = { ok: true };
+
+    if (cmd === 'rpc') {
+      const method = String(args.method ?? '');
+      const params = (args.params ?? {}) as Record<string, unknown>;
+      calls.push({ method, params });
+
+      if (method === 'session.subscribe') {
+        const info = currentSessions.find((s) => s.id === params.sessionId) ?? currentSessions[0];
+        result = { info, events: MAIN_EVENTS, hasMore: false, reset: true };
+      } else if (method === 'session.unsubscribe') {
+        result = { ok: true };
+      } else if (method === 'session.userMessages') {
+        result = { messages: [{ seq: 1, ts: NOW - 120_000, text: MAIN_EVENTS[0].kind === 'user_message' ? MAIN_EVENTS[0].text : '' }] };
+      } else if (method === 'session.statusLine') {
+        result = { branch: 'feat/3d-exporter', dirty: true, ahead: 1, behind: 0, trusted: true };
+      } else if (method === 'session.taskEvents') {
+        result = taskEventsFor(String(params.taskId ?? ''));
+      } else if (method === 'fs.read') {
+        const p = String(params.path ?? '');
+        if (p === '/tmp/bash_99.output') {
+          result = { path: p, content: 'collected 38 items\n38 passed in 14.2s\n', binary: false, truncated: false, size: 42, modified: NOW };
+        } else {
+          result = {
+            path: p || '/repo/hardware-eda/src/export.py',
+            content: 'def export_step(board):\n    return board.to_step()\n',
+            binary: false,
+            truncated: false,
+            size: 52,
+            modified: NOW,
+          };
+        }
+      } else if (method === 'fs.list') {
+        result = {
+          path: String(params.path ?? '/repo/hardware-eda'),
+          entries: [{ name: 'src', path: '/repo/hardware-eda/src', dir: true, size: 0, modified: NOW }],
+        };
+      } else if (method === 'git.status') {
+        result = { repo: '/repo/hardware-eda', branch: 'feat/3d-exporter', changes: [], ahead: 1, behind: 0 };
+      } else if (method === 'git.worktrees') {
+        result = { worktrees: [] };
+      } else if (method === 'tools.commands') {
+        result = { commands: [] };
+      } else if (method === 'tools.models') {
+        result = { models: [] };
+      } else if (method === 'tools.accounts.list') {
+        result = { accounts: [], active: null };
+      } else if (method === 'session.stopTask') {
+        result = { ok: true };
+      } else if (method === 'session.list') {
+        result = { sessions: currentSessions };
+      }
+    } else if (cmd === 'hosts_list') {
+      result = [];
+    } else if (cmd === 'settings_get') {
+      result = {};
+    }
+
+    queueMicrotask(() => {
+      this.onmessage?.({ data: JSON.stringify({ id: req.id, result }) });
+    });
+  }
+}
+
+function resetFixture() {
+  calls.length = 0;
+  finishedTasks.clear();
+  currentSessions = makeInitialSessions();
+  const wantPanelOpen = query.get('panel') === 'open';
+  localStorage.setItem('file-panel-local::main-sub-1', JSON.stringify(wantPanelOpen));
+  localStorage.setItem(
+    'wp-open-local//repo/hardware-eda',
+    JSON.stringify({ tabs: ['/repo/hardware-eda/src/export.py'], current: '/repo/hardware-eda/src/export.py' }),
+  );
+  localStorage.setItem('wp-tree-local::main-sub-1', JSON.stringify(false));
+  localStorage.setItem('file-panel-w', JSON.stringify(540));
+
+  setState({
+    hosts: [
+      {
+        config: { id: 'local', name: 'local', kind: 'local' },
+        status: {
+          status: 'connected',
+          hello: {
+            version: 'test',
+            home: '/home/dev',
+            tools: [
+              { kind: 'claude', available: true },
+              { kind: 'codex', available: true },
+            ],
+          } as any,
+        },
+      },
+    ],
+    sessions: { local: currentSessions },
+    view: { kind: 'session', hostId: 'local', sessionId: 'main-sub-1' },
+  });
+}
+
+resetFixture();
+setLangPref(query.get('lang') === 'en' ? 'en' : 'zh');
+setTheme(query.get('theme') === 'dark' ? 'dark' : 'light');
+
+Object.assign(window, {
+  WebSocket: FixtureSocket,
+  fixtureCalls: calls,
+  fixtureBack: handleBack,
+  fixtureSetTheme: setTheme,
+  fixtureSetLang: setLangPref,
+  fixtureFinishLiveSubagent: (taskId: string) => {
+    finishedTasks.add(taskId);
+    currentSessions = currentSessions.map((x) =>
+      x.id === 'main-sub-1'
+        ? { ...x, backgroundTasks: (x.backgroundTasks ?? []).filter((b) => b.id !== taskId) }
+        : x,
+    );
+    setState((s) => ({
+      sessions: {
+        ...s.sessions,
+        local: currentSessions,
+      },
+    }));
+  },
+});
+
+createRoot(document.getElementById('root')!).render(<App />);

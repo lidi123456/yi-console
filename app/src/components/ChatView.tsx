@@ -39,6 +39,9 @@ import { DiffView, diffLines } from './DiffView';
 import { openImage } from './Lightbox';
 import { imageMenu } from './ImageMenu';
 import { Icon } from './Icon';
+import { openSubagentInspector } from '../subagentTab';
+
+const SubagentCtx = createContext<{ hostId?: string; sessionId?: string; tool?: SessionInfo['tool'] }>({});
 import { asyncAnswer, asyncAnswers, QuestionCard } from './QuestionCard';
 import { isPlanTool, PlanTracker, viewEntries, type PlanState } from '../plan';
 import { limitHead, limitOutcome, limitResumeAt, type LimitEvent } from '../limit';
@@ -89,7 +92,7 @@ type Item =
     }
   | { k: 'plan'; key: string; plan: PlanState }
   | { k: 'note'; key: string; text: string; tone: 'err' | 'muted' }
-  | { k: 'bgdone'; key: string; status: 'done' | 'failed' | 'stopped' | 'other'; label: string; what: string }
+  | { k: 'bgdone'; key: string; status: 'done' | 'failed' | 'stopped' | 'other'; label: string; what: string; subagent?: boolean; taskId?: string }
   | { k: 'compact'; key: string; ev: HubEvent & { kind: 'compact' } }
   /** One usage-limit episode: the hit plus the latest decision about the automatic continue */
   | { k: 'limit'; key: string; hit?: LimitEvent; last: LimitEvent }
@@ -319,7 +322,8 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
                   : t('backgroundTask', { v: rawStatus });
           const rawWhat = typeof d.params?.what === 'string' ? d.params.what : e.text;
           const what = rawWhat.replace(/\s+/g, ' ').trim();
-          items.push({ k: 'bgdone', key, status: s, label, what });
+          const taskId = typeof d.params?.taskId === 'string' && d.params.taskId.trim() ? d.params.taskId.trim() : undefined;
+          items.push({ k: 'bgdone', key, status: s, label, what, subagent: sub, taskId });
         } else {
           // Fallback for events without structured detail (English format)
           const bg = /^Background task\s+(completed|failed|stopped|\S+?):\s*([\s\S]*)$/.exec(e.text.trim());
@@ -800,6 +804,78 @@ function shownToolName(it: Item & { k: 'tool' }) {
   const review = reviewToolName(it);
   if (review) return REVIEW_SHOWN[review];
   return isGenericTool(it) ? it.title : toolName((it.name === 'other' || it.name === 'think') && it.title ? it.title : it.name, it.input);
+}
+
+/** Resolve a subagent taskId from a parent Task / Agent / spawn_agent / invoke_subagent tool call (for 3A replay). */
+function resolveToolSubagentId(it: Item & { k: 'tool' }, liveTaskId?: string | null): string | null {
+  const obj = it.input && typeof it.input === 'object' ? (it.input as Record<string, unknown>) : null;
+  if (obj) {
+    if (typeof obj._yiTaskId === 'string' && obj._yiTaskId.trim()) return obj._yiTaskId.trim();
+    if (typeof obj.agentThreadId === 'string' && obj.agentThreadId.trim()) return obj.agentThreadId.trim();
+    if (Array.isArray(obj.receiverThreadIds) && typeof obj.receiverThreadIds[0] === 'string' && obj.receiverThreadIds[0].trim()) {
+      return obj.receiverThreadIds[0].trim();
+    }
+    if (typeof obj.Recipient === 'string' && obj.Recipient.trim()) return obj.Recipient.trim();
+    if (typeof obj.recipient === 'string' && obj.recipient.trim()) return obj.recipient.trim();
+  }
+  if (liveTaskId) return liveTaskId;
+  if (it.result?.output) {
+    const m = /(?:agentId|agent_id|task_id)\s*[:=]\s*([A-Za-z0-9_-]+)/.exec(it.result.output);
+    if (m?.[1]) return m[1];
+  }
+  return null;
+}
+
+/** 3A subagent inspect button mounted ONLY for Task/Agent/spawn_agent/invoke_subagent rows so other tools never subscribe to backgroundTasks. */
+function TaskInspectBtn({
+  it,
+  label,
+  desc,
+  running,
+}: {
+  it: Item & { k: 'tool' };
+  label: string;
+  desc: string;
+  running: boolean;
+}) {
+  useLang();
+  const { hostId, sessionId, tool } = useContext(SubagentCtx);
+  const staticId = resolveToolSubagentId(it);
+  const liveMatchId = useStore((st) => {
+    if (!hostId || !sessionId) return '';
+    const bg = st.sessions[hostId]?.find((s) => s.id === sessionId)?.backgroundTasks;
+    if (!bg?.length) return '';
+    const found = bg.find((b) => (b.inspectable || b.kind === 'local_agent') && (b.toolUseId === it.id || (staticId && b.id === staticId)));
+    return found?.id ?? '';
+  });
+  const subTaskId = staticId || liveMatchId || null;
+  if (!subTaskId || !hostId || !sessionId) return null;
+  const subStatus = liveMatchId
+    ? 'running'
+    : it.result?.isError
+      ? 'failed'
+      : it.result
+        ? 'completed'
+        : running
+          ? 'running'
+          : 'completed';
+  return (
+    <button
+      type="button"
+      className="btn small mt-sub-inspect"
+      onClick={() =>
+        openSubagentInspector(hostId, sessionId, {
+          taskId: subTaskId,
+          title: desc || it.title || label,
+          tool,
+          status: subStatus,
+        })
+      }
+    >
+      <Icon name="eye" size={11} />
+      <span>{t('inspectSubagent')}</span>
+    </button>
+  );
 }
 
 /** Subagents' own tool calls: Antigravity's, read from their transcripts (`acp.rs` gives them `agy-sub:` ids), and
@@ -1804,32 +1880,39 @@ const ModernTool = memo(function ModernTool({ it, active, cwd }: { it: Item & { 
   const inputObj = it.input && typeof it.input === 'object' ? (it.input as { command?: unknown; CommandLine?: unknown }) : undefined;
   const bashCmd = v.kind === 'bash' ? inputObj?.command ?? inputObj?.CommandLine : undefined;
   const taskDetail = v.shown === 'Task' ? formatTaskPrompt(it.input).detail : v.shown === 'AskUserQuestion' ? formatQuestionPrompt(it.input).detail : '';
+  const rawInput =
+    it.input && typeof it.input === 'object' && !Array.isArray(it.input) && '_yiTaskId' in (it.input as Record<string, unknown>)
+      ? Object.fromEntries(Object.entries(it.input as Record<string, unknown>).filter(([k]) => k !== '_yiTaskId'))
+      : it.input;
   const input =
     typeof bashCmd === 'string'
       ? bashCmd
       : taskDetail
         ? taskDetail
-        : it.input === undefined || it.input === null || JSON.stringify(it.input) === '{}'
+        : rawInput === undefined || rawInput === null || JSON.stringify(rawInput) === '{}'
           ? ''
-          : typeof it.input === 'string'
-            ? it.input
-            : JSON.stringify(it.input, null, 2);
+          : typeof rawInput === 'string'
+            ? rawInput
+            : JSON.stringify(rawInput, null, 2);
   return (
     <div className={`mt-row ${v.err ? 'err' : ''}`}>
-      <button className="mt-head" onClick={() => setOpen(!open)} title={v.arg || it.title || it.name} aria-expanded={open}>
-        <span className="mt-icon">{running ? <span className="spinner mini" /> : <Icon name={v.err ? 'x' : KIND_ICON[v.kind]} size={13} />}</span>
-        {isSubagentTool(it) && <span className="mt-tag">{t('subagentTag')}</span>}
-        <span className="mt-name">{v.label}</span>
-        {desc && <span className="mt-desc">{desc}</span>}
-        {stat && (stat.add > 0 || stat.del > 0) && (
-          <span className="mt-stat">
-            {stat.add > 0 && <span className="add">+{stat.add}</span>}
-            {stat.del > 0 && <span className="del">-{stat.del}</span>}
-          </span>
-        )}
-        {v.err && <span className="mt-fail">{v.parsed.exitCode ? t('exit', { exitCode: v.parsed.exitCode }) : t('failed')}</span>}
-        {!v.err && desktopStatus(it.desktop) && <span className="mt-desc">· {desktopStatus(it.desktop)}</span>}
-      </button>
+      <div className="mt-head-wrap">
+        <button className="mt-head" onClick={() => setOpen(!open)} title={v.arg || it.title || it.name} aria-expanded={open}>
+          <span className="mt-icon">{running ? <span className="spinner mini" /> : <Icon name={v.err ? 'x' : KIND_ICON[v.kind]} size={13} />}</span>
+          {isSubagentTool(it) && <span className="mt-tag">{t('subagentTag')}</span>}
+          <span className="mt-name">{v.label}</span>
+          {desc && <span className="mt-desc">{desc}</span>}
+          {stat && (stat.add > 0 || stat.del > 0) && (
+            <span className="mt-stat">
+              {stat.add > 0 && <span className="add">+{stat.add}</span>}
+              {stat.del > 0 && <span className="del">-{stat.del}</span>}
+            </span>
+          )}
+          {v.err && <span className="mt-fail">{v.parsed.exitCode ? t('exit', { exitCode: v.parsed.exitCode }) : t('failed')}</span>}
+          {!v.err && desktopStatus(it.desktop) && <span className="mt-desc">· {desktopStatus(it.desktop)}</span>}
+        </button>
+        {v.shown === 'Task' && <TaskInspectBtn it={it} label={v.label} desc={desc} running={running} />}
+      </div>
       {open && it.desktop && <DesktopShots ev={it.desktop} />}
       {open && (
         <div className="mt-detail">
@@ -3068,9 +3151,15 @@ export const ChatView = memo(function ChatView({
     [hostId, host?.name, host?.kind, info?.cwd, info?.id],
   );
 
+  const subagentCtxVal = useMemo(
+    () => ({ hostId, sessionId: info?.id, tool: info?.tool }),
+    [hostId, info?.id, info?.tool],
+  );
+
   return (
     <ImgContext.Provider value={imgCtx}>
     <DesktopCtx.Provider value={desktopCtx}>
+    <SubagentCtx.Provider value={subagentCtxVal}>
     <div
       className="chat modern"
       ref={ref}
@@ -3426,6 +3515,7 @@ export const ChatView = memo(function ChatView({
       </div>
     </div>
     {selectingText !== null && createPortal(<SelectTextModal text={selectingText} onClose={() => setSelectingText(null)} />, document.body)}
+    </SubagentCtx.Provider>
     </DesktopCtx.Provider>
     </ImgContext.Provider>
   );
@@ -3433,19 +3523,42 @@ export const ChatView = memo(function ChatView({
 
 /** Background-task finished notice: icon + status + one-line command (ellipsized if too long, click to see it all) */
 function BgTaskNote({ it }: { it: Extract<Item, { k: 'bgdone' }> }) {
+  useLang();
   const [open, setOpen] = useState(false);
+  const { hostId: subHostId, sessionId: subSessionId, tool: subTool } = useContext(SubagentCtx);
   const icon = it.status === 'done' ? 'check' : it.status === 'failed' ? 'x' : it.status === 'stopped' ? 'stop' : 'terminal';
+  const canInspect = !!(it.subagent && it.taskId && subHostId && subSessionId);
+  const mappedStatus = it.status === 'done' ? 'completed' : it.status === 'failed' ? 'failed' : it.status === 'stopped' ? 'stopped' : 'completed';
   return (
-    <button
-      type="button"
-      className={`bgdone bgdone-${it.status} ${open ? 'open' : ''}`}
-      title={open ? undefined : it.what}
-      onClick={() => setOpen((v) => !v)}
-    >
-      <span className="bgdone-icon"><Icon name={icon} size={12} /></span>
-      <span className="bgdone-label">{it.label}</span>
-      {it.what && <code className="bgdone-what">{it.what}</code>}
-    </button>
+    <div className="bgdone-wrap">
+      <button
+        type="button"
+        className={`bgdone bgdone-${it.status} ${open ? 'open' : ''}`}
+        title={open ? undefined : it.what}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="bgdone-icon"><Icon name={icon} size={12} /></span>
+        <span className="bgdone-label">{it.label}</span>
+        {it.what && <code className="bgdone-what">{it.what}</code>}
+      </button>
+      {canInspect && it.taskId && subHostId && subSessionId && (
+        <button
+          type="button"
+          className="btn small bgdone-inspect"
+          onClick={() =>
+            openSubagentInspector(subHostId, subSessionId, {
+              taskId: it.taskId!,
+              title: it.what || it.label,
+              tool: subTool,
+              status: mappedStatus,
+            })
+          }
+        >
+          <Icon name="eye" size={11} />
+          <span>{t('inspectSubagent')}</span>
+        </button>
+      )}
+    </div>
   );
 }
 

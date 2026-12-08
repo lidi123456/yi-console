@@ -5,6 +5,7 @@
   "subagentTaskDone": "Subagent done",
   "subagentTaskFailed": "Subagent failed",
   "subagentTaskStopped": "Subagent stopped",
+  "inspectSubagent": "Inspect",
   "backgroundTask": "Background command {{v}}",
   "resumed": " (resumed)",
   "sessionProcessEndedSendingA": "Session process ended. Sending a message will resume it.",

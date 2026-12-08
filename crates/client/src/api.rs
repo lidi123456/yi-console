@@ -258,6 +258,7 @@ struct Bulk {
 const BULK_METHODS: &[&str] = &[
     "session.history",
     "session.userMessages",
+    "session.taskEvents",
     "history.read",
     "history.list",
     "fs.read",

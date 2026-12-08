@@ -1342,7 +1342,7 @@ fn update_with(
                         }
                     }
                     let seq = st.agy.next_call_seq();
-                    st.agy.pending_calls.insert(id.clone(), AgyPendingCall { seq, name: agy_tool.to_string(), target_subagent: target, desc: agy_task_desc(&t.input) });
+                    st.agy.pending_calls.insert(id.clone(), AgyPendingCall { seq, name: agy_tool.to_string(), target_subagent: target, desc: agy_task_desc(&t.input), input: t.input.clone() });
                 } else if !t.done
                     && is_agy_bg_tool(agy_tool)
                     && !st.agy.open_bg_calls.iter().any(|(x, _)| x == &id)

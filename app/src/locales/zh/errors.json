@@ -100,6 +100,7 @@
     "alreadyEnded": "后台任务已结束",
     "completed": "后台任务完成：{{what}}",
     "failed": "后台任务失败：{{what}}",
+    "invalidId": "无效的后台任务标识",
     "other": "后台任务 {{status}}：{{what}}",
     "stopFailed": "停止后台任务失败：{{cause}}",
     "stopped": "后台任务已停止：{{what}}",

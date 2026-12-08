@@ -1926,6 +1926,14 @@ async fn dispatch_inner(
             tokio::task::spawn_blocking(move || hub2.stop_task(&sid, &tid)).await??;
             Value::Null
         }
+        SESSION_TASK_EVENTS => {
+            let sid = s(&p, "sessionId")?.to_string();
+            let tid = s(&p, "taskId")?.to_string();
+            let limit = p["limit"].as_u64().map(|n| n as usize);
+            let hub2 = hub.clone();
+            let resp = tokio::task::spawn_blocking(move || hub2.task_events(&sid, &tid, limit)).await??;
+            serde_json::to_value(resp)?
+        }
         SESSION_SET_MODEL_CONFIG => {
             let sid = s(&p, "sessionId")?.to_string();
             let cid = s(&p, "configId")?.to_string();

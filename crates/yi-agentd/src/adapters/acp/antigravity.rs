@@ -1947,6 +1947,7 @@ impl AgyBgTask {
             started_at: self.started_at,
             output_file: self.output_file.clone(),
             unstoppable: true,
+            ..Default::default()
         }
     }
 }
@@ -2138,6 +2139,45 @@ pub(super) struct AgySubagentTracker {
     pub(super) stall_reported: bool,
     /// Parent transcript step index of the latest `SYSTEM_MESSAGE` from this subagent
     pub(super) reported_at_step: Option<usize>,
+    /// Latest tool name executed by this subagent (for BgTasks inline summary)
+    pub(super) activity: Option<String>,
+    /// Short detail for the active tool
+    pub(super) activity_detail: Option<String>,
+    /// Cumulative tool calls executed by this subagent
+    pub(super) tool_uses: u64,
+    /// Cumulative tokens across PLANNER_RESPONSE / CHECKPOINT steps
+    pub(super) total_tokens: u64,
+}
+
+impl AgySubagentTracker {
+    pub(super) fn to_proto(
+        &self,
+        id: &str,
+        tool_use_id: Option<String>,
+        fallback_desc: &str,
+    ) -> BackgroundTask {
+        let desc = if !self.desc.is_empty() {
+            self.desc.clone()
+        } else if !fallback_desc.is_empty() {
+            fallback_desc.to_string()
+        } else {
+            id.chars().take(8).collect()
+        };
+        BackgroundTask {
+            id: id.to_string(),
+            kind: "local_agent".into(),
+            description: desc,
+            started_at: self.started_at,
+            output_file: None,
+            unstoppable: false,
+            tool_use_id,
+            activity: self.activity.clone(),
+            activity_detail: self.activity_detail.clone(),
+            tool_uses: (self.tool_uses > 0).then_some(self.tool_uses),
+            total_tokens: (self.total_tokens > 0).then_some(self.total_tokens),
+            inspectable: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2147,6 +2187,8 @@ pub(super) struct AgyPendingCall {
     pub(super) target_subagent: Option<String>,
     /// Shown in the background task list for the subagent it starts
     pub(super) desc: String,
+    /// Original tool call input so `_yiTaskId` can be merged when settled for historical 3A replay
+    pub(super) input: Value,
 }
 
 /// Background task description for a subagent call: its role, else the start of its prompt / message
@@ -2391,20 +2433,17 @@ impl AgyWatch {
         let mut seen = HashSet::new();
         for id in &self.subagent_order {
             let Some(t) = self.subagents.get_mut(id) else { continue };
+            let matched_call = self
+                .pending_calls
+                .iter()
+                .find(|(_, c)| c.target_subagent.as_deref() == Some(id.as_str()));
             if t.desc.is_empty() {
-                if let Some(c) = self.pending_calls.values().find(|c| c.target_subagent.as_deref() == Some(id.as_str())) {
+                if let Some((_, c)) = matched_call {
                     t.desc = c.desc.clone();
                 }
             }
             if !t.done && seen.insert(id.clone()) {
-                v.push(BackgroundTask {
-                    id: id.clone(),
-                    kind: "local_agent".into(),
-                    description: if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc.clone() },
-                    started_at: t.started_at,
-                    output_file: None,
-                    unstoppable: false,
-                });
+                v.push(t.to_proto(id, matched_call.map(|(k, _)| k.clone()), ""));
             }
             for b in &t.lane.background {
                 if !b.done && !b.is_daemon && seen.insert(b.id.clone()) {
@@ -2430,15 +2469,18 @@ impl AgyWatch {
         t.stopped = true;
         t.announced = true;
         let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc.clone() };
-        t.lane.close_all(&mut self.out);
+        let mut sub_out = vec![];
+        t.lane.close_all(&mut sub_out);
         // Its call won't get a report; close it now (a restart waiting for the task list to empty comes next)
         let calls: Vec<String> =
             self.pending_calls.iter().filter(|(_, c)| c.target_subagent.as_deref() == Some(id)).map(|(k, _)| k.clone()).collect();
         for k in calls {
-            self.pending_calls.remove(&k);
+            if let Some(call) = self.pending_calls.remove(&k) {
+                emit_agy_bound_call(&k, &call, id, &mut self.out);
+            }
             self.out.push(EventBody::ToolResult { id: k, output: String::new(), is_error: true });
         }
-        self.out.push(crate::adapters::bg_task_event("stopped", &name, true));
+        self.out.push(crate::adapters::bg_task_event_with_id("stopped", &name, true, Some(id)));
         true
     }
 
@@ -2471,6 +2513,9 @@ impl AgyWatch {
     /// Send what this pass produced. A detached turn is reopened (status Running) before the parent's wakeup;
     /// the subagents' own events go out while the session is idle, like a background task's
     pub(super) fn flush_out(&mut self, em: &Emitter) {
+        for (sub_id, t) in &self.subagents {
+            sync_agy_subagent_meta(em, sub_id, t);
+        }
         if self.detached && !self.reopened && self.wake {
             self.reopened = true;
             em.status(SessionStatus::Running, None);
@@ -2599,6 +2644,44 @@ pub(super) fn bind_agy_pending_subagent_call(
     }
 }
 
+fn sync_agy_subagent_meta(em: &Emitter, id: &str, t: &AgySubagentTracker) {
+    let status = if t.stopped {
+        "stopped"
+    } else if t.done {
+        "completed"
+    } else {
+        "running"
+    };
+    let desc = t.desc.clone();
+    let started_at = t.started_at;
+    let tool_uses = t.tool_uses;
+    let total_tokens = t.total_tokens;
+    let done = t.done;
+    let now = crate::util::now_ms();
+    em.subagent_meta(id, |rec| {
+        rec.status = status.into();
+        if !desc.is_empty() {
+            rec.description = desc;
+        }
+        if rec.started_at.is_none() && started_at > 0 {
+            rec.started_at = Some(started_at);
+        }
+        if done {
+            if rec.ended_at.is_none() {
+                rec.ended_at = Some(now);
+            }
+        } else {
+            rec.ended_at = None;
+        }
+        if tool_uses > 0 {
+            rec.tool_uses = Some(rec.tool_uses.unwrap_or(0).max(tool_uses));
+        }
+        if total_tokens > 0 {
+            rec.total_tokens = Some(rec.total_tokens.unwrap_or(0).max(total_tokens));
+        }
+    });
+}
+
 fn poll_agy_subagent_tracker(
     tracker: &mut AgySubagentTracker,
     sub_id: &str,
@@ -2607,10 +2690,12 @@ fn poll_agy_subagent_tracker(
     preloaded: bool,
     stall_check: bool,
     out: &mut AgyOut,
-) {
+) -> bool {
     if tracker.stopped {
-        return;
+        return false;
     }
+    let prev_step = tracker.next_step;
+    let prev_done = tracker.done;
     let sub_steps = if preloaded {
         tracker.transcript.changed_at.get_or_insert(tokio::time::Instant::now());
         tracker.transcript.steps.clone()
@@ -2626,6 +2711,11 @@ fn poll_agy_subagent_tracker(
         match step["type"].as_str().unwrap_or("") {
             "PLANNER_RESPONSE" => {
                 if let Some(usage) = agy_step_usage(step) {
+                    tracker.total_tokens = tracker
+                        .total_tokens
+                        .saturating_add(usage.input_tokens)
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.output_tokens);
                     out.push(EventBody::Usage { usage });
                 }
                 if let Some(tcs) = step["tool_calls"].as_array().filter(|a| !a.is_empty()) {
@@ -2638,18 +2728,15 @@ fn poll_agy_subagent_tracker(
                             }
                             tracker.lane.skip += 1;
                         } else {
-                            // Transcript tool calls carry no id; the prefix also tells the frontend they're the subagent's
+                            // Keep subagent tool calls out of the main timeline; they live in `session.taskEvents`.
                             let tc_id = tc["id"]
                                 .as_str()
                                 .map(str::to_string)
                                 .unwrap_or_else(|| format!("agy-sub:{sub_id}:{step_idx}:{tc_idx}"));
-                            out.push(EventBody::ToolCall {
-                                id: tc_id.clone(),
-                                name: tc_name.to_string(),
-                                title: tc_name.to_string(),
-                                input: tc_args.clone(),
-                                diffs: vec![],
-                            });
+                            tracker.tool_uses += 1;
+                            tracker.activity = Some(tc_name.to_string());
+                            let detail = crate::adapters::summarize_input(tc_name, &tc_args);
+                            tracker.activity_detail = (!detail.is_empty()).then(|| crate::util::truncate(&detail, 120));
                             tracker.lane.push_open(tc_id, tc_name.to_string(), tc_args);
                         }
                     }
@@ -2659,16 +2746,25 @@ fn poll_agy_subagent_tracker(
             }
             "CHECKPOINT" => {
                 if let Some(usage) = agy_step_usage(step) {
+                    tracker.total_tokens = tracker
+                        .total_tokens
+                        .saturating_add(usage.input_tokens)
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.output_tokens);
                     out.push(EventBody::Usage { usage });
                 }
             }
             "GENERIC" => {
-                tracker.lane.generic(out, step);
+                let mut sub_out = vec![];
+                tracker.lane.generic(&mut sub_out, step);
                 if tracker.lane.skip == 0 && tracker.reply.is_some() && !tracker.lane.busy() {
                     tracker.done = true;
                 }
             }
-            "SYSTEM_MESSAGE" => tracker.lane.system(out, step),
+            "SYSTEM_MESSAGE" => {
+                let mut sub_out = vec![];
+                tracker.lane.system(&mut sub_out, step);
+            }
             _ => {}
         }
         tracker.next_step += 1;
@@ -2692,6 +2788,7 @@ fn poll_agy_subagent_tracker(
             "A subagent is waiting for approval, but agy does not forward subagent approval requests to Yi Console. Stop it in Background Tasks, switch to Bypass All and try again, or handle it in terminal mode.",
         ));
     }
+    tracker.next_step != prev_step || tracker.done != prev_done
 }
 
 fn flush_ready_calls_with<'a>(
@@ -2731,13 +2828,34 @@ fn flush_ready_calls_with<'a>(
     }
     ready.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
     for (call_id, _, output) in ready {
-        pending_calls.remove(&call_id);
+        if let Some(call) = pending_calls.remove(&call_id) {
+            if let Some(sub_id) = call.target_subagent.as_deref() {
+                emit_agy_bound_call(&call_id, &call, sub_id, out);
+            }
+        }
         out.push(EventBody::ToolResult {
             id: call_id,
             output: crate::util::truncate(&output, 64 * 1024),
             is_error: false,
         });
     }
+}
+
+fn emit_agy_bound_call(call_id: &str, call: &AgyPendingCall, sub_id: &str, out: &mut AgyOut) {
+    if call.input.is_null() || sub_id.is_empty() {
+        return;
+    }
+    let mut input = call.input.clone();
+    if let Some(obj) = input.as_object_mut() {
+        obj.insert("_yiTaskId".into(), json!(sub_id));
+    }
+    out.push(EventBody::ToolCall {
+        id: call_id.to_string(),
+        name: call.name.clone(),
+        title: if call.desc.is_empty() { call.name.clone() } else { call.desc.clone() },
+        input,
+        diffs: vec![],
+    });
 }
 
 pub(super) fn flush_ready_pending_calls(watch: &mut AgyWatch, force_all: bool) {
@@ -2754,7 +2872,8 @@ pub(super) fn finish_agy_watch(watch: &mut AgyWatch) {
     flush_ready_pending_calls(watch, true);
     for sid in watch.subagent_order.clone() {
         if let Some(t) = watch.subagents.get_mut(&sid) {
-            t.lane.close_all(&mut watch.out);
+            let mut sub_out = vec![];
+            t.lane.close_all(&mut sub_out);
         }
     }
     watch.parent_lane.close_all(&mut watch.out);
@@ -2858,8 +2977,10 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                     }
                 }
                 let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc.clone() };
+                sync_agy_subagent_meta(em, id, t);
+                let mut sub_out = vec![];
+                t.lane.close_all(&mut sub_out);
                 let mut out = vec![];
-                t.lane.close_all(&mut out);
                 let mut calls: Vec<String> = st
                     .agy
                     .pending_calls
@@ -2869,7 +2990,9 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                     .collect();
                 calls.sort();
                 for k in calls {
-                    st.agy.pending_calls.remove(&k);
+                    if let Some(call) = st.agy.pending_calls.remove(&k) {
+                        emit_agy_bound_call(&k, &call, id, &mut out);
+                    }
                     if let Some(tool) = st.tools.get_mut(&k) {
                         tool.done = true;
                     }
@@ -2878,29 +3001,40 @@ pub(super) fn stop_agy_subagent(st: &mut State, em: &Emitter, id: &str) -> Optio
                 for e in out {
                     em.event(e);
                 }
-                em.event(crate::adapters::bg_task_event("stopped", &name, true));
+                em.event(crate::adapters::bg_task_event_with_id("stopped", &name, true, Some(id)));
                 em.background_tasks(current_agy_tasks(st));
                 true
             } else {
                 let pos = st.agy.carry.subs.iter().position(|(sid, t)| sid == id && !t.done)?;
                 let (_, mut t) = st.agy.carry.subs.remove(pos);
-                let mut out = vec![];
-                t.lane.close_all(&mut out);
-                for e in out {
-                    em.event(e);
+                t.done = true;
+                t.stopped = true;
+                t.announced = true;
+                if t.desc.is_empty() {
+                    if let Some(c) = st.agy.carry.calls.values().find(|c| c.target_subagent.as_deref() == Some(id)) {
+                        t.desc = c.desc.clone();
+                    }
                 }
+                sync_agy_subagent_meta(em, id, &t);
+                let mut sub_out = vec![];
+                t.lane.close_all(&mut sub_out);
+                let mut out = vec![];
                 st.agy.carry.calls.retain(|k, c| {
                     let mine = c.target_subagent.as_deref() == Some(id);
                     if mine {
                         if let Some(tool) = st.tools.get_mut(k) {
                             tool.done = true;
                         }
-                        em.event(EventBody::ToolResult { id: k.clone(), output: String::new(), is_error: true });
+                        emit_agy_bound_call(k, c, id, &mut out);
+                        out.push(EventBody::ToolResult { id: k.clone(), output: String::new(), is_error: true });
                     }
                     !mine
                 });
+                for e in out {
+                    em.event(e);
+                }
                 let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc };
-                em.event(crate::adapters::bg_task_event("stopped", &name, true));
+                em.event(crate::adapters::bg_task_event_with_id("stopped", &name, true, Some(id)));
                 em.background_tasks(current_agy_tasks(st));
                 true
             }
@@ -2913,23 +3047,9 @@ pub(super) fn em_carry_tasks(c: &AgyCarry) -> Vec<BackgroundTask> {
     let mut v = vec![];
     for (id, t) in &c.subs {
         if !t.done {
-            let desc = if !t.desc.is_empty() {
-                t.desc.clone()
-            } else {
-                c.calls
-                    .values()
-                    .find(|call| call.target_subagent.as_deref() == Some(id.as_str()))
-                    .map(|call| call.desc.clone())
-                    .unwrap_or_default()
-            };
-            v.push(BackgroundTask {
-                id: id.clone(),
-                kind: "local_agent".into(),
-                description: if desc.is_empty() { id.chars().take(8).collect() } else { desc },
-                started_at: t.started_at,
-                output_file: None,
-                unstoppable: false,
-            });
+            let matched = c.calls.iter().find(|(_, call)| call.target_subagent.as_deref() == Some(id.as_str()));
+            let fallback_desc = matched.map(|(_, call)| call.desc.as_str()).unwrap_or("");
+            v.push(t.to_proto(id, matched.map(|(k, _)| k.clone()), fallback_desc));
         }
         for b in &t.lane.background {
             if !b.done && !b.is_daemon {
@@ -2951,24 +3071,13 @@ pub(super) fn current_agy_tasks(st: &State) -> Vec<BackgroundTask> {
     for id in &st.agy.prompt_sub_order {
         let Some(t) = st.agy.prompt_subs.get(id) else { continue };
         if !t.done && seen.insert(id.clone()) {
-            let desc = if !t.desc.is_empty() {
-                t.desc.clone()
-            } else {
-                st.agy
-                    .pending_calls
-                    .values()
-                    .find(|c| c.target_subagent.as_deref() == Some(id.as_str()))
-                    .map(|c| c.desc.clone())
-                    .unwrap_or_default()
-            };
-            v.push(BackgroundTask {
-                id: id.clone(),
-                kind: "local_agent".into(),
-                description: if desc.is_empty() { id.chars().take(8).collect() } else { desc },
-                started_at: t.started_at,
-                output_file: None,
-                unstoppable: false,
-            });
+            let matched = st
+                .agy
+                .pending_calls
+                .iter()
+                .find(|(_, c)| c.target_subagent.as_deref() == Some(id.as_str()));
+            let fallback_desc = matched.map(|(_, c)| c.desc.as_str()).unwrap_or("");
+            v.push(t.to_proto(id, matched.map(|(k, _)| k.clone()), fallback_desc));
         }
         for b in &t.lane.background {
             if !b.done && !b.is_daemon && seen.insert(b.id.clone()) {
@@ -3197,16 +3306,17 @@ pub(super) fn poll_agy_prompt_bg_loaded(
     let sub_added = discover_agy_prompt_subagents(st, &steps, brain_dir);
 
     let mut out = vec![];
+    let mut sub_progressed = false;
     let stall_check = st.perm != "bypass";
     for sub_id in st.agy.prompt_sub_order.clone() {
         if let Some(tracker) = st.agy.prompt_subs.get_mut(&sub_id) {
             let preloaded = preloaded_subs.is_some_and(|set| set.contains(&sub_id));
-            poll_agy_subagent_tracker(tracker, &sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
+            sub_progressed |= poll_agy_subagent_tracker(tracker, &sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
         }
     }
     for (sub_id, tracker) in &mut st.agy.carry.subs {
         let preloaded = preloaded_subs.is_some_and(|set| set.contains(sub_id));
-        poll_agy_subagent_tracker(tracker, sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
+        sub_progressed |= poll_agy_subagent_tracker(tracker, sub_id, &parent_sid, brain_dir, preloaded, stall_check, &mut out);
     }
 
     for (idx, step) in steps.iter().enumerate().skip(st.agy.pre_turn_steps) {
@@ -3254,8 +3364,9 @@ pub(super) fn poll_agy_prompt_bg_loaded(
             if tracker.done && !tracker.announced {
                 tracker.announced = true;
                 let name = if tracker.desc.is_empty() { sub_id.chars().take(8).collect() } else { tracker.desc.clone() };
-                out.push(crate::adapters::bg_task_event("completed", &name, true));
+                out.push(crate::adapters::bg_task_event_with_id("completed", &name, true, Some(sub_id)));
             }
+            sync_agy_subagent_meta(em, sub_id, tracker);
         }
     }
     for (sub_id, tracker) in &mut st.agy.carry.subs {
@@ -3267,8 +3378,9 @@ pub(super) fn poll_agy_prompt_bg_loaded(
         if tracker.done && !tracker.announced {
             tracker.announced = true;
             let name = if tracker.desc.is_empty() { sub_id.chars().take(8).collect() } else { tracker.desc.clone() };
-            out.push(crate::adapters::bg_task_event("completed", &name, true));
+            out.push(crate::adapters::bg_task_event_with_id("completed", &name, true, Some(sub_id)));
         }
+        sync_agy_subagent_meta(em, sub_id, tracker);
     }
 
     flush_ready_calls_with(
@@ -3289,7 +3401,7 @@ pub(super) fn poll_agy_prompt_bg_loaded(
         );
     }
 
-    if !out.is_empty() || bg_added || sub_added {
+    if !out.is_empty() || bg_added || sub_added || sub_progressed {
         for body in out {
             if let EventBody::ToolResult { id, .. } = &body {
                 if let Some(t) = st.tools.get_mut(id) {
@@ -3878,7 +3990,7 @@ pub(super) fn step_agy_watch_inner(
         if let Some(t) = watch.subagents.get_mut(&id).filter(|t| t.done && !t.announced) {
             t.announced = true;
             let name = if t.desc.is_empty() { id.chars().take(8).collect() } else { t.desc.clone() };
-            watch.out.push(crate::adapters::bg_task_event("completed", &name, true));
+            watch.out.push(crate::adapters::bg_task_event_with_id("completed", &name, true, Some(&id)));
         }
     }
 
@@ -3951,7 +4063,7 @@ pub(super) fn step_agy_watch_inner(
                             let target = agy_recipient(&tc_args).map(str::to_string);
                             watch.next_call_seq += 1;
                             let seq = watch.next_call_seq;
-                            watch.pending_calls.insert(tc_id, AgyPendingCall { seq, name: tc_name.to_string(), target_subagent: target.clone(), desc: agy_task_desc(&tc_args) });
+                            watch.pending_calls.insert(tc_id, AgyPendingCall { seq, name: tc_name.to_string(), target_subagent: target.clone(), desc: agy_task_desc(&tc_args), input: tc_args.clone() });
                             if let Some(recip) = target {
                                 if let Some(t) = watch.subagents.get_mut(&recip) {
                                     if reopen_subagent_for_send(t, step_idx, None) {
@@ -4186,4 +4298,178 @@ pub(super) fn step_agy_watch_inner(
     }
 
     AgyStep::Wait
+}
+
+/// Read an Antigravity subagent's on-disk transcript (`brain/<task_id>/.system_generated/logs/transcript_full.jsonl`)
+/// into structured events for `session.taskEvents`.
+pub(crate) fn read_agy_subagent_log(task_id: &str, max_events: usize) -> Option<crate::history::SubagentDiskLog> {
+    read_agy_subagent_log_in(&agy_brain_dir(), task_id, max_events)
+}
+
+pub(super) fn read_agy_subagent_log_in(
+    brain_dir: &std::path::Path,
+    task_id: &str,
+    max_events: usize,
+) -> Option<crate::history::SubagentDiskLog> {
+    if !crate::adapters::is_valid_task_id(task_id) {
+        return None;
+    }
+    let path = agy_transcript_path(brain_dir, task_id)?;
+    let raw = std::fs::read(&path).ok()?;
+    let (steps, _, _) = parse_agy_steps_from_bytes(&raw);
+    let cap = max_events.clamp(1, 500);
+    let mut buf = VecDeque::with_capacity(cap.min(256));
+    let mut seq = 0i64;
+    let mut truncated = false;
+    let mut prompt: Option<String> = None;
+    let mut started_at: Option<i64> = None;
+    let mut ended_at: Option<i64> = None;
+    let mut tool_uses = 0u64;
+    let mut total_tokens = 0u64;
+    let mut last_activity: Option<String> = None;
+    let mut last_detail: Option<String> = None;
+    let mut lane = AgyToolLane::default();
+    let mut fallback_ts = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(now_ms);
+
+    let push = |buf: &mut VecDeque<Event>, seq: &mut i64, ts: i64, body: EventBody, truncated: &mut bool| {
+        *seq += 1;
+        if buf.len() >= cap {
+            buf.pop_front();
+            *truncated = true;
+        }
+        buf.push_back(Event { seq: *seq, ts, body });
+    };
+
+    for (idx, step) in steps.iter().enumerate() {
+        let ts = step["completed_at"]
+            .as_str()
+            .or_else(|| step["created_at"].as_str())
+            .and_then(crate::util::parse_iso)
+            .unwrap_or(fallback_ts);
+        fallback_ts = ts;
+        if started_at.is_none() {
+            started_at = Some(ts);
+        }
+        ended_at = Some(ts);
+
+        match step["type"].as_str().unwrap_or("") {
+            "USER_INPUT" => {
+                if let Some(text) = step["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if prompt.is_none() {
+                        prompt = Some(crate::util::truncate(text, 16 * 1024));
+                    } else {
+                        push(
+                            &mut buf,
+                            &mut seq,
+                            ts,
+                            EventBody::UserMessage { text: text.to_string(), images: vec![], origin: None },
+                            &mut truncated,
+                        );
+                    }
+                }
+            }
+            "PLANNER_RESPONSE" => {
+                if let Some(usage) = agy_step_usage(step) {
+                    total_tokens = total_tokens
+                        .saturating_add(usage.input_tokens)
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.output_tokens);
+                }
+                if let Some(th) = step["thinking"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    push(
+                        &mut buf,
+                        &mut seq,
+                        ts,
+                        EventBody::Thinking {
+                            id: format!("agy-sub-t-{idx}"),
+                            text: th.to_string(),
+                        },
+                        &mut truncated,
+                    );
+                }
+                if let Some(tcs) = step["tool_calls"].as_array().filter(|a| !a.is_empty()) {
+                    for (tc_idx, tc) in tcs.iter().enumerate() {
+                        let tc_name = tc["name"].as_str().unwrap_or("tool");
+                        let tc_args = tc["args"].clone();
+                        let tc_id = tc["id"]
+                            .as_str()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("agy-sub:{task_id}:{idx}:{tc_idx}"));
+                        tool_uses += 1;
+                        last_activity = Some(tc_name.to_string());
+                        let detail = crate::adapters::summarize_input(tc_name, &tc_args);
+                        last_detail = (!detail.is_empty()).then(|| crate::util::truncate(&detail, 120));
+                        push(
+                            &mut buf,
+                            &mut seq,
+                            ts,
+                            EventBody::ToolCall {
+                                id: tc_id.clone(),
+                                name: tc_name.to_string(),
+                                title: if detail.is_empty() { tc_name.to_string() } else { detail },
+                                input: tc_args.clone(),
+                                diffs: vec![],
+                            },
+                            &mut truncated,
+                        );
+                        lane.push_open(tc_id, tc_name.to_string(), tc_args);
+                    }
+                }
+                if let Some(text) = step["content"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    push(
+                        &mut buf,
+                        &mut seq,
+                        ts,
+                        EventBody::AssistantText {
+                            id: format!("agy-sub-a-{idx}"),
+                            text: text.to_string(),
+                        },
+                        &mut truncated,
+                    );
+                }
+            }
+            "CHECKPOINT" => {
+                if let Some(usage) = agy_step_usage(step) {
+                    total_tokens = total_tokens
+                        .saturating_add(usage.input_tokens)
+                        .saturating_add(usage.cache_read_tokens)
+                        .saturating_add(usage.output_tokens);
+                }
+            }
+            "GENERIC" if agy_step_settled(step) => {
+                let mut res = vec![];
+                lane.generic(&mut res, step);
+                for ev in res {
+                    push(&mut buf, &mut seq, ts, ev, &mut truncated);
+                }
+            }
+            "SYSTEM_MESSAGE" if agy_step_settled(step) => {
+                let mut res = vec![];
+                lane.system(&mut res, step);
+                for ev in res {
+                    push(&mut buf, &mut seq, ts, ev, &mut truncated);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let source = path.file_name().and_then(|n| n.to_str()).map(str::to_string);
+    Some(crate::history::SubagentDiskLog {
+        events: buf.into_iter().collect(),
+        prompt,
+        started_at,
+        ended_at,
+        tool_uses,
+        total_tokens: (total_tokens > 0).then_some(total_tokens),
+        activity: last_activity,
+        activity_detail: last_detail,
+        truncated,
+        source,
+    })
 }

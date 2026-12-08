@@ -13,6 +13,7 @@ import { Icon } from '../Icon';
 import { openMenu, type MenuItem } from '../Overlay';
 import { getReviewMeta, isReviewTab } from '../ReviewTab';
 import { isSideTab, sideTabSession } from '../SideChatTab';
+import { isSubagentTab } from '../../subagentTab';
 import { AiTabIcon } from './Breadcrumbs';
 import { baseName, isGitIgnored, isUntitled, norm, type GitFile, type GitInfo } from './utils';
 
@@ -43,6 +44,7 @@ export function TabBar({
   setTree,
   sideTabInfo,
   sideTabLabel,
+  subagentTabInfo,
   reviewTabLabel,
   nameOf,
   rel,
@@ -80,6 +82,7 @@ export function TabBar({
   setTree: (open: boolean) => void;
   sideTabInfo: (t: string) => SessionInfo | undefined;
   sideTabLabel: (t: string) => string;
+  subagentTabInfo: (t: string) => { label: string; running: boolean; status: string };
   reviewTabLabel: (t: string) => string;
   nameOf: (t: string) => string;
   rel: (p: string) => string;
@@ -133,6 +136,41 @@ export function TabBar({
               >
                 {sattn ? <span className="wp-side-dot attn" /> : sbusy ? <span className="wp-side-dot running" /> : <Icon name={isRevSide ? 'sparkles' : 'sideChat'} size={13} />}
                 <span className="truncate">{label}</span>
+                <button
+                  className="wp-ftab-x"
+                  title={tx('close')}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    closeTab(t);
+                  }}
+                >
+                  <Icon name="x" size={11} />
+                </button>
+              </div>
+            );
+          }
+          if (isSubagentTab(t)) {
+            const si = subagentTabInfo(t);
+            return (
+              <div
+                key={t}
+                role="tab"
+                aria-selected={cur}
+                className={`wp-ftab wp-ftab-subagent ${cur ? 'active' : ''}`}
+                title={si.label}
+                onClick={() => openFile(t)}
+                onAuxClick={(e) => e.button === 1 && closeTab(t)}
+                onContextMenu={(e) => openMenu(e, [{ label: tx('close'), icon: 'x', run: () => closeTab(t) }, ...closeItems(t)])}
+              >
+                {si.running ? (
+                  <span className="wp-side-dot running" />
+                ) : (
+                  <Icon
+                    name={si.status === 'failed' ? 'x' : si.status === 'stopped' ? 'stop' : 'check'}
+                    size={12}
+                  />
+                )}
+                <span className="truncate">{si.label}</span>
                 <button
                   className="wp-ftab-x"
                   title={tx('close')}

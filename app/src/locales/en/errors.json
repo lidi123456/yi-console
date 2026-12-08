@@ -100,6 +100,7 @@
     "alreadyEnded": "Background task has already ended",
     "completed": "Background task completed: {{what}}",
     "failed": "Background task failed: {{what}}",
+    "invalidId": "Invalid background task identifier",
     "other": "Background task {{status}}: {{what}}",
     "stopFailed": "Failed to stop background task: {{cause}}",
     "stopped": "Background task stopped: {{what}}",

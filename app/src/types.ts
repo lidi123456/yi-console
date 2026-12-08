@@ -286,6 +286,34 @@ export interface BackgroundTask {
   outputFile?: string;
   /** True when the tool provides no way to stop this task from outside */
   unstoppable?: boolean;
+  /** Parent tool_call id that spawned this background task */
+  toolUseId?: string;
+  /** Latest tool or step label currently running in a subagent */
+  activity?: string;
+  /** Short detail for the active step (command / file path / progress summary) */
+  activityDetail?: string;
+  /** Cumulative tool calls executed by this subagent */
+  toolUses?: number;
+  /** Cumulative tokens used by this subagent */
+  totalTokens?: number;
+  /** True when `session.taskEvents` can inspect structured activity for this task */
+  inspectable?: boolean;
+}
+
+export interface TaskEventsResponse {
+  taskId: string;
+  tool: ToolKind;
+  status: 'running' | 'completed' | 'failed' | 'stopped' | 'unknown' | string;
+  description?: string;
+  prompt?: string;
+  startedAt?: number;
+  endedAt?: number;
+  toolUses?: number;
+  totalTokens?: number;
+  missing?: boolean;
+  truncated?: boolean;
+  source?: string;
+  events: HubEvent[];
 }
 
 export interface QueuedMessage {

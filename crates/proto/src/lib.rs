@@ -862,7 +862,7 @@ pub const AUTO_RESUME_HORIZON_MS: i64 = 24 * 3600 * 1000;
 pub const AUTO_RESUME_DELAY_MS: i64 = 60 * 1000;
 
 /// Background tasks: Claude's background shells, background subagents, etc.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundTask {
     pub id: String,
@@ -877,6 +877,58 @@ pub struct BackgroundTask {
     /// True when the tool gives us no way to stop this task from outside (e.g. agy's internal background tasks)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unstoppable: bool,
+    /// Parent tool_call id that spawned this background task (links ModernTool rows to taskId)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_use_id: Option<String>,
+    /// Latest tool or step label currently running in a subagent (e.g. "Bash", "Read")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    /// Short detail for the active step (command / file path / progress summary)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_detail: Option<String>,
+    /// Cumulative tool calls executed by this subagent
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_uses: Option<u64>,
+    /// Cumulative tokens used by this subagent
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    /// True when `session.taskEvents` can inspect structured activity for this task
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inspectable: bool,
+}
+
+/// Structured read-only activity snapshot for a running or historical subagent (`session.taskEvents`)
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskEventsResponse {
+    pub task_id: String,
+    pub tool: ToolKind,
+    /// "running" | "completed" | "failed" | "stopped" | "unknown"
+    pub status: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Plaintext prompt sent to the subagent when available (omitted when encrypted, e.g. Codex v2)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_uses: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
+    /// True when the backing log file could not be found (e.g. cleaned up by the tool)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub missing: bool,
+    /// True when older events were trimmed to stay within the response cap
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Optional display-only source label (e.g. "subagents/agent-abc.jsonl")
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Standard Event timeline rendered directly by ChatView
+    pub events: Vec<Event>,
 }
 
 /// A queued message
@@ -2149,6 +2201,8 @@ pub mod methods {
     pub const SESSION_SET_MODE: &str = "session.setMode";
     /// {sessionId, taskId}: stop a background task
     pub const SESSION_STOP_TASK: &str = "session.stopTask";
+    /// {sessionId, taskId, limit?} -> TaskEventsResponse: read a subagent's live or historical activity
+    pub const SESSION_TASK_EVENTS: &str = "session.taskEvents";
     pub const SESSION_COMPACT: &str = "session.compact";
     /// {sessionId, cols?, rows?}: resume an exited session process
     pub const SESSION_RESUME: &str = "session.resume";

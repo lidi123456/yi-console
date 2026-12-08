@@ -37,6 +37,7 @@ export function isDiskBackedTabKey(t: string | null | undefined): boolean {
   if (!t) return false;
   if (
     t.startsWith('side:') ||
+    t.startsWith('subagent:') ||
     t.startsWith('review:') ||
     t.startsWith('web:') ||
     t.startsWith('aiweb:') ||
@@ -154,6 +155,12 @@ export interface OpenSideTab {
   rev: number;
 }
 
+export interface OpenSubagentTab {
+  kind: 'subagent';
+  path: string;
+  rev: number;
+}
+
 export type OpenFile =
   | OpenTextFile
   | OpenBinaryFile
@@ -164,7 +171,8 @@ export type OpenFile =
   | OpenCommitFile
   | OpenWebTab
   | OpenReviewTab
-  | OpenSideTab;
+  | OpenSideTab
+  | OpenSubagentTab;
 
 export type OpenEditableFile = OpenTextFile | OpenUntitledFile;
 export type OpenDiskFile = OpenTextFile | OpenBinaryFile | OpenImageFile | OpenPdfFile;
@@ -273,13 +281,13 @@ export function isReloadableTextDiskTab<T extends OpenFileFlags>(f: T | null | u
   return isDiskFileTab(f) && !f.image && !f.pdf && !f.pdfSrc;
 }
 
-/** Any tab representing a browsable file location (real file or commit file, excluding web/review/side tabs). */
-export function isNavigableFileTab(f: OpenFile | null | undefined): f is Exclude<OpenFile, OpenWebTab | OpenReviewTab | OpenSideTab>;
+/** Any tab representing a browsable file location (real file or commit file, excluding web/review/side/subagent tabs). */
+export function isNavigableFileTab(f: OpenFile | null | undefined): f is Exclude<OpenFile, OpenWebTab | OpenReviewTab | OpenSideTab | OpenSubagentTab>;
 export function isNavigableFileTab<T extends OpenFileFlags>(f: T | null | undefined): f is T;
 export function isNavigableFileTab<T extends OpenFileFlags>(f: T | null | undefined): f is T {
   if (!f) return false;
   if (f.kind !== undefined) {
-    return f.kind !== 'web' && f.kind !== 'review' && f.kind !== 'side';
+    return f.kind !== 'web' && f.kind !== 'review' && f.kind !== 'side' && f.kind !== 'subagent';
   }
   return !f.web && !f.review && !f.side;
 }

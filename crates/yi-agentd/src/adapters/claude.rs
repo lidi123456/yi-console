@@ -6,7 +6,7 @@ use crate::hub::Emitter;
 use crate::util::now_ms;
 use yi_proto::*;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use tokio::sync::mpsc;
 
 pub fn build_args(spec: &StartSpec) -> Vec<String> {
@@ -194,10 +194,33 @@ struct State {
     in_turn: bool,
     /// Background tasks, per the list from background_tasks_changed
     tasks: Vec<BackgroundTask>,
+    /// Claude's own session id (from system/init), used to locate `subagents/agent-<id>.jsonl`
+    session_id: Option<String>,
+    /// Parent Agent/Task tool_use_id -> subagent task_id / agentId
+    tool_to_task: HashMap<String, String>,
+    /// Parent Agent/Task tool calls (id -> (name, input)) so `_yiTaskId` can be attached once learned
+    agent_calls: HashMap<String, (String, Value)>,
+    /// `(len, mtime)` stamp cache for active Claude subagent JSONL files polled every 2 s
+    sub_stamps: HashMap<String, (u64, std::time::SystemTime)>,
+    /// Deduplicated streaming `tool_use` ids observed via `parent_tool_use_id` per subagent,
+    /// combined via `max` with cumulative counts from `task_progress` and disk polling
+    sub_stream_tools: HashMap<String, HashSet<String>>,
     /// Last rate_limit_event said rejected: (resets at ms, limit type). Reported when the turn fails
     rejected: Option<(Option<i64>, Option<String>)>,
     cwd: std::path::PathBuf,
     config_dir: Option<std::path::PathBuf>,
+}
+
+struct SubPollResult {
+    id: String,
+    stamp: (u64, std::time::SystemTime),
+    output_file: Option<String>,
+    activity: Option<String>,
+    activity_detail: Option<String>,
+    tool_uses: u64,
+    total_tokens: Option<u64>,
+    prompt: Option<String>,
+    source: Option<String>,
 }
 
 pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiver<AdapterCmd>) {
@@ -225,7 +248,12 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
             .await;
 
         let mut killed = false;
+        let mut sub_tick = tokio::time::interval(std::time::Duration::from_secs(2));
+        sub_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let (poll_tx, mut poll_rx) = mpsc::unbounded_channel::<Vec<SubPollResult>>();
+        let mut poll_in_flight = false;
         loop {
+            let has_active_subagent = st.tasks.iter().any(|t| t.kind == "local_agent");
             tokio::select! {
                 line = p.stdout.next_line() => {
                     let Ok(Some(line)) = line else { break };
@@ -237,6 +265,114 @@ pub async fn run(mut spec: StartSpec, em: Emitter, mut rx: mpsc::UnboundedReceiv
                         for prompt in std::mem::take(&mut st.queue) {
                             let _ = p.send(&user_msg(&prompt)).await;
                         }
+                    }
+                }
+                _ = sub_tick.tick(), if has_active_subagent && !poll_in_flight => {
+                    let targets: Vec<(String, Option<String>, Option<(u64, std::time::SystemTime)>)> = st
+                        .tasks
+                        .iter()
+                        .filter(|t| t.kind == "local_agent")
+                        .map(|t| (t.id.clone(), t.output_file.clone(), st.sub_stamps.get(&t.id).copied()))
+                        .collect();
+                    if !targets.is_empty() {
+                        poll_in_flight = true;
+                        let config_dir = st.config_dir.clone();
+                        let session_id = st.session_id.clone();
+                        let tx = poll_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let mut results = Vec::new();
+                            for (id, out_file, prev_stamp) in targets {
+                                let Some(path) = crate::history::find_claude_subagent_file(
+                                    config_dir.as_deref(),
+                                    session_id.as_deref(),
+                                    &id,
+                                    out_file.as_deref(),
+                                ) else {
+                                    continue;
+                                };
+                                let Ok(meta) = std::fs::metadata(&path) else {
+                                    continue;
+                                };
+                                let stamp = (
+                                    meta.len(),
+                                    meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+                                );
+                                if prev_stamp == Some(stamp) {
+                                    continue;
+                                }
+                                if let Ok(log) = crate::history::read_claude_subagent_log(&path, 80) {
+                                    results.push(SubPollResult {
+                                        id,
+                                        stamp,
+                                        output_file: Some(path.to_string_lossy().to_string()),
+                                        activity: log.activity,
+                                        activity_detail: log.activity_detail,
+                                        tool_uses: log.tool_uses,
+                                        total_tokens: log.total_tokens,
+                                        prompt: log.prompt,
+                                        source: log.source,
+                                    });
+                                }
+                            }
+                            let _ = tx.send(results);
+                        });
+                    }
+                }
+                Some(results) = poll_rx.recv() => {
+                    poll_in_flight = false;
+                    let mut changed = false;
+                    for r in results {
+                        st.sub_stamps.insert(r.id.clone(), r.stamp);
+                        em.subagent_meta(&r.id, |rec| {
+                            if rec.output_file.is_none() {
+                                rec.output_file = r.output_file.clone();
+                            }
+                            if rec.prompt.is_none() {
+                                rec.prompt = r.prompt.clone();
+                            }
+                            if rec.source.is_none() {
+                                rec.source = r.source.clone();
+                            }
+                            if r.tool_uses > 0 {
+                                rec.tool_uses = Some(rec.tool_uses.unwrap_or(0).max(r.tool_uses));
+                            }
+                            if let Some(tok) = r.total_tokens {
+                                rec.total_tokens = Some(rec.total_tokens.unwrap_or(0).max(tok));
+                            }
+                        });
+                        if let Some(t) = st.tasks.iter_mut().find(|t| t.id == r.id) {
+                            if t.output_file.is_none() && r.output_file.is_some() {
+                                t.output_file = r.output_file;
+                                changed = true;
+                            }
+                            let act_changed = r.activity.is_some() && t.activity != r.activity;
+                            if act_changed {
+                                t.activity = r.activity;
+                                changed = true;
+                            }
+                            if r.activity_detail.is_some() {
+                                if t.activity_detail != r.activity_detail {
+                                    t.activity_detail = r.activity_detail;
+                                    changed = true;
+                                }
+                            } else if act_changed && t.activity_detail.is_some() {
+                                t.activity_detail = None;
+                                changed = true;
+                            }
+                            if r.tool_uses > 0 && t.tool_uses.unwrap_or(0) < r.tool_uses {
+                                t.tool_uses = Some(r.tool_uses);
+                                changed = true;
+                            }
+                            if let Some(tok) = r.total_tokens {
+                                if t.total_tokens.unwrap_or(0) < tok {
+                                    t.total_tokens = Some(tok);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                    if changed {
+                        em.background_tasks(st.tasks.clone());
                     }
                 }
                 cmd = rx.recv() => match cmd {
@@ -403,6 +539,7 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
                     em.status(SessionStatus::Running, None);
                 }
                 if let Some(id) = v["session_id"].as_str() {
+                    st.session_id = Some(id.to_string());
                     em.external_id(id);
                 }
                 if let Some(m) = v["model"].as_str() {
@@ -415,14 +552,185 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
             match v["subtype"].as_str().unwrap_or("") {
                 "background_tasks_changed" => {
                     st.tasks = merge_tasks(&st.tasks, &v["tasks"], now_ms());
+                    for t in &st.tasks {
+                        if t.kind == "local_agent" {
+                            em.subagent_meta(&t.id, |rec| {
+                                rec.status = "running".into();
+                                if rec.description.is_empty() && !t.description.is_empty() {
+                                    rec.description = t.description.clone();
+                                }
+                                if rec.started_at.is_none() {
+                                    rec.started_at = Some(t.started_at);
+                                }
+                                if rec.output_file.is_none() && t.output_file.is_some() {
+                                    rec.output_file = t.output_file.clone();
+                                }
+                            });
+                        }
+                    }
                     em.background_tasks(st.tasks.clone());
                 }
+                "task_started" => {
+                    if let Some(tid) = v["task_id"].as_str().filter(|s| !s.is_empty()) {
+                        let tuid = v["tool_use_id"].as_str().filter(|s| !s.is_empty());
+                        let kind = v["task_type"].as_str().filter(|s| !s.is_empty()).unwrap_or("local_agent").to_string();
+                        let is_sub = kind == "local_agent";
+                        let desc = v["description"].as_str().unwrap_or("").to_string();
+                        let prompt = v["prompt"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string);
+                        let out_file = v["output_file"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+                        let now = now_ms();
+                        if let Some(tu) = tuid {
+                            bind_claude_tool_to_task(st, tu, tid, em);
+                        }
+                        if is_sub {
+                            em.subagent_meta(tid, |rec| {
+                                rec.status = "running".into();
+                                if !desc.is_empty() {
+                                    rec.description = desc.clone();
+                                }
+                                if rec.prompt.is_none() && prompt.is_some() {
+                                    rec.prompt = prompt.clone();
+                                }
+                                if rec.started_at.is_none() {
+                                    rec.started_at = Some(now);
+                                }
+                                if rec.output_file.is_none() && out_file.is_some() {
+                                    rec.output_file = out_file.clone();
+                                }
+                            });
+                        }
+                        if let Some(t) = st.tasks.iter_mut().find(|t| t.id == tid) {
+                            let mut changed = false;
+                            if t.tool_use_id.is_none() && tuid.is_some() {
+                                t.tool_use_id = tuid.map(str::to_string);
+                                changed = true;
+                            }
+                            if t.output_file.is_none() && out_file.is_some() {
+                                t.output_file = out_file;
+                                changed = true;
+                            }
+                            if is_sub && !t.inspectable {
+                                t.inspectable = true;
+                                changed = true;
+                            }
+                            if changed {
+                                em.background_tasks(st.tasks.clone());
+                            }
+                        } else {
+                            st.tasks.push(BackgroundTask {
+                                id: tid.to_string(),
+                                kind,
+                                description: desc,
+                                started_at: now,
+                                output_file: out_file,
+                                unstoppable: false,
+                                tool_use_id: tuid.map(str::to_string),
+                                inspectable: is_sub,
+                                ..Default::default()
+                            });
+                            em.background_tasks(st.tasks.clone());
+                        }
+                    }
+                }
+                "task_progress" => {
+                    if let Some(tid) = v["task_id"].as_str().filter(|s| !s.is_empty()) {
+                        if let Some(tu) = v["tool_use_id"].as_str().filter(|s| !s.is_empty()) {
+                            bind_claude_tool_to_task(st, tu, tid, em);
+                        }
+                        let last_tool = v["last_tool_name"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+                        let summary = v["summary"].as_str().filter(|s| !s.trim().is_empty()).map(|s| crate::util::truncate(s.trim(), 120));
+                        let desc = v["description"].as_str().filter(|s| !s.trim().is_empty()).map(|s| crate::util::truncate(s.trim(), 120));
+                        let tool_uses = v["usage"]["tool_uses"].as_u64();
+                        let total_tokens = v["usage"]["total_tokens"].as_u64();
+                        em.subagent_meta(tid, |rec| {
+                            if let Some(n) = tool_uses {
+                                rec.tool_uses = Some(rec.tool_uses.unwrap_or(0).max(n));
+                            }
+                            if let Some(tok) = total_tokens {
+                                rec.total_tokens = Some(rec.total_tokens.unwrap_or(0).max(tok));
+                            }
+                        });
+                        if let Some(t) = st.tasks.iter_mut().find(|t| t.id == tid) {
+                            let mut changed = false;
+                            let act_changed = last_tool
+                                .as_ref()
+                                .is_some_and(|act| t.activity.as_deref() != Some(act.as_str()));
+                            if let Some(act) = last_tool {
+                                if act_changed {
+                                    t.activity = Some(act);
+                                    changed = true;
+                                }
+                            }
+                            let detail = summary.or_else(|| desc.filter(|d| d != &t.description));
+                            if let Some(d) = detail {
+                                if t.activity_detail.as_deref() != Some(d.as_str()) {
+                                    t.activity_detail = Some(d);
+                                    changed = true;
+                                }
+                            } else if act_changed && t.activity_detail.is_some() {
+                                t.activity_detail = None;
+                                changed = true;
+                            }
+                            if let Some(n) = tool_uses {
+                                if t.tool_uses.unwrap_or(0) < n {
+                                    t.tool_uses = Some(n);
+                                    changed = true;
+                                }
+                            }
+                            if let Some(tok) = total_tokens {
+                                if t.total_tokens.unwrap_or(0) < tok {
+                                    t.total_tokens = Some(tok);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                em.background_tasks(st.tasks.clone());
+                            }
+                        }
+                    }
+                }
                 "task_notification" => {
-                    if let Some(ev) = task_notice(&st.tasks, v) {
+                    if let Some(tid) = v["task_id"].as_str().filter(|s| !s.is_empty()) {
+                        if let Some(tu) = v["tool_use_id"].as_str().filter(|s| !s.is_empty()) {
+                            bind_claude_tool_to_task(st, tu, tid, em);
+                        }
+                        let out_file = v["output_file"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+                        let is_subagent = is_claude_subagent_task(st, tid, v);
+                        if is_subagent {
+                            let status = match v["status"].as_str().unwrap_or("") {
+                                "completed" => "completed",
+                                "failed" => "failed",
+                                "stopped" | "killed" => "stopped",
+                                other if !other.is_empty() => other,
+                                _ => "completed",
+                            };
+                            let tool_uses = v["usage"]["tool_uses"].as_u64();
+                            let total_tokens = v["usage"]["total_tokens"].as_u64();
+                            let now = now_ms();
+                            em.subagent_meta(tid, |rec| {
+                                rec.status = status.into();
+                                rec.ended_at = Some(now);
+                                if rec.output_file.is_none() && out_file.is_some() {
+                                    rec.output_file = out_file.clone();
+                                }
+                                if let Some(n) = tool_uses {
+                                    rec.tool_uses = Some(rec.tool_uses.unwrap_or(0).max(n));
+                                }
+                                if let Some(tok) = total_tokens {
+                                    rec.total_tokens = Some(rec.total_tokens.unwrap_or(0).max(tok));
+                                }
+                            });
+                        }
+                    }
+                    if let Some(ev) = task_notice(st, v) {
                         em.event(ev);
                     }
                     // Normally a background_tasks_changed follows, but don't count on it: an ended task leaves the list now
                     if matches!(v["status"].as_str(), Some("completed" | "failed" | "stopped" | "killed")) {
+                        if let Some(tid) = v["task_id"].as_str() {
+                            st.sub_stamps.remove(tid);
+                            st.sub_stream_tools.remove(tid);
+                        }
                         let n = st.tasks.len();
                         st.tasks.retain(|t| Some(t.id.as_str()) != v["task_id"].as_str());
                         if st.tasks.len() != n {
@@ -504,6 +812,9 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
             }
         }
         "stream_event" => {
+            if !v["parent_tool_use_id"].is_null() {
+                return out;
+            }
             let e = &v["event"];
             match e["type"].as_str().unwrap_or("") {
                 "message_start" => {
@@ -529,27 +840,71 @@ fn handle(st: &mut State, v: &Value, em: &Emitter) -> Vec<Value> {
             }
         }
         "assistant" => {
-            // Messages inside a subagent (Task) carry parent_tool_use_id; not expanded for now, to avoid flooding
-            if !v["parent_tool_use_id"].is_null() {
-                return out;
-            }
             let msg = &v["message"];
             let mid = msg["id"].as_str().unwrap_or("").to_string();
+            // Messages inside a subagent (Agent / Task) carry parent_tool_use_id: keep out of the main timeline,
+            // but buffer them in the subagent's read-only inspector and update live background task activity.
+            if let Some(puid) = v["parent_tool_use_id"].as_str().filter(|s| !s.is_empty()) {
+                let sub_id = st.tool_to_task.get(puid).cloned().unwrap_or_else(|| puid.to_string());
+                let mut task_changed = false;
+                for block in msg["content"].as_array().into_iter().flatten() {
+                    let n = st.block_n.entry(mid.clone()).or_insert(0);
+                    *n += 1;
+                    let bid = format!("{mid}:{n}");
+                    for ev in blocks_to_events(block, &bid) {
+                        if let EventBody::ToolCall { id, name, title, .. } = &ev {
+                            let stream_count = {
+                                let seen = st.sub_stream_tools.entry(sub_id.clone()).or_default();
+                                seen.insert(id.clone());
+                                seen.len() as u64
+                            };
+                            let next_detail = (!title.is_empty()).then(|| crate::util::truncate(title, 120));
+                            if let Some(t) = st.tasks.iter_mut().find(|t| t.id == sub_id) {
+                                t.activity = Some(name.clone());
+                                t.activity_detail = next_detail;
+                                t.tool_uses = Some(t.tool_uses.unwrap_or(0).max(stream_count));
+                                task_changed = true;
+                            }
+                            em.subagent_meta(&sub_id, |rec| {
+                                rec.tool_uses = Some(rec.tool_uses.unwrap_or(0).max(stream_count));
+                            });
+                        }
+                        em.subagent_event(&sub_id, ev);
+                    }
+                }
+                if task_changed {
+                    em.background_tasks(st.tasks.clone());
+                }
+                return out;
+            }
             for block in msg["content"].as_array().into_iter().flatten() {
                 let n = st.block_n.entry(mid.clone()).or_insert(0);
                 *n += 1;
                 let bid = format!("{mid}:{n}");
                 for ev in blocks_to_events(block, &bid) {
+                    if let EventBody::ToolCall { id, name, input, .. } = &ev {
+                        if matches!(name.as_str(), "Agent" | "Task") {
+                            st.agent_calls.insert(id.clone(), (name.clone(), input.clone()));
+                        }
+                    }
                     em.event(ev);
                 }
             }
         }
         "user" => {
-            if !v["parent_tool_use_id"].is_null() {
-                return out;
-            }
-            if set_output_files(&mut st.tasks, &v["message"]["content"]) {
+            // Inspect tool_result blocks even for subagent-owned user frames so background Bash commands
+            // spawned inside a subagent still discover their `.output` file, and Agent launches bind `agentId`.
+            if set_output_files(st, &v["message"]["content"], em) {
                 em.background_tasks(st.tasks.clone());
+            }
+            if let Some(puid) = v["parent_tool_use_id"].as_str().filter(|s| !s.is_empty()) {
+                let sub_id = st.tool_to_task.get(puid).cloned().unwrap_or_else(|| puid.to_string());
+                for ev in user_content_events(&v["message"]["content"]) {
+                    if matches!(ev, EventBody::ToolResult { .. }) {
+                        em.subagent_event(&sub_id, ev);
+                    }
+                }
+                return out;
             }
             for ev in user_content_events(&v["message"]["content"]) {
                 if !matches!(ev, EventBody::UserMessage { .. }) {
@@ -858,7 +1213,8 @@ fn compact_done(m: &Value) -> EventBody {
     }
 }
 
-/// tasks in background_tasks_changed are all current background tasks; existing ones keep their discovery time and output file
+/// tasks in background_tasks_changed are all current background tasks; existing ones keep their discovery time,
+/// output file, and live subagent activity metadata.
 fn merge_tasks(old: &[BackgroundTask], tasks: &Value, now: i64) -> Vec<BackgroundTask> {
     tasks
         .as_array()
@@ -867,21 +1223,110 @@ fn merge_tasks(old: &[BackgroundTask], tasks: &Value, now: i64) -> Vec<Backgroun
         .filter_map(|t| {
             let id = t["task_id"].as_str()?;
             let prev = old.iter().find(|o| o.id == id);
+            let kind = t["task_type"].as_str().unwrap_or("").to_string();
+            let output_file = t["output_file"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| prev.and_then(|p| p.output_file.clone()));
+            let inspectable = kind == "local_agent";
             Some(BackgroundTask {
                 id: id.to_string(),
-                kind: t["task_type"].as_str().unwrap_or("").to_string(),
+                kind,
                 description: t["description"].as_str().unwrap_or("").to_string(),
                 started_at: prev.map(|p| p.started_at).unwrap_or(now),
-                output_file: prev.and_then(|p| p.output_file.clone()),
+                output_file,
                 unstoppable: false,
+                tool_use_id: t["tool_use_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| prev.and_then(|p| p.tool_use_id.clone())),
+                activity: prev.and_then(|p| p.activity.clone()),
+                activity_detail: prev.and_then(|p| p.activity_detail.clone()),
+                tool_uses: prev.and_then(|p| p.tool_uses),
+                total_tokens: prev.and_then(|p| p.total_tokens),
+                inspectable,
             })
         })
         .collect()
 }
 
-/// The tool_result of a background command names the output file:
-/// "Command running in background with ID: xxx. Output is being written to: /path/xxx.output. ..."
-fn set_output_files(tasks: &mut [BackgroundTask], content: &Value) -> bool {
+fn bind_claude_tool_to_task(st: &mut State, tool_use_id: &str, task_id: &str, em: &Emitter) {
+    if tool_use_id.is_empty() || task_id.is_empty() {
+        return;
+    }
+    let is_new = st.tool_to_task.get(tool_use_id).map(String::as_str) != Some(task_id);
+    st.tool_to_task.insert(tool_use_id.to_string(), task_id.to_string());
+    if let Some(prev_tools) = st.sub_stream_tools.remove(tool_use_id) {
+        st.sub_stream_tools
+            .entry(task_id.to_string())
+            .or_default()
+            .extend(prev_tools);
+    }
+    em.subagent_alias(tool_use_id, task_id);
+    if is_new {
+        if let Some((name, input)) = st.agent_calls.get_mut(tool_use_id) {
+            if let Some(obj) = input.as_object_mut() {
+                obj.insert("_yiTaskId".into(), json!(task_id));
+            }
+            let title = summarize_input(name, input);
+            let prompt = input["prompt"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string);
+            let desc = input["description"].as_str().filter(|s| !s.trim().is_empty()).map(str::to_string);
+            em.subagent_meta(task_id, |rec| {
+                if rec.prompt.is_none() && prompt.is_some() {
+                    rec.prompt = prompt;
+                }
+                if rec.description.is_empty() {
+                    if let Some(d) = desc {
+                        rec.description = d;
+                    }
+                }
+            });
+            em.event(EventBody::ToolCall {
+                id: tool_use_id.to_string(),
+                name: name.clone(),
+                title,
+                input: input.clone(),
+                diffs: vec![],
+            });
+        }
+    }
+}
+
+fn extract_field_token<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let rest = text.split(key).nth(1)?;
+    let tok = rest
+        .trim_start()
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | ']' | '"' | '\''))
+        .next()?
+        .trim_end_matches('.');
+    (!tok.is_empty()).then_some(tok)
+}
+
+fn extract_output_path(text: &str) -> Option<String> {
+    if let Some(rest) = text.split("Output is being written to: ").nth(1) {
+        if let Some(end) = rest.find(".output") {
+            return Some(rest[..end + ".output".len()].to_string());
+        }
+        let line = rest.lines().next().unwrap_or("").trim().trim_end_matches('.');
+        if !line.is_empty() {
+            return Some(line.to_string());
+        }
+    }
+    for prefix in ["output_file:", "outputFile:"] {
+        if let Some(rest) = text.split(prefix).nth(1) {
+            let path = rest.lines().next().unwrap_or("").trim().trim_matches(|c| c == '"' || c == '\'' || c == '`');
+            if !path.is_empty() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Inspect tool_result blocks for background command `.output` paths and async Agent `agentId` / `output_file`.
+fn set_output_files(st: &mut State, content: &Value, em: &Emitter) -> bool {
     let mut changed = false;
     for item in content.as_array().into_iter().flatten() {
         let text = match &item["content"] {
@@ -889,27 +1334,79 @@ fn set_output_files(tasks: &mut [BackgroundTask], content: &Value) -> bool {
             Value::Array(a) => a.iter().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n"),
             _ => continue,
         };
-        let Some(rest) = text.split("Output is being written to: ").nth(1) else {
-            continue;
-        };
-        let Some(end) = rest.find(".output") else {
-            continue;
-        };
-        let path = &rest[..end + ".output".len()];
-        for t in tasks.iter_mut() {
-            if t.output_file.is_none() && text.contains(&format!("ID: {}.", t.id)) {
-                t.output_file = Some(path.to_string());
-                changed = true;
+        let tuid = item["tool_use_id"].as_str().unwrap_or("");
+        let out_path = extract_output_path(&text);
+
+        // Background or foreground Agent/Task tool_result carries `agentId: <id>` and optionally `output_file: <path>`.
+        // Gate strictly to known Agent/Task tool_use_ids or known local_agent tasks so Read/Grep/Bash outputs
+        // containing `agentId:` / `output_file:` text cannot pollute subagent metadata or inject arbitrary paths.
+        let is_agent_call = !tuid.is_empty()
+            && (st.agent_calls.contains_key(tuid) || st.tool_to_task.contains_key(tuid));
+        let agent_id = extract_field_token(&text, "agentId:")
+            .or_else(|| extract_field_token(&text, "agent_id:"))
+            .filter(|id| super::is_valid_task_id(id));
+        if let Some(aid) = agent_id {
+            let matches_known_agent = st.tasks.iter().any(|t| {
+                t.id == aid
+                    && t.kind == "local_agent"
+                    && (t.tool_use_id.is_none() || t.tool_use_id.as_deref() == Some(tuid))
+            });
+            if is_agent_call || matches_known_agent {
+                if !tuid.is_empty() {
+                    bind_claude_tool_to_task(st, tuid, aid, em);
+                }
+                if let Some(path) = out_path.as_ref() {
+                    em.subagent_meta(aid, |rec| {
+                        if rec.output_file.is_none() {
+                            rec.output_file = Some(path.clone());
+                        }
+                    });
+                }
+                if let Some(t) = st.tasks.iter_mut().find(|t| t.id == aid && t.kind == "local_agent") {
+                    if t.tool_use_id.is_none() && !tuid.is_empty() {
+                        t.tool_use_id = Some(tuid.to_string());
+                        changed = true;
+                    }
+                    if t.output_file.is_none() && out_path.is_some() {
+                        t.output_file = out_path.clone();
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // Background Bash command output file: match by `ID: <task_id>` or filename `<task_id>.output`
+        if let Some(path) = out_path {
+            for t in st.tasks.iter_mut() {
+                if t.kind != "local_agent"
+                    && t.output_file.is_none()
+                    && (text.contains(&format!("ID: {}", t.id))
+                        || path.ends_with(&format!("{}.output", t.id)))
+                {
+                    t.output_file = Some(path.clone());
+                    changed = true;
+                }
             }
         }
     }
     changed
 }
 
+fn is_claude_subagent_task(st: &State, id: &str, v: &Value) -> bool {
+    if v["task_type"].as_str() == Some("local_agent") {
+        return true;
+    }
+    if st.tasks.iter().any(|t| t.id == id && t.kind == "local_agent") {
+        return true;
+    }
+    st.tool_to_task.values().any(|tid| tid == id)
+}
+
 /// Leave a line in the chat when a background task ends
-fn task_notice(tasks: &[BackgroundTask], v: &Value) -> Option<EventBody> {
+fn task_notice(st: &State, v: &Value) -> Option<EventBody> {
     let id = v["task_id"].as_str()?;
-    let what = tasks
+    let what = st
+        .tasks
         .iter()
         .find(|t| t.id == id)
         .map(|t| t.description.clone())
@@ -917,7 +1414,8 @@ fn task_notice(tasks: &[BackgroundTask], v: &Value) -> Option<EventBody> {
         .or_else(|| v["summary"].as_str().map(str::to_string))
         .unwrap_or_else(|| id.to_string());
     let status = v["status"].as_str().unwrap_or("");
-    Some(super::bg_task_event(status, &what, false))
+    let subagent = is_claude_subagent_task(st, id, v);
+    Some(super::bg_task_event_with_id(status, &what, subagent, subagent.then_some(id)))
 }
 
 /// One content block in an assistant message -> unified events (also reused by history import)
@@ -1065,28 +1563,32 @@ mod tests {
     #[test]
     fn background_tasks() {
         // Format observed from real stream-json
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State::default();
         let changed = json!([{"task_id":"bheoe6moo","run_id":"r","task_type":"local_bash","description":"Sleep 4 seconds"}]);
-        let mut tasks = merge_tasks(&[], &changed, 100);
-        assert_eq!(tasks.len(), 1);
-        assert_eq!((tasks[0].kind.as_str(), tasks[0].started_at), ("local_bash", 100));
+        st.tasks = merge_tasks(&[], &changed, 100);
+        assert_eq!(st.tasks.len(), 1);
+        assert_eq!((st.tasks[0].kind.as_str(), st.tasks[0].started_at), ("local_bash", 100));
+        assert!(!st.tasks[0].inspectable);
 
         let content = json!([{"tool_use_id":"toolu_1","type":"tool_result","content":"Command running in background with ID: bheoe6moo. Output is being written to: /tmp/claude-0/x/tasks/bheoe6moo.output. You will be notified when it completes.","is_error":false}]);
-        assert!(set_output_files(&mut tasks, &content));
-        assert_eq!(tasks[0].output_file.as_deref(), Some("/tmp/claude-0/x/tasks/bheoe6moo.output"));
-        assert!(!set_output_files(&mut tasks, &content));
+        assert!(set_output_files(&mut st, &content, &em));
+        assert_eq!(st.tasks[0].output_file.as_deref(), Some("/tmp/claude-0/x/tasks/bheoe6moo.output"));
+        assert!(!set_output_files(&mut st, &content, &em));
 
         // Another list change: discovery time and output file are kept
-        let again = merge_tasks(&tasks, &changed, 999);
+        let again = merge_tasks(&st.tasks, &changed, 999);
         assert_eq!(again[0].started_at, 100);
         assert!(again[0].output_file.is_some());
         assert!(merge_tasks(&again, &json!([]), 999).is_empty());
 
         let n = json!({"type":"system","subtype":"task_notification","task_id":"bheoe6moo","status":"stopped","summary":"x"});
         assert!(matches!(
-            task_notice(&tasks, &n),
+            task_notice(&st, &n),
             Some(EventBody::System { text, detail: Some(d) })
                 if text == "Background task stopped: Sleep 4 seconds" && d.key == "bgTask.stopped"
         ));
+        let _ = hub;
     }
 
     #[test]
@@ -1456,6 +1958,267 @@ mod tests {
         let mut p5 = "<yi-side-context>\nnative fork framing\n</yi-side-context>".to_string();
         assert!(apply_fork_fallback_prompt(&mut p5, fb.clone()).is_none());
         assert_eq!(p5, fb);
+    }
+
+    #[test]
+    fn subagent_lifecycle_progress_and_nested_bash_output() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        em.external_id("ext-sess");
+        let mut st = State::default();
+
+        // 1) Parent spawns an Agent tool call
+        handle(
+            &mut st,
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "m-parent",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_agent_1",
+                        "name": "Agent",
+                        "input": {
+                            "description": "Footprint and 3D features",
+                            "prompt": "Verify 3D export pipeline"
+                        }
+                    }]
+                }
+            }),
+            &em,
+        );
+
+        // 2) task_started binds task_id <-> tool_use_id and populates BackgroundTask
+        handle(
+            &mut st,
+            &json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "a90b1234",
+                "tool_use_id": "toolu_agent_1",
+                "task_type": "local_agent",
+                "description": "Footprint and 3D features"
+            }),
+            &em,
+        );
+        let mut info = hub.info("s").unwrap();
+        assert_eq!(info.background_tasks.len(), 1);
+        assert_eq!(info.background_tasks[0].id, "a90b1234");
+        assert_eq!(info.background_tasks[0].tool_use_id.as_deref(), Some("toolu_agent_1"));
+        assert!(info.background_tasks[0].inspectable);
+
+        // 3) task_progress updates inline live activity summary
+        handle(
+            &mut st,
+            &json!({
+                "type": "system",
+                "subtype": "task_progress",
+                "task_id": "a90b1234",
+                "tool_use_id": "toolu_agent_1",
+                "last_tool_name": "Bash",
+                "summary": "pytest tests/test_3d.py",
+                "usage": {"tool_uses": 5, "total_tokens": 12400}
+            }),
+            &em,
+        );
+        info = hub.info("s").unwrap();
+        assert_eq!(info.background_tasks[0].activity.as_deref(), Some("Bash"));
+        assert_eq!(info.background_tasks[0].activity_detail.as_deref(), Some("pytest tests/test_3d.py"));
+        assert_eq!(info.background_tasks[0].tool_uses, Some(5));
+        assert_eq!(info.background_tasks[0].total_tokens, Some(12400));
+
+        // 4) Child assistant/user messages route into subagent buffer (NOT parent timeline),
+        //    and a subagent-owned local_bash tool_result still binds output_file on that bash task!
+        handle(
+            &mut st,
+            &json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "b_bash_77",
+                "task_type": "local_bash",
+                "description": "pytest full suite"
+            }),
+            &em,
+        );
+        handle(
+            &mut st,
+            &json!({
+                "type": "assistant",
+                "parent_tool_use_id": "toolu_agent_1",
+                "message": {
+                    "id": "m-child-1",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_child_bash",
+                        "name": "Bash",
+                        "input": {"command": "pytest full suite"}
+                    }]
+                }
+            }),
+            &em,
+        );
+        handle(
+            &mut st,
+            &json!({
+                "type": "user",
+                "parent_tool_use_id": "toolu_agent_1",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_child_bash",
+                        "content": "Command running in background with ID: b_bash_77. Output is being written to: /tmp/b_bash_77.output"
+                    }]
+                }
+            }),
+            &em,
+        );
+
+        info = hub.info("s").unwrap();
+        let bash_task = info.background_tasks.iter().find(|t| t.id == "b_bash_77").unwrap();
+        assert_eq!(bash_task.output_file.as_deref(), Some("/tmp/b_bash_77.output"));
+
+        // Verify child steps live in hub.task_events, not in parent SQLite timeline
+        let main_events = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(!main_events.iter().any(|e| matches!(&e.body, EventBody::ToolCall { id, .. } if id == "toolu_child_bash")));
+        // Parent Agent ToolCall should have received `_yiTaskId` binding
+        assert!(main_events.iter().any(|e| matches!(
+            &e.body,
+            EventBody::ToolCall { id, input, .. } if id == "toolu_agent_1" && input["_yiTaskId"] == "a90b1234"
+        )));
+
+        let sub_resp = hub.task_events("s", "a90b1234", None).unwrap();
+        assert_eq!(sub_resp.status, "running");
+        assert_eq!(sub_resp.prompt.as_deref(), Some("Verify 3D export pipeline"));
+        assert!(!sub_resp.missing);
+        assert!(sub_resp.events.iter().any(|e| matches!(&e.body, EventBody::ToolCall { id, .. } if id == "toolu_child_bash")));
+
+        // 5) task_notification marks subagent completed and emits bgTask.completed with taskId + subagent
+        handle(
+            &mut st,
+            &json!({
+                "type": "system",
+                "subtype": "task_notification",
+                "task_id": "a90b1234",
+                "status": "completed",
+                "summary": "Footprint and 3D features"
+            }),
+            &em,
+        );
+        let done_events = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(done_events.iter().any(|e| matches!(
+            &e.body,
+            EventBody::System { detail: Some(d), .. }
+                if d.key == "bgTask.completed"
+                    && d.params.get("subagent") == Some(&json!(true))
+                    && d.params.get("taskId") == Some(&json!("a90b1234"))
+        )));
+        let settled = hub.task_events("s", "a90b1234", None).unwrap();
+        assert_eq!(settled.status, "completed");
+    }
+
+    #[test]
+    fn set_output_files_ignores_non_agent_tools_and_dedupes_stream_tool_uses() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State::default();
+
+        // 1) A regular Read tool_result mentioning `agentId:` and `output_file:` must NOT forge subagent metadata
+        handle(
+            &mut st,
+            &json!({
+                "type": "assistant",
+                "message": {
+                    "id": "m-read",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_read_1",
+                        "name": "Read",
+                        "input": {"file_path": "crates/yi-agentd/src/adapters/claude.rs"}
+                    }]
+                }
+            }),
+            &em,
+        );
+        handle(
+            &mut st,
+            &json!({
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_read_1",
+                        "content": "agentId: forged999\noutput_file: /etc/passwd"
+                    }]
+                }
+            }),
+            &em,
+        );
+        assert!(!st.tool_to_task.contains_key("toolu_read_1"));
+        assert!(hub.task_events("s", "forged999", None).unwrap().missing);
+
+        // 2) Streaming tool_uses combined via max (not +1) with task_progress cumulative usage,
+        //    and switching to a tool without detail clears stale activity_detail.
+        handle(
+            &mut st,
+            &json!({
+                "type": "system",
+                "subtype": "task_started",
+                "task_id": "sub_cnt",
+                "tool_use_id": "toolu_ag_2",
+                "task_type": "local_agent",
+                "description": "Audit"
+            }),
+            &em,
+        );
+        handle(
+            &mut st,
+            &json!({
+                "type": "system",
+                "subtype": "task_progress",
+                "task_id": "sub_cnt",
+                "last_tool_name": "Bash",
+                "summary": "pytest tests/a.py",
+                "usage": {"tool_uses": 5}
+            }),
+            &em,
+        );
+        handle(
+            &mut st,
+            &json!({
+                "type": "assistant",
+                "parent_tool_use_id": "toolu_ag_2",
+                "message": {
+                    "id": "m-sub-a",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "tu_inner_1",
+                        "name": "Read",
+                        "input": {"file_path": "src/a.rs"}
+                    }]
+                }
+            }),
+            &em,
+        );
+        let t = hub.info("s").unwrap().background_tasks.into_iter().find(|t| t.id == "sub_cnt").unwrap();
+        assert_eq!(t.tool_uses, Some(5), "streaming 1 tool must not inflate cumulative 5 to 6");
+        assert_eq!(t.activity.as_deref(), Some("Read"));
+        assert_eq!(t.activity_detail.as_deref(), Some("src/a.rs"));
+
+        handle(
+            &mut st,
+            &json!({
+                "type": "system",
+                "subtype": "task_progress",
+                "task_id": "sub_cnt",
+                "last_tool_name": "Glob",
+                "usage": {"tool_uses": 6}
+            }),
+            &em,
+        );
+        let t2 = hub.info("s").unwrap().background_tasks.into_iter().find(|t| t.id == "sub_cnt").unwrap();
+        assert_eq!(t2.activity.as_deref(), Some("Glob"));
+        assert_eq!(t2.activity_detail, None, "switching tool without detail clears stale detail");
+        assert_eq!(t2.tool_uses, Some(6));
     }
 }
 

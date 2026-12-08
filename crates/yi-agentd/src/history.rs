@@ -2394,6 +2394,487 @@ fn merge_cursor_acp_metadata(local: &mut Vec<HistoryEntry>, acp: &[HistoryEntry]
     }
 }
 
+// ---------------- Subagent disk logs (Claude / Codex) ----------------
+
+/// Parsed structured activity from a tool's on-disk subagent transcript (Claude `agent-*.jsonl`, Codex rollout).
+#[derive(Debug, Clone, Default)]
+pub struct SubagentDiskLog {
+    pub events: Vec<Event>,
+    pub prompt: Option<String>,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub tool_uses: u64,
+    pub total_tokens: Option<u64>,
+    pub activity: Option<String>,
+    pub activity_detail: Option<String>,
+    pub truncated: bool,
+    pub source: Option<String>,
+}
+
+fn subagent_source_label(p: &Path) -> Option<String> {
+    let name = p.file_name()?.to_str()?;
+    if let Some(parent) = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) {
+        if parent == "subagents" || parent == "tasks" {
+            return Some(format!("{parent}/{name}"));
+        }
+    }
+    Some(name.to_string())
+}
+
+fn push_tail_event(
+    buf: &mut std::collections::VecDeque<Event>,
+    seq: &mut i64,
+    ts: i64,
+    body: EventBody,
+    cap: usize,
+    truncated: &mut bool,
+) {
+    *seq += 1;
+    if cap > 0 && buf.len() >= cap {
+        buf.pop_front();
+        *truncated = true;
+    }
+    buf.push_back(Event { seq: *seq, ts, body });
+}
+
+fn claude_subagent_candidates(task_id: &str) -> [String; 2] {
+    if task_id.starts_with("agent-") {
+        [format!("{task_id}.jsonl"), format!("agent-{task_id}.jsonl")]
+    } else {
+        [format!("agent-{task_id}.jsonl"), format!("{task_id}.jsonl")]
+    }
+}
+
+fn find_claude_subagent_in_projects(projects_dir: &Path, external_id: Option<&str>, task_id: &str) -> Option<PathBuf> {
+    if !projects_dir.is_dir() {
+        return None;
+    }
+    let names = claude_subagent_candidates(task_id);
+    // 1. Direct lookup under the parent session directory (`<projects>/<slug>/<external_id>/subagents/agent-<task_id>.jsonl`)
+    if let Some(ext) = external_id.filter(|s| crate::adapters::is_valid_task_id(s)) {
+        if let Ok(slugs) = std::fs::read_dir(projects_dir) {
+            for slug in slugs.flatten() {
+                let sub_dir = slug.path().join(ext).join("subagents");
+                if sub_dir.is_dir() {
+                    for name in &names {
+                        let cand = sub_dir.join(name);
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // 2. Fallback scan across `<projects>/<slug>/*/subagents/agent-<task_id>.jsonl`
+    let mut matches = vec![];
+    if let Ok(slugs) = std::fs::read_dir(projects_dir) {
+        for slug in slugs.flatten() {
+            if let Ok(entries) = std::fs::read_dir(slug.path()) {
+                for entry in entries.flatten() {
+                    let sub_dir = entry.path().join("subagents");
+                    if sub_dir.is_dir() {
+                        for name in &names {
+                            let cand = sub_dir.join(name);
+                            if cand.is_file() {
+                                matches.push(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    newest_matching_file(matches.into_iter())
+}
+
+/// Locate a Claude subagent transcript (`subagents/agent-<task_id>.jsonl`, falling back to a recorded `output_file`).
+/// Checks the session's isolated `data_dir` (`CLAUDE_CONFIG_DIR`) before host defaults.
+pub fn find_claude_subagent_file(
+    data_dir: Option<&Path>,
+    external_id: Option<&str>,
+    task_id: &str,
+    output_file: Option<&str>,
+) -> Option<PathBuf> {
+    if !crate::adapters::is_valid_task_id(task_id) {
+        return None;
+    }
+    if let Some(dir) = data_dir {
+        if let Some(p) = find_claude_subagent_in_projects(&dir.join("projects"), external_id, task_id) {
+            return Some(p);
+        }
+    }
+    for root in claude_roots() {
+        if let Some(p) = find_claude_subagent_in_projects(&root, external_id, task_id) {
+            return Some(p);
+        }
+    }
+    if let Some(out) = output_file.filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(out);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn claude_subagent_user_text(v: &Value) -> Option<String> {
+    if v["isMeta"].as_bool().unwrap_or(false) {
+        return None;
+    }
+    let c = &v["message"]["content"];
+    let text = if let Some(s) = c.as_str() {
+        s.to_string()
+    } else {
+        c.as_array()?
+            .iter()
+            .filter(|b| b["type"] == "text")
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let t = text.trim();
+    (!t.is_empty()).then(|| t.to_string())
+}
+
+/// Parse a Claude subagent JSONL transcript (`agent-<id>.jsonl`, keeping `isSidechain: true` rows).
+pub fn read_claude_subagent_log(p: &Path, max_events: usize) -> Result<SubagentDiskLog> {
+    let f = File::open(p)?;
+    let cap = max_events.clamp(1, 500);
+    let mut buf = std::collections::VecDeque::with_capacity(cap.min(256));
+    let mut seq = 0i64;
+    let mut truncated = false;
+    let mut block_n: HashMap<String, u32> = HashMap::new();
+    let mut msg_usage: HashMap<String, (u64, u64, u64, u64)> = HashMap::new();
+    let mut prompt: Option<String> = None;
+    let mut started_at: Option<i64> = None;
+    let mut ended_at: Option<i64> = None;
+    let mut tool_uses = 0u64;
+    let mut last_activity: Option<String> = None;
+    let mut last_detail: Option<String> = None;
+    let mut open_tools: Vec<(String, String, String)> = Vec::new();
+    let mut fallback_ts = file_meta_pair(p).map(|(m, _)| m).unwrap_or_else(now_ms);
+
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let ts = v["timestamp"]
+            .as_str()
+            .and_then(parse_iso)
+            .unwrap_or(fallback_ts);
+        fallback_ts = ts;
+        if started_at.is_none() {
+            started_at = Some(ts);
+        }
+        ended_at = Some(ts);
+
+        match v["type"].as_str() {
+            Some("user") => {
+                let mut had_tool_result = false;
+                for ev in claude::user_content_events(&v["message"]["content"]) {
+                    if let EventBody::ToolResult { id, .. } = &ev {
+                        had_tool_result = true;
+                        open_tools.retain(|(oid, _, _)| oid != id);
+                        push_tail_event(&mut buf, &mut seq, ts, ev, cap, &mut truncated);
+                    }
+                }
+                if !had_tool_result {
+                    if let Some(t) = claude_subagent_user_text(&v) {
+                        if prompt.is_none() {
+                            prompt = Some(truncate(&t, 16 * 1024));
+                        } else {
+                            push_tail_event(
+                                &mut buf,
+                                &mut seq,
+                                ts,
+                                EventBody::UserMessage { text: t, images: vec![], origin: None },
+                                cap,
+                                &mut truncated,
+                            );
+                        }
+                    }
+                }
+            }
+            Some("assistant") => {
+                let msg = &v["message"];
+                let mid = msg["id"]
+                    .as_str()
+                    .or(v["uuid"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let u = &msg["usage"];
+                if u.is_object() {
+                    let key = if mid.is_empty() { format!("anon-{seq}") } else { mid.clone() };
+                    let e = msg_usage.entry(key).or_insert((0, 0, 0, 0));
+                    e.0 = e.0.max(u["input_tokens"].as_u64().unwrap_or(0));
+                    e.1 = e.1.max(u["output_tokens"].as_u64().unwrap_or(0));
+                    e.2 = e.2.max(u["cache_read_input_tokens"].as_u64().unwrap_or(0));
+                    e.3 = e.3.max(u["cache_creation_input_tokens"].as_u64().unwrap_or(0));
+                }
+                for b in msg["content"].as_array().into_iter().flatten() {
+                    let c = block_n.entry(mid.clone()).or_insert(0);
+                    *c += 1;
+                    for ev in claude::blocks_to_events(b, &format!("{mid}:{c}")) {
+                        if let EventBody::ToolCall { id, name, title, .. } = &ev {
+                            tool_uses += 1;
+                            last_activity = Some(name.clone());
+                            last_detail = (!title.is_empty()).then(|| truncate(title, 120));
+                            open_tools.push((id.clone(), name.clone(), title.clone()));
+                        }
+                        push_tail_event(&mut buf, &mut seq, ts, ev, cap, &mut truncated);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (activity, activity_detail) = if let Some((_, name, title)) = open_tools.last() {
+        (Some(name.clone()), (!title.is_empty()).then(|| truncate(title, 120)))
+    } else {
+        (last_activity, last_detail)
+    };
+    let tokens_sum: u64 = msg_usage
+        .values()
+        .map(|(i, o, cr, cw)| i.saturating_add(*o).saturating_add(*cr).saturating_add(*cw))
+        .sum();
+    Ok(SubagentDiskLog {
+        events: buf.into_iter().collect(),
+        prompt,
+        started_at,
+        ended_at,
+        tool_uses,
+        total_tokens: (tokens_sum > 0).then_some(tokens_sum),
+        activity,
+        activity_detail,
+        truncated,
+        source: subagent_source_label(p),
+    })
+}
+
+/// Locate a Codex subagent rollout file by its thread ID, preferring the session's isolated `CODEX_HOME`.
+pub fn find_codex_subagent_file(data_dir: Option<&Path>, task_id: &str) -> Option<PathBuf> {
+    if !crate::adapters::is_valid_task_id(task_id) {
+        return None;
+    }
+    if let Some(dir) = data_dir {
+        if let Some(p) = find_codex_file_in(&dir.join("sessions"), task_id) {
+            return Some(p);
+        }
+    }
+    find_codex_file(task_id)
+}
+
+/// Parse a Codex subagent rollout JSONL into structured events (bounded tail window).
+/// Separates modern `item_completed` events from legacy `response_item`/`agent_reasoning`/`agent_message`
+/// fallback events so mixed rollouts never emit duplicates or double-count `tool_uses`.
+pub fn read_codex_subagent_log(p: &Path, max_events: usize) -> Result<SubagentDiskLog> {
+    let f = File::open(p)?;
+    let cap = max_events.clamp(1, 500);
+    // Primary buffer: modern Codex `event_msg/item_completed` entries
+    let mut primary_buf = std::collections::VecDeque::with_capacity(cap.min(256));
+    let mut primary_seq = 0i64;
+    let mut primary_truncated = false;
+    let mut primary_tool_uses = 0u64;
+    let mut primary_activity: Option<String> = None;
+    let mut primary_detail: Option<String> = None;
+    // Fallback buffer: legacy `response_item` + `agent_reasoning` + `agent_message` entries
+    let mut fb_buf = std::collections::VecDeque::with_capacity(cap.min(256));
+    let mut fb_seq = 0i64;
+    let mut fb_truncated = false;
+    let mut fb_tool_uses = 0u64;
+    let mut fb_activity: Option<String> = None;
+    let mut fb_detail: Option<String> = None;
+
+    let mut prompt: Option<String> = None;
+    let mut started_at: Option<i64> = None;
+    let mut ended_at: Option<i64> = None;
+    let mut total_tokens: Option<u64> = None;
+    let mut fallback_ts = file_meta_pair(p).map(|(m, _)| m).unwrap_or_else(now_ms);
+    let mut saw_items = false;
+
+    for line in BufReader::new(f).lines().map_while(Result::ok) {
+        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let ts = v["timestamp"]
+            .as_str()
+            .and_then(parse_iso)
+            .unwrap_or(fallback_ts);
+        fallback_ts = ts;
+        if started_at.is_none() {
+            started_at = Some(ts);
+        }
+        ended_at = Some(ts);
+        let line_type = v["type"].as_str().unwrap_or("");
+        let pl = &v["payload"];
+        if line_type == "response_item" {
+            match pl["type"].as_str().unwrap_or("") {
+                "function_call" | "custom_tool_call" => {
+                    let call_id = pl["call_id"]
+                        .as_str()
+                        .or(pl["id"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let name = pl["name"].as_str().unwrap_or("tool").to_string();
+                    let raw_args = pl["arguments"].as_str().or(pl["input"].as_str()).unwrap_or("");
+                    let input: Value = serde_json::from_str(raw_args)
+                        .unwrap_or_else(|_| Value::String(raw_args.to_string()));
+                    let title = input["command"]
+                        .as_str()
+                        .or_else(|| input["cmd"].as_str())
+                        .or_else(|| input["path"].as_str())
+                        .or_else(|| input["file_path"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    fb_tool_uses += 1;
+                    fb_activity = Some(name.clone());
+                    fb_detail = (!title.is_empty()).then(|| truncate(&title, 120));
+                    push_tail_event(
+                        &mut fb_buf,
+                        &mut fb_seq,
+                        ts,
+                        EventBody::ToolCall { id: call_id, name, title, input, diffs: vec![] },
+                        cap,
+                        &mut fb_truncated,
+                    );
+                }
+                "function_call_output" | "custom_tool_call_output" => {
+                    let call_id = pl["call_id"].as_str().unwrap_or("").to_string();
+                    let output = pl["output"]
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| pl["output"].to_string());
+                    push_tail_event(
+                        &mut fb_buf,
+                        &mut fb_seq,
+                        ts,
+                        EventBody::ToolResult { id: call_id, output: truncate(&output, 64 * 1024), is_error: false },
+                        cap,
+                        &mut fb_truncated,
+                    );
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if line_type != "event_msg" {
+            continue;
+        }
+        match pl["type"].as_str().unwrap_or("") {
+            "item_completed" => {
+                saw_items = true;
+                let item = &pl["item"];
+                if item["type"] == "UserMessage" {
+                    if let Some(t) = codex_user_text(pl) {
+                        if prompt.is_none() {
+                            prompt = Some(truncate(&t, 16 * 1024));
+                        } else {
+                            push_tail_event(
+                                &mut primary_buf,
+                                &mut primary_seq,
+                                ts,
+                                EventBody::UserMessage { text: t, images: vec![], origin: None },
+                                cap,
+                                &mut primary_truncated,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                for ev in codex::item_events(&rollout_item_to_thread_item(item), false) {
+                    if let EventBody::ToolCall { name, title, .. } = &ev {
+                        primary_tool_uses += 1;
+                        primary_activity = Some(name.clone());
+                        primary_detail = (!title.is_empty()).then(|| truncate(title, 120));
+                    }
+                    push_tail_event(&mut primary_buf, &mut primary_seq, ts, ev, cap, &mut primary_truncated);
+                }
+            }
+            "user_message" => {
+                if let Some(t) = codex_user_text(pl) {
+                    if prompt.is_none() {
+                        prompt = Some(truncate(&t, 16 * 1024));
+                    }
+                }
+            }
+            "agent_reasoning" => {
+                if let Some(t) = pl["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let id = format!("r-{fb_seq}");
+                    push_tail_event(
+                        &mut fb_buf,
+                        &mut fb_seq,
+                        ts,
+                        EventBody::Thinking { id, text: t.to_string() },
+                        cap,
+                        &mut fb_truncated,
+                    );
+                }
+            }
+            "agent_message" => {
+                if let Some(t) = pl["message"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let id = format!("m-{fb_seq}");
+                    push_tail_event(
+                        &mut fb_buf,
+                        &mut fb_seq,
+                        ts,
+                        EventBody::AssistantText { id, text: t.to_string() },
+                        cap,
+                        &mut fb_truncated,
+                    );
+                }
+            }
+            "token_count" => {
+                let tu = &pl["info"]["total_token_usage"];
+                let tot = tu["total_tokens"].as_u64().unwrap_or_else(|| {
+                    tu["input_tokens"].as_u64().unwrap_or(0)
+                        + tu["output_tokens"].as_u64().unwrap_or(0)
+                });
+                if tot > 0 {
+                    total_tokens = Some(total_tokens.unwrap_or(0).max(tot));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let (events, tool_uses, activity, activity_detail, truncated) = if saw_items {
+        (
+            primary_buf.into_iter().collect(),
+            primary_tool_uses,
+            primary_activity,
+            primary_detail,
+            primary_truncated,
+        )
+    } else {
+        (
+            fb_buf.into_iter().collect(),
+            fb_tool_uses,
+            fb_activity,
+            fb_detail,
+            fb_truncated,
+        )
+    };
+
+    Ok(SubagentDiskLog {
+        events,
+        prompt,
+        started_at,
+        ended_at,
+        tool_uses,
+        total_tokens,
+        activity,
+        activity_detail,
+        truncated,
+        source: subagent_source_label(p),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2706,5 +3187,103 @@ mod codebuddy_tests {
         let e = super::scan_codebuddy(&p, 0).unwrap();
         assert_eq!((e.id.as_str(), e.cwd.as_str(), e.title.as_str(), e.message_count, e.updated_at), ("s1", "d:\\x", "Write a command for me", Some(2), 9));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn claude_subagent_file_discovery_and_read() {
+        let base = std::env::temp_dir().join(format!("yi-sub-claude-{}", uuid::Uuid::new_v4()));
+        let sub_dir = base.join("projects").join("demo-proj").join("ext-1").join("subagents");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let f = sub_dir.join("agent-a90b123.jsonl");
+        std::fs::write(
+            &f,
+            concat!(
+                r#"{"type":"user","isSidechain":true,"timestamp":"2026-12-08T01:00:00Z","message":{"role":"user","content":"Audit the 3D exporter"}}"#, "\n",
+                r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-12-08T01:00:05Z","message":{"id":"m1","usage":{"input_tokens":1000,"output_tokens":200,"cache_read_input_tokens":300,"cache_creation_input_tokens":0},"content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"pytest tests/test_3d.py"}}]}}"#, "\n",
+                r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-12-08T01:00:06Z","message":{"id":"m1","usage":{"input_tokens":1000,"output_tokens":250,"cache_read_input_tokens":300,"cache_creation_input_tokens":0},"content":[{"type":"text","text":"Running tests now."}]}}"#, "\n",
+                r#"{"type":"user","isSidechain":true,"timestamp":"2026-12-08T01:00:10Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"2 passed"}]}}"#, "\n",
+                r#"{"type":"assistant","isSidechain":true,"timestamp":"2026-12-08T01:00:12Z","message":{"id":"m2","usage":{"input_tokens":500,"output_tokens":100},"content":[{"type":"tool_use","id":"tu2","name":"Read","input":{"file_path":"src/export.py"}}]}}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        assert!(super::find_claude_subagent_file(Some(&base), Some("ext-1"), "../evil", None).is_none());
+        let found = super::find_claude_subagent_file(Some(&base), Some("ext-1"), "a90b123", None);
+        assert_eq!(found.as_deref(), Some(f.as_path()));
+
+        let log = super::read_claude_subagent_log(&f, 50).unwrap();
+        assert_eq!(log.prompt.as_deref(), Some("Audit the 3D exporter"));
+        assert_eq!(log.tool_uses, 2);
+        // m1 deduplicated: 1000+250+300 = 1550; m2: 500+100 = 600; total = 2150
+        assert_eq!(log.total_tokens, Some(2150));
+        assert_eq!(log.activity.as_deref(), Some("Read"));
+        assert_eq!(log.activity_detail.as_deref(), Some("src/export.py"));
+        assert!(!log.truncated);
+        assert_eq!(log.events.len(), 4);
+
+        let capped = super::read_claude_subagent_log(&f, 2).unwrap();
+        assert!(capped.truncated);
+        assert_eq!(capped.events.len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn codex_subagent_file_discovery_and_read() {
+        let base = std::env::temp_dir().join(format!("yi-sub-codex-{}", uuid::Uuid::new_v4()));
+        let day_dir = base.join("sessions").join("2026").join("12").join("08");
+        std::fs::create_dir_all(&day_dir).unwrap();
+        let f = day_dir.join("rollout-2026-12-08T01-00-00-sub-thread-99.jsonl");
+        std::fs::write(
+            &f,
+            concat!(
+                r#"{"timestamp":"2026-12-08T01:00:00Z","type":"session_meta","payload":{"id":"sub-thread-99","cwd":"/repo"}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:00:02Z","type":"event_msg","payload":{"type":"agent_reasoning","text":"Checking parser"}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:00:04Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell_command","arguments":"{\"command\":\"cargo test\"}"}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:00:09Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:00:10Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":4200}}}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:00:11Z","type":"event_msg","payload":{"type":"agent_message","message":"All checks passed."}}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        let found = super::find_codex_subagent_file(Some(&base), "sub-thread-99");
+        assert_eq!(found.as_deref(), Some(f.as_path()));
+
+        let log = super::read_codex_subagent_log(&f, 50).unwrap();
+        assert_eq!(log.prompt, None);
+        assert_eq!(log.tool_uses, 1);
+        assert_eq!(log.total_tokens, Some(4200));
+        assert_eq!(log.activity.as_deref(), Some("shell_command"));
+        assert!(!log.truncated);
+        assert!(log.events.len() >= 4);
+
+        // Mixed rollout with BOTH legacy response_item/agent_reasoning/agent_message AND modern item_completed
+        // must prefer item_completed exclusively without duplicating events or doubling tool_uses.
+        let mixed = day_dir.join("rollout-2026-12-08T01-05-00-sub-mixed-1.jsonl");
+        std::fs::write(
+            &mixed,
+            concat!(
+                r#"{"timestamp":"2026-12-08T01:05:00Z","type":"event_msg","payload":{"type":"agent_reasoning","text":"Thinking before call"}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:05:01Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"shell_command","arguments":"{\"command\":\"cargo test\"}"}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:05:02Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:05:02Z","type":"event_msg","payload":{"type":"agent_message","message":"Earlier duplicate"}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:05:03Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"CommandExecution","id":"c1","command":"cargo test","status":"completed","aggregated_output":"ok","exit_code":0}}}"#, "\n",
+                r#"{"timestamp":"2026-12-08T01:05:04Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"m1","content":[{"type":"Text","text":"Final verified reply."}]}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let mlog = super::read_codex_subagent_log(&mixed, 50).unwrap();
+        assert_eq!(mlog.tool_uses, 1);
+        assert_eq!(
+            mlog.events.iter().filter(|e| matches!(e.body, super::EventBody::ToolCall { .. })).count(),
+            1
+        );
+        assert_eq!(
+            mlog.events.iter().filter(|e| matches!(e.body, super::EventBody::AssistantText { .. })).count(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

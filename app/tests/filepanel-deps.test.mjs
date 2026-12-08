@@ -7,6 +7,7 @@ import {
   hasTextBuffer,
   isCacheableDiskFile,
   isDirtyOpenFile,
+  isDiskBackedTabKey,
   isDiskFileTab,
   isDraftRestorableFile,
   isEditableTextContent,
@@ -150,6 +151,7 @@ describe('fileTabPredicates (#37)', () => {
     const webTab = { kind: 'web', path: 'web:http://localhost:3000', rev: 13 };
     const reviewTab = { kind: 'review', path: 'review:s1', rev: 14 };
     const sideTab = { kind: 'side', path: 'side:s2', rev: 15 };
+    const subagentTab = { kind: 'subagent', path: 'subagent:a90b123', rev: 16 };
 
     const all = [
       textClean,
@@ -167,6 +169,7 @@ describe('fileTabPredicates (#37)', () => {
       webTab,
       reviewTab,
       sideTab,
+      subagentTab,
     ];
 
     assert.deepEqual(
@@ -203,8 +206,9 @@ describe('fileTabPredicates (#37)', () => {
     );
     assert.deepEqual(
       all.filter(isPanelNavTab).map((f) => f.rev),
-      [1, 3, 4, 5, 2, 6, 7, 8, 9, 10, 11, 12, 14, 15],
+      [1, 3, 4, 5, 2, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16],
     );
+    assert.equal(isDiskBackedTabKey('subagent:a90b123'), false);
     assert.equal(isPanelNavTab(null), false);
     assert.equal(isPanelNavTab(undefined), false);
     assert.deepEqual(

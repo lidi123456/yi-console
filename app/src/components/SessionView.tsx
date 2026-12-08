@@ -30,6 +30,7 @@ import { PromptOutlinePanel, PromptOutlineSheet, PromptStickyBar, PromptTickRail
 import { TermTools, TerminalView } from './TerminalView';
 import { StatusLine } from './StatusLine';
 import { BgTasks } from './BgTasks';
+import { MobileSubagentDrawer } from './SubagentTab';
 import { UsageDialog } from './UsageDialog';
 import { SessionMemoryDrawer } from './MemoryView';
 import { SessionNotesTab } from './notes/SessionNotesTab';
@@ -1308,6 +1309,7 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
         />
       )}
       {usage && <UsageDialog hostId={hostId} info={info} onClose={() => setUsage(false)} />}
+      {!filesOnly && !browserOnly && <MobileSubagentDrawer hostId={hostId} info={info} />}
       {memoryOpen && connected && <SessionMemoryDrawer hostId={hostId} cwd={info.cwd} onClose={() => setMemoryOpen(false)} />}
       {notesOpen && (
         <div className="modal-bg" onClick={() => setNotesOpen(false)}>

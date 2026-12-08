@@ -88,6 +88,8 @@ struct State {
 struct SubThread {
     /// Id of the ToolCall that started it; its ToolResult is the subagent's reply
     spawn_call: Option<String>,
+    /// Parent subagent thread id when this subagent was spawned inside another subagent
+    parent_sub: Option<String>,
     /// Running turn
     turn: Option<String>,
     /// Last message of the running turn
@@ -96,14 +98,21 @@ struct SubThread {
     last_total: Option<Value>,
     /// Name from the spawn (last segment of its agent path), shown in the background task list
     name: String,
+    /// Plaintext prompt when available (omitted for encrypted MultiAgentV2 spawns)
+    prompt: Option<String>,
+    /// Latest tool name executed by this subagent
+    activity: Option<String>,
+    /// Short detail for the active tool (command / path / query)
+    activity_detail: Option<String>,
+    /// Cumulative tool calls executed by this subagent
+    tool_uses: u64,
+    /// Cumulative tokens reported by this subagent thread
+    total_tokens: u64,
     /// When its running turn started (ms)
     started_at: i64,
     /// Stopped from the background task list
     stopped: bool,
 }
-
-/// Id prefix for subagents' own tool calls (the timeline tags them "Subagent")
-const SUB_PREFIX: &str = "cx-sub:";
 
 impl State {
     fn req(&mut self, kind: Pending, method: &str, params: Value) -> Value {
@@ -1061,7 +1070,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     let mut spawned: HashMap<String, String> = HashMap::new();
                     for turn in th["turns"].as_array().into_iter().flatten() {
                         for item in turn["items"].as_array().into_iter().flatten() {
-                            for (child, call) in spawned_threads(item, "") {
+                            for (child, call) in spawned_threads(item) {
                                 spawned.insert(child, call);
                             }
                             if item["type"] == "subAgentActivity" && item["kind"] != "started" {
@@ -1273,7 +1282,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
                     duration_ms: None,
                 });
             }
-            register_spawns(st, &params["item"], "");
+            register_spawns(st, &params["item"], None, em);
             for ev in item_events(&params["item"], false) {
                 if matches!(ev, EventBody::ToolCall { .. }) {
                     em.event(ev);
@@ -1282,7 +1291,7 @@ fn handle(st: &mut State, spec: &StartSpec, v: &Value, em: &Emitter) -> Vec<Valu
         }
         "item/completed" => {
             let item = &params["item"];
-            register_spawns(st, item, "");
+            register_spawns(st, item, None, em);
             // Commands/patches already emitted a ToolCall at item/started; only the result is needed here, and a patch's diff is taken from completion
             let started_already = matches!(
                 item["type"].as_str(),
@@ -1460,11 +1469,11 @@ fn sub_thread(st: &State, params: &Value) -> Option<String> {
     (t != main).then(|| t.to_string())
 }
 
-/// Subagent threads an item starts, with the id of the ToolCall that stands for each (prefixed when the spawning
-/// thread is itself a subagent). multi_agent reports a spawn as `subAgentActivity` (kind started, call id as item id);
+/// Subagent threads an item starts, with the id of the ToolCall that stands for each.
+/// multi_agent reports a spawn as `subAgentActivity` (kind started, call id as item id);
 /// a `collabAgentToolCall` spawnAgent names them in receiverThreadIds
-fn spawned_threads(item: &Value, pre: &str) -> Vec<(String, String)> {
-    let id = format!("{pre}{}", item["id"].as_str().unwrap_or(""));
+fn spawned_threads(item: &Value) -> Vec<(String, String)> {
+    let id = item["id"].as_str().unwrap_or("").to_string();
     match item["type"].as_str() {
         Some("subAgentActivity") if item["kind"] == "started" => {
             item["agentThreadId"].as_str().map(|t| vec![(t.to_string(), id)]).unwrap_or_default()
@@ -1479,66 +1488,163 @@ fn spawned_threads(item: &Value, pre: &str) -> Vec<(String, String)> {
     }
 }
 
-fn register_spawns(st: &mut State, item: &Value, pre: &str) {
-    for (child, call) in spawned_threads(item, pre) {
-        let s = st.subs.entry(child).or_default();
-        s.spawn_call.get_or_insert(call);
-        if s.name.is_empty() {
-            s.name = item["agentPath"].as_str().and_then(|p| p.rsplit('/').next()).unwrap_or("").to_string();
+fn register_spawns(st: &mut State, item: &Value, parent_sub: Option<&str>, em: &Emitter) {
+    let prompt = item["prompt"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut running_renamed = false;
+    for (child, call) in spawned_threads(item) {
+        let mut meta_name: Option<String> = None;
+        let mut meta_prompt: Option<String> = None;
+        {
+            let s = st.subs.entry(child.clone()).or_default();
+            s.spawn_call.get_or_insert(call);
+            if s.parent_sub.is_none() {
+                s.parent_sub = parent_sub.map(str::to_string);
+            }
+            if s.name.is_empty() {
+                let parsed = item["agentPath"].as_str().and_then(|p| p.rsplit('/').next()).unwrap_or("").to_string();
+                if !parsed.is_empty() {
+                    s.name = parsed.clone();
+                    meta_name = Some(parsed);
+                    if s.turn.is_some() {
+                        running_renamed = true;
+                    }
+                }
+            }
+            if s.prompt.is_none() && prompt.is_some() {
+                s.prompt = prompt.clone();
+                meta_prompt = prompt.clone();
+            }
         }
+        if meta_name.is_some() || meta_prompt.is_some() {
+            em.subagent_meta(&child, |rec| {
+                if let Some(ref name) = meta_name {
+                    if rec.description.is_empty() || rec.description == child {
+                        rec.description = name.clone();
+                    }
+                }
+                if rec.prompt.is_none() && meta_prompt.is_some() {
+                    rec.prompt = meta_prompt.clone();
+                }
+            });
+        }
+    }
+    if running_renamed {
+        publish_tasks(st, em);
     }
 }
 
-/// A subagent thread's notification. Its tool calls are shown (ids with SUB_PREFIX), its last message becomes the
-/// spawn call's result, its tokens count as usage; text deltas, reasoning, plans and its turn events stay out of the
-/// main timeline. A running subagent is a background task, like Claude's: the main turn ends on its own schedule
+/// A subagent thread's notification. Its activity (tools, thinking, intermediate text, plans) is buffered in the
+/// session's read-only subagent inspector rather than flooding the main timeline; its last message answers the
+/// parent's spawn call and its tokens count toward session usage.
 fn sub_notification(st: &mut State, sub: &str, method: &str, params: &Value, em: &Emitter) {
     match method {
         "turn/started" => {
-            let s = st.subs.entry(sub.to_string()).or_default();
-            s.turn = params["turn"]["id"].as_str().map(str::to_string).or(Some(String::new()));
-            s.reply.clear();
-            s.stopped = false;
-            s.started_at = crate::util::now_ms();
+            let now = crate::util::now_ms();
+            let (name, prompt) = {
+                let s = st.subs.entry(sub.to_string()).or_default();
+                s.turn = params["turn"]["id"].as_str().map(str::to_string).or(Some(String::new()));
+                s.reply.clear();
+                s.stopped = false;
+                if s.started_at == 0 {
+                    s.started_at = now;
+                }
+                (
+                    if s.name.is_empty() { sub.to_string() } else { s.name.clone() },
+                    s.prompt.clone(),
+                )
+            };
+            em.subagent_meta(sub, |rec| {
+                rec.status = "running".into();
+                if rec.description.is_empty() {
+                    rec.description = name;
+                }
+                if rec.prompt.is_none() {
+                    rec.prompt = prompt;
+                }
+                if rec.started_at.is_none() {
+                    rec.started_at = Some(now);
+                }
+                rec.ended_at = None;
+                if rec.source.is_none() {
+                    rec.source = Some(format!("thread:{sub}"));
+                }
+            });
             publish_tasks(st, em);
         }
         "turn/completed" => {
             resolve_stale_approvals(st, Some(sub), false, em);
-            let s = st.subs.entry(sub.to_string()).or_default();
-            s.turn = None;
-            let turn = &params["turn"];
-            let status = turn["status"].as_str().unwrap_or("completed");
-            let reply = std::mem::take(&mut s.reply);
-            let stopped = std::mem::take(&mut s.stopped);
-            let name = if s.name.is_empty() { sub.to_string() } else { s.name.clone() };
-            // Only the first turn answers the spawn call; later turns (follow-up input) show their tool calls only
-            if let Some(call) = s.spawn_call.take() {
-                let err = turn["error"]["message"].as_str().unwrap_or("");
-                em.event(EventBody::ToolResult {
-                    id: call,
-                    output: if reply.is_empty() { err.to_string() } else { reply },
-                    is_error: status != "completed",
-                });
-            }
-            // While the main turn waits for it, its result above says enough; otherwise leave a line, as for
-            // Claude's background tasks (format parsed by ChatView)
-            if st.turn_id.is_none() {
-                let st_code = match status {
+            let now = crate::util::now_ms();
+            let (turn_status, st_code, reply, name, spawn_call, parent_sub, tool_uses, total_tokens) = {
+                let s = st.subs.entry(sub.to_string()).or_default();
+                s.turn = None;
+                let turn = &params["turn"];
+                let status = turn["status"].as_str().unwrap_or("completed").to_string();
+                let reply = std::mem::take(&mut s.reply);
+                let stopped = std::mem::take(&mut s.stopped);
+                let name = if s.name.is_empty() { sub.to_string() } else { s.name.clone() };
+                let st_code = match status.as_str() {
                     _ if stopped || status == "interrupted" => "stopped",
                     "completed" => "completed",
                     _ => "failed",
                 };
-                em.event(super::bg_task_event(st_code, &name, true));
+                (
+                    status,
+                    st_code,
+                    reply,
+                    name,
+                    s.spawn_call.take(),
+                    s.parent_sub.clone(),
+                    s.tool_uses,
+                    s.total_tokens,
+                )
+            };
+            em.subagent_meta(sub, |rec| {
+                rec.status = st_code.into();
+                rec.ended_at = Some(now);
+                if tool_uses > 0 {
+                    rec.tool_uses = Some(rec.tool_uses.unwrap_or(0).max(tool_uses));
+                }
+                if total_tokens > 0 {
+                    rec.total_tokens = Some(rec.total_tokens.unwrap_or(0).max(total_tokens));
+                }
+            });
+            // Only the first turn answers the spawn call; later turns (follow-up input) update the subagent inspector only.
+            // Nested subagents route their ToolResult into the parent subagent's inspector rather than leaking onto main chat.
+            if let Some(call) = spawn_call {
+                let err = params["turn"]["error"]["message"].as_str().unwrap_or("");
+                let res = EventBody::ToolResult {
+                    id: call,
+                    output: if reply.is_empty() { err.to_string() } else { reply },
+                    is_error: turn_status != "completed",
+                };
+                if let Some(parent) = parent_sub.as_deref() {
+                    em.subagent_event(parent, res);
+                } else {
+                    em.event(res);
+                }
+            }
+            // While the main turn waits for it, its result above says enough; otherwise leave a line, as for
+            // Claude's background tasks (format parsed by ChatView, carrying taskId for historical replay)
+            if st.turn_id.is_none() && parent_sub.is_none() {
+                em.event(super::bg_task_event_with_id(st_code, &name, true, Some(sub)));
             }
             publish_tasks(st, em);
         }
         "item/started" | "item/completed" => {
             let item = &params["item"];
-            register_spawns(st, item, SUB_PREFIX);
+            register_spawns(st, item, Some(sub), em);
             if item["type"] == "agentMessage" {
                 let text = item["text"].as_str().unwrap_or("").trim();
                 if method == "item/completed" && !text.is_empty() {
                     st.subs.entry(sub.to_string()).or_default().reply = text.to_string();
+                    let mid = item["id"].as_str().unwrap_or("msg").to_string();
+                    em.subagent_event(
+                        sub,
+                        EventBody::AssistantText {
+                            id: mid,
+                            text: text.to_string(),
+                        },
+                    );
                 }
                 return;
             }
@@ -1547,26 +1653,85 @@ fn sub_notification(st: &mut State, sub: &str, method: &str, params: &Value, em:
                 item["type"].as_str(),
                 Some("commandExecution") | Some("mcpToolCall") | Some("collabAgentToolCall") | Some("subAgentActivity")
             );
+            let mut task_changed = false;
             for ev in item_events(item, false) {
-                let ev = match ev {
+                match ev {
                     EventBody::ToolCall { id, name, title, input, diffs } if started || !started_already => {
-                        EventBody::ToolCall { id: format!("{SUB_PREFIX}{id}"), name, title, input, diffs }
+                        let detail = (!title.is_empty()).then(|| crate::util::truncate(&title, 120));
+                        let tool_uses = {
+                            let s = st.subs.entry(sub.to_string()).or_default();
+                            s.tool_uses += 1;
+                            s.activity = Some(name.clone());
+                            s.activity_detail = detail;
+                            s.tool_uses
+                        };
+                        task_changed = true;
+                        em.subagent_meta(sub, |rec| {
+                            rec.tool_uses = Some(rec.tool_uses.unwrap_or(0).max(tool_uses));
+                        });
+                        em.subagent_event(sub, EventBody::ToolCall { id, name, title, input, diffs });
                     }
                     EventBody::ToolResult { id, output, is_error } if !started => {
-                        EventBody::ToolResult { id: format!("{SUB_PREFIX}{id}"), output, is_error }
+                        em.subagent_event(sub, EventBody::ToolResult { id, output, is_error });
                     }
-                    _ => continue,
-                };
-                em.event(ev);
+                    EventBody::Thinking { id, text } if !started => {
+                        em.subagent_event(sub, EventBody::Thinking { id, text });
+                    }
+                    EventBody::Plan { entries, session_scoped } if !started => {
+                        em.subagent_event(sub, EventBody::Plan { entries, session_scoped });
+                    }
+                    _ => {}
+                }
+            }
+            if task_changed {
+                publish_tasks(st, em);
+            }
+        }
+        "turn/plan/updated" => {
+            if let Some(entries) = params["plan"].as_array() {
+                let entries: Vec<PlanEntry> = entries
+                    .iter()
+                    .filter_map(|p| {
+                        Some(PlanEntry {
+                            content: p["step"].as_str()?.to_string(),
+                            status: match p["status"].as_str().unwrap_or("") {
+                                "completed" => "completed",
+                                "inProgress" | "in_progress" => "in_progress",
+                                _ => "pending",
+                            }
+                            .into(),
+                        })
+                    })
+                    .collect();
+                if !entries.is_empty() {
+                    em.subagent_event(sub, EventBody::Plan { entries, session_scoped: false });
+                }
             }
         }
         "thread/tokenUsage/updated" => {
             let tu = &params["tokenUsage"];
             let total = tu["total"].clone();
-            let s = st.subs.entry(sub.to_string()).or_default();
-            let prev = s.last_total.replace(total.clone());
+            let tot = total["totalTokens"].as_u64().unwrap_or_else(|| {
+                total["inputTokens"].as_u64().unwrap_or(0)
+                    + total["outputTokens"].as_u64().unwrap_or(0)
+            });
+            let (prev, changed) = {
+                let s = st.subs.entry(sub.to_string()).or_default();
+                let prev = s.last_total.replace(total.clone());
+                let changed = tot > s.total_tokens;
+                if changed {
+                    s.total_tokens = tot;
+                }
+                (prev, changed)
+            };
             if let Some(ev) = usage_delta_with_last(&total, prev.as_ref(), &tu["last"]) {
                 em.event(ev);
+            }
+            if changed {
+                em.subagent_meta(sub, |rec| {
+                    rec.total_tokens = Some(rec.total_tokens.unwrap_or(0).max(tot));
+                });
+                publish_tasks(st, em);
             }
         }
         _ => {}
@@ -1586,6 +1751,12 @@ fn publish_tasks(st: &State, em: &Emitter) {
             started_at: s.started_at,
             output_file: None,
             unstoppable: false,
+            tool_use_id: s.spawn_call.clone(),
+            activity: s.activity.clone(),
+            activity_detail: s.activity_detail.clone(),
+            tool_uses: (s.tool_uses > 0).then_some(s.tool_uses),
+            total_tokens: (s.total_tokens > 0).then_some(s.total_tokens),
+            inspectable: true,
         })
         .collect();
     tasks.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
@@ -2040,6 +2211,7 @@ mod tests {
         let t = tasks();
         assert_eq!(t.len(), 1);
         assert_eq!((t[0].id.as_str(), t[0].kind.as_str(), t[0].description.as_str()), ("sub", "local_agent", "late_ok"));
+        assert!(t[0].inspectable);
         for v in [
             note("item/started", "sub", json!({"item":{"type":"commandExecution","id":"exec-1","command":"/bin/bash -lc 'sleep 15; echo LATE-OK'","status":"inProgress"}})),
             note("item/agentMessage/delta", "sub", json!({"itemId":"m2","delta":"x"})),
@@ -2057,15 +2229,23 @@ mod tests {
         let evs = evs();
         let bodies: Vec<&EventBody> = evs.iter().map(|e| &e.body).collect();
         assert!(bodies.iter().any(|b| matches!(b, EventBody::ToolCall { id, name, title, .. } if id == "call_1" && name == "spawn_agent" && title == "late_ok")));
-        assert!(bodies.iter().any(|b| matches!(b, EventBody::ToolCall { id, .. } if id == "cx-sub:exec-1")));
-        assert!(bodies.iter().any(|b| matches!(b, EventBody::ToolResult { id, output, .. } if id == "cx-sub:exec-1" && output == "LATE-OK\n")));
+        // Subagent tool calls stay out of the main timeline and live in `session.taskEvents`
+        assert!(!bodies.iter().any(|b| matches!(b, EventBody::ToolCall { id, .. } if id.starts_with("cx-sub:"))));
         assert!(bodies.iter().any(|b| matches!(b, EventBody::ToolResult { id, output, is_error: false } if id == "call_1" && output == "LATE-OK")));
-        assert!(bodies.iter().any(|b| matches!(b, EventBody::System { text, detail: Some(d) } if text == "Background task completed: subagent late_ok" && d.key == "bgTask.completed")));
+        assert!(bodies.iter().any(|b| matches!(b, EventBody::System { text, detail: Some(d) } if text == "Background task completed: subagent late_ok" && d.key == "bgTask.completed" && d.params.get("taskId").and_then(|v| v.as_str()) == Some("sub"))));
         // The subagent's reply is the spawn result, not a main-thread message
         assert_eq!(bodies.iter().filter(|b| matches!(b, EventBody::AssistantText { .. })).count(), 1);
         let usage: u64 = bodies.iter().filter_map(|b| match b { EventBody::Usage { usage } => Some(usage.input_tokens), _ => None }).sum();
         assert_eq!(usage, 250);
         assert_eq!(bodies.iter().filter(|b| matches!(b, EventBody::TurnEnd { .. })).count(), 1);
+
+        let sub_resp = hub.task_events("s", "sub", None).unwrap();
+        assert_eq!(sub_resp.status, "completed");
+        assert_eq!(sub_resp.tool_uses, Some(1));
+        assert_eq!(sub_resp.total_tokens, Some(260));
+        assert!(sub_resp.events.iter().any(|e| matches!(&e.body, EventBody::ToolCall { id, .. } if id == "exec-1")));
+        assert!(sub_resp.events.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "exec-1" && output == "LATE-OK\n")));
+        assert!(sub_resp.events.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "LATE-OK")));
     }
 
     #[test]
@@ -2729,5 +2909,51 @@ mod tests {
             })
             .collect();
         assert_eq!(compacts, vec![("start".into(), None), ("done".into(), Some("auto".into()))]);
+    }
+
+    #[test]
+    fn late_register_spawns_updates_meta_and_nested_subagent_stays_off_main_timeline() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let sp = spec();
+        let mut st = State { thread_id: Some("main".into()), ..Default::default() };
+
+        // 1) Subagent turn/started arrives BEFORE parent register_spawns -> placeholder description is thread id
+        handle(&mut st, &sp, &note("turn/started", "sub_late", json!({"turn":{"id":"st1"}})), &em);
+        assert_eq!(hub.task_events("s", "sub_late", None).unwrap().description, "sub_late");
+
+        // Parent later emits spawn item with agentPath and prompt -> updates description & prompt in subagent_meta
+        handle(
+            &mut st,
+            &sp,
+            &note(
+                "item/started",
+                "main",
+                json!({"item":{"type":"subAgentActivity","id":"call_parent","kind":"started","agentThreadId":"sub_late","agentPath":"/root/explorer","prompt":"Audit proto types"}}),
+            ),
+            &em,
+        );
+        let updated = hub.task_events("s", "sub_late", None).unwrap();
+        assert_eq!(updated.description, "explorer");
+        assert_eq!(updated.prompt.as_deref(), Some("Audit proto types"));
+
+        // 2) Nested subagent spawned inside `sub_late`: completion routes ToolResult into `sub_late` inspector, NOT main timeline
+        handle(
+            &mut st,
+            &sp,
+            &note(
+                "item/started",
+                "sub_late",
+                json!({"item":{"type":"subAgentActivity","id":"call_nested","kind":"started","agentThreadId":"sub_child","agentPath":"/root/helper"}}),
+            ),
+            &em,
+        );
+        handle(&mut st, &sp, &note("turn/started", "sub_child", json!({"turn":{"id":"ct1"}})), &em);
+        handle(&mut st, &sp, &note("item/completed", "sub_child", json!({"item":{"type":"agentMessage","id":"cm1","text":"CHILD-DONE"}})), &em);
+        handle(&mut st, &sp, &note("turn/completed", "sub_child", json!({"turn":{"id":"ct1","status":"completed"}})), &em);
+
+        let main_evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(!main_evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id.contains("call_nested"))));
+        let parent_sub = hub.task_events("s", "sub_late", None).unwrap();
+        assert!(parent_sub.events.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, is_error: false } if id == "call_nested" && output == "CHILD-DONE")));
     }
 }

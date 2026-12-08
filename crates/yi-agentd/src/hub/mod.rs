@@ -350,10 +350,48 @@ impl TurnRt {
     }
 }
 
+/// Maximum live events retained in memory per subagent (tail window)
+pub(crate) const MAX_SUBAGENT_LIVE_EVENTS: usize = 500;
+
+/// In-memory live/recent subagent record for `session.taskEvents` (never persisted to SQLite).
+#[derive(Debug, Clone, Default)]
+pub struct SubagentRecord {
+    pub task_id: String,
+    pub description: String,
+    pub prompt: Option<String>,
+    /// "running" | "completed" | "failed" | "stopped"
+    pub status: String,
+    pub started_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub tool_uses: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub output_file: Option<String>,
+    pub source: Option<String>,
+    pub aliases: Vec<String>,
+    pub events: VecDeque<Event>,
+    pub truncated: bool,
+    pub next_seq: i64,
+}
+
+impl SubagentRecord {
+    pub fn push_event(&mut self, ts: i64, body: EventBody) {
+        self.next_seq += 1;
+        if self.events.len() >= MAX_SUBAGENT_LIVE_EVENTS {
+            self.events.pop_front();
+            self.truncated = true;
+        }
+        self.events.push_back(Event {
+            seq: self.next_seq,
+            ts,
+            body,
+        });
+    }
+}
+
 /// Per-session runtime state.
 ///
 /// Strict lock hierarchy (never invert, never hold `proc` and `turn` together, never acquire `info`/`store`/`sessions`/`emit` under `proc` or `turn`):
-/// `delivery_lock -> persist_lock -> queue / info -> proc | turn | activity_push`
+/// `delivery_lock -> persist_lock -> queue / info -> proc | turn | activity_push | subagents`
 struct SessionRt {
     info: Mutex<SessionInfo>,
     proc: Mutex<ProcessRt>,
@@ -363,6 +401,8 @@ struct SessionRt {
     term: Mutex<VecDeque<u8>>,
     /// Throttle for activity-only broadcasts: when the last one went out, and whether a trailing one is scheduled
     activity_push: Mutex<(i64, bool)>,
+    /// In-memory live/recent subagent activity keyed by taskId (leaf lock, never persisted)
+    subagents: Mutex<HashMap<String, SubagentRecord>>,
     /// Serializes message delivery / queue dispatch with in-place worktree migration
     delivery_lock: Mutex<()>,
     /// Serializes `SessionInfo` persistence and `session.updated` broadcasts with event commits and deletes
@@ -428,6 +468,7 @@ impl SessionRt {
             queue,
             term,
             activity_push: _,
+            subagents,
             delivery_lock: _,
             persist_lock: _,
             watch_active,
@@ -445,6 +486,7 @@ impl SessionRt {
         proc.lock().unwrap().reset(kind);
         watch_active.store(false, Ordering::Relaxed);
         if matches!(kind, ResetKind::Clear) {
+            subagents.lock().unwrap().clear();
             branch_naming_hint_sent.store(false, Ordering::Release);
             if title_auto.load(Ordering::Acquire) {
                 title_naming_hint_sent.store(false, Ordering::Release);
@@ -2193,6 +2235,226 @@ impl Hub {
         let tx = self.running_tx(&rt).ok_or_else(|| AppError::i18n("session.ended", "Session has ended"))?;
         tx.send(AdapterCmd::StopTask(task_id.to_string()))
             .map_err(|_| AppError::i18n("session.ended", "Session has ended").into())
+    }
+
+    /// Read structured read-only activity for a running or historical subagent (`session.taskEvents`).
+    pub fn task_events(&self, id: &str, task_id: &str, limit: Option<usize>) -> Result<TaskEventsResponse> {
+        if !crate::adapters::is_valid_task_id(task_id) {
+            return Err(AppError::coded(
+                error_codes::INVALID_PARAMS,
+                "bgTask.invalidId",
+                "Invalid background task identifier",
+            )
+            .into());
+        }
+        let rt = self.get(id)?;
+        let info = rt.info.lock().unwrap().clone();
+        let mem = {
+            let map = rt.subagents.lock().unwrap();
+            map.get(task_id)
+                .or_else(|| map.values().find(|r| r.aliases.iter().any(|a| a == task_id)))
+                .cloned()
+        };
+        let canonical_id = mem
+            .as_ref()
+            .map(|m| m.task_id.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(task_id);
+        let bg_task = info
+            .background_tasks
+            .iter()
+            .find(|t| t.id == canonical_id || t.id == task_id || t.tool_use_id.as_deref() == Some(task_id))
+            .cloned();
+        let cap = limit.unwrap_or(300).clamp(1, MAX_SUBAGENT_LIVE_EVENTS);
+        let data_dir = info
+            .account_id
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .map(|aid| self.accounts.profile_home(info.tool, aid));
+
+        let mem_events = |m: &SubagentRecord| -> (Vec<Event>, bool) {
+            let total = m.events.len();
+            if total > cap {
+                (m.events.iter().skip(total - cap).cloned().collect(), true)
+            } else {
+                (m.events.iter().cloned().collect(), m.truncated)
+            }
+        };
+
+        let mut resp = TaskEventsResponse {
+            task_id: canonical_id.to_string(),
+            tool: info.tool,
+            status: if bg_task.is_some() {
+                "running".into()
+            } else {
+                mem.as_ref()
+                    .map(|m| m.status.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".into())
+            },
+            description: bg_task
+                .as_ref()
+                .map(|b| b.description.clone())
+                .filter(|d| !d.is_empty())
+                .or_else(|| mem.as_ref().map(|m| m.description.clone()).filter(|d| !d.is_empty()))
+                .unwrap_or_default(),
+            prompt: mem.as_ref().and_then(|m| m.prompt.clone()),
+            started_at: bg_task
+                .as_ref()
+                .map(|b| b.started_at)
+                .or_else(|| mem.as_ref().and_then(|m| m.started_at)),
+            ended_at: if bg_task.is_some() {
+                None
+            } else {
+                mem.as_ref().and_then(|m| m.ended_at)
+            },
+            tool_uses: bg_task
+                .as_ref()
+                .and_then(|b| b.tool_uses)
+                .or_else(|| mem.as_ref().and_then(|m| m.tool_uses)),
+            total_tokens: bg_task
+                .as_ref()
+                .and_then(|b| b.total_tokens)
+                .or_else(|| mem.as_ref().and_then(|m| m.total_tokens)),
+            missing: false,
+            truncated: false,
+            source: mem.as_ref().and_then(|m| m.source.clone()),
+            events: vec![],
+        };
+
+        match info.tool {
+            ToolKind::Claude => {
+                let out_file = bg_task
+                    .as_ref()
+                    .and_then(|b| b.output_file.as_deref())
+                    .or_else(|| mem.as_ref().and_then(|m| m.output_file.as_deref()));
+                let disk_path = crate::history::find_claude_subagent_file(
+                    data_dir.as_deref(),
+                    info.external_id.as_deref(),
+                    canonical_id,
+                    out_file,
+                );
+                let disk = disk_path
+                    .as_deref()
+                    .and_then(|p| crate::history::read_claude_subagent_log(p, cap).ok());
+                if let Some(d) = disk {
+                    if !d.events.is_empty() || mem.as_ref().is_none_or(|m| m.events.is_empty()) {
+                        resp.events = d.events;
+                        resp.truncated = d.truncated;
+                    } else if let Some(m) = mem.as_ref() {
+                        let (evs, tr) = mem_events(m);
+                        resp.events = evs;
+                        resp.truncated = tr;
+                    }
+                    if resp.prompt.is_none() {
+                        resp.prompt = d.prompt;
+                    }
+                    if resp.started_at.is_none() {
+                        resp.started_at = d.started_at;
+                    }
+                    if resp.status != "running" && resp.ended_at.is_none() {
+                        resp.ended_at = d.ended_at;
+                    }
+                    if d.tool_uses > 0 {
+                        resp.tool_uses = Some(resp.tool_uses.unwrap_or(0).max(d.tool_uses));
+                    }
+                    if let Some(tok) = d.total_tokens {
+                        resp.total_tokens = Some(resp.total_tokens.unwrap_or(0).max(tok));
+                    }
+                    if d.source.is_some() {
+                        resp.source = d.source;
+                    }
+                    if resp.status == "unknown" {
+                        resp.status = "completed".into();
+                    }
+                } else if let Some(m) = mem.as_ref().filter(|m| !m.events.is_empty()) {
+                    let (evs, tr) = mem_events(m);
+                    resp.events = evs;
+                    resp.truncated = tr;
+                } else if bg_task.is_none() {
+                    resp.missing = true;
+                }
+            }
+            ToolKind::Codex => {
+                if let Some(m) = mem.as_ref().filter(|m| !m.events.is_empty()) {
+                    let (evs, tr) = mem_events(m);
+                    resp.events = evs;
+                    resp.truncated = tr;
+                    if resp.source.is_none() {
+                        resp.source = Some(format!("thread:{canonical_id}"));
+                    }
+                } else if let Some(p) = crate::history::find_codex_subagent_file(data_dir.as_deref(), canonical_id) {
+                    if let Ok(d) = crate::history::read_codex_subagent_log(&p, cap) {
+                        resp.events = d.events;
+                        resp.truncated = d.truncated;
+                        if resp.prompt.is_none() {
+                            resp.prompt = d.prompt;
+                        }
+                        if resp.started_at.is_none() {
+                            resp.started_at = d.started_at;
+                        }
+                        if resp.status != "running" && resp.ended_at.is_none() {
+                            resp.ended_at = d.ended_at;
+                        }
+                        if d.tool_uses > 0 {
+                            resp.tool_uses = Some(resp.tool_uses.unwrap_or(0).max(d.tool_uses));
+                        }
+                        if let Some(tok) = d.total_tokens {
+                            resp.total_tokens = Some(resp.total_tokens.unwrap_or(0).max(tok));
+                        }
+                        resp.source = d.source;
+                        if resp.status == "unknown" {
+                            resp.status = "completed".into();
+                        }
+                    } else if bg_task.is_none() {
+                        resp.missing = true;
+                    }
+                } else if bg_task.is_none() {
+                    resp.missing = true;
+                }
+            }
+            ToolKind::Antigravity => {
+                if let Some(d) = crate::adapters::acp::read_agy_subagent_log(canonical_id, cap) {
+                    resp.events = d.events;
+                    resp.truncated = d.truncated;
+                    if resp.prompt.is_none() {
+                        resp.prompt = d.prompt;
+                    }
+                    if resp.started_at.is_none() {
+                        resp.started_at = d.started_at;
+                    }
+                    if resp.status != "running" && resp.ended_at.is_none() {
+                        resp.ended_at = d.ended_at;
+                    }
+                    if d.tool_uses > 0 {
+                        resp.tool_uses = Some(resp.tool_uses.unwrap_or(0).max(d.tool_uses));
+                    }
+                    if let Some(tok) = d.total_tokens {
+                        resp.total_tokens = Some(resp.total_tokens.unwrap_or(0).max(tok));
+                    }
+                    resp.source = d.source;
+                    if resp.status == "unknown" {
+                        resp.status = "completed".into();
+                    }
+                } else if let Some(m) = mem.as_ref().filter(|m| !m.events.is_empty()) {
+                    let (evs, tr) = mem_events(m);
+                    resp.events = evs;
+                    resp.truncated = tr;
+                } else if bg_task.is_none() {
+                    resp.missing = true;
+                }
+            }
+            _ => {
+                if let Some(m) = mem.as_ref().filter(|m| !m.events.is_empty()) {
+                    let (evs, tr) = mem_events(m);
+                    resp.events = evs;
+                    resp.truncated = tr;
+                } else if bg_task.is_none() {
+                    resp.missing = true;
+                }
+            }
+        }
+        Ok(resp)
     }
 
     /// Restart an exited session (without sending a message), to view an ACP tool's history or reopen a terminal
@@ -4245,6 +4507,7 @@ fn new_rt(info: SessionInfo) -> SessionRt {
         queue: Mutex::new(VecDeque::new()),
         term: Mutex::new(VecDeque::new()),
         activity_push: Mutex::new((0, false)),
+        subagents: Mutex::new(HashMap::new()),
         delivery_lock: Mutex::new(()),
         persist_lock: Mutex::new(()),
         watch_active: AtomicBool::new(false),

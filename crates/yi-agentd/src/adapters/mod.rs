@@ -368,8 +368,26 @@ pub fn question_options() -> Vec<yi_proto::PermissionOption> {
     ]
 }
 
+/// Validate a subagent / background task identifier before using it in disk path lookups.
+/// Restricts characters to `[A-Za-z0-9._-]` (rejecting `:`, `/`, `\`, spaces, `.`, and `..`) so
+/// `Path::join` cannot traverse directories or switch Windows drive prefixes (e.g. `C:foo`).
+pub fn is_valid_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id != "."
+        && !id.contains("..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 /// Emit a structured background-task status notice (used by Claude, Codex, and Antigravity).
 pub fn bg_task_event(status: &str, what: &str, subagent: bool) -> yi_proto::EventBody {
+    bg_task_event_with_id(status, what, subagent, None)
+}
+
+/// Emit a structured background-task status notice optionally tagged with `taskId` for historical replay.
+pub fn bg_task_event_with_id(status: &str, what: &str, subagent: bool, task_id: Option<&str>) -> yi_proto::EventBody {
     let (key, label) = match status {
         "completed" => ("bgTask.completed", "Background task completed"),
         "failed" => ("bgTask.failed", "Background task failed"),
@@ -380,10 +398,13 @@ pub fn bg_task_event(status: &str, what: &str, subagent: bool) -> yi_proto::Even
             } else {
                 format!("Background task {other}: {what}")
             };
-            let detail = yi_proto::ErrorDetail::new("bgTask.other")
+            let mut detail = yi_proto::ErrorDetail::new("bgTask.other")
                 .param("status", other)
                 .param("what", what)
                 .param("subagent", subagent);
+            if let Some(tid) = task_id.filter(|s| !s.is_empty()) {
+                detail = detail.param("taskId", tid);
+            }
             return yi_proto::EventBody::system_coded(detail, text);
         }
     };
@@ -392,9 +413,12 @@ pub fn bg_task_event(status: &str, what: &str, subagent: bool) -> yi_proto::Even
     } else {
         format!("{label}: {what}")
     };
-    let detail = yi_proto::ErrorDetail::new(key)
+    let mut detail = yi_proto::ErrorDetail::new(key)
         .param("what", what)
         .param("subagent", subagent);
+    if let Some(tid) = task_id.filter(|s| !s.is_empty()) {
+        detail = detail.param("taskId", tid);
+    }
     yi_proto::EventBody::system_coded(detail, text)
 }
 

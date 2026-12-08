@@ -1513,6 +1513,7 @@ async fn watch_active_holds_deferred_restart_and_release_until_wakeup_settles() 
         started_at: 1,
         output_file: None,
         unstoppable: true,
+        ..Default::default()
     };
     em.background_tasks(vec![task]);
     em.watch_active(true);
@@ -1579,6 +1580,7 @@ fn account_switch_defers_while_idle_with_background_tasks_or_watch() {
             started_at: 1,
             output_file: None,
             unstoppable: true,
+            ..Default::default()
         }];
     }
     hub.apply_account_switch(&rt, &stored_b, "host_switched", true, true);
@@ -5676,6 +5678,7 @@ async fn console_mcp_worktree_enter_defers_while_running_and_prefixes_slug() {
         started_at: 1,
         output_file: None,
         unstoppable: true,
+        ..Default::default()
     }]);
     em.event(EventBody::TurnEnd { stop_reason: Some("end_turn".into()), model: None });
     assert!(hub.info("s-wt").unwrap().worktree.is_none(), "tasks_left must hold migration");
@@ -7006,4 +7009,100 @@ async fn side_chat_auto_rename_hint_and_guards() {
         .unwrap();
     assert_eq!(verbal["isError"], false, "{verbal}");
     assert_eq!(hub.info(sid_off).unwrap().title, "口头改名生效");
+}
+
+#[test]
+fn task_events_validation_missing_and_memory_lifecycle() {
+    let (hub, em, _rx) = test_emitter();
+    {
+        let rt = hub.get("s").unwrap();
+        rt.info.lock().unwrap().tool = ToolKind::Codex;
+    }
+
+    // 1) Invalid task IDs (including Windows drive prefixes and `.`) are rejected with bgTask.invalidId
+    for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "bad id", "a..b", "C:foo", "D:bar", "a:b"] {
+        let err = hub.task_events("s", bad, None).unwrap_err();
+        let ae = err.downcast_ref::<AppError>().expect("AppError");
+        assert_eq!(ae.detail.as_ref().unwrap().key, "bgTask.invalidId", "bad={bad}");
+    }
+
+    // 2) Unknown task returns missing = true without error
+    let missing = hub.task_events("s", "unknown-task-1", None).unwrap();
+    assert!(missing.missing);
+    assert!(missing.events.is_empty());
+
+    // 3) Live memory events + alias lookup + tail limit + status transition
+    em.subagent_meta("sub-1", |r| {
+        r.description = "Explore codebase".into();
+        r.prompt = Some("Inspect crates/proto".into());
+        r.status = "running".into();
+        r.started_at = Some(1000);
+        r.tool_uses = Some(2);
+        r.total_tokens = Some(1500);
+    });
+    em.subagent_alias("toolu_spawn_1", "sub-1");
+    for i in 0..4 {
+        em.subagent_event(
+            "sub-1",
+            EventBody::ToolCall {
+                id: format!("c{i}"),
+                name: "Read".into(),
+                title: format!("file_{i}.rs"),
+                input: json!({}),
+                diffs: vec![],
+            },
+        );
+    }
+
+    let by_alias = hub.task_events("s", "toolu_spawn_1", Some(2)).unwrap();
+    assert!(!by_alias.missing);
+    assert!(by_alias.truncated);
+    assert_eq!(by_alias.events.len(), 2);
+    assert_eq!(by_alias.status, "running");
+    assert_eq!(by_alias.description, "Explore codebase");
+    assert_eq!(by_alias.prompt.as_deref(), Some("Inspect crates/proto"));
+    assert_eq!(by_alias.total_tokens, Some(1500));
+
+    em.subagent_meta("sub-1", |r| {
+        r.status = "completed".into();
+        r.ended_at = Some(5000);
+    });
+    let done = hub.task_events("s", "sub-1", Some(10)).unwrap();
+    assert_eq!(done.status, "completed");
+    assert_eq!(done.ended_at, Some(5000));
+    assert!(!done.truncated);
+    assert_eq!(done.events.len(), 4);
+
+    // 4) subagent_alias merges both non-empty event buffers in order and preserves tool_uses/total_tokens/source
+    em.subagent_meta("tmp_tu", |r| {
+        r.tool_uses = Some(3);
+        r.total_tokens = Some(900);
+        r.source = Some("subagents/agent-real.jsonl".into());
+    });
+    em.subagent_event(
+        "tmp_tu",
+        EventBody::ToolCall { id: "early".into(), name: "Read".into(), title: "a.rs".into(), input: json!({}), diffs: vec![] },
+    );
+    em.subagent_meta("real_task", |r| {
+        r.tool_uses = Some(2);
+        r.total_tokens = Some(400);
+    });
+    em.subagent_event(
+        "real_task",
+        EventBody::ToolCall { id: "late".into(), name: "Bash".into(), title: "cargo test".into(), input: json!({}), diffs: vec![] },
+    );
+    em.subagent_alias("tmp_tu", "real_task");
+    let merged = hub.task_events("s", "real_task", Some(10)).unwrap();
+    assert_eq!(merged.tool_uses, Some(3));
+    assert_eq!(merged.total_tokens, Some(900));
+    assert_eq!(merged.source.as_deref(), Some("subagents/agent-real.jsonl"));
+    let ids: Vec<(&str, i64)> = merged
+        .events
+        .iter()
+        .filter_map(|e| match &e.body {
+            EventBody::ToolCall { id, .. } => Some((id.as_str(), e.seq)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, vec![("early", 1), ("late", 2)]);
 }

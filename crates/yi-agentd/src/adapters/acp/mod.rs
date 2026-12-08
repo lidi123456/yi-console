@@ -12,6 +12,7 @@ mod tests;
 
 pub use antigravity::antigravity_models;
 pub(crate) use antigravity::extract_created_subagent_ids as extract_agy_subagent_ids;
+pub(crate) use antigravity::read_agy_subagent_log;
 pub(crate) use cursor::config_params;
 pub use cursor::is_compact_command;
 

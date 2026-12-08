@@ -1271,11 +1271,15 @@ mod model_config_tests {
         assert!(hub.info("s").unwrap().background_tasks.is_empty());
 
         let evs = hub.store.events_since("s", 0, 100).unwrap();
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { name, .. } if name == "generate_image")));
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id.starts_with("agy-sub:") && output.contains("/tmp/cat.png"))));
+        // Subagent tool calls stay out of the main timeline and live in `read_agy_subagent_log_in`
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::ToolCall { name, .. } if name == "generate_image")));
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id.starts_with("agy-sub:"))));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "tc-sub-1" && output == "Image saved at /tmp/cat.png")));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text == "Here is your image: ![cat](/tmp/cat.png)")));
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, .. } if text == "Background task completed: subagent Image Generator")));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::System { text, detail: Some(d) } if text == "Background task completed: subagent Image Generator" && d.params.get("taskId").and_then(|v| v.as_str()) == Some(sub_id))));
+        let sub_log = read_agy_subagent_log_in(&root, sub_id, 100).unwrap();
+        assert!(sub_log.events.iter().any(|e| matches!(&e.body, EventBody::ToolCall { name, .. } if name == "generate_image")));
+        assert!(sub_log.events.iter().any(|e| matches!(&e.body, EventBody::ToolResult { output, .. } if output.contains("/tmp/cat.png"))));
         // The finished line comes before the wakeup reply
         let done = evs.iter().position(|e| matches!(&e.body, EventBody::System { .. })).unwrap();
         let reply = evs.iter().position(|e| matches!(&e.body, EventBody::AssistantText { text, .. } if text.starts_with("Here is"))).unwrap();
@@ -1388,7 +1392,7 @@ mod model_config_tests {
             json!({"type":"PLANNER_RESPONSE","status":"DONE","content":"Running in the background, waiting."}),
         ];
         write_agy_steps(&root, "s1", &sub);
-        let calls = HashMap::from([("tc".to_string(), AgyPendingCall { seq: 1, name: "invoke_subagent".into(), target_subagent: None, desc: String::new() })]);
+        let calls = HashMap::from([("tc".to_string(), AgyPendingCall { seq: 1, name: "invoke_subagent".into(), target_subagent: None, desc: String::new(), input: json!({}) })]);
         let mut watch = AgyWatch::new("p1".into(), root.clone(), 0, 4, Some("end_turn".into()), calls, HashMap::new(), true);
         let spec = agy_test_spec();
         let (mut next_id, mut pending) = (1, HashMap::new());
@@ -1402,8 +1406,10 @@ mod model_config_tests {
         assert!(matches!(step_agy_watch(&mut watch, &spec, &em, &mut next_id, &mut pending), AgyStep::Wait));
         assert!(watch.subagents["s1"].done);
         let evs = hub.store.events_since("s", 0, 100).unwrap();
-        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "agy-sub:s1:1:0" && output == "SUB-DONE-42")));
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id.starts_with("agy-sub:"))));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "tc" && output == "SUB-DONE-42")));
+        let sub_log = read_agy_subagent_log_in(&root, "s1", 100).unwrap();
+        assert!(sub_log.events.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "agy-sub:s1:1:0" && output == "SUB-DONE-42")));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -3523,7 +3529,7 @@ mod model_config_tests {
 
         let calls = HashMap::from([(
             "tc-det".to_string(),
-            AgyPendingCall { seq: 1, name: "invoke_subagent".into(), target_subagent: None, desc: "Detached".into() },
+            AgyPendingCall { seq: 1, name: "invoke_subagent".into(), target_subagent: None, desc: "Detached".into(), input: json!({}) },
         )]);
         let mut st = State { session_id: Some(parent_id.into()), agy: AgyState { enabled: true, ..Default::default() }, ..Default::default() };
         let mut watch = AgyWatch::new(parent_id.into(), root.path().to_path_buf(), 0, 4, Some("end_turn".into()), calls, HashMap::new(), true);
@@ -3554,9 +3560,9 @@ mod model_config_tests {
     #[test]
     fn antigravity_parallel_invoke_subagent_binds_deterministically() {
         let mut calls = HashMap::from([
-            ("tc-3".to_string(), AgyPendingCall { seq: 3, name: "invoke_subagent".into(), target_subagent: None, desc: "Gamma".into() }),
-            ("tc-1".to_string(), AgyPendingCall { seq: 1, name: "invoke_subagent".into(), target_subagent: None, desc: "Alpha".into() }),
-            ("tc-2".to_string(), AgyPendingCall { seq: 2, name: "invoke_subagent".into(), target_subagent: None, desc: "Beta".into() }),
+            ("tc-3".to_string(), AgyPendingCall { seq: 3, name: "invoke_subagent".into(), target_subagent: None, desc: "Gamma".into(), input: json!({}) }),
+            ("tc-1".to_string(), AgyPendingCall { seq: 1, name: "invoke_subagent".into(), target_subagent: None, desc: "Alpha".into(), input: json!({}) }),
+            ("tc-2".to_string(), AgyPendingCall { seq: 2, name: "invoke_subagent".into(), target_subagent: None, desc: "Beta".into(), input: json!({}) }),
         ]);
         // Out-of-order GENERIC completions match strictly by Role/desc
         bind_agy_pending_subagent_call(&mut calls, "sub-g", Some("invoke_subagent"), Some(&json!({"Role":"Gamma"})));
@@ -3568,9 +3574,9 @@ mod model_config_tests {
 
         // Identical/empty descriptions fall back deterministically to monotonic seq order
         let mut fifo = HashMap::from([
-            ("tc-z".to_string(), AgyPendingCall { seq: 10, name: "invoke_subagent".into(), target_subagent: None, desc: String::new() }),
-            ("tc-y".to_string(), AgyPendingCall { seq: 11, name: "invoke_subagent".into(), target_subagent: None, desc: String::new() }),
-            ("tc-x".to_string(), AgyPendingCall { seq: 12, name: "invoke_subagent".into(), target_subagent: None, desc: String::new() }),
+            ("tc-z".to_string(), AgyPendingCall { seq: 10, name: "invoke_subagent".into(), target_subagent: None, desc: String::new(), input: json!({}) }),
+            ("tc-y".to_string(), AgyPendingCall { seq: 11, name: "invoke_subagent".into(), target_subagent: None, desc: String::new(), input: json!({}) }),
+            ("tc-x".to_string(), AgyPendingCall { seq: 12, name: "invoke_subagent".into(), target_subagent: None, desc: String::new(), input: json!({}) }),
         ]);
         bind_agy_pending_subagent_call(&mut fifo, "sub-1", Some("invoke_subagent"), None);
         bind_agy_pending_subagent_call(&mut fifo, "sub-2", Some("invoke_subagent"), None);
@@ -5366,5 +5372,51 @@ mod model_config_tests {
         assert!(st.qoder.orphaned_prompts.contains(&id6));
         assert!(st.ready_to_prompt());
         assert_eq!(count_turn_ends(&hub, "s"), 2);
+    }
+
+    #[test]
+    fn stop_agy_subagent_records_stopped_meta_and_drops_internal_results() {
+        let (hub, em, _rx) = crate::hub::test_emitter();
+        let mut st = State::default();
+        let mut tracker = AgySubagentTracker {
+            desc: "Codebase Researcher".into(),
+            started_at: 1000,
+            tool_uses: 3,
+            total_tokens: 1500,
+            ..Default::default()
+        };
+        tracker.lane.push_open("agy-sub:sub1:0:0".into(), "read_file".into(), json!({"Path": "a.rs"}));
+        st.agy.prompt_sub_order.push("sub1".into());
+        st.agy.prompt_subs.insert("sub1".into(), tracker);
+        st.agy.pending_calls.insert(
+            "parent_call_1".into(),
+            AgyPendingCall {
+                seq: 1,
+                name: "invoke_subagent".into(),
+                target_subagent: Some("sub1".into()),
+                desc: "Codebase Researcher".into(),
+                input: json!({"Role": "Codebase Researcher"}),
+            },
+        );
+
+        let cancel = stop_agy_subagent(&mut st, &em, "sub1");
+        assert!(cancel.is_some());
+
+        // Main timeline must NOT receive orphaned `agy-sub:` ToolResult, only parent call result + bgTask.stopped
+        let evs = hub.store.events_since("s", 0, 100).unwrap();
+        assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id.starts_with("agy-sub:"))));
+        assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, is_error: true, .. } if id == "parent_call_1")));
+        assert!(evs.iter().any(|e| matches!(
+            &e.body,
+            EventBody::System { detail: Some(d), .. }
+                if d.key == "bgTask.stopped" && d.params.get("taskId") == Some(&json!("sub1"))
+        )));
+
+        // Hub metadata must record status="stopped" & description (never defaulting to "completed")
+        let resp = hub.task_events("s", "sub1", None).unwrap();
+        assert_eq!(resp.status, "stopped");
+        assert_eq!(resp.description, "Codebase Researcher");
+        assert_eq!(resp.tool_uses, Some(3));
+        assert_eq!(resp.total_tokens, Some(1500));
     }
 }

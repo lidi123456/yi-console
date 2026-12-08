@@ -5,6 +5,7 @@
   "subagentTaskDone": "子 agent 完成",
   "subagentTaskFailed": "子 agent 失败",
   "subagentTaskStopped": "子 agent 已停止",
+  "inspectSubagent": "查看过程",
   "backgroundTask": "后台命令 {{v}}",
   "resumed": "，已恢复",
   "sessionProcessEndedSendingA": "会话进程已结束，发送消息会自动恢复",

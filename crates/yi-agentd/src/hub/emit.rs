@@ -331,6 +331,122 @@ impl Emitter {
         }
     }
 
+    /// Update in-memory metadata for a subagent tracked by this session (never persisted to SQLite).
+    pub fn subagent_meta(&self, task_id: &str, f: impl FnOnce(&mut super::SubagentRecord)) {
+        if task_id.is_empty() {
+            return;
+        }
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
+            return;
+        };
+        let mut map = rt.subagents.lock().unwrap();
+        let rec = map.entry(task_id.to_string()).or_insert_with(|| super::SubagentRecord {
+            task_id: task_id.to_string(),
+            ..Default::default()
+        });
+        f(rec);
+    }
+
+    /// Append one structured event to a subagent's live read-only activity buffer (never touches SQLite).
+    pub fn subagent_event(&self, task_id: &str, body: EventBody) {
+        if task_id.is_empty() {
+            return;
+        }
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
+            return;
+        };
+        let ts = now_ms();
+        let mut map = rt.subagents.lock().unwrap();
+        let rec = map.entry(task_id.to_string()).or_insert_with(|| super::SubagentRecord {
+            task_id: task_id.to_string(),
+            ..Default::default()
+        });
+        if rec.started_at.is_none() {
+            rec.started_at = Some(ts);
+        }
+        rec.push_event(ts, body);
+    }
+
+    /// Rekey or merge an earlier temporary subagent key (e.g. Claude `parent_tool_use_id`) into its canonical `task_id`
+    /// and remember `old_id` as an alias for subsequent `session.taskEvents` lookups.
+    pub fn subagent_alias(&self, old_id: &str, new_id: &str) {
+        if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+            return;
+        }
+        let Some(rt) = self.hub.alive(&self.sid, self.gen) else {
+            return;
+        };
+        let mut map = rt.subagents.lock().unwrap();
+        let old = map.remove(old_id);
+        let dst = map.entry(new_id.to_string()).or_insert_with(|| super::SubagentRecord {
+            task_id: new_id.to_string(),
+            ..Default::default()
+        });
+        if !dst.aliases.iter().any(|a| a == old_id) {
+            dst.aliases.push(old_id.to_string());
+        }
+        if let Some(old) = old {
+            for a in old.aliases {
+                if a != new_id && !dst.aliases.iter().any(|x| x == &a) {
+                    dst.aliases.push(a);
+                }
+            }
+            if dst.description.is_empty() {
+                dst.description = old.description;
+            }
+            if dst.prompt.is_none() {
+                dst.prompt = old.prompt;
+            }
+            if dst.status.is_empty() {
+                dst.status = old.status;
+            }
+            if dst.started_at.is_none() {
+                dst.started_at = old.started_at;
+            }
+            if dst.ended_at.is_none() {
+                dst.ended_at = old.ended_at;
+            }
+            if dst.output_file.is_none() {
+                dst.output_file = old.output_file;
+            }
+            if dst.source.is_none() {
+                dst.source = old.source;
+            }
+            if let Some(n) = old.tool_uses {
+                dst.tool_uses = Some(dst.tool_uses.unwrap_or(0).max(n));
+            }
+            if let Some(tok) = old.total_tokens {
+                dst.total_tokens = Some(dst.total_tokens.unwrap_or(0).max(tok));
+            }
+            if !old.events.is_empty() {
+                if dst.events.is_empty() {
+                    dst.events = old.events;
+                    dst.truncated = old.truncated;
+                    dst.next_seq = old.next_seq;
+                } else {
+                    let mut merged = std::collections::VecDeque::with_capacity(
+                        (old.events.len() + dst.events.len()).min(super::MAX_SUBAGENT_LIVE_EVENTS),
+                    );
+                    let mut truncated = old.truncated || dst.truncated;
+                    let total = old.events.len() + dst.events.len();
+                    let drop_n = total.saturating_sub(super::MAX_SUBAGENT_LIVE_EVENTS);
+                    if drop_n > 0 {
+                        truncated = true;
+                    }
+                    let mut seq = 0i64;
+                    for mut ev in old.events.into_iter().chain(dst.events.drain(..)).skip(drop_n) {
+                        seq += 1;
+                        ev.seq = seq;
+                        merged.push_back(ev);
+                    }
+                    dst.events = merged;
+                    dst.truncated = truncated;
+                    dst.next_seq = seq;
+                }
+            }
+        }
+    }
+
     /// Track whether an adapter watch (Antigravity's `AgyWatch`) is still active waiting for background task
     /// discovery or a reactive parent wakeup turn. Deferred restarts, idle release, and host-account switches wait
     /// until both `background_tasks` is empty and `watch_active` is false.
