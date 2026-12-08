@@ -4,6 +4,7 @@
 //! indexing, CJK full-text search, sidecar SQLite session links (`<app data>/notes.db`), and the `yi_notes`
 //! Client MCP server accessible by AI sessions on any connected host.
 
+pub mod board;
 pub mod engine;
 pub mod markdown;
 pub mod mcp;

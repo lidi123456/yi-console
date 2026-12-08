@@ -8,12 +8,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useBack } from '../../back';
 import { unmapHost } from '../../bots';
-import { addContextRefToChat } from '../../contextRefs';
+import { addContextRefToChat, extractNoteImageRefs } from '../../contextRefs';
 import { getT, useLang } from '../../i18n';
 import {
   dismissNoteActivity,
   effectiveNotesSrc,
+  invalidateNoteAsset,
   listRemoteDesktopSources,
+  loadNoteAssetUrl,
   notesCall,
   openQuickCapture,
   openQuickSwitcher,
@@ -34,6 +36,7 @@ import { errorToast, navigate, openNewSession, toast, useStore } from '../../sto
 import { isHostSession, type SessionInfo } from '../../types';
 import { isMobile, lsGet, lsSet, timeAgo } from '../../util';
 import { Icon } from '../Icon';
+import { openImage } from '../Lightbox';
 import { MOD } from '../Palette';
 import { askConfirm, askText, openMenu, type MenuItem } from '../Overlay';
 import { NoteAiSidePane } from './NoteAiSidePane';
@@ -1399,15 +1402,44 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     }
   };
 
-  // Active pending AI write for the currently open note (supports per-hunk & full Accept/Reject)
+  // Active pending AI write for the currently open note (supports per-hunk & full Accept/Reject, plus visual board review)
   const pendingWrites = bootstrap?.pending ?? [];
-  const activePending = useMemo(
-    () =>
-      detail
-        ? pendingWrites.find((pw) => pw.vaultId === detail.meta.vaultId && pw.relPath === detail.meta.path) ?? null
-        : null,
-    [pendingWrites, detail],
+  const activePending = useMemo(() => {
+    if (!detail) return null;
+    const direct = pendingWrites.find((pw) => pw.vaultId === detail.meta.vaultId && pw.relPath === detail.meta.path);
+    if (direct) return direct;
+    const imgRefs = extractNoteImageRefs(detail.body).map((r) => r.replace(/\\/g, '/').trim().toLowerCase());
+    if (imgRefs.length === 0) return null;
+    return (
+      pendingWrites.find((pw) => {
+        if (pw.vaultId !== detail.meta.vaultId) return false;
+        if (pw.op !== 'patch_board' && pw.op !== 'create_board') return false;
+        const asset = pw.assetRelPath?.replace(/\\/g, '/').trim().toLowerCase();
+        if (!asset) return false;
+        const base = asset.split('/').pop() ?? asset;
+        return imgRefs.some((r) => r === asset || r === base || r.endsWith(`/${base}`));
+      }) ?? null
+    );
+  }, [pendingWrites, detail]);
+  const isBoardPending = Boolean(
+    activePending &&
+      (activePending.op === 'patch_board' || activePending.op === 'create_board') &&
+      activePending.proposedAssetBase64,
   );
+  const [pendingBeforeBoardUrl, setPendingBeforeBoardUrl] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isBoardPending || activePending?.op !== 'patch_board' || !activePending.assetRelPath) {
+      setPendingBeforeBoardUrl(null);
+      return;
+    }
+    let alive = true;
+    void loadNoteAssetUrl(activePending.vaultId, activePending.assetRelPath, detail?.meta.path, src).then((u) => {
+      if (alive) setPendingBeforeBoardUrl(u);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [isBoardPending, activePending?.pendingId, activePending?.op, activePending?.vaultId, activePending?.assetRelPath, detail?.meta.path, src, ns.assetRev]);
   const activePendingProposed = activePending ? (pendingOverrides[activePending.pendingId] ?? activePending.proposedRaw ?? null) : null;
   const activeDiffSummary = useMemo(() => {
     if (!detail || !activePending || !activePendingProposed) return null;
@@ -1442,11 +1474,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         src,
       );
       clearPendingOverride(activePending.pendingId);
+      if (activePending.assetRelPath) {
+        invalidateNoteAsset(activePending.vaultId, activePending.assetRelPath, src);
+      }
       await refreshNotesBootstrap(src || undefined);
       if (detail) void loadDetail(detail.meta.path);
       toast(t('saved'));
     } catch (e) {
-      if (isConflictError(e)) {
+      const errKey = rpcErrorDetail(e)?.key;
+      if (errKey === 'notes.conflict' || (!errKey && isConflictError(e))) {
         setSaveState('conflict');
       }
       errorToast(e);
@@ -1484,11 +1520,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           src,
         );
         clearPendingOverride(activePending.pendingId);
+        if (activePending.assetRelPath) {
+          invalidateNoteAsset(activePending.vaultId, activePending.assetRelPath, src);
+        }
         await refreshNotesBootstrap(src || undefined);
         void loadDetail(detail.meta.path);
         toast(t('saved'));
       } catch (e) {
-        if (isConflictError(e)) {
+        const errKey = rpcErrorDetail(e)?.key;
+        if (errKey === 'notes.conflict' || (!errKey && isConflictError(e))) {
           setSaveState('conflict');
         }
         errorToast(e);
@@ -1506,7 +1546,42 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     const nextProposed = rejectSingleDiffHunk(detail.raw, activePendingProposed, hunkId);
     const remaining = computeNoteDiff(detail.raw, nextProposed);
     if (remaining.hunks.length === 0) {
-      await handleRejectAllPending();
+      const assetBase = activePending.assetRelPath?.split('/').pop() ?? '';
+      const boardAlreadyInserted = Boolean(
+        activePending.op === 'create_board' &&
+          activePending.assetRelPath &&
+          assetBase &&
+          detail.raw.includes(assetBase),
+      );
+      if (boardAlreadyInserted) {
+        const expectedEtag =
+          partialPendingEtagsRef.current[activePending.pendingId] ?? activePending.baseEtag ?? detail.meta.etag;
+        try {
+          await notesCall(
+            'notes.resolvePending',
+            {
+              pendingId: activePending.pendingId,
+              approve: true,
+              editedRaw: detail.raw,
+              expectedEtag,
+            },
+            src,
+          );
+          clearPendingOverride(activePending.pendingId);
+          invalidateNoteAsset(activePending.vaultId, activePending.assetRelPath!, src);
+          await refreshNotesBootstrap(src || undefined);
+          void loadDetail(detail.meta.path);
+          toast(t('saved'));
+        } catch (e) {
+          const errKey = rpcErrorDetail(e)?.key;
+          if (errKey === 'notes.conflict' || (!errKey && isConflictError(e))) {
+            setSaveState('conflict');
+          }
+          errorToast(e);
+        }
+      } else {
+        await handleRejectAllPending();
+      }
     } else {
       setPendingOverrides((cur) => ({ ...cur, [activePending.pendingId]: nextProposed }));
     }
@@ -2627,24 +2702,78 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     </div>
                   )}
 
-                  {/* Top AI Diff Review Bar (when AI Side-Chat proposes edits in Confirm mode) */}
-                  {activePending && activeDiffSummary && (
-                    <div className="ne-diff-bar">
-                      <span className="ne-diff-bar-title">
-                        <Icon name="spark" size={13} />
-                        <span>{t('aiDiffProposalCount', { count: Math.max(1, activeDiffSummary.hunks.length) })}</span>
-                      </span>
-                      <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>
-                      <span className="diff-del">{`-${activeDiffSummary.totalRemoved}`}</span>
-                      <div className="ne-diff-bar-acts">
-                        <button type="button" className="btn xs" onClick={() => void handleRejectAllPending()}>
-                          {t('aiDiffRejectAll')}
-                        </button>
-                        <button type="button" className="btn xs note-btn-accept" onClick={() => void handleAcceptAllPending()}>
-                          <Icon name="check" size={11} /> {t('aiDiffAcceptAll')}
-                        </button>
+                  {/* Top AI Visual Whiteboard Review Card (Confirm mode for patch_board / create_board) */}
+                  {isBoardPending && activePending && activePending.proposedAssetBase64 ? (
+                    <div className="ne-board-diff-bar">
+                      <div className="ne-board-diff-head">
+                        <span className="ne-diff-bar-title">
+                          <Icon name="spark" size={13} />
+                          <span>{activePending.summary || t('aiBoardProposalTitle')}</span>
+                        </span>
+                        {activeDiffSummary && (
+                          <>
+                            <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>
+                            <span className="diff-del">{`-${activeDiffSummary.totalRemoved}`}</span>
+                          </>
+                        )}
+                        <div className="ne-diff-bar-acts">
+                          <button type="button" className="btn xs" onClick={() => void handleRejectAllPending()}>
+                            {t('aiDiffRejectAll')}
+                          </button>
+                          <button type="button" className="btn xs note-btn-accept" onClick={() => void handleAcceptAllPending()}>
+                            <Icon name="check" size={11} /> {t('aiDiffAcceptAll')}
+                          </button>
+                        </div>
+                      </div>
+                      <div className={`ne-board-diff-grid${activePending.op === 'create_board' ? ' is-single' : ''}`}>
+                        {activePending.op === 'patch_board' && (
+                          <div className="ne-board-diff-card">
+                            <div className="ne-board-diff-label">{t('aiBoardBefore')}</div>
+                            {pendingBeforeBoardUrl ? (
+                              <img
+                                className="ne-board-diff-img"
+                                src={pendingBeforeBoardUrl}
+                                alt={t('aiBoardBefore')}
+                                onClick={() => openImage(pendingBeforeBoardUrl)}
+                              />
+                            ) : (
+                              <div className="ne-board-diff-empty">…</div>
+                            )}
+                          </div>
+                        )}
+                        <div className="ne-board-diff-card is-after">
+                          <div className="ne-board-diff-label">
+                            {activePending.op === 'create_board' ? t('aiBoardNewPreview') : t('aiBoardAfter')}
+                          </div>
+                          <img
+                            className="ne-board-diff-img"
+                            src={`data:image/png;base64,${activePending.proposedAssetBase64}`}
+                            alt={activePending.op === 'create_board' ? t('aiBoardNewPreview') : t('aiBoardAfter')}
+                            onClick={() => openImage(`data:image/png;base64,${activePending.proposedAssetBase64}`)}
+                          />
+                        </div>
                       </div>
                     </div>
+                  ) : (
+                    activePending &&
+                    activeDiffSummary && (
+                      <div className="ne-diff-bar">
+                        <span className="ne-diff-bar-title">
+                          <Icon name="spark" size={13} />
+                          <span>{t('aiDiffProposalCount', { count: Math.max(1, activeDiffSummary.hunks.length) })}</span>
+                        </span>
+                        <span className="diff-add">{`+${activeDiffSummary.totalAdded}`}</span>
+                        <span className="diff-del">{`-${activeDiffSummary.totalRemoved}`}</span>
+                        <div className="ne-diff-bar-acts">
+                          <button type="button" className="btn xs" onClick={() => void handleRejectAllPending()}>
+                            {t('aiDiffRejectAll')}
+                          </button>
+                          <button type="button" className="btn xs note-btn-accept" onClick={() => void handleAcceptAllPending()}>
+                            <Icon name="check" size={11} /> {t('aiDiffAcceptAll')}
+                          </button>
+                        </div>
+                      </div>
+                    )
                   )}
 
                   {/* Unified Scrollable Document Canvas + Floating Top-Right Find & Replace Overlay */}
@@ -2735,7 +2864,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                         allNotes={listData?.notes ?? []}
                         allTags={allTagNames}
                         jumpLine={jumpLine}
-                        pendingWrite={activePending}
+                        pendingWrite={activePendingProposed ? activePending : null}
                         pendingProposedRaw={activePendingProposed}
                         onChangeRaw={handleChangeRaw}
                         onOpenWikilink={(target) => void handleOpenWikilink(target)}

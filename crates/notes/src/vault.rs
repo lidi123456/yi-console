@@ -918,8 +918,31 @@ pub fn overwrite_image_asset(
     ));
 }
 
-/// Read an image asset inside the vault (supports vault-relative path, note-relative `../` path, or Obsidian basename lookup).
-pub fn read_image_asset(vault: &VaultConfig, note_path: Option<&str>, asset_ref: &str) -> Result<(Vec<u8>, String)> {
+/// Allocate a unique vault-relative `.excalidraw.png` path inside the vault's attachment folder without writing yet.
+pub fn allocate_board_rel_path(vault: &VaultConfig, filename_hint: Option<&str>) -> String {
+    let folder = normalize_folder(&vault.attachment_folder).unwrap_or_else(|_| "attachments".into());
+    let raw = filename_hint.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("whiteboard");
+    let stem = raw
+        .strip_suffix(".excalidraw.png")
+        .or_else(|| raw.strip_suffix(".png"))
+        .unwrap_or(raw);
+    let safe_stem = sanitize_filename(stem);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let short = &uuid::Uuid::new_v4().to_string()[..6];
+    let fname = format!("{safe_stem}-{stamp}-{short}.excalidraw.png");
+    if folder.is_empty() {
+        fname
+    } else {
+        format!("{folder}/{fname}")
+    }
+}
+
+/// Resolve an existing image asset inside the vault, returning `(canonical_rel_path, full_path, bytes, mime)`.
+pub fn resolve_existing_image_asset(
+    vault: &VaultConfig,
+    note_path: Option<&str>,
+    asset_ref: &str,
+) -> Result<(String, PathBuf, Vec<u8>, String)> {
     let root = Path::new(&vault.root_path);
     let candidates = asset_candidates(vault, note_path, asset_ref);
 
@@ -945,7 +968,7 @@ pub fn read_image_asset(vault: &VaultConfig, note_path: Option<&str>, asset_ref:
                         "File is not a supported image",
                     ));
                 };
-                return Ok((bytes, mime.to_string()));
+                return Ok((cand, full, bytes, mime.to_string()));
             }
         }
     }
@@ -954,6 +977,12 @@ pub fn read_image_asset(vault: &VaultConfig, note_path: Option<&str>, asset_ref:
         "notes.assetNotFound",
         format!("Image asset not found: {asset_ref}"),
     ));
+}
+
+/// Read an image asset inside the vault (supports vault-relative path, note-relative `../` path, or Obsidian basename lookup).
+pub fn read_image_asset(vault: &VaultConfig, note_path: Option<&str>, asset_ref: &str) -> Result<(Vec<u8>, String)> {
+    let (_, _, bytes, mime) = resolve_existing_image_asset(vault, note_path, asset_ref)?;
+    Ok((bytes, mime))
 }
 
 fn is_cjk(c: char) -> bool {

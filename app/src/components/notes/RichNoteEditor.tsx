@@ -177,7 +177,14 @@ function WhiteboardNodeView({ node, deleteNode, selected }: NodeViewProps) {
         ) : (
           <span className="cm-lp-img-loading">{t('whiteboardLoading')}</span>
         )}
-        <div className="nw-card-acts" onClick={(e) => e.stopPropagation()}>
+        <div
+          className="nw-card-acts"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
           <button
             type="button"
             className="nw-card-act-btn"
@@ -252,7 +259,14 @@ function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
         ) : (
           <span className="cm-lp-img-loading">{alt || src}</span>
         )}
-        <div className="nw-card-acts">
+        <div
+          className="nw-card-acts"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
           {url && (
             <button
               type="button"
@@ -342,7 +356,14 @@ function MermaidNodeView({ node, updateAttributes, deleteNode, selected, getPos 
             <span className="cm-lp-img-loading">{t('slashMermaid')}</span>
           )}
         </div>
-        <div className="nw-card-acts">
+        <div
+          className="nw-card-acts"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
           <button
             type="button"
             className="nw-card-act-btn"
@@ -444,7 +465,14 @@ function MathNodeView({ node, updateAttributes, deleteNode, selected, getPos }: 
           title={t('editSource')}
           dangerouslySetInnerHTML={{ __html: html || `<span class="muted small">${t('mathPlaceholder')}</span>` }}
         />
-        <div className="nw-card-acts">
+        <div
+          className="nw-card-acts"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
           <button type="button" className="nw-card-act-btn" onClick={() => setEditing((v) => !v)}>
             <Icon name="edit" size={11} />
             <span>{editing ? t('doneEditing') : t('editSource')}</span>

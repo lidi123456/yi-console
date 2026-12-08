@@ -18,6 +18,7 @@ rusqlite = { version = "0.37", features = ["bundled"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 regex = "1"
 sha2 = "0.10"
+flate2 = "1"
 
 [dev-dependencies]
 tempfile = "3"

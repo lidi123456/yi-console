@@ -835,3 +835,709 @@ async fn folder_create_empty_folders_and_mcp_get_asset() {
     .unwrap();
     assert_eq!(non_img["isError"], true);
 }
+
+fn sample_board_scene(title: &str, dark: bool) -> Value {
+    json!({
+        "type": "excalidraw",
+        "version": 2,
+        "source": "yi-console-test",
+        "elements": [
+            {
+                "id": "n-start",
+                "type": "rectangle",
+                "x": 100.0,
+                "y": 80.0,
+                "width": 160.0,
+                "height": 56.0,
+                "strokeColor": "#3b82f6",
+                "backgroundColor": "#eff6ff",
+                "boundElements": [
+                    { "id": "t-start", "type": "text" },
+                    { "id": "a-1", "type": "arrow" }
+                ]
+            },
+            {
+                "id": "t-start",
+                "type": "text",
+                "containerId": "n-start",
+                "x": 120.0,
+                "y": 98.0,
+                "width": 120.0,
+                "height": 20.0,
+                "text": title,
+                "originalText": title
+            },
+            {
+                "id": "n-end",
+                "type": "ellipse",
+                "x": 380.0,
+                "y": 80.0,
+                "width": 140.0,
+                "height": 56.0,
+                "strokeColor": "#10b981",
+                "backgroundColor": "#ecfdf5",
+                "boundElements": [
+                    { "id": "t-end", "type": "text" },
+                    { "id": "a-1", "type": "arrow" }
+                ]
+            },
+            {
+                "id": "t-end",
+                "type": "text",
+                "containerId": "n-end",
+                "x": 410.0,
+                "y": 98.0,
+                "width": 80.0,
+                "height": 20.0,
+                "text": "Done",
+                "originalText": "Done"
+            },
+            {
+                "id": "a-1",
+                "type": "arrow",
+                "x": 260.0,
+                "y": 108.0,
+                "width": 120.0,
+                "height": 1.0,
+                "points": [[0.0, 0.0], [120.0, 0.0]],
+                "startBinding": { "elementId": "n-start" },
+                "endBinding": { "elementId": "n-end" },
+                "strokeStyle": "solid",
+                "boundElements": [{ "id": "t-a1", "type": "text" }]
+            },
+            {
+                "id": "t-a1",
+                "type": "text",
+                "containerId": "a-1",
+                "x": 300.0,
+                "y": 96.0,
+                "width": 40.0,
+                "height": 18.0,
+                "text": "ok",
+                "originalText": "ok"
+            },
+            {
+                "id": "t-free",
+                "type": "text",
+                "x": 100.0,
+                "y": 20.0,
+                "width": 180.0,
+                "height": 22.0,
+                "text": "SSO Flow Architecture",
+                "originalText": "SSO Flow Architecture"
+            },
+            {
+                "id": "n-deleted",
+                "type": "rectangle",
+                "x": 0.0,
+                "y": 0.0,
+                "width": 50.0,
+                "height": 50.0,
+                "isDeleted": true
+            }
+        ],
+        "appState": {
+            "theme": if dark { "dark" } else { "light" },
+            "viewBackgroundColor": if dark { "#121212" } else { "#ffffff" }
+        },
+        "files": {}
+    })
+}
+
+#[test]
+fn board_png_codec_roundtrip_and_summary() {
+    let scene = sample_board_scene("SSO Login Gate", false);
+    // 1. Compressed v2 bstring PNG
+    let png_v2 = crate::board::encode_test_excalidraw_png(&scene, true);
+    let dec_v2 = crate::board::decode_excalidraw_png(&png_v2).unwrap();
+    let sum = crate::board::summarize_board_scene(&dec_v2);
+    assert_eq!(sum["theme"], "light");
+    assert_eq!(sum["nodes"].as_array().unwrap().len(), 2);
+    assert_eq!(sum["nodes"][0]["id"], "n-start");
+    assert_eq!(sum["nodes"][0]["label"], "SSO Login Gate");
+    assert_eq!(sum["arrows"].as_array().unwrap().len(), 1);
+    assert_eq!(sum["arrows"][0]["from"], "n-start");
+    assert_eq!(sum["arrows"][0]["to"], "n-end");
+    assert_eq!(sum["arrows"][0]["label"], "ok");
+    assert_eq!(sum["texts"].as_array().unwrap().len(), 1);
+    assert_eq!(sum["texts"][0]["text"], "SSO Flow Architecture");
+    assert_eq!(sum["bounds"]["minX"], 100.0);
+    assert_eq!(sum["bounds"]["maxX"], 520.0);
+
+    // 2. Legacy uncompressed JSON PNG
+    let png_v1 = crate::board::encode_test_excalidraw_png(&scene, false);
+    let dec_v1 = crate::board::decode_excalidraw_png(&png_v1).unwrap();
+    assert_eq!(
+        crate::board::summarize_board_scene(&dec_v1)["nodes"].as_array().unwrap().len(),
+        2
+    );
+
+    // 3. Invalid / non-Excalidraw PNGs rejected cleanly
+    assert!(crate::board::decode_excalidraw_png(b"not-a-png").is_err());
+    let plain_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0, b'I', b'E', b'N', b'D', 0, 0, 0, 0];
+    assert!(crate::board::decode_excalidraw_png(&plain_png).is_err());
+}
+
+#[tokio::test]
+async fn mcp_board_read_patch_create_lock_undo_and_confirm() {
+    use base64::Engine as _;
+    use std::sync::Mutex as StdMutex;
+
+    let tmp = TempDir::new().unwrap();
+    let engine_slot: Arc<StdMutex<Option<Arc<crate::engine::Engine>>>> = Arc::new(StdMutex::new(None));
+    let slot_cb = engine_slot.clone();
+
+    // Mock desktop UI offscreen boardBridge reacting to `notes.boardRender` hub events
+    let hub = ClientHub::new(
+        tmp.path().join("client"),
+        None,
+        false,
+        Arc::new(move |ev: Value| {
+            if ev.get("type").and_then(Value::as_str) != Some("notes.boardRender") {
+                return;
+            }
+            let Some(req_id) = ev.get("reqId").and_then(Value::as_str).map(str::to_string) else {
+                return;
+            };
+            let mode = ev["payload"]["mode"].as_str().unwrap_or("patch").to_string();
+            let title = if mode == "create" {
+                "Created By AI".to_string()
+            } else {
+                ev["payload"]["ops"][0]["text"]
+                    .as_str()
+                    .unwrap_or("Patched By AI")
+                    .to_string()
+            };
+            let eng = slot_cb.lock().unwrap().clone();
+            if let Some(eng) = eng {
+                tokio::spawn(async move {
+                    let png = crate::board::encode_test_excalidraw_png(&sample_board_scene(&title, false), true);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                    let _ = eng
+                        .command(
+                            "notes.boardRenderResult",
+                            json!({ "reqId": req_id, "ok": true, "dataBase64": b64 }),
+                        )
+                        .await;
+                });
+            }
+        }),
+    );
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+    *engine_slot.lock().unwrap() = Some(notes.engine.clone());
+
+    // Register bridge ready
+    notes
+        .engine
+        .command("notes.boardBridgeReady", json!({ "clientKey": "test-ui", "ready": true }))
+        .await
+        .unwrap();
+
+    // Upload initial `.excalidraw.png` and create host note embedding it
+    let init_png = crate::board::encode_test_excalidraw_png(&sample_board_scene("Original Gate", false), true);
+    let init_b64 = base64::engine::general_purpose::STANDARD.encode(&init_png);
+    let up = notes
+        .engine
+        .command(
+            "notes.uploadAsset",
+            json!({ "vaultId": "default", "filename": "flow.excalidraw.png", "dataBase64": init_b64 }),
+        )
+        .await
+        .unwrap();
+    let board_rel = up["relPath"].as_str().unwrap().to_string();
+
+    let created = notes
+        .engine
+        .command(
+            "notes.create",
+            json!({
+                "vaultId": "default",
+                "title": "Board Spec",
+                "body": format!("# Board Spec\n\n![Flow]({board_rel})\n"),
+            }),
+        )
+        .await
+        .unwrap();
+    let note_path = created["note"]["meta"]["path"].as_str().unwrap().to_string();
+
+    // 1. Readonly mode: `get_board` works and returns compact topology, while `patch_board` is blocked
+    notes
+        .engine
+        .command("notes.settings.set", json!({ "writePolicy": "readonly" }))
+        .await
+        .unwrap();
+    let gb = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "remote-host",
+        json!({
+            "sessionId": "s-ro",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": { "action": "get_board", "args": { "notePath": note_path, "relPath": board_rel } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(gb["isError"], false);
+    let gb_json: Value = serde_json::from_str(gb["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(gb_json["nodes"][0]["label"], "Original Gate");
+
+    let blocked = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "remote-host",
+        json!({
+            "sessionId": "s-ro",
+            "permissionMode": "plan",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_board",
+                "args": { "relPath": board_rel, "ops": [{ "op": "update_label", "id": "n-start", "text": "Nope" }] }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(blocked["isError"], true);
+
+    // 2. Direct mode: secret check rejects token; edit lock rejects concurrent patch; direct patch + binary Undo restores exact bytes
+    notes
+        .engine
+        .command("notes.settings.set", json!({ "writePolicy": "direct" }))
+        .await
+        .unwrap();
+    let secret_patch = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-1",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_board",
+                "args": {
+                    "relPath": board_rel,
+                    "ops": [{ "op": "update_label", "id": "n-start", "text": "ghp_1234567890abcdefghijklmno" }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(secret_patch["isError"], true);
+
+    // Acquire editor lock -> patch_board rejected
+    notes
+        .engine
+        .command(
+            "notes.boardLock",
+            json!({ "vaultId": "default", "relPath": board_rel, "lockId": "m-1", "locked": true }),
+        )
+        .await
+        .unwrap();
+    let locked_patch = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-1",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_board",
+                "args": { "relPath": board_rel, "ops": [{ "op": "update_label", "id": "n-start", "text": "Blocked" }] }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(locked_patch["isError"], true);
+    assert!(locked_patch["content"][0]["text"].as_str().unwrap().contains("open in the Excalidraw editor"));
+
+    // Release lock -> direct patch succeeds
+    notes
+        .engine
+        .command(
+            "notes.boardLock",
+            json!({ "vaultId": "default", "relPath": board_rel, "lockId": "m-1", "locked": false }),
+        )
+        .await
+        .unwrap();
+    let direct_patch = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-1",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_board",
+                "args": {
+                    "notePath": note_path,
+                    "relPath": board_rel,
+                    "ops": [{ "op": "update_label", "id": "n-start", "text": "Direct Updated Gate" }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(direct_patch["isError"], false, "direct patch failed: {direct_patch}");
+    let dp_json: Value = serde_json::from_str(direct_patch["content"][0]["text"].as_str().unwrap()).unwrap();
+    let patch_undo_id = dp_json["undoId"].as_str().unwrap().to_string();
+
+    let boot = notes.engine.command("notes.bootstrap", json!({})).await.unwrap();
+    let root = std::path::PathBuf::from(boot["vaults"][0]["rootPath"].as_str().unwrap());
+    let after_bytes = std::fs::read(root.join(&board_rel)).unwrap();
+    assert_ne!(after_bytes, init_png);
+    let after_sum = crate::board::summarize_board_scene(&crate::board::decode_excalidraw_png(&after_bytes).unwrap());
+    assert_eq!(after_sum["nodes"][0]["label"], "Direct Updated Gate");
+
+    // Binary Undo restores exact original `.excalidraw.png` bytes
+    notes
+        .engine
+        .command("notes.undo", json!({ "undoId": patch_undo_id }))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(root.join(&board_rel)).unwrap(), init_png);
+
+    // 3. Confirm mode: patch_board stages pending; Reject leaves disk untouched; create_board stages + Accept writes + Undo reverts both PNG and note
+    notes
+        .engine
+        .command("notes.settings.set", json!({ "writePolicy": "confirm" }))
+        .await
+        .unwrap();
+    let confirm_patch = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-2",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "patch_board",
+                "args": {
+                    "notePath": note_path,
+                    "relPath": board_rel,
+                    "ops": [{ "op": "update_label", "id": "n-start", "text": "Staged Gate" }]
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(confirm_patch["isError"], false);
+    let cp_json: Value = serde_json::from_str(confirm_patch["content"][0]["text"].as_str().unwrap()).unwrap();
+    let patch_pid = cp_json["pendingId"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read(root.join(&board_rel)).unwrap(), init_png, "confirm mode must not touch disk");
+
+    // Reject staged patch
+    notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": patch_pid, "approve": false }))
+        .await
+        .unwrap();
+    assert_eq!(std::fs::read(root.join(&board_rel)).unwrap(), init_png);
+
+    // Confirm create_board with notePath + heading -> Accept -> Undo cleans up both PNG and Markdown
+    let confirm_create = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-2",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_board",
+                "args": {
+                    "notePath": note_path,
+                    "heading": "Generated Diagram",
+                    "alt": "Auth Flow",
+                    "mermaid": "flowchart TD\nA[Client] --> B[API]"
+                }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(confirm_create["isError"], false, "confirm create failed: {confirm_create}");
+    let cc_json: Value = serde_json::from_str(confirm_create["content"][0]["text"].as_str().unwrap()).unwrap();
+    let create_pid = cc_json["pendingId"].as_str().unwrap().to_string();
+    let new_board_rel = cc_json["relPath"].as_str().unwrap().to_string();
+    assert!(!root.join(&new_board_rel).exists(), "confirm create_board must not leave orphan PNG");
+
+    let resolved = notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": create_pid, "approve": true }))
+        .await
+        .unwrap();
+    let create_undo_id = resolved["result"]["undoId"].as_str().unwrap().to_string();
+    assert!(root.join(&new_board_rel).exists());
+    let note_after = std::fs::read_to_string(root.join(&note_path)).unwrap();
+    assert!(note_after.contains("## Generated Diagram"));
+    assert!(note_after.contains(&new_board_rel));
+
+    // Undo board_create removes the new PNG and restores note Markdown
+    notes
+        .engine
+        .command("notes.undo", json!({ "undoId": create_undo_id }))
+        .await
+        .unwrap();
+    assert!(!root.join(&new_board_rel).exists(), "undo board_create should remove created PNG");
+    let note_reverted = std::fs::read_to_string(root.join(&note_path)).unwrap();
+    assert!(!note_reverted.contains(&new_board_rel));
+}
+
+#[tokio::test]
+async fn board_review_fixes_leases_confirm_merge_undo_and_size_limit() {
+    use base64::Engine as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use std::time::Duration;
+
+    let tmp = TempDir::new().unwrap();
+    let engine_slot: Arc<StdMutex<Option<Arc<crate::engine::Engine>>>> = Arc::new(StdMutex::new(None));
+    let return_oversized = Arc::new(AtomicBool::new(false));
+    let slot_cb = engine_slot.clone();
+    let oversize_cb = return_oversized.clone();
+
+    let hub = ClientHub::new(
+        tmp.path().join("client"),
+        None,
+        false,
+        Arc::new(move |ev: Value| {
+            if ev.get("type").and_then(Value::as_str) != Some("notes.boardRender") {
+                return;
+            }
+            let Some(req_id) = ev.get("reqId").and_then(Value::as_str).map(str::to_string) else {
+                return;
+            };
+            let eng = slot_cb.lock().unwrap().clone();
+            let too_big = oversize_cb.load(Ordering::SeqCst);
+            if let Some(eng) = eng {
+                tokio::spawn(async move {
+                    let png = if too_big {
+                        vec![0x89u8; crate::vault::MAX_ASSET_BYTES + 64]
+                    } else {
+                        crate::board::encode_test_excalidraw_png(&sample_board_scene("Merged Board", false), true)
+                    };
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+                    let _ = eng
+                        .command(
+                            "notes.boardRenderResult",
+                            json!({ "reqId": req_id, "ok": true, "dataBase64": b64 }),
+                        )
+                        .await;
+                });
+            }
+        }),
+    );
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+    *engine_slot.lock().unwrap() = Some(notes.engine.clone());
+
+    let boot = notes.engine.command("notes.bootstrap", json!({})).await.unwrap();
+    let root = std::path::PathBuf::from(boot["vaults"][0]["rootPath"].as_str().unwrap());
+
+    // 1. ri-0: Lock TTL expiration, bridge TTL expiration, and lockId unlock after file deletion
+    let init_png = crate::board::encode_test_excalidraw_png(&sample_board_scene("Lock Test", false), true);
+    let up = notes
+        .engine
+        .command(
+            "notes.uploadAsset",
+            json!({
+                "vaultId": "default",
+                "filename": "ephemeral.excalidraw.png",
+                "dataBase64": base64::engine::general_purpose::STANDARD.encode(&init_png),
+            }),
+        )
+        .await
+        .unwrap();
+    let eph_rel = up["relPath"].as_str().unwrap().to_string();
+
+    notes.engine.set_board_lock_with_ttl("default", &eph_rel, "ttl-lock", Duration::from_millis(25));
+    assert!(notes.engine.is_board_locked("default", &eph_rel));
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert!(!notes.engine.is_board_locked("default", &eph_rel), "expired lock should auto-clear");
+
+    notes.engine.set_board_bridge_with_ttl("ttl-bridge", Duration::from_millis(25));
+    assert!(notes.engine.has_live_board_bridge());
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    assert!(!notes.engine.has_live_board_bridge(), "expired bridge lease should auto-clear");
+
+    // Acquire lock by basename, then delete file on disk, then unlock by lockId only
+    let eph_base = eph_rel.rsplit('/').next().unwrap();
+    notes
+        .engine
+        .command(
+            "notes.boardLock",
+            json!({ "vaultId": "default", "relPath": eph_base, "lockId": "del-lock", "locked": true }),
+        )
+        .await
+        .unwrap();
+    assert!(notes.engine.is_board_locked("default", &eph_rel));
+    std::fs::remove_file(root.join(&eph_rel)).unwrap();
+    notes
+        .engine
+        .command("notes.boardLock", json!({ "lockId": "del-lock", "locked": false }))
+        .await
+        .unwrap();
+    assert!(
+        !notes.engine.is_board_locked("default", &eph_rel),
+        "unlocking by lockId must succeed even after board file is deleted"
+    );
+
+    // Register live bridge for remaining tests
+    notes
+        .engine
+        .command("notes.boardBridgeReady", json!({ "clientKey": "live-ui", "ready": true }))
+        .await
+        .unwrap();
+
+    // 2. ri-5: Oversized PNG (> 15 MiB) rejected before writing to disk
+    notes.engine.command("notes.settings.set", json!({ "writePolicy": "direct" })).await.unwrap();
+    return_oversized.store(true, Ordering::SeqCst);
+    let oversized_res = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-sz",
+            "tool": "notes_call",
+            "arguments": { "action": "create_board", "args": { "mermaid": "flowchart TD\nA-->B" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(oversized_res["isError"], true);
+    assert!(oversized_res["content"][0]["text"].as_str().unwrap().contains("15 MiB"));
+    return_oversized.store(false, Ordering::SeqCst);
+
+    // 3. ri-1: Confirm mode stacks patch_text -> create_board -> patch_text into ONE pending write
+    notes.engine.command("notes.settings.set", json!({ "writePolicy": "confirm" })).await.unwrap();
+    let created = notes
+        .engine
+        .command("notes.create", json!({ "title": "Merge Spec", "body": "Line one\nLine two\n" }))
+        .await
+        .unwrap();
+    let note_path = created["note"]["meta"]["path"].as_str().unwrap().to_string();
+
+    let p1 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-merge",
+            "tool": "notes_call",
+            "arguments": { "action": "patch_text", "args": { "path": note_path, "oldText": "Line one", "newText": "Line ONE" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p1["isError"], false);
+
+    let p2 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-merge",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_board",
+                "args": { "notePath": note_path, "heading": "Diagram", "alt": "Flow", "mermaid": "flowchart TD\nA-->B" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p2["isError"], false, "create_board merge failed: {p2}");
+    let p2_json: Value = serde_json::from_str(p2["content"][0]["text"].as_str().unwrap()).unwrap();
+    let merged_board_rel = p2_json["relPath"].as_str().unwrap().to_string();
+
+    // Follow-up patch_text stacks onto the same `create_board` pending record without dropping its asset
+    let p3 = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-merge",
+            "tool": "notes_call",
+            "arguments": { "action": "patch_text", "args": { "path": note_path, "oldText": "Line two", "newText": "Line TWO" } }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p3["isError"], false);
+
+    // Second concurrent create_board on the same note is cleanly rejected while first is still pending
+    let p_dup_board = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({
+            "sessionId": "s-merge",
+            "tool": "notes_call",
+            "arguments": {
+                "action": "create_board",
+                "args": { "notePath": note_path, "mermaid": "flowchart TD\nC-->D" }
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(p_dup_board["isError"], true);
+
+    let pending_list = notes.engine.command("notes.pending.list", json!({ "path": note_path })).await.unwrap();
+    let arr = pending_list["pending"].as_array().unwrap();
+    assert_eq!(arr.len(), 1, "expected exactly ONE unified pending write, got: {arr:?}");
+    assert_eq!(arr[0]["op"], "create_board");
+    assert_eq!(arr[0]["assetRelPath"], merged_board_rel);
+    assert!(arr[0]["proposedAssetBase64"].as_str().is_some());
+    let staged_raw = arr[0]["proposedRaw"].as_str().unwrap();
+    assert!(staged_raw.contains("Line ONE") && staged_raw.contains("Line TWO") && staged_raw.contains(&merged_board_rel));
+
+    let pid = arr[0]["pendingId"].as_str().unwrap().to_string();
+    let resolved = notes
+        .engine
+        .command("notes.resolvePending", json!({ "pendingId": pid, "approve": true }))
+        .await
+        .unwrap();
+    let undo_id = resolved["result"]["undoId"].as_str().unwrap().to_string();
+    assert_eq!(
+        notes.engine.command("notes.pending.list", json!({ "path": note_path })).await.unwrap()["pending"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert!(root.join(&merged_board_rel).exists());
+    let final_note = std::fs::read_to_string(root.join(&note_path)).unwrap();
+    assert!(final_note.contains("Line ONE") && final_note.contains("Line TWO") && final_note.contains(&merged_board_rel));
+
+    // 4. ri-2: board_create undo checks lock AND modified board BEFORE touching host note
+    notes
+        .engine
+        .command(
+            "notes.boardLock",
+            json!({ "vaultId": "default", "relPath": merged_board_rel, "lockId": "undo-lock", "locked": true }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        notes.engine.command("notes.undo", json!({ "undoId": undo_id })).await.is_err(),
+        "board_create undo must fail while board is locked"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(&note_path)).unwrap(),
+        final_note,
+        "locked undo must not mutate note"
+    );
+    assert!(root.join(&merged_board_rel).exists());
+
+    // Unlock, then modify board on disk -> undo must fail with undoConflict without rolling back note!
+    notes
+        .engine
+        .command("notes.boardLock", json!({ "lockId": "undo-lock", "locked": false }))
+        .await
+        .unwrap();
+    let mod_png = crate::board::encode_test_excalidraw_png(&sample_board_scene("User Edited", false), true);
+    std::fs::write(root.join(&merged_board_rel), &mod_png).unwrap();
+    assert!(
+        notes.engine.command("notes.undo", json!({ "undoId": undo_id })).await.is_err(),
+        "board_create undo must reject when board was modified after creation"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join(&note_path)).unwrap(),
+        final_note,
+        "conflicting board_create undo must NOT roll back note markdown"
+    );
+    assert_eq!(std::fs::read(root.join(&merged_board_rel)).unwrap(), mod_png);
+}

@@ -181,6 +181,12 @@ pub struct PendingWrite {
     pub proposed_raw: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_asset_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_asset_sha256: Option<String>,
     pub summary: String,
     pub host_id: String,
     pub session_id: String,
@@ -205,6 +211,12 @@ pub struct HistoryEntry {
     pub from_path: Option<String>,
     pub before_raw: Option<String>,
     pub after_raw: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_asset_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_asset_base64: Option<String>,
     pub actor: String,
     pub created_at: i64,
 }

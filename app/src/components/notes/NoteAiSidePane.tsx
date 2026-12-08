@@ -6,7 +6,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../../back';
 import { mapHost, unmapHost } from '../../bots';
-import { serializeContextMessage, type ContextRefInput } from '../../contextRefs';
+import { extractNoteImageRefs, serializeContextMessage, type ContextRefInput } from '../../contextRefs';
 import { getT, useLang } from '../../i18n';
 import {
   dismissNoteActivity,
@@ -93,6 +93,7 @@ function buildCopilotSystemPrompt(detail: NoteDetail, policy: NoteCopilotPolicy)
     'Rules:',
     '- Always use `yi_notes` (`notes_call`) to inspect or modify notes. Prefer `patch_text` with surgical `{ oldText, newText }` edits rather than rewriting the whole file.',
     '- Call `notes_call(action="get", args={ vaultId, path })` first if you need exact current text or line numbers before patching.',
+    '- For embedded `.excalidraw.png` whiteboards, use `get_board` to read nodes/arrows and `patch_board` (prefer incremental `ops` over `replaceMermaid`) to edit them while preserving manual layout; use `create_board` to generate a new editable whiteboard.',
     '- You also have read access to the selected project workspace if the user asks to verify documentation against real code.',
     '- Keep replies concise and summarize exactly what you changed in the note.',
   ].join('\n');
@@ -398,15 +399,17 @@ export function NoteAiSidePane({
   }, [detail.raw, pendingWrite, pendingProposedRaw]);
 
   const recentUndoActivity = useMemo(() => {
-    return activities.find(
-      (a) =>
-        !a.dismissed &&
-        a.undoId &&
-        a.vaultId === detail.meta.vaultId &&
-        a.path === detail.meta.path &&
-        (!activeRef || a.sessionId === activeRef.sessionId),
-    ) ?? null;
-  }, [activities, detail.meta.vaultId, detail.meta.path, activeRef]);
+    const imgRefs = extractNoteImageRefs(detail.body).map((r) => r.replace(/\\/g, '/').trim().toLowerCase());
+    return activities.find((a) => {
+      if (a.dismissed || !a.undoId || a.vaultId !== detail.meta.vaultId) return false;
+      if (activeRef && a.sessionId !== activeRef.sessionId) return false;
+      if (a.path === detail.meta.path) return true;
+      const ap = a.path.replace(/\\/g, '/').trim().toLowerCase();
+      if (!ap.endsWith('.excalidraw.png')) return false;
+      const base = ap.split('/').pop() ?? ap;
+      return imgRefs.some((r) => r === ap || r === base || r.endsWith(`/${base}`));
+    }) ?? null;
+  }, [activities, detail.meta.vaultId, detail.meta.path, detail.body, activeRef]);
 
   const formatPromptWithSelection = (rawText: string): string => {
     const clean = rawText.trim();
@@ -798,14 +801,16 @@ export function NoteAiSidePane({
         )}
 
         {/* Live Pending Diff Card (Confirm Mode) */}
-        {pendingWrite && diffSummary && (
+        {pendingWrite && (diffSummary || pendingWrite.proposedAssetBase64) && (
           <div className="nai-patch-card">
             <div className="nai-patch-hd">
-              <span className="truncate">{detail.meta.path}</span>
-              <span className="nai-patch-stat">
-                <span className="diff-add">{`+${diffSummary.totalAdded}`}</span>
-                <span className="diff-del">{`-${diffSummary.totalRemoved}`}</span>
-              </span>
+              <span className="truncate">{pendingWrite.assetRelPath ?? detail.meta.path}</span>
+              {diffSummary && (
+                <span className="nai-patch-stat">
+                  <span className="diff-add">{`+${diffSummary.totalAdded}`}</span>
+                  <span className="diff-del">{`-${diffSummary.totalRemoved}`}</span>
+                </span>
+              )}
             </div>
             <div className="nai-patch-bd">{pendingWrite.summary}</div>
             <div className="nai-patch-ft">

@@ -1,6 +1,7 @@
 //! Core Notes engine: coordinates Vault disk operations, in-memory indexes, sidecar SQLite,
 //! external filesystem change polling, and `ClientHub` event broadcasts.
 
+use crate::board;
 use crate::markdown::{
     apply_properties, make_etag, rewrite_wikilinks, split_frontmatter, toggle_check_at_line,
     validate_property_keys,
@@ -12,16 +13,18 @@ use crate::types::{
 };
 use crate::vault::{
     atomic_write, ensure_markdown_path, index_from_raw, normalize_folder, normalize_rel_path,
-    overwrite_image_asset, read_image_asset, resolve_in_vault, sanitize_filename,
-    save_image_asset, VaultIndex, MAX_NOTE_BYTES,
+    overwrite_image_asset, read_image_asset, resolve_existing_image_asset, resolve_in_vault,
+    sanitize_filename, save_image_asset, VaultIndex, MAX_ASSET_BYTES, MAX_NOTE_BYTES,
 };
 use anyhow::{bail, Result};
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use yi_client::ext::Identity;
 use yi_client::ClientHub;
 use yi_proto::{error_codes, AppError};
@@ -56,6 +59,27 @@ pub(crate) struct ObservedSession {
     pub read_only_review: bool,
 }
 
+const BOARD_LOCK_TTL: Duration = Duration::from_secs(60);
+const BOARD_BRIDGE_TTL: Duration = Duration::from_secs(90);
+
+fn validate_board_png_size(bytes: &[u8]) -> Result<()> {
+    if bytes.is_empty() {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "notes.invalidBase64",
+            "Whiteboard PNG image is empty",
+        ));
+    }
+    if bytes.len() > MAX_ASSET_BYTES {
+        bail!(AppError::coded(
+            error_codes::INVALID_PARAMS,
+            "notes.assetTooLarge",
+            "Whiteboard PNG exceeds 15 MiB size limit",
+        ));
+    }
+    Ok(())
+}
+
 pub struct Engine {
     pub(crate) hub: Arc<ClientHub>,
     pub(crate) store: Store,
@@ -65,6 +89,9 @@ pub struct Engine {
     session_policies: Mutex<HashMap<(String, String), String>>,
     connected_hosts: Mutex<HashSet<String>>,
     vault_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    board_renders: Mutex<HashMap<String, oneshot::Sender<Result<String, String>>>>,
+    board_locks: Mutex<HashMap<(String, String), HashMap<String, Instant>>>,
+    board_bridge_clients: Mutex<HashMap<String, Instant>>,
 }
 
 impl Engine {
@@ -85,9 +112,110 @@ impl Engine {
             session_policies: Mutex::new(HashMap::new()),
             connected_hosts: Mutex::new(HashSet::new()),
             vault_locks: Mutex::new(HashMap::new()),
+            board_renders: Mutex::new(HashMap::new()),
+            board_locks: Mutex::new(HashMap::new()),
+            board_bridge_clients: Mutex::new(HashMap::new()),
         });
         engine.refresh_all_indexes()?;
         Ok(engine)
+    }
+
+    pub(crate) fn bytes_sha256_hex(bytes: &[u8]) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(bytes);
+        hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    pub(crate) fn is_board_locked(&self, vault_id: &str, canonical_rel_path: &str) -> bool {
+        let now = Instant::now();
+        let key = (vault_id.to_string(), canonical_rel_path.replace('\\', "/").to_lowercase());
+        let mut map = self.board_locks.lock().unwrap();
+        if let Some(locks) = map.get_mut(&key) {
+            locks.retain(|_, exp| *exp > now);
+            if locks.is_empty() {
+                map.remove(&key);
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn has_live_board_bridge(&self) -> bool {
+        let now = Instant::now();
+        let mut map = self.board_bridge_clients.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        !map.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_board_lock_with_ttl(
+        &self,
+        vault_id: &str,
+        canonical_rel_path: &str,
+        lock_id: &str,
+        ttl: Duration,
+    ) {
+        let key = (vault_id.to_string(), canonical_rel_path.replace('\\', "/").to_lowercase());
+        self.board_locks
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .insert(lock_id.to_string(), Instant::now() + ttl);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_board_bridge_with_ttl(&self, client_key: &str, ttl: Duration) {
+        self.board_bridge_clients
+            .lock()
+            .unwrap()
+            .insert(client_key.to_string(), Instant::now() + ttl);
+    }
+
+    /// Dispatch a silent offscreen Excalidraw render request to the connected desktop/web UI
+    /// and wait for the validated `.excalidraw.png` bytes.
+    pub(crate) async fn request_board_render(&self, payload: Value) -> Result<Vec<u8>> {
+        let req_id = format!("br-{}", &uuid::Uuid::new_v4().to_string()[..12]);
+        let (tx, rx) = oneshot::channel();
+        self.board_renders.lock().unwrap().insert(req_id.clone(), tx);
+
+        let has_bridge = self.has_live_board_bridge();
+        let timeout_dur = if has_bridge {
+            Duration::from_secs(20)
+        } else {
+            Duration::from_millis(2500)
+        };
+
+        self.hub.emit_event(json!({
+            "type": "notes.boardRender",
+            "reqId": req_id,
+            "payload": payload,
+        }));
+
+        let res = tokio::time::timeout(timeout_dur, rx).await;
+        self.board_renders.lock().unwrap().remove(&req_id);
+
+        let b64 = match res {
+            Ok(Ok(Ok(data))) => data,
+            Ok(Ok(Err(msg))) => bail!("Whiteboard render failed: {msg}"),
+            Ok(Err(_)) => bail!("Whiteboard render channel closed unexpectedly."),
+            Err(_) => {
+                if has_bridge {
+                    bail!("Timed out waiting for Yi Console UI to render the updated whiteboard PNG.");
+                } else {
+                    bail!("Desktop/Web Yi Console UI is not currently open to render updated whiteboard PNGs. Open Yi Console and retry.");
+                }
+            }
+        };
+
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| anyhow::anyhow!("Invalid base64 PNG from board renderer: {e}"))?;
+        validate_board_png_size(&bytes)?;
+        // Validate PNG + embedded Excalidraw scene before ever touching disk
+        board::decode_excalidraw_png(&bytes)?;
+        Ok(bytes)
     }
 
     fn vault_write_lock(&self, vault_id: &str) -> Arc<Mutex<()>> {
@@ -367,6 +495,9 @@ impl Engine {
             "notes.search" => self.cmd_search(&args),
             "notes.uploadAsset" => self.cmd_upload_asset(&args),
             "notes.asset" => self.cmd_read_asset(&args),
+            "notes.boardRenderResult" => self.cmd_board_render_result(&args),
+            "notes.boardLock" => self.cmd_board_lock(&args),
+            "notes.boardBridgeReady" => self.cmd_board_bridge_ready(&args),
             "notes.links.list" => self.cmd_links_list(&args),
             "notes.links.add" => self.cmd_links_add(&args),
             "notes.links.remove" => self.cmd_links_remove(&args),
@@ -710,6 +841,9 @@ impl Engine {
             from_path: None,
             before_raw: None,
             after_raw: Some(raw),
+            asset_rel_path: None,
+            before_asset_base64: None,
+            after_asset_base64: None,
             actor: actor.to_string(),
             created_at: now_ms(),
         });
@@ -860,6 +994,9 @@ impl Engine {
                     from_path: None,
                     before_raw: Some(disk_raw),
                     after_raw: Some(next_raw),
+                    asset_rel_path: None,
+                    before_asset_base64: None,
+                    after_asset_base64: None,
                     actor: actor.to_string(),
                     created_at: now_ms(),
                 },
@@ -1050,6 +1187,9 @@ impl Engine {
             from_path: trashed_rel,
             before_raw,
             after_raw: None,
+            asset_rel_path: None,
+            before_asset_base64: None,
+            after_asset_base64: None,
             actor: actor.to_string(),
             created_at: now_ms(),
         });
@@ -1201,6 +1341,200 @@ impl Engine {
             "dataBase64": data_b64,
             "dataUrl": format!("data:{mime};base64,{data_b64}"),
         }))
+    }
+
+    fn cmd_board_render_result(&self, args: &Value) -> Result<Value> {
+        let req_id = req_str(args, "reqId")?;
+        let tx = self.board_renders.lock().unwrap().remove(&req_id);
+        let Some(tx) = tx else {
+            return Ok(json!({ "ok": false, "stale": true }));
+        };
+        let ok = args["ok"].as_bool().unwrap_or(false);
+        if ok {
+            let b64 = args["dataBase64"].as_str().unwrap_or("").to_string();
+            let _ = tx.send(Ok(b64));
+        } else {
+            let err = args["error"]
+                .as_str()
+                .unwrap_or("Unknown board render error")
+                .to_string();
+            let _ = tx.send(Err(err));
+        }
+        Ok(json!({ "ok": true }))
+    }
+
+    fn cmd_board_lock(&self, args: &Value) -> Result<Value> {
+        let lock_id = args["lockId"].as_str().unwrap_or("default").to_string();
+        let locked = args["locked"].as_bool().unwrap_or(false);
+        let now = Instant::now();
+        if !locked {
+            // Release by lockId across all keys so unlocking still succeeds even if the board file was deleted or moved
+            let mut map = self.board_locks.lock().unwrap();
+            map.retain(|_, locks| {
+                locks.remove(&lock_id);
+                locks.retain(|_, exp| *exp > now);
+                !locks.is_empty()
+            });
+            return Ok(json!({ "ok": true, "locked": false }));
+        }
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let rel_ref = req_str(args, "relPath")?;
+        let note_path = args["notePath"].as_str();
+        let canonical = resolve_existing_image_asset(&vault, note_path, &rel_ref)
+            .map(|(c, _, _, _)| c)
+            .unwrap_or_else(|_| rel_ref.trim().replace('\\', "/"));
+        let key = (vault.id.clone(), canonical.to_lowercase());
+        let mut map = self.board_locks.lock().unwrap();
+        map.retain(|_, locks| {
+            locks.retain(|_, exp| *exp > now);
+            !locks.is_empty()
+        });
+        map.entry(key)
+            .or_default()
+            .insert(lock_id, now + BOARD_LOCK_TTL);
+        Ok(json!({ "ok": true, "relPath": canonical, "locked": true }))
+    }
+
+    fn cmd_board_bridge_ready(&self, args: &Value) -> Result<Value> {
+        let client_key = args["clientKey"].as_str().unwrap_or("desktop").to_string();
+        let ready = args["ready"].as_bool().unwrap_or(true);
+        let now = Instant::now();
+        let mut map = self.board_bridge_clients.lock().unwrap();
+        map.retain(|_, exp| *exp > now);
+        if ready {
+            map.insert(client_key, now + BOARD_BRIDGE_TTL);
+        } else {
+            map.remove(&client_key);
+        }
+        Ok(json!({ "ok": true, "bridges": map.len() }))
+    }
+
+    /// Atomically overwrite an existing `.excalidraw.png` on disk and push a binary undo snapshot.
+    pub(crate) fn apply_board_patch_direct(
+        &self,
+        vault: &VaultConfig,
+        canonical_rel: &str,
+        note_path: Option<&str>,
+        new_bytes: &[u8],
+        expected_sha: Option<&str>,
+        force: bool,
+        actor: &str,
+    ) -> Result<String> {
+        validate_board_png_size(new_bytes)?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        if self.is_board_locked(&vault.id, canonical_rel) {
+            bail!(AppError::coded(
+                error_codes::CONFLICT,
+                "notes.boardLocked",
+                format!("Whiteboard '{canonical_rel}' is currently open in the Excalidraw editor; close it before applying AI edits."),
+            ));
+        }
+        let (_, full, prev_bytes, _) = resolve_existing_image_asset(vault, note_path, canonical_rel)?;
+        if !force {
+            if let Some(exp) = expected_sha {
+                let cur_sha = Self::bytes_sha256_hex(&prev_bytes);
+                if cur_sha != exp {
+                    bail!(AppError::coded(
+                        error_codes::CONFLICT,
+                        "notes.boardConflict",
+                        "Whiteboard was modified on disk since the AI read it",
+                    ));
+                }
+            }
+        }
+        atomic_write(&full, new_bytes)?;
+        let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        let before_b64 = base64::engine::general_purpose::STANDARD.encode(&prev_bytes);
+        let after_b64 = base64::engine::general_purpose::STANDARD.encode(new_bytes);
+        let _ = self.store.push_history(&HistoryEntry {
+            undo_id: undo_id.clone(),
+            vault_id: vault.id.clone(),
+            kind: "board_overwrite".into(),
+            rel_path: note_path.unwrap_or(canonical_rel).to_string(),
+            from_path: None,
+            before_raw: None,
+            after_raw: None,
+            asset_rel_path: Some(canonical_rel.to_string()),
+            before_asset_base64: Some(before_b64),
+            after_asset_base64: Some(after_b64),
+            actor: actor.to_string(),
+            created_at: now_ms(),
+        });
+        self.emit_changed("asset", Some(&vault.id), Some(canonical_rel));
+        Ok(undo_id)
+    }
+
+    /// Atomically write a new `.excalidraw.png` asset and optionally update the host note Markdown,
+    /// recording a single combined `board_create` undo snapshot.
+    pub(crate) fn apply_board_create_direct(
+        &self,
+        vault: &VaultConfig,
+        asset_rel: &str,
+        new_bytes: &[u8],
+        note_path: Option<&str>,
+        proposed_note_raw: Option<&str>,
+        expected_note_etag: Option<&str>,
+        force: bool,
+        actor: &str,
+    ) -> Result<String> {
+        validate_board_png_size(new_bytes)?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let root = Path::new(&vault.root_path);
+        let asset_full = resolve_in_vault(root, asset_rel, false)?;
+
+        let mut before_note: Option<String> = None;
+        let mut after_note: Option<String> = None;
+        let mut note_rel_clean: Option<String> = None;
+
+        if let (Some(np), Some(next_raw)) = (note_path, proposed_note_raw) {
+            let clean_np = ensure_markdown_path(np)?;
+            let note_full = resolve_in_vault(root, &clean_np, false)?;
+            let (disk_raw, disk_etag) = self.get_raw_file_with_etag(vault, &clean_np)?;
+            if !force {
+                if let Some(exp_etag) = expected_note_etag {
+                    if disk_etag != exp_etag {
+                        bail!(AppError::coded(
+                            error_codes::CONFLICT,
+                            "notes.conflict",
+                            "Note was modified externally on disk",
+                        ));
+                    }
+                }
+            }
+            atomic_write(&asset_full, new_bytes)?;
+            atomic_write(&note_full, next_raw.as_bytes())?;
+            before_note = Some(disk_raw);
+            after_note = Some(next_raw.to_string());
+            note_rel_clean = Some(clean_np);
+        } else {
+            atomic_write(&asset_full, new_bytes)?;
+        }
+
+        let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+        let after_b64 = base64::engine::general_purpose::STANDARD.encode(new_bytes);
+        let _ = self.store.push_history(&HistoryEntry {
+            undo_id: undo_id.clone(),
+            vault_id: vault.id.clone(),
+            kind: "board_create".into(),
+            rel_path: note_rel_clean.clone().unwrap_or_else(|| asset_rel.to_string()),
+            from_path: None,
+            before_raw: before_note,
+            after_raw: after_note,
+            asset_rel_path: Some(asset_rel.to_string()),
+            before_asset_base64: None,
+            after_asset_base64: Some(after_b64),
+            actor: actor.to_string(),
+            created_at: now_ms(),
+        });
+
+        self.emit_changed("asset", Some(&vault.id), Some(asset_rel));
+        if let Some(ref np) = note_rel_clean {
+            let _ = self.refresh_vault(vault);
+            self.emit_changed("note", Some(&vault.id), Some(np));
+        }
+        Ok(undo_id)
     }
 
     fn cmd_links_list(&self, args: &Value) -> Result<Value> {
@@ -1357,6 +1691,9 @@ impl Engine {
                     from_path: None,
                     before_raw: Some(cur),
                     after_raw: Some(target_raw),
+                    asset_rel_path: None,
+                    before_asset_base64: None,
+                    after_asset_base64: None,
                     actor: "restore".into(),
                     created_at: now_ms(),
                 });
@@ -1381,6 +1718,101 @@ impl Engine {
         let lock = self.vault_write_lock(&vault.id);
         let _w = lock.lock().unwrap();
         let root = Path::new(&vault.root_path);
+        match entry.kind.as_str() {
+            "board_overwrite" => {
+                let asset_rel = entry.asset_rel_path.as_deref().unwrap_or(&entry.rel_path);
+                if self.is_board_locked(&vault.id, asset_rel) {
+                    bail!(AppError::coded(
+                        error_codes::CONFLICT,
+                        "notes.boardLocked",
+                        "Whiteboard is currently open in the editor; close it before undoing.",
+                    ));
+                }
+                let asset_full = resolve_in_vault(root, asset_rel, false)?;
+                if let (Ok(cur), Some(exp_b64)) = (std::fs::read(&asset_full), entry.after_asset_base64.as_deref()) {
+                    if let Ok(exp) = base64::engine::general_purpose::STANDARD.decode(exp_b64) {
+                        if cur != exp {
+                            bail!(AppError::coded(
+                                error_codes::CONFLICT,
+                                "notes.undoConflict",
+                                "Whiteboard was modified after that edit; cannot undo automatically",
+                            ));
+                        }
+                    }
+                }
+                if let Some(prev_b64) = entry.before_asset_base64.as_deref() {
+                    let prev_bytes = base64::engine::general_purpose::STANDARD.decode(prev_b64)?;
+                    atomic_write(&asset_full, &prev_bytes)?;
+                }
+                self.store.delete_history(&undo_id)?;
+                self.emit_changed("asset", Some(&vault.id), Some(asset_rel));
+                return Ok(json!({ "undone": true, "vaultId": vault.id, "path": asset_rel, "kind": "board_overwrite" }));
+            }
+            "board_create" => {
+                // Pre-flight check 1: verify board lock and ensure the created board was not modified afterwards
+                let asset_remove_opt = if let Some(asset_rel) = entry.asset_rel_path.as_deref() {
+                    if self.is_board_locked(&vault.id, asset_rel) {
+                        bail!(AppError::coded(
+                            error_codes::CONFLICT,
+                            "notes.boardLocked",
+                            "Whiteboard is currently open in the editor; close it before undoing.",
+                        ));
+                    }
+                    let asset_full = resolve_in_vault(root, asset_rel, false)?;
+                    if asset_full.exists() {
+                        if let Some(exp_b64) = entry.after_asset_base64.as_deref() {
+                            let exp = base64::engine::general_purpose::STANDARD.decode(exp_b64)?;
+                            let cur = std::fs::read(&asset_full)?;
+                            if cur != exp {
+                                bail!(AppError::coded(
+                                    error_codes::CONFLICT,
+                                    "notes.undoConflict",
+                                    "Whiteboard was modified after creation; cannot undo automatically",
+                                ));
+                            }
+                        }
+                    }
+                    Some((asset_rel, asset_full))
+                } else {
+                    None
+                };
+
+                // Pre-flight check 2: verify host note was not modified before touching disk
+                let note_restore_opt = if let (Some(prev_raw), Some(exp_raw)) =
+                    (entry.before_raw.as_deref(), entry.after_raw.as_deref())
+                {
+                    let note_rel = ensure_markdown_path(&entry.rel_path)?;
+                    let note_full = resolve_in_vault(root, &note_rel, false)?;
+                    if let Ok(cur) = std::fs::read_to_string(&note_full) {
+                        if cur != exp_raw {
+                            bail!(AppError::coded(
+                                error_codes::CONFLICT,
+                                "notes.undoConflict",
+                                "Note was modified after whiteboard creation; cannot undo automatically",
+                            ));
+                        }
+                    }
+                    Some((note_rel, note_full, prev_raw))
+                } else {
+                    None
+                };
+
+                if let Some((note_rel, note_full, prev_raw)) = note_restore_opt {
+                    atomic_write(&note_full, prev_raw.as_bytes())?;
+                    self.refresh_vault(&vault)?;
+                    self.emit_changed("note", Some(&vault.id), Some(&note_rel));
+                }
+                if let Some((asset_rel, asset_full)) = asset_remove_opt {
+                    if asset_full.exists() {
+                        std::fs::remove_file(&asset_full)?;
+                    }
+                    self.emit_changed("asset", Some(&vault.id), Some(asset_rel));
+                }
+                self.store.delete_history(&undo_id)?;
+                return Ok(json!({ "undone": true, "vaultId": vault.id, "path": entry.rel_path, "kind": "board_create" }));
+            }
+            _ => {}
+        }
         let rel_path = ensure_markdown_path(&entry.rel_path)?;
         let full = resolve_in_vault(root, &rel_path, false)?;
         match entry.kind.as_str() {
@@ -1474,6 +1906,118 @@ impl Engine {
                     }
                 }
                 self.delete_locked(&vault, &json!({ "vaultId": vault.id, "path": pw.rel_path }), "user")?
+            }
+            "patch_board" => {
+                let asset_rel = pw.asset_rel_path.as_deref().unwrap_or(&pw.rel_path);
+                let b64 = pw.proposed_asset_base64.as_deref().ok_or_else(|| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidPending", "Missing staged whiteboard image")
+                })?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                validate_board_png_size(&bytes)?;
+                if self.is_board_locked(&vault.id, asset_rel) {
+                    bail!(AppError::coded(
+                        error_codes::CONFLICT,
+                        "notes.boardLocked",
+                        "Whiteboard is currently open in the editor; close it before accepting AI changes.",
+                    ));
+                }
+                let (_, full, prev_bytes, _) = resolve_existing_image_asset(&vault, Some(&pw.rel_path), asset_rel)?;
+                if !force {
+                    if let Some(ref exp_sha) = pw.base_asset_sha256 {
+                        let cur_sha = Self::bytes_sha256_hex(&prev_bytes);
+                        if &cur_sha != exp_sha {
+                            bail!(AppError::coded(
+                                error_codes::CONFLICT,
+                                "notes.boardConflict",
+                                "Whiteboard was modified on disk since this proposal was created",
+                            ));
+                        }
+                    }
+                }
+                atomic_write(&full, &bytes)?;
+                let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+                let _ = self.store.push_history(&HistoryEntry {
+                    undo_id: undo_id.clone(),
+                    vault_id: vault.id.clone(),
+                    kind: "board_overwrite".into(),
+                    rel_path: pw.rel_path.clone(),
+                    from_path: None,
+                    before_raw: None,
+                    after_raw: None,
+                    asset_rel_path: Some(asset_rel.to_string()),
+                    before_asset_base64: Some(base64::engine::general_purpose::STANDARD.encode(&prev_bytes)),
+                    after_asset_base64: Some(b64.to_string()),
+                    actor: "user".into(),
+                    created_at: now_ms(),
+                });
+                self.emit_changed("asset", Some(&vault.id), Some(asset_rel));
+                json!({ "relPath": asset_rel, "undoId": undo_id })
+            }
+            "create_board" => {
+                let asset_rel = pw.asset_rel_path.as_deref().ok_or_else(|| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidPending", "Missing staged whiteboard path")
+                })?;
+                let b64 = pw.proposed_asset_base64.as_deref().ok_or_else(|| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "notes.invalidPending", "Missing staged whiteboard image")
+                })?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                validate_board_png_size(&bytes)?;
+                let root = Path::new(&vault.root_path);
+                let asset_full = resolve_in_vault(root, asset_rel, false)?;
+                let mut before_note: Option<String> = None;
+                let mut after_note: Option<String> = None;
+                let mut note_rel_clean: Option<String> = None;
+                let next_raw_opt = args["editedRaw"].as_str().or(pw.proposed_raw.as_deref());
+                if let Some(next_raw) = next_raw_opt {
+                    let clean_np = ensure_markdown_path(&pw.rel_path)?;
+                    let note_full = resolve_in_vault(root, &clean_np, false)?;
+                    let (disk_raw, disk_etag) = self.get_raw_file_with_etag(&vault, &clean_np)?;
+                    if !force {
+                        let expected = args["expectedEtag"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or(pw.base_etag.as_deref());
+                        if let Some(exp_etag) = expected {
+                            if disk_etag != exp_etag {
+                                return Err(AppError::coded(
+                                    error_codes::CONFLICT,
+                                    "notes.conflict",
+                                    "Note was modified externally on disk",
+                                )
+                                .param("diskEtag", disk_etag)
+                                .into());
+                            }
+                        }
+                    }
+                    atomic_write(&asset_full, &bytes)?;
+                    atomic_write(&note_full, next_raw.as_bytes())?;
+                    before_note = Some(disk_raw);
+                    after_note = Some(next_raw.to_string());
+                    note_rel_clean = Some(clean_np);
+                } else {
+                    atomic_write(&asset_full, &bytes)?;
+                }
+                let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
+                let _ = self.store.push_history(&HistoryEntry {
+                    undo_id: undo_id.clone(),
+                    vault_id: vault.id.clone(),
+                    kind: "board_create".into(),
+                    rel_path: note_rel_clean.clone().unwrap_or_else(|| asset_rel.to_string()),
+                    from_path: None,
+                    before_raw: before_note,
+                    after_raw: after_note,
+                    asset_rel_path: Some(asset_rel.to_string()),
+                    before_asset_base64: None,
+                    after_asset_base64: Some(b64.to_string()),
+                    actor: "user".into(),
+                    created_at: now_ms(),
+                });
+                self.emit_changed("asset", Some(&vault.id), Some(asset_rel));
+                if let Some(ref np) = note_rel_clean {
+                    let _ = self.refresh_vault(&vault);
+                    self.emit_changed("note", Some(&vault.id), Some(np));
+                }
+                json!({ "relPath": asset_rel, "notePath": note_rel_clean, "undoId": undo_id })
             }
             "create" => {
                 let raw = args["editedRaw"]

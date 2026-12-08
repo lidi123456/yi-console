@@ -140,6 +140,7 @@ test('extracts local note image refs and emits lazy yi_notes get_asset hint with
   assert.ok(msg.includes('"action":"get_asset"'));
   assert.ok(msg.includes('"vaultId":"v-main"'));
   assert.ok(msg.includes('"notePath":"Specs/Feature.md"'));
+  assert.ok(msg.includes('editable Excalidraw whiteboards (attachments/arch.excalidraw.png) also support get_board and patch_board'));
 
   const parsed = parseContextMessage(msg);
   assert.equal(parsed.text, 'Review these mockups');

@@ -84,8 +84,14 @@ impl Store {
             );
             ",
         )?;
-        // Lightweight forward migration for existing notes.db files created before `base_etag` existed
+        // Lightweight forward migrations for existing notes.db files
         let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN base_etag TEXT", []);
+        let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN asset_rel_path TEXT", []);
+        let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN proposed_asset_base64 TEXT", []);
+        let _ = conn.execute("ALTER TABLE pending_writes ADD COLUMN base_asset_sha256 TEXT", []);
+        let _ = conn.execute("ALTER TABLE history ADD COLUMN asset_rel_path TEXT", []);
+        let _ = conn.execute("ALTER TABLE history ADD COLUMN before_asset_base64 TEXT", []);
+        let _ = conn.execute("ALTER TABLE history ADD COLUMN after_asset_base64 TEXT", []);
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -350,8 +356,8 @@ impl Store {
     pub fn push_history(&self, entry: &HistoryEntry) -> Result<()> {
         let g = self.conn.lock().unwrap();
         g.execute(
-            "INSERT INTO history (undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, actor, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO history (undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, asset_rel_path, before_asset_base64, after_asset_base64, actor, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 entry.undo_id,
                 entry.vault_id,
@@ -360,6 +366,9 @@ impl Store {
                 entry.from_path,
                 entry.before_raw,
                 entry.after_raw,
+                entry.asset_rel_path,
+                entry.before_asset_base64,
+                entry.after_asset_base64,
                 entry.actor,
                 entry.created_at
             ],
@@ -404,25 +413,13 @@ impl Store {
     pub fn list_history_for_note(&self, vault_id: &str, rel_path: &str, limit: usize) -> Result<Vec<HistoryEntry>> {
         let g = self.conn.lock().unwrap();
         let mut stmt = g.prepare(
-            "SELECT undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, actor, created_at
+            "SELECT undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, asset_rel_path, before_asset_base64, after_asset_base64, actor, created_at
              FROM history
              WHERE vault_id = ?1 AND rel_path = ?2 AND before_raw IS NOT NULL
              ORDER BY created_at DESC
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![vault_id, rel_path, limit.clamp(1, 50) as i64], |r| {
-            Ok(HistoryEntry {
-                undo_id: r.get(0)?,
-                vault_id: r.get(1)?,
-                kind: r.get(2)?,
-                rel_path: r.get(3)?,
-                from_path: r.get(4)?,
-                before_raw: r.get(5)?,
-                after_raw: r.get(6)?,
-                actor: r.get(7)?,
-                created_at: r.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![vault_id, rel_path, limit.clamp(1, 50) as i64], row_to_history)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -433,22 +430,10 @@ impl Store {
     pub fn get_history(&self, undo_id: &str) -> Result<Option<HistoryEntry>> {
         let g = self.conn.lock().unwrap();
         g.query_row(
-            "SELECT undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, actor, created_at
+            "SELECT undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, asset_rel_path, before_asset_base64, after_asset_base64, actor, created_at
              FROM history WHERE undo_id = ?1",
             params![undo_id],
-            |r| {
-                Ok(HistoryEntry {
-                    undo_id: r.get(0)?,
-                    vault_id: r.get(1)?,
-                    kind: r.get(2)?,
-                    rel_path: r.get(3)?,
-                    from_path: r.get(4)?,
-                    before_raw: r.get(5)?,
-                    after_raw: r.get(6)?,
-                    actor: r.get(7)?,
-                    created_at: r.get(8)?,
-                })
-            },
+            row_to_history,
         )
         .optional()
         .map_err(Into::into)
@@ -465,8 +450,8 @@ impl Store {
     pub fn push_pending(&self, pw: &PendingWrite) -> Result<()> {
         let g = self.conn.lock().unwrap();
         g.execute(
-            "INSERT OR REPLACE INTO pending_writes (pending_id, vault_id, op, rel_path, proposed_raw, base_etag, summary, host_id, session_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT OR REPLACE INTO pending_writes (pending_id, vault_id, op, rel_path, proposed_raw, base_etag, asset_rel_path, proposed_asset_base64, base_asset_sha256, summary, host_id, session_id, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 pw.pending_id,
                 pw.vault_id,
@@ -474,6 +459,9 @@ impl Store {
                 pw.rel_path,
                 pw.proposed_raw,
                 pw.base_etag,
+                pw.asset_rel_path,
+                pw.proposed_asset_base64,
+                pw.base_asset_sha256,
                 pw.summary,
                 pw.host_id,
                 pw.session_id,
@@ -490,7 +478,7 @@ impl Store {
     pub fn list_pending(&self) -> Result<Vec<PendingWrite>> {
         let g = self.conn.lock().unwrap();
         let mut stmt = g.prepare(
-            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, summary, host_id, session_id, created_at
+            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, asset_rel_path, proposed_asset_base64, base_asset_sha256, summary, host_id, session_id, created_at
              FROM pending_writes ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], row_to_pending)?;
@@ -504,7 +492,7 @@ impl Store {
     pub fn get_pending(&self, pending_id: &str) -> Result<Option<PendingWrite>> {
         let g = self.conn.lock().unwrap();
         g.query_row(
-            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, summary, host_id, session_id, created_at
+            "SELECT pending_id, vault_id, op, rel_path, proposed_raw, base_etag, asset_rel_path, proposed_asset_base64, base_asset_sha256, summary, host_id, session_id, created_at
              FROM pending_writes WHERE pending_id = ?1",
             params![pending_id],
             row_to_pending,
@@ -520,6 +508,23 @@ impl Store {
     }
 }
 
+fn row_to_history(r: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryEntry> {
+    Ok(HistoryEntry {
+        undo_id: r.get(0)?,
+        vault_id: r.get(1)?,
+        kind: r.get(2)?,
+        rel_path: r.get(3)?,
+        from_path: r.get(4)?,
+        before_raw: r.get(5)?,
+        after_raw: r.get(6)?,
+        asset_rel_path: r.get(7)?,
+        before_asset_base64: r.get(8)?,
+        after_asset_base64: r.get(9)?,
+        actor: r.get(10)?,
+        created_at: r.get(11)?,
+    })
+}
+
 fn row_to_pending(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingWrite> {
     Ok(PendingWrite {
         pending_id: r.get(0)?,
@@ -528,10 +533,13 @@ fn row_to_pending(r: &rusqlite::Row<'_>) -> rusqlite::Result<PendingWrite> {
         rel_path: r.get(3)?,
         proposed_raw: r.get(4)?,
         base_etag: r.get(5)?,
-        summary: r.get(6)?,
-        host_id: r.get(7)?,
-        session_id: r.get(8)?,
-        created_at: r.get(9)?,
+        asset_rel_path: r.get(6)?,
+        proposed_asset_base64: r.get(7)?,
+        base_asset_sha256: r.get(8)?,
+        summary: r.get(9)?,
+        host_id: r.get(10)?,
+        session_id: r.get(11)?,
+        created_at: r.get(12)?,
     })
 }
 

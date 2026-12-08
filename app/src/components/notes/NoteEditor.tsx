@@ -18,6 +18,7 @@ import {
   isExcalidrawAsset,
   loadNoteAssetUrl,
   notesCall,
+  useNotesState,
   type NoteDetail,
   type NoteMeta,
   type PendingWrite,
@@ -461,8 +462,12 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   }) => {
     setWhiteboardReq({ ...req, reqId: ++wbReqSeqRef.current });
   };
-  const [assetRev, setAssetRev] = useState(() => getNoteAssetRev());
+  const assetRev = useNotesState((s) => s.assetRev);
   const prevTriggerRef = useRef(whiteboardTrigger ?? 0);
+
+  useEffect(() => {
+    viewRef.current?.dispatch({ effects: refreshAssetsEffect.of(assetRev) });
+  }, [assetRev]);
 
   useEffect(() => {
     const next = whiteboardTrigger ?? 0;
@@ -1083,10 +1088,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   const handleWhiteboardSaved = (res: WhiteboardSaveResult) => {
     const req = whiteboardReq;
     setWhiteboardReq(null);
-    const nextRev = getNoteAssetRev();
-    setAssetRev(nextRev);
     if (res.overwritten) {
-      viewRef.current?.dispatch({ effects: refreshAssetsEffect.of(nextRev) });
       return;
     }
     if (effectiveMode === 'live' && richRef.current) {
@@ -1114,7 +1116,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       view.dispatch({
         changes: { from, to, insert },
         selection: { anchor: nextAnchor },
-        effects: [refreshAssetsEffect.of(nextRev), EditorView.scrollIntoView(nextAnchor, { y: 'center' })],
+        effects: [refreshAssetsEffect.of(getNoteAssetRev()), EditorView.scrollIntoView(nextAnchor, { y: 'center' })],
       });
     } else {
       const sep = detail.raw.endsWith('\n') ? '\n' : '\n\n';

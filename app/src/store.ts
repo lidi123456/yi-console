@@ -2314,10 +2314,13 @@ export function startEventLoop() {
         onNotification(ev.hostId, ev.method, ev.params);
         break;
       case 'notes.changed':
-        onNotesChanged('');
+        onNotesChanged('', ev);
         break;
       case 'notes.activity':
         onNotesActivity(ev, '');
+        break;
+      case 'notes.boardRender':
+        void import('./components/notes/boardBridge').then((m) => m.handleBoardRenderEvent(ev));
         break;
     }
   });
@@ -2407,7 +2410,7 @@ function onNotification(hostId: string, method: string, p: any) {
       const key = remoteDesktopKey(hostId, p?.clientId);
       // This app's own events arrive directly; on the local daemon they are echoed back
       if (!ev || isOwnDesktopClient(p?.clientId)) break;
-      if (ev.type === 'notes.changed') onNotesChanged(key);
+      if (ev.type === 'notes.changed') onNotesChanged(key, ev);
       if (ev.type === 'notes.activity') onNotesActivity(ev, key);
       break;
     }

@@ -23,7 +23,7 @@ import { Icon } from '../Icon';
 import { askConfirm } from '../Overlay';
 import {
   buildDiagramPresetSkeletons,
-  mermaidToExcalidrawSkeletons,
+  mermaidToExcalidrawSkeletonsAsync,
   type DiagramPresetLabels,
   type WhiteboardPreset,
 } from './diagramTemplates';
@@ -119,11 +119,34 @@ export default function ExcalidrawModal({
     modalRef.current?.focus({ preventScroll: true });
   }, []);
 
+  // Acquire a leased advisory edit lock while editing an existing `.excalidraw.png` so AI `patch_board` / `undo`
+  // cannot overwrite the whiteboard concurrently while open, while automatically expiring if the tab crashes.
+  useEffect(() => {
+    if (!editSrc) return;
+    const lockId = `modal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const acquireArgs = { vaultId, relPath: editSrc, notePath, lockId, locked: true };
+    const releaseArgs = { lockId, locked: false };
+    void notesCall('notes.boardLock', acquireArgs, src).catch(() => {});
+    const renewTimer = window.setInterval(() => {
+      void notesCall('notes.boardLock', acquireArgs, src).catch(() => {});
+    }, 25_000);
+    const onUnload = () => {
+      void notesCall('notes.boardLock', releaseArgs, src).catch(() => {});
+    };
+    window.addEventListener('beforeunload', onUnload);
+    return () => {
+      window.clearInterval(renewTimer);
+      window.removeEventListener('beforeunload', onUnload);
+      void notesCall('notes.boardLock', releaseArgs, src).catch(() => {});
+    };
+  }, [src, vaultId, notePath, editSrc]);
+
   const isEngineeringDiagram = Boolean(initialMermaidCode) || preset === 'flowchart' || preset === 'sequence';
-  const [ready, setReady] = useState(!editSrc);
+  const [ready, setReady] = useState(!editSrc && !initialMermaidCode);
   const [canOverwrite, setCanOverwrite] = useState(Boolean(editSrc));
+  const autoFitPendingRef = useRef(Boolean(editSrc || initialMermaidCode || preset !== 'blank'));
   const [initialData, setInitialData] = useState<ExcalidrawInitialData>(() => {
-    if (editSrc) return null;
+    if (editSrc || initialMermaidCode) return null;
     const baseAppState = {
       theme: dark ? THEME.DARK : THEME.LIGHT,
       viewBackgroundColor: dark ? '#121212' : '#ffffff',
@@ -135,9 +158,8 @@ export default function ExcalidrawModal({
           }
         : {}),
     };
-    const skeletons = initialMermaidCode
-      ? mermaidToExcalidrawSkeletons(initialMermaidCode, { dark, labels: localizedPresetLabels() })
-      : preset !== 'blank'
+    const skeletons =
+      preset !== 'blank'
         ? buildDiagramPresetSkeletons(preset, { dark, labels: localizedPresetLabels() })
         : [];
     if (skeletons.length > 0) {
@@ -157,19 +179,100 @@ export default function ExcalidrawModal({
   const [saving, setSaving] = useState(false);
   const [emptyNotice, setEmptyNotice] = useState<string | null>(null);
 
-  // Load existing embedded scene when editing an `.excalidraw.png` (do NOT depend on `dark` so theme switches never clear unsaved drawings)
+  const autoFitRafRef = useRef<number | null>(null);
+  const fitViewportSoon = useCallback((api: ExcalidrawApi) => {
+    if (!autoFitPendingRef.current) return;
+    autoFitPendingRef.current = false;
+    if (autoFitRafRef.current !== null) {
+      cancelAnimationFrame(autoFitRafRef.current);
+      autoFitRafRef.current = null;
+    }
+    autoFitRafRef.current = requestAnimationFrame(() => {
+      autoFitRafRef.current = requestAnimationFrame(() => {
+        autoFitRafRef.current = null;
+        if (apiRef.current !== api) return;
+        const els = getNonDeletedElements(api.getSceneElements());
+        if (els.length === 0) return;
+        api.scrollToContent(els, {
+          fitToViewport: true,
+          viewportZoomFactor: 0.86,
+          maxZoom: 1,
+          animate: false,
+        });
+      });
+    });
+  }, []);
+
   useEffect(() => {
-    if (!editSrc) {
+    return () => {
+      if (autoFitRafRef.current !== null) {
+        cancelAnimationFrame(autoFitRafRef.current);
+        autoFitRafRef.current = null;
+      }
+      apiRef.current = null;
+    };
+  }, []);
+
+  // Load existing embedded scene (`editSrc`) OR convert Mermaid diagram via exact rendered SVG geometry (`initialMermaidCode`)
+  useEffect(() => {
+    if (!editSrc && !initialMermaidCode) {
       setCanOverwrite(false);
       setReady(true);
       return;
     }
     let alive = true;
     setReady(false);
+    autoFitPendingRef.current = true;
+
+    if (!editSrc && initialMermaidCode) {
+      setCanOverwrite(false);
+      void (async () => {
+        try {
+          const skeletons = await mermaidToExcalidrawSkeletonsAsync(initialMermaidCode, {
+            dark: darkRef.current,
+            labels: localizedPresetLabels(),
+          });
+          if (!alive) return;
+          const elements = convertToExcalidrawElements(
+            skeletons as Parameters<typeof convertToExcalidrawElements>[0],
+            { regenerateIds: false },
+          );
+          initialVersionRef.current = getSceneVersion(elements);
+          dirtyRef.current = false;
+          setInitialData({
+            elements,
+            appState: {
+              theme: darkRef.current ? THEME.DARK : THEME.LIGHT,
+              viewBackgroundColor: darkRef.current ? '#121212' : '#ffffff',
+              currentItemRoughness: 0,
+              currentItemFontFamily: 2,
+              currentItemStrokeWidth: 1.5,
+            },
+            scrollToContent: true,
+          });
+        } catch {
+          if (!alive) return;
+          initialVersionRef.current = 0;
+          dirtyRef.current = false;
+          setInitialData({
+            appState: {
+              theme: darkRef.current ? THEME.DARK : THEME.LIGHT,
+              viewBackgroundColor: darkRef.current ? '#121212' : '#ffffff',
+            },
+          });
+        } finally {
+          if (alive) setReady(true);
+        }
+      })();
+      return () => {
+        alive = false;
+      };
+    }
+
     setCanOverwrite(true);
     void (async () => {
       try {
-        const blob = await loadNoteAssetBlob(vaultId, editSrc, notePath, src);
+        const blob = await loadNoteAssetBlob(vaultId, editSrc!, notePath, src);
         if (!alive) return;
         if (!blob) throw new Error('Asset not found');
         const restored = await loadFromBlob(blob, null, null);
@@ -207,7 +310,7 @@ export default function ExcalidrawModal({
     return () => {
       alive = false;
     };
-  }, [src, vaultId, notePath, editSrc]);
+  }, [src, vaultId, notePath, editSrc, initialMermaidCode]);
 
   const handleRequestClose = useCallback(async () => {
     if (saving) return;
@@ -370,6 +473,7 @@ export default function ExcalidrawModal({
             <Excalidraw
               excalidrawAPI={(api) => {
                 apiRef.current = api;
+                fitViewportSoon(api);
               }}
               initialData={initialData}
               theme={dark ? THEME.DARK : THEME.LIGHT}

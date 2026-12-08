@@ -1,6 +1,7 @@
 //! `yi_notes` Client MCP server: 2-tool progressive disclosure (`notes_guide` + `notes_call`)
 //! allowing AI tools on any connected host (local, SSH, relay) to read and update the desktop's unified notes vault.
 
+use crate::board;
 use crate::engine::Engine;
 use crate::markdown::{
     apply_properties, detect_secret, split_frontmatter, toggle_check_at_line,
@@ -9,7 +10,8 @@ use crate::markdown::{
 use crate::store::now_ms;
 use crate::types::{NotesSettings, PendingWrite, VaultConfig};
 use crate::vault::{
-    ensure_markdown_path, normalize_folder, read_image_asset, resolve_in_vault, sanitize_filename,
+    allocate_board_rel_path, ensure_markdown_path, normalize_folder, read_image_asset,
+    resolve_existing_image_asset, resolve_in_vault, sanitize_filename,
 };
 use anyhow::Result;
 use base64::Engine as _;
@@ -35,7 +37,7 @@ pub fn client_mcp_spec(client_id: &str, settings: &NotesSettings) -> ClientMcp {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "description": "Optional action name (e.g. 'list', 'get', 'get_asset', 'search', 'create', 'patch_text', 'update', 'append', 'toggle_check', 'daily', 'link_session') for detailed arguments."
+                        "description": "Optional action name (e.g. 'list', 'get', 'get_asset', 'get_board', 'search', 'create', 'patch_text', 'patch_board', 'create_board', 'update', 'append', 'toggle_check', 'daily', 'link_session') for detailed arguments."
                     }
                 }
             }
@@ -43,14 +45,14 @@ pub fn client_mcp_spec(client_id: &str, settings: &NotesSettings) -> ClientMcp {
         json!({
             "name": "notes_call",
             "description": if readonly {
-                "Execute a read-only yi_notes action (vaults, list, get, get_asset, search, daily). Call notes_guide first if unsure of parameters."
+                "Execute a read-only yi_notes action (vaults, list, get, get_asset, get_board, search, daily). Call notes_guide first if unsure of parameters."
             } else {
-                "Execute a yi_notes action (read: vaults/list/get/get_asset/search/daily; write: create/patch_text/update/append/toggle_check/link_session/delete/undo). Prefer patch_text for surgical edits to existing notes. Call notes_guide first if unsure."
+                "Execute a yi_notes action (read: vaults/list/get/get_asset/get_board/search/daily; write: create/patch_text/patch_board/create_board/update/append/toggle_check/link_session/delete/undo). Prefer patch_text for notes and patch_board for .excalidraw.png whiteboards. Call notes_guide first if unsure."
             },
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "description": "Action name, e.g. 'list', 'get', 'get_asset', 'search', 'create', 'append', 'toggle_check'." },
+                    "action": { "type": "string", "description": "Action name, e.g. 'list', 'get', 'get_asset', 'get_board', 'patch_board', 'create_board', 'search', 'create', 'patch_text'." },
                     "args": { "type": "object", "description": "Arguments for the action." }
                 },
                 "required": ["action"]
@@ -97,6 +99,9 @@ fn guide_text(action: Option<&str>, readonly: bool) -> String {
             "list" => "notes_call({ action: \"list\", args: { vaultId?, folder?, status?, tag?, project?, todosOnly? } }) -> Lists note metadata, folders, tags, and task counts.".into(),
             "get" => "notes_call({ action: \"get\", args: { vaultId?, path, includeBacklinks?: true, followLinksDepth?: 0|1 } }) -> Reads full Markdown, YAML properties, outline, wikilinks, backlinks, embedded local image paths (attachments), and optionally linked note summaries.".into(),
             "get_asset" => "notes_call({ action: \"get_asset\", args: { vaultId?, notePath?, relPath } }) -> Reads an embedded local image or whiteboard attachment (.png/.jpg/.jpeg/.gif/.webp, <= 6 MiB) inside the vault and returns an MCP image block for visual inspection.".into(),
+            "get_board" => "notes_call({ action: \"get_board\", args: { vaultId?, notePath?, relPath } }) -> Decodes an embedded .excalidraw.png whiteboard and returns its compact editable topology (nodes with id/type/label/x/y/w/h, bound arrows with id/from/to/label, standalone texts, bounds, theme) for inspection or patch_board.".into(),
+            "patch_board" if !readonly => "notes_call({ action: \"patch_board\", args: { vaultId?, notePath?, relPath, ops?: [{ op: \"update_label\", id, text } | { op: \"add_node\", id?, type?: \"rectangle\"|\"diamond\"|\"ellipse\", label, near?: { id, side: \"right\"|\"left\"|\"bottom\"|\"top\", gap? }, x?, y?, w?, h?, strokeColor?, backgroundColor? } | { op: \"add_arrow\", from, to, label?, dashed? } | { op: \"update_style\", id, strokeColor?, backgroundColor?, strokeStyle?, strokeWidth? } | { op: \"move\", id, dx?, dy?, x?, y? } | { op: \"delete\", id }], replaceMermaid?: \"...\", summary? } }) -> Surgically edits an existing .excalidraw.png whiteboard while preserving all untouched manual layout, re-rendering its PNG preview and recording a binary undo snapshot.".into(),
+            "create_board" if !readonly => "notes_call({ action: \"create_board\", args: { vaultId?, notePath?, mermaid?: \"...\", nodes?: [{ id, type?, label, x?, y?, w?, h? }], arrows?: [{ from, to, label?, dashed? }], filename?, alt?, heading?, insertAfter?, theme?: \"light\"|\"dark\", summary? } }) -> Creates a new draggable .excalidraw.png whiteboard from Mermaid or structured nodes/arrows, optionally inserting it into notePath.".into(),
             "search" => "notes_call({ action: \"search\", args: { vaultId?, query, limit?: 20 } }) -> Weighted CJK + ASCII search across titles, tags, properties, and content.".into(),
             "daily" => "notes_call({ action: \"daily\", args: { vaultId?, date?: \"YYYY-MM-DD\" } }) -> Opens or creates the daily note.".into(),
             "create" if !readonly => "notes_call({ action: \"create\", args: { vaultId?, folder?, title, body?, properties?: { status?, priority?, project?, tags? }, linkCurrentSession?: true } }) -> Creates a Markdown note and returns its path and undoId.".into(),
@@ -118,6 +123,7 @@ fn guide_text(action: Option<&str>, readonly: bool) -> String {
          - list: list notes by folder/status/tag/project/todosOnly\n\
          - get: read a note (supports includeBacklinks and followLinksDepth: 1; lists embedded local images in attachments)\n\
          - get_asset: visually read an embedded local image or whiteboard attachment (.png/.jpg/.jpeg/.gif/.webp, <= 6 MiB)\n\
+         - get_board: inspect editable nodes/arrows/texts topology inside an .excalidraw.png whiteboard\n\
          - search: full-text CJK/ASCII search across notes\n\
          - daily: open or create today's daily note\n",
     );
@@ -128,6 +134,8 @@ fn guide_text(action: Option<&str>, readonly: bool) -> String {
             "\nWrite actions (secrets are blocked; writes record undo snapshots or queue for confirmation):\n\
              - create: create a new note (human-readable .md filename)\n\
              - patch_text: surgical exact-text or line-range edits (preferred for editing existing notes)\n\
+             - patch_board: surgically edit an existing .excalidraw.png whiteboard while keeping manual layout\n\
+             - create_board: render Mermaid or structured nodes/arrows into a new draggable .excalidraw.png whiteboard\n\
              - update: update note body and/or YAML frontmatter losslessly\n\
              - append: append a Markdown section/paragraph\n\
              - toggle_check: toggle a `- [ ]` checkbox by line or matchText\n\
@@ -150,9 +158,72 @@ pub async fn handle_client_mcp(engine: &Arc<Engine>, host: &str, params: Value) 
     {
         let _ = engine.sync_host_sessions(host).await;
     }
+    let tool = params["tool"].as_str().unwrap_or("");
+    let action = params["arguments"]["action"].as_str().unwrap_or("").trim();
+    if tool == "notes_call" && matches!(action, "patch_board" | "create_board") {
+        let args = params["arguments"]
+            .get("args")
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        return handle_async_board_write(engine, host, sid, &params, action, args).await;
+    }
+
     let eng = engine.clone();
     let host_owned = host.to_string();
     tokio::task::spawn_blocking(move || handle_sync(&eng, &host_owned, params)).await?
+}
+
+fn resolve_policy(engine: &Engine, host: &str, sid: &str, params: &Value) -> Result<(NotesSettings, bool)> {
+    let mut settings = engine.store.get_settings()?;
+    let session_policy = engine.session_write_policy(host, sid);
+    let hint_perm = params["permissionMode"].as_str();
+    let hint_review = params["readOnlyReview"].as_bool();
+    let session_ro = engine.session_is_readonly(host, sid, hint_perm, hint_review);
+    if let Some(ref pol) = session_policy {
+        settings.write_policy = pol.clone();
+    }
+    let readonly = !settings.mcp_enabled
+        || settings.write_policy == "readonly"
+        || (session_policy.is_none() && session_ro);
+    Ok((settings, readonly))
+}
+
+async fn handle_async_board_write(
+    engine: &Arc<Engine>,
+    host: &str,
+    sid: &str,
+    params: &Value,
+    action: &str,
+    args: Value,
+) -> Result<Value> {
+    let (settings, readonly) = match resolve_policy(engine, host, sid, params) {
+        Ok(v) => v,
+        Err(e) => return Ok(err_text(format!("{e:#}"))),
+    };
+    if !settings.mcp_enabled {
+        return Ok(err_text("yi_notes MCP is disabled in Notes settings."));
+    }
+    if readonly {
+        return Ok(err_text(
+            "Write actions are disabled (Notes writePolicy is readonly, or this session is in plan/review mode).",
+        ));
+    }
+    let secret_text = board::collect_board_text_for_secret_check(&args);
+    if let Err(e) = check_secret(&secret_text) {
+        return Ok(e);
+    }
+
+    let actor = format!("ai:{host}:{sid}");
+    let res = match action {
+        "patch_board" => handle_ai_patch_board(engine, host, sid, &settings, &actor, args).await,
+        "create_board" => handle_ai_create_board(engine, host, sid, &settings, &actor, args).await,
+        _ => Ok(err_text("Unsupported board action")),
+    };
+    match res {
+        Ok(v) => Ok(v),
+        Err(e) => Ok(err_text(format!("{e:#}"))),
+    }
 }
 
 fn handle_sync(engine: &Engine, host: &str, params: Value) -> Result<Value> {
@@ -236,12 +307,25 @@ fn dispatch_action(
                     let attachments = crate::markdown::parse_image_refs(body_str);
                     if !attachments.is_empty() {
                         let note_path = v["meta"]["path"].as_str().unwrap_or("");
-                        v["attachmentsHint"] = json!(format!(
-                            "This note embeds {} local image(s). Call notes_call({{ action: \"get_asset\", args: {{ vaultId: {:?}, notePath: {:?}, relPath: \"<path>\" }} }}) if you need to inspect any of them visually.",
+                        let boards: Vec<&String> = attachments
+                            .iter()
+                            .filter(|p| board::is_excalidraw_path(p))
+                            .collect();
+                        let mut hint = format!(
+                            "This note embeds {} local image(s). Call notes_call({{ action: \"get_asset\", args: {{ vaultId: {:?}, notePath: {:?}, relPath: \"<path>\" }} }}) to inspect visually.",
                             attachments.len(),
                             vault.id,
                             note_path
-                        ));
+                        );
+                        if !boards.is_empty() {
+                            hint.push_str(&format!(
+                                " {} of them are editable Excalidraw whiteboards (.excalidraw.png): call notes_call({{ action: \"get_board\", args: {{ vaultId: {:?}, notePath: {:?}, relPath: \"<path>\" }} }}) to read editable nodes/arrows and \"patch_board\" to edit while preserving manual layout.",
+                                boards.len(),
+                                vault.id,
+                                note_path
+                            ));
+                        }
+                        v["attachmentsHint"] = json!(hint);
                         v["attachments"] = json!(attachments);
                     }
                 }
@@ -288,6 +372,42 @@ fn dispatch_action(
                 Err(e) => Ok(err_text(format!("{e:#}"))),
             }
         }
+        "get_board" => {
+            let vault = engine.resolve_vault(args["vaultId"].as_str())?;
+            let rel_path = args["relPath"]
+                .as_str()
+                .or_else(|| args["path"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(rel) = rel_path else {
+                return Ok(err_text("Missing required 'relPath' argument."));
+            };
+            if !board::is_excalidraw_path(rel) {
+                return Ok(err_text(format!(
+                    "'{rel}' is not an .excalidraw.png whiteboard. Use get_asset for regular images."
+                )));
+            }
+            let note_path = args["notePath"].as_str().filter(|s| !s.trim().is_empty());
+            match resolve_existing_image_asset(&vault, note_path, rel) {
+                Ok((canonical_rel, _, bytes, _)) => match board::decode_excalidraw_png(&bytes) {
+                    Ok(scene) => {
+                        let mut summary = board::summarize_board_scene(&scene);
+                        if let Some(obj) = summary.as_object_mut() {
+                            obj.insert("vaultId".into(), json!(vault.id));
+                            obj.insert("relPath".into(), json!(canonical_rel));
+                            obj.insert("bytes".into(), json!(bytes.len()));
+                            obj.insert(
+                                "lockedByEditor".into(),
+                                json!(engine.is_board_locked(&vault.id, &canonical_rel)),
+                            );
+                        }
+                        Ok(ok_text(serde_json::to_string_pretty(&summary)?))
+                    }
+                    Err(e) => Ok(err_text(format!("{e:#}"))),
+                },
+                Err(e) => Ok(err_text(format!("{e:#}"))),
+            }
+        }
         "search" => match engine.cmd_search(&args) {
             Ok(v) => Ok(ok_text(serde_json::to_string_pretty(&v)?)),
             Err(e) => Ok(err_text(format!("{e:#}"))),
@@ -329,6 +449,9 @@ fn dispatch_action(
                     rel_path: rel.clone(),
                     proposed_raw: Some(proposed),
                     base_etag: None,
+                    asset_rel_path: None,
+                    proposed_asset_base64: None,
+                    base_asset_sha256: None,
                     summary: summary.clone(),
                     host_id: host.into(),
                     session_id: sid.into(),
@@ -406,7 +529,27 @@ fn find_staged_update(
                 && pw.rel_path == path
                 && pw.host_id == host
                 && pw.session_id == sid
-                && pw.op != "delete"
+                && !matches!(pw.op.as_str(), "delete" | "patch_board")
+        }))
+}
+
+fn find_staged_board_patch(
+    engine: &Engine,
+    vault_id: &str,
+    asset_rel: &str,
+    host: &str,
+    sid: &str,
+) -> Result<Option<PendingWrite>> {
+    Ok(engine
+        .store
+        .list_pending()?
+        .into_iter()
+        .find(|pw| {
+            pw.vault_id == vault_id
+                && pw.op == "patch_board"
+                && pw.asset_rel_path.as_deref() == Some(asset_rel)
+                && pw.host_id == host
+                && pw.session_id == sid
         }))
 }
 
@@ -473,6 +616,9 @@ fn handle_ai_create(
             rel_path: rel.clone(),
             proposed_raw: Some(proposed),
             base_etag: None,
+            asset_rel_path: None,
+            proposed_asset_base64: None,
+            base_asset_sha256: None,
             summary: summary.clone(),
             host_id: host.into(),
             session_id: sid.into(),
@@ -642,12 +788,22 @@ fn handle_ai_update(
     }
 
     if settings.write_policy == "confirm" {
-        // Replace any earlier non-delete pending proposal from the same (host, session) on this note
+        // Replace any earlier non-delete pending proposal from the same (host, session) on this note,
+        // preserving an existing staged `create_board` asset when stacking follow-up text edits.
         let existing = find_staged_update(engine, &vault.id, &path, host, sid)?;
         let pid = existing
             .as_ref()
             .map(|pw| pw.pending_id.clone())
             .unwrap_or_else(|| format!("pw-{}", &uuid::Uuid::new_v4().to_string()[..10]));
+        let (op, asset_rel_path, proposed_asset_base64, base_asset_sha256) = match existing.as_ref() {
+            Some(prev) if prev.op == "create_board" => (
+                "create_board".to_string(),
+                prev.asset_rel_path.clone(),
+                prev.proposed_asset_base64.clone(),
+                prev.base_asset_sha256.clone(),
+            ),
+            _ => ("update".to_string(), None, None, None),
+        };
         let title = engine
             .parse_meta_for_path(&vault, &path)
             .map(|m| m.title)
@@ -660,10 +816,13 @@ fn handle_ai_update(
         engine.queue_pending_write(PendingWrite {
             pending_id: pid.clone(),
             vault_id: vault.id.clone(),
-            op: "update".into(),
+            op,
             rel_path: path.clone(),
             proposed_raw: Some(proposed),
             base_etag: Some(base_etag),
+            asset_rel_path,
+            proposed_asset_base64,
+            base_asset_sha256,
             summary: summary.clone(),
             host_id: host.into(),
             session_id: sid.into(),
@@ -806,6 +965,9 @@ fn handle_ai_delete(
             rel_path: path.clone(),
             proposed_raw: None,
             base_etag: Some(disk_etag),
+            asset_rel_path: None,
+            proposed_asset_base64: None,
+            base_asset_sha256: None,
             summary: summary.clone(),
             host_id: host.into(),
             session_id: sid.into(),
@@ -832,4 +994,413 @@ fn handle_ai_delete(
         }
         Err(e) => Ok(err_text(format!("{e:#}"))),
     }
+}
+
+fn insert_board_markdown(base: &str, markdown: &str, heading: Option<&str>, insert_after: Option<&str>) -> Result<String> {
+    let eol = if base.contains("\r\n") { "\r\n" } else { "\n" };
+    if let Some(anchor) = insert_after.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_anchor = if base.contains("\r\n") && !anchor.contains("\r\n") {
+            anchor.replace('\n', "\r\n")
+        } else {
+            anchor.to_string()
+        };
+        let matches = base.matches(&norm_anchor).count();
+        if matches == 0 {
+            anyhow::bail!("Could not find insertAfter anchor text in note.");
+        }
+        if matches > 1 {
+            anyhow::bail!("insertAfter anchor matched {matches} times; provide more surrounding context.");
+        }
+        let replacement = format!("{norm_anchor}{eol}{eol}{markdown}");
+        return Ok(base.replacen(&norm_anchor, &replacement, 1));
+    }
+    let mut next = base.to_string();
+    if !next.ends_with('\n') && !next.is_empty() {
+        next.push_str(eol);
+    }
+    if let Some(h) = heading.map(str::trim).filter(|s| !s.is_empty()) {
+        next.push_str(eol);
+        if !h.starts_with('#') {
+            next.push_str("## ");
+        }
+        next.push_str(h);
+        next.push_str(eol);
+        next.push_str(eol);
+    } else if !next.is_empty() {
+        next.push_str(eol);
+    }
+    next.push_str(markdown);
+    if !next.ends_with('\n') {
+        next.push_str(eol);
+    }
+    Ok(next)
+}
+
+async fn handle_ai_patch_board(
+    engine: &Arc<Engine>,
+    host: &str,
+    sid: &str,
+    settings: &NotesSettings,
+    actor: &str,
+    args: Value,
+) -> Result<Value> {
+    board::validate_patch_board_args(&args)?;
+    let rel_ref = args["relPath"]
+        .as_str()
+        .or_else(|| args["path"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Missing required 'relPath' argument."))?
+        .to_string();
+    if !board::is_excalidraw_path(&rel_ref) {
+        return Ok(err_text(format!(
+            "'{rel_ref}' is not an .excalidraw.png whiteboard."
+        )));
+    }
+    let note_path_opt = args["notePath"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ensure_markdown_path)
+        .transpose()?;
+
+    // 1. Resolve vault, check lock & read current board (or staged proposal in confirm mode)
+    let eng_prep = engine.clone();
+    let vault_id_arg = args["vaultId"].as_str().map(str::to_string);
+    let rel_ref_c = rel_ref.clone();
+    let note_path_c = note_path_opt.clone();
+    let host_c = host.to_string();
+    let sid_c = sid.to_string();
+    let confirm_mode = settings.write_policy == "confirm";
+
+    let (vault, canonical_rel, source_b64, disk_sha, existing_pending_id) =
+        tokio::task::spawn_blocking(move || -> Result<(VaultConfig, String, String, String, Option<String>)> {
+            let vault = eng_prep.resolve_vault(vault_id_arg.as_deref())?;
+            let (canonical_rel, _, disk_bytes, _) =
+                resolve_existing_image_asset(&vault, note_path_c.as_deref(), &rel_ref_c)?;
+            // Confirm existing file is a valid Excalidraw PNG before requesting UI render
+            board::decode_excalidraw_png(&disk_bytes)?;
+            if eng_prep.is_board_locked(&vault.id, &canonical_rel) {
+                anyhow::bail!(
+                    "Whiteboard '{canonical_rel}' is currently open in the Excalidraw editor; ask the user to close it before applying AI edits."
+                );
+            }
+            let disk_sha = Engine::bytes_sha256_hex(&disk_bytes);
+            if confirm_mode {
+                if let Some(staged) = find_staged_board_patch(&eng_prep, &vault.id, &canonical_rel, &host_c, &sid_c)? {
+                    if let Some(staged_b64) = staged.proposed_asset_base64 {
+                        return Ok((
+                            vault,
+                            canonical_rel,
+                            staged_b64,
+                            staged.base_asset_sha256.unwrap_or(disk_sha),
+                            Some(staged.pending_id),
+                        ));
+                    }
+                }
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&disk_bytes);
+            Ok((vault, canonical_rel, b64, disk_sha, None))
+        })
+        .await??;
+
+    // 2. Ask connected desktop/web UI to apply semantic patch and re-render `.excalidraw.png` offscreen
+    let render_payload = json!({
+        "mode": "patch",
+        "vaultId": vault.id,
+        "relPath": canonical_rel,
+        "sourceBase64": source_b64,
+        "ops": args.get("ops").cloned().unwrap_or(Value::Null),
+        "replaceMermaid": args.get("replaceMermaid").cloned().unwrap_or(Value::Null),
+    });
+    let new_bytes = engine.request_board_render(render_payload).await?;
+    let new_scene = board::decode_excalidraw_png(&new_bytes)?;
+    let summary_obj = board::summarize_board_scene(&new_scene);
+
+    let board_name = canonical_rel
+        .rsplit('/')
+        .next()
+        .unwrap_or(&canonical_rel)
+        .to_string();
+    let summary_text = args["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Update whiteboard '{board_name}'"));
+
+    let display_path = note_path_opt.clone().unwrap_or_else(|| canonical_rel.clone());
+    let new_b64 = base64::engine::general_purpose::STANDARD.encode(&new_bytes);
+
+    // 3. Stage in confirm mode OR write atomically with binary Undo in direct mode
+    let eng_commit = engine.clone();
+    let host_owned = host.to_string();
+    let sid_owned = sid.to_string();
+    let actor_owned = actor.to_string();
+    let vault_c = vault.clone();
+    let canonical_c = canonical_rel.clone();
+    let display_c = display_path.clone();
+    let summary_c = summary_text.clone();
+    let new_bytes_len = new_bytes.len();
+
+    let out = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let note_title = note_path_opt
+            .as_deref()
+            .and_then(|np| eng_commit.parse_meta_for_path(&vault_c, np).map(|m| m.title))
+            .unwrap_or_else(|| board_name.to_string());
+        if confirm_mode {
+            let pid = existing_pending_id
+                .unwrap_or_else(|| format!("pw-{}", &uuid::Uuid::new_v4().to_string()[..10]));
+            eng_commit.queue_pending_write(PendingWrite {
+                pending_id: pid.clone(),
+                vault_id: vault_c.id.clone(),
+                op: "patch_board".into(),
+                rel_path: display_c.clone(),
+                proposed_raw: None,
+                base_etag: None,
+                asset_rel_path: Some(canonical_c.clone()),
+                proposed_asset_base64: Some(new_b64),
+                base_asset_sha256: Some(disk_sha),
+                summary: summary_c.clone(),
+                host_id: host_owned.clone(),
+                session_id: sid_owned.clone(),
+                created_at: now_ms(),
+            })?;
+            eng_commit.emit_activity(
+                &host_owned,
+                &sid_owned,
+                "pending_write",
+                &vault_c.id,
+                &display_c,
+                &note_title,
+                &summary_c,
+                None,
+                Some(&pid),
+            );
+            return Ok(json!({
+                "pendingId": pid,
+                "status": "pending_confirmation",
+                "relPath": canonical_c,
+                "notePath": note_path_opt,
+                "bytes": new_bytes_len,
+                "summary": summary_obj,
+            }));
+        }
+
+        let undo_id = eng_commit.apply_board_patch_direct(
+            &vault_c,
+            &canonical_c,
+            note_path_opt.as_deref(),
+            &new_bytes,
+            Some(&disk_sha),
+            false,
+            &actor_owned,
+        )?;
+        eng_commit.emit_activity(
+            &host_owned,
+            &sid_owned,
+            "updated",
+            &vault_c.id,
+            &display_c,
+            &note_title,
+            &summary_c,
+            Some(&undo_id),
+            None,
+        );
+        Ok(json!({
+            "relPath": canonical_c,
+            "notePath": note_path_opt,
+            "undoId": undo_id,
+            "bytes": new_bytes_len,
+            "summary": summary_obj,
+        }))
+    })
+    .await??;
+
+    Ok(ok_text(serde_json::to_string_pretty(&out)?))
+}
+
+async fn handle_ai_create_board(
+    engine: &Arc<Engine>,
+    host: &str,
+    sid: &str,
+    settings: &NotesSettings,
+    actor: &str,
+    args: Value,
+) -> Result<Value> {
+    board::validate_create_board_args(&args)?;
+    let note_path_opt = args["notePath"]
+        .as_str()
+        .or_else(|| args["path"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ensure_markdown_path)
+        .transpose()?;
+
+    let eng_prep = engine.clone();
+    let vault_id_arg = args["vaultId"].as_str().map(str::to_string);
+    let note_path_c = note_path_opt.clone();
+    let host_c = host.to_string();
+    let sid_c = sid.to_string();
+    let settings_c = settings.clone();
+    let filename_hint = args["filename"].as_str().map(str::to_string);
+
+    let (vault, asset_rel, base_note_opt, existing_pending_id) =
+        tokio::task::spawn_blocking(
+            move || -> Result<(VaultConfig, String, Option<(String, String)>, Option<String>)> {
+                let vault = eng_prep.resolve_vault(vault_id_arg.as_deref())?;
+                let mut existing_pid: Option<String> = None;
+                let base_note = if let Some(ref np) = note_path_c {
+                    if settings_c.write_policy == "confirm" {
+                        if let Some(prev) = find_staged_update(&eng_prep, &vault.id, np, &host_c, &sid_c)? {
+                            if prev.op == "create_board" && prev.proposed_asset_base64.is_some() {
+                                anyhow::bail!(
+                                    "Note '{np}' already has a pending whiteboard creation awaiting user confirmation; ask the user to accept or discard it before creating another whiteboard in the same note."
+                                );
+                            }
+                            existing_pid = Some(prev.pending_id);
+                        }
+                    }
+                    Some(load_base_for_ai_edit(&eng_prep, &host_c, &sid_c, &settings_c, &vault, np)?)
+                } else {
+                    None
+                };
+                let asset_rel = allocate_board_rel_path(&vault, filename_hint.as_deref());
+                Ok((vault, asset_rel, base_note, existing_pid))
+            },
+        )
+        .await??;
+
+    // Ask connected desktop/web UI to render the new `.excalidraw.png` offscreen
+    let render_payload = json!({
+        "mode": "create",
+        "vaultId": vault.id,
+        "mermaid": args.get("mermaid").cloned().unwrap_or(Value::Null),
+        "nodes": args.get("nodes").cloned().unwrap_or(Value::Null),
+        "arrows": args.get("arrows").cloned().unwrap_or(Value::Null),
+        "theme": args.get("theme").cloned().unwrap_or(Value::Null),
+    });
+    let new_bytes = engine.request_board_render(render_payload).await?;
+    let new_scene = board::decode_excalidraw_png(&new_bytes)?;
+    let summary_obj = board::summarize_board_scene(&new_scene);
+
+    let alt = args["alt"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Whiteboard")
+        .replace(['[', ']', '\r', '\n'], "");
+    let markdown = format!("![{alt}]({asset_rel})");
+
+    let (proposed_note_raw, base_note_etag) = if let Some((base_raw, etag)) = base_note_opt {
+        let updated = insert_board_markdown(
+            &base_raw,
+            &markdown,
+            args["heading"].as_str(),
+            args["insertAfter"].as_str(),
+        )?;
+        (Some(updated), Some(etag))
+    } else {
+        (None, None)
+    };
+
+    let confirm_mode = settings.write_policy == "confirm";
+    let display_path = note_path_opt.clone().unwrap_or_else(|| asset_rel.clone());
+    let summary_text = args["summary"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("Create whiteboard '{alt}'"));
+    let new_b64 = base64::engine::general_purpose::STANDARD.encode(&new_bytes);
+    let new_bytes_len = new_bytes.len();
+
+    let eng_commit = engine.clone();
+    let host_owned = host.to_string();
+    let sid_owned = sid.to_string();
+    let actor_owned = actor.to_string();
+    let vault_c = vault.clone();
+    let asset_rel_c = asset_rel.clone();
+    let display_c = display_path.clone();
+    let markdown_c = markdown.clone();
+    let summary_c = summary_text.clone();
+
+    let out = tokio::task::spawn_blocking(move || -> Result<Value> {
+        let note_title = note_path_opt
+            .as_deref()
+            .and_then(|np| eng_commit.parse_meta_for_path(&vault_c, np).map(|m| m.title))
+            .unwrap_or_else(|| alt.clone());
+        if confirm_mode {
+            let pid = existing_pending_id
+                .unwrap_or_else(|| format!("pw-{}", &uuid::Uuid::new_v4().to_string()[..10]));
+            eng_commit.queue_pending_write(PendingWrite {
+                pending_id: pid.clone(),
+                vault_id: vault_c.id.clone(),
+                op: "create_board".into(),
+                rel_path: display_c.clone(),
+                proposed_raw: proposed_note_raw,
+                base_etag: base_note_etag,
+                asset_rel_path: Some(asset_rel_c.clone()),
+                proposed_asset_base64: Some(new_b64),
+                base_asset_sha256: None,
+                summary: summary_c.clone(),
+                host_id: host_owned.clone(),
+                session_id: sid_owned.clone(),
+                created_at: now_ms(),
+            })?;
+            eng_commit.emit_activity(
+                &host_owned,
+                &sid_owned,
+                "pending_write",
+                &vault_c.id,
+                &display_c,
+                &note_title,
+                &summary_c,
+                None,
+                Some(&pid),
+            );
+            return Ok(json!({
+                "pendingId": pid,
+                "status": "pending_confirmation",
+                "relPath": asset_rel_c,
+                "markdown": markdown_c,
+                "notePath": note_path_opt,
+                "bytes": new_bytes_len,
+                "summary": summary_obj,
+            }));
+        }
+
+        let undo_id = eng_commit.apply_board_create_direct(
+            &vault_c,
+            &asset_rel_c,
+            &new_bytes,
+            note_path_opt.as_deref(),
+            proposed_note_raw.as_deref(),
+            base_note_etag.as_deref(),
+            false,
+            &actor_owned,
+        )?;
+        eng_commit.emit_activity(
+            &host_owned,
+            &sid_owned,
+            "updated",
+            &vault_c.id,
+            &display_c,
+            &note_title,
+            &summary_c,
+            Some(&undo_id),
+            None,
+        );
+        Ok(json!({
+            "relPath": asset_rel_c,
+            "markdown": markdown_c,
+            "notePath": note_path_opt,
+            "undoId": undo_id,
+            "bytes": new_bytes_len,
+            "summary": summary_obj,
+        }))
+    })
+    .await??;
+
+    Ok(ok_text(serde_json::to_string_pretty(&out)?))
 }

@@ -309,9 +309,14 @@ export function serializeContextRef(r: ContextRefInput): string {
   const codeBlock = `${fence}${lang}\n${normContent}\n${fence}`;
   const noteVault = r.vaultId || 'default';
   const noteImages = r.kind === 'note' ? extractNoteImageRefs(normContent) : [];
+  const noteBoards = noteImages.filter((p) => p.toLowerCase().endsWith('.excalidraw.png'));
   const noteLead =
     noteImages.length > 0
-      ? `Referenced Note (${r.label || r.path}; vault=${noteVault}; path=${r.path}; embedded images: ${noteImages.join(', ')} — call notes_call({"action":"get_asset","args":{"vaultId":${JSON.stringify(noteVault)},"notePath":${JSON.stringify(r.path)},"relPath":"<image-path>"}}) from yi_notes if you need to inspect any image):`
+      ? `Referenced Note (${r.label || r.path}; vault=${noteVault}; path=${r.path}; embedded images: ${noteImages.join(', ')} — call notes_call({"action":"get_asset","args":{"vaultId":${JSON.stringify(noteVault)},"notePath":${JSON.stringify(r.path)},"relPath":"<image-path>"}}) from yi_notes if you need to inspect any image${
+          noteBoards.length > 0
+            ? `; editable Excalidraw whiteboards (${noteBoards.join(', ')}) also support get_board and patch_board`
+            : ''
+        }):`
       : `Referenced Note (${r.label || r.path}; vault=${noteVault}; path=${r.path}):`;
   const inner =
     r.kind === 'review' && r.comment

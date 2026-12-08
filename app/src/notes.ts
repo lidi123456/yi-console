@@ -204,6 +204,9 @@ export interface PendingWrite {
   relPath: string;
   proposedRaw?: string;
   baseEtag?: string;
+  assetRelPath?: string;
+  proposedAssetBase64?: string;
+  baseAssetSha256?: string;
   summary: string;
   hostId: string;
   sessionId: string;
@@ -284,6 +287,7 @@ interface NotesStoreState {
   activeSrc: string;
   bootstrap: NotesBootstrap | null;
   version: number;
+  assetRev: number;
   activities: NoteActivityEvent[];
   quickCapture: QuickCapturePrefill | null;
   quickSwitcherOpen: boolean;
@@ -294,6 +298,7 @@ let state: NotesStoreState = {
   activeSrc: '',
   bootstrap: null,
   version: 0,
+  assetRev: 0,
   activities: [],
   quickCapture: null,
   quickSwitcherOpen: false,
@@ -356,6 +361,27 @@ export function notesCall<T = unknown>(cmd: string, args: Record<string, unknown
 }
 
 let bootInflight: Promise<NotesBootstrap | null> | null = null;
+let boardBridgeKey: string | null = null;
+let boardBridgeHeartbeat: number | null = null;
+
+function ensureBoardBridgeRegistered() {
+  if (typeof window === 'undefined') return;
+  if (!boardBridgeKey) {
+    boardBridgeKey = `ui-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const key = boardBridgeKey;
+    boardBridgeHeartbeat = window.setInterval(() => {
+      void hubCall('notes.boardBridgeReady', { clientKey: key, ready: true }).catch(() => {});
+    }, 30_000);
+    window.addEventListener('beforeunload', () => {
+      if (boardBridgeHeartbeat !== null) {
+        window.clearInterval(boardBridgeHeartbeat);
+        boardBridgeHeartbeat = null;
+      }
+      void hubCall('notes.boardBridgeReady', { clientKey: key, ready: false }).catch(() => {});
+    });
+  }
+  void hubCall('notes.boardBridgeReady', { clientKey: boardBridgeKey, ready: true }).catch(() => {});
+}
 
 export async function refreshNotesBootstrap(src?: string): Promise<NotesBootstrap | null> {
   if (bootInflight && src === undefined) return bootInflight;
@@ -365,6 +391,7 @@ export async function refreshNotesBootstrap(src?: string): Promise<NotesBootstra
       try {
         const boot = await hubCall<NotesBootstrap>('notes.bootstrap', {});
         if (boot?.clientId) registerOwnClientId(boot.clientId);
+        ensureBoardBridgeRegistered();
         update({ localAvailable: true, activeSrc: '', bootstrap: boot, version: state.version + 1 });
         return boot;
       } catch {
@@ -415,7 +442,10 @@ export function setNotesSource(src: string) {
   void refreshNotesBootstrap(src);
 }
 
-export function onNotesChanged(src: string) {
+export function onNotesChanged(src: string, ev?: Record<string, unknown>) {
+  if (ev?.kind === 'asset' && typeof ev.vaultId === 'string' && typeof ev.path === 'string' && ev.path) {
+    invalidateNoteAsset(ev.vaultId, ev.path, src);
+  }
   const cur = effectiveNotesSrc();
   if (cur === src || cur === null) {
     update({ version: state.version + 1 });
@@ -573,7 +603,7 @@ export function invalidateNoteAsset(vaultId: string, relPath: string, src?: stri
     }
   }
   assetRev += 1;
-  update({ version: state.version + 1 });
+  update({ version: state.version + 1, assetRev });
 }
 
 export async function loadNoteAssetUrl(
