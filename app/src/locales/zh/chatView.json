@@ -6,6 +6,8 @@
   "subagentTaskFailed": "子 agent 失败",
   "subagentTaskStopped": "子 agent 已停止",
   "inspectSubagent": "查看过程",
+  "showRawInputOutput": "查看原始输入/输出",
+  "hideRawInputOutput": "收起原始输入/输出",
   "backgroundTask": "后台命令 {{v}}",
   "resumed": "，已恢复",
   "sessionProcessEndedSendingA": "会话进程已结束，发送消息会自动恢复",

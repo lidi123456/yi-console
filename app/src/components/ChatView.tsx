@@ -42,10 +42,12 @@ import { MemoryEditorModal, type MemoryEditorInit } from './MemoryView';
 import { DiffView, diffLines } from './DiffView';
 import { openImage } from './Lightbox';
 import { imageMenu } from './ImageMenu';
+import { openMenu } from './Overlay';
 import { Icon, StatusSpinner } from './Icon';
 import { openSubagentInspector } from '../subagentTab';
+import { isSendMessageTool, resolveToolSubagentId } from '../subagentTaskId';
 
-const SubagentCtx = createContext<{ hostId?: string; sessionId?: string; tool?: SessionInfo['tool'] }>({});
+const SubagentCtx = createContext<{ hostId?: string; sessionId?: string; tool?: SessionInfo['tool']; inSubagentView?: boolean }>({});
 import { asyncAnswer, asyncAnswers, QuestionCard } from './QuestionCard';
 import { isPlanTool, PlanTracker, viewEntries, type PlanState } from '../plan';
 import { limitHead, limitOutcome, limitResumeAt, type LimitEvent } from '../limit';
@@ -810,78 +812,6 @@ function shownToolName(it: Item & { k: 'tool' }) {
   const review = reviewToolName(it);
   if (review) return REVIEW_SHOWN[review];
   return isGenericTool(it) ? it.title : toolName((it.name === 'other' || it.name === 'think') && it.title ? it.title : it.name, it.input);
-}
-
-/** Resolve a subagent taskId from a parent Task / Agent / spawn_agent / invoke_subagent tool call (for 3A replay). */
-function resolveToolSubagentId(it: Item & { k: 'tool' }, liveTaskId?: string | null): string | null {
-  const obj = it.input && typeof it.input === 'object' ? (it.input as Record<string, unknown>) : null;
-  if (obj) {
-    if (typeof obj._yiTaskId === 'string' && obj._yiTaskId.trim()) return obj._yiTaskId.trim();
-    if (typeof obj.agentThreadId === 'string' && obj.agentThreadId.trim()) return obj.agentThreadId.trim();
-    if (Array.isArray(obj.receiverThreadIds) && typeof obj.receiverThreadIds[0] === 'string' && obj.receiverThreadIds[0].trim()) {
-      return obj.receiverThreadIds[0].trim();
-    }
-    if (typeof obj.Recipient === 'string' && obj.Recipient.trim()) return obj.Recipient.trim();
-    if (typeof obj.recipient === 'string' && obj.recipient.trim()) return obj.recipient.trim();
-  }
-  if (liveTaskId) return liveTaskId;
-  if (it.result?.output) {
-    const m = /(?:agentId|agent_id|task_id)\s*[:=]\s*([A-Za-z0-9_-]+)/.exec(it.result.output);
-    if (m?.[1]) return m[1];
-  }
-  return null;
-}
-
-/** 3A subagent inspect button mounted ONLY for Task/Agent/spawn_agent/invoke_subagent rows so other tools never subscribe to backgroundTasks. */
-function TaskInspectBtn({
-  it,
-  label,
-  desc,
-  running,
-}: {
-  it: Item & { k: 'tool' };
-  label: string;
-  desc: string;
-  running: boolean;
-}) {
-  useLang();
-  const { hostId, sessionId, tool } = useContext(SubagentCtx);
-  const staticId = resolveToolSubagentId(it);
-  const liveMatchId = useStore((st) => {
-    if (!hostId || !sessionId) return '';
-    const bg = st.sessions[hostId]?.find((s) => s.id === sessionId)?.backgroundTasks;
-    if (!bg?.length) return '';
-    const found = bg.find((b) => (b.inspectable || b.kind === 'local_agent') && (b.toolUseId === it.id || (staticId && b.id === staticId)));
-    return found?.id ?? '';
-  });
-  const subTaskId = staticId || liveMatchId || null;
-  if (!subTaskId || !hostId || !sessionId) return null;
-  const subStatus = liveMatchId
-    ? 'running'
-    : it.result?.isError
-      ? 'failed'
-      : it.result
-        ? 'completed'
-        : running
-          ? 'running'
-          : 'completed';
-  return (
-    <button
-      type="button"
-      className="btn small mt-sub-inspect"
-      onClick={() =>
-        openSubagentInspector(hostId, sessionId, {
-          taskId: subTaskId,
-          title: desc || it.title || label,
-          tool,
-          status: subStatus,
-        })
-      }
-    >
-      <Icon name="eye" size={11} />
-      <span>{t('inspectSubagent')}</span>
-    </button>
-  );
 }
 
 /** Subagents' own tool calls: Antigravity's, read from their transcripts (`acp.rs` gives them `agy-sub:` ids), and
@@ -1870,9 +1800,55 @@ function useNow(on: boolean) {
   return now;
 }
 
-/** One tool call in a group: icon + localized name + key argument; click to see input and output */
+type SubagentInspectTarget = {
+  hostId: string;
+  sessionId: string;
+  taskId: string;
+  tool?: SessionInfo['tool'];
+  live: boolean;
+};
+
+/** 3A wrapper mounted ONLY for parent Task/Agent/spawn_agent/invoke_subagent rows (outside SubagentView) so ordinary tools never subscribe to backgroundTasks. */
+function ModernTaskTool({ it, active, cwd }: { it: Item & { k: 'tool' }; active: boolean; cwd?: string }) {
+  const { hostId, sessionId, tool } = useContext(SubagentCtx);
+  const staticId = resolveToolSubagentId(it, null, tool);
+  const liveMatchId = useStore((st) => {
+    if (!hostId || !sessionId) return '';
+    const bg = st.sessions[hostId]?.find((s) => s.id === sessionId)?.backgroundTasks;
+    if (!bg?.length) return '';
+    const matches = bg.filter(
+      (b) => (b.inspectable || b.kind === 'local_agent') && (b.toolUseId === it.id || (staticId && b.id === staticId)),
+    );
+    return matches.length === 1 ? matches[0].id : '';
+  });
+  const subTaskId = resolveToolSubagentId(it, liveMatchId || null, tool);
+  const subInspect: SubagentInspectTarget | null =
+    subTaskId && hostId && sessionId ? { hostId, sessionId, taskId: subTaskId, tool, live: !!liveMatchId } : null;
+  return <ModernToolBody it={it} active={active} cwd={cwd} subInspect={subInspect} />;
+}
+
+/** One tool call in a group: icon + localized name + key argument; bound subagent rows click directly to inspect, others toggle inline detail */
 const ModernTool = memo(function ModernTool({ it, active, cwd }: { it: Item & { k: 'tool' }; active: boolean; cwd?: string }) {
+  const { inSubagentView } = useContext(SubagentCtx);
+  if (!inSubagentView && shownToolName(it) === 'Task' && !isSendMessageTool(it)) {
+    return <ModernTaskTool it={it} active={active} cwd={cwd} />;
+  }
+  return <ModernToolBody it={it} active={active} cwd={cwd} />;
+});
+
+function ModernToolBody({
+  it,
+  active,
+  cwd,
+  subInspect,
+}: {
+  it: Item & { k: 'tool' };
+  active: boolean;
+  cwd?: string;
+  subInspect?: SubagentInspectTarget | null;
+}) {
   const [lang] = useLang();
+  const { inSubagentView } = useContext(SubagentCtx);
   const [open, setOpen] = useState(false);
   const v = useMemo(() => toolView(it, cwd), [it, it.result, it.title, it.input, it.diffs, it.desktop, cwd, lang]);
   const running = !it.result && active;
@@ -1900,25 +1876,76 @@ const ModernTool = memo(function ModernTool({ it, active, cwd }: { it: Item & { 
           : typeof rawInput === 'string'
             ? rawInput
             : JSON.stringify(rawInput, null, 2);
+  const baseTitle = v.arg || it.title || it.name;
+  const openSubagent = () => {
+    if (!subInspect) return;
+    const subStatus = subInspect.live
+      ? 'running'
+      : it.result?.isError
+        ? 'failed'
+        : it.result
+          ? 'completed'
+          : running
+            ? 'running'
+            : 'completed';
+    openSubagentInspector(subInspect.hostId, subInspect.sessionId, {
+      taskId: subInspect.taskId,
+      title: desc || it.title || v.label,
+      tool: subInspect.tool,
+      status: subStatus,
+      fallbackInput: input || undefined,
+      fallbackOutput: out || undefined,
+      fallbackError: v.err || undefined,
+    });
+  };
+  const handleHeadClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+    if (subInspect && !e.altKey) {
+      openSubagent();
+      return;
+    }
+    setOpen((prev) => !prev);
+  };
+  const handleHeadContextMenu = subInspect
+    ? (e: React.MouseEvent<HTMLButtonElement>) => {
+        e.stopPropagation();
+        openMenu(e, [
+          { label: t('inspectSubagent'), icon: 'eye', run: openSubagent },
+          {
+            label: open ? t('hideRawInputOutput') : t('showRawInputOutput'),
+            icon: 'code',
+            run: () => setOpen((prev) => !prev),
+          },
+        ]);
+      }
+    : undefined;
   return (
     <div className={`mt-row ${v.err ? 'err' : ''}`}>
-      <div className="mt-head-wrap">
-        <button className="mt-head" onClick={() => setOpen(!open)} title={v.arg || it.title || it.name} aria-expanded={open}>
-          <span className="mt-icon">{running ? <span className="spinner mini" /> : <Icon name={v.err ? 'x' : KIND_ICON[v.kind]} size={13} />}</span>
-          {isSubagentTool(it) && <span className="mt-tag">{t('subagentTag')}</span>}
-          <span className="mt-name">{v.label}</span>
-          {desc && <span className="mt-desc">{desc}</span>}
-          {stat && (stat.add > 0 || stat.del > 0) && (
-            <span className="mt-stat">
-              {stat.add > 0 && <span className="add">+{stat.add}</span>}
-              {stat.del > 0 && <span className="del">-{stat.del}</span>}
-            </span>
-          )}
-          {v.err && <span className="mt-fail">{v.parsed.exitCode ? t('exit', { exitCode: v.parsed.exitCode }) : t('failed')}</span>}
-          {!v.err && desktopStatus(it.desktop) && <span className="mt-desc">· {desktopStatus(it.desktop)}</span>}
-        </button>
-        {v.shown === 'Task' && <TaskInspectBtn it={it} label={v.label} desc={desc} running={running} />}
-      </div>
+      <button
+        type="button"
+        className={`mt-head ${subInspect ? 'mt-head-inspect' : ''}`}
+        onClick={handleHeadClick}
+        onContextMenu={handleHeadContextMenu}
+        title={subInspect ? (baseTitle ? `${baseTitle} · ${t('inspectSubagent')}` : t('inspectSubagent')) : baseTitle}
+        aria-expanded={subInspect ? (open || undefined) : open}
+      >
+        <span className="mt-icon">{running ? <span className="spinner mini" /> : <Icon name={v.err ? 'x' : KIND_ICON[v.kind]} size={13} />}</span>
+        {!inSubagentView && isSubagentTool(it) && <span className="mt-tag">{t('subagentTag')}</span>}
+        <span className="mt-name">{v.label}</span>
+        {desc && <span className="mt-desc">{desc}</span>}
+        {stat && (stat.add > 0 || stat.del > 0) && (
+          <span className="mt-stat">
+            {stat.add > 0 && <span className="add">+{stat.add}</span>}
+            {stat.del > 0 && <span className="del">-{stat.del}</span>}
+          </span>
+        )}
+        {v.err && <span className="mt-fail">{v.parsed.exitCode ? t('exit', { exitCode: v.parsed.exitCode }) : t('failed')}</span>}
+        {!v.err && desktopStatus(it.desktop) && <span className="mt-desc">· {desktopStatus(it.desktop)}</span>}
+        {subInspect && (
+          <span className="mt-inspect-chev" aria-hidden="true">
+            <Icon name="chevron" size={12} />
+          </span>
+        )}
+      </button>
       {open && it.desktop && <DesktopShots ev={it.desktop} />}
       {open && (
         <div className="mt-detail">
@@ -1956,7 +1983,7 @@ const ModernTool = memo(function ModernTool({ it, active, cwd }: { it: Item & { 
       )}
     </div>
   );
-});
+}
 
 /** One thinking block in a group: spinner or check + "thought" · first sentence; click to see it all */
 function ModernThinking({ text, live, truncated }: { text: string; live?: boolean; truncated?: boolean }) {
@@ -2007,11 +2034,12 @@ function ActGroup({
   cwd?: string;
 }) {
   useLang();
+  const { inSubagentView } = useContext(SubagentCtx);
   const [toggled, setToggled] = useState<boolean | null>(null);
   const open = toggled ?? running;
   const tools = items.filter((x): x is Item & { k: 'tool' } => x.k === 'tool');
   const failed = tools.filter((t) => toolView(t, cwd).err).length;
-  const allSubagentTools = tools.length > 0 && tools.every(isSubagentTool);
+  const allSubagentTools = !inSubagentView && tools.length > 0 && tools.every(isSubagentTool);
   const rawStart = items[0]?.ts;
   const now = useNow(running);
   const durMs = running
@@ -2664,6 +2692,7 @@ export const ChatView = memo(function ChatView({
   onOpenTurnDiff,
   onBringBack,
   onReedit,
+  inSubagentView,
 }: {
   events: HubEvent[];
   live: Map<string, string>;
@@ -2717,6 +2746,8 @@ export const ChatView = memo(function ChatView({
   onBringBack?: (text: string) => void;
   /** Refill a past user message (text, context refs, and images) into the session composer for re-editing */
   onReedit?: (msg: UserReeditTarget) => void;
+  /** True when rendering inside a subagent inspector pane (disables nested subagent jumps and redundant subagent badges) */
+  inSubagentView?: boolean;
 }) {
   const hideCompactCmd = info?.tool === 'claude' || info?.tool === 'codex' || info?.tool === 'cursor' || info?.tool === 'antigravity';
   const [, lang] = useLang();
@@ -3275,8 +3306,8 @@ export const ChatView = memo(function ChatView({
   );
 
   const subagentCtxVal = useMemo(
-    () => ({ hostId, sessionId: info?.id, tool: info?.tool }),
-    [hostId, info?.id, info?.tool],
+    () => ({ hostId, sessionId: info?.id, tool: info?.tool, inSubagentView }),
+    [hostId, info?.id, info?.tool, inSubagentView],
   );
 
   const hasStickyPromptBar =
@@ -3628,44 +3659,42 @@ export const ChatView = memo(function ChatView({
   );
 });
 
-/** Background-task finished notice: icon + status + one-line command (ellipsized if too long, click to see it all) */
+/** Background-task finished notice: icon + status + one-line label; subagent notices click directly to open details, bash notices expand inline */
 function BgTaskNote({ it }: { it: Extract<Item, { k: 'bgdone' }> }) {
   useLang();
   const [open, setOpen] = useState(false);
-  const { hostId: subHostId, sessionId: subSessionId, tool: subTool } = useContext(SubagentCtx);
+  const { hostId: subHostId, sessionId: subSessionId, tool: subTool, inSubagentView } = useContext(SubagentCtx);
   const icon = it.status === 'done' ? 'check' : it.status === 'failed' ? 'x' : it.status === 'stopped' ? 'stop' : 'terminal';
-  const canInspect = !!(it.subagent && it.taskId && subHostId && subSessionId);
+  const canInspect = !!(it.subagent && it.taskId && subHostId && subSessionId && !inSubagentView);
   const mappedStatus = it.status === 'done' ? 'completed' : it.status === 'failed' ? 'failed' : it.status === 'stopped' ? 'stopped' : 'completed';
+  const onClick = () => {
+    if (canInspect && it.taskId && subHostId && subSessionId) {
+      openSubagentInspector(subHostId, subSessionId, {
+        taskId: it.taskId,
+        title: it.what || it.label,
+        tool: subTool,
+        status: mappedStatus,
+      });
+      return;
+    }
+    setOpen((v) => !v);
+  };
   return (
-    <div className="bgdone-wrap">
-      <button
-        type="button"
-        className={`bgdone bgdone-${it.status} ${open ? 'open' : ''}`}
-        title={open ? undefined : it.what}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="bgdone-icon"><Icon name={icon} size={12} /></span>
-        <span className="bgdone-label">{it.label}</span>
-        {it.what && <code className="bgdone-what">{it.what}</code>}
-      </button>
-      {canInspect && it.taskId && subHostId && subSessionId && (
-        <button
-          type="button"
-          className="btn small bgdone-inspect"
-          onClick={() =>
-            openSubagentInspector(subHostId, subSessionId, {
-              taskId: it.taskId!,
-              title: it.what || it.label,
-              tool: subTool,
-              status: mappedStatus,
-            })
-          }
-        >
-          <Icon name="eye" size={11} />
-          <span>{t('inspectSubagent')}</span>
-        </button>
+    <button
+      type="button"
+      className={`bgdone bgdone-${it.status} ${open ? 'open' : ''} ${canInspect ? 'bgdone-clickable' : ''}`}
+      title={canInspect ? (it.what ? `${it.what} · ${t('inspectSubagent')}` : t('inspectSubagent')) : (open ? undefined : it.what)}
+      onClick={onClick}
+    >
+      <span className="bgdone-icon"><Icon name={icon} size={12} /></span>
+      <span className="bgdone-label">{it.label}</span>
+      {it.what && <code className="bgdone-what">{it.what}</code>}
+      {canInspect && (
+        <span className="bgdone-chev" aria-hidden="true">
+          <Icon name="chevron" size={12} />
+        </span>
       )}
-    </div>
+    </button>
   );
 }
 

@@ -1409,7 +1409,8 @@ mod model_config_tests {
         assert!(!evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, .. } if id.starts_with("agy-sub:"))));
         assert!(evs.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "tc" && output == "SUB-DONE-42")));
         let sub_log = read_agy_subagent_log_in(&root, "s1", 100).unwrap();
-        assert!(sub_log.events.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "agy-sub:s1:1:0" && output == "SUB-DONE-42")));
+        assert!(!sub_log.events.iter().any(|e| matches!(&e.body, EventBody::ToolCall { id, .. } | EventBody::ToolResult { id, .. } if id.starts_with("agy-sub:"))));
+        assert!(sub_log.events.iter().any(|e| matches!(&e.body, EventBody::ToolResult { id, output, .. } if id == "sub:s1:1:0" && output == "SUB-DONE-42")));
         std::fs::remove_dir_all(root).unwrap();
     }
 

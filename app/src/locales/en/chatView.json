@@ -6,6 +6,8 @@
   "subagentTaskFailed": "Subagent failed",
   "subagentTaskStopped": "Subagent stopped",
   "inspectSubagent": "Inspect",
+  "showRawInputOutput": "Show raw input/output",
+  "hideRawInputOutput": "Hide raw input/output",
   "backgroundTask": "Background command {{v}}",
   "resumed": " (resumed)",
   "sessionProcessEndedSendingA": "Session process ended. Sending a message will resume it.",

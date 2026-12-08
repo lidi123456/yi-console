@@ -31,7 +31,7 @@ function makeInitialSessions(): SessionInfo[] {
       externalId: 'ext-main-1',
       createdAt: NOW - 3600_000,
       updatedAt: NOW,
-      lastSeq: 6,
+      lastSeq: 8,
       pendingPermissions: 0,
       usage: { ...ZERO_USAGE, inputTokens: 42000, outputTokens: 8900, costUsd: 11.04 },
       backgroundTasks: [
@@ -108,19 +108,37 @@ const MAIN_EVENTS: HubEvent[] = [
   },
   {
     seq: 4,
+    ts: NOW - 94_000,
+    kind: 'tool_call',
+    id: 'toolu_hist_failed',
+    name: 'Agent',
+    title: 'Run sandbox check',
+    input: { prompt: 'Run failing sandbox check', _yiTaskId: 'hist-failed-missing' },
+    diffs: [],
+  },
+  {
+    seq: 5,
+    ts: NOW - 92_000,
+    kind: 'tool_result',
+    id: 'toolu_hist_failed',
+    output: 'Error: permission denied in sandbox',
+    isError: true,
+  },
+  {
+    seq: 6,
     ts: NOW - 90_000,
     kind: 'system',
     text: 'Background task completed: subagent Legacy footprint check',
     detail: { key: 'bgTask.completed', params: { what: 'Legacy footprint check', subagent: true, taskId: 'hist-missing-2' } },
   },
   {
-    seq: 5,
+    seq: 7,
     ts: NOW - 60_000,
     kind: 'assistant_text',
     id: 'msg-1',
     text: '已完成 DRC 规则矩阵复查，并在后台并行拉起了 **Footprint / 3D 导出** 与 **Exemplar gallery** 两个子代理以及完整 Python 测试套件。\n\n有三点当前限制：\n- Xpedition 的多单元符号导出暂不支持；Altium 和 PADS 导出正常。\n- 功能分区 IC 的 NC 引脚保持可见，固定类型 NC 引脚继续隐藏。\n- 等两项后台子代理完成后，我会汇总回归测试并交付最终流程。',
   },
-  { seq: 6, ts: NOW - 58_000, kind: 'turn_end' },
+  { seq: 8, ts: NOW - 58_000, kind: 'turn_end' },
 ];
 
 function taskEventsFor(taskId: string): TaskEventsResponse {
@@ -217,15 +235,48 @@ function taskEventsFor(taskId: string): TaskEventsResponse {
           seq: 1,
           ts: NOW - 110_000,
           kind: 'tool_call',
-          id: 'cx-1',
+          id: 'agy-sub:hist-codex-1:0:0',
           name: 'shell',
           title: 'python scripts/verify_drc.py',
           input: { command: 'python scripts/verify_drc.py' },
           diffs: [],
         },
-        { seq: 2, ts: NOW - 98_000, kind: 'tool_result', id: 'cx-1', output: '42/42 DRC rules verified.', isError: false },
-        { seq: 3, ts: NOW - 96_000, kind: 'assistant_text', id: 'cx-m1', text: 'DRC rule matrix verified cleanly across Altium, PADS, and Xpedition.' },
+        { seq: 2, ts: NOW - 98_000, kind: 'tool_result', id: 'agy-sub:hist-codex-1:0:0', output: '42/42 DRC rules verified.', isError: false },
+        {
+          seq: 3,
+          ts: NOW - 97_500,
+          kind: 'tool_call',
+          id: 'agy-sub:hist-codex-1:1:0',
+          name: 'invoke_subagent',
+          title: 'Nested Helper',
+          input: { Role: 'Nested Helper', Prompt: 'Check nested rule', _yiTaskId: 'grandchild-1' },
+          diffs: [],
+        },
+        { seq: 4, ts: NOW - 97_000, kind: 'tool_result', id: 'agy-sub:hist-codex-1:1:0', output: 'Nested helper finished.', isError: false },
+        {
+          seq: 5,
+          ts: NOW - 96_500,
+          kind: 'tool_call',
+          id: 'agy-sub:hist-codex-1:2:0',
+          name: 'send_message',
+          title: 'send_message',
+          input: { Recipient: 'ext-main-1', Message: 'DRC rule matrix summary sent back to parent.' },
+          diffs: [],
+        },
+        { seq: 6, ts: NOW - 96_200, kind: 'tool_result', id: 'agy-sub:hist-codex-1:2:0', output: 'Message sent to "ext-main-1".', isError: false },
+        { seq: 7, ts: NOW - 96_000, kind: 'assistant_text', id: 'cx-m1', text: 'DRC rule matrix verified cleanly across Altium, PADS, and Xpedition.' },
       ],
+    };
+  }
+  if (taskId === 'hist-failed-missing') {
+    return {
+      taskId,
+      tool: 'claude',
+      status: 'failed',
+      description: 'Run sandbox check',
+      missing: true,
+      truncated: false,
+      events: [],
     };
   }
   return {

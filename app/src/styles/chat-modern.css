@@ -205,17 +205,10 @@
 .mt-row {
   min-width: 0;
 }
-.mt-head-wrap {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
 .mt-head {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 1;
   width: 100%;
   max-width: 100%;
   min-width: 0;
@@ -227,14 +220,31 @@
   color: var(--text-2);
   white-space: nowrap;
 }
-.mt-sub-inspect {
+.mt-head.mt-head-inspect {
+  padding: 3px 6px;
+  margin-left: -6px;
+  width: calc(100% + 6px);
+  max-width: calc(100% + 6px);
+  border-radius: var(--r-sm);
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+.mt-head.mt-head-inspect:hover {
+  background: var(--bg-2);
+}
+.mt-inspect-chev {
+  margin-left: auto;
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  font-size: 11.5px;
-  line-height: 18px;
+  color: var(--text-3);
+  opacity: 0.55;
+  transition: opacity 0.12s ease, transform 0.12s ease, color 0.12s ease;
+}
+.mt-head.mt-head-inspect:hover .mt-inspect-chev {
+  opacity: 1;
+  color: var(--text-2);
+  transform: translateX(1px);
 }
 .mt-head:disabled {
   cursor: default;

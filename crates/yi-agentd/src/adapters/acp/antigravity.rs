@@ -4399,7 +4399,7 @@ pub(super) fn read_agy_subagent_log_in(
                         let tc_id = tc["id"]
                             .as_str()
                             .map(str::to_string)
-                            .unwrap_or_else(|| format!("agy-sub:{task_id}:{idx}:{tc_idx}"));
+                            .unwrap_or_else(|| format!("sub:{task_id}:{idx}:{tc_idx}"));
                         tool_uses += 1;
                         last_activity = Some(tc_name.to_string());
                         let detail = crate::adapters::summarize_input(tc_name, &tc_args);

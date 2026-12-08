@@ -124,17 +124,56 @@ try {
     );
     assert.equal(callsLater, callsAfterSettle, '2s polling must stop once subagent finishes');
 
-    // 3A historical button (inside ActGroup -> ModernTool): Codex encrypted prompt omits Prompt card
+    // 3A historical row (inside ActGroup -> ModernTool): no separate button; clicking the row directly opens the subagent tab
+    assert.equal(await page.locator('.mt-sub-inspect').count(), 0, 'legacy inline inspect button must be removed');
+    assert.equal(await page.locator('.bgdone-inspect').count(), 0, 'legacy completion inspect button must be removed');
     const actHead = page.locator('.ag-head').first();
     if (await actHead.isVisible()) await actHead.click();
-    await page.locator('.mt-sub-inspect').first().waitFor();
-    await page.locator('.mt-sub-inspect').first().click();
+    await page.locator('.mt-head-inspect').first().waitFor();
+
+    // Right-click menu on bound subagent row preserves inline access to raw parent input/output
+    await page.locator('.mt-head-inspect').first().click({ button: 'right' });
+    await page.locator('.ctx-menu').getByText('查看原始输入/输出').click();
+    await page.locator('.mt-row .mt-detail').first().waitFor();
+    assert.match(await page.locator('.mt-row .mt-detail').first().innerText(), /DRC matrix verified across 42 rules/);
+    await page.locator('.mt-head-inspect').first().click({ button: 'right' });
+    await page.locator('.ctx-menu').getByText('收起原始输入/输出').click();
+    assert.equal(await page.locator('.mt-row .mt-detail').count(), 0, 'inline raw input/output collapses cleanly');
+
+    await page.locator('.mt-head-inspect').first().click();
     await page.waitForFunction(() => document.querySelector('.sub-title')?.textContent?.includes('Verify DRC rule matrix'));
     assert.equal(await page.locator('.sub-prompt').count(), 0, 'encrypted Codex subagent omits Prompt card');
     assert.match(await page.locator('.sub-tool-badge').innerText(), /Codex/);
 
-    // 3B historical button (BgTaskNote): missing log renders friendly notice
-    await page.locator('.bgdone-inspect').first().click();
+    // Inside SubagentView: all 3 tools use legacy agy-sub: IDs -> verifies ActGroup !inSubagentView guard + flat read-only mode
+    const subAgHead = page.locator('.sub-pane .ag-head').first();
+    await subAgHead.waitFor();
+    const subAgText = await subAgHead.innerText();
+    assert.ok(!subAgText.includes('子 agent'), `SubagentView group header must omit redundant subagent prefix: ${subAgText}`);
+    await subAgHead.click();
+    assert.equal(await page.locator('.sub-pane .mt-tag').count(), 0, 'SubagentView rows must omit redundant subagent badges');
+    assert.equal(await page.locator('.sub-pane .mt-head-inspect').count(), 0, 'SubagentView must disable nested subagent jump');
+    const tabCountBeforeInnerClick = await page.locator('.wp-ftab').count();
+    // Clicking send_message or nested invoke_subagent inside SubagentView expands inline detail instead of opening a nested tab
+    await page.locator('.sub-pane .mt-head').nth(1).click();
+    await page.locator('.sub-pane .mt-detail').first().waitFor();
+    await page.locator('.sub-pane .mt-head').nth(2).click();
+    assert.equal(await page.locator('.sub-pane .mt-detail').count(), 2, 'inner nested/send_message rows expand inline');
+    assert.equal(await page.locator('.wp-ftab').count(), tabCountBeforeInnerClick, 'inner clicks must not open nested subagent tabs');
+    assert.match(await page.locator('.sub-title').innerText(), /Verify DRC rule matrix/);
+
+    // Failed / missing-log parent subagent row falls back to showing parent Input & error Output in SubagentView
+    await page.locator('.mt-head-inspect').nth(1).click();
+    await page.locator('.sub-fallback-box').waitFor();
+    assert.match(await page.locator('.sub-fallback-notice').innerText(), /子代理日志已不存在/);
+    const fallbackText = await page.locator('.sub-fallback-box').innerText();
+    assert.match(fallbackText, /Run failing sandbox check/);
+    assert.match(fallbackText, /permission denied in sandbox/);
+    assert.equal(await page.locator('.sub-fallback-box pre.err').count(), 1, 'failed parent output renders with error styling');
+
+    // 3B historical row (BgTaskNote without parent fallback): missing log renders friendly notice
+    await page.locator('.bgdone-clickable').first().waitFor();
+    await page.locator('.bgdone-clickable').first().click();
     await page.waitForFunction(() => document.querySelector('.sub-empty')?.textContent?.includes('子代理日志已不存在'));
 
     // Dark mode check on settled live subagent tab

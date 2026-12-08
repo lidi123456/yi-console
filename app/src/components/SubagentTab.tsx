@@ -16,6 +16,7 @@ import { ChatView } from './ChatView';
 import { Icon } from './Icon';
 
 const tx = getT('bgTasks');
+const tChat = getT('chatView');
 
 const EMPTY_LIVE = new Map<string, string>();
 
@@ -189,6 +190,9 @@ export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onCl
   const totalTokens = liveBg?.totalTokens ?? data?.totalTokens;
   const prompt = data?.prompt?.trim() || '';
   const events = data?.events ?? [];
+  const fallbackInput = meta?.fallbackInput?.trim() || '';
+  const fallbackOutput = meta?.fallbackOutput?.trim() || '';
+  const hasFallback = !!(fallbackInput || fallbackOutput);
 
   const syntheticInfo = useMemo<SessionInfo | undefined>(() => {
     if (!parentInfo) return undefined;
@@ -297,21 +301,76 @@ export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onCl
             <span>{loadErr}</span>
           </div>
         ) : data?.missing ? (
-          <div className="sub-empty">
-            <Icon name="file" size={18} />
-            <span>{tx('logMissing')}</span>
-          </div>
+          hasFallback ? (
+            <div className="sub-fallback-wrap">
+              <div className="sub-fallback-notice">
+                <Icon name="file" size={15} />
+                <span>{tx('logMissing')}</span>
+              </div>
+              <div className="sub-fallback-box mono">
+                {fallbackInput && (
+                  <div className="mt-sec">
+                    <div className="mt-box-head">
+                      <span className="mt-box-label">{tChat('input')}</span>
+                    </div>
+                    <pre>{fallbackInput}</pre>
+                  </div>
+                )}
+                {fallbackOutput && (
+                  <div className="mt-sec">
+                    <div className="mt-box-head">
+                      <span className="mt-box-label">{tChat('output')}</span>
+                    </div>
+                    <pre className={meta?.fallbackError ? 'err' : ''}>{fallbackOutput}</pre>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="sub-empty">
+              <Icon name="file" size={18} />
+              <span>{tx('logMissing')}</span>
+            </div>
+          )
         ) : events.length === 0 ? (
-          <div className="sub-empty">
-            {isRunning && <span className="spinner" />}
-            <span>{isRunning ? tx('waitingActivity') : tx('noStepsRecorded')}</span>
-          </div>
+          !isRunning && hasFallback ? (
+            <div className="sub-fallback-wrap">
+              <div className="sub-fallback-notice">
+                <Icon name="file" size={15} />
+                <span>{tx('noStepsRecorded')}</span>
+              </div>
+              <div className="sub-fallback-box mono">
+                {fallbackInput && (
+                  <div className="mt-sec">
+                    <div className="mt-box-head">
+                      <span className="mt-box-label">{tChat('input')}</span>
+                    </div>
+                    <pre>{fallbackInput}</pre>
+                  </div>
+                )}
+                {fallbackOutput && (
+                  <div className="mt-sec">
+                    <div className="mt-box-head">
+                      <span className="mt-box-label">{tChat('output')}</span>
+                    </div>
+                    <pre className={meta?.fallbackError ? 'err' : ''}>{fallbackOutput}</pre>
+                  </div>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="sub-empty">
+              {isRunning && <span className="spinner" />}
+              <span>{isRunning ? tx('waitingActivity') : tx('noStepsRecorded')}</span>
+            </div>
+          )
         ) : (
           <ChatView
             events={events}
             live={EMPTY_LIVE}
             info={syntheticInfo}
             hostId={hostId}
+            inSubagentView
             onAnswer={() => {}}
           />
         )}

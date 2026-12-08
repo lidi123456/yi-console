@@ -1014,6 +1014,56 @@
   color: var(--err);
 }
 
+.sub-fallback-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sub-fallback-notice {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+
+.sub-fallback-notice > svg {
+  flex: none;
+}
+
+.sub-fallback-box {
+  border-radius: var(--r-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: calc(var(--fs-chat) * 0.88);
+  line-height: 1.5;
+  color: var(--text-2);
+}
+
+.sub-fallback-box pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: inherit;
+}
+
+.sub-fallback-box pre.err {
+  color: var(--err);
+}
+
 .sub-foot {
   flex: none;
   display: flex;

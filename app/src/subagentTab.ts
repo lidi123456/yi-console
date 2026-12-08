@@ -16,6 +16,12 @@ export interface SubagentMeta {
   title: string;
   tool?: ToolKind;
   status?: string;
+  /** Parent tool call input carried as fallback when disk logs are missing or empty. */
+  fallbackInput?: string;
+  /** Parent tool call output carried as fallback when disk logs are missing or empty. */
+  fallbackOutput?: string;
+  /** Whether the parent tool call itself returned an error. */
+  fallbackError?: boolean;
 }
 
 interface SessionSubagentUi {
@@ -96,12 +102,18 @@ export function upsertSubagentMeta(hostId: string, sessionId: string, meta: Part
       title: meta.title?.trim() || prev?.title || '',
       tool: meta.tool ?? prev?.tool,
       status: meta.status ?? prev?.status,
+      fallbackInput: meta.fallbackInput !== undefined ? meta.fallbackInput : prev?.fallbackInput,
+      fallbackOutput: meta.fallbackOutput !== undefined ? meta.fallbackOutput : prev?.fallbackOutput,
+      fallbackError: meta.fallbackError !== undefined ? meta.fallbackError : prev?.fallbackError,
     };
     if (
       prev &&
       prev.title === nextMeta.title &&
       prev.tool === nextMeta.tool &&
-      prev.status === nextMeta.status
+      prev.status === nextMeta.status &&
+      prev.fallbackInput === nextMeta.fallbackInput &&
+      prev.fallbackOutput === nextMeta.fallbackOutput &&
+      prev.fallbackError === nextMeta.fallbackError
     ) {
       return cur;
     }
@@ -138,7 +150,15 @@ export function clearSessionSubagentUi(hostId: string, sessionId: string) {
 export function openSubagentInspector(
   hostId: string,
   sessionId: string,
-  meta: { taskId: string; title?: string; tool?: ToolKind; status?: string },
+  meta: {
+    taskId: string;
+    title?: string;
+    tool?: ToolKind;
+    status?: string;
+    fallbackInput?: string;
+    fallbackOutput?: string;
+    fallbackError?: boolean;
+  },
 ) {
   if (!meta.taskId) return;
   upsertSubagentMeta(hostId, sessionId, {
@@ -146,6 +166,9 @@ export function openSubagentInspector(
     title: meta.title ?? '',
     tool: meta.tool,
     status: meta.status,
+    fallbackInput: meta.fallbackInput,
+    fallbackOutput: meta.fallbackOutput,
+    fallbackError: meta.fallbackError,
   });
   if (isMobile()) {
     selectMobileSubagent(hostId, sessionId, meta.taskId);
