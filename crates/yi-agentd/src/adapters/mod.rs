@@ -326,18 +326,70 @@ impl JsonProc {
     }
 }
 
-/// Compress a tool call's input into a one-line title
+/// Compress a tool call's input into a one-line title (supports Claude, Codex, and Antigravity schemas).
 pub fn summarize_input(name: &str, input: &serde_json::Value) -> String {
-    let s = |k: &str| input.get(k).and_then(|v| v.as_str()).map(str::to_string);
-    let t = match name {
-        "Bash" | "shell" | "PowerShell" => s("command"),
-        "Read" | "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => s("file_path").or(s("notebook_path")),
-        "Grep" | "Glob" => s("pattern"),
-        "WebFetch" => s("url"),
-        "WebSearch" => s("query"),
-        "Task" | "Agent" => s("description"),
-        "TodoWrite" => Some("Update task list".into()),
-        _ => None,
+    let s = |k: &str| {
+        input
+            .get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let any_s = |keys: &[&str]| keys.iter().find_map(|k| s(k));
+    let pos_u64 = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| input.get(*k).and_then(|v| v.as_u64()).filter(|&n| n > 0))
+    };
+    let with_lines = |base: String| {
+        let start = pos_u64(&["StartLine", "start_line"]);
+        let end = pos_u64(&["EndLine", "end_line"]);
+        match (start, end) {
+            (Some(a), Some(b)) if b >= a => format!("{base} :{a}-{b}"),
+            (Some(a), None) => format!("{base} :{a}"),
+            (None, Some(b)) => format!("{base} :1-{b}"),
+            _ => base,
+        }
+    };
+    let lower = name.trim().to_ascii_lowercase();
+    let t = match lower.as_str() {
+        "bash" | "shell" | "powershell" | "run_command" | "command_execution" | "commandexecution" => {
+            any_s(&["command", "CommandLine", "cmd", "toolSummary"])
+        }
+        "read" | "read_file" | "view_file" | "notebookread" => {
+            any_s(&["file_path", "Path", "path", "AbsolutePath", "notebook_path"]).map(with_lines)
+        }
+        "write" | "write_file" | "write_to_file" | "edit" | "edit_file" | "multiedit" | "notebookedit"
+        | "replace_file_content" | "multi_replace_file_content" | "file_change" | "filechange" => {
+            any_s(&["file_path", "Path", "path", "TargetFile", "notebook_path"])
+        }
+        "grep" | "grep_search" | "search" => any_s(&["pattern", "Query", "query"]),
+        "glob" | "find_by_name" => any_s(&["pattern", "Pattern", "query", "SearchDirectory"]),
+        "ls" | "list_dir" => any_s(&["DirectoryPath", "path", "Path"]),
+        "webfetch" | "read_url_content" => any_s(&["url", "Url"]),
+        "websearch" | "web_search" | "search_web" => any_s(&["query", "Query"]),
+        "task" | "agent" | "invoke_subagent" | "spawn_agent" => {
+            any_s(&["description", "Role", "prompt", "Prompt"])
+        }
+        "send_message" => any_s(&["Message", "message", "Recipient", "recipient"]),
+        "todowrite" | "update_steps" => Some("Update task list".into()),
+        _ => any_s(&[
+            "command",
+            "CommandLine",
+            "file_path",
+            "Path",
+            "TargetFile",
+            "path",
+            "DirectoryPath",
+            "pattern",
+            "Pattern",
+            "query",
+            "Query",
+            "url",
+            "Url",
+            "description",
+            "toolSummary",
+        ]),
     };
     let t = t.unwrap_or_else(|| {
         let compact = input.to_string();
@@ -436,4 +488,71 @@ pub fn answer_text(q: &yi_proto::Question, answers: &[QuestionAnswer]) -> String
         parts.push(a.text.trim().to_string());
     }
     parts.join(", ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarize_input;
+    use serde_json::json;
+
+    #[test]
+    fn summarize_input_handles_antigravity_codex_and_claude_schemas() {
+        // Antigravity read_file with ByteOffset + EndLine + PascalCase Path
+        assert_eq!(
+            summarize_input(
+                "read_file",
+                &json!({
+                    "ByteOffset": 46080,
+                    "EndLine": 60,
+                    "Path": "/repo/docs/internals/sessions.md"
+                })
+            ),
+            "/repo/docs/internals/sessions.md :1-60"
+        );
+        assert_eq!(
+            summarize_input(
+                "read_file",
+                &json!({
+                    "StartLine": 15,
+                    "EndLine": 80,
+                    "Path": "/repo/crates/proto/src/lib.rs"
+                })
+            ),
+            "/repo/crates/proto/src/lib.rs :15-80"
+        );
+        // Antigravity run_command / grep_search / find_by_name / list_dir / edit_file
+        assert_eq!(
+            summarize_input(
+                "run_command",
+                &json!({ "CommandLine": "git status -s", "toolSummary": "Git status" })
+            ),
+            "git status -s"
+        );
+        assert_eq!(
+            summarize_input("grep_search", &json!({ "Query": "summarize_input" })),
+            "summarize_input"
+        );
+        assert_eq!(
+            summarize_input("find_by_name", &json!({ "Pattern": "*.rs" })),
+            "*.rs"
+        );
+        assert_eq!(
+            summarize_input("list_dir", &json!({ "DirectoryPath": "/repo/crates" })),
+            "/repo/crates"
+        );
+        assert_eq!(
+            summarize_input("edit_file", &json!({ "Path": "/repo/app/src/BgTasks.tsx" })),
+            "/repo/app/src/BgTasks.tsx"
+        );
+        // Claude and Codex tool schemas
+        assert_eq!(
+            summarize_input("Read", &json!({ "file_path": "/repo/README.md" })),
+            "/repo/README.md"
+        );
+        assert_eq!(
+            summarize_input("command_execution", &json!({ "command": "cargo test" })),
+            "cargo test"
+        );
+        assert_eq!(summarize_input("update_steps", &json!({ "steps": [] })), "Update task list");
+    }
 }

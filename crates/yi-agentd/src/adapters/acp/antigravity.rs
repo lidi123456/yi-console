@@ -2736,7 +2736,7 @@ fn poll_agy_subagent_tracker(
                             tracker.tool_uses += 1;
                             tracker.activity = Some(tc_name.to_string());
                             let detail = crate::adapters::summarize_input(tc_name, &tc_args);
-                            tracker.activity_detail = (!detail.is_empty()).then(|| crate::util::truncate(&detail, 120));
+                            tracker.activity_detail = (!detail.is_empty()).then(|| crate::util::truncate(&detail, 200));
                             tracker.lane.push_open(tc_id, tc_name.to_string(), tc_args);
                         }
                     }
@@ -4403,7 +4403,7 @@ pub(super) fn read_agy_subagent_log_in(
                         tool_uses += 1;
                         last_activity = Some(tc_name.to_string());
                         let detail = crate::adapters::summarize_input(tc_name, &tc_args);
-                        last_detail = (!detail.is_empty()).then(|| crate::util::truncate(&detail, 120));
+                        last_detail = (!detail.is_empty()).then(|| crate::util::truncate(&detail, 200));
                         push(
                             &mut buf,
                             &mut seq,

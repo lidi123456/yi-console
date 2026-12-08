@@ -67,13 +67,27 @@ try {
     const sidebarText = await page.locator('.sidebar').innerText();
     assert.ok(!sidebarText.includes('Footprint and 3D features'), 'subagent must not appear in global sidebar');
 
-    // Expand BgTasks and verify inline live activity summary + bash Output button
+    // Expand BgTasks and verify mixed header, shortened live activity, unified right metrics, and bash Output button
+    assert.match(await page.locator('.bg-tasks-count').innerText(), /3 个后台任务/);
     await page.locator('.bg-tasks-head').click();
     await page.locator('.bg-task-live').first().waitFor();
     const firstLive = await page.locator('.bg-task-live').first().innerText();
     assert.match(firstLive, /pytest tests\/test_3d_exporter\.py/);
-    assert.match(firstLive, /18 步/);
-    assert.match(firstLive, /42\.6k/);
+    const firstMeta = await page.locator('.bg-task-meta').first().innerText();
+    assert.match(firstMeta, /18 步 · 42\.6k/);
+    const secondLive = await page.locator('.bg-task-live').nth(1).innerText();
+    assert.match(secondLive, /src\/gallery\/render_cards\.ts :1–60/);
+    assert.ok(!secondLive.includes('/repo/hardware-eda/'), `expected cwd-relative path, got: ${secondLive}`);
+    const bashLive = await page.locator('.bg-task-live').nth(2).innerText();
+    assert.match(bashLive, /终端命令/);
+    assert.match(bashLive, /后台运行中/);
+    // Left icon slot on bash row must align vertically with subagent row icons (no global .badge position hijack)
+    const subIcoBox = await page.locator('.bg-task-ico').first().boundingBox();
+    const bashIcoBox = await page.locator('.bg-task-ico').nth(2).boundingBox();
+    const bashTitleBox = await page.locator('.bg-task-title').nth(2).boundingBox();
+    assert.ok(subIcoBox && bashIcoBox && bashTitleBox, 'expected bg-task icon and title boxes');
+    assert.ok(Math.abs(bashIcoBox.x - subIcoBox.x) <= 2, `bash icon misaligned horizontally: ${bashIcoBox.x} vs ${subIcoBox.x}`);
+    assert.ok(Math.abs(bashIcoBox.y - bashTitleBox.y) <= 24, `bash icon misaligned vertically: ${bashIcoBox.y} vs ${bashTitleBox.y}`);
 
     // Verify subagent-spawned bash task has working Output button
     const bashOutBtn = page.locator('.bg-task').nth(2).getByRole('button', { name: '输出' });

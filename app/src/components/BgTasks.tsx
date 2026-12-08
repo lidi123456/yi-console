@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { bgTasksHeaderKind, formatActivityDetail, isSubagentBgTask, oneLine } from '../bgTaskFormat';
 import { getT, useLang } from '../i18n';
 import { errorToast } from '../store';
 import {
@@ -43,39 +44,49 @@ function activityLabel(raw: string): string {
       return tChat('toolBash');
     case 'read':
     case 'read_file':
+    case 'view_file':
       return tChat('toolRead');
     case 'edit':
     case 'multiedit':
     case 'edit_file':
+    case 'replace_file_content':
+    case 'multi_replace_file_content':
     case 'update':
     case 'file_change':
     case 'filechange':
       return tChat('toolUpdate');
     case 'write':
     case 'write_file':
+    case 'write_to_file':
       return tChat('toolWrite');
     case 'grep':
+    case 'grep_search':
     case 'search':
       return tChat('toolGrep');
     case 'glob':
+    case 'find_by_name':
       return tChat('toolGlob');
+    case 'ls':
+    case 'list_dir':
+      return tChat('toolLS');
     case 'webfetch':
+    case 'read_url_content':
+      return tChat('toolFetch');
     case 'websearch':
     case 'web_search':
+    case 'search_web':
       return tChat('toolWebSearch');
     case 'agent':
     case 'task':
     case 'spawn_agent':
     case 'invoke_subagent':
       return tChat('toolTask');
+    case 'todowrite':
+    case 'update_steps':
+      return tChat('todo');
     default:
       return raw;
   }
-}
-
-/** Collapse multi-line commands (heredocs etc.) into one line for display; the full text goes in the title */
-function oneLine(s: string) {
-  return s.replace(/\s+/g, ' ').trim();
 }
 
 /** Background task output: read the tail of the output file, refreshing every 2 s while open */
@@ -120,11 +131,19 @@ export function BgTasks({ hostId, info }: { hostId: string; info: SessionInfo })
     }
   };
 
+  const headerKind = bgTasksHeaderKind(tasks);
+  const headerLabel =
+    headerKind === 'subagents'
+      ? tx('runningSubagents', { count: tasks.length })
+      : headerKind === 'commands'
+        ? tx('backgroundTaskS', { length: tasks.length })
+        : tx('runningTasks', { count: tasks.length });
+
   return (
     <div className={`bg-tasks ${open ? 'open' : ''}`}>
-      <button className="bg-tasks-head" onClick={() => setOpen(!open)}>
+      <button type="button" className="bg-tasks-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <span className="spinner" />
-        <span className="bg-tasks-count">{tx('backgroundTaskS', { length: tasks.length })}</span>
+        <span className="bg-tasks-count">{headerLabel}</span>
         {!open && (
           <span className="bg-tasks-sum truncate" title={tasks.map((t) => t.description || t.id).join('\n')}>
             {tasks.map((t) => oneLine(t.description || t.id)).join(tUtil('listSep'))}
@@ -137,73 +156,94 @@ export function BgTasks({ hostId, info }: { hostId: string; info: SessionInfo })
       </button>
       {open &&
         tasks.map((t) => {
-          const isSub = t.inspectable || t.kind === 'local_agent';
+          const isSub = isSubagentBgTask(t);
+          const isBash = t.kind === 'local_bash';
           const activeView = isSub && isSubagentViewing(subUi, t.id);
-          const hasLiveSummary = isSub && !!(t.activity || t.activityDetail || t.toolUses || t.totalTokens);
+          const detailText = isSub ? formatActivityDetail(t.activityDetail, info.cwd) : '';
+          const hasStep = isSub && !!(t.activity || detailText);
+          const metaParts: string[] = [];
+          if (isSub && t.toolUses != null && t.toolUses > 0) metaParts.push(tx('stepsCount', { count: t.toolUses }));
+          if (isSub && t.totalTokens != null && t.totalTokens > 0) metaParts.push(fmtCompactTokens(t.totalTokens));
+          metaParts.push(fmtSubagentElapsed(now - t.startedAt));
           return (
             <div key={t.id} className={`bg-task ${activeView ? 'viewing' : ''}`}>
               <div className="bg-task-row">
-                <Icon name={t.kind === 'local_bash' ? 'terminal' : t.kind === 'timer' ? 'clock' : 'chat'} size={14} />
-                <span className="bg-task-kind">{kindLabel(t.kind)}</span>
+                <span className={`bg-task-ico ${isSub ? 'is-sub' : 'is-kind'}`} aria-hidden="true">
+                  {isSub ? (
+                    <span className="bg-live-dot" />
+                  ) : (
+                    <Icon
+                      name={isBash ? 'terminal' : t.kind === 'timer' ? 'clock' : t.kind === 'workflow' ? 'play' : 'chat'}
+                      size={12}
+                    />
+                  )}
+                </span>
                 <div className="bg-task-main">
-                  <span className="bg-task-desc truncate" title={`${t.description}\n${t.id}`}>
+                  <span className={`bg-task-title truncate ${isBash ? 'mono' : ''}`} title={`${t.description}\n${t.id}`}>
                     {oneLine(t.description || t.id)}
                   </span>
-                  {hasLiveSummary && (
-                    <div className="bg-task-live">
-                      {t.activity && (
-                        <span className="bg-live-pill">
-                          <span className="spinner mini" />
-                          <span>{activityLabel(t.activity)}</span>
+                  <div className="bg-task-live">
+                    {isSub ? (
+                      hasStep ? (
+                        <>
+                          {t.activity && <span className="bg-live-pill">{activityLabel(t.activity)}</span>}
+                          {detailText && (
+                            <span className="bg-live-detail truncate" title={t.activityDetail}>
+                              {detailText}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="bg-live-muted">
+                          {t.toolUses && t.toolUses > 0 ? tx('runningInBackground') : tx('thinking')}
                         </span>
-                      )}
-                      {t.activityDetail && (
-                        <span className="bg-live-detail truncate" title={t.activityDetail}>
-                          {oneLine(t.activityDetail)}
-                        </span>
-                      )}
-                      {t.toolUses != null && t.toolUses > 0 && (
-                        <span className="bg-live-stat">{tx('stepsCount', { count: t.toolUses })}</span>
-                      )}
-                      {t.totalTokens != null && t.totalTokens > 0 && (
-                        <span className="bg-live-stat">{fmtCompactTokens(t.totalTokens)}</span>
-                      )}
-                    </div>
-                  )}
+                      )
+                    ) : (
+                      <>
+                        <span className="bg-live-pill">{kindLabel(t.kind)}</span>
+                        <span className="bg-live-muted">{tx('runningInBackground')}</span>
+                      </>
+                    )}
+                  </div>
                 </div>
-                <span className="muted small bg-task-elapsed">{fmtSubagentElapsed(now - t.startedAt)}</span>
-                {isSub ? (
-                  <button
-                    type="button"
-                    className={`btn small bg-inspect-btn ${activeView ? 'active' : ''}`}
-                    onClick={() =>
-                      openSubagentInspector(hostId, info.id, {
-                        taskId: t.id,
-                        title: oneLine(t.description || t.id),
-                        tool: info.tool,
-                        status: 'running',
-                      })
-                    }
-                  >
-                    <Icon name="eye" size={12} />
-                    <span>{activeView ? tx('viewing') : tx('inspect')}</span>
-                  </button>
-                ) : (
-                  t.outputFile && (
-                    <button
-                      type="button"
-                      className="btn small"
-                      onClick={() => setViewingOutput(viewingOutput === t.id ? null : t.id)}
-                    >
-                      {viewingOutput === t.id ? tx('hide') : tx('output')}
-                    </button>
-                  )
-                )}
-                {!t.unstoppable && (
-                  <button type="button" className="btn small danger-ghost" onClick={() => void stop(t)}>
-                    {tx('stop')}
-                  </button>
-                )}
+                <div className="bg-task-right">
+                  <span className="bg-task-meta">{metaParts.join(' · ')}</span>
+                  <div className="bg-task-acts">
+                    {isSub ? (
+                      <button
+                        type="button"
+                        className={`btn small bg-inspect-btn ${activeView ? 'active' : ''}`}
+                        onClick={() =>
+                          openSubagentInspector(hostId, info.id, {
+                            taskId: t.id,
+                            title: oneLine(t.description || t.id),
+                            tool: info.tool,
+                            status: 'running',
+                          })
+                        }
+                      >
+                        <Icon name="eye" size={12} />
+                        <span>{activeView ? tx('viewing') : tx('inspect')}</span>
+                      </button>
+                    ) : (
+                      t.outputFile && (
+                        <button
+                          type="button"
+                          className={`btn small bg-inspect-btn ${viewingOutput === t.id ? 'active' : ''}`}
+                          onClick={() => setViewingOutput(viewingOutput === t.id ? null : t.id)}
+                        >
+                          <Icon name="eye" size={12} />
+                          <span>{viewingOutput === t.id ? tx('hide') : tx('output')}</span>
+                        </button>
+                      )
+                    )}
+                    {!t.unstoppable && (
+                      <button type="button" className="btn small danger-ghost bg-stop-btn" onClick={() => void stop(t)}>
+                        {tx('stop')}
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
               {!isSub && viewingOutput === t.id && t.outputFile && <TaskOutput hostId={hostId} path={t.outputFile} />}
             </div>

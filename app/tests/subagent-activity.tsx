@@ -54,7 +54,7 @@ function makeInitialSessions(): SessionInfo[] {
           startedAt: NOW - 49 * 60_000 - 50_000,
           toolUseId: 'toolu_live_2',
           activity: 'Read',
-          activityDetail: 'src/gallery/render_cards.ts',
+          activityDetail: '/repo/hardware-eda/src/gallery/render_cards.ts :1-60',
           toolUses: 9,
           totalTokens: 19200,
           inspectable: true,
