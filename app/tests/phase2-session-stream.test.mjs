@@ -743,7 +743,17 @@ describe('sessionStream', () => {
     assert.deepEqual(order, ['putA:start', 'putA:end', 'clear']);
   });
 
-  test('resolveChatSyncState handles connecting, behind/uncertain syncing, offline silence, and error recovery', () => {
+  test('resolveChatSyncState handles connecting, behind/uncertain syncing, offline silence, static read-only views, and error recovery', () => {
+    // Static/read-only ChatView callers (SubagentTab, HistoryView) pass no stream lifecycle props and must never spin
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        infoLastSeq: 42,
+        hasVisibleContent: true,
+      }),
+      { phase: 'none', delayMs: 0 },
+    );
+
     // Disconnected or error host never spins even if stale or syncError is set
     assert.deepEqual(
       resolveChatSyncState({

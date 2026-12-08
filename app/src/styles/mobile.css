@@ -488,25 +488,6 @@
   text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
 }
 
-/* Centered notice while fetching an unloaded session log with no cached content yet */
-.chat-loading {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  padding: 40px 0;
-  color: var(--text-3);
-  font-size: 13px;
-}
-.chat-loading .spinner {
-  width: 13px;
-  height: 13px;
-  border-color: color-mix(in srgb, var(--brand-accent) 22%, transparent);
-  border-top-color: var(--brand-accent);
-}
-.chat-loading.chat-loading-error {
-  color: var(--err);
-}
 /* Dropdowns on the right of settings rows size to content instead of filling the row */
 .pref-row > select {
   flex: none;

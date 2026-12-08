@@ -2097,7 +2097,7 @@ export function ReviewSidePane({
             }}
           >
             {connected && data.syncError && (!data.loaded || !data.subscribed || (info?.lastSeq ?? 0) > data.contiguousSeq) && (
-              <div className="wp-review-live-banner chat-sync-tail is-error" role="alert" title={data.syncError}>
+              <div className="wp-review-live-banner wp-review-sync-err" role="alert" title={data.syncError}>
                 <span className="chat-sync-err-ico" aria-hidden="true">
                   <Icon name="alert" size={14} />
                 </span>

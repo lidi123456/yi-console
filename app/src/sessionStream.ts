@@ -1162,6 +1162,18 @@ export function resolveChatSyncState(params: {
   infoLastSeq?: number;
   hasVisibleContent: boolean;
 }): ChatSyncState {
+  // Static/read-only ChatView callers (e.g. SubagentTab, HistoryView) pass none of the stream lifecycle props.
+  const hasStreamTracking =
+    params.loaded !== undefined ||
+    params.loading !== undefined ||
+    params.hydrating !== undefined ||
+    params.syncing !== undefined ||
+    params.subscribed !== undefined ||
+    params.syncError !== undefined;
+  if (!hasStreamTracking) {
+    return { phase: 'none', delayMs: 0 };
+  }
+
   const hostStatus = params.hostStatus;
   if (hostStatus === 'disconnected' || hostStatus === 'error') {
     return { phase: 'none', delayMs: 0 };

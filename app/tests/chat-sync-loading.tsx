@@ -1,6 +1,7 @@
-// Browser E2E fixture mounting real ChatView to verify Option A sync loading states:
-// inline tail row, scrolled-up floating fallback pill, connecting -> syncing handoff,
-// offline silence, inline error + retry, cold empty load (no empty flash), and notification scroll-to-bottom.
+// Browser E2E fixture mounting real ChatView to verify Proposal 2 top-floating spinner-only badge:
+// zero layout shift (0px scrollHeight delta), icon-only (zero text), fade-in/out, connecting -> syncing handoff,
+// offline silence, clickable icon-only error retry, static read-only ChatView (SubagentTab) never spinning,
+// cold empty hydration (no empty flash), and notification scroll-to-bottom.
 import { useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import '@fontsource-variable/inter';
@@ -16,6 +17,7 @@ import '../src/styles.css';
 
 interface FixtureState {
   sessionId: string;
+  readOnlyMode: boolean;
   events: HubEvent[];
   info: SessionInfo;
   hostStatus: HostStatus['status'];
@@ -39,7 +41,7 @@ function buildCachedEvents(): HubEvent[] {
       seq: seq++,
       ts: baseTs + i * 60_000,
       kind: 'user_message',
-      text: `Turn ${i}: Check the background sync path and confirm cached history stays readable while fetching.`,
+      text: `Turn ${i}: Check the background sync path and confirm cached history stays completely still while fetching.`,
     });
     out.push({
       seq: seq++,
@@ -51,7 +53,7 @@ function buildCachedEvents(): HubEvent[] {
         '',
         `- Checked \`contiguousSeq\` advancement across out-of-order live batches`,
         `- Confirmed disk-cached snapshots hydrate before incremental \`session.subscribe\``,
-        `- Verified scroll anchor restoration when switching between active sessions`,
+        `- Verified zero scroll jolt when floating sync spinner appears and disappears`,
       ].join('\n'),
     });
     out.push({
@@ -94,6 +96,7 @@ setState({
 
 let currentState: FixtureState = {
   sessionId: 'sess-sync-1',
+  readOnlyMode: false,
   events: CACHED_EVENTS,
   info: { ...BASE_INFO, lastSeq: 42 },
   hostStatus: 'connected',
@@ -125,6 +128,19 @@ function updateFixture(patch: Partial<FixtureState>) {
   },
   openViaNotification: (sid: string) => {
     requestChatScrollToBottom(`h-remote::${sid}`);
+  },
+  completeSyncWithoutNewMessages: () => {
+    updateFixture({
+      info: { ...currentState.info, lastSeq: 15 },
+      loaded: true,
+      loading: false,
+      hydrating: false,
+      syncing: false,
+      subscribed: true,
+      contiguousSeq: 15,
+      maxSeq: 15,
+      syncError: null,
+    });
   },
   completeSyncWithNewReply: () => {
     const nextEvents: HubEvent[] = [
@@ -163,14 +179,6 @@ function updateFixture(patch: Partial<FixtureState>) {
       syncError: null,
     });
   },
-  resetCachedEvents: () => {
-    updateFixture({
-      events: CACHED_EVENTS,
-      info: { ...BASE_INFO, id: currentState.sessionId, lastSeq: 42 },
-      contiguousSeq: 15,
-      maxSeq: 15,
-    });
-  },
 };
 
 function FixtureApp() {
@@ -199,30 +207,41 @@ function FixtureApp() {
                 <div className="session-body-split">
                   <div className="session-chat-col">
                     <div className="chat-stage">
-                      <ChatView
-                        key={s.sessionId}
-                        events={s.events}
-                        live={new Map()}
-                        info={s.info}
-                        hostId="h-remote"
-                        onAnswer={() => {}}
-                        loading={s.loading}
-                        loaded={s.loaded}
-                        hydrating={s.hydrating}
-                        syncing={s.syncing}
-                        subscribed={s.subscribed}
-                        contiguousSeq={s.contiguousSeq}
-                        maxSeq={s.maxSeq}
-                        syncError={s.syncError}
-                        hostStatus={s.hostStatus}
-                        onRetrySync={() => {
-                          updateFixture({
-                            retryCount: currentState.retryCount + 1,
-                            syncError: null,
-                            syncing: true,
-                          });
-                        }}
-                      />
+                      {s.readOnlyMode ? (
+                        <ChatView
+                          key={`ro-${s.sessionId}`}
+                          events={s.events}
+                          live={new Map()}
+                          info={s.info}
+                          hostId="h-remote"
+                          onAnswer={() => {}}
+                        />
+                      ) : (
+                        <ChatView
+                          key={s.sessionId}
+                          events={s.events}
+                          live={new Map()}
+                          info={s.info}
+                          hostId="h-remote"
+                          onAnswer={() => {}}
+                          loading={s.loading}
+                          loaded={s.loaded}
+                          hydrating={s.hydrating}
+                          syncing={s.syncing}
+                          subscribed={s.subscribed}
+                          contiguousSeq={s.contiguousSeq}
+                          maxSeq={s.maxSeq}
+                          syncError={s.syncError}
+                          hostStatus={s.hostStatus}
+                          onRetrySync={() => {
+                            updateFixture({
+                              retryCount: currentState.retryCount + 1,
+                              syncError: null,
+                              syncing: true,
+                            });
+                          }}
+                        />
+                      )}
                     </div>
                   </div>
                 </div>

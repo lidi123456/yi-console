@@ -42,7 +42,7 @@ import { MemoryEditorModal, type MemoryEditorInit } from './MemoryView';
 import { DiffView, diffLines } from './DiffView';
 import { openImage } from './Lightbox';
 import { imageMenu } from './ImageMenu';
-import { Icon } from './Icon';
+import { Icon, StatusSpinner } from './Icon';
 import { openSubagentInspector } from '../subagentTab';
 
 const SubagentCtx = createContext<{ hostId?: string; sessionId?: string; tool?: SessionInfo['tool'] }>({});
@@ -2513,9 +2513,52 @@ function ModernTurnFooter({
 
 const PAGE = 300;
 const STICK_BOTTOM_GAP_PX = 80;
-/** Strictly above `STICK_BOTTOM_GAP_PX` so toggling the floating pill never re-renders while `stick` is true. */
-const TAIL_OFFSCREEN_GAP_PX = 96;
+const SYNC_LEAVE_MS = 160;
 const NONE_SYNC_STATE: ChatSyncState = { phase: 'none', delayMs: 0 };
+
+interface SyncFloatView {
+  phase: Exclude<ChatSyncPhase, 'none'>;
+  leaving: boolean;
+  error?: string;
+}
+
+function useSyncFloatPresence(shown: ChatSyncState, resetKey: string | null): SyncFloatView | null {
+  const [exiting, setExiting] = useState<{ key: string | null; phase: Exclude<ChatSyncPhase, 'none'>; error?: string } | null>(null);
+  const lastActiveRef = useRef<{ key: string | null; phase: Exclude<ChatSyncPhase, 'none'>; error?: string } | null>(null);
+
+  useEffect(() => {
+    if (shown.phase !== 'none') {
+      lastActiveRef.current = { key: resetKey, phase: shown.phase, error: shown.error };
+      setExiting(null);
+      return;
+    }
+    const prev = lastActiveRef.current;
+    if (prev && prev.key === resetKey) {
+      setExiting(prev);
+      const timer = window.setTimeout(() => {
+        if (lastActiveRef.current === prev) lastActiveRef.current = null;
+        setExiting((cur) => (cur === prev ? null : cur));
+      }, SYNC_LEAVE_MS);
+      return () => window.clearTimeout(timer);
+    }
+    if (prev && prev.key !== resetKey) {
+      lastActiveRef.current = null;
+    }
+    setExiting(null);
+  }, [shown.phase, shown.error, resetKey]);
+
+  if (shown.phase !== 'none') {
+    return { phase: shown.phase, leaving: false, error: shown.error };
+  }
+  const activeBeforeLeave = lastActiveRef.current;
+  if (activeBeforeLeave && activeBeforeLeave.key === resetKey) {
+    return { phase: activeBeforeLeave.phase, leaving: true, error: activeBeforeLeave.error };
+  }
+  if (exiting && exiting.key === resetKey) {
+    return { phase: exiting.phase, leaving: true, error: exiting.error };
+  }
+  return null;
+}
 
 function useDelayedSyncState(raw: ChatSyncState, resetKey: string | null): ChatSyncState {
   const [shown, setShown] = useState<{ key: string | null; state: ChatSyncState }>(() => ({
@@ -2819,7 +2862,7 @@ export const ChatView = memo(function ChatView({
   const canOlder = items.length > shown.length || !!hasMore;
 
   const [away, setAway] = useState(false);
-  const [tailOffscreen, setTailOffscreen] = useState(false);
+  const [promptStickyVisible, setPromptStickyVisible] = useState(false);
   const [selectingText, setSelectingText] = useState<string | null>(null);
   const stickyShownRef = useRef(false);
   const lastPromptReport = useRef<{ activeSeq: number | null; stickyVisible: boolean }>({
@@ -2884,6 +2927,7 @@ export const ChatView = memo(function ChatView({
     const prev = lastPromptReport.current;
     if (prev.activeSeq !== activeSeq || prev.stickyVisible !== stickyVisible) {
       lastPromptReport.current = { activeSeq, stickyVisible };
+      setPromptStickyVisible(stickyVisible);
       cb({ activeSeq, stickyVisible });
     }
   };
@@ -2918,7 +2962,6 @@ export const ChatView = memo(function ChatView({
     restoringScrollRef.current = false;
     stick.current = true;
     setAway(false);
-    setTailOffscreen(false);
     const nextLimit = limitRef.current > MAX_STICK_CHAT_LIMIT ? PAGE : limitRef.current;
     if (nextLimit !== limitRef.current) setLimit(nextLimit);
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
@@ -2953,8 +2996,6 @@ export const ChatView = memo(function ChatView({
     stick.current = gap < STICK_BOTTOM_GAP_PX;
     const far = gap > el.clientHeight * 0.6;
     if (far !== away) setAway(far);
-    const off = gap > TAIL_OFFSCREEN_GAP_PX;
-    if (off !== tailOffscreen) setTailOffscreen(off);
     if (el.scrollTop < 40 && canOlder && !loadingOlder && keepFrom.current == null) older();
     saveScrollSnapshot();
     schedulePromptScroll();
@@ -2978,6 +3019,7 @@ export const ChatView = memo(function ChatView({
     hasVisibleContent,
   });
   const shownSyncState = useDelayedSyncState(rawSyncState, scrollKey);
+  const syncFloat = useSyncFloatPresence(shownSyncState, scrollKey);
   const initialSyncPending = rawSyncState.phase === 'syncing' || rawSyncState.phase === 'connecting';
 
   useLayoutEffect(() => {
@@ -3005,8 +3047,6 @@ export const ChatView = memo(function ChatView({
       const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
       const far = gap > el.clientHeight * 0.6;
       if (far !== away) setAway(far);
-      const off = gap > TAIL_OFFSCREEN_GAP_PX;
-      if (off !== tailOffscreen) setTailOffscreen(off);
       pendingRestoreRef.current = null;
       if (restoreRafRef.current != null) cancelAnimationFrame(restoreRafRef.current);
       restoreRafRef.current = requestAnimationFrame(() => {
@@ -3022,11 +3062,6 @@ export const ChatView = memo(function ChatView({
       saveScrollSnapshot();
     } else if (stick.current && !selectingIn(el, false)) {
       el.scrollTop = el.scrollHeight;
-      if (tailOffscreen) setTailOffscreen(false);
-    } else {
-      const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-      const off = gap > TAIL_OFFSCREEN_GAP_PX;
-      if (off !== tailOffscreen) setTailOffscreen(off);
     }
   });
 
@@ -3074,7 +3109,7 @@ export const ChatView = memo(function ChatView({
     restoringScrollRef.current = false;
     setLimit(Math.max(PAGE, nextSaved?.limit ?? PAGE));
     setAway(false);
-    setTailOffscreen(false);
+    setPromptStickyVisible(false);
     setSelectingText(null);
     focused.current = null;
     seenJumpNonce.current = 0;
@@ -3094,7 +3129,7 @@ export const ChatView = memo(function ChatView({
       stick.current = true;
       setLimit(PAGE);
       setAway(false);
-      setTailOffscreen(false);
+      setPromptStickyVisible(false);
       if (scrollKey) deleteChatScrollState(scrollKey);
     }
     prevEventsStateRef.current = { key: scrollKey, len: events.length };
@@ -3244,6 +3279,26 @@ export const ChatView = memo(function ChatView({
     [hostId, info?.id, info?.tool],
   );
 
+  const hasStickyPromptBar =
+    promptStickyVisible &&
+    !!onPromptScrollState &&
+    (isBotChat ? (promptSeqs?.length ?? 0) > 1 : (promptSeqs?.length ?? 0) > 0);
+  const syncBadgeLabel = syncFloat
+    ? syncFloat.phase === 'error'
+      ? onRetrySync
+        ? `${t('syncFailed')} · ${t('retrySync')}`
+        : t('syncFailed')
+      : syncFloat.phase === 'connecting'
+        ? t('connectingToHostToSync')
+        : hasVisibleContent
+          ? t('syncingLatestMessages')
+          : t('fetchingMessagesFromHost')
+    : '';
+  const syncBadgeTitle =
+    syncFloat?.phase === 'error' && syncFloat.error
+      ? `${syncBadgeLabel}: ${syncFloat.error}`
+      : syncBadgeLabel;
+
   return (
     <ImgContext.Provider value={imgCtx}>
     <DesktopCtx.Provider value={desktopCtx}>
@@ -3262,32 +3317,39 @@ export const ChatView = memo(function ChatView({
         if (t.tagName === 'IMG' && t.closest('.md') && !t.closest('.mermaid-block')) imageMenu(e, (t as HTMLImageElement).src);
       }}
     >
+      {syncFloat && (
+        <div
+          className={`chat-sync-float-anchor${hasStickyPromptBar ? ' under-prompt' : ''}`}
+          aria-hidden={syncFloat.leaving || undefined}
+        >
+          <div
+            className={`chat-sync-badge${syncFloat.phase === 'error' ? ' is-error' : ''}${syncFloat.leaving ? ' is-leaving' : ''}`}
+            role={syncFloat.phase === 'error' ? 'alert' : 'status'}
+            title={syncBadgeTitle}
+            aria-label={syncBadgeLabel}
+          >
+            {syncFloat.phase === 'error' ? (
+              onRetrySync ? (
+                <button
+                  type="button"
+                  className="chat-sync-badge-btn"
+                  disabled={syncFloat.leaving}
+                  tabIndex={syncFloat.leaving ? -1 : undefined}
+                  aria-label={syncBadgeLabel}
+                  onClick={syncFloat.leaving ? undefined : onRetrySync}
+                >
+                  <Icon name="refresh" size={16} />
+                </button>
+              ) : (
+                <Icon name="alert" size={16} />
+              )
+            ) : (
+              <StatusSpinner size={18} />
+            )}
+          </div>
+        </div>
+      )}
       <div className="chat-inner">
-        {!hasVisibleContent && shownSyncState.phase !== 'none' && (
-          shownSyncState.phase === 'error' ? (
-            <div className="chat-loading chat-loading-error" role="alert" title={shownSyncState.error}>
-              <span className="chat-sync-err-ico" aria-hidden="true">
-                <Icon name="alert" size={14} />
-              </span>
-              <span>{t('syncFailed')}</span>
-              {onRetrySync && (
-                <>
-                  <span className="chat-sync-sep" aria-hidden="true">·</span>
-                  <button type="button" className="chat-sync-retry" onClick={onRetrySync}>
-                    {t('retrySync')}
-                  </button>
-                </>
-              )}
-            </div>
-          ) : (
-            <div className="chat-loading" role="status">
-              <span className="spinner" aria-hidden="true" />
-              <span>
-                {shownSyncState.phase === 'connecting' ? t('connectingToHostToSync') : t('fetchingMessagesFromHost')}
-              </span>
-            </div>
-          )
-        )}
         {canOlder && (
           <button className="link-btn small center" disabled={loadingOlder} onClick={older}>
             {loadingOlder ? t('loadingEarlierMessages') : t('showEarlierMessages')}
@@ -3541,31 +3603,6 @@ export const ChatView = memo(function ChatView({
         {busy && !compactingTail && !liveText.trim() && !liveThought && !tailBotProc && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
           <ModernWaiting key={`${scrollKey ?? ''}:${lastEventSeq}`} since={lastChange.current} starting={info?.status === 'starting'} />
         )}
-        {hasVisibleContent && shownSyncState.phase !== 'none' && (
-          shownSyncState.phase === 'error' ? (
-            <div className="chat-sync-tail is-error" role="alert" title={shownSyncState.error}>
-              <span className="chat-sync-err-ico" aria-hidden="true">
-                <Icon name="alert" size={14} />
-              </span>
-              <span className="chat-sync-text">{t('syncFailed')}</span>
-              {onRetrySync && (
-                <>
-                  <span className="chat-sync-sep" aria-hidden="true">·</span>
-                  <button type="button" className="chat-sync-retry" onClick={onRetrySync}>
-                    {t('retrySync')}
-                  </button>
-                </>
-              )}
-            </div>
-          ) : (
-            <div className="chat-sync-tail" role="status">
-              <span className="spinner" aria-hidden="true" />
-              <span className="chat-sync-text">
-                {shownSyncState.phase === 'connecting' ? t('connectingToHostToSync') : t('syncingLatestMessages')}
-              </span>
-            </div>
-          )
-        )}
         {blocks.length === 0 && !busy && rawSyncState.phase === 'none' && !liveText.trim() && (
           onboardingWaiting ? (
             <div className="empty bot-greeting-wait">
@@ -3576,55 +3613,11 @@ export const ChatView = memo(function ChatView({
             <div className="empty">{isBotChat ? tBots('botEmptyChatHint') : t('sendAMessageToStart')}</div>
           )
         )}
-        {hasVisibleContent && shownSyncState.phase !== 'none' && tailOffscreen ? (
-          shownSyncState.phase === 'error' ? (
-            <div className="chat-sync-pill is-error" role="alert" title={shownSyncState.error}>
-              <span className="chat-sync-err-ico" aria-hidden="true">
-                <Icon name="alert" size={13} />
-              </span>
-              <span className="chat-sync-text">{t('syncFailed')}</span>
-              {onRetrySync && (
-                <>
-                  <span className="chat-sync-sep" aria-hidden="true">·</span>
-                  <button type="button" className="chat-sync-retry" onClick={onRetrySync}>
-                    {t('retrySync')}
-                  </button>
-                </>
-              )}
-              {away && (
-                <button
-                  type="button"
-                  className="chat-sync-pill-jump"
-                  title={t('jumpToBottom')}
-                  aria-label={t('jumpToBottom')}
-                  onClick={() => toBottom(true)}
-                >
-                  <Icon name="arrow-down" size={13} />
-                </button>
-              )}
-            </div>
-          ) : (
-            <button
-              type="button"
-              className="chat-sync-pill"
-              role="status"
-              title={t('jumpToBottom')}
-              onClick={() => toBottom(true)}
-            >
-              <span className="spinner" aria-hidden="true" />
-              <span className="chat-sync-text">
-                {shownSyncState.phase === 'connecting' ? t('connectingToHostToSync') : t('syncingLatestMessages')}
-              </span>
-              <Icon name="arrow-down" size={13} />
-            </button>
-          )
-        ) : (
-          away && (
-            <button className="jump-bottom" title={t('jumpToBottom')} onClick={() => toBottom(true)}>
-              <Icon name="arrow-down" size={16} />
-              {busy && <span className="jump-live" />}
-            </button>
-          )
+        {away && (
+          <button className="jump-bottom" title={t('jumpToBottom')} onClick={() => toBottom(true)}>
+            <Icon name="arrow-down" size={16} />
+            {busy && <span className="jump-live" />}
+          </button>
         )}
       </div>
     </div>
