@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { type MouseEvent, useEffect, useState } from 'react';
 import { bgTasksHeaderKind, formatActivityDetail, isSubagentBgTask, oneLine } from '../bgTaskFormat';
 import { getT, useLang } from '../i18n';
 import { errorToast } from '../store';
@@ -108,7 +108,33 @@ function TaskOutput({ hostId, path }: { hostId: string; path: string }) {
   return <pre className="mono bg-output">{text === null ? tx('loading') : text || tx('noOutputYet')}</pre>;
 }
 
-/** Background task bar above the input box: one line normally, expands to list each task, with live summary, inspect/output and stop */
+function buildTaskTooltip(t: BackgroundTask, isSub: boolean, detailText: string): string {
+  const lines: string[] = [];
+  const desc = t.description?.trim();
+  if (desc) lines.push(desc);
+  if (isSub) {
+    const stepParts: string[] = [];
+    if (t.activity) stepParts.push(activityLabel(t.activity));
+    if (detailText) stepParts.push(detailText);
+    if (stepParts.length) {
+      lines.push(stepParts.join(' · '));
+    } else {
+      lines.push(t.toolUses && t.toolUses > 0 ? tx('runningInBackground') : tx('thinking'));
+    }
+    const statParts: string[] = [];
+    if (t.toolUses != null && t.toolUses > 0) statParts.push(tx('stepsCount', { count: t.toolUses }));
+    if (t.totalTokens != null && t.totalTokens > 0) {
+      statParts.push(tx('tokensCompact', { value: fmtCompactTokens(t.totalTokens) }));
+    }
+    if (statParts.length) lines.push(statParts.join(' · '));
+  } else {
+    lines.push(`${kindLabel(t.kind)} · ${tx('runningInBackground')}`);
+  }
+  if (!desc || desc !== t.id) lines.push(t.id);
+  return lines.join('\n');
+}
+
+/** Background task bar above the input box: one line normally, expands to a compact single-line row per task */
 export function BgTasks({ hostId, info }: { hostId: string; info: SessionInfo }) {
   useLang();
   const tasks = info.backgroundTasks ?? [];
@@ -160,14 +186,37 @@ export function BgTasks({ hostId, info }: { hostId: string; info: SessionInfo })
           const isBash = t.kind === 'local_bash';
           const activeView = isSub && isSubagentViewing(subUi, t.id);
           const detailText = isSub ? formatActivityDetail(t.activityDetail, info.cwd) : '';
-          const hasStep = isSub && !!(t.activity || detailText);
-          const metaParts: string[] = [];
-          if (isSub && t.toolUses != null && t.toolUses > 0) metaParts.push(tx('stepsCount', { count: t.toolUses }));
-          if (isSub && t.totalTokens != null && t.totalTokens > 0) metaParts.push(fmtCompactTokens(t.totalTokens));
-          metaParts.push(fmtSubagentElapsed(now - t.startedAt));
+          const tooltip = buildTaskTooltip(t, isSub, detailText);
+          const hasSteps = isSub && t.toolUses != null && t.toolUses > 0;
+          const elapsed = fmtSubagentElapsed(now - t.startedAt);
+          const canToggleOutput = !isSub && !!t.outputFile;
+          const rowClickable = isSub || canToggleOutput;
+          const inspectLabel = activeView ? tx('viewing') : tx('inspect');
+          const outputLabel = viewingOutput === t.id ? tx('hide') : tx('output');
+
+          const openSub = () =>
+            openSubagentInspector(hostId, info.id, {
+              taskId: t.id,
+              title: oneLine(t.description || t.id),
+              tool: info.tool,
+              status: 'running',
+            });
+          const toggleOutput = () => setViewingOutput((cur) => (cur === t.id ? null : t.id));
+          const onRowClick = (e: MouseEvent<HTMLDivElement>) => {
+            if (!rowClickable) return;
+            if ((e.target as HTMLElement | null)?.closest('button')) return;
+            if (window.getSelection()?.toString()) return;
+            if (isSub) openSub();
+            else toggleOutput();
+          };
+
           return (
             <div key={t.id} className={`bg-task ${activeView ? 'viewing' : ''}`}>
-              <div className="bg-task-row">
+              <div
+                className={`bg-task-row ${rowClickable ? 'clickable' : ''}`}
+                title={tooltip}
+                onClick={onRowClick}
+              >
                 <span className={`bg-task-ico ${isSub ? 'is-sub' : 'is-kind'}`} aria-hidden="true">
                   {isSub ? (
                     <span className="bg-live-dot" />
@@ -178,74 +227,63 @@ export function BgTasks({ hostId, info }: { hostId: string; info: SessionInfo })
                     />
                   )}
                 </span>
-                <div className="bg-task-main">
-                  <span className={`bg-task-title truncate ${isBash ? 'mono' : ''}`} title={`${t.description}\n${t.id}`}>
-                    {oneLine(t.description || t.id)}
-                  </span>
-                  <div className="bg-task-live">
-                    {isSub ? (
-                      hasStep ? (
-                        <>
-                          {t.activity && <span className="bg-live-pill">{activityLabel(t.activity)}</span>}
-                          {detailText && (
-                            <span className="bg-live-detail truncate" title={t.activityDetail}>
-                              {detailText}
-                            </span>
-                          )}
-                        </>
-                      ) : (
-                        <span className="bg-live-muted">
-                          {t.toolUses && t.toolUses > 0 ? tx('runningInBackground') : tx('thinking')}
-                        </span>
-                      )
-                    ) : (
-                      <>
-                        <span className="bg-live-pill">{kindLabel(t.kind)}</span>
-                        <span className="bg-live-muted">{tx('runningInBackground')}</span>
-                      </>
-                    )}
-                  </div>
-                </div>
-                <div className="bg-task-right">
-                  <span className="bg-task-meta">{metaParts.join(' · ')}</span>
-                  <div className="bg-task-acts">
-                    {isSub ? (
+                <span className={`bg-task-title truncate ${isBash ? 'mono' : ''}`}>
+                  {oneLine(t.description || t.id)}
+                </span>
+                <span className="bg-task-meta">
+                  {hasSteps && (
+                    <>
+                      <span className="bg-task-steps">{tx('stepsCount', { count: t.toolUses! })}</span>
+                      <span className="bg-task-sep" aria-hidden="true"> · </span>
+                    </>
+                  )}
+                  <span className="bg-task-elapsed">{elapsed}</span>
+                </span>
+                <div className="bg-task-acts">
+                  {isSub ? (
+                    <button
+                      type="button"
+                      className={`btn xs bg-inspect-btn ${activeView ? 'active' : ''}`}
+                      aria-label={inspectLabel}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openSub();
+                      }}
+                    >
+                      <Icon name="eye" size={12} />
+                      <span className="bg-btn-label">{inspectLabel}</span>
+                    </button>
+                  ) : (
+                    canToggleOutput && (
                       <button
                         type="button"
-                        className={`btn small bg-inspect-btn ${activeView ? 'active' : ''}`}
-                        onClick={() =>
-                          openSubagentInspector(hostId, info.id, {
-                            taskId: t.id,
-                            title: oneLine(t.description || t.id),
-                            tool: info.tool,
-                            status: 'running',
-                          })
-                        }
+                        className={`btn xs bg-inspect-btn ${viewingOutput === t.id ? 'active' : ''}`}
+                        aria-label={outputLabel}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleOutput();
+                        }}
                       >
                         <Icon name="eye" size={12} />
-                        <span>{activeView ? tx('viewing') : tx('inspect')}</span>
+                        <span className="bg-btn-label">{outputLabel}</span>
                       </button>
-                    ) : (
-                      t.outputFile && (
-                        <button
-                          type="button"
-                          className={`btn small bg-inspect-btn ${viewingOutput === t.id ? 'active' : ''}`}
-                          onClick={() => setViewingOutput(viewingOutput === t.id ? null : t.id)}
-                        >
-                          <Icon name="eye" size={12} />
-                          <span>{viewingOutput === t.id ? tx('hide') : tx('output')}</span>
-                        </button>
-                      )
-                    )}
-                    {!t.unstoppable && (
-                      <button type="button" className="btn small danger-ghost bg-stop-btn" onClick={() => void stop(t)}>
-                        {tx('stop')}
-                      </button>
-                    )}
-                  </div>
+                    )
+                  )}
+                  {!t.unstoppable && (
+                    <button
+                      type="button"
+                      className="btn xs danger-ghost bg-stop-btn"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void stop(t);
+                      }}
+                    >
+                      {tx('stop')}
+                    </button>
+                  )}
                 </div>
               </div>
-              {!isSub && viewingOutput === t.id && t.outputFile && <TaskOutput hostId={hostId} path={t.outputFile} />}
+              {canToggleOutput && viewingOutput === t.id && t.outputFile && <TaskOutput hostId={hostId} path={t.outputFile} />}
             </div>
           );
         })}

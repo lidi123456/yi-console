@@ -316,7 +316,16 @@
   background: var(--chat-sheet-bg);
 }
 
-.composer-wrap > .composer-sheets > .bg-tasks:last-child {
+.composer-wrap > .composer-sheets > .bg-tasks:last-child:not(.open) > .bg-tasks-head,
+.composer-wrap > .composer-sheets > .bg-tasks:last-child.open > .bg-task:last-child > .bg-task-row:last-child {
+  padding-bottom: 14px;
+}
+
+.composer-wrap > .composer-sheets > .bg-tasks:last-child.open > .bg-task:last-child > .bg-output:last-child {
+  margin-bottom: 14px;
+}
+
+.composer-wrap > .composer-sheets > .bg-tasks.plan-dock:last-child.open {
   padding-bottom: 10px;
 }
 

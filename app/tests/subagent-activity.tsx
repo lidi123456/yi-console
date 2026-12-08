@@ -5,12 +5,13 @@ import '@fontsource-variable/inter';
 import { App } from '../src/App';
 import { handleBack } from '../src/back';
 import { setLangPref } from '../src/i18n';
-import { setState } from '../src/store';
+import { loadSession, setState } from '../src/store';
 import { setTheme } from '../src/theme';
 import type { HubEvent, SessionInfo, TaskEventsResponse, Usage } from '../src/types';
 import '../src/styles.css';
 
 const query = new URLSearchParams(location.search);
+const DELAY_FS_LIST = Math.max(0, Number(query.get('delayFsList') ?? 0) || 0);
 const NOW = Date.now();
 const ZERO_USAGE: Usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: 0, credits: 0 };
 
@@ -291,6 +292,7 @@ function taskEventsFor(taskId: string): TaskEventsResponse {
 }
 
 let currentSessions = makeInitialSessions();
+let mainEvents: HubEvent[] = [...MAIN_EVENTS];
 
 class FixtureSocket {
   readyState = 0;
@@ -315,7 +317,7 @@ class FixtureSocket {
 
       if (method === 'session.subscribe') {
         const info = currentSessions.find((s) => s.id === params.sessionId) ?? currentSessions[0];
-        result = { info, events: MAIN_EVENTS, hasMore: false, reset: true };
+        result = { info, events: info.id === 'main-sub-1' ? mainEvents : [], hasMore: false, reset: true };
       } else if (method === 'session.unsubscribe') {
         result = { ok: true };
       } else if (method === 'session.userMessages') {
@@ -364,9 +366,14 @@ class FixtureSocket {
       result = {};
     }
 
-    queueMicrotask(() => {
+    const respond = () => {
       this.onmessage?.({ data: JSON.stringify({ id: req.id, result }) });
-    });
+    };
+    if (cmd === 'rpc' && String(args.method ?? '') === 'fs.list' && DELAY_FS_LIST > 0) {
+      setTimeout(respond, DELAY_FS_LIST);
+    } else {
+      queueMicrotask(respond);
+    }
   }
 }
 
@@ -376,6 +383,7 @@ function resetFixture() {
   currentSessions = makeInitialSessions();
   const wantPanelOpen = query.get('panel') === 'open';
   localStorage.setItem('file-panel-local::main-sub-1', JSON.stringify(wantPanelOpen));
+  localStorage.setItem('file-panel-local::other-sess-2', JSON.stringify(wantPanelOpen));
   localStorage.setItem(
     'wp-open-local//repo/hardware-eda',
     JSON.stringify({ tabs: ['/repo/hardware-eda/src/export.py'], current: '/repo/hardware-eda/src/export.py' }),
@@ -428,6 +436,22 @@ Object.assign(window, {
         local: currentSessions,
       },
     }));
+  },
+  fixtureShowPlan: () => {
+    mainEvents = [
+      ...MAIN_EVENTS,
+      {
+        seq: 9,
+        ts: Date.now(),
+        kind: 'plan',
+        entries: [
+          { content: 'Verify footprint pin-1 orientation', status: 'completed' },
+          { content: 'Run STEP/VRML regression suite', status: 'in_progress' },
+          { content: 'Audit exemplar gallery cards', status: 'pending' },
+        ],
+      },
+    ];
+    return loadSession('local', 'main-sub-1', true);
   },
 });
 

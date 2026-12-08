@@ -633,21 +633,22 @@
 
 /* Background task bar above the input box */
 .bg-tasks {
+  container: bg-tasks / inline-size;
   margin-bottom: 8px;
   border: 1px solid var(--border);
   border-radius: 12px;
   background: var(--panel);
-  font-size: 13px;
+  font-size: 12.5px;
   color: var(--text-2);
 }
 
 .bg-tasks-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   width: 100%;
   min-width: 0;
-  padding: 8px 14px;
+  padding: 6px 12px;
   text-align: left;
   color: var(--text-2);
 }
@@ -682,14 +683,13 @@
 
 .bg-tasks-head .spinner {
   flex: none;
-  width: 12px;
-  height: 12px;
+  width: 11px;
+  height: 11px;
   border-top-color: var(--brand-accent);
 }
 
 .bg-task {
   border-top: 1px solid var(--hairline);
-  padding: 9px 14px;
   transition: background 0.12s ease;
 }
 
@@ -700,103 +700,61 @@
 .bg-task-row {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
+  padding: 6px 12px;
+  transition: background 0.12s ease;
+}
+
+.bg-task-row.clickable {
+  cursor: pointer;
+}
+
+.bg-task-row.clickable:hover {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+
+.bg-task.viewing > .bg-task-row.clickable:hover {
+  background: color-mix(in srgb, var(--brand-accent) 6%, transparent);
+}
+
+.bg-task-row.clickable:hover .btn.xs.bg-inspect-btn:not(.active) {
+  border-color: var(--border-2);
+  color: var(--text);
 }
 
 .bg-task-ico {
   flex: none;
-  width: 22px;
-  height: 22px;
+  width: 14px;
+  height: 14px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-}
-
-.bg-task-ico.is-kind {
-  border-radius: var(--r-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text-2);
+  color: var(--text-3);
 }
 
 .bg-live-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: var(--brand-accent);
-  box-shadow: 0 0 0 3px var(--info-bg);
-}
-
-.bg-task-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  box-shadow: 0 0 0 2.5px var(--info-bg);
 }
 
 .bg-task-title {
+  flex: 1;
   min-width: 0;
   color: var(--text);
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 12.5px;
+  font-weight: 500;
   line-height: 1.3;
 }
 
 .bg-task-title.mono {
   font-family: var(--mono);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
-.bg-task-live {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
   font-size: 12px;
-  line-height: 1.35;
-  color: var(--text-3);
-}
-
-.bg-live-pill {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: var(--r-pill);
-  background: var(--surface-2);
+  font-weight: 400;
   color: var(--text-2);
-  font-size: 11px;
-  font-weight: 500;
-  line-height: 1.45;
-}
-
-.bg-task.viewing .bg-live-pill {
-  background: color-mix(in srgb, var(--brand-accent) 14%, transparent);
-  color: var(--brand-accent);
-}
-
-.bg-live-detail {
-  flex: 1;
-  min-width: 0;
-  font-family: var(--mono);
-  font-size: 11.5px;
-  color: var(--text-2);
-}
-
-.bg-live-muted {
-  color: var(--text-3);
-  font-size: 11.5px;
-  white-space: nowrap;
-}
-
-.bg-task-right {
-  flex: none;
-  display: flex;
-  align-items: center;
-  gap: 10px;
 }
 
 .bg-task-meta {
@@ -814,46 +772,35 @@
   gap: 4px;
 }
 
-.bg-inspect-btn {
+.btn.xs.bg-inspect-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
-  padding: 3px 10px;
+  padding: 0 8px;
   border-radius: var(--r-pill);
   background: var(--panel);
   border: 1px solid var(--border);
   color: var(--text-2);
 }
 
-.bg-inspect-btn:hover {
+.btn.xs.bg-inspect-btn:hover {
   border-color: var(--border-2);
   color: var(--text);
 }
 
-.bg-inspect-btn.active {
+.btn.xs.bg-inspect-btn.active {
   background: var(--info-bg);
   border-color: color-mix(in srgb, var(--brand-accent) 45%, var(--border));
   color: var(--brand-accent);
 }
 
-.bg-stop-btn {
-  padding: 3px 6px;
-}
-
-@media (max-width: 560px) {
-  .bg-task-row {
-    flex-wrap: wrap;
-    row-gap: 6px;
-  }
-  .bg-task-right {
-    width: 100%;
-    padding-left: 32px;
-    justify-content: space-between;
-  }
+.btn.xs.bg-stop-btn {
+  padding: 0 5px;
 }
 
 .bg-output {
-  margin: 6px 0 2px;
+  margin: 0 12px 6px;
   max-height: 260px;
   overflow: auto;
   padding: 8px 10px;
@@ -863,6 +810,35 @@
   line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-all;
+}
+
+@container bg-tasks (max-width: 420px) {
+  .bg-tasks-head {
+    padding: 6px 10px;
+    gap: 6px;
+  }
+  .bg-task-row {
+    padding: 6px 10px;
+    gap: 7px;
+  }
+  .bg-task-steps,
+  .bg-task-sep,
+  .btn.xs.bg-inspect-btn .bg-btn-label {
+    display: none;
+  }
+  .btn.xs.bg-inspect-btn {
+    width: 22px;
+    padding: 0;
+  }
+  .bg-output {
+    margin: 0 10px 6px;
+  }
+  @media (pointer: coarse) {
+    .btn.xs.bg-inspect-btn {
+      width: 28px;
+      padding: 0;
+    }
+  }
 }
 
 /* Read-only subagent activity inspector (desktop right-panel tab + mobile bottom drawer) */

@@ -117,10 +117,14 @@ import {
   startSideChat,
 } from './SideChatTab';
 import {
+  forgetDesktopSubagentTabs,
+  getDesktopSubagentTabs,
   getSubagentMeta,
   isSubagentTab,
   setDesktopActiveSubagent,
+  subagentTabPath,
   subagentTabTaskId,
+  syncDesktopSubagentTabs,
   useSubagentUiVersion,
 } from '../subagentTab';
 import { SubagentView } from './SubagentTab';
@@ -1958,6 +1962,9 @@ export function FilePanel({
       untitled.delete(path);
       cleanupReviewTab(path);
       cleanupSideTab(path);
+      if (!standalone && isSubagentTab(path)) {
+        forgetDesktopSubagentTabs(hostId, sessionId, [subagentTabTaskId(path)]);
+      }
     }
     await reconcileAfterTabClose(rest, closingSet, idx >= 0 ? idx : rest.length - 1);
   };
@@ -1980,6 +1987,10 @@ export function FilePanel({
       cleanupReviewTab(x);
       cleanupSideTab(x);
     });
+    if (!standalone) {
+      const closedSubIds = actuallyClosed.filter(isSubagentTab).map(subagentTabTaskId);
+      if (closedSubIds.length) forgetDesktopSubagentTabs(hostId, sessionId, closedSubIds);
+    }
     const prefIdx = rest.indexOf(t);
     await reconcileAfterTabClose(rest, closingSet, prefIdx >= 0 ? prefIdx : rest.length - 1, t);
   };
@@ -2061,47 +2072,81 @@ export function FilePanel({
   /** The panel was opened by "View changes": keep the side column visible when tabs are restored */
   const forChanges = useRef(false);
   const restoring = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  const syncSubagentTabsNow = (curTabs: readonly string[], curFile: OpenFile | null) => {
+    if (standalone || !mountedRef.current) return;
+    const openSubIds = curTabs.filter(isSubagentTab).map(subagentTabTaskId);
+    const selectedSubId = curFile?.kind === 'subagent' && curTabs.includes(curFile.path) ? subagentTabTaskId(curFile.path) : null;
+    syncDesktopSubagentTabs(hostId, sessionId, openSubIds, selectedSubId);
+  };
   useEffect(() => {
     if (!root || restored.current) return;
     restored.current = true;
     const saved = lsGet<{ tabs: string[]; current: string | null } | null>(tabsKey, null);
-    if (!saved?.tabs?.length) return;
+    const memSub = standalone ? { openedIds: [], selectedTaskId: null } : getDesktopSubagentTabs(hostId, sessionId);
+    const memSubTabs = memSub.openedIds.map(subagentTabPath);
+    if (!saved?.tabs?.length && !memSubTabs.length) return;
     const r = norm(root);
     const inRoot = (p: string) => norm(p).startsWith(r + '/');
-    const keep = [...new Set(saved.tabs.map((t) => (isSideTab(t) || isWebTab(t) || isUntitled(t) ? t : unverbatim(t))))].filter((t) => {
-      if (isSideTab(t)) return hostSessions.some((s) => s.id === sideTabSession(t) && s.parentId === sessionId && (s.sideChat || !!s.review));
-      if (isUntitled(t)) return untitled.has(t);
-      if (isAiTab(t)) return aiTabSession(t) === sessionId;
-      if (isWebTab(t)) return !webTabFile(t) || inRoot(webTabFile(t)!);
-      if (isCommitTab(t) || isReviewTab(t) || isSubagentTab(t)) return false;
-      const dp = stripDiffTabPrefix(t);
-      return inRoot(dp) || (isAbsPath(dp) && !isOtherSessionUpload(dp, sessionId));
-    });
-    const savedCur = saved.current
+    const savedKeep = (saved?.tabs ?? [])
+      .map((t) => (isSideTab(t) || isWebTab(t) || isUntitled(t) ? t : unverbatim(t)))
+      .filter((t) => {
+        if (isSideTab(t)) return hostSessions.some((s) => s.id === sideTabSession(t) && s.parentId === sessionId && (s.sideChat || !!s.review));
+        if (isUntitled(t)) return untitled.has(t);
+        if (isAiTab(t)) return aiTabSession(t) === sessionId;
+        if (isWebTab(t)) return !webTabFile(t) || inRoot(webTabFile(t)!);
+        if (isCommitTab(t) || isReviewTab(t) || isSubagentTab(t)) return false;
+        const dp = stripDiffTabPrefix(t);
+        return inRoot(dp) || (isAbsPath(dp) && !isOtherSessionUpload(dp, sessionId));
+      });
+    const keep = [...new Set([...savedKeep, ...memSubTabs])];
+    const savedCur = saved?.current
       ? isSideTab(saved.current) || isWebTab(saved.current) || isUntitled(saved.current)
         ? saved.current
         : unverbatim(saved.current)
       : null;
-    const cur = savedCur && keep.includes(savedCur) ? savedCur : keep[keep.length - 1];
+    const memSubCur = memSub.selectedTaskId ? subagentTabPath(memSub.selectedTaskId) : null;
+    const cur =
+      memSubCur && keep.includes(memSubCur)
+        ? memSubCur
+        : savedCur && keep.includes(savedCur)
+          ? savedCur
+          : keep[keep.length - 1];
     if (!cur) return;
     const restoreSeq = openSeqRef.current;
     restoring.current = true;
     readFileWithMeta(cur, true).then((res) => {
+      if (!mountedRef.current) return;
       restoring.current = false;
       const f = res?.file ?? null;
       // If the user (or a file link) already opened a file while restoring, keep it but still bring back the saved tabs
       if (fileRef.current) {
         if (f) {
           const resolvedKeep = replaceTabPath(keep, cur, f.path);
-          commitTabs((t) => [...new Set([...resolvedKeep.filter((x) => !t.includes(x)), ...t])].slice(-30));
+          const merged = commitTabs((t) => [...new Set([...resolvedKeep.filter((x) => !t.includes(x)), ...t])].slice(-30));
+          syncSubagentTabsNow(merged, fileRef.current);
+        } else {
+          syncSubagentTabsNow(openTabsRef.current, fileRef.current);
         }
         return;
       }
       // If the user already closed/interacted with tabs while restoring, do not resurrect saved tabs
-      if (openSeqRef.current !== restoreSeq) return;
+      if (openSeqRef.current !== restoreSeq) {
+        syncSubagentTabsNow(openTabsRef.current, fileRef.current);
+        return;
+      }
       if (!f) {
         const remaining = keep.filter((t) => t !== cur);
-        if (!remaining.length) return;
+        if (!remaining.length) {
+          syncSubagentTabsNow(openTabsRef.current, fileRef.current);
+          return;
+        }
         commitTabs(remaining);
         void loadFallbackTab(remaining.length - 1, null, true);
         return;
@@ -2117,10 +2162,10 @@ export function FilePanel({
       }
       if (res?.fromCache && isCacheableDiskFile(f)) void revalidateActiveCached(res.file, true, f.path);
       // On phones a restored file normally takes the screen; not when the panel was opened for "Changes".
-      // On desktop, auto-hide the tree when restoring an AI browser / side chat tab unless explicitly toggled for this session.
+      // On desktop, auto-hide the tree when restoring an AI browser / side chat / subagent tab unless explicitly toggled for this session.
       if (!forChanges.current) {
         if (window.matchMedia('(max-width: 760px)').matches) setTreeOpen(false);
-        else if ((isAiTab(f.path) || isSideTab(f.path)) && lsGet<boolean | null>(treeOpenKey, null) === null) setTreeOpen(false);
+        else if ((isAiTab(f.path) || isSideTab(f.path) || isSubagentTab(f.path)) && lsGet<boolean | null>(treeOpenKey, null) === null) setTreeOpen(false);
       }
     });
   }, [root]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -2132,7 +2177,8 @@ export function FilePanel({
         ? file.path
         : null;
     lsSet(tabsKey, { tabs: persistTabs, current: persistCur });
-  }, [tabs.join('|'), file?.path, root]); // eslint-disable-line react-hooks/exhaustive-deps
+    syncSubagentTabsNow(tabs, file);
+  }, [tabs.join('|'), file?.kind, file?.path, root, hostId, sessionId, standalone]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Track which subagent tab is active on desktop so BgTasks highlights "Viewing"
   useEffect(() => {

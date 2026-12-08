@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { openFileInPanel, skey } from './store';
+import { onHostEvicted, onSessionEvicted, openFileInPanel, skey } from './store';
 import type { ToolKind } from './types';
 import { isMobile } from './util';
 
@@ -27,8 +27,12 @@ export interface SubagentMeta {
 interface SessionSubagentUi {
   /** Known metadata for opened or inspected subagent tabs in this session */
   metas: Record<string, SubagentMeta>;
-  /** Currently active subagent taskId inside the desktop FilePanel (null if another tab is active or panel closed) */
+  /** Currently active subagent taskId inside a mounted & visible desktop FilePanel (null if hidden/unmounted/other tab) */
   desktopActiveTaskId: string | null;
+  /** Ordered list of subagent taskIds currently open in this session's desktop FilePanel (in-memory only, survives session switches) */
+  desktopOpenedIds: string[];
+  /** Last selected subagent taskId in this session's desktop FilePanel (null if a non-subagent tab was active) */
+  desktopSelectedTaskId: string | null;
   /** Mobile dedicated bottom drawer state */
   mobileOpen: boolean;
   mobileActiveTaskId: string | null;
@@ -39,6 +43,8 @@ interface SessionSubagentUi {
 const EMPTY_UI: SessionSubagentUi = {
   metas: {},
   desktopActiveTaskId: null,
+  desktopOpenedIds: [],
+  desktopSelectedTaskId: null,
   mobileOpen: false,
   mobileActiveTaskId: null,
   mobileOpenedIds: [],
@@ -126,6 +132,53 @@ export function setDesktopActiveSubagent(hostId: string, sessionId: string, task
   update(key, (cur) => (cur.desktopActiveTaskId === taskId ? cur : { ...cur, desktopActiveTaskId: taskId }));
 }
 
+export function getDesktopSubagentTabs(hostId: string, sessionId: string): { openedIds: string[]; selectedTaskId: string | null } {
+  const ui = getOrEmpty(skey(hostId, sessionId));
+  return { openedIds: ui.desktopOpenedIds, selectedTaskId: ui.desktopSelectedTaskId };
+}
+
+function sameIdList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+export function syncDesktopSubagentTabs(
+  hostId: string,
+  sessionId: string,
+  openedIds: readonly string[],
+  selectedTaskId: string | null,
+) {
+  const key = skey(hostId, sessionId);
+  const deduped = [...new Set(openedIds.filter(Boolean))];
+  const nextSelected = selectedTaskId && deduped.includes(selectedTaskId) ? selectedTaskId : null;
+  update(key, (cur) => {
+    if (sameIdList(cur.desktopOpenedIds, deduped) && cur.desktopSelectedTaskId === nextSelected) return cur;
+    return { ...cur, desktopOpenedIds: deduped, desktopSelectedTaskId: nextSelected };
+  });
+}
+
+function rememberDesktopSubagentTab(hostId: string, sessionId: string, taskId: string) {
+  const key = skey(hostId, sessionId);
+  update(key, (cur) => {
+    const nextOpened = cur.desktopOpenedIds.includes(taskId) ? cur.desktopOpenedIds : [...cur.desktopOpenedIds, taskId];
+    if (nextOpened === cur.desktopOpenedIds && cur.desktopSelectedTaskId === taskId) return cur;
+    return { ...cur, desktopOpenedIds: nextOpened, desktopSelectedTaskId: taskId };
+  });
+}
+
+export function forgetDesktopSubagentTabs(hostId: string, sessionId: string, taskIds: readonly string[]) {
+  if (!taskIds.length) return;
+  const remove = new Set(taskIds);
+  const key = skey(hostId, sessionId);
+  update(key, (cur) => {
+    const nextOpened = cur.desktopOpenedIds.filter((id) => !remove.has(id));
+    const nextSelected = cur.desktopSelectedTaskId && !remove.has(cur.desktopSelectedTaskId) ? cur.desktopSelectedTaskId : null;
+    if (nextOpened.length === cur.desktopOpenedIds.length && nextSelected === cur.desktopSelectedTaskId) return cur;
+    return { ...cur, desktopOpenedIds: nextOpened, desktopSelectedTaskId: nextSelected };
+  });
+}
+
 export function closeMobileSubagentDrawer(hostId: string, sessionId: string) {
   const key = skey(hostId, sessionId);
   update(key, (cur) => (cur.mobileOpen ? { ...cur, mobileOpen: false } : cur));
@@ -145,6 +198,18 @@ export function clearSessionSubagentUi(hostId: string, sessionId: string) {
   const key = skey(hostId, sessionId);
   if (store.delete(key)) emit();
 }
+
+export function clearHostSubagentUi(hostId: string) {
+  const prefix = `${hostId}::`;
+  let changed = false;
+  for (const key of [...store.keys()]) {
+    if (key.startsWith(prefix) && store.delete(key)) changed = true;
+  }
+  if (changed) emit();
+}
+
+onSessionEvicted((hostId, sid) => clearSessionSubagentUi(hostId, sid));
+onHostEvicted((hostId) => clearHostSubagentUi(hostId));
 
 /** Open the read-only subagent inspector: right-side FilePanel tab on desktop, dedicated bottom drawer on mobile. */
 export function openSubagentInspector(
@@ -173,6 +238,7 @@ export function openSubagentInspector(
   if (isMobile()) {
     selectMobileSubagent(hostId, sessionId, meta.taskId);
   } else {
+    rememberDesktopSubagentTab(hostId, sessionId, meta.taskId);
     openFileInPanel(hostId, sessionId, subagentTabPath(meta.taskId));
   }
 }

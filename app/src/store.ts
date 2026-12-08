@@ -1211,6 +1211,23 @@ if (typeof document !== 'undefined') {
 
 // ---------- Hosts and session list ----------
 
+const sessionEvictListeners = new Set<(hostId: string, sid: string) => void>();
+const hostEvictListeners = new Set<(hostId: string) => void>();
+
+export function onSessionEvicted(fn: (hostId: string, sid: string) => void): () => void {
+  sessionEvictListeners.add(fn);
+  return () => {
+    sessionEvictListeners.delete(fn);
+  };
+}
+
+export function onHostEvicted(fn: (hostId: string) => void): () => void {
+  hostEvictListeners.add(fn);
+  return () => {
+    hostEvictListeners.delete(fn);
+  };
+}
+
 function evictSession(hostId: string, sid: string) {
   const key = skey(hostId, sid);
   cancelInactiveCleanup(key);
@@ -1221,6 +1238,7 @@ function evictSession(hostId: string, sid: string) {
   deleteChatScrollState(key);
   deleteReviewPaneState(key);
   clearSessionImageCache(hostId, sid);
+  for (const fn of sessionEvictListeners) fn(hostId, sid);
   sessionData.delete(key);
   sessionSubs.delete(key);
   lastCatch.delete(key);
@@ -1234,6 +1252,7 @@ function evictSession(hostId: string, sid: string) {
 
 function evictHost(hostId: string) {
   hostClockSamples.delete(hostId);
+  for (const fn of hostEvictListeners) fn(hostId);
   const prefix = `${hostId}::`;
   for (const key of [...sessionData.keys()]) {
     if (key.startsWith(prefix)) evictSession(hostId, key.slice(prefix.length));

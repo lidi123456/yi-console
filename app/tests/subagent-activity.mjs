@@ -67,37 +67,70 @@ try {
     const sidebarText = await page.locator('.sidebar').innerText();
     assert.ok(!sidebarText.includes('Footprint and 3D features'), 'subagent must not appear in global sidebar');
 
-    // Expand BgTasks and verify mixed header, shortened live activity, unified right metrics, and bash Output button
+    // Expand BgTasks and verify compact single-line rows, steps+elapsed metrics, rich hover tooltips, and whole-row clicks
     assert.match(await page.locator('.bg-tasks-count').innerText(), /3 个后台任务/);
     await page.locator('.bg-tasks-head').click();
-    await page.locator('.bg-task-live').first().waitFor();
-    const firstLive = await page.locator('.bg-task-live').first().innerText();
-    assert.match(firstLive, /pytest tests\/test_3d_exporter\.py/);
+    await page.locator('.bg-task-row').first().waitFor();
+    assert.equal(await page.locator('.bg-task-live').count(), 0, 'expanded BgTasks rows must stay single-line');
+
+    const firstRowBox = await page.locator('.bg-task-row').first().boundingBox();
+    assert.ok(firstRowBox && firstRowBox.height <= 40, `expected compact single-line row <= 40px, got ${firstRowBox?.height}px`);
+
+    // Verify .btn.xs.bg-inspect-btn and .btn.xs.bg-stop-btn beat .btn.xs specificity on desktop
+    const desktopBtnStyles = await page.evaluate(() => {
+      const inspect = document.querySelector('.bg-inspect-btn');
+      const stop = document.querySelector('.bg-stop-btn');
+      if (!inspect || !stop) return null;
+      const ic = getComputedStyle(inspect);
+      const sc = getComputedStyle(stop);
+      return {
+        inspectRadius: parseFloat(ic.borderRadius),
+        inspectPadL: ic.paddingLeft,
+        inspectPadR: ic.paddingRight,
+        stopPadL: sc.paddingLeft,
+        stopPadR: sc.paddingRight,
+      };
+    });
+    assert.ok(desktopBtnStyles, 'expected inspect and stop button styles');
+    assert.ok(desktopBtnStyles.inspectRadius >= 100, `expected pill radius on inspect button, got ${desktopBtnStyles.inspectRadius}px`);
+    assert.equal(desktopBtnStyles.inspectPadL, '8px');
+    assert.equal(desktopBtnStyles.inspectPadR, '8px');
+    assert.equal(desktopBtnStyles.stopPadL, '5px');
+    assert.equal(desktopBtnStyles.stopPadR, '5px');
+
     const firstMeta = await page.locator('.bg-task-meta').first().innerText();
-    assert.match(firstMeta, /18 步 · 42\.6k/);
-    const secondLive = await page.locator('.bg-task-live').nth(1).innerText();
-    assert.match(secondLive, /src\/gallery\/render_cards\.ts :1–60/);
-    assert.ok(!secondLive.includes('/repo/hardware-eda/'), `expected cwd-relative path, got: ${secondLive}`);
-    const bashLive = await page.locator('.bg-task-live').nth(2).innerText();
-    assert.match(bashLive, /终端命令/);
-    assert.match(bashLive, /后台运行中/);
-    // Left icon slot on bash row must align vertically with subagent row icons (no global .badge position hijack)
+    assert.match(firstMeta, /18 步 · /);
+    assert.ok(!firstMeta.includes('42.6k'), `tokens must move to tooltip instead of inline meta: ${firstMeta}`);
+
+    const firstTip = await page.locator('.bg-task-row').first().getAttribute('title');
+    assert.match(firstTip ?? '', /pytest tests\/test_3d_exporter\.py/);
+    assert.match(firstTip ?? '', /42\.6k tokens/);
+
+    const secondTip = await page.locator('.bg-task-row').nth(1).getAttribute('title');
+    assert.match(secondTip ?? '', /src\/gallery\/render_cards\.ts :1–60/);
+    assert.ok(!(secondTip ?? '').includes('/repo/hardware-eda/'), `expected cwd-relative path in tooltip, got: ${secondTip}`);
+
+    const bashTip = await page.locator('.bg-task-row').nth(2).getAttribute('title');
+    assert.match(bashTip ?? '', /终端命令/);
+    assert.match(bashTip ?? '', /后台运行中/);
+
+    // Left icon slot on bash row must align vertically with subagent row icons
     const subIcoBox = await page.locator('.bg-task-ico').first().boundingBox();
     const bashIcoBox = await page.locator('.bg-task-ico').nth(2).boundingBox();
     const bashTitleBox = await page.locator('.bg-task-title').nth(2).boundingBox();
     assert.ok(subIcoBox && bashIcoBox && bashTitleBox, 'expected bg-task icon and title boxes');
     assert.ok(Math.abs(bashIcoBox.x - subIcoBox.x) <= 2, `bash icon misaligned horizontally: ${bashIcoBox.x} vs ${subIcoBox.x}`);
-    assert.ok(Math.abs(bashIcoBox.y - bashTitleBox.y) <= 24, `bash icon misaligned vertically: ${bashIcoBox.y} vs ${bashTitleBox.y}`);
+    assert.ok(Math.abs(bashIcoBox.y - bashTitleBox.y) <= 12, `bash icon misaligned vertically: ${bashIcoBox.y} vs ${bashTitleBox.y}`);
 
-    // Verify subagent-spawned bash task has working Output button
-    const bashOutBtn = page.locator('.bg-task').nth(2).getByRole('button', { name: '输出' });
-    await bashOutBtn.click();
+    // Verify whole-row click toggles bash Output, and explicit button collapses it cleanly
+    await page.locator('.bg-task-title').nth(2).click();
     await page.locator('.bg-output').waitFor();
     assert.match(await page.locator('.bg-output').innerText(), /38 passed/);
     await page.locator('.bg-task').nth(2).getByRole('button', { name: '收起' }).click();
+    assert.equal(await page.locator('.bg-output').count(), 0, 'bash output collapses via button');
 
-    // Click Inspect on subagent 1 -> opens right-panel Tab coexisting with export.py at full panel width
-    await page.locator('.bg-inspect-btn').first().click();
+    // Click subagent row title directly -> opens right-panel Tab coexisting with export.py at full panel width
+    await page.locator('.bg-task-title').first().click();
     await page.locator('.sub-pane').waitFor();
     await page.locator('.wp-ftab-subagent').waitFor();
     assert.equal(await page.locator('.wp-ftab').count(), 2, 'subagent tab coexists with code file tab');
@@ -122,6 +155,38 @@ try {
       savedTabs && savedTabs.includes('/repo/hardware-eda/src/export.py') && !savedTabs.includes('subagent:'),
       `localStorage leaked subagent tab: ${savedTabs}`,
     );
+
+    // Switching to another session in the same cwd (with its own FilePanel open) must NOT leak this session's subagent tab,
+    // and switching back must restore the open subagent tab as active alongside export.py
+    await page.locator('.sidebar').getByText('DRC 规则矩阵梳理').click();
+    await page.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('DRC 规则矩阵梳理'));
+    await page.locator('.wp-ftab').first().waitFor();
+    assert.equal(await page.locator('.wp-ftab').count(), 1, 'other session FilePanel must mount only its own shared file tab (export.py)');
+    assert.equal(await page.locator('.wp-ftab-subagent').count(), 0, 'other session in same cwd must not see subagent tab');
+
+    await page.locator('.sidebar').getByText('PCB 符号、封装与 3D 导出验证').click();
+    await page.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('PCB 符号、封装与 3D 导出验证'));
+    await page.locator('.sub-pane').waitFor();
+    await page.locator('.wp-ftab-subagent').waitFor();
+    assert.equal(await page.locator('.wp-ftab').count(), 2, 'subagent tab and export.py both restored after session switch');
+    assert.match(await page.locator('.sub-title').innerText(), /Footprint and 3D features/);
+    const savedTabsAfterSwitch = await page.evaluate(() => localStorage.getItem('wp-open-local//repo/hardware-eda'));
+    assert.ok(savedTabsAfterSwitch && !savedTabsAfterSwitch.includes('subagent:'), 'localStorage still omits subagent tabs after switch');
+
+    // When a non-subagent tab (export.py) is active, switching away and back preserves both tabs with export.py still active
+    await page.locator('.wp-ftab').first().click();
+    await page.waitForFunction(() => !document.querySelector('.sub-pane'));
+    await page.locator('.sidebar').getByText('DRC 规则矩阵梳理').click();
+    await page.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('DRC 规则矩阵梳理'));
+    await page.locator('.sidebar').getByText('PCB 符号、封装与 3D 导出验证').click();
+    await page.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('PCB 符号、封装与 3D 导出验证'));
+    await page.locator('.wp-ftab-subagent').waitFor();
+    assert.equal(await page.locator('.wp-ftab').count(), 2, 'background subagent tab stays open when code tab was active');
+    assert.equal(await page.locator('.sub-pane').count(), 0, 'code tab stays active after switching back');
+
+    // Switch back to the subagent tab for the settling transition check
+    await page.locator('.wp-ftab-subagent').first().click();
+    await page.locator('.sub-pane').waitFor();
 
     // Finish live subagent -> tab stays open, performs ONE settling fetch (no duplicate RPC), settles to Completed / Static replay, stops polling
     const callsBeforeFinish = await page.evaluate(
@@ -213,8 +278,73 @@ try {
     const soloGap = soloPlusBox.x - (soloTabBox.x + soloTabBox.width);
     assert.ok(soloGap >= 0 && soloGap <= 12, `expected '+' right next to solo long tab, got gap=${soloGap}px`);
 
+    // Explicitly closing the last subagent tab must keep it closed across session switches (no resurrection)
+    await page.locator('.wp-ftab-subagent .wp-ftab-x').first().click({ force: true });
+    await page.waitForFunction(() => document.querySelectorAll('.wp-ftab-subagent').length === 0);
+    await page.locator('.sidebar').getByText('DRC 规则矩阵梳理').click();
+    await page.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('DRC 规则矩阵梳理'));
+    await page.locator('.sidebar').getByText('PCB 符号、封装与 3D 导出验证').click();
+    await page.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('PCB 符号、封装与 3D 导出验证'));
+    await page.waitForTimeout(120);
+    assert.equal(await page.locator('.wp-ftab-subagent').count(), 0, 'closed subagent tab must not resurrect after session switch');
+
+    // Re-expand BgTasks (resets to collapsed on remount) before narrow desktop split & PlanDock assertions
+    await page.locator('.bg-tasks-head').click();
+    await page.locator('.bg-task-row').first().waitFor();
+
+    // Narrow desktop split (viewport > 460px, but .bg-tasks container <= 420px): container query collapses steps & button labels without clipping Stop
+    await page.setViewportSize({ width: 1080, height: 880 });
+    await page.waitForTimeout(80);
+    const narrowContainer = await page.locator('.bg-tasks:not(.plan-dock)').first().boundingBox();
+    assert.ok(narrowContainer && narrowContainer.width <= 420, `expected narrow desktop .bg-tasks <= 420px, got ${narrowContainer?.width}px`);
+    assert.equal(await page.locator('.bg-task-steps').first().isVisible(), false, 'narrow desktop split must hide step count via @container');
+    assert.equal(await page.locator('.bg-inspect-btn .bg-btn-label').first().isVisible(), false, 'narrow desktop split must collapse inspect label via @container');
+    const sheetsBox = await page.locator('.composer-sheets').boundingBox();
+    const stopBox = await page.locator('.bg-stop-btn').first().boundingBox();
+    assert.ok(sheetsBox && stopBox, 'expected sheets and stop button boxes in narrow split');
+    assert.ok(stopBox.x + stopBox.width <= sheetsBox.x + sheetsBox.width + 1, 'stop button must not overflow .composer-sheets in narrow split');
+    await page.setViewportSize({ width: 1440, height: 880 });
+    await page.waitForTimeout(80);
+
+    // Expanded PlanDock as last child in .composer-sheets keeps its scrollable list cleanly above .composer (no -8px overlap)
+    await page.evaluate(() => window.fixtureShowPlan());
+    await page.locator('.plan-dock .bg-tasks-head').waitFor();
+    await page.locator('.plan-dock .bg-tasks-head').click();
+    await page.locator('.plan-dock-list').waitFor();
+    const planListBox = await page.locator('.plan-dock-list').boundingBox();
+    const composerBox = await page.locator('.composer').boundingBox();
+    assert.ok(planListBox && composerBox, 'expected plan-dock-list and composer boxes');
+    assert.ok(
+      planListBox.y + planListBox.height <= composerBox.y + 1,
+      `expanded PlanDock list (${planListBox.y + planListBox.height}) must sit above composer (${composerBox.y})`,
+    );
+
     assert.deepEqual(errors, [], `desktop page errors: ${errors.join('; ')}`);
     await ctx.close();
+
+    // 1b. Cold-start slow-root race: closing a virtual subagent tab BEFORE fs.list returns root must forget it immediately (no resurrection)
+    const rCtx = await browser.newContext({ viewport: { width: 1440, height: 880 }, deviceScaleFactor: 2 });
+    const rPage = await rCtx.newPage();
+    const rErrors = [];
+    rPage.on('pageerror', (e) => rErrors.push(e.message));
+    await rPage.goto(`${BASE}/tests/subagent-activity.html?panel=closed&delayFsList=250`);
+    await rPage.locator('.bg-tasks-head').waitFor();
+    await rPage.locator('.bg-tasks-head').click();
+    await rPage.locator('.bg-task-title').first().click();
+    await rPage.locator('.wp-ftab-subagent').waitFor();
+    await rPage.locator('.wp-ftab-subagent .wp-ftab-x').first().click({ force: true });
+    await rPage.waitForFunction(() => document.querySelectorAll('.wp-ftab-subagent').length === 0);
+    // Wait past delayed fs.list resolution + restore effect
+    await rPage.waitForTimeout(450);
+    assert.equal(await rPage.locator('.wp-ftab-subagent').count(), 0, 'closed subagent tab must not resurrect when slow root resolves');
+    await rPage.locator('.sidebar').getByText('DRC 规则矩阵梳理').click();
+    await rPage.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('DRC 规则矩阵梳理'));
+    await rPage.locator('.sidebar').getByText('PCB 符号、封装与 3D 导出验证').click();
+    await rPage.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('PCB 符号、封装与 3D 导出验证'));
+    await rPage.waitForTimeout(450);
+    assert.equal(await rPage.locator('.wp-ftab-subagent').count(), 0, 'pre-root closed subagent tab must stay closed across session switches');
+    assert.deepEqual(rErrors, [], `slow-root race page errors: ${rErrors.join('; ')}`);
+    await rCtx.close();
 
     // 2. Mobile viewport (390x844): dedicated bottom drawer with pill switcher + Android back close
     const mCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
@@ -225,7 +355,22 @@ try {
     await mPage.goto(`${BASE}/tests/subagent-activity.html`);
     await mPage.locator('.bg-tasks-head').waitFor();
     await mPage.locator('.bg-tasks-head').click();
-    await mPage.locator('.bg-inspect-btn').first().click();
+    await mPage.locator('.bg-task-row').first().waitFor();
+    const mRowBox = await mPage.locator('.bg-task-row').first().boundingBox();
+    assert.ok(mRowBox && mRowBox.height <= 42, `mobile BgTasks row must stay single-line <= 42px, got ${mRowBox?.height}px`);
+    assert.equal(await mPage.locator('.bg-task-steps').first().isVisible(), false, 'mobile hides step count in single-line row');
+    assert.equal(await mPage.locator('.bg-inspect-btn .bg-btn-label').first().isVisible(), false, 'mobile collapses inspect button to icon');
+    assert.equal(await mPage.locator('.bg-task-elapsed').first().isVisible(), true, 'mobile keeps elapsed time visible');
+    const mobileBtnStyles = await mPage.evaluate(() => {
+      const inspect = document.querySelector('.bg-inspect-btn');
+      if (!inspect) return null;
+      const ic = getComputedStyle(inspect);
+      return { width: ic.width, height: ic.height, padL: ic.paddingLeft, padR: ic.paddingRight };
+    });
+    assert.deepEqual(mobileBtnStyles, { width: '22px', height: '22px', padL: '0px', padR: '0px' }, 'mobile icon-only inspect button must have zero padding and 22x22 circle geometry');
+    await saveShot(mPage, '04a-subagent-mobile-bgtasks.png');
+
+    await mPage.locator('.bg-task-title').first().click();
     await mPage.locator('.sub-drawer').waitFor();
     assert.equal(await mPage.locator('.wp-ftab').count(), 0, 'mobile must use dedicated drawer, not FilePanel');
     assert.equal(await mPage.locator('.sub-drawer-pill').count(), 2, 'mobile pill switcher lists both running subagents');
