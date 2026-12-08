@@ -51,6 +51,7 @@ export function sanitizeSavedChatLimit(limit: number, stick: boolean): number {
 
 const chatScrollCache = new Map<string, ChatScrollSnapshot>();
 const reviewPaneCache = new Map<string, ReviewPaneUiState>();
+const scrollToBottomListeners = new Map<string, Set<() => void>>();
 
 function lruGet<T>(map: Map<string, T>, key: string): T | null {
   const val = map.get(key);
@@ -89,6 +90,30 @@ export function setChatScrollState(key: string, state: ChatScrollSnapshot): void
 
 export function deleteChatScrollState(key: string): void {
   chatScrollCache.delete(key);
+}
+
+/**
+ * Subscribe a mounted ChatView to explicit scroll-to-bottom requests (e.g. opening a session from a notification).
+ */
+export function onChatScrollToBottom(key: string, cb: () => void): () => void {
+  let set = scrollToBottomListeners.get(key);
+  if (!set) scrollToBottomListeners.set(key, (set = new Set()));
+  set.add(cb);
+  return () => {
+    set!.delete(cb);
+    if (set!.size === 0) scrollToBottomListeners.delete(key);
+  };
+}
+
+/**
+ * Clear any saved mid-conversation scroll position for a session and immediately scroll any mounted ChatView to the bottom.
+ */
+export function requestChatScrollToBottom(key: string): void {
+  chatScrollCache.delete(key);
+  const set = scrollToBottomListeners.get(key);
+  if (set) {
+    for (const cb of [...set]) cb();
+  }
 }
 
 export function clearChatScrollStateForHost(hostId: string): void {

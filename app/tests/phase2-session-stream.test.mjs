@@ -5,6 +5,8 @@ import {
   MAX_TERM_BACKLOG_BYTES,
   STALE_CATCH_UP_RUNNING_MS,
   STALE_CATCH_UP_SETTLED_MS,
+  SYNC_DELAY_KNOWN_BEHIND_MS,
+  SYNC_DELAY_UNCERTAIN_MS,
   advanceContiguous,
   applyEventsToStream,
   applySnapshotToStream,
@@ -22,6 +24,7 @@ import {
   planStaleCatchUp,
   pushTermChunk,
   releaseInactiveStreamBuffers,
+  resolveChatSyncState,
   sessionCacheFingerprint,
   shouldApplySessionInfoSnapshot,
   shouldCancelCatchUpTimer,
@@ -733,5 +736,187 @@ describe('sessionStream', () => {
     await queuedPut;
     assert.equal(res, 'done');
     assert.deepEqual(order, ['putA:start', 'putA:end', 'clear']);
+  });
+
+  test('resolveChatSyncState handles connecting, behind/uncertain syncing, offline silence, and error recovery', () => {
+    // Disconnected or error host never spins even if stale or syncError is set
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'disconnected',
+        loaded: true,
+        syncing: true,
+        syncError: 'timeout',
+        contiguousSeq: 10,
+        infoLastSeq: 25,
+        hasVisibleContent: true,
+      }),
+      { phase: 'none', delayMs: 0 },
+    );
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'error',
+        loaded: false,
+        loading: true,
+        infoLastSeq: 25,
+        hasVisibleContent: false,
+      }),
+      { phase: 'none', delayMs: 0 },
+    );
+
+    // Connecting host with cached messages: known-behind uses 120ms, uncertain uses 200ms
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connecting',
+        loaded: true,
+        contiguousSeq: 10,
+        infoLastSeq: 30,
+        hasVisibleContent: true,
+      }),
+      { phase: 'connecting', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connecting',
+        loaded: true,
+        contiguousSeq: 10,
+        infoLastSeq: 10,
+        hasVisibleContent: true,
+      }),
+      { phase: 'connecting', delayMs: SYNC_DELAY_UNCERTAIN_MS },
+    );
+    // Connecting host on truly empty brand-new session stays quiet
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connecting',
+        loaded: false,
+        contiguousSeq: 0,
+        infoLastSeq: 0,
+        hasVisibleContent: false,
+      }),
+      { phase: 'none', delayMs: 0 },
+    );
+
+    // Cold empty load shows immediately (0ms), while disk hydration delays 120ms to avoid local flash
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: false,
+        loading: true,
+        hasVisibleContent: false,
+      }),
+      { phase: 'syncing', delayMs: 0 },
+    );
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: false,
+        hydrating: true,
+        hasVisibleContent: false,
+      }),
+      { phase: 'syncing', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+
+    // Cached session with in-flight catchUp: 120ms when known behind, 200ms when lag is uncertain (wakeup/resub)
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        syncing: true,
+        contiguousSeq: 40,
+        infoLastSeq: 95,
+        hasVisibleContent: true,
+      }),
+      { phase: 'syncing', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        syncing: true,
+        contiguousSeq: 40,
+        infoLastSeq: 40,
+        hasVisibleContent: true,
+      }),
+      { phase: 'syncing', delayMs: SYNC_DELAY_UNCERTAIN_MS },
+    );
+
+    // Large-gap full reload while cached messages remain visible uses 120ms
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        loading: true,
+        contiguousSeq: 40,
+        infoLastSeq: 600,
+        hasVisibleContent: true,
+      }),
+      { phase: 'syncing', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+
+    // Bridges mount-effect frame before catchUp/loadSession begins when known behind or unloaded non-empty
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        subscribed: false,
+        contiguousSeq: 40,
+        infoLastSeq: 95,
+        hasVisibleContent: true,
+      }),
+      { phase: 'syncing', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: false,
+        subscribed: false,
+        contiguousSeq: 0,
+        infoLastSeq: 12,
+        hasVisibleContent: false,
+      }),
+      { phase: 'syncing', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS },
+    );
+
+    // Subscribed and caught up stays quiet
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: true,
+        subscribed: true,
+        contiguousSeq: 95,
+        infoLastSeq: 95,
+        hasVisibleContent: true,
+      }),
+      { phase: 'none', delayMs: 0 },
+    );
+
+    // Sync error shows immediately (0ms) when still behind or unsubscribed, and clears on authoritative snapshot / clear / inactive release
+    assert.deepEqual(
+      resolveChatSyncState({
+        hostStatus: 'connected',
+        loaded: false,
+        subscribed: false,
+        syncError: 'RPC timeout',
+        contiguousSeq: 40,
+        infoLastSeq: 95,
+        hasVisibleContent: true,
+      }),
+      { phase: 'error', delayMs: 0, error: 'RPC timeout' },
+    );
+
+    const stream = createSessionStream();
+    stream.loaded = true;
+    stream.syncError = 'RPC timeout';
+    applySnapshotToStream(stream, [userEv(1, 'hi')], { sinceSeq: 0, reset: true, authoritative: true });
+    assert.equal(stream.syncError, null);
+
+    stream.syncError = 'transient';
+    applyEventsToStream(stream, [{ kind: 'cleared', seq: 2, ts: 2000 }]);
+    assert.equal(stream.syncError, null);
+
+    stream.syncError = 'stale err';
+    const rel = releaseInactiveStreamBuffers(stream, 400);
+    assert.equal(stream.syncError, null);
+    assert.equal(rel.changed, true);
   });
 });

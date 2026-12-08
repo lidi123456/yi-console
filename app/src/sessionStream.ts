@@ -86,6 +86,19 @@ export function shouldApplySessionInfoSnapshot(
   return currentLastSeq == null || incomingLastSeq >= currentLastSeq;
 }
 
+export const SYNC_DELAY_KNOWN_BEHIND_MS = 120;
+export const SYNC_DELAY_UNCERTAIN_MS = 200;
+
+export type ChatSyncPhase = 'none' | 'connecting' | 'syncing' | 'error';
+
+export interface ChatSyncState {
+  phase: ChatSyncPhase;
+  /** Anti-flicker reveal delay in ms (0 = immediate, 120 = known-behind, 200 = uncertain sync/connecting). */
+  delayMs: number;
+  /** Optional localized error detail string. */
+  error?: string;
+}
+
 export interface SessionStreamState {
   events: HubEvent[];
   seqs: Set<number>;
@@ -108,6 +121,12 @@ export interface SessionStreamState {
   liveThinking: Map<string, string>;
   loaded: boolean;
   loading: boolean;
+  /** True while hydrating an unloaded session from local disk cache. */
+  hydrating: boolean;
+  /** True while an incremental `catchUp` RPC is in flight for this session. */
+  syncing: boolean;
+  /** Latest load/sync failure message (cleared on retry, reconnect catch-up, or catching up). */
+  syncError: string | null;
   /** Whether this client currently holds an active `session.subscribe` on the host for this session */
   subscribed: boolean;
   /** Opening only fetched the most recent part; older events are still on yi-agentd */
@@ -138,6 +157,9 @@ export function createSessionStream(): SessionStreamState {
     liveThinking: new Map(),
     loaded: false,
     loading: false,
+    hydrating: false,
+    syncing: false,
+    syncError: null,
     subscribed: false,
     hasMore: false,
     loadingOlder: false,
@@ -225,13 +247,15 @@ export function releaseInactiveStreamBuffers(
 ): { wasSubscribed: boolean; changed: boolean } {
   const wasSubscribed = d.subscribed;
   d.subscribed = false;
+  const hadSyncError = d.syncError !== null;
+  d.syncError = null;
   const hadLive = d.live.size > 0 || d.liveThinking.size > 0;
   d.live.clear();
   d.liveThinking.clear();
   const hadTerm = d.termBacklog.length > 0;
   drainTermBacklog(d);
   const trimmed = trimStreamToTail(d, maxEvents);
-  return { wasSubscribed, changed: wasSubscribed || hadLive || hadTerm || trimmed };
+  return { wasSubscribed, changed: wasSubscribed || hadSyncError || hadLive || hadTerm || trimmed };
 }
 
 export interface UnsubscribeQueue {
@@ -558,6 +582,7 @@ export function applyEventsToStream(
       d.userMessagesLoaded = true;
       d.live.clear();
       d.liveThinking.clear();
+      d.syncError = null;
       opts?.onClear?.();
     }
     const postUsers = addedUsers.filter((um) => um.seq > d.clearSeq);
@@ -652,11 +677,100 @@ export function applySnapshotToStream(
     }
   }
 
+  if (opts.authoritative && d.syncError !== null) {
+    d.syncError = null;
+    changed = true;
+  }
+
   return {
     changed,
     diffChanged,
     gapDetected: snapRes.gapDetected || trailRes.gapDetected,
   };
+}
+
+/**
+ * Resolve the user-visible sync/loading state for a chat timeline (`ChatView` and side panes).
+ *
+ * - Disconnected / error hosts never spin (offline read-only cached view).
+ * - Connecting hosts show `'connecting'` whenever cached content is displayed or `infoLastSeq > 0`.
+ * - Active loads/syncs show `'syncing'` with 0ms delay on cold empty loads, 120ms when known behind,
+ *   and 200ms when lag is uncertain (e.g. background wakeup before `info.lastSeq` refreshes).
+ * - Sync failures show `'error'` immediately (`0ms`) while the stream still needs synchronization.
+ */
+export function resolveChatSyncState(params: {
+  hostStatus?: 'connecting' | 'connected' | 'disconnected' | 'error';
+  loaded?: boolean;
+  loading?: boolean;
+  hydrating?: boolean;
+  syncing?: boolean;
+  syncError?: string | null;
+  subscribed?: boolean;
+  contiguousSeq?: number;
+  maxSeq?: number;
+  infoLastSeq?: number;
+  hasVisibleContent: boolean;
+}): ChatSyncState {
+  const hostStatus = params.hostStatus;
+  if (hostStatus === 'disconnected' || hostStatus === 'error') {
+    return { phase: 'none', delayMs: 0 };
+  }
+
+  const loaded = !!params.loaded;
+  const loading = !!params.loading;
+  const hydrating = !!params.hydrating;
+  const syncing = !!params.syncing;
+  const subscribed = !!params.subscribed;
+  const contiguousSeq = params.contiguousSeq ?? 0;
+  const maxSeq = params.maxSeq ?? 0;
+  const infoLastSeq = params.infoLastSeq ?? 0;
+  const syncError = params.syncError ?? null;
+  const hasVisibleContent = params.hasVisibleContent;
+  const knownBehind = infoLastSeq > contiguousSeq || maxSeq > contiguousSeq;
+
+  if (hostStatus === 'connecting') {
+    if (!hasVisibleContent && infoLastSeq <= 0 && !loading && !syncing) {
+      return { phase: 'none', delayMs: 0 };
+    }
+    if (!hasVisibleContent && infoLastSeq > 0) {
+      return { phase: 'connecting', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS };
+    }
+    return {
+      phase: 'connecting',
+      delayMs: knownBehind ? SYNC_DELAY_KNOWN_BEHIND_MS : SYNC_DELAY_UNCERTAIN_MS,
+    };
+  }
+
+  if (loading || syncing || hydrating) {
+    if (!hasVisibleContent) {
+      return {
+        phase: 'syncing',
+        delayMs: loading ? 0 : SYNC_DELAY_KNOWN_BEHIND_MS,
+      };
+    }
+    return {
+      phase: 'syncing',
+      delayMs: loading || knownBehind ? SYNC_DELAY_KNOWN_BEHIND_MS : SYNC_DELAY_UNCERTAIN_MS,
+    };
+  }
+
+  if (syncError) {
+    const needsSync = !loaded || !subscribed || knownBehind;
+    if (needsSync) {
+      return { phase: 'error', delayMs: 0, error: syncError };
+    }
+  }
+
+  if (hostStatus === 'connected') {
+    if (!loaded && infoLastSeq > 0) {
+      return { phase: 'syncing', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS };
+    }
+    if (loaded && !subscribed && knownBehind) {
+      return { phase: 'syncing', delayMs: SYNC_DELAY_KNOWN_BEHIND_MS };
+    }
+  }
+
+  return { phase: 'none', delayMs: 0 };
 }
 
 /**

@@ -11,7 +11,7 @@ import { sessionImageCache } from '../imageCache';
 import { getT, trErr, trKey, useLang } from '../i18n';
 import { rpcErrorDetail, rpcErrorKey, rpcErrorMessage, type ErrorDetail } from '../rpcError';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type ConsoleActionEvent, type FileDiff, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
+import { TOOL_LABEL, type ConsoleActionEvent, type FileDiff, type HostStatus, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
 import { isMobile } from '../util';
 import { writeClipboard } from '../clipboard';
 import {
@@ -19,10 +19,16 @@ import {
   captureChatScrollSnapshot,
   deleteChatScrollState,
   getChatScrollState,
+  onChatScrollToBottom,
   resolveRestoredScrollTop,
   setChatScrollState,
   type ChatScrollSnapshot,
 } from '../chatScrollState';
+import {
+  resolveChatSyncState,
+  type ChatSyncPhase,
+  type ChatSyncState,
+} from '../sessionStream';
 import { errorToast, navigate, skey, toast, useStore } from '../store';
 import { BotMemoryReceiptRow, ConnectorOfferCard } from './BotChatCards';
 import { unmapHost } from '../bots';
@@ -2389,6 +2395,82 @@ function ModernTurnFooter({
 }
 
 const PAGE = 300;
+const STICK_BOTTOM_GAP_PX = 80;
+/** Strictly above `STICK_BOTTOM_GAP_PX` so toggling the floating pill never re-renders while `stick` is true. */
+const TAIL_OFFSCREEN_GAP_PX = 96;
+const NONE_SYNC_STATE: ChatSyncState = { phase: 'none', delayMs: 0 };
+
+function useDelayedSyncState(raw: ChatSyncState, resetKey: string | null): ChatSyncState {
+  const [shown, setShown] = useState<{ key: string | null; state: ChatSyncState }>(() => ({
+    key: resetKey,
+    state: raw.delayMs === 0 ? raw : NONE_SYNC_STATE,
+  }));
+  const activeSinceRef = useRef<{ key: string | null; at: number } | null>(null);
+  const shownForKey = shown.key === resetKey ? shown.state : NONE_SYNC_STATE;
+  const shownPhaseRef = useRef<ChatSyncPhase>(shownForKey.phase);
+  shownPhaseRef.current = shownForKey.phase;
+
+  useEffect(() => {
+    if (raw.phase === 'none') {
+      activeSinceRef.current = null;
+      setShown((prev) =>
+        prev.key === resetKey && prev.state.phase === 'none' ? prev : { key: resetKey, state: NONE_SYNC_STATE },
+      );
+      return;
+    }
+    if (raw.delayMs === 0 || raw.phase === 'error') {
+      activeSinceRef.current = null;
+      setShown((prev) =>
+        prev.key === resetKey && prev.state.phase === raw.phase && prev.state.error === raw.error
+          ? prev
+          : { key: resetKey, state: raw },
+      );
+      return;
+    }
+    const now = Date.now();
+    if (!activeSinceRef.current || activeSinceRef.current.key !== resetKey) {
+      activeSinceRef.current = { key: resetKey, at: now };
+    }
+    // Keep feedback continuous when handing off between `connecting`, `syncing`, and `error` (e.g. clicking Retry).
+    if (
+      shownPhaseRef.current === 'connecting' ||
+      shownPhaseRef.current === 'syncing' ||
+      shownPhaseRef.current === 'error'
+    ) {
+      setShown((prev) =>
+        prev.key === resetKey && prev.state.phase === raw.phase && prev.state.error === raw.error
+          ? prev
+          : { key: resetKey, state: raw },
+      );
+      return;
+    }
+    const elapsed = now - activeSinceRef.current.at;
+    const remaining = Math.max(0, raw.delayMs - elapsed);
+    if (remaining === 0) {
+      setShown((prev) =>
+        prev.key === resetKey && prev.state.phase === raw.phase && prev.state.error === raw.error
+          ? prev
+          : { key: resetKey, state: raw },
+      );
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShown((prev) =>
+        prev.key === resetKey && prev.state.phase === raw.phase && prev.state.error === raw.error
+          ? prev
+          : { key: resetKey, state: raw },
+      );
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [raw.phase, raw.delayMs, raw.error, resetKey]);
+
+  if (raw.phase === 'none') return NONE_SYNC_STATE;
+  if (raw.delayMs === 0) return raw;
+  if (shownForKey.phase === 'error' || shownForKey.phase === 'connecting' || shownForKey.phase === 'syncing') {
+    return raw;
+  }
+  return shownForKey;
+}
 
 export const ChatView = memo(function ChatView({
   events,
@@ -2400,6 +2482,15 @@ export const ChatView = memo(function ChatView({
   hasMore,
   loadingOlder,
   loading,
+  loaded,
+  hydrating,
+  syncing,
+  subscribed,
+  contiguousSeq,
+  maxSeq,
+  syncError,
+  hostStatus: hostStatusProp,
+  onRetrySync,
   onLoadOlder,
   focusSeq,
   jumpReq,
@@ -2424,6 +2515,24 @@ export const ChatView = memo(function ChatView({
   loadingOlder?: boolean;
   /** Fetching the session log from the host (first open, reload) */
   loading?: boolean;
+  /** Whether the session stream has finished initial load or cache hydration */
+  loaded?: boolean;
+  /** Whether the session stream is hydrating from local disk cache */
+  hydrating?: boolean;
+  /** Whether an incremental catch-up sync is currently in flight */
+  syncing?: boolean;
+  /** Whether this client holds an active subscription for the session */
+  subscribed?: boolean;
+  /** Highest contiguous persisted seq confirmed on this client */
+  contiguousSeq?: number;
+  /** Highest persisted seq observed on this client */
+  maxSeq?: number;
+  /** Latest session load/sync failure message */
+  syncError?: string | null;
+  /** Optional host connection status override (defaults to store lookup by hostId) */
+  hostStatus?: HostStatus['status'];
+  /** Retry a failed load/sync in place */
+  onRetrySync?: () => void;
   onLoadOlder?: (targetSeq?: number) => void;
   /** Scroll to this message and highlight it (jumped here from global search) */
   focusSeq?: number;
@@ -2539,6 +2648,7 @@ export const ChatView = memo(function ChatView({
   const canOlder = items.length > shown.length || !!hasMore;
 
   const [away, setAway] = useState(false);
+  const [tailOffscreen, setTailOffscreen] = useState(false);
   const [selectingText, setSelectingText] = useState<string | null>(null);
   const stickyShownRef = useRef(false);
   const lastPromptReport = useRef<{ activeSeq: number | null; stickyVisible: boolean }>({
@@ -2636,6 +2746,8 @@ export const ChatView = memo(function ChatView({
     pendingRestoreRef.current = null;
     restoringScrollRef.current = false;
     stick.current = true;
+    setAway(false);
+    setTailOffscreen(false);
     const nextLimit = limitRef.current > MAX_STICK_CHAT_LIMIT ? PAGE : limitRef.current;
     if (nextLimit !== limitRef.current) setLimit(nextLimit);
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' });
@@ -2644,6 +2756,12 @@ export const ChatView = memo(function ChatView({
     }
     schedulePromptScroll();
   };
+  const toBottomRef = useRef(toBottom);
+  toBottomRef.current = toBottom;
+  useEffect(() => {
+    if (!scrollKey) return;
+    return onChatScrollToBottom(scrollKey, () => toBottomRef.current(false));
+  }, [scrollKey]);
   const onScroll = () => {
     const el = ref.current;
     if (!el) return;
@@ -2661,13 +2779,35 @@ export const ChatView = memo(function ChatView({
     // history request returns (slow over SSH / relay), and scrolling down appears stuck.
     if (keepFrom.current != null) keepFrom.current = el.scrollHeight - el.scrollTop;
     const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-    stick.current = gap < 80;
+    stick.current = gap < STICK_BOTTOM_GAP_PX;
     const far = gap > el.clientHeight * 0.6;
     if (far !== away) setAway(far);
+    const off = gap > TAIL_OFFSCREEN_GAP_PX;
+    if (off !== tailOffscreen) setTailOffscreen(off);
     if (el.scrollTop < 40 && canOlder && !loadingOlder && keepFrom.current == null) older();
     saveScrollSnapshot();
     schedulePromptScroll();
   };
+
+  const hostEntry = useStore((st) => (hostId ? st.hosts.find((h) => h.config.id === hostId) : undefined));
+  const host = hostEntry?.config;
+  const effectiveHostStatus = hostStatusProp !== undefined ? hostStatusProp : hostEntry?.status.status;
+  const hasVisibleContent = blocks.length > 0 || !!liveText.trim() || !!liveThought;
+  const rawSyncState = resolveChatSyncState({
+    hostStatus: effectiveHostStatus,
+    loaded,
+    loading,
+    hydrating,
+    syncing,
+    syncError,
+    subscribed,
+    contiguousSeq,
+    maxSeq,
+    infoLastSeq: info?.lastSeq,
+    hasVisibleContent,
+  });
+  const shownSyncState = useDelayedSyncState(rawSyncState, scrollKey);
+  const initialSyncPending = rawSyncState.phase === 'syncing' || rawSyncState.phase === 'connecting';
 
   useLayoutEffect(() => {
     const el = ref.current;
@@ -2675,7 +2815,7 @@ export const ChatView = memo(function ChatView({
     const pendingRestore = pendingRestoreRef.current;
     if (pendingRestore != null) {
       if (items.length === 0) {
-        if (!loading) {
+        if (!initialSyncPending) {
           pendingRestoreRef.current = null;
           stick.current = true;
           if (scrollKey) deleteChatScrollState(scrollKey);
@@ -2694,6 +2834,8 @@ export const ChatView = memo(function ChatView({
       const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
       const far = gap > el.clientHeight * 0.6;
       if (far !== away) setAway(far);
+      const off = gap > TAIL_OFFSCREEN_GAP_PX;
+      if (off !== tailOffscreen) setTailOffscreen(off);
       pendingRestoreRef.current = null;
       if (restoreRafRef.current != null) cancelAnimationFrame(restoreRafRef.current);
       restoreRafRef.current = requestAnimationFrame(() => {
@@ -2707,7 +2849,14 @@ export const ChatView = memo(function ChatView({
       el.scrollTop = el.scrollHeight - keepFrom.current;
       if (!loadingOlder) keepFrom.current = null;
       saveScrollSnapshot();
-    } else if (stick.current && !selectingIn(el, false)) el.scrollTop = el.scrollHeight;
+    } else if (stick.current && !selectingIn(el, false)) {
+      el.scrollTop = el.scrollHeight;
+      if (tailOffscreen) setTailOffscreen(false);
+    } else {
+      const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
+      const off = gap > TAIL_OFFSCREEN_GAP_PX;
+      if (off !== tailOffscreen) setTailOffscreen(off);
+    }
   });
 
   // When the chat area gets shorter (mobile IME opens, input box grows), stay pinned to the bottom if we were there
@@ -2754,6 +2903,7 @@ export const ChatView = memo(function ChatView({
     restoringScrollRef.current = false;
     setLimit(Math.max(PAGE, nextSaved?.limit ?? PAGE));
     setAway(false);
+    setTailOffscreen(false);
     setSelectingText(null);
     focused.current = null;
     seenJumpNonce.current = 0;
@@ -2767,16 +2917,17 @@ export const ChatView = memo(function ChatView({
   // Reset scroll state if the active session is cleared (/clear) while mounted
   useEffect(() => {
     const prev = prevEventsStateRef.current;
-    if (prev.key === scrollKey && prev.len > 0 && events.length === 0 && !loading) {
+    if (prev.key === scrollKey && prev.len > 0 && events.length === 0 && !initialSyncPending) {
       pendingRestoreRef.current = null;
       restoringScrollRef.current = false;
       stick.current = true;
       setLimit(PAGE);
       setAway(false);
+      setTailOffscreen(false);
       if (scrollKey) deleteChatScrollState(scrollKey);
     }
     prevEventsStateRef.current = { key: scrollKey, len: events.length };
-  }, [events.length, loading, scrollKey]);
+  }, [events.length, initialSyncPending, scrollKey]);
 
   useEffect(() => {
     schedulePromptScroll();
@@ -2864,8 +3015,6 @@ export const ChatView = memo(function ChatView({
   }, [blocks]);
 
 
-  const host = useStore((st) => (hostId ? st.hosts.find((h) => h.config.id === hostId)?.config : undefined));
-
   const ONBOARDING_WAIT_MS = 20_000;
   const onboardingSeenRef = useRef<{ id: string; at: number } | null>(null);
   if (info?.id && onboardingSeenRef.current?.id !== info.id) {
@@ -2900,7 +3049,7 @@ export const ChatView = memo(function ChatView({
   const onboardingWaiting =
     blocks.length === 0 &&
     !busy &&
-    !loading &&
+    rawSyncState.phase === 'none' &&
     !liveText.trim() &&
     isBotChat &&
     !!info?.createdAt &&
@@ -2937,11 +3086,30 @@ export const ChatView = memo(function ChatView({
       }}
     >
       <div className="chat-inner">
-        {loading && (
-          <div className={`chat-loading ${events.length ? 'top' : ''}`} role="status">
-            <span className="spinner" />
-            {t('fetchingMessagesFromHost')}
-          </div>
+        {!hasVisibleContent && shownSyncState.phase !== 'none' && (
+          shownSyncState.phase === 'error' ? (
+            <div className="chat-loading chat-loading-error" role="alert" title={shownSyncState.error}>
+              <span className="chat-sync-err-ico" aria-hidden="true">
+                <Icon name="alert" size={14} />
+              </span>
+              <span>{t('syncFailed')}</span>
+              {onRetrySync && (
+                <>
+                  <span className="chat-sync-sep" aria-hidden="true">·</span>
+                  <button type="button" className="chat-sync-retry" onClick={onRetrySync}>
+                    {t('retrySync')}
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="chat-loading" role="status">
+              <span className="spinner" aria-hidden="true" />
+              <span>
+                {shownSyncState.phase === 'connecting' ? t('connectingToHostToSync') : t('fetchingMessagesFromHost')}
+              </span>
+            </div>
+          )
         )}
         {canOlder && (
           <button className="link-btn small center" disabled={loadingOlder} onClick={older}>
@@ -3170,7 +3338,32 @@ export const ChatView = memo(function ChatView({
         {busy && !compactingTail && !liveText.trim() && !liveThought && !tailBotProc && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
           <ModernWaiting key={lastChange.current} since={lastChange.current} starting={info?.status === 'starting'} />
         )}
-        {blocks.length === 0 && !busy && !loading && !liveText.trim() && (
+        {hasVisibleContent && shownSyncState.phase !== 'none' && (
+          shownSyncState.phase === 'error' ? (
+            <div className="chat-sync-tail is-error" role="alert" title={shownSyncState.error}>
+              <span className="chat-sync-err-ico" aria-hidden="true">
+                <Icon name="alert" size={14} />
+              </span>
+              <span className="chat-sync-text">{t('syncFailed')}</span>
+              {onRetrySync && (
+                <>
+                  <span className="chat-sync-sep" aria-hidden="true">·</span>
+                  <button type="button" className="chat-sync-retry" onClick={onRetrySync}>
+                    {t('retrySync')}
+                  </button>
+                </>
+              )}
+            </div>
+          ) : (
+            <div className="chat-sync-tail" role="status">
+              <span className="spinner" aria-hidden="true" />
+              <span className="chat-sync-text">
+                {shownSyncState.phase === 'connecting' ? t('connectingToHostToSync') : t('syncingLatestMessages')}
+              </span>
+            </div>
+          )
+        )}
+        {blocks.length === 0 && !busy && rawSyncState.phase === 'none' && !liveText.trim() && (
           onboardingWaiting ? (
             <div className="empty bot-greeting-wait">
               <span className="spinner mini" />
@@ -3180,11 +3373,55 @@ export const ChatView = memo(function ChatView({
             <div className="empty">{isBotChat ? tBots('botEmptyChatHint') : t('sendAMessageToStart')}</div>
           )
         )}
-        {away && (
-          <button className="jump-bottom" title={t('jumpToBottom')} onClick={() => toBottom(true)}>
-            <Icon name="arrow-down" size={16} />
-            {busy && <span className="jump-live" />}
-          </button>
+        {hasVisibleContent && shownSyncState.phase !== 'none' && tailOffscreen ? (
+          shownSyncState.phase === 'error' ? (
+            <div className="chat-sync-pill is-error" role="alert" title={shownSyncState.error}>
+              <span className="chat-sync-err-ico" aria-hidden="true">
+                <Icon name="alert" size={13} />
+              </span>
+              <span className="chat-sync-text">{t('syncFailed')}</span>
+              {onRetrySync && (
+                <>
+                  <span className="chat-sync-sep" aria-hidden="true">·</span>
+                  <button type="button" className="chat-sync-retry" onClick={onRetrySync}>
+                    {t('retrySync')}
+                  </button>
+                </>
+              )}
+              {away && (
+                <button
+                  type="button"
+                  className="chat-sync-pill-jump"
+                  title={t('jumpToBottom')}
+                  aria-label={t('jumpToBottom')}
+                  onClick={() => toBottom(true)}
+                >
+                  <Icon name="arrow-down" size={13} />
+                </button>
+              )}
+            </div>
+          ) : (
+            <button
+              type="button"
+              className="chat-sync-pill"
+              role="status"
+              title={t('jumpToBottom')}
+              onClick={() => toBottom(true)}
+            >
+              <span className="spinner" aria-hidden="true" />
+              <span className="chat-sync-text">
+                {shownSyncState.phase === 'connecting' ? t('connectingToHostToSync') : t('syncingLatestMessages')}
+              </span>
+              <Icon name="arrow-down" size={13} />
+            </button>
+          )
+        ) : (
+          away && (
+            <button className="jump-bottom" title={t('jumpToBottom')} onClick={() => toBottom(true)}>
+              <Icon name="arrow-down" size={16} />
+              {busy && <span className="jump-live" />}
+            </button>
+          )
         )}
       </div>
     </div>

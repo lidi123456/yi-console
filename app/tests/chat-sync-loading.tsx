@@ -1,0 +1,240 @@
+// Browser E2E fixture mounting real ChatView to verify Option A sync loading states:
+// inline tail row, scrolled-up floating fallback pill, connecting -> syncing handoff,
+// offline silence, inline error + retry, cold empty load (no empty flash), and notification scroll-to-bottom.
+import { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import '@fontsource-variable/inter';
+import '../src/back';
+import { ChatView } from '../src/components/ChatView';
+import { ToolBadge } from '../src/components/Icon';
+import { requestChatScrollToBottom, setChatScrollState } from '../src/chatScrollState';
+import { setLangPref, useLang } from '../src/i18n';
+import { setState } from '../src/store';
+import { setTheme } from '../src/theme';
+import type { HostStatus, HubEvent, SessionInfo } from '../src/types';
+import '../src/styles.css';
+
+interface FixtureState {
+  sessionId: string;
+  events: HubEvent[];
+  info: SessionInfo;
+  hostStatus: HostStatus['status'];
+  loaded: boolean;
+  loading: boolean;
+  hydrating: boolean;
+  syncing: boolean;
+  subscribed: boolean;
+  contiguousSeq: number;
+  maxSeq: number;
+  syncError: string | null;
+  retryCount: number;
+}
+
+function buildCachedEvents(): HubEvent[] {
+  const out: HubEvent[] = [];
+  let seq = 1;
+  const baseTs = 1732068000000;
+  for (let i = 1; i <= 5; i++) {
+    out.push({
+      seq: seq++,
+      ts: baseTs + i * 60_000,
+      kind: 'user_message',
+      text: `Turn ${i}: Check the background sync path and confirm cached history stays readable while fetching.`,
+    });
+    out.push({
+      seq: seq++,
+      ts: baseTs + i * 60_000 + 2_000,
+      kind: 'assistant_text',
+      id: `a-${i}`,
+      text: [
+        `Turn ${i} analysis: Verified incremental catch-up watermarks and session cache hydration in \`store.ts\`.`,
+        '',
+        `- Checked \`contiguousSeq\` advancement across out-of-order live batches`,
+        `- Confirmed disk-cached snapshots hydrate before incremental \`session.subscribe\``,
+        `- Verified scroll anchor restoration when switching between active sessions`,
+      ].join('\n'),
+    });
+    out.push({
+      seq: seq++,
+      ts: baseTs + i * 60_000 + 8_000,
+      kind: 'turn_end',
+      model: 'claude-sonnet-4-6',
+      stopReason: 'end_turn',
+    });
+  }
+  return out;
+}
+
+const CACHED_EVENTS = buildCachedEvents();
+
+const BASE_INFO: SessionInfo = {
+  id: 'sess-sync-1',
+  tool: 'claude',
+  mode: 'structured',
+  cwd: '/workspace/yi-console',
+  title: 'Fix auth timeout',
+  status: 'idle',
+  createdAt: 1732068000000,
+  updatedAt: 1732068900000,
+  lastSeq: 42,
+  pendingPermissions: 0,
+  queued: 0,
+  usage: { inputTokens: 1200, outputTokens: 480 },
+};
+
+setState({
+  hosts: [
+    {
+      config: { id: 'h-remote', name: 'gcp-dev', kind: 'ssh' } as any,
+      status: { status: 'connected' },
+    },
+  ],
+  sessions: { 'h-remote': [BASE_INFO] },
+});
+
+let currentState: FixtureState = {
+  sessionId: 'sess-sync-1',
+  events: CACHED_EVENTS,
+  info: { ...BASE_INFO, lastSeq: 42 },
+  hostStatus: 'connected',
+  loaded: true,
+  loading: false,
+  hydrating: false,
+  syncing: true,
+  subscribed: false,
+  contiguousSeq: 15,
+  maxSeq: 15,
+  syncError: null,
+  retryCount: 0,
+};
+
+let pushRender = () => {};
+
+function updateFixture(patch: Partial<FixtureState>) {
+  currentState = { ...currentState, ...patch };
+  pushRender();
+}
+
+(window as any).__fixture = {
+  setState: updateFixture,
+  getState: () => currentState,
+  setTheme: (th: 'light' | 'dark') => setTheme(th),
+  setLang: (l: 'zh' | 'en') => setLangPref(l),
+  saveMidScroll: (sid: string, scrollTop = 120) => {
+    setChatScrollState(`h-remote::${sid}`, { stick: false, scrollTop, limit: 300 });
+  },
+  openViaNotification: (sid: string) => {
+    requestChatScrollToBottom(`h-remote::${sid}`);
+  },
+  completeSyncWithNewReply: () => {
+    const nextEvents: HubEvent[] = [
+      ...CACHED_EVENTS,
+      {
+        seq: 16,
+        ts: 1732069000000,
+        kind: 'user_message',
+        text: 'Please finalize the fix and run the tests.',
+      },
+      {
+        seq: 17,
+        ts: 1732069005000,
+        kind: 'assistant_text',
+        id: 'a-final',
+        text: 'All changes are complete and all 42 unit tests passed.',
+      },
+      {
+        seq: 18,
+        ts: 1732069006000,
+        kind: 'turn_end',
+        model: 'claude-sonnet-4-6',
+        stopReason: 'end_turn',
+      },
+    ];
+    updateFixture({
+      events: nextEvents,
+      info: { ...currentState.info, lastSeq: 18 },
+      loaded: true,
+      loading: false,
+      hydrating: false,
+      syncing: false,
+      subscribed: true,
+      contiguousSeq: 18,
+      maxSeq: 18,
+      syncError: null,
+    });
+  },
+  resetCachedEvents: () => {
+    updateFixture({
+      events: CACHED_EVENTS,
+      info: { ...BASE_INFO, id: currentState.sessionId, lastSeq: 42 },
+      contiguousSeq: 15,
+      maxSeq: 15,
+    });
+  },
+};
+
+function FixtureApp() {
+  useLang();
+  const [, bump] = useState(0);
+  pushRender = () => bump((n) => n + 1);
+
+  const s = currentState;
+  return (
+    <div className="app" style={{ height: '100vh' }}>
+      <div className="app-body" style={{ height: '100%' }}>
+        <main className="main" style={{ width: '100%', height: '100%' }}>
+          <div className="main-body view-session" style={{ height: '100%' }}>
+            <div className="session-split" style={{ height: '100%' }}>
+              <div className="session-view" style={{ height: '100%' }}>
+                <header className="session-head">
+                  <ToolBadge tool="claude" size={20} />
+                  <div className="session-meta">
+                    <div className="session-title-row">
+                      <div className="session-name truncate">{s.info.title}</div>
+                      <span className={`status-chip st-${s.info.status}`}>{s.info.status}</span>
+                    </div>
+                    <div className="muted small truncate">Claude Code · /workspace/yi-console</div>
+                  </div>
+                </header>
+                <div className="session-body-split">
+                  <div className="session-chat-col">
+                    <div className="chat-stage">
+                      <ChatView
+                        key={s.sessionId}
+                        events={s.events}
+                        live={new Map()}
+                        info={s.info}
+                        hostId="h-remote"
+                        onAnswer={() => {}}
+                        loading={s.loading}
+                        loaded={s.loaded}
+                        hydrating={s.hydrating}
+                        syncing={s.syncing}
+                        subscribed={s.subscribed}
+                        contiguousSeq={s.contiguousSeq}
+                        maxSeq={s.maxSeq}
+                        syncError={s.syncError}
+                        hostStatus={s.hostStatus}
+                        onRetrySync={() => {
+                          updateFixture({
+                            retryCount: currentState.retryCount + 1,
+                            syncError: null,
+                            syncing: true,
+                          });
+                        }}
+                      />
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </main>
+      </div>
+    </div>
+  );
+}
+
+setLangPref('zh');
+setTheme('light');
+createRoot(document.getElementById('root')!).render(<FixtureApp />);

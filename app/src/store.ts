@@ -4,6 +4,7 @@ import {
   clearReviewPaneStateForHost,
   deleteChatScrollState,
   deleteReviewPaneState,
+  requestChatScrollToBottom,
 } from './chatScrollState';
 import { clearComposerState, dismissComposerReedit } from './composerState';
 import { clearDirtyDraftsForHost } from './draftCache';
@@ -333,7 +334,7 @@ function reconcileActiveStreamWithInfo(hostId: string, info: SessionInfo) {
   const key = skey(hostId, info.id);
   if (info.lastSeq <= 0 || !isSessionActive(key)) return;
   const d = sessionData.get(key);
-  if (!d || !d.loaded) return;
+  if (!d || !d.loaded || d.syncError) return;
   if (d.contiguousSeq >= info.lastSeq) {
     staleBackoff.delete(key);
     const pending = catchUpTimers.get(key);
@@ -389,7 +390,7 @@ function isSessionActive(key: string): boolean {
   const v = state.view;
   if (v.kind === 'session' && skey(v.hostId, v.sessionId) === key) return true;
   const d = sessionData.get(key);
-  if (d && (d.term != null || d.loading)) return true;
+  if (d && (d.term != null || d.loading || d.hydrating || d.syncing)) return true;
   return false;
 }
 
@@ -596,6 +597,8 @@ export async function hydrateSessionFromCache(hostId: string, sid: string): Prom
   const existing = inFlightHydrate.get(key);
   if (existing) return existing;
   const epochBefore = d.resetEpoch;
+  d.hydrating = true;
+  bump(key);
   let p!: Promise<boolean>;
   p = (async () => {
     try {
@@ -627,6 +630,10 @@ export async function hydrateSessionFromCache(hostId: string, sid: string): Prom
       return false;
     } finally {
       if (inFlightHydrate.get(key) === p) inFlightHydrate.delete(key);
+      if (d.hydrating) {
+        d.hydrating = false;
+        if (sessionData.get(key) === d) bump(key);
+      }
     }
   })();
   inFlightHydrate.set(key, p);
@@ -842,7 +849,12 @@ export async function loadSession(hostId: string, sid: string, force = false) {
         !!info &&
         info.lastSeq > d.contiguousSeq &&
         !(bo && info.lastSeq <= bo.targetSeq && d.contiguousSeq <= bo.contiguousSeq);
-      if (!d.subscribed || d.maxSeq > d.contiguousSeq || behindInfo) await catchUp(hostId, sid, info?.lastSeq);
+      if (!d.subscribed || d.maxSeq > d.contiguousSeq || behindInfo) {
+        await catchUp(hostId, sid, info?.lastSeq);
+      } else if (d.syncError !== null) {
+        d.syncError = null;
+        bump(key);
+      }
       return;
     }
   }
@@ -862,6 +874,9 @@ export async function loadSession(hostId: string, sid: string, force = false) {
             !(bo && info.lastSeq <= bo.targetSeq && d.contiguousSeq <= bo.contiguousSeq);
           if (!d.subscribed || d.maxSeq > d.contiguousSeq || behindInfo) {
             await catchUp(hostId, sid, info?.lastSeq);
+          } else if (d.syncError !== null) {
+            d.syncError = null;
+            bump(key);
           }
         }
         return;
@@ -871,7 +886,9 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     }
   }
   cancelCatchUpTimer(key);
+  const needsSyncBeforeLoad = !d.loaded || !d.subscribed || replaceCachedWindow;
   d.loading = true;
+  d.syncError = null;
   staleBackoff.delete(key);
   bump(key);
   const subOp = unsubQueue.beginSubscribe(hostId, sid);
@@ -904,18 +921,28 @@ export async function loadSession(hostId: string, sid: string, force = false) {
     if (r.info) upsertSnapshotInfo(hostId, r.info);
     d.loaded = true;
     d.subscribed = true;
+    d.syncError = null;
     if (!d.hasMore) {
       d.userMessagesLoaded = true;
     } else {
       loadUserMessages(hostId, sid).catch(() => {});
     }
     schedulePersistSessionCache(hostId, sid, true);
+  } catch (err) {
+    if (
+      sessionData.get(key) === d &&
+      hostStatus(hostId).status === 'connected' &&
+      (needsSyncBeforeLoad || !d.loaded || !d.subscribed)
+    ) {
+      d.syncError = errText(err);
+    }
+    throw err;
   } finally {
     unsubQueue.finishSubscribe(hostId, sid, subOp);
     d.loading = false;
     if (sessionData.get(key) === d) {
       bump(key);
-      if (d.loaded) {
+      if (d.loaded && !d.syncError) {
         const curInfo = sessionInfo(hostId, sid);
         if (d.maxSeq > d.contiguousSeq) {
           void catchUp(hostId, sid, curInfo?.lastSeq);
@@ -925,6 +952,32 @@ export async function loadSession(hostId: string, sid: string, force = false) {
       }
       if (!isSessionActive(key)) scheduleInactiveCleanup(key);
     }
+  }
+}
+
+function showSyncRetryToast(hostId: string, sid: string, message: string) {
+  toast(message, 'error', {
+    label: t('retry'),
+    run: () => void retrySessionSync(hostId, sid, true),
+  });
+}
+
+/** Clear any recorded sync failure and re-run `loadSession` (used by inline Retry buttons and mount/reconnect hooks). */
+export async function retrySessionSync(hostId: string, sid: string, toastOnError = false): Promise<void> {
+  const key = skey(hostId, sid);
+  const d = getSession(key);
+  if (d.syncError !== null) {
+    d.syncError = null;
+    bump(key);
+  }
+  try {
+    await loadSession(hostId, sid);
+    // `loadSession` may delegate to `catchUp()`, which swallows rejections into `d.syncError`; surface a retryable toast for non-ChatView callers.
+    if (toastOnError && sessionData.get(key) === d && d.syncError) {
+      showSyncRetryToast(hostId, sid, d.syncError);
+    }
+  } catch (err) {
+    if (toastOnError) showSyncRetryToast(hostId, sid, errText(err));
   }
 }
 
@@ -945,6 +998,9 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
   cancelCatchUpTimer(key);
   const subOp = unsubQueue.beginSubscribe(hostId, sid);
   lastCatch.set(key, Date.now());
+  d.syncing = true;
+  d.syncError = null;
+  bump(key);
   let p!: Promise<void>;
   p = (async () => {
     try {
@@ -970,6 +1026,7 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
       if (r.terminal !== undefined) writeTerm(key, b64(r.terminal), true);
       if (r.info) upsertSnapshotInfo(hostId, r.info);
       d.subscribed = true;
+      d.syncError = null;
       if (!wasSubscribed && !snap.changed) bump(key);
       // Only attribute backoff to the lastSeq targeted/returned by this RPC, never to a higher concurrent update.
       const targetSeq = Math.max(expectedLastSeq ?? 0, r.info?.lastSeq ?? 0);
@@ -979,22 +1036,26 @@ function catchUp(hostId: string, sid: string, expectedLastSeq?: number): Promise
       if (snap.changed || clearHistoryBeforeApply) {
         schedulePersistSessionCache(hostId, sid, true);
       }
-    } catch {
+    } catch (err) {
       if (sessionData.get(key) === d) {
         if (hostStatus(hostId).status === 'connected') {
           d.loaded = false;
+          d.syncError = errText(err);
+        } else {
+          d.syncError = null;
         }
         d.subscribed = false;
         staleBackoff.delete(key);
-        bump(key);
       }
     } finally {
       unsubQueue.finishSubscribe(hostId, sid, subOp);
       if (catching.get(key) === p) catching.delete(key);
       if (sessionData.get(key) === d) {
+        d.syncing = false;
+        bump(key);
         if (!isSessionActive(key)) {
           scheduleInactiveCleanup(key);
-        } else {
+        } else if (!d.syncError) {
           if (d.loaded && d.maxSeq > d.contiguousSeq && hostStatus(hostId).status === 'connected') {
             const gapPlan = planGapCatchUp({
               gapDetected: true,
@@ -1024,6 +1085,10 @@ function catchUpHost(hostId: string) {
     if (!key.startsWith(prefix)) continue;
     const sid = key.slice(prefix.length);
     if (isSessionActive(key)) {
+      if (d.syncError !== null) {
+        d.syncError = null;
+        bump(key);
+      }
       if (d.loaded) {
         const info = sessionInfo(hostId, sid);
         const delta = info && info.lastSeq > d.contiguousSeq ? info.lastSeq - d.contiguousSeq : 0;
@@ -1690,6 +1755,7 @@ async function focusWindow() {
 }
 
 function openSessionTarget(t: NotifyTarget) {
+  requestChatScrollToBottom(skey(t.hostId, t.sessionId));
   const resolved = resolveChildSession(t.hostId, t.sessionId, { parentId: t.parentId, sideChat: t.sideChat });
   resolved.openPanel?.();
   navigate(resolved.view);
@@ -2121,6 +2187,12 @@ export function startEventLoop() {
           for (const key of [...catchUpTimers.keys()]) {
             if (key.startsWith(prefix)) cancelCatchUpTimer(key);
           }
+          for (const [key, d] of sessionData) {
+            if (key.startsWith(prefix) && d.syncError !== null) {
+              d.syncError = null;
+              bump(key);
+            }
+          }
           dropHostBots(hostId);
           dropRemoteDesktopHost(hostId);
           onNotesRemoteHostDisconnected(hostId);
@@ -2208,7 +2280,14 @@ function interactionNeeded(ev: any, hostId: string) {
   }
   toast(body ? `${title} · ${body}` : title, 'info', {
     label: t('view'),
-    run: () => (s ? navigate({ kind: 'session', hostId, sessionId: s.sessionId }) : navigate({ kind: 'bot', botId: ev.botId, src: hostId })),
+    run: () => {
+      if (s) {
+        requestChatScrollToBottom(skey(hostId, s.sessionId));
+        navigate({ kind: 'session', hostId, sessionId: s.sessionId });
+      } else {
+        navigate({ kind: 'bot', botId: ev.botId, src: hostId });
+      }
+    },
   });
 }
 
@@ -2315,7 +2394,12 @@ function onNotification(hostId: string, method: string, p: any) {
         maybeUnsubscribeOrphan(hostId, p.sessionId);
         break;
       }
+      const prevContiguous = d.contiguousSeq;
       const { gapDetected } = addEvents(key, [p.event]);
+      if (!gapDetected && d.subscribed && d.contiguousSeq > prevContiguous && d.syncError !== null) {
+        d.syncError = null;
+        bump(key);
+      }
       if (
         d.loaded &&
         (p.event?.kind === 'turn_end' ||
@@ -2371,6 +2455,7 @@ function onNotification(hostId: string, method: string, p: any) {
       });
       if (p.terminal !== undefined) writeTerm(key, b64(p.terminal), true);
       d.subscribed = true;
+      d.syncError = null;
       if (p.info) {
         upsertSnapshotInfo(hostId, p.info);
         const latestInfo = sessionInfo(hostId, p.sessionId) ?? p.info;

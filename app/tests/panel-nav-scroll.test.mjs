@@ -19,6 +19,8 @@ import {
   deleteReviewPaneState,
   getChatScrollState,
   getReviewPaneState,
+  onChatScrollToBottom,
+  requestChatScrollToBottom,
   resolveRestoredScrollTop,
   sanitizeSavedChatLimit,
   setChatScrollState,
@@ -273,5 +275,23 @@ describe('chatScrollState', () => {
 
     const boxBottom = makeMockBox({ scrollTop: 1500, scrollHeight: 2000, clientHeight: 500 });
     assert.equal(captureChatScrollSnapshot(boxBottom, Infinity, true).limit, MAX_STICK_CHAT_LIMIT);
+  });
+
+  test('requestChatScrollToBottom clears saved scroll snapshot and notifies mounted listeners', () => {
+    setChatScrollState('h1::s-notify', { stick: false, scrollTop: 320, limit: 120 });
+    assert.ok(getChatScrollState('h1::s-notify'));
+
+    let calls = 0;
+    const unsub = onChatScrollToBottom('h1::s-notify', () => {
+      calls++;
+    });
+
+    requestChatScrollToBottom('h1::s-notify');
+    assert.equal(getChatScrollState('h1::s-notify'), null);
+    assert.equal(calls, 1);
+
+    unsub();
+    requestChatScrollToBottom('h1::s-notify');
+    assert.equal(calls, 1);
   });
 });

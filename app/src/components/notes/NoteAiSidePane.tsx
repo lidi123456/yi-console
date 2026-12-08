@@ -27,6 +27,7 @@ import {
   onAccountsUpdated,
   openNewSession,
   registerVisibleChildSession,
+  retrySessionSync,
   skey,
   toast,
   useSessionData,
@@ -345,13 +346,21 @@ export function NoteAiSidePane({
   const effortList = curModel?.efforts ?? [];
   const sendEffort = effort && (models === null || effortList.includes(effort)) ? effort : '';
 
+  const prevLoadCtxRef = useRef('');
   useEffect(() => {
+    const ctx = `${activeRef?.hostId ?? ''}::${activeRef?.sessionId ?? ''}::${connected ? 1 : 0}::${activeInfo ? 1 : 0}`;
+    const ctxChanged = prevLoadCtxRef.current !== ctx;
+    prevLoadCtxRef.current = ctx;
     if (activeRef && connected && activeInfo) {
-      loadSession(activeRef.hostId, activeRef.sessionId).catch(errorToast);
+      if (ctxChanged) {
+        void retrySessionSync(activeRef.hostId, activeRef.sessionId);
+      } else if (!data.syncError && (!data.loaded || !data.subscribed)) {
+        void loadSession(activeRef.hostId, activeRef.sessionId).catch(() => {});
+      }
     } else if (activeRef && !connected && activeInfo && !data.loaded) {
       hydrateSessionFromCache(activeRef.hostId, activeRef.sessionId).catch(() => {});
     }
-  }, [activeRef, connected, activeInfo, data.loaded, data.subscribed]);
+  }, [activeRef, connected, activeInfo, data.loaded, data.subscribed, data.syncError]);
 
   useEffect(() => {
     if (activeRef && activeInfo) {
@@ -764,6 +773,14 @@ export function NoteAiSidePane({
             hasMore={data.hasMore}
             loadingOlder={data.loadingOlder}
             loading={data.loading}
+            loaded={data.loaded}
+            hydrating={data.hydrating}
+            syncing={data.syncing}
+            subscribed={data.subscribed}
+            contiguousSeq={data.contiguousSeq}
+            maxSeq={data.maxSeq}
+            syncError={data.syncError}
+            onRetrySync={() => void retrySessionSync(activeRef.hostId, activeRef.sessionId)}
             onLoadOlder={(seq) => loadOlder(activeRef.hostId, activeRef.sessionId, seq).catch(errorToast)}
             pendingOutside
             onReedit={(msg) => startReeditToComposer(activeRef.hostId, activeRef.sessionId, msg)}

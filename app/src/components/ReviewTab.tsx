@@ -28,7 +28,7 @@ import {
   type ReviewSeverity,
 } from '../reviewState';
 import { deriveSideTitle, sideChatTitle } from '../sideChat';
-import { errorToast, hostStatus, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, skey, toast, useSessionData, useStore } from '../store';
+import { errorToast, hostStatus, hydrateSessionFromCache, loadOlder, registerVisibleChildSession, retrySessionSync, skey, toast, useSessionData, useStore } from '../store';
 import { unmapHost } from '../bots';
 import { effectiveNotesSrc, openQuickCapture } from '../notes';
 import { rpc } from '../transport';
@@ -1714,10 +1714,21 @@ export function ReviewSidePane({
     setReviewPaneState(key, { viewMode, sevFilter, showDismissed });
   }, [key, viewMode, sevFilter, showDismissed]);
 
+  const prevLoadCtxRef = useRef('');
   useEffect(() => {
-    if (connected && hasInfo) loadSession(hostId, reviewSessionId).catch(errorToast);
-    else if (!connected && hasInfo && !data.loaded) hydrateSessionFromCache(hostId, reviewSessionId).catch(() => {});
-  }, [hostId, reviewSessionId, connected, hasInfo, data.loaded, data.subscribed]);
+    const ctx = `${hostId}::${reviewSessionId}::${connected ? 1 : 0}::${hasInfo ? 1 : 0}`;
+    const ctxChanged = prevLoadCtxRef.current !== ctx;
+    prevLoadCtxRef.current = ctx;
+    if (connected && hasInfo) {
+      if (ctxChanged) {
+        void retrySessionSync(hostId, reviewSessionId, viewMode !== 'process');
+      } else if (!data.syncError && (!data.loaded || !data.subscribed)) {
+        void retrySessionSync(hostId, reviewSessionId, viewMode !== 'process');
+      }
+    } else if (!connected && hasInfo && !data.loaded) {
+      hydrateSessionFromCache(hostId, reviewSessionId).catch(() => {});
+    }
+  }, [hostId, reviewSessionId, connected, hasInfo, data.loaded, data.subscribed, data.syncError, viewMode]);
 
   useEffect(() => {
     setActiveReviewId(hostId, parentSessionId, reviewSessionId);
@@ -2061,6 +2072,14 @@ export function ReviewSidePane({
             hasMore={data.hasMore}
             loadingOlder={data.loadingOlder}
             loading={data.loading}
+            loaded={data.loaded}
+            hydrating={data.hydrating}
+            syncing={data.syncing}
+            subscribed={data.subscribed}
+            contiguousSeq={data.contiguousSeq}
+            maxSeq={data.maxSeq}
+            syncError={data.syncError}
+            onRetrySync={() => void retrySessionSync(hostId, reviewSessionId)}
             onLoadOlder={(targetSeq) => loadOlder(hostId, reviewSessionId, targetSeq).catch(errorToast)}
             pendingOutside
             onBringBack={(replyText) => bringSideChatToMain(hostId, parentSessionId, info, replyText)}
@@ -2075,6 +2094,22 @@ export function ReviewSidePane({
               setReviewPaneState(key, { issuesScrollTop: e.currentTarget.scrollTop });
             }}
           >
+            {connected && data.syncError && (!data.loaded || !data.subscribed || (info?.lastSeq ?? 0) > data.contiguousSeq) && (
+              <div className="wp-review-live-banner chat-sync-tail is-error" role="alert" title={data.syncError}>
+                <span className="chat-sync-err-ico" aria-hidden="true">
+                  <Icon name="alert" size={14} />
+                </span>
+                <span className="chat-sync-text">{getT('chatView')('syncFailed')}</span>
+                <span className="chat-sync-sep" aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  className="chat-sync-retry"
+                  onClick={() => void retrySessionSync(hostId, reviewSessionId, true)}
+                >
+                  {getT('chatView')('retrySync')}
+                </button>
+              </div>
+            )}
             {busy && (
               <div className="wp-review-live-banner">
                 <span className="spinner mini" />

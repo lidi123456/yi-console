@@ -6,7 +6,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadSession, loadUserMessages, navigate, openBrowserCopilot, replaceView, setState, skey, toast, useSessionData, useStore } from '../store';
+import { errorToast, getState, hostStatus, hydrateSessionFromCache, loadOlder, loadUserMessages, navigate, openBrowserCopilot, replaceView, retrySessionSync, setState, skey, toast, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { countPendingApprovalSessions } from '../overview';
 import { TOOL_LABEL, supportsAccountsTool, type QuestionAnswer, type ToolAccountsSummary } from '../types';
@@ -273,11 +273,23 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
     });
   };
 
+  const isChatMode = !!info && info.tool !== 'files' && info.tool !== 'shell' && info.tool !== 'browser' && info.mode === 'structured';
+  const prevLoadCtxRef = useRef('');
   useEffect(() => {
-    if (connected && hasInfo) loadSession(hostId, sessionId).catch(errorToast);
-    else if (!connected && hasInfo && !data.loaded) hydrateSessionFromCache(hostId, sessionId).catch(() => {});
+    const ctx = `${hostId}::${sessionId}::${connected ? 1 : 0}::${hasInfo ? 1 : 0}`;
+    const ctxChanged = prevLoadCtxRef.current !== ctx;
+    prevLoadCtxRef.current = ctx;
+    if (connected && hasInfo) {
+      if (ctxChanged) {
+        void retrySessionSync(hostId, sessionId, !isChatMode);
+      } else if (!data.syncError && (!data.loaded || !data.subscribed)) {
+        void retrySessionSync(hostId, sessionId, !isChatMode);
+      }
+    } else if (!connected && hasInfo && !data.loaded) {
+      hydrateSessionFromCache(hostId, sessionId).catch(() => {});
+    }
     // data.loaded / data.subscribed: when a catch-up fetch failed or an inactive stream was released, reload/resubscribe
-  }, [hostId, sessionId, connected, hasInfo, data.loaded, data.subscribed]);
+  }, [hostId, sessionId, connected, hasInfo, data.loaded, data.subscribed, data.syncError, isChatMode]);
 
   const pending = useMemo(() => {
     const open = new Map<string, any>();
@@ -301,7 +313,6 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
 
   const [, lang] = useLang();
   const mobileViewport = useNarrowViewport();
-  const isChatMode = !!info && info.tool !== 'files' && info.tool !== 'shell' && info.tool !== 'browser' && info.mode === 'structured';
   const pinKey = `prompt-outline-pin-${key}`;
   const [outlinePinned, setOutlinePinned] = useState(() => lsGet(pinKey, false));
   useEffect(() => {
@@ -1070,6 +1081,14 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 hasMore={data.hasMore}
                 loadingOlder={data.loadingOlder}
                 loading={data.loading}
+                loaded={data.loaded}
+                hydrating={data.hydrating}
+                syncing={data.syncing}
+                subscribed={data.subscribed}
+                contiguousSeq={data.contiguousSeq}
+                maxSeq={data.maxSeq}
+                syncError={data.syncError}
+                onRetrySync={() => void retrySessionSync(hostId, sessionId)}
                 onLoadOlder={(targetSeq) => loadOlder(hostId, sessionId, targetSeq).catch(errorToast)}
                 focusSeq={seq}
                 jumpReq={jumpReq}

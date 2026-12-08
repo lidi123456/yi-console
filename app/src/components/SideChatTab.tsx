@@ -12,7 +12,8 @@ import {
   sideChatTitle,
   sideChatTools,
 } from '../sideChat';
-import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, skey, useSessionData, useStore } from '../store';
+import { resolveChatSyncState } from '../sessionStream';
+import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVisibleChildSession, retrySessionSync, skey, useSessionData, useStore } from '../store';
 import { rpc } from '../transport';
 import { TOOL_LABEL, type QuestionAnswer, type SessionInfo, type ToolKind } from '../types';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
@@ -449,12 +450,24 @@ function RegularSideChatPane({
   const data = useSessionData(key);
   const info = useStore((s) => s.sessions[hostId]?.find((x) => x.id === sideSessionId));
   const hasInfo = !!info;
-  const connected = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status === 'connected');
+  const hostState = useStore((s) => s.hosts.find((h) => h.config.id === hostId)?.status.status);
+  const connected = hostState === 'connected';
+  const prevLoadCtxRef = useRef('');
 
   useEffect(() => {
-    if (connected && hasInfo) loadSession(hostId, sideSessionId).catch(errorToast);
-    else if (!connected && hasInfo && !data.loaded) hydrateSessionFromCache(hostId, sideSessionId).catch(() => {});
-  }, [hostId, sideSessionId, connected, hasInfo, data.loaded, data.subscribed]);
+    const ctx = `${hostId}::${sideSessionId}::${connected ? 1 : 0}::${hasInfo ? 1 : 0}`;
+    const ctxChanged = prevLoadCtxRef.current !== ctx;
+    prevLoadCtxRef.current = ctx;
+    if (connected && hasInfo) {
+      if (ctxChanged) {
+        void retrySessionSync(hostId, sideSessionId);
+      } else if (!data.syncError && (!data.loaded || !data.subscribed)) {
+        void loadSession(hostId, sideSessionId).catch(() => {});
+      }
+    } else if (!connected && hasInfo && !data.loaded) {
+      hydrateSessionFromCache(hostId, sideSessionId).catch(() => {});
+    }
+  }, [hostId, sideSessionId, connected, hasInfo, data.loaded, data.subscribed, data.syncError]);
 
   useEffect(() => (hasInfo && visible ? registerVisibleChildSession(hostId, sideSessionId) : undefined), [hostId, sideSessionId, hasInfo, visible]);
 
@@ -473,6 +486,19 @@ function RegularSideChatPane({
     () => data.events.some((e) => e.kind === 'user_message' || e.kind === 'assistant_text'),
     [data.events, data.events.length],
   );
+  const sideSyncState = resolveChatSyncState({
+    hostStatus: hostState,
+    loaded: data.loaded,
+    loading: data.loading,
+    hydrating: data.hydrating,
+    syncing: data.syncing,
+    syncError: data.syncError,
+    subscribed: data.subscribed,
+    contiguousSeq: data.contiguousSeq,
+    maxSeq: data.maxSeq,
+    infoLastSeq: info?.lastSeq,
+    hasVisibleContent: hasMessages,
+  });
 
   const answer = (requestId: string, optionId: string, answers?: QuestionAnswer[]) => {
     rpc(hostId, 'session.permission', {
@@ -567,7 +593,7 @@ function RegularSideChatPane({
       </div>
 
       <div className="wp-side-body">
-        {!hasMessages && !busy ? (
+        {!hasMessages && !busy && sideSyncState.phase === 'none' ? (
           <div className="wp-side-empty">
             <div className="wp-side-empty-ico">
               <Icon name="sideChat" size={20} />
@@ -586,6 +612,14 @@ function RegularSideChatPane({
             hasMore={data.hasMore}
             loadingOlder={data.loadingOlder}
             loading={data.loading}
+            loaded={data.loaded}
+            hydrating={data.hydrating}
+            syncing={data.syncing}
+            subscribed={data.subscribed}
+            contiguousSeq={data.contiguousSeq}
+            maxSeq={data.maxSeq}
+            syncError={data.syncError}
+            onRetrySync={() => void retrySessionSync(hostId, sideSessionId)}
             onLoadOlder={(targetSeq) => loadOlder(hostId, sideSessionId, targetSeq).catch(errorToast)}
             pendingOutside
             onBringBack={hideBringBack ? undefined : (replyText) => bringSideChatToMain(hostId, parentSessionId, info, replyText)}
