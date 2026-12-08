@@ -45,6 +45,7 @@ import { openImage } from '../Lightbox';
 import { askText, openMenu, type MenuItem } from '../Overlay';
 import type { WhiteboardPreset } from './diagramTemplates';
 import { highlightCodeSpans, subscribeCodeHighlight } from './noteCodeHighlight';
+import { isDraftNotePath } from './noteDrafts';
 import { markdownToTiptapDoc, tiptapDocToMarkdown, type MdNode } from './noteMarkdown';
 import {
   EMPTY_FIND_STATE,
@@ -182,7 +183,7 @@ function WhiteboardNodeView({ node, deleteNode, selected }: NodeViewProps) {
       setUrl(src || null);
       return;
     }
-    void loadNoteAssetUrl(ctx.vaultId, src, ctx.notePath, ctx.notesSrc).then((u) => {
+    void loadNoteAssetUrl(ctx.vaultId, src, isDraftNotePath(ctx.notePath) ? undefined : ctx.notePath, ctx.notesSrc).then((u) => {
       if (!alive) return;
       if (u) setUrl(u);
       else setFailed(true);
@@ -258,7 +259,7 @@ function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
       setUrl(src);
       return;
     }
-    void loadNoteAssetUrl(ctx.vaultId, src, ctx.notePath, ctx.notesSrc).then((u) => {
+    void loadNoteAssetUrl(ctx.vaultId, src, isDraftNotePath(ctx.notePath) ? undefined : ctx.notePath, ctx.notesSrc).then((u) => {
       if (!alive) return;
       if (u) setUrl(u);
       else setFailed(true);
@@ -1557,7 +1558,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
                     'notes.uploadAsset',
                     {
                       vaultId: originVault,
-                      notePath: originPath,
+                      notePath: isDraftNotePath(originPath) ? undefined : originPath,
                       filename: file.name || 'pasted.png',
                       dataBase64: b64,
                       mimeType: file.type || 'image/png',

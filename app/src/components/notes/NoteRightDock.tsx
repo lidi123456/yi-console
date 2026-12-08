@@ -11,6 +11,7 @@ import { Icon, StatusSpinner, ToolBadge } from '../Icon';
 import { NoteAiSidePane } from './NoteAiSidePane';
 import type { NoteSelectionContext } from './NoteEditor';
 import { NoteGraphView } from './NoteGraphView';
+import { isDraftNotePath } from './noteDrafts';
 import type { NoteDockTab } from './noteWorkspace';
 
 const t = getT('notes');
@@ -37,6 +38,7 @@ export interface NoteRightDockProps {
   onNewLinkedSession: () => void;
   onUnlinkSession: (link: NoteSessionLink) => void;
   onLinkMention: (hit: BacklinkHit) => void;
+  onSaveDraft?: () => void;
 }
 
 export function NoteRightDock({
@@ -61,6 +63,7 @@ export function NoteRightDock({
   onNewLinkedSession,
   onUnlinkSession,
   onLinkMention,
+  onSaveDraft,
 }: NoteRightDockProps) {
   useLang();
   const hosts = useStore((s) => s.hosts);
@@ -74,6 +77,7 @@ export function NoteRightDock({
     return { localHostId, session: found };
   };
 
+  const isDraft = isDraftNotePath(detail.meta.path);
   const unlinkedMentions = detail.unlinkedMentions ?? [];
   const visibleSessions = detail.meta.sessions.filter((s) => s.role !== 'copilot');
   const linkTotal = visibleSessions.length + detail.backlinks.length;
@@ -134,24 +138,46 @@ export function NoteRightDock({
       </div>
 
       <div className="nrd-body">
-        {activeTab === 'ai' && (
-          <NoteAiSidePane
-            detail={detail}
-            src={src}
-            embedded
-            selection={selection}
-            onClearSelection={onClearSelection}
-            pendingWrite={pendingWrite}
-            pendingProposedRaw={pendingProposedRaw}
-            onAcceptPending={onAcceptPending}
-            onRejectPending={onRejectPending}
-            onUndoActivity={onUndoActivity}
-            onClose={onClose}
-          />
-        )}
+        {activeTab === 'ai' &&
+          (isDraft ? (
+            <div className="nrd-draft-empty">
+              <Icon name="spark" size={22} />
+              <p>{t('draftSaveFirstHint')}</p>
+              {onSaveDraft && (
+                <button type="button" className="btn primary xs" onClick={onSaveDraft}>
+                  <Icon name="check" size={11} /> {t('draftSaveBtn')}
+                </button>
+              )}
+            </div>
+          ) : (
+            <NoteAiSidePane
+              detail={detail}
+              src={src}
+              embedded
+              selection={selection}
+              onClearSelection={onClearSelection}
+              pendingWrite={pendingWrite}
+              pendingProposedRaw={pendingProposedRaw}
+              onAcceptPending={onAcceptPending}
+              onRejectPending={onRejectPending}
+              onUndoActivity={onUndoActivity}
+              onClose={onClose}
+            />
+          ))}
 
-        {activeTab === 'links' && (
-          <div className="ni-body">
+        {activeTab === 'links' &&
+          (isDraft ? (
+            <div className="nrd-draft-empty">
+              <Icon name="link" size={22} />
+              <p>{t('draftSaveFirstHint')}</p>
+              {onSaveDraft && (
+                <button type="button" className="btn primary xs" onClick={onSaveDraft}>
+                  <Icon name="check" size={11} /> {t('draftSaveBtn')}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="ni-body">
             <section className="ni-sec">
               <div className="ni-sec-hd">
                 <span>
@@ -309,7 +335,7 @@ export function NoteRightDock({
               </section>
             )}
           </div>
-        )}
+        ))}
 
         {activeTab === 'outline' && (
           <div className="ni-body">
@@ -338,7 +364,7 @@ export function NoteRightDock({
         {activeTab === 'graph' && (
           <NoteGraphView
             vaultId={detail.meta.vaultId}
-            focusPath={detail.meta.path}
+            focusPath={isDraft ? null : detail.meta.path}
             src={src}
             version={version}
             onOpenNote={onOpenNote}

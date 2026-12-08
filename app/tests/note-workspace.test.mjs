@@ -27,6 +27,27 @@ import {
   tiptapDocToMarkdown,
 } from '../src/components/notes/noteMarkdown.ts';
 import { highlightSearchMatches } from '../src/components/notes/noteSearch.ts';
+import {
+  buildVirtualDraftDetail,
+  createDraft,
+  deriveDraftDefaultSaveTitle,
+  deriveDraftTabTitle,
+  draftToRawMarkdown,
+  getDraft,
+  getRememberedDraftPath,
+  isDraftNotePath,
+  listDraftsForVault,
+  parseDraftFrontmatter,
+  patchDraftFromRaw,
+  patchDraftProperties,
+  removeDraft,
+  resetDraftStoreForTests,
+  serializeDraftFrontmatter,
+  setRememberedDraftPath,
+  stripFrontmatterKeys,
+  toggleDraftCheckboxLine,
+  updateDraft,
+} from '../src/components/notes/noteDrafts.ts';
 
 describe('noteWorkspace tabs, history, rename propagation & stats', () => {
   it('opens, pins, closes, and reorders tabs while keeping pinned tabs left', () => {
@@ -256,5 +277,191 @@ describe('noteMarkdown highlight & callout roundtrip and search match highlighti
     const parts = highlightSearchMatches('Obsidian Graph and Backlinks', 'graph backlinks');
     const hits = parts.filter((p) => p.hit).map((p) => p.text.toLowerCase());
     assert.deepEqual(hits, ['graph', 'backlinks']);
+  });
+});
+
+describe('noteDrafts in-memory unsaved draft model & tab protection', () => {
+  it('never overwrites an active draft tab or pushes discarded drafts to closedStack', () => {
+    const tabs = [{ path: 'A.md' }, { path: '__draft__:1' }];
+    const opened = openNoteTab(tabs, 'B.md', { currentPath: '__draft__:1', inNewTab: false });
+    assert.deepEqual(
+      opened.map((t) => t.path),
+      ['A.md', '__draft__:1', 'B.md'],
+    );
+
+    const closed = closeNoteTab(opened, '__draft__:1', '__draft__:1', ['Old.md']);
+    assert.deepEqual(
+      closed.tabs.map((t) => t.path),
+      ['A.md', 'B.md'],
+    );
+    assert.equal(closed.activePath, 'B.md');
+    assert.deepEqual(closed.closedStack, ['Old.md']);
+  });
+
+  it('tracks untouched vs dirty drafts, roundtrips properties/raw/checkboxes, and derives smart save titles', () => {
+    resetDraftStoreForTests();
+    const d1 = createDraft({
+      src: '',
+      vaultId: 'default',
+      folder: 'Specs',
+      title: '',
+      body: '## Kickoff Notes\n\n- [ ] Review architecture\n- [x] Sync team\n',
+      properties: { status: 'todo', tags: ['prd', 'q4'] },
+    });
+
+    assert.equal(isDraftNotePath(d1.id), true);
+    assert.equal(isDraftNotePath('Specs/Note.md'), false);
+    assert.equal(d1.dirty, false);
+    assert.equal(deriveDraftTabTitle(d1, 'Untitled'), 'Untitled 1');
+    assert.equal(deriveDraftDefaultSaveTitle(d1, 'Untitled'), 'Kickoff Notes');
+
+    // Properties & body are serialized cleanly into raw markdown
+    assert.equal(
+      d1.raw,
+      draftToRawMarkdown({ status: 'todo', tags: ['prd', 'q4'] }, '## Kickoff Notes\n\n- [ ] Review architecture\n- [x] Sync team\n'),
+    );
+
+    // Virtual NoteDetail reflects outline, tags, status, and checkbox counts
+    const detail = buildVirtualDraftDetail(d1);
+    assert.equal(detail.meta.path, d1.id);
+    assert.equal(detail.meta.folder, 'Specs');
+    assert.equal(detail.meta.status, 'todo');
+    assert.deepEqual(detail.meta.tags, ['prd', 'q4']);
+    assert.equal(detail.meta.checksDone, 1);
+    assert.equal(detail.meta.checksTotal, 2);
+    assert.equal(detail.outline.length, 1);
+    assert.equal(detail.outline[0].text, 'Kickoff Notes');
+
+    // Patching properties marks draft dirty and updates YAML in raw
+    const updated = updateDraft(d1.id, (cur) => patchDraftProperties(cur, { priority: 'high', status: null }));
+    assert.ok(updated);
+    assert.equal(updated.dirty, true);
+    assert.equal(updated.properties.priority, 'high');
+    assert.equal(updated.properties.status, undefined);
+    assert.ok(updated.raw.includes('priority: high'));
+    assert.ok(!updated.raw.includes('status: todo'));
+
+    // Source-mode raw edit re-parses modified frontmatter cleanly
+    const rawEdited = patchDraftFromRaw(
+      updated,
+      '---\npriority: low\ntags:\n  - draft\n---\n## Kickoff Notes\n\n- [ ] Review architecture\n- [x] Sync team\n',
+    );
+    assert.equal(rawEdited.properties.priority, 'low');
+    assert.deepEqual(rawEdited.properties.tags, ['draft']);
+
+    // Read-mode checkbox toggle updates draft raw in-memory
+    const checkLine = rawEdited.raw.split('\n').findIndex((l) => l.includes('- [ ] Review architecture')) + 1;
+    const toggled = toggleDraftCheckboxLine(rawEdited, checkLine, true);
+    assert.ok(toggled.raw.includes('- [x] Review architecture'));
+
+    // Module-level vault list and remembered active draft survive Notes <-> Chat switches
+    setRememberedDraftPath('', 'default', d1.id);
+    assert.equal(getRememberedDraftPath('', 'default'), d1.id);
+    assert.equal(listDraftsForVault('', 'default').length, 1);
+    assert.equal(listDraftsForVault('', 'other').length, 0);
+
+    removeDraft(d1.id);
+    assert.equal(getDraft(d1.id), null);
+    assert.equal(getRememberedDraftPath('', 'default'), null);
+  });
+
+  it('keeps template previews untouched (dirty=false) until edited and falls back cleanly on blank body', () => {
+    resetDraftStoreForTests();
+    const blank = createDraft({ src: '', vaultId: 'default' });
+    assert.equal(blank.dirty, false);
+    assert.equal(deriveDraftDefaultSaveTitle(blank, 'Untitled'), 'Untitled 1');
+
+    const tpl = createDraft({
+      src: '',
+      vaultId: 'default',
+      title: 'PRD - 2026-12-08',
+      body: '## Background & Goal\n',
+      properties: { status: 'todo', tags: ['prd'] },
+    });
+    assert.equal(tpl.dirty, false);
+    assert.equal(deriveDraftTabTitle(tpl, 'Untitled'), 'PRD - 2026-12-08');
+    assert.equal(deriveDraftDefaultSaveTitle(tpl, 'Untitled'), 'PRD - 2026-12-08');
+    resetDraftStoreForTests();
+  });
+
+  it('preserves body --- dividers in Live mode and preserves YAML comments/nesting/escapes cleanly', () => {
+    resetDraftStoreForTests();
+
+    // 1. Body-only horizontal rules `---` must never be misclassified as YAML frontmatter in Live mode
+    const blank = createDraft({ src: '', vaultId: 'default' });
+    const withRules = patchDraftFromRaw(
+      blank,
+      '---\nKeep this paragraph intact\n---\n\nTail text\n',
+      { preserveFrontmatterBoundary: true },
+    );
+    assert.equal(withRules.frontmatterPrefix, '');
+    assert.equal(withRules.body, '---\nKeep this paragraph intact\n---\n\nTail text\n');
+    const detailWithRules = buildVirtualDraftDetail(withRules);
+    assert.equal(detailWithRules.frontmatterLines, 0);
+    assert.equal(detailWithRules.raw, detailWithRules.body);
+
+    // Patching properties afterwards keeps the entire horizontal-rule body untouched
+    const withProps = patchDraftProperties(withRules, { status: 'todo' });
+    assert.ok(withProps.body.includes('Keep this paragraph intact'));
+    assert.ok(withProps.raw.startsWith('---\nstatus: todo\n---\n---\nKeep this paragraph intact'));
+
+    // 2. Single-pass YAML unescaping (`C:\\new` stays `C:\new`, not newline), `-` prefix quoting, \r escaping, nested objects
+    const serialized = serializeDraftFrontmatter({
+      path: 'C:\\new\\file',
+      dash: '- item',
+      cr: 'line1\r\nline2',
+      meta: { owner: 'alice', flags: ['fast', 'safe'] },
+    });
+    assert.ok(serialized.includes('path: "C:\\\\new\\\\file"'), `unexpected path serialization:\n${serialized}`);
+    assert.ok(serialized.includes('dash: "- item"'), `missing dash quotes:\n${serialized}`);
+    assert.ok(serialized.includes('cr: "line1\\r\\nline2"'), `missing CR escape:\n${serialized}`);
+    assert.ok(!serialized.includes('[object Object]'), `nested object leaked [object Object]:\n${serialized}`);
+    assert.ok(serialized.includes('meta:\n  owner: alice\n  flags:\n    - fast\n    - safe'));
+
+    const parsed = parseDraftFrontmatter(serialized);
+    assert.equal(parsed.path, 'C:\\new\\file');
+    assert.equal(parsed.dash, '- item');
+    assert.equal(parsed.cr, 'line1\r\nline2');
+
+    // 3. Vault template raw frontmatter stripping preserves comments & nested YAML while dropping title/created/updated
+    const rawTplFm = [
+      '---',
+      '# Template comment',
+      'title: Old Template Title',
+      'created: 2026-01-01',
+      'meta:',
+      '  team: core',
+      '  tier: 1',
+      'updated: 2026-01-02',
+      'tags:',
+      '  - rfc',
+      '---',
+      '',
+    ].join('\n');
+    const stripped = stripFrontmatterKeys(rawTplFm, ['title', 'created', 'updated']);
+    assert.ok(stripped.includes('# Template comment'));
+    assert.ok(stripped.includes('meta:\n  team: core\n  tier: 1'));
+    assert.ok(stripped.includes('tags:\n  - rfc'));
+    assert.ok(!stripped.includes('title:'));
+    assert.ok(!stripped.includes('created:'));
+    assert.ok(!stripped.includes('updated:'));
+
+    // Empty stripped prefix must never desync inherited scope properties from raw
+    const strippedOnlyMeta = stripFrontmatterKeys('---\ntitle: OnlyMeta\ncreated: 2026-01-01\n---\n', [
+      'title',
+      'created',
+      'updated',
+    ]);
+    assert.equal(strippedOnlyMeta, '');
+    const inheritedDraft = createDraft({
+      src: '',
+      vaultId: 'default',
+      properties: { status: 'todo' },
+      frontmatterPrefix: strippedOnlyMeta,
+      body: 'Body\n',
+    });
+    assert.ok(inheritedDraft.raw.startsWith('---\nstatus: todo\n---\nBody\n'));
+
+    resetDraftStoreForTests();
   });
 });

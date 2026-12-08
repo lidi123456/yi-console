@@ -24,6 +24,7 @@ export interface NoteDocStats {
 const MAX_TABS = 24;
 const MAX_HISTORY = 50;
 const MAX_CLOSED = 20;
+const DRAFT_PREFIX = '__draft__:';
 
 export function emptyHistory(): NoteHistoryStack {
   return { back: [], forward: [] };
@@ -40,7 +41,7 @@ export function openNoteTab(
   if (tabs.some((t) => t.path === clean)) return [...tabs];
 
   const next = [...tabs];
-  if (!opts?.inNewTab && opts?.currentPath) {
+  if (!opts?.inNewTab && opts?.currentPath && !opts.currentPath.startsWith(DRAFT_PREFIX)) {
     const idx = next.findIndex((t) => t.path === opts.currentPath && !t.pinned);
     if (idx >= 0) {
       next[idx] = { path: clean };
@@ -48,9 +49,9 @@ export function openNoteTab(
     }
   }
   next.push({ path: clean });
-  // Trim oldest unpinned tab if exceeding MAX_TABS
+  // Trim oldest unpinned non-draft tab if exceeding MAX_TABS
   if (next.length > MAX_TABS) {
-    const dropIdx = next.findIndex((t) => !t.pinned && t.path !== clean);
+    const dropIdx = next.findIndex((t) => !t.pinned && !t.path.startsWith(DRAFT_PREFIX) && t.path !== clean);
     if (dropIdx >= 0) next.splice(dropIdx, 1);
   }
   return next;
@@ -80,7 +81,9 @@ export function closeNoteTab(
     if (nextTabs.length === 0) nextActive = null;
     else nextActive = nextTabs[Math.min(idx, nextTabs.length - 1)].path;
   }
-  const nextClosed = [targetPath, ...closedStack.filter((p) => p !== targetPath)].slice(0, MAX_CLOSED);
+  const nextClosed = targetPath.startsWith(DRAFT_PREFIX)
+    ? [...closedStack]
+    : [targetPath, ...closedStack.filter((p) => p !== targetPath)].slice(0, MAX_CLOSED);
   return { tabs: nextTabs, activePath: nextActive, closedStack: nextClosed };
 }
 

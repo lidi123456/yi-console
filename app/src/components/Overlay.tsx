@@ -27,6 +27,18 @@ interface ConfirmReq {
   resolve: (v: boolean) => void;
 }
 
+export type ChoiceResult = 'primary' | 'secondary' | 'cancel';
+
+interface ChoiceReq {
+  kind: 'choice';
+  title: string;
+  message?: string;
+  primaryText: string;
+  secondaryText: string;
+  secondaryDanger?: boolean;
+  resolve: (v: ChoiceResult) => void;
+}
+
 export interface MenuItem {
   label: string;
   icon?: string;
@@ -46,7 +58,7 @@ interface MenuReq {
   items: (MenuItem | '-')[];
 }
 
-let dialog: TextReq | ConfirmReq | null = null;
+let dialog: TextReq | ConfirmReq | ChoiceReq | null = null;
 let menu: MenuReq | null = null;
 const subs = new Set<() => void>();
 let version = 0;
@@ -77,6 +89,19 @@ export function askConfirm(o: { title: string; message?: string; okText?: string
   });
 }
 
+export function askChoice(o: {
+  title: string;
+  message?: string;
+  primaryText: string;
+  secondaryText: string;
+  secondaryDanger?: boolean;
+}) {
+  return new Promise<ChoiceResult>((resolve) => {
+    dialog = { kind: 'choice', ...o, resolve } as ChoiceReq;
+    bump();
+  });
+}
+
 export function openMenu(e: { clientX: number; clientY: number; preventDefault?: () => void }, items: (MenuItem | '-')[]) {
   e.preventDefault?.();
   const list = items.filter((x, i, a) => x !== '-' || (i > 0 && a[i - 1] !== '-' && i < a.length - 1));
@@ -92,7 +117,7 @@ const closeMenu = () => {
   }
 };
 
-function Dialog({ d }: { d: TextReq | ConfirmReq }) {
+function Dialog({ d }: { d: TextReq | ConfirmReq | ChoiceReq }) {
   const [v, setV] = useState(d.kind === 'text' ? d.value : '');
   const input = useRef<HTMLInputElement>(null);
   const ok = useRef<HTMLButtonElement>(null);
@@ -106,7 +131,13 @@ function Dialog({ d }: { d: TextReq | ConfirmReq }) {
     dialog = null;
     bump();
     if (d.kind === 'text') d.resolve(yes ? v : null);
+    else if (d.kind === 'choice') d.resolve(yes ? 'primary' : 'cancel');
     else d.resolve(yes);
+  };
+  const chooseSecondary = () => {
+    dialog = null;
+    bump();
+    if (d.kind === 'choice') d.resolve('secondary');
   };
   const cancelRef = useRef(() => done(false));
   cancelRef.current = () => done(false);
@@ -129,7 +160,10 @@ function Dialog({ d }: { d: TextReq | ConfirmReq }) {
         role="dialog"
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.nativeEvent.isComposing && (d.kind === 'confirm' || v.trim())) {
+          if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+          // Let focused buttons trigger their own native onClick (prevents hijacking Tab-focused secondary/cancel buttons)
+          if (e.target instanceof HTMLButtonElement) return;
+          if (d.kind !== 'text' || v.trim()) {
             e.preventDefault();
             done(true);
           }
@@ -149,7 +183,7 @@ function Dialog({ d }: { d: TextReq | ConfirmReq }) {
           ) : (
             <>
               <div className="dlg-title">{d.title}</div>
-              {d.kind === 'confirm' && d.message && <div className="dlg-msg">{d.message}</div>}
+              {(d.kind === 'confirm' || d.kind === 'choice') && d.message && <div className="dlg-msg">{d.message}</div>}
             </>
           )}
           {d.kind === 'text' && (
@@ -163,14 +197,28 @@ function Dialog({ d }: { d: TextReq | ConfirmReq }) {
           <button className="btn" onClick={() => done(false)}>
             {t('cancel')}
           </button>
-          <button
-            ref={ok}
-            className={`btn ${d.kind === 'confirm' && d.danger ? 'danger' : 'primary'}`}
-            disabled={d.kind === 'text' && !v.trim()}
-            onClick={() => done(true)}
-          >
-            {d.okText}
-          </button>
+          {d.kind === 'choice' ? (
+            <>
+              <button
+                className={`btn ${d.secondaryDanger ? 'danger' : ''}`}
+                onClick={chooseSecondary}
+              >
+                {d.secondaryText}
+              </button>
+              <button ref={ok} className="btn primary" onClick={() => done(true)}>
+                {d.primaryText}
+              </button>
+            </>
+          ) : (
+            <button
+              ref={ok}
+              className={`btn ${d.kind === 'confirm' && d.danger ? 'danger' : 'primary'}`}
+              disabled={d.kind === 'text' && !v.trim()}
+              onClick={() => done(true)}
+            >
+              {d.okText}
+            </button>
+          )}
         </div>
       </div>
     </div>

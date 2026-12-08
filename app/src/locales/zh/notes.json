@@ -405,5 +405,18 @@
   "wikilinkEdit": "编辑双链",
   "wikilinkTargetPh": "目标笔记标题或路径…",
   "wikilinkAliasPh": "显示别名（可选）…",
-  "wikilinkPreviewMissing": "目标笔记尚未创建，点击可立即新建。"
+  "wikilinkPreviewMissing": "目标笔记尚未创建，点击可立即新建。",
+  "draftBadge": "未保存草稿",
+  "draftUnsaved": "未保存",
+  "draftSaveTo": "保存到",
+  "draftDiscard": "放弃",
+  "draftSaveBtn": "保存",
+  "draftSaveTitlePrompt": "保存笔记",
+  "draftSaveTitleLabel": "笔记标题（保存到 {{folder}}）",
+  "draftCloseTitle": "是否保存「{{title}}」的更改？",
+  "draftCloseMultiTitle_other": "是否保存 {{count}} 篇未保存草稿？",
+  "draftCloseMessage": "该草稿尚未保存到本地磁盘，直接关闭将丢失未保存内容。",
+  "draftDontSave": "不保存",
+  "draftUntitledPrefix": "未命名",
+  "draftSaveFirstHint": "请先保存草稿后再使用 AI 旁路或历史版本。"
 }

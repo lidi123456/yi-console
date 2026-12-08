@@ -24,6 +24,15 @@ import { NoteFindBar, type NoteFindBarHandle } from './NoteFindBar';
 import { NoteFloatingToc } from './NoteFloatingToc';
 import { PropertiesPanel } from './PropertiesPanel';
 import { computeNoteDiff, mergeFrontmatterWithBody, splitFrontmatter } from './noteDiff';
+import {
+  buildVirtualDraftDetail,
+  deriveDraftTabTitle,
+  isDraftNotePath,
+  patchDraftFromRaw,
+  patchDraftProperties,
+  toggleDraftCheckboxLine,
+  type NoteDraft,
+} from './noteDrafts';
 import { EMPTY_FIND_STATE, type NoteFindQuery, type NoteFindState } from './noteSearch';
 import { computeNoteStats } from './noteWorkspace';
 
@@ -50,6 +59,12 @@ export interface NoteDocumentPaneProps {
   vaultId: string;
   vaultName: string;
   notePath: string | null;
+  draft?: NoteDraft | null;
+  folders?: { path: string; label: string }[];
+  savingDraft?: boolean;
+  onUpdateDraft?: (draftId: string, updater: (cur: NoteDraft) => NoteDraft) => void;
+  onSaveDraft?: (draftId: string) => void;
+  onDiscardDraft?: (draftId: string) => void;
   version: number;
   editorMode: NoteEditorMode;
   wideCanvas: boolean;
@@ -98,6 +113,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     vaultId,
     vaultName,
     notePath,
+    draft = null,
+    folders = [],
+    savingDraft = false,
+    onUpdateDraft,
+    onSaveDraft,
+    onDiscardDraft,
     version,
     editorMode,
     wideCanvas,
@@ -164,8 +185,17 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   const editorRef = useRef<NoteEditorHandle>(null);
   const findBarRef = useRef<NoteFindBarHandle>(null);
 
+  const isDraft = Boolean(draft && notePath && draft.id === notePath);
+  const virtualDraftDetail = useMemo(
+    () => (isDraft && draft ? buildVirtualDraftDetail(draft) : null),
+    [isDraft, draft],
+  );
+  const activeDetail = isDraft ? virtualDraftDetail : detail;
+  const draftRef = useRef<NoteDraft | null>(draft);
+  draftRef.current = isDraft ? draft : null;
+
   const detailRef = useRef<NoteDetail | null>(null);
-  detailRef.current = detail;
+  detailRef.current = activeDetail;
   const titleCommitRef = useRef(false);
   const saveTimerRef = useRef<number | null>(null);
   const draftRawRef = useRef<{ src: string; vaultId: string; path: string; raw: string; etag: string } | null>(null);
@@ -182,10 +212,10 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   const isConflictError = (e: unknown) =>
     rpcErrorCode(e) === RPC_ERR.CONFLICT || rpcErrorDetail(e)?.key === 'notes.conflict';
 
-  // Keep parent informed of the loaded detail for Right Dock sync
+  // Keep parent informed of the loaded detail (or virtual draft detail) for Right Dock sync
   useEffect(() => {
-    onDetailChange?.(detail);
-  }, [detail, onDetailChange]);
+    onDetailChange?.(activeDetail);
+  }, [activeDetail, onDetailChange]);
 
   // Auto-size multi-line title textarea height cleanly whenever draft changes
   const resizeTitleTextarea = useCallback(() => {
@@ -280,8 +310,9 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   const loadDetail = useCallback(
     async (targetPath: string | null, force = false) => {
       const seq = ++loadSeqRef.current;
-      if (!targetPath) {
+      if (!targetPath || isDraftNotePath(targetPath)) {
         setDetail(null);
+        setSaveState('idle');
         return;
       }
       const reqKey = `${src}::${vaultId}::${targetPath}`;
@@ -318,7 +349,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
 
   // Reload active note on external vault change
   useEffect(() => {
-    if (!notePath) return;
+    if (!notePath || isDraftNotePath(notePath)) return;
     const reqKey = `${src}::${vaultId}::${notePath}`;
     if (
       draftRawRef.current &&
@@ -342,15 +373,16 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   }, [version]);
 
   useEffect(() => {
-    setTitleDraft(detail?.meta.title ?? '');
-  }, [detail?.meta.vaultId, detail?.meta.path, detail?.meta.title]);
+    const next = activeDetail?.meta.title ?? '';
+    setTitleDraft((cur) => (cur === next ? cur : next));
+  }, [activeDetail?.meta.vaultId, activeDetail?.meta.path, activeDetail?.meta.title]);
 
-  // Focus & select inline title right after instant create
+  // Focus & select inline title right after instant create / draft creation
   const lastFocusSeqRef = useRef(0);
   useEffect(() => {
-    if (!focusTitleSignal || !detail) return;
+    if (!focusTitleSignal || !activeDetail) return;
     if (focusTitleSignal.seq === lastFocusSeqRef.current) return;
-    if (focusTitleSignal.path !== detail.meta.path) return;
+    if (focusTitleSignal.path !== activeDetail.meta.path) return;
     lastFocusSeqRef.current = focusTitleSignal.seq;
     window.requestAnimationFrame(() => {
       const el = titleRef.current;
@@ -359,12 +391,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
         el.select();
       }
     });
-  }, [focusTitleSignal, detail]);
+  }, [focusTitleSignal, activeDetail]);
 
   // Restore scroll position per pane+note
   useEffect(() => {
-    if (!detail) return;
-    const key = `${paneId}::${src}::${detail.meta.vaultId}::${detail.meta.path}`;
+    if (!activeDetail) return;
+    const key = `${paneId}::${src}::${activeDetail.meta.vaultId}::${activeDetail.meta.path}`;
     const savedTop = scrollTopByNote.get(key);
     if (typeof savedTop === 'number' && savedTop > 0) {
       window.requestAnimationFrame(() => {
@@ -373,7 +405,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     } else if (docScrollRef.current) {
       docScrollRef.current.scrollTop = 0;
     }
-  }, [paneId, src, detail?.meta.vaultId, detail?.meta.path]);
+  }, [paneId, src, activeDetail?.meta.vaultId, activeDetail?.meta.path]);
 
   const openNoteFind = useCallback((expandReplace = false) => {
     if (!detailRef.current) return;
@@ -404,7 +436,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   }, []);
 
   useEffect(() => {
-    if (!findOpen || !detail) return;
+    if (!findOpen || !activeDetail) return;
     const id = window.requestAnimationFrame(() => {
       const next = editorRef.current?.setFindQuery(findQueryRef.current, { jump: true });
       if (next) setFindState(next);
@@ -417,8 +449,8 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     findQuery.wholeWord,
     findQuery.regexp,
     editorMode,
-    detail?.meta.vaultId,
-    detail?.meta.path,
+    activeDetail?.meta.vaultId,
+    activeDetail?.meta.path,
   ]);
 
   useImperativeHandle(
@@ -452,6 +484,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
 
   const handleChangeRaw = useCallback(
     (nextRaw: string) => {
+      const curDraftObj = draftRef.current;
+      if (curDraftObj && onUpdateDraft) {
+        const preserveFrontmatterBoundary = editorModeRef.current !== 'source';
+        onUpdateDraft(curDraftObj.id, (cur) => patchDraftFromRaw(cur, nextRaw, { preserveFrontmatterBoundary }));
+        return;
+      }
       const curDetail = detailRef.current;
       if (!curDetail) return;
       const path = curDetail.meta.path;
@@ -471,10 +509,15 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
         if (cur) void commitSave(cur.path, cur.raw, cur.etag, cur.vaultId, cur.src);
       }, 480);
     },
-    [src, commitSave],
+    [src, commitSave, onUpdateDraft],
   );
 
   const handlePatchProperties = async (patch: Record<string, unknown>) => {
+    const curDraftObj = draftRef.current;
+    if (curDraftObj && onUpdateDraft) {
+      onUpdateDraft(curDraftObj.id, (cur) => patchDraftProperties(cur, patch));
+      return;
+    }
     if (!detail) return;
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
@@ -543,6 +586,17 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   };
 
   const commitInlineTitle = async () => {
+    const curDraftObj = draftRef.current;
+    if (curDraftObj && onUpdateDraft) {
+      const clean = titleDraft.replace(/\r?\n/g, ' ').trim();
+      if (clean !== titleDraft) setTitleDraft(clean);
+      if (clean !== curDraftObj.title) {
+        onUpdateDraft(curDraftObj.id, (cur) =>
+          cur.title === clean ? cur : { ...cur, title: clean, dirty: true, updatedAt: Date.now() },
+        );
+      }
+      return;
+    }
     const curDetail = detailRef.current;
     if (!curDetail || titleCommitRef.current) return;
     const clean = titleDraft.replace(/\r?\n/g, ' ').trim();
@@ -617,9 +671,9 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
   };
 
   const activeDiffSummary = useMemo(() => {
-    if (!detail || !pendingWrite || !pendingProposedRaw) return null;
-    return computeNoteDiff(detail.raw, pendingProposedRaw);
-  }, [detail, pendingWrite, pendingProposedRaw]);
+    if (!activeDetail || !pendingWrite || !pendingProposedRaw) return null;
+    return computeNoteDiff(activeDetail.raw, pendingProposedRaw);
+  }, [activeDetail, pendingWrite, pendingProposedRaw]);
 
   const assetRev = useNotesState((s) => s.assetRev);
   const isBoardPending = Boolean(
@@ -634,20 +688,26 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       return;
     }
     let alive = true;
-    void loadNoteAssetUrl(pendingWrite.vaultId, pendingWrite.assetRelPath, detail?.meta.path, src).then((u) => {
+    void loadNoteAssetUrl(
+      pendingWrite.vaultId,
+      pendingWrite.assetRelPath,
+      activeDetail && !isDraftNotePath(activeDetail.meta.path) ? activeDetail.meta.path : undefined,
+      src,
+    ).then((u) => {
       if (alive) setPendingBeforeBoardUrl(u);
     });
     return () => {
       alive = false;
     };
-  }, [isBoardPending, pendingWrite?.pendingId, pendingWrite?.op, pendingWrite?.vaultId, pendingWrite?.assetRelPath, detail?.meta.path, src, assetRev]);
+  }, [isBoardPending, pendingWrite?.pendingId, pendingWrite?.op, pendingWrite?.vaultId, pendingWrite?.assetRelPath, activeDetail?.meta.path, src, assetRev]);
 
-  const docStats = useMemo(() => computeNoteStats(detail?.body ?? ''), [detail?.body]);
+  const docStats = useMemo(() => computeNoteStats(activeDetail?.body ?? ''), [activeDetail?.body]);
   const allTagNames = useMemo(() => allTags.map((x) => x.tag), [allTags]);
   const folderParts = useMemo(
-    () => (detail?.meta.folder ? detail.meta.folder.split('/').filter(Boolean) : []),
-    [detail?.meta.folder],
+    () => (activeDetail?.meta.folder ? activeDetail.meta.folder.split('/').filter(Boolean) : []),
+    [activeDetail?.meta.folder],
   );
+  const displayCrumbTitle = isDraft && draft ? deriveDraftTabTitle(draft, t('draftUntitledPrefix')) : activeDetail?.meta.title ?? '';
 
   const modeLabel =
     editorMode === 'source' ? t('modeSource') : editorMode === 'read' ? t('modeRead') : t('modeLive');
@@ -658,7 +718,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       data-pane={paneId}
       onMouseDown={onFocusPane}
     >
-      {!detail ? (
+      {!activeDetail ? (
         <div className="ne-empty">
           <Icon name="note" size={28} />
           <p>{t('selectNoteHint', { mod: MOD })}</p>
@@ -745,12 +805,12 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   titleRef.current?.select();
                 }}
               >
-                {detail.meta.title}
+                {displayCrumbTitle}
               </button>
             </nav>
 
-            <span className={`ne-save-dot hide-mobile ${saveState}`}>
-              {saveState === 'saving' ? t('saving') : saveState === 'saved' ? t('saved') : ''}
+            <span className={`ne-save-dot hide-mobile ${isDraft ? 'draft' : saveState}`}>
+              {isDraft ? t('draftUnsaved') : saveState === 'saving' ? t('saving') : saveState === 'saved' ? t('saved') : ''}
             </span>
 
             <div className="ne-hist-group">
@@ -818,15 +878,68 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 className="icon-btn ne-hist-btn"
                 title={t('more')}
                 aria-label={t('more')}
-                onClick={(e) => onOpenOverflowMenu(e, detail)}
+                onClick={(e) => onOpenOverflowMenu(e, activeDetail)}
               >
                 <Icon name="more" size={15} />
               </button>
             </div>
           </div>
 
+          {/* Unsaved Draft Prompt Bar: folder destination + 1-click Save (Ctrl/Cmd+S) + Discard */}
+          {isDraft && draft && (
+            <div className="ne-draft-bar" data-draft-id={draft.id}>
+              <span className="ne-draft-info">
+                <span className="ne-draft-dot" aria-hidden="true" />
+                <span>{t('draftBadge')}</span>
+              </span>
+              <label className="ne-draft-folder">
+                <span className="ne-draft-folder-lbl">{t('draftSaveTo')}</span>
+                <select
+                  className="ne-draft-folder-sel"
+                  aria-label={t('draftSaveTo')}
+                  value={draft.folder}
+                  onChange={(e) => {
+                    const nextFolder = e.target.value;
+                    onUpdateDraft?.(draft.id, (cur) =>
+                      cur.folder === nextFolder ? cur : { ...cur, folder: nextFolder, updatedAt: Date.now() },
+                    );
+                  }}
+                >
+                  <option value="">{t('vaultRoot')}</option>
+                  {draft.folder && !folders.some((f) => f.path === draft.folder) && (
+                    <option value={draft.folder}>{draft.folder}</option>
+                  )}
+                  {folders.map((f) => (
+                    <option key={f.path} value={f.path}>
+                      {f.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="ne-draft-acts">
+                <button
+                  type="button"
+                  className="btn ghost xs"
+                  disabled={savingDraft}
+                  onClick={() => onDiscardDraft?.(draft.id)}
+                >
+                  {t('draftDiscard')}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary xs"
+                  disabled={savingDraft}
+                  onClick={() => onSaveDraft?.(draft.id)}
+                >
+                  <Icon name="check" size={11} />
+                  <span>{`${t('draftSaveBtn')} (${MOD}+S)`}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* External Disk Conflict Banner */}
-          {saveState === 'conflict' && (
+          {!isDraft && saveState === 'conflict' && (
             <div className="ne-conflict-bar">
               <span>{t('conflictBanner')}</span>
               <div className="ne-conflict-acts">
@@ -840,7 +953,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                     }
                     draftRawRef.current = null;
                     setSaveState('idle');
-                    void loadDetail(detail.meta.path, true);
+                    void loadDetail(activeDetail.meta.path, true);
                   }}
                 >
                   {t('conflictReload')}
@@ -967,7 +1080,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
             )}
             {!narrow && !hideFloatingToc && !isSplit && editorMode !== 'source' && (
               <NoteFloatingToc
-                body={detail.body}
+                body={activeDetail.body}
                 scrollRef={docScrollRef}
                 belowFind={findOpen}
                 onJumpHeading={(idx) => scrollToHeadingIndex(idx)}
@@ -978,7 +1091,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
               className="ne-doc-scroll"
               onScroll={(e) => {
                 scrollTopByNote.set(
-                  `${paneId}::${src}::${detail.meta.vaultId}::${detail.meta.path}`,
+                  `${paneId}::${src}::${activeDetail.meta.vaultId}::${activeDetail.meta.path}`,
                   e.currentTarget.scrollTop,
                 );
               }}
@@ -991,8 +1104,16 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   value={titleDraft}
                   placeholder={t('titlePlaceholder')}
                   aria-label={t('titlePlaceholder')}
-                  title={detail.meta.path}
-                  onChange={(e) => setTitleDraft(e.target.value)}
+                  title={isDraft ? displayCrumbTitle : activeDetail.meta.path}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setTitleDraft(nextVal);
+                    if (isDraft && draft && onUpdateDraft) {
+                      onUpdateDraft(draft.id, (cur) =>
+                        cur.title === nextVal ? cur : { ...cur, title: nextVal, dirty: true, updatedAt: Date.now() },
+                      );
+                    }
+                  }}
                   onBlur={() => void commitInlineTitle()}
                   onKeyDown={(e) => {
                     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
@@ -1003,15 +1124,15 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                       });
                     } else if (e.key === 'Escape') {
                       e.preventDefault();
-                      setTitleDraft(detail.meta.title);
+                      if (!isDraft) setTitleDraft(activeDetail.meta.title);
                       e.currentTarget.blur();
                     }
                   }}
                 />
 
                 <PropertiesPanel
-                  meta={detail.meta}
-                  properties={detail.properties}
+                  meta={activeDetail.meta}
+                  properties={activeDetail.properties}
                   allTags={allTags}
                   onPatch={(p) => void handlePatchProperties(p)}
                 />
@@ -1019,17 +1140,21 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                 <NoteEditor
                   ref={editorRef}
                   src={src}
-                  detail={detail}
+                  detail={activeDetail}
                   mode={editorMode}
                   allNotes={allNotes}
                   allTags={allTagNames}
                   jumpLine={jumpLine}
-                  pendingWrite={pendingProposedRaw ? pendingWrite : null}
-                  pendingProposedRaw={pendingProposedRaw}
+                  pendingWrite={!isDraft && pendingProposedRaw ? pendingWrite : null}
+                  pendingProposedRaw={!isDraft ? pendingProposedRaw : null}
                   onChangeRaw={handleChangeRaw}
                   onOpenWikilink={onOpenWikilink}
                   onToggleReadCheck={(line, checked) => {
-                    void notesCall('notes.toggleCheck', { vaultId, path: detail.meta.path, line, checked }, src).catch(errorToast);
+                    if (isDraft && draft && onUpdateDraft) {
+                      onUpdateDraft(draft.id, (cur) => toggleDraftCheckboxLine(cur, line, checked));
+                      return;
+                    }
+                    void notesCall('notes.toggleCheck', { vaultId, path: activeDetail.meta.path, line, checked }, src).catch(errorToast);
                   }}
                   onExtractSelection={onExtractSelection}
                   onAskAiSelection={onAskAiSelection}
@@ -1041,11 +1166,11 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
                   whiteboardTrigger={whiteboardTrigger}
                 />
 
-                {detail.backlinks.length > 0 && (
+                {!isDraft && activeDetail.backlinks.length > 0 && (
                   <section className="ne-backlinks-foot">
-                    <div className="ne-bl-hd">{`${t('backlinks')} · ${detail.backlinks.length}`}</div>
+                    <div className="ne-bl-hd">{`${t('backlinks')} · ${activeDetail.backlinks.length}`}</div>
                     <div className="ne-bl-list">
-                      {detail.backlinks.map((bl, idx) => (
+                      {activeDetail.backlinks.map((bl, idx) => (
                         <button
                           key={`${bl.sourcePath}:${bl.line}:${idx}`}
                           type="button"
@@ -1082,13 +1207,20 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
               )}
             </div>
             <div className="ne-status-right">
-              <button
-                type="button"
-                className="ne-status-btn"
-                onClick={onClickStatusBacklinks}
-              >
-                {t('statusBacklinks', { count: detail.backlinks.length })}
-              </button>
+              {isDraft ? (
+                <span className="ne-status-draft">
+                  <span className="ne-draft-dot" aria-hidden="true" />
+                  <span>{t('draftBadge')}</span>
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="ne-status-btn"
+                  onClick={onClickStatusBacklinks}
+                >
+                  {t('statusBacklinks', { count: activeDetail.backlinks.length })}
+                </button>
+              )}
               <span className="ne-status-dot">·</span>
               <button
                 type="button"

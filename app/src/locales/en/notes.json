@@ -414,5 +414,19 @@
   "wikilinkEdit": "Edit link",
   "wikilinkTargetPh": "Target note title or path…",
   "wikilinkAliasPh": "Display alias (optional)…",
-  "wikilinkPreviewMissing": "Note does not exist yet — click to create it."
+  "wikilinkPreviewMissing": "Note does not exist yet — click to create it.",
+  "draftBadge": "Unsaved draft",
+  "draftUnsaved": "Unsaved",
+  "draftSaveTo": "Save to",
+  "draftDiscard": "Discard",
+  "draftSaveBtn": "Save",
+  "draftSaveTitlePrompt": "Save note",
+  "draftSaveTitleLabel": "Note title (saved to {{folder}})",
+  "draftCloseTitle": "Save changes to \"{{title}}\"?",
+  "draftCloseMultiTitle_one": "Save changes to {{count}} unsaved draft?",
+  "draftCloseMultiTitle_other": "Save changes to {{count}} unsaved drafts?",
+  "draftCloseMessage": "This draft has not been saved to disk yet.",
+  "draftDontSave": "Don't save",
+  "draftUntitledPrefix": "Untitled",
+  "draftSaveFirstHint": "Save this draft first to use AI Side-Chat or History."
 }

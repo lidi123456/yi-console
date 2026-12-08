@@ -34,6 +34,7 @@ import type { WhiteboardPreset } from './diagramTemplates';
 import { RichNoteEditor, type RichNoteEditorHandle } from './RichNoteEditor';
 import { createLivePreviewExtension, refreshAssetsEffect, wrapSelection } from './livePreview';
 import { computeNoteDiff, splitFrontmatter } from './noteDiff';
+import { isDraftNotePath } from './noteDrafts';
 import {
   EMPTY_FIND_STATE,
   NOTE_SEARCH_MAX_MATCHES,
@@ -419,9 +420,15 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     prefixLines: number;
     body: string;
   }>({ key: '', prefix: '', prefixLines: 0, body: '' });
+  const splitDetailRaw = (d: NoteDetail) => {
+    if (d.frontmatterLines === 0 && d.raw === d.body) {
+      return { prefix: '', body: d.body, prefixLines: 0 };
+    }
+    return splitFrontmatter(d.raw);
+  };
   if (lockedSplitRef.current.key !== sessionKey) {
     lastEmittedRawRef.current = null;
-    const fm = splitFrontmatter(detail.raw);
+    const fm = splitDetailRaw(detail);
     lockedSplitRef.current = {
       key: sessionKey,
       prefix: fm.prefix,
@@ -439,7 +446,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       body: detail.raw.startsWith(lockedPrefix) ? detail.raw.slice(lockedPrefix.length) : detail.raw,
     };
   } else {
-    const fm = splitFrontmatter(detail.raw);
+    const fm = splitDetailRaw(detail);
     lockedSplitRef.current = {
       ...lockedSplitRef.current,
       prefix: fm.prefix,
@@ -796,7 +803,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
           'notes.uploadAsset',
           {
             vaultId: originVault,
-            notePath: originPath,
+            notePath: isDraftNotePath(originPath) ? undefined : originPath,
             filename: file.name || 'pasted.png',
             dataBase64: b64,
             mimeType: file.type || 'image/png',
@@ -989,7 +996,12 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         el.dataset.whiteboardSrc = srcAttr;
         el.title = t('whiteboardEditTitle');
       }
-      void loadNoteAssetUrl(detail.meta.vaultId, srcAttr, detail.meta.path, src).then((url) => {
+      void loadNoteAssetUrl(
+        detail.meta.vaultId,
+        srcAttr,
+        isDraftNotePath(detail.meta.path) ? undefined : detail.meta.path,
+        src,
+      ).then((url) => {
         if (!alive || !url) return;
         const img = document.createElement('img');
         img.src = url;
@@ -1372,7 +1384,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
             key={whiteboardReq.reqId}
             src={src}
             vaultId={detail.meta.vaultId}
-            notePath={detail.meta.path}
+            notePath={isDraftNotePath(detail.meta.path) ? '' : detail.meta.path}
             editSrc={whiteboardReq.editSrc}
             preset={whiteboardReq.preset}
             initialMermaidCode={whiteboardReq.initialMermaidCode}
