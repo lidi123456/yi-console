@@ -833,6 +833,9 @@ pub struct CreateParams {
     /// Whether to preserve container cookies/cache when deleting this browser session (default true)
     #[serde(default)]
     pub browser_persist: Option<bool>,
+    /// Optional initial engine for `ToolKind::Browser` (defaults to `Native` locally; remote peers enforce `Cdp`)
+    #[serde(default)]
+    pub browser_engine: Option<BrowserEngine>,
 }
 
 impl Hub {
@@ -1635,8 +1638,9 @@ impl Hub {
                 profile_id: prof.id,
                 profile_name: prof.name,
                 color: prof.color,
-                // Always start in Native mode by default; user can switch to CDP anytime in-session.
-                engine: BrowserEngine::Native,
+                // Default to Native locally so Windows desktop gets zero-latency WebView2;
+                // remote peers pass/enforce Cdp in `server.rs`.
+                engine: p.browser_engine.unwrap_or(BrowserEngine::Native),
                 tabs: vec![BrowserTabState {
                     id: "tab-1".into(),
                     url: initial_url,
@@ -4166,7 +4170,17 @@ impl Hub {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn update_browser_session(self: &Arc<Self>, sid: &str, p: &Value) -> Result<SessionInfo> {
+        self.update_browser_session_for_peer(sid, p, true).await
+    }
+
+    pub async fn update_browser_session_for_peer(
+        self: &Arc<Self>,
+        sid: &str,
+        p: &Value,
+        local: bool,
+    ) -> Result<SessionInfo> {
         let rt = self.get(sid)?;
         let current = rt.info.lock().unwrap().clone();
         if current.tool != ToolKind::Browser {
@@ -4176,11 +4190,21 @@ impl Hub {
             .browser
             .clone()
             .ok_or_else(|| AppError::i18n("browser.missingProfileConfig", "Browser session is missing container configuration"))?;
-        let target_engine = match p.get("engine") {
-            Some(v) => serde_json::from_value::<BrowserEngine>(v.clone())
-                .map_err(|_| AppError::coded(error_codes::INVALID_PARAMS, "browser.invalidEngine", "Invalid browser engine"))?,
-            None => cur_meta.engine,
+        let requested_engine = match p.get("engine") {
+            Some(v) => Some(
+                serde_json::from_value::<BrowserEngine>(v.clone())
+                    .map_err(|_| AppError::coded(error_codes::INVALID_PARAMS, "browser.invalidEngine", "Invalid browser engine"))?,
+            ),
+            None => None,
         };
+        if !local && requested_engine == Some(BrowserEngine::Native) {
+            return Err(AppError::unsupported(
+                "browser.remoteNativeUnsupported",
+                "Remote hosts only support Host Chrome (CDP) browser mode",
+            )
+            .into());
+        }
+        let target_engine = requested_engine.unwrap_or(cur_meta.engine);
         let target_profile_id = p["profileId"]
             .as_str()
             .map(str::trim)

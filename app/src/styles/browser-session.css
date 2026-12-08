@@ -1776,3 +1776,27 @@
   flex-direction: column;
   gap: 1px;
 }
+
+.bs-err-card {
+  max-width: 460px;
+  margin: 0 auto;
+  gap: 8px;
+}
+
+.bs-err-msg {
+  color: var(--text-2);
+  word-break: break-word;
+}
+
+.bs-err-hint {
+  line-height: 1.5;
+}
+
+.bs-err-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+}

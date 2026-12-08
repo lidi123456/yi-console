@@ -590,7 +590,7 @@ where
                         .into()),
                 }
             } else {
-                dispatch_inner(&hub, None, &req.method, req.params).await
+                dispatch_inner(&hub, None, local, &req.method, req.params).await
             };
             let resp = match r {
                 Ok(result) => Response {
@@ -854,12 +854,13 @@ pub async fn dispatch(
     method: &str,
     p: Value,
 ) -> Result<Value> {
-    dispatch_inner(hub, Some(subs), method, p).await
+    dispatch_inner(hub, Some(subs), true, method, p).await
 }
 
 async fn dispatch_inner(
     hub: &Arc<Hub>,
     subs: Option<&Mutex<HashSet<String>>>,
+    local: bool,
     method: &str,
     p: Value,
 ) -> Result<Value> {
@@ -939,7 +940,7 @@ async fn dispatch_inner(
         }
         BROWSER_SESSION_UPDATE => {
             let sid = s(&p, "sessionId")?.to_string();
-            let info = hub.update_browser_session(&sid, &p).await?;
+            let info = hub.update_browser_session_for_peer(&sid, &p, local).await?;
             serde_json::to_value(info)?
         }
         BROWSER_SESSION_TABS => {
@@ -1314,7 +1315,17 @@ async fn dispatch_inner(
             serde_json::to_value(list)?
         }
         SESSION_CREATE => {
-            let params: CreateParams = serde_json::from_value(p)?;
+            let mut params: CreateParams = serde_json::from_value(p)?;
+            if !local && ToolKind::parse(&params.tool) == Some(ToolKind::Browser) {
+                if params.browser_engine == Some(BrowserEngine::Native) {
+                    return Err(AppError::unsupported(
+                        "browser.remoteNativeUnsupported",
+                        "Remote hosts only support Host Chrome (CDP) browser mode",
+                    )
+                    .into());
+                }
+                params.browser_engine = Some(BrowserEngine::Cdp);
+            }
             let clone_src = params
                 .browser_clone_from
                 .as_deref()
@@ -3459,5 +3470,91 @@ mod tests {
         assert!(after["live"].is_object(), "resp={after}");
         assert!(after["live"]["text"].is_null());
         assert!(after["live"]["thinking"].is_null());
+    }
+
+    #[tokio::test]
+    async fn remote_peers_create_cdp_browser_sessions_and_cannot_switch_to_native() {
+        async fn read_resp(reader: &mut BufReader<tokio::io::DuplexStream>, id: u64) -> Value {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if v.get("id").and_then(Value::as_u64) == Some(id) {
+                    return v;
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_chrome = dir.path().join(if cfg!(windows) { "chrome.exe" } else { "chrome" });
+        std::fs::write(&fake_chrome, b"").unwrap();
+        let mut settings = DaemonSettings::default();
+        settings.browser.executable_path = Some(fake_chrome.to_string_lossy().into_owned());
+
+        // Remote peers (`ssh`, `relay`, and SSH bridge over local IPC) default to CDP and reject Native
+        for (peer, marker) in [
+            ("ssh", ""),
+            ("relay", ""),
+            ("local", yi_proto::BRIDGE_REMOTE_MARK),
+        ] {
+            let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings.clone());
+            let (mut client, server) = tokio::io::duplex(8192);
+            let (r, w) = tokio::io::split(server);
+            let task = tokio::spawn(serve_conn(hub, r, w, peer));
+
+            let req1 = json!({"id": 1, "method": methods::SESSION_CREATE, "params": {"tool": "browser", "cwd": ""}});
+            let packet1 = format!("{}{}{}\n", marker, if marker.is_empty() { "" } else { "\n" }, req1);
+            client.write_all(packet1.as_bytes()).await.unwrap();
+            let mut reader = BufReader::new(client);
+            let resp1 = read_resp(&mut reader, 1).await;
+            assert!(resp1["error"].is_null(), "peer={peer} resp={resp1}");
+            assert_eq!(resp1["result"]["browser"]["engine"], "cdp", "peer={peer} resp={resp1}");
+            let sid = resp1["result"]["id"].as_str().unwrap().to_string();
+
+            // Explicit native on remote session.create is rejected
+            let req2 = json!({"id": 2, "method": methods::SESSION_CREATE, "params": {"tool": "browser", "cwd": "", "browserEngine": "native"}});
+            reader.get_mut().write_all(format!("{req2}\n").as_bytes()).await.unwrap();
+            let resp2 = read_resp(&mut reader, 2).await;
+            assert_eq!(resp2["error"]["data"]["key"], "browser.remoteNativeUnsupported", "peer={peer} resp={resp2}");
+
+            // Switching to native via browser.session.update is rejected for remote peer
+            let req3 = json!({"id": 3, "method": methods::BROWSER_SESSION_UPDATE, "params": {"sessionId": sid, "engine": "native"}});
+            reader.get_mut().write_all(format!("{req3}\n").as_bytes()).await.unwrap();
+            let resp3 = read_resp(&mut reader, 3).await;
+            assert_eq!(resp3["error"]["data"]["key"], "browser.remoteNativeUnsupported", "peer={peer} resp={resp3}");
+
+            drop(reader);
+            task.await.unwrap();
+        }
+
+        // Local peer keeps dual mode: defaults to Native and can toggle CDP <-> Native
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+        let (mut client, server) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, "local")));
+
+        let req1 = json!({"id": 1, "method": methods::SESSION_CREATE, "params": {"tool": "browser", "cwd": ""}});
+        client.write_all(format!("{req1}\n").as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(client);
+        let resp1 = read_resp(&mut reader, 1).await;
+        assert_eq!(resp1["result"]["browser"]["engine"], "native");
+        let sid = resp1["result"]["id"].as_str().unwrap().to_string();
+
+        let req2 = json!({"id": 2, "method": methods::BROWSER_SESSION_UPDATE, "params": {"sessionId": sid, "engine": "cdp"}});
+        reader.get_mut().write_all(format!("{req2}\n").as_bytes()).await.unwrap();
+        let resp2 = read_resp(&mut reader, 2).await;
+        assert_eq!(resp2["result"]["browser"]["engine"], "cdp");
+
+        let req3 = json!({"id": 3, "method": methods::BROWSER_SESSION_UPDATE, "params": {"sessionId": sid, "engine": "native"}});
+        reader.get_mut().write_all(format!("{req3}\n").as_bytes()).await.unwrap();
+        let resp3 = read_resp(&mut reader, 3).await;
+        assert_eq!(resp3["result"]["browser"]["engine"], "native");
+
+        drop(reader);
+        task.await.unwrap();
     }
 }

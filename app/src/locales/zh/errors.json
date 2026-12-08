@@ -219,6 +219,7 @@
     "profileNotFound": "浏览器容器不存在：{{id}}",
     "proxyDenied": "yi_browser 只接受 AI 工具自己启动的代理，请直接调用 yi_browser 工具",
     "proxyPidUnknown": "无法确认浏览器代理进程",
+    "remoteNativeUnsupported": "远程主机仅支持主机 Chrome（CDP）浏览器模式",
     "requiresCdpMode": "当前浏览器会话处于原生 WebView 模式，请先切换到主机 Chrome（CDP）模式",
     "stopReplyFirst": "请先停止当前回复再开启 AI 浏览器",
     "switchToCdpForAskAi": "请先将浏览器会话切换到主机 Chrome（CDP）模式再发起 Ask AI",

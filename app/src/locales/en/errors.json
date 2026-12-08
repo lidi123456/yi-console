@@ -219,6 +219,7 @@
     "profileNotFound": "Browser container not found: {{id}}",
     "proxyDenied": "yi_browser only accepts the proxy started by the AI tool itself; call yi_browser tools directly",
     "proxyPidUnknown": "Unable to verify browser proxy process",
+    "remoteNativeUnsupported": "Remote hosts only support Host Chrome (CDP) browser mode",
     "requiresCdpMode": "Browser session is in native WebView mode; switch to Host Chrome (CDP) mode first",
     "stopReplyFirst": "Stop the current reply before enabling AI Browser",
     "switchToCdpForAskAi": "Switch the browser session to Host Chrome (CDP) mode before starting Ask AI",

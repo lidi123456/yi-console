@@ -8,7 +8,9 @@ import { isHostSession, isSideChatSession, sessionProjectDir, type SessionInfo }
 import { basename, clock, fuzzyScore, lsGet, lsSet } from '../util';
 import { openMenu, type MenuItem } from './Overlay';
 import { writeClipboard } from '../clipboard';
+import { isLocalBrowserHost, resolveBrowserEngine } from '../browserEngine';
 import { openBrowserProfileModal } from './BrowserProfileModal';
+import { NATIVE_WEB } from './NativeWeb';
 import { deleteDirSessions, openTerminal, renameSession, sessionMenu } from './SessionActions';
 import { sideChatTitle } from '../sideChat';
 import { Icon, StatusSpinner, ToolBadge } from './Icon';
@@ -185,6 +187,15 @@ function SessionRow({
   now: number;
 }) {
   const cls = sessionStatusClass(s);
+  const hostKind = useStore((st) => st.hosts.find((h) => h.config.id === hostId)?.config.kind);
+  const browserEngine =
+    s.tool === 'browser' && s.browser
+      ? resolveBrowserEngine(
+          NATIVE_WEB,
+          isLocalBrowserHost(hostKind ? { config: { kind: hostKind } } : undefined, hostId),
+          s.browser.engine,
+        )
+      : null;
   const wt = s.worktree;
   const wtBranch = wt ? wt.branch.replace(/^yi\//, '') : '';
   const termLive = isTerminalLiveSession(s);
@@ -283,7 +294,7 @@ function SessionRow({
                 : statusText(cls);
   const rowTitle =
     s.tool === 'browser' && s.browser
-      ? `${s.title || tx('newSession')}\n${s.browser.profileName} · ${s.browser.engine === 'cdp' ? 'Chrome (CDP)' : tx('nativeWebviewEngine')}${s.browser.tabs?.length ? ` · ${tx('tabsCount', { count: s.browser.tabs.length })}` : ''}${sideTip ? `\n${sideTip}` : ''}`
+      ? `${s.title || tx('newSession')}\n${s.browser.profileName} · ${browserEngine === 'cdp' ? 'Chrome (CDP)' : tx('nativeWebviewEngine')}${s.browser.tabs?.length ? ` · ${tx('tabsCount', { count: s.browser.tabs.length })}` : ''}${sideTip ? `\n${sideTip}` : ''}`
       : `${s.title || tx('newSession')}\n${s.cwd}\n${mainStateLabel}${s.mode === 'terminal' ? tx('terminalMode') : ''}${s.mode === 'terminal' && cls !== 'off' && cls !== 'err' ? tx('notStoppedAutomaticallyStopThe') : ''}${sideTip ? `\n${sideTip}` : ''}`;
   return (
     <div className={`session-row-wrap ${active ? 'active' : ''} ${wt ? 'has-wt' : ''}`}>

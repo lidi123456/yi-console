@@ -324,7 +324,8 @@ export async function deleteSession(hostId: string, info: SessionInfo, deletePro
     closeWebTabsMatching((k) => k.startsWith(`bs:${hostId}:${info.id}:`));
     const isLocalHost = st.hosts.find((h) => h.config.id === hostId)?.config.kind === 'local';
     if (willDeleteProfile && profileId && NATIVE_WEB) {
-      void nativeProfileDelete(nativeProfileStorageId(hostId, isLocalHost, profileId)).catch(errorToast);
+      // Also clean up any legacy local WebView2 directory for deleted remote containers
+      void nativeProfileDelete(nativeProfileStorageId(hostId, isLocalHost, profileId)).catch(isLocalHost ? errorToast : () => {});
     }
   }
   handleSessionsRemoved(hostId, [info.id]);

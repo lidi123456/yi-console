@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useBack } from '../back';
+import { canUseNativeBrowser, isLocalBrowserHost } from '../browserEngine';
 import { getT, useLang } from '../i18n';
 import { permModes } from '../perm';
 import { errorToast, getState, hostStatus, navigate, onAccountsUpdated, redetectTools, replaceView, useStore, type NewSessionParams } from '../store';
@@ -750,11 +751,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
       if (busy || !toolReady || !connected) return;
       setBusy(true);
       try {
+        const isLocal = isLocalBrowserHost(host, hostId);
+        const canUseNative = canUseNativeBrowser(NATIVE_WEB, isLocal);
         const cleanUrl = browserUrl.trim() ? normalizeUrl(browserUrl.trim()) : undefined;
         const created = await rpc<SessionInfo>(hostId, 'session.create', {
           tool: 'browser',
           cwd: '',
           mode: 'structured',
+          browserEngine: canUseNative ? 'native' : 'cdp',
           browserUrl: cleanUrl,
           browserPersist,
           ...(browserChoice.kind === 'share'
@@ -770,11 +774,10 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   browserColor,
                 }),
         });
-        if (browserChoice.kind === 'clone' && NATIVE_WEB && created.browser?.profileId) {
-          const isLocal = host?.config.kind === 'local';
+        if (browserChoice.kind === 'clone' && canUseNative && created.browser?.profileId) {
           await nativeProfileClone(
-            nativeProfileStorageId(hostId, isLocal, browserChoice.profileId),
-            nativeProfileStorageId(hostId, isLocal, created.browser.profileId),
+            nativeProfileStorageId(hostId, true, browserChoice.profileId),
+            nativeProfileStorageId(hostId, true, created.browser.profileId),
           ).catch(errorToast);
         }
         lsSet(LAST_HOST_KEY, hostId);

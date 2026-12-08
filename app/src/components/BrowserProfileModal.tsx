@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useBack } from '../back';
+import { canUseNativeBrowser, isLocalBrowserHost } from '../browserEngine';
 import { getT, useLang } from '../i18n';
 import { errorToast, toast, useStore } from '../store';
 import { rpc } from '../transport';
@@ -50,7 +51,8 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
   useLang();
   useBack(true, onClose);
   const host = useStore((s) => s.hosts.find((h) => h.config.id === hostId));
-  const isLocalHost = host?.config.kind === 'local';
+  const isLocalHost = isLocalBrowserHost(host, hostId);
+  const canUseNative = canUseNativeBrowser(NATIVE_WEB, isLocalHost);
   const [profiles, setProfiles] = useState<BrowserProfileView[]>([]);
   const [nativeSizes, setNativeSizes] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
@@ -83,9 +85,9 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
     try {
       const list = await rpc<BrowserProfileView[]>(hostId, 'browser.profiles.list');
       setProfiles(list);
-      if (NATIVE_WEB) {
+      if (canUseNative) {
         const entries = await Promise.all(
-          list.map(async (p) => [p.id, await nativeProfileSize(nativeProfileStorageId(hostId, isLocalHost, p.id)).catch(() => 0)] as const),
+          list.map(async (p) => [p.id, await nativeProfileSize(nativeProfileStorageId(hostId, true, p.id)).catch(() => 0)] as const),
         );
         setNativeSizes(Object.fromEntries(entries));
       } else {
@@ -96,7 +98,7 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
     } finally {
       setLoading(false);
     }
-  }, [hostId, isLocalHost]);
+  }, [hostId, canUseNative]);
 
   useEffect(() => {
     void load();
@@ -111,10 +113,10 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
         color: newColor,
         ...(cloneFrom ? { cloneFrom } : {}),
       });
-      if (cloneFrom && NATIVE_WEB) {
+      if (cloneFrom && canUseNative) {
         await nativeProfileClone(
-          nativeProfileStorageId(hostId, isLocalHost, cloneFrom),
-          nativeProfileStorageId(hostId, isLocalHost, created.id),
+          nativeProfileStorageId(hostId, true, cloneFrom),
+          nativeProfileStorageId(hostId, true, created.id),
         ).catch(errorToast);
       }
       setNewName('');
@@ -159,7 +161,8 @@ function BrowserProfileModal({ hostId, onClose }: { hostId: string; onClose: () 
       closeWebTabsMatching((k) => k.startsWith(`bs:${hostId}:`) && k.includes(`:${p.id}:`));
       await rpc(hostId, 'browser.profiles.delete', { id: p.id });
       if (NATIVE_WEB) {
-        await nativeProfileDelete(nativeProfileStorageId(hostId, isLocalHost, p.id)).catch(errorToast);
+        // Also clean up any legacy local WebView2 directory for deleted remote containers
+        await nativeProfileDelete(nativeProfileStorageId(hostId, isLocalHost, p.id)).catch(isLocalHost ? errorToast : () => {});
       }
       notifyBrowserProfilesUpdated(hostId);
       await load();

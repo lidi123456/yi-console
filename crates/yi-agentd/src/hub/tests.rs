@@ -4738,6 +4738,69 @@ async fn browser_session_container_lifecycle_and_copilot_sharing() {
 }
 
 #[tokio::test]
+async fn browser_session_remote_peer_enforces_cdp_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_chrome = dir.path().join(if cfg!(windows) { "chrome.exe" } else { "chrome" });
+    std::fs::write(&fake_chrome, b"").unwrap();
+    let mut settings = DaemonSettings::default();
+    settings.browser.executable_path = Some(fake_chrome.to_string_lossy().into_owned());
+    let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings);
+
+    // Explicit CDP initial engine succeeds directly
+    let remote_s = hub
+        .create(CreateParams {
+            tool: "browser".into(),
+            cwd: String::new(),
+            browser_engine: Some(BrowserEngine::Cdp),
+            browser_profile_name: Some("Remote Account".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(remote_s.browser.as_ref().unwrap().engine, BrowserEngine::Cdp);
+
+    // Remote peer cannot switch back to Native
+    let err = hub
+        .update_browser_session_for_peer(&remote_s.id, &json!({ "engine": "native" }), false)
+        .await
+        .unwrap_err();
+    let app_err = err.downcast_ref::<yi_proto::AppError>().expect("AppError");
+    assert_eq!(app_err.detail.as_ref().map(|d| d.key.as_str()), Some("browser.remoteNativeUnsupported"));
+
+    // Remote peer can still update tabs/title on a legacy Native session without specifying engine
+    let legacy_s = hub
+        .create(CreateParams {
+            tool: "browser".into(),
+            cwd: String::new(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(legacy_s.browser.as_ref().unwrap().engine, BrowserEngine::Native);
+    let saved_tabs = hub
+        .update_browser_session_for_peer(
+            &legacy_s.id,
+            &json!({ "tabs": [{ "id": "tab-1", "url": "https://example.com", "title": "Example" }], "activeTab": "tab-1" }),
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_tabs.browser.as_ref().unwrap().tabs[0].url, "https://example.com");
+
+    // Remote peer can upgrade a legacy Native session to CDP
+    let upgraded = hub
+        .update_browser_session_for_peer(&legacy_s.id, &json!({ "engine": "cdp" }), false)
+        .await
+        .unwrap();
+    assert_eq!(upgraded.browser.as_ref().unwrap().engine, BrowserEngine::Cdp);
+
+    // Local peer retains dual mode and can still switch back to Native
+    let local_native = hub
+        .update_browser_session_for_peer(&upgraded.id, &json!({ "engine": "native" }), true)
+        .await
+        .unwrap();
+    assert_eq!(local_native.browser.as_ref().unwrap().engine, BrowserEngine::Native);
+}
+
+#[tokio::test]
 async fn silent_batch_import_preserves_timestamps_dedups_and_spawns_zero_processes() {
     let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
     let orig_ts = 1_700_000_123_456i64;

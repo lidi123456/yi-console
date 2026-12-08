@@ -10,10 +10,17 @@ import {
   removeNativeDownload,
   subscribeNativeDownloads,
 } from '../browserDownloadsStore';
+import {
+  canUseNativeBrowser,
+  isAwaitingCdpUpgrade,
+  isCdpBackendReady,
+  isLocalBrowserHost,
+  resolveBrowserEngine,
+} from '../browserEngine';
 import { clampZoom, MAX_ZOOM, MIN_ZOOM, stepZoom } from '../browserZoom';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
-import { errorToast, onBrowserView, OPEN_BROWSER_COPILOT, skey, toast, useStore } from '../store';
+import { errText, errorToast, onBrowserView, OPEN_BROWSER_COPILOT, openSettings, skey, toast, useStore } from '../store';
 import { hubCall, isTauri, rpc } from '../transport';
 import type { BrowserCookie, BrowserDownload, BrowserTabState, BrowserViewStatus, SessionInfo } from '../types';
 import { lsGet, lsSet } from '../util';
@@ -39,7 +46,7 @@ import {
   type WebEvent,
 } from './NativeWeb';
 import { askConfirm, askText, openMenu } from './Overlay';
-import { forwardPort, openUrlExternal } from './PortsView';
+import { openUrlExternal } from './PortsView';
 
 const nativeTabsCache = new Map<string, { profileId: string; tabs: BrowserTabState[]; activeId: string }>();
 let nextNativeNavSeq = 0;
@@ -70,7 +77,6 @@ const t = getT('browserSession');
 const tb = getT('browser');
 const tu = getT('browserUse');
 
-const LOOPBACK = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1']);
 const RATIOS: [number, number][] = [
   [16, 9],
   [4, 3],
@@ -143,27 +149,46 @@ export function BrowserSessionView({
   const [, lang] = useLang();
   const key = skey(hostId, sessionId);
   const host = useStore((s) => s.hosts.find((h) => h.config.id === hostId));
-  const isLocalHost = host?.config.kind === 'local';
+  const isLocalHost = isLocalBrowserHost(host, hostId);
+  const canUseNative = canUseNativeBrowser(NATIVE_WEB, isLocalHost);
   const hostSessions = useStore((s) => s.sessions[hostId]);
   const meta = info.browser;
 
-  const effectiveEngine: 'native' | 'cdp' = NATIVE_WEB ? (meta?.engine ?? 'native') : 'cdp';
+  const effectiveEngine: 'native' | 'cdp' = resolveBrowserEngine(NATIVE_WEB, isLocalHost, meta?.engine);
+  const hasMeta = !!meta;
+  const metaEngine = meta?.engine;
+  const cdpPersisted = isCdpBackendReady(effectiveEngine, metaEngine);
+  const awaitingCdpUpgrade = isAwaitingCdpUpgrade(effectiveEngine, metaEngine);
   const [engineErr, setEngineErr] = useState('');
   const [switching, setSwitching] = useState(false);
   const [retrySeq, setRetrySeq] = useState(0);
-
-  // Transparently switch `!NATIVE_WEB` clients (web / mobile / macOS / Linux) to Host Chrome CDP once
-  const upgradedKeyRef = useRef('');
   useEffect(() => {
-    if (!meta || NATIVE_WEB || meta.engine === 'cdp' || !connected) return;
-    const upgradeKey = `${key}:${retrySeq}`;
+    setEngineErr('');
+  }, [key]);
+
+  // Transparently switch clients or remote hosts that do not support native WebView to Host Chrome CDP once
+  const upgradedKeyRef = useRef('');
+  const activeUpgradeKeyRef = useRef('');
+  const upgradeKey = `${key}:${retrySeq}`;
+  activeUpgradeKeyRef.current = upgradeKey;
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!host || !hasMeta || canUseNative || metaEngine === 'cdp' || !connected) return;
     if (upgradedKeyRef.current === upgradeKey) return;
     upgradedKeyRef.current = upgradeKey;
     setEngineErr('');
     rpc(hostId, 'browser.session.update', { sessionId, engine: 'cdp' }).catch((e) => {
-      setEngineErr(String(e?.message ?? e));
+      if (mountedRef.current && activeUpgradeKeyRef.current === upgradeKey) {
+        setEngineErr(errText(e));
+      }
     });
-  }, [hostId, sessionId, key, retrySeq, meta, connected]);
+  }, [host, hostId, sessionId, upgradeKey, hasMeta, metaEngine, connected, canUseNative]);
 
   // Right drawer state & width
   const drawerKey = `bs-drawer-${key}`;
@@ -301,9 +326,9 @@ export function BrowserSessionView({
     [key, profileId, effectiveEngine, hostId, sessionId, flushPersistTabs],
   );
 
-  // Native WebView parking (mirrors FilePanel.tsx)
+  // Native WebView parking (mirrors FilePanel.tsx; local Windows host only)
   const panelId = useRef(`bs-${Math.random()}`).current;
-  const nativeStorageId = profileId ? nativeProfileStorageId(hostId, isLocalHost, profileId) : '';
+  const nativeStorageId = canUseNative && profileId ? nativeProfileStorageId(hostId, true, profileId) : '';
   const nativePoolKey = useCallback(
     (tabId: string) => `bs:${hostId}:${sessionId}:${profileId}:${tabId}`,
     [hostId, sessionId, profileId],
@@ -325,7 +350,7 @@ export function BrowserSessionView({
   const [nativeLoading, setNativeLoading] = useState(false);
   const [nativeZoom, setNativeZoom] = useState(1);
   const [nativeResolved, setNativeResolved] = useState<
-    { src: string; via?: string; back?: string; forwardOrigin?: string; forTab: string; navSeq?: number } | { error: string; forTab: string } | null
+    { src: string; forTab: string; navSeq?: number } | { error: string; forTab: string } | null
   >(null);
   const pendingNativeImportRef = useRef<{ cookies: BrowserCookie[]; switchNotified: boolean } | null>(null);
   const deferredImportToastRef = useRef(false);
@@ -335,15 +360,7 @@ export function BrowserSessionView({
     pendingNavByTabRef.current.clear();
   }, [key, effectiveEngine]);
 
-  const safeOrigin = (u: string) => {
-    try {
-      return new URL(u).origin;
-    } catch {
-      return '';
-    }
-  };
-
-  // Resolve remote host loopback -> forwarded localhost URL when running in Native mode
+  // Validate and resolve URL for local Native WebView mode
   useEffect(() => {
     if (effectiveEngine !== 'native') {
       setNativeLoading(false);
@@ -362,77 +379,32 @@ export function BrowserSessionView({
       return;
     }
     const navSeq = nativeNavSeqByTab.get(`${key}:${activeNativeTab.id}`) ?? 0;
-    let alive = true;
-    (async () => {
-      let u: URL;
-      try {
-        u = new URL(raw);
-      } catch {
-        return { error: tb('invalidAddress'), forTab: activeNativeTab.id };
-      }
-      if (!/^https?:$/.test(u.protocol)) {
-        return { error: tb('onlyHttpAndHttpsAddresses'), forTab: activeNativeTab.id };
-      }
-      if (!isLocalHost && LOOPBACK.has(u.hostname)) {
-        const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
-        const f = await forwardPort(hostId, port);
-        const remote = tb('hostPort', { name: host?.config.name ?? tb('hostFallback'), port });
-        const back = u.origin;
-        u.hostname = 'localhost';
-        u.port = String(f.localPort);
-        return {
-          src: u.toString(),
-          via: `${remote} -> localhost:${f.localPort}`,
-          back,
-          forwardOrigin: u.origin,
-          forTab: activeNativeTab.id,
-          navSeq,
-        };
-      }
-      if (u.origin === location.origin) {
-        return { error: tb('thisAddressIsYiConsole'), forTab: activeNativeTab.id };
-      }
-      return { src: u.toString(), forTab: activeNativeTab.id, navSeq };
-    })()
-      .then((r) => {
-        if (!alive) return;
-        setNativeResolved(r);
-        if ('error' in r) {
-          const pending = pendingNavByTabRef.current.get(r.forTab);
-          if (pending && pending.navSeq === navSeq) {
-            pendingNavByTabRef.current.delete(r.forTab);
-          }
-          setNativeLoading(false);
-        }
-      })
-      .catch((e) => {
-        if (!alive) return;
-        const pending = pendingNavByTabRef.current.get(activeNativeTab.id);
-        if (pending && pending.navSeq === navSeq) {
-          pendingNavByTabRef.current.delete(activeNativeTab.id);
-        }
-        setNativeLoading(false);
-        setNativeResolved({ error: String(e?.message ?? e), forTab: activeNativeTab.id });
-      });
-    return () => {
-      alive = false;
-    };
-  }, [effectiveEngine, activeNativeTab.id, activeNativeTab.url, hostId, isLocalHost, host?.config.name]);
-
-  const mapBackUrl = useCallback(
-    (u: string) => {
-      if (!nativeResolved || !('back' in nativeResolved) || !nativeResolved.back || !nativeResolved.forwardOrigin) return u;
-      try {
-        const parsed = new URL(u);
-        return parsed.origin === nativeResolved.forwardOrigin
-          ? nativeResolved.back + parsed.pathname + parsed.search + parsed.hash
-          : u;
-      } catch {
-        return u;
-      }
-    },
-    [nativeResolved],
-  );
+    let u: URL;
+    try {
+      u = new URL(raw);
+    } catch {
+      const pending = pendingNavByTabRef.current.get(activeNativeTab.id);
+      if (pending && pending.navSeq === navSeq) pendingNavByTabRef.current.delete(activeNativeTab.id);
+      setNativeLoading(false);
+      setNativeResolved({ error: tb('invalidAddress'), forTab: activeNativeTab.id });
+      return;
+    }
+    if (!/^https?:$/.test(u.protocol)) {
+      const pending = pendingNavByTabRef.current.get(activeNativeTab.id);
+      if (pending && pending.navSeq === navSeq) pendingNavByTabRef.current.delete(activeNativeTab.id);
+      setNativeLoading(false);
+      setNativeResolved({ error: tb('onlyHttpAndHttpsAddresses'), forTab: activeNativeTab.id });
+      return;
+    }
+    if (u.origin === location.origin) {
+      const pending = pendingNavByTabRef.current.get(activeNativeTab.id);
+      if (pending && pending.navSeq === navSeq) pendingNavByTabRef.current.delete(activeNativeTab.id);
+      setNativeLoading(false);
+      setNativeResolved({ error: tb('thisAddressIsYiConsole'), forTab: activeNativeTab.id });
+      return;
+    }
+    setNativeResolved({ src: u.toString(), forTab: activeNativeTab.id, navSeq });
+  }, [effectiveEngine, activeNativeTab.id, activeNativeTab.url, key]);
 
   const handleNativeLabelReady = useCallback((label: string) => {
     setActiveNativeLabel(label);
@@ -483,7 +455,7 @@ export function BrowserSessionView({
 
       if ((e.kind === 'loading' || e.kind === 'loaded' || e.kind === 'title') && e.url && /^https?:/i.test(e.url)) {
         if (staleForPending) return;
-        const mapped = mapBackUrl(e.url);
+        const mapped = e.url;
         setNativeResolved((prev) =>
           prev && 'src' in prev && prev.forTab === activeNativeTab.id && prev.src !== e.url
             ? { ...prev, src: e.url! }
@@ -506,7 +478,7 @@ export function BrowserSessionView({
           return next;
         });
       } else if (e.kind === 'newWindow' && e.url && /^https?:/i.test(e.url)) {
-        const mapped = mapBackUrl(e.url);
+        const mapped = e.url;
         const newId = `tab-${Date.now().toString(36)}`;
         setNativeTabs((prev) => {
           const next = [...prev, { id: newId, url: mapped, title: '' }];
@@ -522,7 +494,7 @@ export function BrowserSessionView({
         setNativeResolved({ error: e.title ?? '', forTab: activeNativeTab.id });
       }
     },
-    [activeNativeTab.id, activeNativeTab.url, mapBackUrl, schedulePersistTabs],
+    [activeNativeTab.id, activeNativeTab.url, schedulePersistTabs],
   );
 
   // Downloads popover & state (Native WebView2 + CDP disk/live)
@@ -676,7 +648,7 @@ export function BrowserSessionView({
     return () => ro.disconnect();
   }, [fitCanvas]);
 
-  const attachCdp = effectiveEngine === 'cdp' && connected && pageVisible;
+  const attachCdp = cdpPersisted && connected && pageVisible;
   useEffect(() => {
     if (!attachCdp) {
       setCdpStatus(null);
@@ -729,7 +701,7 @@ export function BrowserSessionView({
         await rpc(hostId, 'browser.view.attach', { sessionId, ...(quality ? QUALITY[quality] : {}) });
         if (alive) setEngineErr('');
       } catch (e) {
-        if (alive) setEngineErr(String((e as Error)?.message ?? e));
+        if (alive) setEngineErr(errText(e));
       }
     });
     rpc<{ hasDisplay?: boolean }>(hostId, 'browserUse.status', { sessionId })
@@ -746,7 +718,7 @@ export function BrowserSessionView({
   const [cdpTabsReady, setCdpTabsReady] = useState(false);
   useEffect(() => {
     setCdpTabsReady(false);
-  }, [key, effectiveEngine, retrySeq]);
+  }, [key, effectiveEngine, cdpPersisted, retrySeq]);
 
   const autoStartKeyRef = useRef('');
   const inFlightStartKeyRef = useRef('');
@@ -754,7 +726,7 @@ export function BrowserSessionView({
   activeStartKeyRef.current = `${key}:${effectiveEngine}:${retrySeq}`;
 
   useEffect(() => {
-    if (effectiveEngine !== 'cdp' || !connected || !cdpStatus) return;
+    if (!cdpPersisted || !connected || !cdpStatus) return;
     const startKey = `${key}:${effectiveEngine}:${retrySeq}`;
     const hasSavedHttp = nativeTabs.some((x) => /^https?:/i.test(x.url));
     const liveHasHttp = (cdpStatus.tabs ?? []).some((x) => /^https?:/i.test(x.url));
@@ -780,9 +752,9 @@ export function BrowserSessionView({
       })
       .catch((e) => {
         if (inFlightStartKeyRef.current === startKey) inFlightStartKeyRef.current = '';
-        if (activeStartKeyRef.current === startKey) setEngineErr(String(e?.message ?? e));
+        if (activeStartKeyRef.current === startKey) setEngineErr(errText(e));
       });
-  }, [effectiveEngine, connected, cdpStatus, key, retrySeq, hostId, sessionId, nativeTabs, nativeActiveId]);
+  }, [cdpPersisted, effectiveEngine, connected, cdpStatus, key, retrySeq, hostId, sessionId, nativeTabs, nativeActiveId]);
 
   // Sync live CDP tabs back into persisted session metadata occasionally when they diverge
   const cdpTabsSyncRef = useRef('');
@@ -888,7 +860,7 @@ export function BrowserSessionView({
 
   const openDevTools = useCallback(async () => {
     if (effectiveEngine === 'native') {
-      if (!NATIVE_WEB) {
+      if (!canUseNative) {
         toast(t('devtoolsDesktopOnly'));
         return;
       }
@@ -918,7 +890,7 @@ export function BrowserSessionView({
     } catch (e) {
       errorToast(e);
     }
-  }, [effectiveEngine, activeNativeLabel, cdpStatus?.running, hostId, sessionId]);
+  }, [canUseNative, effectiveEngine, activeNativeLabel, cdpStatus?.running, hostId, sessionId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -957,6 +929,7 @@ export function BrowserSessionView({
 
   const cdpControl = useCallback(
     async (action: string, params: Record<string, unknown> = {}) => {
+      if (!cdpPersisted) return;
       setCdpBusy(true);
       try {
         const next = await rpc<BrowserViewStatus>(hostId, 'session.browserUse', { sessionId, action, ...params });
@@ -967,7 +940,7 @@ export function BrowserSessionView({
         setCdpBusy(false);
       }
     },
-    [hostId, sessionId],
+    [cdpPersisted, hostId, sessionId],
   );
 
   const pageMinZoom = effectiveEngine === 'cdp' ? clampZoom(cdpStatus?.minZoom ?? MIN_ZOOM) : MIN_ZOOM;
@@ -1148,7 +1121,7 @@ export function BrowserSessionView({
 
   const openUrlInSession = async (raw: string) => {
     const clean = normalizeUrl(raw);
-    if (!clean) return;
+    if (!clean || awaitingCdpUpgrade) return;
     if (effectiveEngine === 'native') {
       selfNavRef.current = null;
       if (clean !== activeNativeTab.url) {
@@ -1174,6 +1147,7 @@ export function BrowserSessionView({
   };
 
   const addNewTab = async (initialUrl?: string) => {
+    if (awaitingCdpUpgrade) return;
     const clean = initialUrl ? normalizeUrl(initialUrl) : '';
     if (effectiveEngine === 'native' || !cdpStatus?.running) {
       selfNavRef.current = null;
@@ -1267,7 +1241,7 @@ export function BrowserSessionView({
   };
 
   const switchEngine = async (to: 'native' | 'cdp') => {
-    if (!meta || switching || !NATIVE_WEB || to === effectiveEngine) return;
+    if (!meta || switching || !canUseNative || to === effectiveEngine) return;
     setSwitching(true);
     setEngineErr('');
     try {
@@ -1349,7 +1323,7 @@ export function BrowserSessionView({
     } catch (e) {
       pendingNativeImportRef.current = null;
       deferredImportToastRef.current = false;
-      setEngineErr(String((e as Error)?.message ?? e));
+      setEngineErr(errText(e));
       errorToast(e);
     } finally {
       setSwitching(false);
@@ -1380,7 +1354,7 @@ export function BrowserSessionView({
         cookies: target === 'cookies' || target === 'all',
         cache: target === 'cache' || target === 'all',
       });
-      if (NATIVE_WEB && nativeStorageId) {
+      if (canUseNative && nativeStorageId) {
         await nativeClearProfileData(nativeStorageId, target);
       }
       if (target === 'cookies' || target === 'all') {
@@ -1445,7 +1419,7 @@ export function BrowserSessionView({
     if (!meta) return;
     const r = e.currentTarget.getBoundingClientRect();
     openMenu({ clientX: r.right - 220, clientY: r.bottom + 4 }, [
-      ...(NATIVE_WEB
+      ...(canUseNative
         ? [
             {
               label: effectiveEngine === 'native' ? t('switchToCdpWithMigrate') : t('switchToNativeWithMigrate'),
@@ -1456,7 +1430,7 @@ export function BrowserSessionView({
           ]
         : [
             {
-              label: t('remoteCdpOnlyHint'),
+              label: isLocalHost ? t('remoteCdpOnlyHint') : t('remoteHostCdpOnlyHint'),
               icon: 'globe',
               disabled: true,
               run: () => {},
@@ -1542,7 +1516,7 @@ export function BrowserSessionView({
                 </div>
               );
             })}
-            <button type="button" className="bs-tab-add" title={t('newTab')} onClick={() => void addNewTab()}>
+            <button type="button" className="bs-tab-add" title={t('newTab')} disabled={awaitingCdpUpgrade} onClick={() => void addNewTab()}>
               <Icon name="plus" size={13} />
             </button>
           </div>
@@ -1556,7 +1530,7 @@ export function BrowserSessionView({
             <span className="truncate">{meta.profileName}</span>
             <span className="bs-pill-sep">·</span>
             <span className="bs-pill-eng">{effectiveEngine === 'native' ? t('engineNativeShort') : 'CDP'}</span>
-            {switching && <span className="spinner mini" />}
+            {(switching || awaitingCdpUpgrade) && <span className="spinner mini" />}
             <Icon name="down" size={11} />
           </button>
         </div>
@@ -1615,10 +1589,11 @@ export function BrowserSessionView({
                 if (address.trim()) void openUrlInSession(address);
               }}
             >
-              {(effectiveEngine === 'native' ? nativeLoading : Boolean(cdpStatus?.loading || cdpStatus?.busy)) && <span className="spinner" />}
+              {(effectiveEngine === 'native' ? nativeLoading : Boolean(awaitingCdpUpgrade || cdpStatus?.loading || cdpStatus?.busy)) && <span className="spinner" />}
               <input
                 ref={addrInputRef}
                 value={address}
+                disabled={awaitingCdpUpgrade}
                 onChange={(e) => setAddress(e.target.value)}
                 onFocus={(e) => {
                   setEditingAddr(true);
@@ -1662,16 +1637,6 @@ export function BrowserSessionView({
               onFolderCreated={(folder) => setBookmarks((prev) => [...prev, folder])}
             />
           </div>
-          {effectiveEngine === 'native' &&
-            nativeResolved &&
-            'via' in nativeResolved &&
-            nativeResolved.via &&
-            nativeResolved.forwardOrigin &&
-            safeOrigin(nativeResolved.src) === nativeResolved.forwardOrigin && (
-              <span className="wb-via truncate" title={tb('forwarded', { via: nativeResolved.via })}>
-                <Icon name="forward" size={11} /> {tb('forwarded2')}
-              </span>
-            )}
           <button
             type="button"
             className="icon-btn hide-mobile"
@@ -1824,22 +1789,40 @@ export function BrowserSessionView({
         {/* Main viewport */}
         <div className="bs-stage" ref={boxRef}>
           {engineErr ? (
-            <div className="wp-empty">
+            <div className="wp-empty bs-err-card">
               <div className="wp-empty-title">{t('browserStartFailed')}</div>
-              <div className="muted small">{engineErr}</div>
-              <button
-                type="button"
-                className="btn small"
-                onClick={() => {
-                  setEngineErr('');
-                  upgradedKeyRef.current = '';
-                  autoStartKeyRef.current = '';
-                  inFlightStartKeyRef.current = '';
-                  setRetrySeq((n) => n + 1);
-                }}
-              >
-                {t('retry')}
-              </button>
+              <div className="muted small bs-err-msg">{engineErr}</div>
+              {effectiveEngine === 'cdp' && (
+                <div className="muted small bs-err-hint">
+                  {!isLocalHost ? t('remoteCdpLaunchHint') : t('localCdpLaunchHint')}
+                </div>
+              )}
+              <div className="bs-err-actions">
+                {effectiveEngine === 'cdp' && (
+                  <button
+                    type="button"
+                    className="btn primary small"
+                    onClick={() => openSettings({ hostId, section: 'ai' })}
+                  >
+                    <Icon name="settings" size={13} />
+                    <span>{t('openHostBrowserSettings')}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn small"
+                  onClick={() => {
+                    setEngineErr('');
+                    upgradedKeyRef.current = '';
+                    autoStartKeyRef.current = '';
+                    inFlightStartKeyRef.current = '';
+                    setRetrySeq((n) => n + 1);
+                  }}
+                >
+                  <Icon name="refresh" size={13} />
+                  <span>{t('retry')}</span>
+                </button>
+              </div>
             </div>
           ) : effectiveEngine === 'native' ? (
             showStartPage ? (
@@ -1901,7 +1884,7 @@ export function BrowserSessionView({
                 spellCheck={false}
                 {...keyHandlers}
               />
-              {showStartPage ? (
+              {showStartPage && !awaitingCdpUpgrade ? (
                 <BrowserStartPage
                   hostId={hostId}
                   isLocal={isLocalHost}
@@ -1909,7 +1892,7 @@ export function BrowserSessionView({
                 />
               ) : !(hasFrame && runningCdp) ? (
                 <div className="wp-empty aiweb-empty">
-                  {!connected || !cdpStatus ? (
+                  {!connected || awaitingCdpUpgrade || !cdpStatus ? (
                     <div className="muted small">{tu('viewConnecting')}</div>
                   ) : !runningCdp ? (
                     <>
@@ -1983,12 +1966,12 @@ export function BrowserSessionView({
                   sessionId={sessionId}
                   meta={meta}
                   effectiveEngine={effectiveEngine}
-                  cdpReady={effectiveEngine !== 'cdp' || cdpTabsReady}
+                  cdpReady={effectiveEngine !== 'cdp' || (cdpPersisted && cdpTabsReady)}
                   isLocalHost={isLocalHost}
                   activeUrl={activeUrl}
                   activeNativeLabel={activeNativeLabel}
                   switching={switching}
-                  onSwitchEngine={switchEngine}
+                  onSwitchEngine={canUseNative ? switchEngine : undefined}
                   onOpenProfiles={() => openBrowserProfileModal(hostId)}
                   onDataCleared={(scope) => {
                     if (scope === 'cookies' || scope === 'all') {
@@ -2005,9 +1988,10 @@ export function BrowserSessionView({
                   hostId={hostId}
                   sessionId={sessionId}
                   info={info}
+                  isLocalHost={isLocalHost}
                   effectiveEngine={effectiveEngine}
-                  connected={connected}
-                  switching={switching}
+                  connected={connected && !awaitingCdpUpgrade}
+                  switching={switching || awaitingCdpUpgrade}
                   selectedSideId={selectedSideId}
                   onSelectSide={selectSide}
                   onSwitchToCdp={() => switchEngine('cdp')}
@@ -2055,7 +2039,7 @@ function BrowserStartPage({
       <div className="wb-start-title">{tb('openAPage')}</div>
       <div className="muted small">
         {tb('enterAnAddressOrPort')}
-        {isLocal ? '' : tb('localhostMeansThisHostAnd')}
+        {isLocal ? '' : t('remoteStartLocalhostHint')}
       </div>
       <form
         className="bs-start-form"

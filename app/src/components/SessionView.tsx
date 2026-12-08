@@ -1,6 +1,7 @@
 import { ComputerUsePanel } from './ComputerUsePanel';
 import { BrowserUsePanel } from './BrowserUsePanel';
 import { canUseComputer } from '../computerUse';
+import { resolveBrowserEngine } from '../browserEngine';
 import { canUseBrowser } from '../browserUse';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
@@ -765,7 +766,9 @@ export function SessionView({ hostId, sessionId, seq }: { hostId: string; sessio
                 <span className={`bs-dot bs-bg-${info.browser.color || 'blue'}`} aria-hidden="true" />{' '}
                 {info.browser.profileName}
                 {' · '}
-                {NATIVE_WEB && info.browser.engine !== 'cdp' ? t('browserEngineNativeShort') : 'Chrome (CDP)'}
+                {resolveBrowserEngine(NATIVE_WEB, hostKind ? hostKind === 'local' : hostId === 'local', info.browser.engine) === 'native'
+                  ? t('browserEngineNativeShort')
+                  : 'Chrome (CDP)'}
               </>
             ) : (
               ` · ${shortPath(info.worktree?.repoRoot ?? info.cwd, home)}`

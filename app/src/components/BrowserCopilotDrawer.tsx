@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { canUseNativeBrowser } from '../browserEngine';
 import { getT, useLang } from '../i18n';
 import { sideChatTools } from '../sideChat';
 import { errorToast, useStore } from '../store';
@@ -15,6 +16,7 @@ export function BrowserCopilotDrawer({
   hostId,
   sessionId,
   info,
+  isLocalHost,
   effectiveEngine,
   connected,
   switching,
@@ -25,6 +27,7 @@ export function BrowserCopilotDrawer({
   hostId: string;
   sessionId: string;
   info: SessionInfo;
+  isLocalHost: boolean;
   effectiveEngine: 'native' | 'cdp';
   connected: boolean;
   switching: boolean;
@@ -33,6 +36,7 @@ export function BrowserCopilotDrawer({
   onSwitchToCdp: () => Promise<void>;
 }) {
   useLang();
+  const canUseNative = canUseNativeBrowser(NATIVE_WEB, isLocalHost);
   const sessions = useStore((s) => s.sessions[hostId]);
   const [creating, setCreating] = useState(false);
 
@@ -74,7 +78,7 @@ export function BrowserCopilotDrawer({
         </div>
         <div className="bs-copilot-upgrade-title">{t('copilotNeedsCdpTitle')}</div>
         <p className="muted small">{t('copilotNeedsCdpDesc')}</p>
-        {NATIVE_WEB ? (
+        {canUseNative ? (
           <button
             type="button"
             className="btn primary"
@@ -86,7 +90,7 @@ export function BrowserCopilotDrawer({
             <span>{switching ? t('switchingEngine') : t('migrateAndSwitchToCdp')}</span>
           </button>
         ) : (
-          <div className="muted small">{t('remoteCdpOnlyHint')}</div>
+          <div className="muted small">{isLocalHost ? t('remoteCdpOnlyHint') : t('remoteHostCdpOnlyHint')}</div>
         )}
       </div>
     );

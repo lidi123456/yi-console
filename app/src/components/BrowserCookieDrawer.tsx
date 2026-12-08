@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { canUseNativeBrowser } from '../browserEngine';
 import { writeClipboard } from '../clipboard';
 import { getT, useLang } from '../i18n';
 import { errorToast, toast } from '../store';
@@ -75,7 +76,8 @@ export function BrowserCookieDrawer({
   const profileId = meta?.profileId ?? '';
   const profileName = meta?.profileName ?? '';
   const profileColor = meta?.color ?? 'blue';
-  const nativeStorageId = profileId ? nativeProfileStorageId(hostId, isLocalHost, profileId) : '';
+  const canUseNative = canUseNativeBrowser(NATIVE_WEB, isLocalHost);
+  const nativeStorageId = canUseNative && profileId ? nativeProfileStorageId(hostId, true, profileId) : '';
   const [cookies, setCookies] = useState<BrowserCookie[]>([]);
   const [loading, setLoading] = useState(false);
   const [scope, setScope] = useState<'all' | 'site'>('all');
@@ -115,12 +117,12 @@ export function BrowserCookieDrawer({
     } catch {
       // Best effort
     }
-    if (NATIVE_WEB && nativeStorageId) {
+    if (canUseNative && nativeStorageId) {
       nativeProfileSize(nativeStorageId).then(setNativeBytes).catch(() => setNativeBytes(0));
     } else {
       setNativeBytes(0);
     }
-  }, [hostId, profileId, nativeStorageId]);
+  }, [hostId, profileId, canUseNative, nativeStorageId]);
 
   useEffect(() => {
     void loadSizes();
@@ -329,7 +331,7 @@ export function BrowserCookieDrawer({
           cookies: target === 'cookies' || target === 'all',
           cache: target === 'cache' || target === 'all',
         });
-        if (NATIVE_WEB && nativeStorageId) {
+        if (canUseNative && nativeStorageId) {
           await nativeClearProfileData(nativeStorageId, target);
         }
       } else if (NATIVE_WEB && effectiveEngine === 'native' && activeNativeLabel) {
@@ -409,7 +411,7 @@ export function BrowserCookieDrawer({
                 <span className="bs-engine-badge">
                   {effectiveEngine === 'native' ? t('engineNativeLabel') : t('engineCdpLabel')}
                 </span>
-                {NATIVE_WEB && onSwitchEngine ? (
+                {canUseNative && onSwitchEngine ? (
                   <button
                     type="button"
                     className="btn small"
@@ -420,7 +422,7 @@ export function BrowserCookieDrawer({
                     <span>{switching ? t('switchingEngine') : effectiveEngine === 'native' ? t('switchToCdp') : t('switchToNative')}</span>
                   </button>
                 ) : (
-                  <span className="muted small">{t('remoteCdpOnlyHint')}</span>
+                  <span className="muted small">{isLocalHost ? t('remoteCdpOnlyHint') : t('remoteHostCdpOnlyHint')}</span>
                 )}
               </div>
             </>
@@ -473,7 +475,7 @@ export function BrowserCookieDrawer({
           <div className="bs-cookie-empty">
             <Icon name="cookie" size={22} />
             <div className="muted small">{t('nativeOpenPageFirstHint')}</div>
-            {NATIVE_WEB && meta && onSwitchEngine && (
+            {canUseNative && meta && onSwitchEngine && (
               <button type="button" className="btn small" disabled={switching} onClick={() => void onSwitchEngine('cdp')}>
                 <Icon name="swap" size={12} />
                 <span>{t('switchToCdp')}</span>
