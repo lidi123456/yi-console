@@ -4,7 +4,7 @@ members = ["crates/proto", "crates/browser", "crates/link", "crates/yi-agentd", 
 exclude = ["app/src-tauri"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.10.0"
 edition = "2021"
 license = "MIT"
 
