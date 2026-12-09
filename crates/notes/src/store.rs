@@ -5,6 +5,7 @@ use crate::types::{HistoryEntry, NoteSessionLink, NotesSettings, PendingWrite, V
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -351,6 +352,117 @@ impl Store {
         Ok(())
     }
 
+    /// Purge sidecar metadata (`note_sessions`, `pending_writes`, `history`) for emptied trash entries
+    /// while preserving metadata for any active note occupying the same relative path and for any trash
+    /// files that still remain on disk (e.g. skipped external symlinks or partial I/O failures).
+    pub fn purge_trash_metadata(
+        &self,
+        vault_id: &str,
+        deleted_trash_paths: &[String],
+        active_note_paths: &HashSet<String>,
+        remaining_trash_paths: &HashSet<String>,
+    ) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        let remaining_norm: HashSet<String> = remaining_trash_paths
+            .iter()
+            .map(|p| normalize_trash_path(p))
+            .collect();
+        let mut remaining_orig: HashSet<String> = remaining_norm
+            .iter()
+            .filter_map(|p| strip_trash_prefix(p).map(str::to_string))
+            .collect();
+
+        let mut candidate_orig: HashSet<String> = HashSet::new();
+        for p in deleted_trash_paths {
+            if let Some(clean) = strip_trash_prefix(p) {
+                candidate_orig.insert(clean.to_string());
+            }
+        }
+
+        // Inspect soft-delete history rows pointing into `.trash/` (ASCII case-insensitive):
+        // remove only those whose trashed file is gone from disk and record their original paths.
+        let mut stale_history_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = g.prepare(
+                "SELECT undo_id, rel_path, from_path FROM history
+                 WHERE vault_id = ?1 AND lower(substr(from_path, 1, 7)) = '.trash/'",
+            )?;
+            let rows = stmt.query_map(params![vault_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for r in rows {
+                let (undo_id, orig_rel, from_path) = r?;
+                let norm_from = normalize_trash_path(&from_path);
+                if remaining_norm.contains(&norm_from) {
+                    remaining_orig.insert(orig_rel);
+                } else {
+                    stale_history_ids.push(undo_id);
+                    candidate_orig.insert(orig_rel);
+                }
+            }
+        }
+        for undo_id in stale_history_ids {
+            g.execute("DELETE FROM history WHERE undo_id = ?1", params![undo_id])?;
+        }
+
+        // Clean direct `.trash/...` rows whose files are no longer remaining on disk.
+        if remaining_norm.is_empty() {
+            for table in ["note_sessions", "pending_writes", "history"] {
+                let sql = format!(
+                    "DELETE FROM {table} WHERE vault_id = ?1 AND lower(substr(rel_path, 1, 7)) = '.trash/'"
+                );
+                g.execute(&sql, params![vault_id])?;
+            }
+        } else {
+            for table in ["note_sessions", "pending_writes", "history"] {
+                let mut stale_rel_paths: Vec<String> = Vec::new();
+                {
+                    let sql = format!(
+                        "SELECT DISTINCT rel_path FROM {table}
+                         WHERE vault_id = ?1 AND lower(substr(rel_path, 1, 7)) = '.trash/'"
+                    );
+                    let mut stmt = g.prepare(&sql)?;
+                    let rows = stmt.query_map(params![vault_id], |r| r.get::<_, String>(0))?;
+                    for r in rows {
+                        let rp = r?;
+                        if !remaining_norm.contains(&normalize_trash_path(&rp)) {
+                            stale_rel_paths.push(rp);
+                        }
+                    }
+                }
+                let del_sql = format!("DELETE FROM {table} WHERE vault_id = ?1 AND rel_path = ?2");
+                for rp in stale_rel_paths {
+                    g.execute(&del_sql, params![vault_id, rp])?;
+                }
+            }
+        }
+
+        // Purge orphaned metadata for original paths only when neither an active note nor a remaining
+        // trashed copy still exists for that path.
+        for orig in candidate_orig {
+            if active_note_paths.contains(&orig) || remaining_orig.contains(&orig) {
+                continue;
+            }
+            g.execute(
+                "DELETE FROM note_sessions WHERE vault_id = ?1 AND rel_path = ?2",
+                params![vault_id, orig],
+            )?;
+            g.execute(
+                "DELETE FROM pending_writes WHERE vault_id = ?1 AND rel_path = ?2",
+                params![vault_id, orig],
+            )?;
+            g.execute(
+                "DELETE FROM history WHERE vault_id = ?1 AND rel_path = ?2",
+                params![vault_id, orig],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn links_for_vault(&self, vault_id: &str) -> Result<Vec<NoteSessionLink>> {
         let g = self.conn.lock().unwrap();
         let mut stmt = g.prepare(
@@ -597,6 +709,22 @@ fn row_to_link(r: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSessionLink> {
         tool_snapshot: r.get(7)?,
         created_at: r.get(8)?,
     })
+}
+
+fn strip_trash_prefix(path: &str) -> Option<&str> {
+    let head = path.get(..7)?;
+    if head.eq_ignore_ascii_case(".trash/") {
+        Some(&path[7..])
+    } else {
+        None
+    }
+}
+
+fn normalize_trash_path(path: &str) -> String {
+    match strip_trash_prefix(path) {
+        Some(rest) => format!(".trash/{rest}"),
+        None => path.to_string(),
+    }
 }
 
 pub fn now_ms() -> i64 {

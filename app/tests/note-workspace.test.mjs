@@ -6,8 +6,12 @@ import {
   closeRightNoteTabs,
   computeNoteStats,
   emptyHistory,
+  isTrashNotePath,
   mapPathOnRename,
   openNoteTab,
+  pruneClosedTabsOnDelete,
+  pruneHistoryOnDelete,
+  prunePersistedVaultTrash,
   pruneTabsOnDelete,
   pushHistory,
   replacePlainMentionInLine,
@@ -469,5 +473,90 @@ describe('noteDrafts in-memory unsaved draft model & tab protection', () => {
     assert.ok(inheritedDraft.raw.startsWith('---\nstatus: todo\n---\nBody\n'));
 
     resetDraftStoreForTests();
+  });
+
+  it('prunes trashed tabs, closed tabs, and pane history cleanly when emptying trash', () => {
+    assert.equal(isTrashNotePath('.trash'), true);
+    assert.equal(isTrashNotePath('.trash/Old.md'), true);
+    assert.equal(isTrashNotePath('.trash/Sub/Nested.md'), true);
+    assert.equal(isTrashNotePath('Old.md'), false);
+    assert.equal(isTrashNotePath('Folder/.trash/Old.md'), false);
+    assert.equal(isTrashNotePath('.trashcan/Old.md'), false);
+    assert.equal(isTrashNotePath(null), false);
+    assert.equal(isTrashNotePath(undefined), false);
+
+    const tabs = [
+      { path: 'Keep.md', pinned: true },
+      { path: '.trash/One.md', pinned: false },
+      { path: '__draft__:1', pinned: false },
+      { path: '.trash/Folder/Two.md', pinned: false },
+    ];
+    const pruned = pruneTabsOnDelete(tabs, '.trash/One.md', '.trash', true);
+    assert.deepEqual(
+      pruned.tabs.map((t) => t.path),
+      ['Keep.md', '__draft__:1'],
+    );
+    assert.equal(pruned.activePath, 'Keep.md');
+
+    const allTrashed = pruneTabsOnDelete(
+      [{ path: '.trash/Only.md', pinned: false }],
+      '.trash/Only.md',
+      '.trash',
+      true,
+    );
+    assert.deepEqual(allTrashed.tabs, []);
+    assert.equal(allTrashed.activePath, null);
+
+    const hist = pruneHistoryOnDelete(
+      {
+        back: ['A.md', '.trash/Old.md', 'A.md', 'B.md'],
+        forward: ['.trash/Dir/X.md', 'C.md', '.trash/Y.md'],
+      },
+      '.trash',
+      true,
+    );
+    assert.deepEqual(hist.back, ['A.md', 'B.md']);
+    assert.deepEqual(hist.forward, ['C.md']);
+
+    const closed = pruneClosedTabsOnDelete(
+      ['.trash/One.md', 'Active.md', '.trash/Sub/Two.md'],
+      '.trash',
+      true,
+    );
+    assert.deepEqual(closed, ['Active.md']);
+
+    // Persisted workspace cleanup when emptying trash finishes after switching to another vault
+    const persisted = {
+      vaultId: 'vB',
+      tabsByVault: {
+        '::vA': [
+          { path: '.trash/Gone.md', pinned: false },
+          { path: 'Keep.md', pinned: true },
+        ],
+        '::vB': [{ path: '.trash/OtherTrash.md', pinned: false }],
+        '::vC': [{ path: '.trash/OnlyTrash.md', pinned: false }],
+      },
+      lastPathByVault: {
+        '::vA': '.trash/Gone.md',
+        '::vB': '.trash/OtherTrash.md',
+        '::vC': '.trash/OnlyTrash.md',
+      },
+      secondaryPathByVault: {
+        '::vA': '.trash/Split.md',
+        '::vB': '.trash/OtherSplit.md',
+      },
+    };
+    const afterA = prunePersistedVaultTrash(persisted, '::vA');
+    assert.deepEqual(afterA.tabsByVault['::vA'], [{ path: 'Keep.md', pinned: true }]);
+    assert.equal(afterA.lastPathByVault['::vA'], 'Keep.md');
+    assert.equal(afterA.secondaryPathByVault['::vA'], undefined);
+    // Other vaults must remain untouched
+    assert.deepEqual(afterA.tabsByVault['::vB'], [{ path: '.trash/OtherTrash.md', pinned: false }]);
+    assert.equal(afterA.lastPathByVault['::vB'], '.trash/OtherTrash.md');
+    assert.equal(afterA.secondaryPathByVault['::vB'], '.trash/OtherSplit.md');
+
+    const afterC = prunePersistedVaultTrash(afterA, '::vC');
+    assert.deepEqual(afterC.tabsByVault['::vC'], []);
+    assert.equal(afterC.lastPathByVault['::vC'], undefined);
   });
 });

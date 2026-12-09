@@ -1717,3 +1717,451 @@ async fn folder_rename_delete_duplicate_graph_and_unlinked_mentions() {
         .unwrap();
     assert!(trash_list["notes"].as_array().unwrap().len() >= 2);
 }
+
+#[tokio::test]
+async fn empty_trash_purges_current_vault_protects_active_metadata_and_skips_escaping_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(
+        tmp.path().join("client"),
+        None,
+        false,
+        Arc::new(|_| {}),
+    );
+    let data_dir = tmp.path().join("app");
+    let notes = crate::start(&hub, &data_dir, "TestPC").unwrap();
+    let default_root = data_dir.join("notes");
+
+    // 1. Empty trash is idempotent when `.trash/` does not exist yet
+    let initial = notes
+        .engine
+        .command("notes.trash.empty", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(initial["emptied"], true);
+    assert_eq!(initial["deletedNotes"], 0);
+    assert_eq!(initial["deletedFiles"], 0);
+
+    // 2. Mount a second vault with its own trashed note to verify vault isolation
+    let other_root = tmp.path().join("other-vault");
+    std::fs::create_dir_all(&other_root).unwrap();
+    let other_vault = notes
+        .engine
+        .command(
+            "notes.vaults.add",
+            json!({ "rootPath": other_root.to_string_lossy(), "name": "Other" }),
+        )
+        .await
+        .unwrap();
+    let other_vid = other_vault["id"].as_str().unwrap().to_string();
+    notes
+        .engine
+        .command("notes.create", json!({ "vaultId": other_vid, "title": "OtherTrashed", "body": "keep in other vault\n" }))
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command("notes.delete", json!({ "vaultId": other_vid, "path": "OtherTrashed.md" }))
+        .await
+        .unwrap();
+    // Switch active vault back to default (`notes.vaults.add` activates the newly added vault)
+    notes
+        .engine
+        .command("notes.settings.set", json!({ "activeVaultId": "default" }))
+        .await
+        .unwrap();
+
+    // 3. Populate default vault: active note, deleted note, reborn note, and soft-deleted folder with non-.md file + empty dir
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "Keep", "body": "stay alive\n" }))
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command("notes.links.add", json!({ "path": "Keep.md", "hostId": "local", "sessionId": "s-keep" }))
+        .await
+        .unwrap();
+
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "Gone", "body": "bye v1\n" }))
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command("notes.links.add", json!({ "path": "Gone.md", "hostId": "local", "sessionId": "s-gone" }))
+        .await
+        .unwrap();
+    let gone_del = notes
+        .engine
+        .command("notes.delete", json!({ "path": "Gone.md" }))
+        .await
+        .unwrap();
+    let gone_undo_id = gone_del["undoId"].as_str().unwrap().to_string();
+
+    // Create `Reborn.md`, soft-delete it, then create a brand-new active `Reborn.md` with its own link & edit history
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "Reborn", "body": "old version\n" }))
+        .await
+        .unwrap();
+    let reborn_del = notes
+        .engine
+        .command("notes.delete", json!({ "path": "Reborn.md" }))
+        .await
+        .unwrap();
+    let reborn_old_undo_id = reborn_del["undoId"].as_str().unwrap().to_string();
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "Reborn", "body": "brand new version\n" }))
+        .await
+        .unwrap();
+    notes
+        .engine
+        .cmd_save(&json!({ "path": "Reborn.md", "raw": "brand new version v2\n" }), "ai:local:s-reborn")
+        .unwrap();
+    notes
+        .engine
+        .command("notes.links.add", json!({ "path": "Reborn.md", "hostId": "local", "sessionId": "s-reborn" }))
+        .await
+        .unwrap();
+
+    // Soft-delete a folder containing a nested note, a non-.md file, and an empty subfolder
+    notes
+        .engine
+        .command("notes.folder.create", json!({ "path": "Archived/Sub" }))
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command("notes.folder.create", json!({ "path": "Archived/EmptySub" }))
+        .await
+        .unwrap();
+    notes
+        .engine
+        .command("notes.create", json!({ "folder": "Archived/Sub", "title": "Nested", "body": "nested\n" }))
+        .await
+        .unwrap();
+    std::fs::write(default_root.join("Archived/Sub/diagram.png"), b"fakepng").unwrap();
+    notes
+        .engine
+        .command("notes.folder.delete", json!({ "path": "Archived", "permanent": false }))
+        .await
+        .unwrap();
+
+    // Verify 3 notes are in default vault's trash
+    let before = notes
+        .engine
+        .command("notes.list", json!({ "trash": true }))
+        .await
+        .unwrap();
+    assert_eq!(before["counts"]["trash"], 3);
+
+    // On Unix, plant escaping file & dir symlinks inside `.trash/` and verify they are skipped safely
+    #[cfg(unix)]
+    let outside_dir = {
+        use std::os::unix::fs::symlink;
+        let out = tmp.path().join("outside-target");
+        std::fs::create_dir_all(&out).unwrap();
+        let out_file = out.join("secret.txt");
+        std::fs::write(&out_file, "do-not-delete").unwrap();
+        symlink(&out_file, default_root.join(".trash/escape.txt")).unwrap();
+        symlink(&out, default_root.join(".trash/escape-dir")).unwrap();
+        out
+    };
+
+    // 4. Execute `notes.trash.empty` on default vault
+    let emptied = notes
+        .engine
+        .command("notes.trash.empty", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(emptied["emptied"], true);
+    assert_eq!(emptied["deletedNotes"], 3);
+    assert!(emptied["deletedFiles"].as_u64().unwrap() >= 4);
+
+    #[cfg(unix)]
+    {
+        assert_eq!(emptied["skippedSymlinks"], 2);
+        assert!(outside_dir.join("secret.txt").is_file(), "external symlink target must never be deleted");
+        assert!(default_root.join(".trash/escape.txt").symlink_metadata().is_ok());
+        assert!(default_root.join(".trash/escape-dir").symlink_metadata().is_ok());
+        assert!(!default_root.join(".trash/Gone.md").exists());
+        assert!(!default_root.join(".trash/Archived").exists());
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(emptied["skippedSymlinks"], 0);
+        assert!(!default_root.join(".trash").exists(), "empty .trash directory should be removed");
+    }
+
+    // 5. Verify index & metadata state
+    let after = notes
+        .engine
+        .command("notes.list", json!({ "trash": true }))
+        .await
+        .unwrap();
+    assert_eq!(after["counts"]["trash"], 0);
+    assert_eq!(after["notes"].as_array().unwrap().len(), 0);
+
+    // Active note `Keep.md` and its link are untouched
+    let keep_links = notes
+        .engine
+        .command("notes.links.list", json!({ "path": "Keep.md" }))
+        .await
+        .unwrap();
+    assert_eq!(keep_links["links"].as_array().unwrap().len(), 1);
+
+    // Purged `Gone.md` metadata and soft-delete undo entry are gone
+    let gone_links = notes
+        .engine
+        .command("notes.links.list", json!({ "path": "Gone.md" }))
+        .await
+        .unwrap();
+    assert_eq!(gone_links["links"].as_array().unwrap().len(), 0);
+    assert!(
+        notes.engine.command("notes.undo", json!({ "undoId": gone_undo_id })).await.is_err(),
+        "undo must not resurrect a note after emptying trash"
+    );
+
+    // Reborn active note keeps its link & non-trash edit history, while stale trash undo entry is removed
+    let reborn_links = notes
+        .engine
+        .command("notes.links.list", json!({ "path": "Reborn.md" }))
+        .await
+        .unwrap();
+    assert_eq!(reborn_links["links"].as_array().unwrap().len(), 1);
+    let reborn_hist = notes
+        .engine
+        .command("notes.history.list", json!({ "path": "Reborn.md" }))
+        .await
+        .unwrap();
+    assert!(
+        !reborn_hist["entries"].as_array().unwrap().is_empty(),
+        "active Reborn.md version history must be preserved"
+    );
+    assert!(
+        notes.engine.command("notes.undo", json!({ "undoId": reborn_old_undo_id })).await.is_err(),
+        "stale soft-delete undo row pointing into .trash/ must be removed"
+    );
+
+    // Second vault's trash is untouched
+    let other_trash = notes
+        .engine
+        .command("notes.list", json!({ "vaultId": other_vid, "trash": true }))
+        .await
+        .unwrap();
+    assert_eq!(other_trash["counts"]["trash"], 1);
+
+    // AI MCP must not expose any trash purge action
+    let ai_attempt = crate::mcp::handle_client_mcp(
+        &notes.engine,
+        "local",
+        json!({ "sessionId": "s-keep", "tool": "notes_call", "arguments": { "action": "empty_trash", "args": {} } }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ai_attempt["isError"], true);
+
+    // 6. On Unix, if `.trash` itself is a symlink escaping the vault, reject cleanly without touching target
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_vault_dir = tmp.path().join("sym-vault");
+        let victim_dir = tmp.path().join("victim-dir");
+        std::fs::create_dir_all(&sym_vault_dir).unwrap();
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        std::fs::write(victim_dir.join("precious.md"), "must survive").unwrap();
+        symlink(&victim_dir, sym_vault_dir.join(".trash")).unwrap();
+        let sv = notes
+            .engine
+            .command(
+                "notes.vaults.add",
+                json!({ "rootPath": sym_vault_dir.to_string_lossy(), "name": "SymVault" }),
+            )
+            .await
+            .unwrap();
+        let sv_id = sv["id"].as_str().unwrap();
+        let err = notes
+            .engine
+            .command("notes.trash.empty", json!({ "vaultId": sv_id }))
+            .await;
+        assert!(err.is_err(), "symlinked .trash folder must be rejected");
+        assert!(victim_dir.join("precious.md").is_file(), "victim dir contents must survive");
+    }
+}
+
+#[tokio::test]
+async fn empty_trash_handles_case_variant_prefix_and_partial_purge_sync() {
+    use std::collections::HashSet;
+
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(
+        tmp.path().join("client"),
+        None,
+        false,
+        Arc::new(|_| {}),
+    );
+    let data_dir = tmp.path().join("app");
+    let notes = crate::start(&hub, &data_dir, "TestPC").unwrap();
+
+    // 1. Direct store verification: `.Trash/` case-variant prefix and partial purge preservation
+    let store = crate::store::Store::open(&tmp.path().join("direct-notes.db")).unwrap();
+    let now = crate::store::now_ms();
+    for (id, rel_path, sid) in [
+        ("l1", "Dir/Gone.md", "s1"),
+        ("l2", ".Trash/Dir/Gone.md", "s2"),
+        ("l3", "Dir/StillLocked.md", "s3"),
+        ("l4", ".trash/Dir/StillLocked.md", "s4"),
+        ("l5", "Dir/Reborn.md", "s5"),
+    ] {
+        store
+            .upsert_link(&crate::types::NoteSessionLink {
+                id: id.into(),
+                vault_id: "default".into(),
+                rel_path: rel_path.into(),
+                host_id: "local".into(),
+                session_id: sid.into(),
+                role: "implement".into(),
+                title_snapshot: "T".into(),
+                tool_snapshot: "claude".into(),
+                created_at: now,
+            })
+            .unwrap();
+    }
+    store
+        .push_history(&crate::types::HistoryEntry {
+            undo_id: "u-locked".into(),
+            vault_id: "default".into(),
+            kind: "delete".into(),
+            rel_path: "Dir/StillLocked.md".into(),
+            from_path: Some(".Trash/Dir/StillLocked.md".into()),
+            before_raw: Some("locked".into()),
+            after_raw: None,
+            asset_rel_path: None,
+            before_asset_base64: None,
+            after_asset_base64: None,
+            actor: "user".into(),
+            created_at: now,
+        })
+        .unwrap();
+    store
+        .push_history(&crate::types::HistoryEntry {
+            undo_id: "u-gone".into(),
+            vault_id: "default".into(),
+            kind: "delete".into(),
+            rel_path: "Dir/Gone.md".into(),
+            from_path: Some(".Trash/Dir/Gone.md".into()),
+            before_raw: Some("gone".into()),
+            after_raw: None,
+            asset_rel_path: None,
+            before_asset_base64: None,
+            after_asset_base64: None,
+            actor: "user".into(),
+            created_at: now,
+        })
+        .unwrap();
+
+    let active: HashSet<String> = HashSet::from(["Dir/Reborn.md".to_string()]);
+    let remaining: HashSet<String> = HashSet::from([".trash/Dir/StillLocked.md".to_string()]);
+    store
+        .purge_trash_metadata(
+            "default",
+            &[".Trash/Dir/Gone.md".to_string(), ".Trash/Dir/Reborn.md".to_string()],
+            &active,
+            &remaining,
+        )
+        .unwrap();
+
+    assert!(store.links_for_note("default", "Dir/Gone.md").unwrap().is_empty());
+    assert!(store.links_for_note("default", ".Trash/Dir/Gone.md").unwrap().is_empty());
+    assert!(store.get_history("u-gone").unwrap().is_none());
+    assert_eq!(store.links_for_note("default", "Dir/StillLocked.md").unwrap().len(), 1);
+    assert_eq!(store.links_for_note("default", ".trash/Dir/StillLocked.md").unwrap().len(), 1);
+    assert!(store.get_history("u-locked").unwrap().is_some());
+    assert_eq!(store.links_for_note("default", "Dir/Reborn.md").unwrap().len(), 1);
+
+    // 2. End-to-end Windows test: mid-purge file lock error still syncs index & purges already-deleted
+    //    folder-trashed note metadata while preserving the locked note's metadata until retry succeeds.
+    #[cfg(windows)]
+    {
+        let root = data_dir.join("notes");
+        notes
+            .engine
+            .command("notes.folder.create", json!({ "path": "Batch" }))
+            .await
+            .unwrap();
+        notes
+            .engine
+            .command("notes.create", json!({ "folder": "Batch", "title": "aa_deletable", "body": "a\n" }))
+            .await
+            .unwrap();
+        notes
+            .engine
+            .command("notes.create", json!({ "folder": "Batch", "title": "zz_locked", "body": "z\n" }))
+            .await
+            .unwrap();
+        notes
+            .engine
+            .command("notes.links.add", json!({ "path": "Batch/aa_deletable.md", "hostId": "local", "sessionId": "s-a" }))
+            .await
+            .unwrap();
+        notes
+            .engine
+            .command("notes.links.add", json!({ "path": "Batch/zz_locked.md", "hostId": "local", "sessionId": "s-z" }))
+            .await
+            .unwrap();
+        notes
+            .engine
+            .command("notes.folder.delete", json!({ "path": "Batch", "permanent": false }))
+            .await
+            .unwrap();
+
+        // Rename `.trash` -> `.Trash` to also exercise case-variant directory name on Windows
+        let upper_trash = root.join(".Trash");
+        std::fs::rename(root.join(".trash"), &upper_trash).unwrap();
+
+        // Hold an open handle with FILE_SHARE_READ only (share_mode(1), no FILE_SHARE_DELETE) so
+        // deletion fails mid-way while VaultIndex can still read and index the surviving locked file.
+        use std::os::windows::fs::OpenOptionsExt;
+        let locked_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(upper_trash.join("Batch").join("zz_locked.md"))
+            .unwrap();
+        let partial_res = notes.engine.command("notes.trash.empty", json!({})).await;
+        assert!(partial_res.is_err(), "locked file should cause empty trash to return Err");
+
+        // Index and metadata for aa_deletable.md must already be synced even though empty returned Err
+        let mid_trash = notes
+            .engine
+            .command("notes.list", json!({ "trash": true }))
+            .await
+            .unwrap();
+        assert_eq!(mid_trash["counts"]["trash"], 1, "index should immediately drop already-deleted note");
+        let a_links = notes
+            .engine
+            .command("notes.links.list", json!({ "path": "Batch/aa_deletable.md" }))
+            .await
+            .unwrap();
+        assert_eq!(a_links["links"].as_array().unwrap().len(), 0, "deleted folder note metadata must not orphan");
+        let z_links = notes
+            .engine
+            .command("notes.links.list", json!({ "path": "Batch/zz_locked.md" }))
+            .await
+            .unwrap();
+        assert_eq!(z_links["links"].as_array().unwrap().len(), 1, "remaining locked note metadata must stay intact");
+
+        // Release handle and retry -> completes cleanly and purges zz_locked.md metadata too
+        drop(locked_handle);
+        let retry_res = notes.engine.command("notes.trash.empty", json!({})).await.unwrap();
+        assert_eq!(retry_res["deletedNotes"], 1);
+        let final_z_links = notes
+            .engine
+            .command("notes.links.list", json!({ "path": "Batch/zz_locked.md" }))
+            .await
+            .unwrap();
+        assert_eq!(final_z_links["links"].as_array().unwrap().len(), 0);
+        assert!(!root.join(".trash").exists() && !upper_trash.exists());
+    }
+}

@@ -495,6 +495,7 @@ impl Engine {
             "notes.rename" => self.cmd_rename(&args),
             "notes.delete" => self.cmd_delete(&args, "user"),
             "notes.restore" => self.cmd_restore(&args),
+            "notes.trash.empty" => self.cmd_trash_empty(&args),
             "notes.toggleCheck" => self.cmd_toggle_check(&args, "user"),
             "notes.search" => self.cmd_search(&args),
             "notes.uploadAsset" => self.cmd_upload_asset(&args),
@@ -1490,6 +1491,116 @@ impl Engine {
         Ok(json!({ "note": detail }))
     }
 
+    fn cmd_trash_empty(&self, args: &Value) -> Result<Value> {
+        let vault = self.resolve_vault(args["vaultId"].as_str())?;
+        let lock = self.vault_write_lock(&vault.id);
+        let _w = lock.lock().unwrap();
+        let root = Path::new(&vault.root_path);
+        let canon_root = std::fs::canonicalize(root).map_err(|_| {
+            AppError::coded(
+                error_codes::NOT_FOUND,
+                "notes.vaultUnavailable",
+                format!("Vault directory is not accessible: {}", root.display()),
+            )
+        })?;
+        let trash_dir = canon_root.join(".trash");
+        let mut stats = TrashPurgeStats::default();
+        let mut touched_disk = false;
+        let mut purge_err: Option<anyhow::Error> = None;
+
+        match std::fs::symlink_metadata(&trash_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(AppError::forbidden(
+                        "notes.pathEscape",
+                        "Trash folder cannot be a symbolic link",
+                    ));
+                }
+                if !meta.is_dir() {
+                    bail!(AppError::coded(
+                        error_codes::INVALID_PARAMS,
+                        "notes.invalidPath",
+                        "Trash path is not a directory",
+                    ));
+                }
+                let canon_trash = std::fs::canonicalize(&trash_dir)?;
+                let same_trash_slot = canon_trash.parent() == Some(canon_root.as_path())
+                    && canon_trash
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(".trash"));
+                if !same_trash_slot {
+                    bail!(AppError::forbidden(
+                        "notes.pathEscape",
+                        "Trash folder escapes vault root",
+                    ));
+                }
+                match purge_trash_dir_contents(&canon_root, &canon_trash, &canon_trash, &mut stats) {
+                    Ok(kept_any) => {
+                        if !kept_any {
+                            let _ = std::fs::remove_dir(&trash_dir);
+                        }
+                        touched_disk = true;
+                    }
+                    Err(err) => {
+                        if stats.deleted_files > 0 {
+                            touched_disk = true;
+                        }
+                        purge_err = Some(err);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+
+        let mut remaining_trash_paths: HashSet<String> = HashSet::new();
+        if purge_err.is_none() || touched_disk || stats.deleted_files > 0 {
+            if let Err(refresh_err) = self.refresh_vault(&vault) {
+                if purge_err.is_none() {
+                    return Err(refresh_err);
+                }
+            }
+            if let Ok(canon_trash) = std::fs::canonicalize(&trash_dir) {
+                let same_trash_slot = canon_trash.parent() == Some(canon_root.as_path())
+                    && canon_trash
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(".trash"));
+                if same_trash_slot && canon_trash.is_dir() {
+                    collect_trash_md_paths(&canon_trash, &canon_trash, &mut remaining_trash_paths);
+                }
+            }
+            let active_paths: HashSet<String> = {
+                let g = self.indexes.read().unwrap();
+                if let Some(idx) = g.get(&vault.id) {
+                    remaining_trash_paths.extend(idx.trash.keys().cloned());
+                    idx.notes.keys().cloned().collect()
+                } else {
+                    HashSet::new()
+                }
+            };
+            let _ = self.store.purge_trash_metadata(
+                &vault.id,
+                &stats.deleted_note_paths,
+                &active_paths,
+                &remaining_trash_paths,
+            );
+            if touched_disk || stats.deleted_files > 0 {
+                self.emit_changed("note", Some(&vault.id), None);
+            }
+        }
+        if let Some(err) = purge_err {
+            return Err(err);
+        }
+        Ok(json!({
+            "emptied": true,
+            "deletedNotes": stats.deleted_notes,
+            "deletedFiles": stats.deleted_files,
+            "skippedSymlinks": stats.skipped_symlinks,
+        }))
+    }
+
     pub(crate) fn cmd_toggle_check(&self, args: &Value, actor: &str) -> Result<Value> {
         let vault = self.resolve_vault(args["vaultId"].as_str())?;
         let lock = self.vault_write_lock(&vault.id);
@@ -2475,6 +2586,123 @@ fn is_same_fs_entry(a: &Path, b: &Path) -> bool {
         match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
             (Ok(ca), Ok(cb)) => ca == cb,
             _ => false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TrashPurgeStats {
+    deleted_notes: usize,
+    deleted_files: usize,
+    skipped_symlinks: usize,
+    deleted_note_paths: Vec<String>,
+}
+
+/// Recursively remove entries inside a vault's `.trash/` directory without ever traversing symlinks
+/// or directory junctions outside `.trash/`. Returns `true` if any entry was preserved.
+fn purge_trash_dir_contents(
+    canon_root: &Path,
+    canon_trash: &Path,
+    canon_dir: &Path,
+    stats: &mut TrashPurgeStats,
+) -> Result<bool> {
+    let mut kept_any = false;
+    for entry_res in std::fs::read_dir(canon_dir)? {
+        let entry = entry_res?;
+        let path = entry.path();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            let inside_vault = std::fs::canonicalize(&path)
+                .map(|target| target.starts_with(canon_root))
+                .unwrap_or(false);
+            if !inside_vault {
+                stats.skipped_symlinks += 1;
+                kept_any = true;
+                continue;
+            }
+            // Never traverse symlink targets; unlink only the link itself.
+            if std::fs::remove_file(&path).is_err() {
+                #[cfg(windows)]
+                {
+                    std::fs::remove_dir(&path)?;
+                }
+                #[cfg(not(windows))]
+                {
+                    stats.skipped_symlinks += 1;
+                    kept_any = true;
+                    continue;
+                }
+            }
+            stats.deleted_files += 1;
+            continue;
+        }
+        if ft.is_dir() {
+            // Defend against Windows directory junctions or mounts pointing outside this trash subtree.
+            let Ok(canon_child) = std::fs::canonicalize(&path) else {
+                stats.skipped_symlinks += 1;
+                kept_any = true;
+                continue;
+            };
+            if !canon_child.starts_with(canon_dir) || canon_child == canon_dir {
+                stats.skipped_symlinks += 1;
+                kept_any = true;
+                continue;
+            }
+            let child_kept = purge_trash_dir_contents(canon_root, canon_trash, &canon_child, stats)?;
+            if child_kept {
+                kept_any = true;
+            } else {
+                std::fs::remove_dir(&path)?;
+            }
+        } else {
+            let rel = path
+                .strip_prefix(canon_trash)
+                .ok()
+                .map(|p| format!(".trash/{}", p.to_string_lossy().replace('\\', "/")));
+            let is_md = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".md"));
+            std::fs::remove_file(&path)?;
+            stats.deleted_files += 1;
+            if is_md {
+                stats.deleted_notes += 1;
+                if let Some(r) = rel {
+                    stats.deleted_note_paths.push(r);
+                }
+            }
+        }
+    }
+    Ok(kept_any)
+}
+
+/// Collect canonical `.trash/...` paths of Markdown files still present on disk using directory
+/// entries only (does not open file contents, so exclusively locked files are still detected).
+fn collect_trash_md_paths(canon_trash: &Path, canon_dir: &Path, out: &mut HashSet<String>) {
+    let Ok(entries) = std::fs::read_dir(canon_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            let Ok(canon_child) = std::fs::canonicalize(&path) else {
+                continue;
+            };
+            if canon_child.starts_with(canon_dir) && canon_child != canon_dir {
+                collect_trash_md_paths(canon_trash, &canon_child, out);
+            }
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".md"))
+        {
+            if let Ok(rel) = path.strip_prefix(canon_trash) {
+                out.insert(format!(".trash/{}", rel.to_string_lossy().replace('\\', "/")));
+            }
         }
     }
 }

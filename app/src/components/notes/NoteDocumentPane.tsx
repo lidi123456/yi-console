@@ -42,6 +42,7 @@ const scrollTopByNote = new Map<string, number>();
 
 export interface NoteDocumentPaneHandle {
   flushPendingSaveAsync: () => Promise<NoteDetail | null>;
+  discardPendingSave: (match: (path: string) => boolean, target?: { vaultId?: string; src?: string }) => void;
   openFind: (expandReplace?: boolean) => void;
   closeFind: () => void;
   jumpToLine: (line: number) => void;
@@ -293,6 +294,23 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     [vaultId, src],
   );
 
+  const discardPendingSave = useCallback(
+    (match: (path: string) => boolean, target?: { vaultId?: string; src?: string }) => {
+      const cur = draftRawRef.current;
+      if (!cur) return;
+      if (target?.src !== undefined && cur.src !== target.src) return;
+      if (target?.vaultId !== undefined && cur.vaultId !== target.vaultId) return;
+      if (match(cur.path)) {
+        if (saveTimerRef.current) {
+          window.clearTimeout(saveTimerRef.current);
+          saveTimerRef.current = null;
+        }
+        draftRawRef.current = null;
+      }
+    },
+    [],
+  );
+
   const flushPendingSaveAsync = useCallback(async (): Promise<NoteDetail | null> => {
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
@@ -455,6 +473,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     ref,
     () => ({
       flushPendingSaveAsync,
+      discardPendingSave,
       openFind: openNoteFind,
       closeFind: closeNoteFind,
       jumpToLine(line: number) {
@@ -477,7 +496,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
         return detailRef.current;
       },
     }),
-    [flushPendingSaveAsync, openNoteFind, closeNoteFind, loadDetail, notePath],
+    [flushPendingSaveAsync, discardPendingSave, openNoteFind, closeNoteFind, loadDetail, notePath],
   );
 
   const handleChangeRaw = useCallback(

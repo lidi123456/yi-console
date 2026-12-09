@@ -80,8 +80,12 @@ import {
   closeOtherNoteTabs,
   closeRightNoteTabs,
   emptyHistory,
+  isTrashNotePath,
   mapPathOnRename,
   openNoteTab,
+  pruneClosedTabsOnDelete,
+  pruneHistoryOnDelete,
+  prunePersistedVaultTrash,
   pruneTabsOnDelete,
   pushHistory,
   replacePlainMentionInLine,
@@ -416,6 +420,8 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyEntries, setHistoryEntries] = useState<NoteHistoryEntry[]>([]);
   const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [emptyingTrashKeys, setEmptyingTrashKeys] = useState<string[]>([]);
+  const emptyingTrashKeysRef = useRef<Set<string>>(new Set());
   const [aiSelection, setAiSelection] = useState<NoteSelectionContext | null>(null);
   const [pendingOverrides, setPendingOverrides] = useState<Record<string, string>>({});
   const partialPendingEtagsRef = useRef<Record<string, string>>({});
@@ -603,6 +609,10 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     setExpandedFolders((cur) => Array.from(new Set([...cur, ...seed])));
   }, [listData]);
 
+  const srcRef = useRef<string>(src);
+  srcRef.current = src;
+  const vaultIdRef = useRef<string>(vaultId);
+  vaultIdRef.current = vaultId;
   const primaryPathRef = useRef<string | null>(primaryPath);
   primaryPathRef.current = primaryPath;
   const secondaryPathRef = useRef<string | null>(secondaryPath);
@@ -1643,6 +1653,65 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       toast(t('restoredNote', { title: meta.title }));
     } catch (e) {
       errorToast(e);
+    }
+  };
+
+  const trashCount = listData?.counts.trash ?? 0;
+  const activeVaultKey = `${src}::${vaultId}`;
+  const emptyingTrash = emptyingTrashKeys.includes(activeVaultKey);
+  const loadListRef = useRef(loadList);
+  loadListRef.current = loadList;
+
+  const handleEmptyTrash = async () => {
+    const targetVaultId = vaultId;
+    const targetSrc = src;
+    const targetVaultKey = `${targetSrc}::${targetVaultId}`;
+    if (emptyingTrashKeysRef.current.has(targetVaultKey) || trashCount <= 0) return;
+    const vaultName = activeVault?.name ?? t('defaultVault');
+    const ok = await askConfirm({
+      title: t('emptyTrashConfirmTitle'),
+      message: t('emptyTrashConfirmMessage', { vault: vaultName, count: trashCount }),
+      okText: t('emptyTrash'),
+      danger: true,
+    });
+    if (!ok || emptyingTrashKeysRef.current.has(targetVaultKey)) return;
+    emptyingTrashKeysRef.current.add(targetVaultKey);
+    setEmptyingTrashKeys(Array.from(emptyingTrashKeysRef.current));
+    try {
+      primaryPaneRef.current?.discardPendingSave(isTrashNotePath, { vaultId: targetVaultId, src: targetSrc });
+      secondaryPaneRef.current?.discardPendingSave(isTrashNotePath, { vaultId: targetVaultId, src: targetSrc });
+      const res = await notesCall<{ emptied: boolean; deletedNotes: number }>(
+        'notes.trash.empty',
+        { vaultId: targetVaultId },
+        targetSrc,
+      );
+      const stillOnTargetVault = srcRef.current === targetSrc && vaultIdRef.current === targetVaultId;
+      if (stillOnTargetVault) {
+        const pruned = pruneTabsOnDelete(tabsRef.current, primaryPathRef.current, '.trash', true);
+        if (!pruned.activePath) {
+          suppressAutoSelectRef.current = true;
+          setMobileDetailOpen(false);
+        }
+        setTabs(pruned.tabs);
+        setPrimaryPath(pruned.activePath);
+        if (isTrashNotePath(secondaryPathRef.current)) {
+          setSecondaryPath(null);
+          setSplitOpen(false);
+          setActivePane('primary');
+        }
+        setClosedTabs((prev) => pruneClosedTabsOnDelete(prev, '.trash', true));
+        setPrimaryHistory((prev) => pruneHistoryOnDelete(prev, '.trash', true));
+        setSecondaryHistory((prev) => pruneHistoryOnDelete(prev, '.trash', true));
+        await loadListRef.current(false);
+      } else {
+        writeWorkspaceState((cur) => prunePersistedVaultTrash(cur, targetVaultKey));
+      }
+      toast(t('trashEmptied', { count: res.deletedNotes }));
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      emptyingTrashKeysRef.current.delete(targetVaultKey);
+      setEmptyingTrashKeys(Array.from(emptyingTrashKeysRef.current));
     }
   };
 
@@ -2929,17 +2998,32 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                 )}
 
                 {activeScopeChip && !query.trim() && (
-                  <div className="nl-active-filter">
+                  <div className={`nl-active-filter${scope.kind === 'trash' ? ' is-trash' : ''}`}>
                     <span className="truncate">{activeScopeChip}</span>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      style={{ width: 18, height: 18 }}
-                      onClick={() => setScope({ kind: 'all' })}
-                      aria-label={t('close')}
-                    >
-                      <Icon name="x" size={11} />
-                    </button>
+                    <div className="nl-active-filter-actions">
+                      {scope.kind === 'trash' && trashCount > 0 && (
+                        <button
+                          type="button"
+                          className="nl-trash-empty-btn"
+                          title={t('emptyTrash')}
+                          aria-label={t('emptyTrash')}
+                          disabled={emptyingTrash}
+                          onClick={() => void handleEmptyTrash()}
+                        >
+                          <Icon name="trash" size={11} />
+                          <span>{emptyingTrash ? t('emptyingTrash') : t('emptyTrashShort')}</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: 18, height: 18 }}
+                        onClick={() => setScope({ kind: 'all' })}
+                        aria-label={t('close')}
+                      >
+                        <Icon name="x" size={11} />
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -2960,7 +3044,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                   ) : scope.kind === 'trash' ? (
                     visibleNotes.length === 0 ? (
                       <div className="nl-empty">
-                        <p>{t('emptyList')}</p>
+                        <p>{t('trashEmpty')}</p>
                       </div>
                     ) : (
                       visibleNotes.map((n) => renderNoteCard(n, true))
@@ -3094,10 +3178,21 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     className={`nl-foot-btn ${scope.kind === 'trash' ? 'active' : ''}`}
                     title={t('trash')}
                     onClick={() => setScope(scope.kind === 'trash' ? { kind: 'all' } : { kind: 'trash' })}
+                    onContextMenu={(e) => {
+                      openMenu(e, [
+                        {
+                          label: t('emptyTrash'),
+                          icon: 'trash',
+                          danger: true,
+                          disabled: trashCount <= 0 || emptyingTrash,
+                          run: () => void handleEmptyTrash(),
+                        },
+                      ]);
+                    }}
                   >
                     <Icon name="trash" size={12} />
                     <span>{t('trash')}</span>
-                    {(listData?.counts.trash ?? 0) > 0 && <span className="nl-foot-badge">{listData?.counts.trash}</span>}
+                    {trashCount > 0 && <span className="nl-foot-badge">{trashCount}</span>}
                   </button>
                   <span className="nl-foot-cnt">{t('noteCount', { count: visibleNotes.length })}</span>
                 </div>

@@ -183,17 +183,86 @@ export function rewriteHistoryOnRename(
   };
 }
 
+export function isTrashNotePath(path: string | null | undefined): boolean {
+  return Boolean(path && (path === '.trash' || path.startsWith('.trash/')));
+}
+
+function matchesDeletedPath(path: string, deletedPath: string, isFolder = false): boolean {
+  return isFolder ? path.startsWith(`${deletedPath.replace(/^\/+|\/+$/g, '')}/`) : path === deletedPath;
+}
+
 export function pruneTabsOnDelete(
   tabs: readonly NoteTab[],
   activePath: string | null,
   deletedPath: string,
   isFolder = false,
 ): { tabs: NoteTab[]; activePath: string | null } {
-  const matches = (p: string) =>
-    isFolder ? p.startsWith(`${deletedPath.replace(/^\/+|\/+$/g, '')}/`) : p === deletedPath;
+  const matches = (p: string) => matchesDeletedPath(p, deletedPath, isFolder);
   const nextTabs = tabs.filter((t) => !matches(t.path));
   const nextActive = activePath && matches(activePath) ? nextTabs[0]?.path ?? null : activePath;
   return { tabs: nextTabs, activePath: nextActive };
+}
+
+export function pruneHistoryOnDelete(
+  stack: NoteHistoryStack,
+  deletedPath: string,
+  isFolder = false,
+): NoteHistoryStack {
+  const matches = (p: string) => matchesDeletedPath(p, deletedPath, isFolder);
+  const dedup = (items: readonly string[]) => {
+    const out: string[] = [];
+    for (const p of items) {
+      if (matches(p)) continue;
+      if (out[out.length - 1] !== p) out.push(p);
+    }
+    return out;
+  };
+  return {
+    back: dedup(stack.back),
+    forward: dedup(stack.forward),
+  };
+}
+
+export function pruneClosedTabsOnDelete(
+  closedTabs: readonly string[],
+  deletedPath: string,
+  isFolder = false,
+): string[] {
+  return closedTabs.filter((p) => !matchesDeletedPath(p, deletedPath, isFolder));
+}
+
+export interface PersistedVaultTabMaps {
+  tabsByVault?: Record<string, NoteTab[]>;
+  lastPathByVault?: Record<string, string>;
+  secondaryPathByVault?: Record<string, string>;
+}
+
+/** Remove `.trash/` entries for a specific vaultKey from persisted workspace tab/path maps. */
+export function prunePersistedVaultTrash<T extends PersistedVaultTabMaps>(cur: T, vaultKey: string): T {
+  const nextTabs = cur.tabsByVault ? { ...cur.tabsByVault } : undefined;
+  const nextLast = cur.lastPathByVault ? { ...cur.lastPathByVault } : undefined;
+  const nextSec = cur.secondaryPathByVault ? { ...cur.secondaryPathByVault } : undefined;
+
+  let remainingTabs: NoteTab[] | undefined;
+  if (nextTabs && Array.isArray(nextTabs[vaultKey])) {
+    remainingTabs = nextTabs[vaultKey].filter((tb) => !isTrashNotePath(tb.path));
+    nextTabs[vaultKey] = remainingTabs;
+  }
+  if (nextLast && isTrashNotePath(nextLast[vaultKey])) {
+    const fallback = remainingTabs?.[0]?.path;
+    if (fallback) nextLast[vaultKey] = fallback;
+    else delete nextLast[vaultKey];
+  }
+  if (nextSec && isTrashNotePath(nextSec[vaultKey])) {
+    delete nextSec[vaultKey];
+  }
+
+  return {
+    ...cur,
+    ...(nextTabs ? { tabsByVault: nextTabs } : {}),
+    ...(nextLast ? { lastPathByVault: nextLast } : {}),
+    ...(nextSec ? { secondaryPathByVault: nextSec } : {}),
+  };
 }
 
 /** Compute CJK-aware word count, character count, and estimated reading minutes from Markdown body text. */
