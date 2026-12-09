@@ -1298,6 +1298,24 @@ export interface RichNoteEditorProps {
   onFindStateChange?: (state: NoteFindState) => void;
 }
 
+interface TableHoverState {
+  tableEl: HTMLTableElement;
+  tableTop: number;
+  tableLeft: number;
+  tableWidth: number;
+  tableHeight: number;
+  rowEl: HTMLTableRowElement | null;
+  rowIndex: number;
+  rowCount: number;
+  rowTop: number;
+  rowHeight: number;
+  cellEl: HTMLTableCellElement | null;
+  colIndex: number;
+  colCount: number;
+  colLeft: number;
+  colWidth: number;
+}
+
 export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorProps>(function RichNoteEditor(
   {
     src,
@@ -1326,8 +1344,22 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const [menu, setMenu] = useState<FloatingMenuState | null>(null);
   const [menuIdx, setMenuIdx] = useState(0);
   const [selectionCtx, setSelectionCtx] = useState<RichSelectionContext | null>(null);
-  const [tableBarPos, setTableBarPos] = useState<{ x: number; y: number } | null>(null);
-  const [hoveredBlock, setHoveredBlock] = useState<{ index: number; pos: number; size: number; top: number } | null>(
+  const [tableHover, setTableHover] = useState<TableHoverState | null>(null);
+  const [tableHighlight, setTableHighlight] = useState<'row' | 'col' | null>(null);
+  const tableHoverRef = useRef<TableHoverState | null>(null);
+  tableHoverRef.current = tableHover;
+  const tableLeaveTimerRef = useRef<number | null>(null);
+  const cancelTableLeave = useCallback(() => {
+    if (tableLeaveTimerRef.current) {
+      window.clearTimeout(tableLeaveTimerRef.current);
+      tableLeaveTimerRef.current = null;
+    }
+  }, []);
+  useEffect(() => () => cancelTableLeave(), [cancelTableLeave]);
+  const measureTableHoverRef = useRef<
+    ((tableEl: HTMLTableElement, cellEl: HTMLTableCellElement | null) => TableHoverState | null) | null
+  >(null);
+  const [hoveredBlock, setHoveredBlock] = useState<{ index: number; pos: number; size: number; top: number; type: string } | null>(
     null,
   );
   const [dragBlockIdx, setDragBlockIdx] = useState<number | null>(null);
@@ -1632,6 +1664,18 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         canUndo: ed.can().undo(),
         canRedo: ed.can().redo(),
       });
+      if (tableHoverRef.current) {
+        window.requestAnimationFrame(() => {
+          const cur = tableHoverRef.current;
+          if (!cur || !cur.tableEl.isConnected) {
+            setTableHover(null);
+            setTableHighlight(null);
+          } else {
+            const next = measureTableHoverRef.current?.(cur.tableEl, cur.cellEl) ?? null;
+            setTableHover(next);
+          }
+        });
+      }
       if (externalSyncRef.current) return;
       const md = tiptapDocToMarkdown(ed.getJSON() as MdNode);
       if (md === lastSyncedMdRef.current) return;
@@ -1644,32 +1688,6 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         canUndo: ed.can().undo(),
         canRedo: ed.can().redo(),
       });
-      if (ed.isActive('table')) {
-        try {
-          const domAt = ed.view.domAtPos(ed.state.selection.from);
-          const el = domAt.node instanceof HTMLElement ? domAt.node : domAt.node.parentElement;
-          const tbl = el?.closest('table');
-          if (tbl) {
-            const tr = tbl.getBoundingClientRect();
-            const paneRect = rootRef.current?.closest('.note-doc-pane')?.getBoundingClientRect();
-            const barW = 348;
-            const minX = paneRect ? Math.max(12, paneRect.left + 8) : 12;
-            const maxX = paneRect
-              ? Math.min(window.innerWidth - barW - 12, paneRect.right - barW - 8)
-              : window.innerWidth - barW - 12;
-            const x = minX <= maxX ? Math.max(minX, Math.min(tr.left, maxX)) : Math.max(12, Math.min(tr.left, window.innerWidth - barW - 12));
-            const topFloor = paneRect ? Math.max(82, paneRect.top + 42) : 82;
-            const y = tr.top - 40 >= topFloor ? tr.top - 40 : Math.min(window.innerHeight - 48, tr.bottom + 8);
-            setTableBarPos({ x, y });
-          } else {
-            setTableBarPos(null);
-          }
-        } catch {
-          setTableBarPos(null);
-        }
-      } else {
-        setTableBarPos(null);
-      }
 
       const { from, to, empty } = ed.state.selection;
       if (!empty && !ed.isActive('codeBlock')) {
@@ -1757,7 +1775,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     onBlur({ editor: ed }) {
       window.setTimeout(() => {
         if (ed.isFocused) return;
-        if (!document.activeElement?.closest('.nw-slash-pop, .note-selection-bar, .nw-table-bar, .nw-prosemirror')) {
+        if (!document.activeElement?.closest('.nw-slash-pop, .note-selection-bar, .nw-tbl-ctrl, .nw-prosemirror')) {
           setMenu(null);
           setSelectionCtx(null);
         }
@@ -1884,6 +1902,9 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       const parsed = markdownToTiptapDoc(body);
       lastSyncedMdRef.current = tiptapDocToMarkdown(parsed);
       editor.commands.setContent(parsed, { emitUpdate: false });
+      cancelTableLeave();
+      setTableHover(null);
+      setTableHighlight(null);
     } finally {
       externalSyncRef.current = false;
     }
@@ -1891,7 +1912,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       canUndo: editor.can().undo(),
       canRedo: editor.can().redo(),
     });
-  }, [editor, body]);
+  }, [editor, body, cancelTableLeave]);
 
   // Report initial history state on mount
   useEffect(() => {
@@ -2124,12 +2145,14 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     if (!scroller) return;
     const onScroll = () => {
       setSelectionCtx(null);
-      setTableBarPos(null);
+      cancelTableLeave();
+      setTableHover(null);
+      setTableHighlight(null);
       setHoveredBlock(null);
     };
     scroller.addEventListener('scroll', onScroll, { passive: true });
     return () => scroller.removeEventListener('scroll', onScroll);
-  }, []);
+  }, [cancelTableLeave]);
 
   useEffect(
     () => () => {
@@ -2272,6 +2295,260 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     [editor, getTopBlockRange],
   );
 
+  const scheduleTableLeave = useCallback(() => {
+    cancelTableLeave();
+    tableLeaveTimerRef.current = window.setTimeout(() => {
+      tableLeaveTimerRef.current = null;
+      setTableHover(null);
+      setTableHighlight(null);
+    }, 180);
+  }, [cancelTableLeave]);
+
+  const handleTableCtrlMouseLeave = useCallback(
+    (e: React.MouseEvent) => {
+      const cur = tableHoverRef.current;
+      if (cur && cur.tableEl.isConnected) {
+        const rel = e.relatedTarget as HTMLElement | null;
+        if (rel?.closest('.nw-tbl-ctrl') || (rel && cur.tableEl.contains(rel))) return;
+        const tr = cur.tableEl.getBoundingClientRect();
+        if (
+          e.clientX >= tr.left - 24 &&
+          e.clientX <= tr.right + 28 &&
+          e.clientY >= tr.top - 22 &&
+          e.clientY <= tr.bottom + 28
+        ) {
+          return;
+        }
+      }
+      scheduleTableLeave();
+    },
+    [scheduleTableLeave],
+  );
+
+  const measureTableHover = useCallback(
+    (tableEl: HTMLTableElement, cellEl: HTMLTableCellElement | null): TableHoverState | null => {
+      const root = rootRef.current;
+      if (!root || !tableEl.isConnected) return null;
+      const rr = root.getBoundingClientRect();
+      const tr = tableEl.getBoundingClientRect();
+      const rows = Array.from(tableEl.rows);
+      const rowCount = rows.length;
+      const colCount = rows[0]?.cells.length ?? 0;
+      const resolvedCell = cellEl && cellEl.isConnected ? cellEl : (rows[0]?.cells[0] ?? null);
+      const rowEl = (resolvedCell?.parentElement as HTMLTableRowElement | null) ?? rows[0] ?? null;
+      const rowIndex = rowEl ? rows.indexOf(rowEl) : 0;
+      const colIndex = resolvedCell ? resolvedCell.cellIndex : 0;
+      const rowRect = rowEl?.getBoundingClientRect();
+      const cellRect = resolvedCell?.getBoundingClientRect();
+      return {
+        tableEl,
+        tableTop: tr.top - rr.top,
+        tableLeft: tr.left - rr.left,
+        tableWidth: tr.width,
+        tableHeight: tr.height,
+        rowEl,
+        rowIndex: Math.max(0, rowIndex),
+        rowCount,
+        rowTop: rowRect ? rowRect.top - rr.top : tr.top - rr.top,
+        rowHeight: rowRect ? rowRect.height : 0,
+        cellEl: resolvedCell,
+        colIndex: Math.max(0, colIndex),
+        colCount,
+        colLeft: cellRect ? cellRect.left - rr.left : tr.left - rr.left,
+        colWidth: cellRect ? cellRect.width : 0,
+      };
+    },
+    [],
+  );
+  measureTableHoverRef.current = measureTableHover;
+
+  const activeHoverTableEl = tableHover?.tableEl ?? null;
+  useEffect(() => {
+    if (!activeHoverTableEl || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => {
+      const cur = tableHoverRef.current;
+      if (!cur || !cur.tableEl.isConnected) {
+        setTableHover(null);
+        setTableHighlight(null);
+      } else {
+        setTableHover(measureTableHover(cur.tableEl, cur.cellEl));
+      }
+    });
+    ro.observe(activeHoverTableEl);
+    return () => ro.disconnect();
+  }, [activeHoverTableEl, measureTableHover]);
+
+  const runOnTableCell = useCallback(
+    (cellEl: HTMLTableCellElement | null, action: (ed: NonNullable<typeof editor>) => void) => {
+      if (!editor || !cellEl || !cellEl.isConnected) return;
+      cancelTableLeave();
+      try {
+        const targetDom = cellEl.firstElementChild ?? cellEl;
+        const pos = editor.view.posAtDOM(targetDom, 0);
+        const safePos = Math.max(1, Math.min(pos, editor.state.doc.content.size));
+        editor.chain().focus().setTextSelection(safePos).run();
+        action(editor);
+        window.requestAnimationFrame(() => {
+          cancelTableLeave();
+          const cur = tableHoverRef.current;
+          if (!cur || !cur.tableEl.isConnected) {
+            setTableHover(null);
+            setTableHighlight(null);
+          } else {
+            setTableHover(measureTableHover(cur.tableEl, cur.cellEl));
+          }
+        });
+      } catch {
+        // Ignore stale DOM cell references
+      }
+    },
+    [editor, measureTableHover, cancelTableLeave],
+  );
+
+  const openTableColMenu = useCallback(
+    (e: React.MouseEvent, cell: HTMLTableCellElement, colCount: number) => {
+      openMenu(e, [
+        {
+          label: t('tableAddColLeft'),
+          icon: 'plus',
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().addColumnBefore().run()),
+        },
+        {
+          label: t('tableAddColRight'),
+          icon: 'plus',
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().addColumnAfter().run()),
+        },
+        '-',
+        {
+          label: t('tableDelCol'),
+          icon: 'trash',
+          danger: true,
+          disabled: colCount <= 1,
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().deleteColumn().run()),
+        },
+        {
+          label: t('tableDel'),
+          icon: 'trash',
+          danger: true,
+          run: () => {
+            runOnTableCell(cell, (ed) => ed.chain().focus().deleteTable().run());
+            setTableHover(null);
+            setTableHighlight(null);
+          },
+        },
+      ]);
+    },
+    [runOnTableCell],
+  );
+
+  const openTableRowMenu = useCallback(
+    (e: React.MouseEvent, cell: HTMLTableCellElement, rowCount: number) => {
+      openMenu(e, [
+        {
+          label: t('tableAddRowAbove'),
+          icon: 'plus',
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().addRowBefore().run()),
+        },
+        {
+          label: t('tableAddRowBelow'),
+          icon: 'plus',
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().addRowAfter().run()),
+        },
+        '-',
+        {
+          label: t('tableDelRow'),
+          icon: 'trash',
+          danger: true,
+          disabled: rowCount <= 1,
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().deleteRow().run()),
+        },
+        {
+          label: t('tableDel'),
+          icon: 'trash',
+          danger: true,
+          run: () => {
+            runOnTableCell(cell, (ed) => ed.chain().focus().deleteTable().run());
+            setTableHover(null);
+            setTableHighlight(null);
+          },
+        },
+      ]);
+    },
+    [runOnTableCell],
+  );
+
+  const handleRootContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const target = e.target as HTMLElement | null;
+      if (!target || target.closest('img, .nw-wikilink, .nw-img-card, .nw-wb-card')) return;
+      const cell = target.closest<HTMLTableCellElement>('.nw-prosemirror td, .nw-prosemirror th');
+      const tableEl = cell?.closest<HTMLTableElement>('table');
+      if (!cell || !tableEl) return;
+      const rowCount = tableEl.rows.length;
+      const colCount = tableEl.rows[0]?.cells.length ?? 0;
+      const selText = window.getSelection()?.toString() ?? '';
+      openMenu(e, [
+        ...(selText
+          ? [
+              {
+                label: t('copyCode'),
+                icon: 'copy',
+                run: () => void writeClipboard(selText).then(() => toast(t('copiedText'))),
+              },
+              '-' as const,
+            ]
+          : []),
+        {
+          label: t('tableAddRowAbove'),
+          icon: 'plus',
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().addRowBefore().run()),
+        },
+        {
+          label: t('tableAddRowBelow'),
+          icon: 'plus',
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().addRowAfter().run()),
+        },
+        {
+          label: t('tableAddColLeft'),
+          icon: 'plus',
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().addColumnBefore().run()),
+        },
+        {
+          label: t('tableAddColRight'),
+          icon: 'plus',
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().addColumnAfter().run()),
+        },
+        '-',
+        {
+          label: t('tableDelRow'),
+          icon: 'trash',
+          danger: true,
+          disabled: rowCount <= 1,
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().deleteRow().run()),
+        },
+        {
+          label: t('tableDelCol'),
+          icon: 'trash',
+          danger: true,
+          disabled: colCount <= 1,
+          run: () => runOnTableCell(cell, (ed) => ed.chain().focus().deleteColumn().run()),
+        },
+        '-',
+        {
+          label: t('tableDel'),
+          icon: 'trash',
+          danger: true,
+          run: () => {
+            runOnTableCell(cell, (ed) => ed.chain().focus().deleteTable().run());
+            setTableHover(null);
+            setTableHighlight(null);
+          },
+        },
+      ]);
+    },
+    [runOnTableCell],
+  );
+
   const handleRootMouseMove = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (!editor || dragBlockIdx !== null) return;
@@ -2279,6 +2556,50 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       const pm = root?.querySelector<HTMLElement>('.nw-prosemirror');
       if (!root || !pm) return;
       const target = e.target as HTMLElement | null;
+      if (target?.closest('.nw-tbl-ctrl')) {
+        cancelTableLeave();
+        return;
+      }
+
+      // Feishu-style hover detection for tables, rows, and columns
+      const cell = target?.closest<HTMLTableCellElement>('.nw-prosemirror td, .nw-prosemirror th') ?? null;
+      const tbl =
+        cell?.closest<HTMLTableElement>('table') ??
+        target?.closest<HTMLTableElement>('.nw-prosemirror table') ??
+        null;
+      if (tbl) {
+        cancelTableLeave();
+        const prev = tableHoverRef.current;
+        const targetCell = cell ?? (prev?.tableEl === tbl ? prev.cellEl : null);
+        const next = measureTableHover(tbl, targetCell);
+        if (next) {
+          setTableHover((cur) => {
+            if (
+              cur &&
+              cur.tableEl === next.tableEl &&
+              cur.cellEl === next.cellEl &&
+              cur.rowCount === next.rowCount &&
+              cur.colCount === next.colCount &&
+              Math.abs(cur.tableTop - next.tableTop) < 1 &&
+              Math.abs(cur.tableHeight - next.tableHeight) < 1 &&
+              Math.abs(cur.tableWidth - next.tableWidth) < 1
+            ) {
+              return cur;
+            }
+            return next;
+          });
+        }
+      } else if (tableHoverRef.current) {
+        const tr = tableHoverRef.current.tableEl.getBoundingClientRect();
+        const inHalo =
+          e.clientX >= tr.left - 24 &&
+          e.clientX <= tr.right + 28 &&
+          e.clientY >= tr.top - 22 &&
+          e.clientY <= tr.bottom + 28;
+        if (inHalo) cancelTableLeave();
+        else if (!tableLeaveTimerRef.current) scheduleTableLeave();
+      }
+
       if (target?.closest('.nw-block-gutter')) return;
       const rootRect = root.getBoundingClientRect();
       const children = Array.from(pm.children) as HTMLElement[];
@@ -2296,9 +2617,13 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       const range = getTopBlockRange(hitIdx);
       if (!range) return;
       const top = Math.max(0, children[hitIdx].getBoundingClientRect().top - rootRect.top + 2);
-      setHoveredBlock((prev) => (prev && prev.index === hitIdx && Math.abs(prev.top - top) < 2 ? prev : { index: hitIdx, pos: range.pos, size: range.size, top }));
+      setHoveredBlock((prev) =>
+        prev && prev.index === hitIdx && prev.type === range.type && Math.abs(prev.top - top) < 2
+          ? prev
+          : { index: hitIdx, pos: range.pos, size: range.size, top, type: range.type },
+      );
     },
-    [editor, dragBlockIdx, getTopBlockRange],
+    [editor, dragBlockIdx, getTopBlockRange, cancelTableLeave, scheduleTableLeave, measureTableHover],
   );
 
   const handleAddBlockBelow = useCallback(() => {
@@ -2442,6 +2767,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       <div
         ref={rootRef}
         className="nw-editor-root"
+        onContextMenu={handleRootContextMenu}
         onMouseEnter={cancelGutterLeave}
         onMouseMove={(e) => {
           cancelGutterLeave();
@@ -2450,6 +2776,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         onMouseLeave={() => {
           if (dragBlockIdx !== null) return;
           cancelGutterLeave();
+          scheduleTableLeave();
           gutterLeaveTimerRef.current = window.setTimeout(() => {
             gutterLeaveTimerRef.current = null;
             setHoveredBlock(null);
@@ -2487,8 +2814,8 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           if (typeof targetIdx === 'number') moveTopBlock(srcIdx, targetIdx);
         }}
       >
-        {/* Notion-style Hover Block Gutter Handle (`+` insert & `⋮⋮` drag/actions) */}
-        {editor && hoveredBlock && (
+        {/* Notion-style Hover Block Gutter Handle (`+` insert & `⋮⋮` drag/actions; hidden on tables where Feishu handles appear) */}
+        {editor && hoveredBlock && !(hoveredBlock.type === 'table' && tableHover) && (
           <div
             className="nw-block-gutter hide-mobile"
             style={{ top: hoveredBlock.top }}
@@ -2532,37 +2859,141 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           <div className="nw-block-drop-line" style={{ top: dropBlockLine.top }} aria-hidden="true" />
         )}
 
-        {/* Floating Contextual Table Mini-Toolbar (fixed overlay, zero layout jump) */}
-        {editor && tableBarPos && (
-          <div
-            className="nw-table-bar is-floating"
-            style={{ left: tableBarPos.x, top: tableBarPos.y }}
-            onMouseDown={(e) => e.preventDefault()}
-          >
-            <button type="button" className="nw-tbl-btn" onClick={() => editor.chain().focus().addRowAfter().run()}>
-              {t('tableAddRow')}
-            </button>
-            <button type="button" className="nw-tbl-btn" onClick={() => editor.chain().focus().addColumnAfter().run()}>
-              {t('tableAddCol')}
-            </button>
-            <button type="button" className="nw-tbl-btn" onClick={() => editor.chain().focus().deleteRow().run()}>
-              {t('tableDelRow')}
-            </button>
-            <button type="button" className="nw-tbl-btn" onClick={() => editor.chain().focus().deleteColumn().run()}>
-              {t('tableDelCol')}
-            </button>
-            <span className="nsb-sep" />
+        {/* Feishu-style Hover Table Controls: edge `+` add row/col strips + subtle row/col pill handles */}
+        {editor && tableHover && (
+          <>
+            {tableHighlight === 'col' && tableHover.cellEl && (
+              <div
+                className="nw-tbl-hl"
+                style={{
+                  top: tableHover.tableTop,
+                  left: tableHover.colLeft,
+                  width: tableHover.colWidth,
+                  height: tableHover.tableHeight,
+                }}
+                aria-hidden="true"
+              />
+            )}
+            {tableHighlight === 'row' && tableHover.rowEl && (
+              <div
+                className="nw-tbl-hl"
+                style={{
+                  top: tableHover.rowTop,
+                  left: tableHover.tableLeft,
+                  width: tableHover.tableWidth,
+                  height: tableHover.rowHeight,
+                }}
+                aria-hidden="true"
+              />
+            )}
+
+            {/* Top Column Pill Handle (`⋯`) */}
+            {tableHover.cellEl && (
+              <button
+                type="button"
+                className="nw-tbl-ctrl nw-tbl-col-handle"
+                style={{
+                  top: tableHover.tableTop - 6,
+                  left: tableHover.colLeft + tableHover.colWidth / 2,
+                }}
+                contentEditable={false}
+                title={t('tableColActions')}
+                aria-label={t('tableColActions')}
+                onMouseEnter={() => {
+                  cancelTableLeave();
+                  setTableHighlight('col');
+                }}
+                onMouseLeave={(e) => {
+                  setTableHighlight(null);
+                  handleTableCtrlMouseLeave(e);
+                }}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  if (tableHover.cellEl) openTableColMenu(e, tableHover.cellEl, tableHover.colCount);
+                }}
+              >
+                <span className="nw-tbl-dots-h" aria-hidden="true" />
+              </button>
+            )}
+
+            {/* Left Row Pill Handle (`⋮`) */}
+            {tableHover.cellEl && tableHover.rowEl && (
+              <button
+                type="button"
+                className="nw-tbl-ctrl nw-tbl-row-handle"
+                style={{
+                  top: tableHover.rowTop + tableHover.rowHeight / 2,
+                  left: tableHover.tableLeft - 6,
+                }}
+                contentEditable={false}
+                title={t('tableRowActions')}
+                aria-label={t('tableRowActions')}
+                onMouseEnter={() => {
+                  cancelTableLeave();
+                  setTableHighlight('row');
+                }}
+                onMouseLeave={(e) => {
+                  setTableHighlight(null);
+                  handleTableCtrlMouseLeave(e);
+                }}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={(e) => {
+                  if (tableHover.cellEl) openTableRowMenu(e, tableHover.cellEl, tableHover.rowCount);
+                }}
+              >
+                <span className="nw-tbl-dots-v" aria-hidden="true" />
+              </button>
+            )}
+
+            {/* Right Edge `+` Add Column Strip */}
             <button
               type="button"
-              className="nw-tbl-btn danger"
+              className="nw-tbl-ctrl nw-tbl-add-col"
+              style={{
+                top: tableHover.tableTop,
+                left: tableHover.tableLeft + tableHover.tableWidth + 4,
+                height: tableHover.tableHeight,
+              }}
+              contentEditable={false}
+              title={t('tableAddCol')}
+              aria-label={t('tableAddCol')}
+              onMouseEnter={cancelTableLeave}
+              onMouseLeave={handleTableCtrlMouseLeave}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => {
-                editor.chain().focus().deleteTable().run();
-                setTableBarPos(null);
+                const targetRow =
+                  (tableHover.rowEl?.isConnected ? tableHover.rowEl : null) ?? tableHover.tableEl.rows[0];
+                const lastCell = targetRow?.cells[targetRow.cells.length - 1] ?? null;
+                runOnTableCell(lastCell, (ed) => ed.chain().focus().addColumnAfter().run());
               }}
             >
-              {t('tableDel')}
+              <Icon name="plus" size={11} />
             </button>
-          </div>
+
+            {/* Bottom Edge `+` Add Row Strip */}
+            <button
+              type="button"
+              className="nw-tbl-ctrl nw-tbl-add-row"
+              style={{
+                top: tableHover.tableTop + tableHover.tableHeight + 4,
+                left: tableHover.tableLeft,
+                width: tableHover.tableWidth,
+              }}
+              contentEditable={false}
+              title={t('tableAddRow')}
+              aria-label={t('tableAddRow')}
+              onMouseEnter={cancelTableLeave}
+              onMouseLeave={handleTableCtrlMouseLeave}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => {
+                const rows = tableHover.tableEl.rows;
+                const lastCell = rows[rows.length - 1]?.cells[0] ?? null;
+                runOnTableCell(lastCell, (ed) => ed.chain().focus().addRowAfter().run());
+              }}
+            >
+              <Icon name="plus" size={11} />
+            </button>
+          </>
         )}
 
         {/* Floating Selection Bubble Formatting + AI Bar (positioned right above selection, zero layout shift) */}

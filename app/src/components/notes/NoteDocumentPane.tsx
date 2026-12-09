@@ -60,11 +60,9 @@ export interface NoteDocumentPaneProps {
   vaultName: string;
   notePath: string | null;
   draft?: NoteDraft | null;
-  folders?: { path: string; label: string }[];
   savingDraft?: boolean;
   onUpdateDraft?: (draftId: string, updater: (cur: NoteDraft) => NoteDraft) => void;
   onSaveDraft?: (draftId: string) => void;
-  onDiscardDraft?: (draftId: string) => void;
   version: number;
   editorMode: NoteEditorMode;
   wideCanvas: boolean;
@@ -114,11 +112,9 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     vaultName,
     notePath,
     draft = null,
-    folders = [],
     savingDraft = false,
     onUpdateDraft,
     onSaveDraft,
-    onDiscardDraft,
     version,
     editorMode,
     wideCanvas,
@@ -813,6 +809,19 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
               {isDraft ? t('draftUnsaved') : saveState === 'saving' ? t('saving') : saveState === 'saved' ? t('saved') : ''}
             </span>
 
+            {isDraft && draft && (
+              <button
+                type="button"
+                className="btn primary xs ne-subbar-save"
+                disabled={savingDraft}
+                title={`${t('draftSaveBtn')} (${MOD}+S)`}
+                onClick={() => onSaveDraft?.(draft.id)}
+              >
+                <Icon name="check" size={11} />
+                <span>{t('draftSaveBtn')}</span>
+              </button>
+            )}
+
             <div className="ne-hist-group">
               {editorMode !== 'read' && (
                 <>
@@ -884,59 +893,6 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
               </button>
             </div>
           </div>
-
-          {/* Unsaved Draft Prompt Bar: folder destination + 1-click Save (Ctrl/Cmd+S) + Discard */}
-          {isDraft && draft && (
-            <div className="ne-draft-bar" data-draft-id={draft.id}>
-              <span className="ne-draft-info">
-                <span className="ne-draft-dot" aria-hidden="true" />
-                <span>{t('draftBadge')}</span>
-              </span>
-              <label className="ne-draft-folder">
-                <span className="ne-draft-folder-lbl">{t('draftSaveTo')}</span>
-                <select
-                  className="ne-draft-folder-sel"
-                  aria-label={t('draftSaveTo')}
-                  value={draft.folder}
-                  onChange={(e) => {
-                    const nextFolder = e.target.value;
-                    onUpdateDraft?.(draft.id, (cur) =>
-                      cur.folder === nextFolder ? cur : { ...cur, folder: nextFolder, updatedAt: Date.now() },
-                    );
-                  }}
-                >
-                  <option value="">{t('vaultRoot')}</option>
-                  {draft.folder && !folders.some((f) => f.path === draft.folder) && (
-                    <option value={draft.folder}>{draft.folder}</option>
-                  )}
-                  {folders.map((f) => (
-                    <option key={f.path} value={f.path}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <div className="ne-draft-acts">
-                <button
-                  type="button"
-                  className="btn ghost xs"
-                  disabled={savingDraft}
-                  onClick={() => onDiscardDraft?.(draft.id)}
-                >
-                  {t('draftDiscard')}
-                </button>
-                <button
-                  type="button"
-                  className="btn primary xs"
-                  disabled={savingDraft}
-                  onClick={() => onSaveDraft?.(draft.id)}
-                >
-                  <Icon name="check" size={11} />
-                  <span>{`${t('draftSaveBtn')} (${MOD}+S)`}</span>
-                </button>
-              </div>
-            </div>
-          )}
 
           {/* External Disk Conflict Banner */}
           {!isDraft && saveState === 'conflict' && (

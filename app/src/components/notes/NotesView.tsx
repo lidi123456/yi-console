@@ -859,6 +859,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       setSavingDraftIds(Array.from(savingDraftRef.current));
       try {
         let title = draft.title.replace(/\r?\n/g, ' ').trim();
+        let folderOverride: string | null = null;
         if (!title) {
           const suggested = deriveDraftDefaultSaveTitle(draft, t('draftUntitledPrefix'));
           const folderLabel = draft.folder || t('vaultRoot');
@@ -871,11 +872,24 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
             })
           )?.trim();
           if (!entered) return null;
-          title = entered;
+          const segments = entered
+            .replace(/\\/g, '/')
+            .split('/')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (segments.length === 0) return null;
+          if (segments.length >= 2) {
+            title = segments.pop()!;
+            const prefix = segments.join('/');
+            folderOverride = draft.folder ? `${draft.folder}/${prefix}` : prefix;
+          } else {
+            title = segments[0];
+          }
         }
 
         const latest = getDraft(draftId);
         if (!latest) return null;
+        const targetFolder = folderOverride ?? latest.folder;
 
         // Pass `raw` directly so horizontal `---` rules and custom Source-mode YAML comments/nesting are preserved losslessly
         let sentRaw = latest.raw;
@@ -883,7 +897,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           'notes.create',
           {
             vaultId: latest.vaultId,
-            folder: latest.folder,
+            folder: targetFolder,
             title,
             raw: sentRaw,
           },
@@ -911,7 +925,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           sentRaw = nextRaw;
         }
 
-        if (latest.folder) expandFolderPath(latest.folder);
+        if (targetFolder) expandFolderPath(targetFolder);
         registerLocalNote(savedNote.meta);
         removeDraft(draftId);
         if (opts?.closeAfterSave) {
@@ -935,9 +949,9 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const handleCloseTab = useCallback(
     async (targetPath: string) => {
       if (isDraftNotePath(targetPath)) {
+        if (savingDraftRef.current.has(targetPath)) return;
         const draft = getDraft(targetPath);
-        if (!draft || !draft.dirty) {
-          removeDraft(targetPath);
+        if (!draft) {
           removeTabImmediately(targetPath);
           return;
         }
@@ -975,13 +989,14 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       const closingDrafts = closing
         .map((tb) => getDraft(tb.path))
         .filter((d): d is NoteDraft => Boolean(d));
-      const dirtyDrafts = closingDrafts.filter((d) => d.dirty);
 
-      if (dirtyDrafts.length > 0) {
+      if (closingDrafts.some((d) => savingDraftRef.current.has(d.id))) return;
+
+      if (closingDrafts.length > 0) {
         const title =
-          dirtyDrafts.length === 1
-            ? t('draftCloseTitle', { title: deriveDraftTabTitle(dirtyDrafts[0], t('draftUntitledPrefix')) })
-            : t('draftCloseMultiTitle', { count: dirtyDrafts.length });
+          closingDrafts.length === 1
+            ? t('draftCloseTitle', { title: deriveDraftTabTitle(closingDrafts[0], t('draftUntitledPrefix')) })
+            : t('draftCloseMultiTitle', { count: closingDrafts.length });
         const choice = await askChoice({
           title,
           message: t('draftCloseMessage'),
@@ -991,16 +1006,18 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         });
         if (choice === 'cancel') return;
         if (choice === 'primary') {
-          for (const d of dirtyDrafts) {
+          for (const d of closingDrafts) {
             const saved = await handleSaveDraft(d.id, { closeAfterSave: false });
             if (!saved) return;
           }
         }
       }
 
+      if (closingDrafts.some((d) => savingDraftRef.current.has(d.id))) return;
+
       const discardedDraftIds = new Set<string>();
       for (const d of closingDrafts) {
-        if (getDraft(d.id)) {
+        if (!savingDraftRef.current.has(d.id) && getDraft(d.id)) {
           discardedDraftIds.add(d.id);
           removeDraft(d.id);
         }
@@ -3293,13 +3310,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     vaultName={activeVault?.name ?? t('defaultVault')}
                     notePath={primaryPath}
                     draft={primaryPath ? draftById.get(primaryPath) ?? null : null}
-                    folders={flatFolders}
                     savingDraft={Boolean(primaryPath && savingDraftIds.includes(primaryPath))}
                     onUpdateDraft={(id, updater) => {
                       updateDraft(id, updater);
                     }}
                     onSaveDraft={(id) => void handleSaveDraft(id)}
-                    onDiscardDraft={(id) => void handleCloseTab(id)}
                     version={ns.version}
                     editorMode={editorMode}
                     wideCanvas={wideCanvas}
@@ -3383,13 +3398,11 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                         vaultName={activeVault?.name ?? t('defaultVault')}
                         notePath={secondaryPath}
                         draft={secondaryPath ? draftById.get(secondaryPath) ?? null : null}
-                        folders={flatFolders}
                         savingDraft={Boolean(secondaryPath && savingDraftIds.includes(secondaryPath))}
                         onUpdateDraft={(id, updater) => {
                           updateDraft(id, updater);
                         }}
                         onSaveDraft={(id) => void handleSaveDraft(id)}
-                        onDiscardDraft={(id) => void handleCloseTab(id)}
                         version={ns.version}
                         editorMode={editorMode}
                         wideCanvas={false}
