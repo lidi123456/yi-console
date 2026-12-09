@@ -79,7 +79,7 @@ try {
     await appSplitPill.waitFor({ state: 'visible' });
     assert.match(await daemonPill.innerText(), /2 台主机待升级/);
     assert.match(await appSplitPill.innerText(), /v1\.4\.2/);
-    assert.match(await appSplitPill.innerText(), /立即更新/);
+    assert.match(await appSplitPill.innerText(), /下载更新/);
     assert.equal(await page.locator('.upgrade-toast').count(), 0);
 
     // Verify send button at bottom-right is unobstructed
@@ -111,15 +111,25 @@ try {
     await page.keyboard.press('Escape');
     assert.equal(await page.locator('.tb-status-pop').count(), 0);
 
-    // Direct-action CTA on split pill starts download immediately
+    // Start a silent check while available, then click Download while check is still in flight.
+    // Settling the stale check (rejection) must NOT clobber the active downloading phase back to available.
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.clearUpdateCalls();
+      window.__UPGRADE_TEST__.startHeldSilentCheck();
+    });
     await page.locator('.titlebar .tb-pill-cta').click();
     await page.waitForFunction(() => window.__UPGRADE_TEST__.hasProgressListener());
     await page.evaluate(() => {
+      window.__UPGRADE_TEST__.rejectHeldCheck('An update is already in progress');
       window.__UPGRADE_TEST__.emitProgress(18_400_000, 38_200_000);
     });
     const dlPill = page.locator('.titlebar .tb-pill-dl');
     await dlPill.waitFor({ state: 'visible' });
-    assert.match(await dlPill.innerText(), /更新中 48%/);
+    assert.match(await dlPill.innerText(), /下载中 48%/);
+    assert.deepEqual(
+      await page.evaluate(() => window.__UPGRADE_TEST__.updateCalls.filter((c) => c !== 'update_check')),
+      ['update_download'],
+    );
 
     // Dark theme + open download popover
     await page.evaluate(() => {
@@ -127,7 +137,31 @@ try {
     });
     await dlPill.click();
     await page.locator('.tb-app-pop').waitFor({ state: 'visible' });
+    assert.match(await page.locator('.tb-app-pop').innerText(), /下载完成后将提示你手动安装/);
     await saveShot(page, 'e2e-04-desktop-dark-downloading.png');
+
+    // Close downloading popover first so we can verify auto-open on completion
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('.tb-app-pop').count(), 0);
+
+    // Finish download -> enters ready phase, permanent pill without X, auto-opens popover once
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.setTheme('light');
+      window.__UPGRADE_TEST__.finishDownload();
+    });
+    const readyPill = page.locator('.titlebar .tb-pill-ready');
+    await readyPill.waitFor({ state: 'visible' });
+    assert.match(await readyPill.innerText(), /v1\.4\.2/);
+    assert.match(await readyPill.innerText(), /立即安装/);
+    assert.equal(await readyPill.locator('.tb-pill-x').count(), 0, 'Ready pill must not have dismiss X button');
+    await page.locator('.tb-app-pop').waitFor({ state: 'visible' });
+    assert.match(await page.locator('.tb-app-pop').innerText(), /更新已下载就绪/);
+    await saveShot(page, 'e2e-04b-desktop-ready-popover.png');
+
+    // "Later" in ready popover closes popover ONLY, keeping permanent ready pill visible
+    await page.locator('.tb-app-pop').getByRole('button', { name: '稍后' }).click();
+    assert.equal(await page.locator('.tb-app-pop').count(), 0);
+    assert.equal(await readyPill.isVisible(), true, 'Ready pill must stay visible after clicking Later');
 
     // Click daemon "立即升级" triggers hub_call
     await daemonPill.click();
@@ -138,14 +172,57 @@ try {
     assert.equal(calls[0].method, 'hosts.upgrade');
     assert.deepEqual(calls[0].params, { id: 'local' });
 
-    // Error state recovery & English locale check
+    // Clicking "Install Now" on ready pill triggers update_install and enters installing
+    await page.evaluate(() => window.__UPGRADE_TEST__.clearUpdateCalls());
+    await readyPill.locator('.tb-pill-cta').click();
+    await page.locator('.titlebar .tb-pill-spin').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => window.__UPGRADE_TEST__.updateCalls.length > 0);
+    assert.deepEqual(await page.evaluate(() => window.__UPGRADE_TEST__.updateCalls), ['update_install']);
+
+    // Install error recovery: regular install failure retries update_install directly
     await page.evaluate(() => {
       window.__UPGRADE_TEST__.setLang('en');
-      window.__UPGRADE_TEST__.failInstall('Connection timed out');
+      window.__UPGRADE_TEST__.failInstall('Install locked');
     });
     const errPill = page.locator('.titlebar .tb-pill-err');
     await errPill.waitFor({ state: 'visible' });
     assert.match(await errPill.innerText(), /Update failed/);
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.setInstallBehavior('hold');
+      window.__UPGRADE_TEST__.clearUpdateCalls();
+    });
+    await errPill.click();
+    await page.locator('.tb-app-pop').getByRole('button', { name: 'Retry' }).click();
+    await page.locator('.titlebar .tb-pill-spin').waitFor({ state: 'visible' });
+    await page.waitForFunction(() => window.__UPGRADE_TEST__.updateCalls.length > 0);
+    assert.deepEqual(await page.evaluate(() => window.__UPGRADE_TEST__.updateCalls), ['update_install']);
+
+    // Expired cache error (updater.notDownloaded) makes Retry fall back to update_download
+    await page.evaluate(() => {
+      window.__UPGRADE_TEST__.setDownloadBehavior('hold');
+      window.__UPGRADE_TEST__.failInstall({
+        message: 'Cache expired',
+        detail: { key: 'updater.notDownloaded' },
+      });
+    });
+    await errPill.waitFor({ state: 'visible' });
+    await page.evaluate(() => window.__UPGRADE_TEST__.clearUpdateCalls());
+    await errPill.click();
+    await page.locator('.tb-app-pop').getByRole('button', { name: 'Retry' }).click();
+    await page.waitForFunction(() => window.__UPGRADE_TEST__.hasProgressListener());
+    await page.waitForFunction(() => window.__UPGRADE_TEST__.updateCalls.length > 0);
+    assert.deepEqual(await page.evaluate(() => window.__UPGRADE_TEST__.updateCalls), ['update_download']);
+    await page.evaluate(() => window.__UPGRADE_TEST__.failDownload('Download aborted'));
+    await errPill.waitFor({ state: 'visible' });
+
+    // Cached download hit on check -> enters ready quietly WITHOUT auto-opening popover
+    await page.evaluate(async () => {
+      window.__UPGRADE_TEST__.setLang('zh');
+      await window.__UPGRADE_TEST__.triggerUpdateAvailable('1.4.4', { downloaded: true });
+    });
+    await readyPill.waitFor({ state: 'visible' });
+    assert.match(await readyPill.innerText(), /v1\.4\.4/);
+    assert.equal(await page.locator('.tb-app-pop').count(), 0, 'Cached check hit must NOT auto-open ready popover');
 
     // Dismiss available update with direct-action X button
     await page.evaluate(async () => {
@@ -262,7 +339,14 @@ try {
     await page.evaluate(() => {
       window.__UPGRADE_TEST__.setLang('en');
       window.__UPGRADE_TEST__.setUpgrades({
-        'gpu-01': { phase: 'error', message: '升级后重连失败：认证失败（用户 root，方式 key）' },
+        'gpu-01': {
+          phase: 'error',
+          message: 'Reconnect failed after upgrade',
+          detail: {
+            key: 'upgrade.reconnectFailed',
+            params: { cause: { key: 'ssh.authFailed', params: { user: 'root', method: 'key' } } },
+          },
+        },
       });
     });
     await upgModal.waitFor({ state: 'visible' });
@@ -419,6 +503,47 @@ try {
     const handled = await mpage.evaluate(() => window.__UPGRADE_TEST__.back());
     assert.equal(handled, true, 'Android back must close open status popover');
     assert.equal(await mpage.locator('.tb-status-pop').count(), 0);
+
+    // Android two-step flow: stale silent check resolving while downloading must NOT clobber downloading back to available
+    await mpage.evaluate(() => {
+      window.__UPGRADE_TEST__.clearUpdateCalls();
+      window.__UPGRADE_TEST__.startHeldSilentCheck();
+    });
+    await mpage.locator('.mobile-bar .tb-pill-cta').click();
+    await mpage.locator('.mobile-bar .tb-pill-dl').waitFor({ state: 'visible' });
+    await mpage.evaluate(() => window.__UPGRADE_TEST__.resolveHeldCheck());
+    await mpage.waitForTimeout(50);
+    assert.equal(await mpage.locator('.mobile-bar .tb-pill-dl').isVisible(), true, 'Stale silent check must not clobber active Android download');
+    await mpage.evaluate(() => window.__UPGRADE_TEST__.emitAndroidUpdate({ type: 'downloaded' }));
+    const mReady = mpage.locator('.mobile-bar .tb-pill-ready');
+    await mReady.waitFor({ state: 'visible' });
+    assert.equal(await mReady.locator('.tb-pill-x').count(), 0, 'Mobile ready pill must not have dismiss X button');
+    await mpage.locator('.tb-app-pop').waitFor({ state: 'visible' });
+    assert.match(await mpage.locator('.tb-app-pop').innerText(), /更新已下载就绪/);
+    await saveShot(mpage, 'e2e-05b-mobile-ready-popover.png');
+
+    await mpage.locator('.tb-app-pop').getByRole('button', { name: '稍后' }).click();
+    assert.equal(await mpage.locator('.tb-app-pop').count(), 0);
+    assert.equal(await mReady.isVisible(), true);
+    const mReadyBox = await mReady.boundingBox();
+    assert.ok(mReadyBox.x + mReadyBox.width <= 390, `Mobile ready pill overflows viewport: ${JSON.stringify(mReadyBox)}`);
+
+    await mpage.evaluate(() => window.__UPGRADE_TEST__.clearUpdateCalls());
+    await mReady.locator('.tb-pill-cta').click();
+    assert.deepEqual(await mpage.evaluate(() => window.__UPGRADE_TEST__.updateCalls), ['android:install']);
+    await mpage.evaluate(() => window.__UPGRADE_TEST__.emitAndroidUpdate({ type: 'installing' }));
+    await mpage.locator('.mobile-bar .tb-pill-spin').waitFor({ state: 'visible' });
+    await mpage.locator('.mobile-bar .tb-pill').last().click();
+    await mpage.locator('.tb-app-pop').getByRole('button', { name: '重新安装' }).click();
+    assert.deepEqual(await mpage.evaluate(() => window.__UPGRADE_TEST__.updateCalls), ['android:install', 'android:install']);
+    await mpage.evaluate(() => window.__UPGRADE_TEST__.emitAndroidUpdate({ type: 'installing' }));
+
+    // Android cached check hit enters ready quietly without auto-opening popover
+    await mpage.evaluate(async () => {
+      await window.__UPGRADE_TEST__.triggerUpdateAvailable('1.4.5', { downloaded: true });
+    });
+    await mReady.waitFor({ state: 'visible' });
+    assert.equal(await mpage.locator('.tb-app-pop').count(), 0, 'Mobile cached check hit must NOT auto-open popover');
 
     // Mobile Android back backgrounds an active upgrade modal cleanly without overflowing 390px bar
     await mpage.evaluate(() => {

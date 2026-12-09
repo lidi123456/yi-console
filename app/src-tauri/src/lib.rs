@@ -139,6 +139,10 @@ mod updater {
         Err(crate::HubCallError::coded("updater.mobileUnsupported", "Not supported on mobile"))
     }
     #[tauri::command]
+    pub async fn update_download() -> Result<(), crate::HubCallError> {
+        Err(crate::HubCallError::coded("updater.mobileUnsupported", "Not supported on mobile"))
+    }
+    #[tauri::command]
     pub async fn update_install() -> Result<(), crate::HubCallError> {
         Err(crate::HubCallError::coded("updater.mobileUnsupported", "Not supported on mobile"))
     }
@@ -542,6 +546,7 @@ pub fn run() {
             dropfiles::dropped_files,
             focus_main_window,
             updater::update_check,
+            updater::update_download,
             updater::update_install,
             webtab::webtab_open,
             webtab::webtab_bounds,

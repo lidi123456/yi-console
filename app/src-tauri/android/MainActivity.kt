@@ -124,12 +124,19 @@ class MainActivity : TauriActivity() {
   private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
   private lateinit var browserFileChooserLauncher: ActivityResultLauncher<Intent>
 
-  /** From the last check: what updateDownload fetches */
-  private var updateUrl: String? = null
-  private var updateSha256: String? = null
-  private var updateVersionCode = 0L
-  @Volatile private var downloading = false
-  /** Downloaded APK waiting for the user to allow "install unknown apps" (installed in onResume once allowed) */
+  private data class UpdateTarget(
+    val url: String,
+    val sha256: String,
+    val versionCode: Long,
+  )
+
+  /** Self-update state guarded by updateLock (mutex across check / download / install / onResume) */
+  private val updateLock = Any()
+  private var currentUpdate: UpdateTarget? = null
+  private var downloading = false
+  private var installing = false
+  private var cacheGen = 0L
+  /** Downloaded APK waiting for the user to allow "install unknown apps" (consumed on the next onResume) */
   private var pendingApk: File? = null
 
   private var bgEnabled = true
@@ -314,10 +321,29 @@ class MainActivity : TauriActivity() {
     super.onResume()
     applyExcludeFromRecents()
     browserDialog?.onHostResume()
-    val apk = pendingApk ?: return
+    val shouldResumeInstall = synchronized(updateLock) {
+      if (pendingApk == null) {
+        false
+      } else {
+        // Always clear pendingApk on return from the permission settings page so a denied permission
+        // neither repeats permission events on future resumes nor auto-launches a stale install later.
+        pendingApk = null
+        true
+      }
+    }
+    if (!shouldResumeInstall) return
     if (canInstall()) {
-      pendingApk = null
-      installApk(apk)
+      val accepted = synchronized(updateLock) {
+        if (downloading || installing) {
+          false
+        } else {
+          installing = true
+          true
+        }
+      }
+      if (accepted) {
+        Thread { triggerInstallApk() }.start()
+      }
     } else {
       emitUpdate(JSONObject().put("type", "permission").put("granted", false))
     }
@@ -367,21 +393,55 @@ class MainActivity : TauriActivity() {
       @JavascriptInterface
       fun appVersion(): String = currentVersion().first
 
-      /** Fetch latest-android.json; answers with an `update` event {type: "check", ok, current, available, version, notes} */
+      /** Fetch latest-android.json; answers with an `update` event {type: "check", ok, current, available, downloaded, version, notes} */
       @JavascriptInterface
       fun updateCheck() {
         Thread { checkUpdate() }.start()
       }
 
-      /** Download the APK found by the last check, verify its sha256, then open the system installer.
-       *  Events: {type: "progress", got, total} / {type: "downloaded"} / {type: "permission"} / {type: "error", message} */
+      /** Download the APK found by the last check, verify its sha256 and persist it to cache/update.
+       *  Does not launch the system installer; call updateInstall() after the user confirms.
+       *  Events: {type: "progress", got, total} / {type: "downloaded"} / {type: "error", message} */
       @JavascriptInterface
       fun updateDownload() {
-        if (downloading) return
-        downloading = true
+        val accepted = synchronized(updateLock) {
+          if (downloading || installing) {
+            false
+          } else {
+            downloading = true
+            true
+          }
+        }
+        if (!accepted) {
+          emitError("updater.alreadyInstalling", "An update is already in progress")
+          return
+        }
         Thread {
-          try { downloadUpdate() } finally { downloading = false }
+          try {
+            downloadUpdate()
+          } finally {
+            synchronized(updateLock) { downloading = false }
+          }
         }.start()
+      }
+
+      /** Verify the cached APK against the last check's sha256 and open the system installer.
+       *  Events: {type: "permission"} / {type: "installing"} / {type: "error", message} */
+      @JavascriptInterface
+      fun updateInstall() {
+        val accepted = synchronized(updateLock) {
+          if (downloading || installing) {
+            false
+          } else {
+            installing = true
+            true
+          }
+        }
+        if (!accepted) {
+          emitError("updater.alreadyInstalling", "An update is already in progress")
+          return
+        }
+        Thread { triggerInstallApk() }.start()
       }
 
       @JavascriptInterface
@@ -603,6 +663,49 @@ class MainActivity : TauriActivity() {
     return conn
   }
 
+  // cache/update is covered by <cache-path> in the FileProvider paths Tauri generates (res/xml/file_paths.xml)
+  private fun updateCacheDir(): File = File(cacheDir, "update")
+
+  private fun updateApkFile(): File = File(updateCacheDir(), "yi-console.apk")
+
+  private fun updateApkTmpFile(): File = File(updateCacheDir(), "yi-console.apk.tmp")
+
+  private fun clearUpdateCacheLocked() {
+    pendingApk = null
+    updateApkFile().delete()
+    updateApkTmpFile().delete()
+    cacheGen++
+  }
+
+  private fun clearUpdateCache() {
+    synchronized(updateLock) {
+      clearUpdateCacheLocked()
+    }
+  }
+
+  private fun sha256OfFile(file: File): String? {
+    if (!file.isFile) return null
+    return try {
+      val digest = MessageDigest.getInstance("SHA-256")
+      file.inputStream().use { input ->
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+          val n = input.read(buf)
+          if (n < 0) break
+          digest.update(buf, 0, n)
+        }
+      }
+      digest.digest().joinToString("") { "%02x".format(it) }
+    } catch (_: Exception) {
+      null
+    }
+  }
+
+  private fun hasValidCachedApk(expectedSha: String?): Boolean {
+    if (expectedSha.isNullOrEmpty()) return false
+    return sha256OfFile(updateApkFile()) == expectedSha
+  }
+
   private fun checkUpdate() {
     val (current, currentCode) = currentVersion()
     try {
@@ -615,15 +718,37 @@ class MainActivity : TauriActivity() {
         throw UpdateError("updater.invalidUrl", mapOf("url" to url), "Invalid update URL: $url")
       }
       val code = j.getLong("versionCode")
-      updateUrl = url
-      updateSha256 = j.getString("sha256").lowercase()
-      updateVersionCode = code
+      val sha = j.getString("sha256").lowercase()
+      val available = code > currentCode
+      val target = UpdateTarget(url = url, sha256 = sha, versionCode = code)
+
+      // Snapshot cache generation before hashing so a concurrent download/install cannot race with cache cleanup
+      val preGen = synchronized(updateLock) {
+        if (downloading || installing) {
+          throw UpdateError("updater.alreadyInstalling", emptyMap(), "An update is already in progress")
+        }
+        cacheGen
+      }
+      val cachedSha = if (available) sha256OfFile(updateApkFile()) else null
+      val downloaded = synchronized(updateLock) {
+        if (downloading || installing || cacheGen != preGen) {
+          throw UpdateError("updater.alreadyInstalling", emptyMap(), "An update is already in progress")
+        }
+        currentUpdate = target
+        if (available && cachedSha == sha) {
+          true
+        } else {
+          clearUpdateCacheLocked()
+          false
+        }
+      }
       emitUpdate(
         JSONObject()
           .put("type", "check")
           .put("ok", true)
           .put("current", current)
-          .put("available", code > currentCode)
+          .put("available", available)
+          .put("downloaded", downloaded)
           .put("version", j.optString("version"))
           .put("notes", j.optString("notes"))
           .put("size", j.optLong("size"))
@@ -642,21 +767,27 @@ class MainActivity : TauriActivity() {
   }
 
   private fun downloadUpdate() {
-    val url = updateUrl
-    val sha = updateSha256
-    if (url == null || sha == null) return emitError("updater.checkFirst", "Check for updates first")
-    if (updateVersionCode <= currentVersion().second) return emitError("updater.alreadyLatest", "Already on the latest version")
-    // cache/update is covered by <cache-path> in the FileProvider paths Tauri generates (res/xml/file_paths.xml)
-    val dir = File(cacheDir, "update").apply { mkdirs() }
+    val target = synchronized(updateLock) { currentUpdate }
+      ?: return emitError("updater.checkFirst", "Check for updates first")
+    if (target.versionCode <= currentVersion().second) {
+      clearUpdateCache()
+      return emitError("updater.alreadyLatest", "Already on the latest version")
+    }
+    if (hasValidCachedApk(target.sha256)) {
+      emitUpdate(JSONObject().put("type", "downloaded"))
+      return
+    }
+    val dir = updateCacheDir().apply { mkdirs() }
+    val tmpFile = File(dir, "yi-console.apk.tmp")
     val file = File(dir, "yi-console.apk")
     try {
-      val conn = open(url)
+      val conn = open(target.url)
       val total = conn.contentLengthLong
       val digest = MessageDigest.getInstance("SHA-256")
       var got = 0L
       var last = 0L
       conn.inputStream.use { input ->
-        file.outputStream().use { out ->
+        tmpFile.outputStream().use { out ->
           val buf = ByteArray(64 * 1024)
           while (true) {
             val n = input.read(buf)
@@ -672,17 +803,62 @@ class MainActivity : TauriActivity() {
         }
       }
       conn.disconnect()
+      if (got > last) {
+        emitUpdate(JSONObject().put("type", "progress").put("got", got).put("total", total))
+      }
       val hex = digest.digest().joinToString("") { "%02x".format(it) }
-      if (hex != sha) {
-        file.delete()
+      if (hex != target.sha256) {
+        tmpFile.delete()
         return emitError("updater.checksumMismatch", "Downloaded installer checksum verification failed; please retry")
       }
+      synchronized(updateLock) {
+        if (file.exists()) file.delete()
+        if (!tmpFile.renameTo(file)) {
+          tmpFile.copyTo(file, overwrite = true)
+          tmpFile.delete()
+        }
+        cacheGen++
+      }
       emitUpdate(JSONObject().put("type", "downloaded"))
-      runOnUiThread { installApk(file) }
     } catch (e: Exception) {
-      file.delete()
+      tmpFile.delete()
       val cause: Any = if (e is UpdateError) errorDetailJson(e.key, e.params) else (e.message ?: e.toString())
       emitError("updater.downloadFailed", "Download failed: ${e.message ?: e}", mapOf("cause" to cause))
+    }
+  }
+
+  /** Caller must have set `installing = true` under `updateLock`; this method always clears it when done. */
+  private fun triggerInstallApk() {
+    var dispatchedToUi = false
+    try {
+      val target = synchronized(updateLock) { currentUpdate }
+      if (target == null) {
+        emitError("updater.checkFirst", "Check for updates first")
+        return
+      }
+      if (target.versionCode <= currentVersion().second) {
+        clearUpdateCache()
+        emitError("updater.alreadyLatest", "Already on the latest version")
+        return
+      }
+      val file = updateApkFile()
+      if (!hasValidCachedApk(target.sha256)) {
+        clearUpdateCache()
+        emitError("updater.notDownloaded", "Update package is not downloaded or cache expired; please download again")
+        return
+      }
+      dispatchedToUi = true
+      runOnUiThread {
+        try {
+          installApk(file)
+        } finally {
+          synchronized(updateLock) { installing = false }
+        }
+      }
+    } finally {
+      if (!dispatchedToUi) {
+        synchronized(updateLock) { installing = false }
+      }
     }
   }
 
@@ -692,7 +868,7 @@ class MainActivity : TauriActivity() {
    *  "install unknown apps" for Yi Console; we open that settings page and continue in onResume */
   private fun installApk(file: File) {
     if (!canInstall()) {
-      pendingApk = file
+      synchronized(updateLock) { pendingApk = file }
       emitUpdate(JSONObject().put("type", "permission"))
       try {
         startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))

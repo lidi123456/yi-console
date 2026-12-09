@@ -271,7 +271,7 @@ export function SettingsSidebarPane({ active, attn }: { active: boolean; attn: n
               >
                 <Icon name={item.icon} size={15} />
                 <span className="nav-label">{ts(item.labelKey)}</span>
-                {item.id === 'about' && update.phase === 'available' && (
+                {item.id === 'about' && (update.phase === 'available' || update.phase === 'ready') && (
                   <span className="ss-nav-end">
                     <StatusPill tone="ok">{ts('updateBadge')}</StatusPill>
                   </span>

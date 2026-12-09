@@ -1,10 +1,13 @@
-import { getT } from '../i18n';
+import { getT, useLang } from '../i18n';
 import {
+  ackReadyPrompt,
   autoUpdateEnabled,
   checkUpdate,
   dismissUpdate,
+  downloadUpdate,
   installUpdate,
   isDismissed,
+  retryUpdate,
   setAutoUpdate,
   updatePlatform,
   updateSupported,
@@ -41,6 +44,14 @@ function pillProgressText(u: UpdateState, mobile?: boolean): string {
   return p != null ? t('pillDownloadingPct', { p }) : t('pillDownloadingSize', { v: fmtSize(u.got ?? 0) });
 }
 
+function downloadingHintText(): string {
+  return updatePlatform === 'android' ? t('promptInstallAfterDownloadAndroid') : t('promptInstallAfterDownload');
+}
+
+function readyHintText(): string {
+  return updatePlatform === 'android' ? t('readyToInstallAndroid') : t('readyToInstallDesktop');
+}
+
 function installingText(): string {
   return updatePlatform === 'android' ? t('confirmTheInstallInThe') : t('installingTheAppWillRestart');
 }
@@ -56,21 +67,24 @@ function Bar({ u }: { u: UpdateState }) {
   );
 }
 
-/** Title-bar / mobile-bar self-update status pill with direct-action variant on available updates and an anchored details popover */
+/** Title-bar / mobile-bar self-update status pill with direct-action variants and an anchored details popover */
 export function AppUpdatePill({
   open,
+  onOpen,
   onToggle,
   onClose,
   mobile,
 }: {
   open: boolean;
+  onOpen: () => void;
   onToggle: () => void;
   onClose: () => void;
   mobile?: boolean;
 }) {
+  useLang();
   const u = useUpdate();
   const anchorRef = useRef<HTMLDivElement | null>(null);
-  // "Close" hides the pill for the phase it was closed in (Android installer / permission, or install error)
+  // "Close" hides the pill for the phase it was closed in (Android installer / permission, or error)
   const [closedIn, setClosedIn] = useState<string | null>(null);
 
   useEffect(() => {
@@ -81,17 +95,28 @@ export function AppUpdatePill({
     updateSupported &&
     closedIn !== u.phase &&
     ((u.phase === 'available' && !isDismissed(u.version)) ||
-      ['downloading', 'installing', 'permission', 'error'].includes(u.phase));
+      ['downloading', 'ready', 'installing', 'permission', 'error'].includes(u.phase));
 
   useEffect(() => {
     if (!show && open) onClose();
   }, [show, open, onClose]);
 
+  // Auto-open the popover once on the visible pill right after an active download completes
+  useEffect(() => {
+    if (u.phase !== 'ready' || !u.readyPrompt) return;
+    const el = anchorRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (el.getClientRects().length === 0 || (rect.width === 0 && rect.height === 0)) return;
+    onOpen();
+    ackReadyPrompt();
+  }, [u.phase, u.readyPrompt, onOpen]);
+
   if (!show) return null;
 
   const ver = fmtVer(u.version);
   const p = percent(u);
-  const installLabel = u.installable === false ? t('download') : t('updateNow');
+  const downloadLabel = u.installable === false ? t('download') : t('downloadUpdate');
   const sizeSummary =
     u.phase === 'downloading'
       ? u.total
@@ -99,9 +124,19 @@ export function AppUpdatePill({
         : fmtSize(u.got ?? 0)
       : '';
 
+  const handleDownload = () => {
+    onClose();
+    void downloadUpdate();
+  };
+
   const handleInstall = () => {
     onClose();
-    installUpdate();
+    void installUpdate();
+  };
+
+  const handleRetry = () => {
+    onClose();
+    void retryUpdate();
   };
 
   const handleDismiss = () => {
@@ -131,8 +166,8 @@ export function AppUpdatePill({
             <span className="tb-pill-dot ok" />
             <span className="tb-pill-ver">{ver}</span>
           </button>
-          <button type="button" className="tb-pill-cta" onClick={handleInstall}>
-            {installLabel}
+          <button type="button" className="tb-pill-cta" onClick={handleDownload}>
+            {downloadLabel}
           </button>
           <button type="button" className="tb-pill-x" title={t('later')} aria-label={t('later')} onClick={handleDismiss}>
             <Icon name="x" size={11} />
@@ -162,6 +197,27 @@ export function AppUpdatePill({
             </span>
           )}
         </button>
+      )}
+
+      {u.phase === 'ready' && (
+        <div
+          className={`tb-pill tb-pill-ok tb-pill-split tb-pill-ready ${open ? 'open' : ''}`}
+          role="status"
+          title={t('updateReadyToInstall', { version: u.version ?? '' })}
+        >
+          <button
+            type="button"
+            className="tb-pill-main"
+            aria-expanded={open}
+            onClick={onToggle}
+          >
+            <span className="tb-pill-dot ok" />
+            <span className="tb-pill-ver">{ver}</span>
+          </button>
+          <button type="button" className="tb-pill-cta" onClick={handleInstall}>
+            {t('installNow')}
+          </button>
+        </div>
       )}
 
       {u.phase === 'installing' && (
@@ -221,8 +277,8 @@ export function AppUpdatePill({
               <button type="button" className="btn small" onClick={handleDismiss}>
                 {t('later')}
               </button>
-              <button type="button" className="btn primary small" onClick={handleInstall}>
-                {installLabel}
+              <button type="button" className="btn primary small" onClick={handleDownload}>
+                {downloadLabel}
               </button>
             </div>
           </>
@@ -239,8 +295,29 @@ export function AppUpdatePill({
             </div>
             <Bar u={u} />
             {u.notes && <div className="app-update-notes small">{u.notes}</div>}
-            <div className="tb-pop-hint muted small">
-              {updatePlatform === 'android' ? t('openInstallerAfterDownload') : t('autoRestartAfterDownload')}
+            <div className="tb-pop-hint muted small">{downloadingHintText()}</div>
+          </>
+        )}
+
+        {u.phase === 'ready' && (
+          <>
+            <div className="tb-pop-head">
+              <div className="tb-pop-title">
+                <span className="tb-pill-dot ok" />
+                <span>{t('popoverTitleReady')}</span>
+                {ver && <span className="tb-pop-ver">{ver}</span>}
+              </div>
+              {u.current && <span className="tb-pop-meta">{t('currentVersion', { current: u.current })}</span>}
+            </div>
+            <div className="small muted tb-pop-msg">{readyHintText()}</div>
+            {u.notes && <div className="app-update-notes small">{u.notes}</div>}
+            <div className="tb-pop-foot">
+              <button type="button" className="btn small" onClick={onClose}>
+                {t('later')}
+              </button>
+              <button type="button" className="btn primary small" onClick={handleInstall}>
+                {t('installNow')}
+              </button>
             </div>
           </>
         )}
@@ -281,6 +358,9 @@ export function AppUpdatePill({
               <button type="button" className="btn small" onClick={handleClosePhase}>
                 {t('close')}
               </button>
+              <button type="button" className="btn primary small" onClick={handleInstall}>
+                {t('retry')}
+              </button>
             </div>
           </>
         )}
@@ -298,7 +378,7 @@ export function AppUpdatePill({
               <button type="button" className="btn small" onClick={handleClosePhase}>
                 {t('close')}
               </button>
-              <button type="button" className="btn primary small" onClick={handleInstall}>
+              <button type="button" className="btn primary small" onClick={handleRetry}>
                 {t('retry')}
               </button>
             </div>
@@ -311,6 +391,7 @@ export function AppUpdatePill({
 
 /** "Updates" section of the About card */
 export function UpdateSection({ Switch }: { Switch: (p: { checked: boolean; onChange: (v: boolean) => void }) => React.ReactElement }) {
+  useLang();
   const u = useUpdate();
   const [auto, setAuto] = useState(autoUpdateEnabled);
   if (!updateSupported) return null;
@@ -320,6 +401,7 @@ export function UpdateSection({ Switch }: { Switch: (p: { checked: boolean; onCh
   else if (u.phase === 'latest') status = t('youAreUpToDate', { current: u.current });
   else if (u.phase === 'available') status = t('newVersionAvailable', { version: u.version ?? '' });
   else if (u.phase === 'downloading') status = progressText(u);
+  else if (u.phase === 'ready') status = t('updateReadyToInstall', { version: u.version ?? '' });
   else if (u.phase === 'installing') status = installingText();
   else if (u.phase === 'permission') status = PERMISSION_TEXT();
   else if (u.current) status = t('currentVersion', { current: u.current });
@@ -340,21 +422,39 @@ export function UpdateSection({ Switch }: { Switch: (p: { checked: boolean; onCh
       </div>
       <div className="row app-update-row">
         <div className="grow min0 small">
-          {status && <div className={u.phase === 'available' ? '' : 'muted'}>{status}</div>}
+          {status && <div className={u.phase === 'available' || u.phase === 'ready' ? '' : 'muted'}>{status}</div>}
           {u.phase === 'error' && <div className="error-text">{u.error}</div>}
         </div>
-        {u.phase === 'available' || (u.phase === 'installing' && updatePlatform === 'android') ? (
-          <button className="btn primary small" onClick={() => installUpdate()}>
-            {u.phase !== 'available' ? t('installAgain') : u.installable === false ? t('download') : t('updateNow')}
+        {u.phase === 'available' ? (
+          <button className="btn primary small" onClick={() => void downloadUpdate()}>
+            {u.installable === false ? t('download') : t('downloadUpdate')}
+          </button>
+        ) : u.phase === 'ready' ? (
+          <button className="btn primary small" onClick={() => void installUpdate()}>
+            {t('installNow')}
+          </button>
+        ) : u.phase === 'installing' && updatePlatform === 'android' ? (
+          <button className="btn primary small" onClick={() => void installUpdate()}>
+            {t('installAgain')}
+          </button>
+        ) : u.phase === 'permission' ? (
+          <button className="btn primary small" onClick={() => void installUpdate()}>
+            {t('retry')}
+          </button>
+        ) : u.phase === 'error' && u.version ? (
+          <button className="btn primary small" onClick={() => void retryUpdate()}>
+            {t('retry')}
           </button>
         ) : (
-          <button className="btn small" disabled={busy} onClick={() => checkUpdate()}>
+          <button className="btn small" disabled={busy} onClick={() => void checkUpdate()}>
             {t('checkForUpdates')}
           </button>
         )}
       </div>
       {u.phase === 'downloading' && <Bar u={u} />}
-      {u.notes && ['available', 'downloading', 'installing'].includes(u.phase) && <div className="app-update-notes small">{u.notes}</div>}
+      {u.notes && ['available', 'downloading', 'ready', 'installing'].includes(u.phase) && (
+        <div className="app-update-notes small">{u.notes}</div>
+      )}
     </div>
   );
 }

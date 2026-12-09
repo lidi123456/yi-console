@@ -1026,7 +1026,7 @@
     "alreadyRunning": "yi-agentd is already running"
   },
   "updater": {
-    "alreadyInstalling": "An update is already being installed",
+    "alreadyInstalling": "An update is already in progress",
     "alreadyLatest": "Already on the latest version",
     "checkFailed": "Failed to check for updates: {{cause}}",
     "checkFirst": "Check for updates first",
@@ -1037,6 +1037,7 @@
     "invalidUrl": "Invalid update URL: {{url}}",
     "mobileUnsupported": "Not supported on mobile",
     "noPendingUpdate": "No update available to install; check for updates first",
+    "notDownloaded": "Update package is not downloaded or cache expired; please download again",
     "openInstallerFailed": "Unable to open installer: {{cause}}",
     "releaseNotFound": "No published release found"
   },

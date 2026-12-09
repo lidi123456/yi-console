@@ -1026,7 +1026,7 @@
     "alreadyRunning": "yi-agentd 已在运行"
   },
   "updater": {
-    "alreadyInstalling": "已有更新正在安装中",
+    "alreadyInstalling": "已有更新正在进行中",
     "alreadyLatest": "已是最新版本",
     "checkFailed": "检查更新失败：{{cause}}",
     "checkFirst": "请先检查更新",
@@ -1037,6 +1037,7 @@
     "invalidUrl": "更新地址无效：{{url}}",
     "mobileUnsupported": "移动端暂不支持",
     "noPendingUpdate": "没有可安装的更新，请先检查更新",
+    "notDownloaded": "更新包尚未下载或本地缓存已失效，请重新下载",
     "openInstallerFailed": "无法打开安装程序：{{cause}}",
     "releaseNotFound": "未找到已发布的版本"
   },

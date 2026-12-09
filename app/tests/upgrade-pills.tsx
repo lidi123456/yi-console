@@ -6,23 +6,33 @@ const callbacks = new Map<number, (payload: unknown) => void>();
 let cbSeq = 1;
 const eventHandlers = new Map<string, Set<number>>();
 const hubCalls: Array<{ method: string; params: unknown }> = [];
+const updateCalls: string[] = [];
 
 let nextCheckResponse: {
   current: string;
   installable?: boolean;
+  downloaded?: boolean;
   update: { version: string; notes?: string | null } | null;
 } = {
   current: '1.4.1',
   installable: true,
+  downloaded: false,
   update: {
     version: '1.4.2',
     notes: '- 优化升级提示胶囊到顶部标题栏\n- 支持多主机守护进程升级状态聚合\n- 修复若干界面细节问题',
   },
 };
 
+let holdCheck = false;
+let resolveCheck: ((v: typeof nextCheckResponse) => void) | null = null;
+let rejectCheck: ((err: unknown) => void) | null = null;
+let pendingAndroidCheck = false;
+let downloadBehavior: 'hold' | 'fail' = 'hold';
+let resolveDownload: (() => void) | null = null;
+let rejectDownload: ((err: unknown) => void) | null = null;
 let installBehavior: 'hold' | 'fail' = 'hold';
 let resolveInstall: (() => void) | null = null;
-let rejectInstall: ((err: Error) => void) | null = null;
+let rejectInstall: ((err: unknown) => void) | null = null;
 let hubUpgradeBehavior: 'ok' | 'fail-with-event' | 'fail-without-event' | 'hold' = 'ok';
 let resolveHubUpgrade: (() => void) | null = null;
 let rejectHubUpgrade: ((err: Error) => void) | null = null;
@@ -49,6 +59,12 @@ if (/Android/i.test(navigator.userAgent)) {
   (window as unknown as Record<string, unknown>).YiConsoleAndroid = {
     appVersion: () => nextCheckResponse.current,
     updateCheck() {
+      updateCalls.push('android:check');
+      if (holdCheck) {
+        holdCheck = false;
+        pendingAndroidCheck = true;
+        return;
+      }
       const fn = (window as unknown as { __yiUpdate?: (e: unknown) => void }).__yiUpdate;
       queueMicrotask(() =>
         fn?.({
@@ -56,14 +72,19 @@ if (/Android/i.test(navigator.userAgent)) {
           ok: true,
           current: nextCheckResponse.current,
           available: Boolean(nextCheckResponse.update),
+          downloaded: Boolean(nextCheckResponse.downloaded),
           version: nextCheckResponse.update?.version,
           notes: nextCheckResponse.update?.notes ?? undefined,
         }),
       );
     },
     updateDownload() {
+      updateCalls.push('android:download');
       const fn = (window as unknown as { __yiUpdate?: (e: unknown) => void }).__yiUpdate;
       queueMicrotask(() => fn?.({ type: 'progress', got: 18_400_000, total: 38_200_000 }));
+    },
+    updateInstall() {
+      updateCalls.push('android:install');
     },
   };
 }
@@ -96,9 +117,28 @@ if (/Android/i.test(navigator.userAgent)) {
     }
     if (cmd === 'plugin:window|is_maximized') return false;
     if (cmd.startsWith('plugin:window|') || cmd.startsWith('plugin:app|')) return '1.4.1';
-    if (cmd === 'update_check') return nextCheckResponse;
+    if (cmd === 'update_check') {
+      updateCalls.push('update_check');
+      if (holdCheck) {
+        holdCheck = false;
+        return await new Promise<typeof nextCheckResponse>((resolve, reject) => {
+          resolveCheck = resolve;
+          rejectCheck = reject;
+        });
+      }
+      return nextCheckResponse;
+    }
+    if (cmd === 'update_download') {
+      updateCalls.push('update_download');
+      if (downloadBehavior === 'fail') throw new Error('网络超时，下载更新包失败');
+      return await new Promise<void>((resolve, reject) => {
+        resolveDownload = resolve;
+        rejectDownload = reject;
+      });
+    }
     if (cmd === 'update_install') {
-      if (installBehavior === 'fail') throw new Error('网络超时，下载更新包失败');
+      updateCalls.push('update_install');
+      if (installBehavior === 'fail') throw new Error('安装更新失败');
       return await new Promise<void>((resolve, reject) => {
         resolveInstall = resolve;
         rejectInstall = reject;
@@ -140,7 +180,7 @@ if (/Android/i.test(navigator.userAgent)) {
           throw new Error('SSH 连接失败: Connection refused');
         }
         if (hubUpgradeBehavior === 'fail-without-event') {
-          throw new Error('连接已断开');
+          throw { message: 'Connection closed', detail: { key: 'common.connectionClosed' } };
         }
         if (hubUpgradeBehavior === 'hold') {
           emitTauriEvent('hub-event', {
@@ -287,34 +327,96 @@ if (/Android/i.test(navigator.userAgent)) {
 
   (window as unknown as Record<string, unknown>).__UPGRADE_TEST__ = {
     hubCalls,
+    updateCalls,
+    clearUpdateCalls() {
+      updateCalls.length = 0;
+    },
     back: backMod.handleBack,
     setTheme,
     setLang: setLangPref,
     setUpgrades(upgrades: Record<string, { phase: string; message: string; progress?: number; background?: boolean }>) {
       setState({ upgrades: upgrades as never });
     },
-    async triggerUpdateAvailable(version = '1.4.2') {
+    async triggerUpdateAvailable(version = '1.4.2', opts?: { downloaded?: boolean }) {
       localStorage.removeItem('update-dismissed');
+      holdCheck = false;
+      resolveCheck = null;
+      rejectCheck = null;
+      pendingAndroidCheck = false;
+      downloadBehavior = 'hold';
       installBehavior = 'hold';
       nextCheckResponse = {
         current: '1.4.1',
         installable: true,
+        downloaded: Boolean(opts?.downloaded),
         update: {
           version,
-          notes: '- 升级状态胶囊移至顶部标题栏，释放右下角操作区\n- 支持多主机守护进程待升级自动聚合\n- 发现新版本支持一键立即更新或稍后关闭',
+          notes: '- 升级状态胶囊移至顶部标题栏，释放右下角操作区\n- 支持多主机守护进程待升级自动聚合\n- 发现新版本支持手动下载与手动确认安装',
         },
       };
       await checkUpdate(false);
     },
+    startHeldSilentCheck() {
+      holdCheck = true;
+      void checkUpdate(true);
+    },
+    resolveHeldCheck() {
+      if (pendingAndroidCheck) {
+        pendingAndroidCheck = false;
+        const fn = (window as unknown as { __yiUpdate?: (e: unknown) => void }).__yiUpdate;
+        fn?.({
+          type: 'check',
+          ok: true,
+          current: nextCheckResponse.current,
+          available: Boolean(nextCheckResponse.update),
+          downloaded: Boolean(nextCheckResponse.downloaded),
+          version: nextCheckResponse.update?.version,
+          notes: nextCheckResponse.update?.notes ?? undefined,
+        });
+        return;
+      }
+      resolveCheck?.(nextCheckResponse);
+      resolveCheck = null;
+      rejectCheck = null;
+    },
+    rejectHeldCheck(msg = 'An update is already in progress') {
+      if (pendingAndroidCheck) {
+        pendingAndroidCheck = false;
+        const fn = (window as unknown as { __yiUpdate?: (e: unknown) => void }).__yiUpdate;
+        fn?.({ type: 'check', ok: false, current: nextCheckResponse.current, message: msg });
+        return;
+      }
+      rejectCheck?.(new Error(msg));
+      resolveCheck = null;
+      rejectCheck = null;
+    },
     emitProgress(got: number, total: number | null) {
       emitTauriEvent('update-progress', { got, total });
+    },
+    emitAndroidUpdate(ev: unknown) {
+      const fn = (window as unknown as { __yiUpdate?: (e: unknown) => void }).__yiUpdate;
+      fn?.(ev);
     },
     hasProgressListener() {
       return (eventHandlers.get('update-progress')?.size ?? 0) > 0;
     },
-    failInstall(msg = '网络超时，下载更新包失败') {
+    finishDownload() {
+      resolveDownload?.();
+      resolveDownload = null;
+      rejectDownload = null;
+    },
+    failDownload(err: unknown = new Error('网络超时，下载更新包失败')) {
+      downloadBehavior = 'fail';
+      rejectDownload?.(typeof err === 'string' ? new Error(err) : err);
+      rejectDownload = null;
+      resolveDownload = null;
+    },
+    setDownloadBehavior(mode: 'hold' | 'fail') {
+      downloadBehavior = mode;
+    },
+    failInstall(err: unknown = new Error('安装更新失败')) {
       installBehavior = 'fail';
-      rejectInstall?.(new Error(msg));
+      rejectInstall?.(typeof err === 'string' ? new Error(err) : err);
       rejectInstall = null;
       resolveInstall = null;
     },
