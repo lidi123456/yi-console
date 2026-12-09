@@ -39,7 +39,7 @@ export interface ComposerSnapshot {
 }
 
 export interface ComposerHandlers {
-  insertAtCaret: (s: string) => void;
+  insertAtCaret: (s: string, opts?: { focus?: boolean }) => void;
   focus: () => void;
   focusAtEnd?: () => void;
 }
@@ -385,10 +385,10 @@ export function registerActiveComposer(key: string, handlers: ComposerHandlers):
   };
 }
 
-export function insertOrAppendComposerText(key: string, fragment: string) {
+export function insertOrAppendComposerText(key: string, fragment: string, opts?: { focus?: boolean }) {
   if (!fragment) return;
   const h = activeHandlers.get(key);
-  if (h) h.insertAtCaret(fragment);
+  if (h) h.insertAtCaret(fragment, opts);
   else appendComposerText(key, fragment);
 }
 

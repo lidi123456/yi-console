@@ -7,6 +7,7 @@ import {
   requestChatScrollToBottom,
 } from './chatScrollState';
 import { clearComposerState, dismissComposerReedit } from './composerState';
+import { focusDesktopWindow } from './composerFocus';
 import { clearDirtyDraftsForHost } from './draftCache';
 import { clearHostImageCaches, clearSessionImageCache } from './imageCache';
 import {
@@ -1828,10 +1829,7 @@ function resolveChildSession(
 
 async function focusWindow() {
   if (isTauri) {
-    const w = (await import('@tauri-apps/api/window')).getCurrentWindow();
-    await w.unminimize();
-    await w.show();
-    await w.setFocus();
+    await focusDesktopWindow();
   } else window.focus();
 }
 

@@ -4,6 +4,7 @@ import { getT, useLang } from '../i18n';
 import { errorToast, hostSnippets, navigate, openNewSession, sessionInfo, toast, useStore } from '../store';
 import {
   addComposerUpload,
+  appendComposerText,
   armWaitSend,
   beginComposerReedit,
   beginSend,
@@ -35,6 +36,8 @@ import { isTauri, rpc } from '../transport';
 import { TOOL_LABEL, type ImageRef, type SessionInfo, type SlashCommand, type Snippet } from '../types';
 import { fuzzyScore, isMobile, toB64 as toB64Str } from '../util';
 import { DRAG_REF, extractDroppedEntries, isMobilePlatform, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
+import { computeCaretInsertion, type FocusIntent } from '../composerFocus';
+import { useComposerFocusGuard, useImeInsertQueue } from './useComposerFocusGuard';
 import {
   ADD_CONTEXT_REF,
   REMOVE_REVIEW_CONTEXT_REF,
@@ -350,6 +353,12 @@ export function Composer({
   const [noteHits, setNoteHits] = useState<NoteMeta[]>([]);
   const notesBoot = useNotesState((s) => s.bootstrap);
   const ta = useRef<HTMLTextAreaElement>(null);
+  const keyRef = useRef(key);
+  keyRef.current = key;
+  const focusGuard = useComposerFocusGuard(ta, key);
+  const imeQueue = useImeInsertQueue((pending, prevKey) => {
+    if (prevKey && pending) appendComposerText(prevKey, pending);
+  }, key);
   const popNavMode = useRef<'key' | 'mouse'>('key');
   const fileInput = useRef<HTMLInputElement>(null);
   // On mobile, "+" first asks image or file: with accept=image/* the system opens the photo picker; only without accept does it open the file manager
@@ -759,30 +768,44 @@ export function Composer({
   }, [sel]);
 
   // ---------- Sending ----------
-  /** Insert text at the cursor (padding with spaces on both sides) */
-  const insertAtCaret = (s: string) => {
+  /** Apply a text insertion immediately at the current caret (or end), optionally focusing the textarea */
+  const applyInsertNow = (s: string, focus = true) => {
     const cur = getComposerSnapshot(key).text;
     const el = ta.current;
     const useSel = !!el && el.value === cur;
-    const a = useSel ? Math.min(el.selectionStart ?? cur.length, cur.length) : cur.length;
-    const b = useSel ? Math.min(el.selectionEnd ?? cur.length, cur.length) : cur.length;
-    const pre = cur.slice(0, a);
-    const ins = (pre && !/\s$/.test(pre) ? ' ' : '') + s;
-    setComposerText(key, pre + ins + cur.slice(b));
-    const pos = a + ins.length;
+    const { nextText, caret: pos } = computeCaretInsertion(
+      cur,
+      s,
+      useSel ? el.selectionStart : null,
+      useSel ? el.selectionEnd : null,
+    );
+    setComposerText(key, nextText);
+    if (!focus) return;
     requestAnimationFrame(() => {
       const curEl = ta.current;
-      if (!curEl || !curEl.isConnected) return;
+      if (!curEl || !curEl.isConnected || curEl.disabled) return;
       curEl.focus();
       curEl.setSelectionRange(pos, pos);
       setCaret(pos);
     });
   };
 
+  /** Synchronously flush any IME-deferred @path fragments into the store before sending */
+  const flushPendingImeToStore = (targetKey: string) => {
+    if (targetKey !== keyRef.current) return;
+    const pending = imeQueue.takePending();
+    if (pending?.text) applyInsertNow(pending.text, false);
+  };
+
+  /** Insert text at the cursor (padding with spaces on both sides), deferring while an IME composition is active */
+  const insertAtCaret = (s: string, opts?: { focus?: boolean }) => {
+    imeQueue.enqueueOrRun(s, opts?.focus !== false, applyInsertNow);
+  };
+
   useEffect(
     () =>
       registerActiveComposer(key, {
-        insertAtCaret: (s) => insertAtCaret(s),
+        insertAtCaret: (s, opts) => insertAtCaret(s, opts),
         focus: () => ta.current?.focus(),
         focusAtEnd: () => {
           requestAnimationFrame(() => {
@@ -814,6 +837,7 @@ export function Composer({
     const hId = hostId;
     const sid = info.id;
     const isLocalHost = hostKind === 'local';
+    const focusIntent = focusGuard.beginFocusIntent({ activateWindow: true });
     const needsLocalPaths = isLocalHost && !list.every((f) => IMAGE_TYPES.includes(f.type));
     const resolvePromise = needsLocalPaths
       ? resolveDroppedLocalPaths(list, { fromPicker: true })
@@ -826,7 +850,7 @@ export function Composer({
         imageTypes: IMAGE_TYPES,
         openInPanel: false,
       });
-      await attachNow(from, hId, sid, list, plan.localPaths, { dirHints: plan.dirHints });
+      await attachNow(from, hId, sid, list, plan.localPaths, { dirHints: plan.dirHints, focusIntent });
     });
   };
 
@@ -853,10 +877,11 @@ export function Composer({
     sid: string,
     fs: File[],
     local?: (string | undefined)[],
-    opts?: { openInPanel?: boolean; dirHints?: boolean[] },
+    opts?: { openInPanel?: boolean; dirHints?: boolean[]; focusIntent?: FocusIntent },
   ) => {
     const refs: string[] = [];
     const opened: string[] = [];
+    let attachedImages = 0;
     for (const [i, f] of fs.entries()) {
       // Local file or folder: reference the original path directly, no upload needed
       const at = local?.[i];
@@ -870,6 +895,7 @@ export function Composer({
         if (IMAGE_TYPES.includes(f.type)) {
           const a = await readImage(f);
           setComposerImages(from, (cur) => [...cur, a]);
+          attachedImages += 1;
           continue;
         }
         if (opts?.dirHints?.[i]) throw new Error(t('isAFolderOrEmpty', { name: f.name }));
@@ -888,12 +914,22 @@ export function Composer({
         if (up) removeComposerUpload(from, up.id);
       }
     }
-    if (refs.length) insertOrAppendComposerText(from, refs.join(''));
-    if (opts?.openInPanel && opened.length) openFilesInPanel(hId, sid, opened);
+    const keepFocus = opts?.focusIntent ? opts.focusIntent.isActive() : true;
+    if (refs.length) {
+      insertOrAppendComposerText(from, refs.join(''), { focus: keepFocus });
+    } else if (attachedImages > 0 && keepFocus) {
+      if (opts?.focusIntent) opts.focusIntent.restoreFocus();
+      else focusComposer(from);
+    }
+    if (opts?.openInPanel && opened.length) {
+      if (opts.focusIntent?.isActive()) opts.focusIntent.armPanelGuard();
+      else if (keyRef.current === from) focusGuard.armPanelGuardIfFocused();
+      openFilesInPanel(hId, sid, opened);
+    }
   };
 
   /** Dropping external files onto the composer: attach/@reference as usual, and open non-image files in the file panel */
-  const dropFiles = (dt: DataTransfer) => {
+  const dropFiles = (dt: DataTransfer, dropPoint?: { x: number; y: number }) => {
     const entries = extractDroppedEntries(dt);
     if (!entries.length) return;
     const from = key;
@@ -903,7 +939,13 @@ export function Composer({
     const openInPanel = !!openDroppedInPanel;
     const fs = entries.map((e) => e.file);
     const hints = entries.map((e) => e.isDirHint);
-    const needsLocalPaths = isLocalHost && !fs.every((f) => IMAGE_TYPES.includes(f.type));
+    const hasNonImage = !fs.every((f) => IMAGE_TYPES.includes(f.type));
+    const focusIntent = focusGuard.beginFocusIntent({
+      activateWindow: true,
+      expectPanelOpen: openInPanel && hasNonImage,
+      dropPoint,
+    });
+    const needsLocalPaths = isLocalHost && hasNonImage;
     const resolvePromise = needsLocalPaths ? resolveDroppedLocalPaths(fs) : Promise.resolve(null);
     return runUploadJob(from, async () => {
       const resolved = await resolvePromise;
@@ -917,6 +959,7 @@ export function Composer({
       await attachNow(from, hId, sid, fs, plan.localPaths, {
         openInPanel: plan.shouldOpenInPanel,
         dirHints: plan.dirHints,
+        focusIntent,
       });
     });
   };
@@ -953,6 +996,7 @@ export function Composer({
     transform?: (text: string) => string,
     afterSend?: () => void,
   ) => {
+    flushPendingImeToStore(from);
     const curSnap = getComposerSnapshot(from);
     const curInfo = sessionInfo(hId, sid) ?? fallbackInfo;
     const canSide = curInfo.mode === 'structured' && curInfo.tool !== 'shell' && curInfo.tool !== 'files' && curInfo.tool !== 'browser' && !curInfo.sideChat;
@@ -1075,6 +1119,7 @@ export function Composer({
     const fallbackInfo = info;
     const transform = transformSend;
     const afterSend = onAfterSend;
+    flushPendingImeToStore(from);
     const cur = getComposerSnapshot(from);
     if ((cur.reedit?.loadingImages ?? 0) > 0) return;
     // Files still uploading: spin for now; once done (and the references are in the input box) endUploadJob runs executeSend
@@ -1197,10 +1242,11 @@ export function Composer({
           if (!connected) return;
           // Dragged in from the file panel: insert @relative-path
           if (ref) {
+            focusGuard.beginFocusIntent({ activateWindow: false });
             window.dispatchEvent(new CustomEvent(INSERT_COMPOSER, { detail: { sessionId: info.id, text: ref } }));
             return;
           }
-          void dropFiles(e.dataTransfer);
+          void dropFiles(e.dataTransfer, { x: e.clientX, y: e.clientY });
         }}
       >
         {popOpen && (items.length > 0 || (at && files === null)) && (
@@ -1316,8 +1362,16 @@ export function Composer({
             }}
             onSelect={syncCaret}
             onClick={syncCaret}
-            onBlur={() => setTimeout(() => setDismissed(trigger), 150)}
-            onFocus={() => setDismissed('')}
+            onCompositionStart={() => imeQueue.onCompositionStart()}
+            onCompositionEnd={() => imeQueue.onCompositionEnd((combined, focus) => applyInsertNow(combined, focus))}
+            onBlur={() => {
+              imeQueue.onBlur((combined, focus) => applyInsertNow(combined, focus));
+              setTimeout(() => setDismissed(trigger), 150);
+            }}
+            onFocus={() => {
+              imeQueue.onFocus?.();
+              setDismissed('');
+            }}
             onPaste={(e) => {
               // Files copied in the system (Ctrl+C in Explorer) and screenshots: attach images, reference other files
               const fs = Array.from(e.clipboardData.files);

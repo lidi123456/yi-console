@@ -47,6 +47,8 @@ import {
 } from '../../types';
 import { lsGet, lsSet } from '../../util';
 import { extractDroppedEntries, hasExternalFiles, resolveDroppedLocalPaths, supportsLocalDropPaths } from '../../dropFiles';
+import { computeCaretInsertion } from '../../composerFocus';
+import { useComposerFocusGuard, useImeInsertQueue } from '../useComposerFocusGuard';
 import { openAccountManager } from '../AccountManagerModal';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from '../ChatView';
 import { Composer, refOf, startReeditToComposer } from '../Composer';
@@ -127,9 +129,14 @@ export function NoteAiSidePane({
   );
   const [sheetExpanded, setSheetExpanded] = useState(false);
   const [draftPrompt, setDraftPrompt] = useState('');
+  const draftPromptRef = useRef(draftPrompt);
+  draftPromptRef.current = draftPrompt;
   const [draftDrag, setDraftDrag] = useState(false);
   const [creating, setCreating] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const draftNoteKey = `${detail.meta.vaultId}::${detail.meta.path}`;
+  const focusGuard = useComposerFocusGuard(inputRef, draftNoteKey);
+  const imeQueue = useImeInsertQueue(undefined, draftNoteKey);
 
   const connectedHosts = useMemo(
     () => hosts.filter((h) => h.status.status === 'connected'),
@@ -220,6 +227,34 @@ export function NoteAiSidePane({
   useEffect(() => {
     if (creating || !hostId || !tool) setDraftDrag(false);
   }, [creating, hostId, tool]);
+
+  const applyDraftInsertNow = (fragment: string, focus: boolean) => {
+    if (!mountedRef.current || creatingRef.current || activeRefStateRef.current) return;
+    const cur = draftPromptRef.current;
+    const el = inputRef.current;
+    const useSel = !!el && el.value === cur;
+    const { nextText, caret } = computeCaretInsertion(
+      cur,
+      fragment,
+      useSel ? el.selectionStart : null,
+      useSel ? el.selectionEnd : null,
+    );
+    draftPromptRef.current = nextText;
+    setDraftPrompt(nextText);
+    if (!focus) return;
+    requestAnimationFrame(() => {
+      const curEl = inputRef.current;
+      if (!curEl || !curEl.isConnected || curEl.disabled) return;
+      curEl.focus();
+      curEl.setSelectionRange(caret, caret);
+    });
+  };
+
+  const flushDraftIme = (): string => {
+    const pending = imeQueue.takePending();
+    if (pending?.text) applyDraftInsertNow(pending.text, false);
+    return draftPromptRef.current;
+  };
 
   // Auto-bind to an existing live `copilot` side-chat linked to this note (also catches late-arriving `sessionsByHost`)
   useEffect(() => {
@@ -500,6 +535,8 @@ export function NoteAiSidePane({
       if (noteKeyRef.current === originKey) {
         manualNewThreadRef.current = false;
         setActiveRef({ hostId: targetHost, sessionId: created.id });
+        imeQueue.reset();
+        draftPromptRef.current = '';
         setDraftPrompt('');
         onClearSelection();
       }
@@ -988,6 +1025,10 @@ export function NoteAiSidePane({
               e.preventDefault();
               const entries = extractDroppedEntries(e.dataTransfer);
               if (!entries.length) return;
+              const focusIntent = focusGuard.beginFocusIntent({
+                activateWindow: true,
+                dropPoint: { x: e.clientX, y: e.clientY },
+              });
               const fs = entries.map((x) => x.file);
               const originNoteKey = noteKeyRef.current;
               const originHostId = hostId;
@@ -1006,7 +1047,7 @@ export function NoteAiSidePane({
                 }
                 const refs = resolved.filter((r): r is { path: string; isDir: boolean } => Boolean(r?.path)).map((r) => refOf(r.path));
                 if (refs.length) {
-                  setDraftPrompt((cur) => cur + (cur && !/\s$/.test(cur) ? ' ' : '') + refs.join(''));
+                  imeQueue.enqueueOrRun(refs.join(''), focusIntent.isActive(), applyDraftInsertNow);
                 }
               });
             }}
@@ -1017,7 +1058,14 @@ export function NoteAiSidePane({
               value={draftPrompt}
               placeholder={hostId && tool ? t('aiSidePlaceholder') : t('aiSideNoHost')}
               disabled={creating || !hostId || !tool}
-              onChange={(e) => setDraftPrompt(e.target.value)}
+              onChange={(e) => {
+                draftPromptRef.current = e.target.value;
+                setDraftPrompt(e.target.value);
+              }}
+              onCompositionStart={() => imeQueue.onCompositionStart()}
+              onCompositionEnd={() => imeQueue.onCompositionEnd((combined, focus) => applyDraftInsertNow(combined, focus))}
+              onFocus={() => imeQueue.onFocus?.()}
+              onBlur={() => imeQueue.onBlur((combined, focus) => applyDraftInsertNow(combined, focus))}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Tab' && e.shiftKey && tool) {
@@ -1027,7 +1075,7 @@ export function NoteAiSidePane({
                 }
                 if (e.key === 'Enter' && !e.shiftKey && !mobile) {
                   e.preventDefault();
-                  void startAndSend(draftPrompt);
+                  void startAndSend(flushDraftIme());
                 }
               }}
             />
@@ -1076,7 +1124,7 @@ export function NoteAiSidePane({
                 type="button"
                 className={`send-btn ${creating ? 'loading' : ''}`}
                 disabled={creating || !draftPrompt.trim() || !hostId || !tool}
-                onClick={() => void startAndSend(draftPrompt)}
+                onClick={() => void startAndSend(flushDraftIme())}
                 aria-label={t('aiSideSend')}
                 title={t('aiSideSend')}
               >

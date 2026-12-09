@@ -585,4 +585,20 @@ describe('composerState', () => {
     assert.equal(restoreReeditDraft(keyB, b3.nonce), true);
     assert.equal(getComposerSnapshot(keyB).text, 'tweaked msg1');
   });
+
+  test('insertOrAppendComposerText forwards focus options to the active composer handler', () => {
+    const keyA = 'h1::s1';
+    const calls = [];
+    const unreg = registerActiveComposer(keyA, {
+      insertAtCaret: (s, opts) => calls.push({ s, opts }),
+      focus: () => {},
+    });
+    insertOrAppendComposerText(keyA, '@a.txt ', { focus: false });
+    insertOrAppendComposerText(keyA, '@b.txt ');
+    assert.deepEqual(calls, [
+      { s: '@a.txt ', opts: { focus: false } },
+      { s: '@b.txt ', opts: undefined },
+    ]);
+    unreg();
+  });
 });

@@ -14,6 +14,8 @@ import { isAiTool, reconcileSelectedTool, resolveInitialTool, selectableTools, t
 import { pickDefaultHostId } from '../sessionNav';
 import { isMobile, lsGet, lsSet, shortPath } from '../util';
 import { extractDroppedEntries, hasExternalFiles, planComposerDrop, resolveDroppedLocalPaths } from '../dropFiles';
+import { computeCaretInsertion, type FocusIntent } from '../composerFocus';
+import { useComposerFocusGuard, useImeInsertQueue } from './useComposerFocusGuard';
 import { normalizeUrl } from './Browser';
 import { BROWSER_COLORS, BROWSER_PROFILES_UPDATED, openBrowserProfileModal, type BrowserColor } from './BrowserProfileModal';
 import { type Attached, FILE_MAX, IMAGE_TYPES, localPaths, readImage, refOf, uploadChunked } from './Composer';
@@ -338,6 +340,10 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
   const [browserColor, setBrowserColor] = useState<BrowserColor>('blue');
   const [browserPersist, setBrowserPersist] = useState(true);
   const ta = useRef<HTMLTextAreaElement>(null);
+  const textRef = useRef(text);
+  textRef.current = text;
+  const focusGuard = useComposerFocusGuard(ta, `${hostId}/${tool}`);
+  const imeQueue = useImeInsertQueue(undefined, `${hostId}/${tool}`);
   const cmdInput = useRef<HTMLInputElement>(null);
   const browserUrlInput = useRef<HTMLInputElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -632,13 +638,43 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     });
   };
 
+  const applyInsertNow = (fragment: string, focus: boolean) => {
+    if (!mountedRef.current || busyRef.current) return;
+    const cur = textRef.current;
+    const el = ta.current;
+    const useSel = !!el && el.value === cur;
+    const { nextText, caret } = computeCaretInsertion(
+      cur,
+      fragment,
+      useSel ? el.selectionStart : null,
+      useSel ? el.selectionEnd : null,
+    );
+    textRef.current = nextText;
+    setText(nextText);
+    if (!focus) return;
+    requestAnimationFrame(() => {
+      const curEl = ta.current;
+      if (!curEl || !curEl.isConnected || curEl.disabled) return;
+      curEl.focus();
+      curEl.setSelectionRange(caret, caret);
+    });
+  };
+
+  const flushPendingIme = (): string => {
+    const pending = imeQueue.takePending();
+    if (pending?.text) applyInsertNow(pending.text, false);
+    return textRef.current;
+  };
+
   const addResolvedFiles = async (
     fs: File[],
     local: (string | undefined)[] | null,
     dirHints: boolean[] | undefined,
     inlineImages: boolean,
+    focusIntent?: FocusIntent,
   ) => {
     const refs: string[] = [];
+    let addedItems = 0;
     for (const [i, f] of fs.entries()) {
       try {
         // A local session can use the original file or folder on this machine: reference its path, nothing to upload
@@ -651,25 +687,33 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
           const img = await readImage(f);
           if (!mountedRef.current || busyRef.current) return;
           setItems((l) => [...l, { id: ++pendingSeq, file: f, img }]);
+          addedItems += 1;
           continue;
         }
         if (dirHints?.[i]) throw new Error(tc('isAFolderOrEmpty', { name: f.name }));
         if (f.size > FILE_MAX) throw new Error(tc('exceeds50mb', { name: f.name }));
         if (!f.size && !f.type) throw new Error(tc('isAFolderOrEmpty', { name: f.name }));
         setItems((l) => [...l, { id: ++pendingSeq, file: f }]);
+        addedItems += 1;
       } catch (e) {
         errorToast(e);
       }
     }
-    if (refs.length && mountedRef.current && !busyRef.current) {
-      setText((cur) => cur + (cur && !/\s$/.test(cur) ? ' ' : '') + refs.join(''));
+    if (!mountedRef.current || busyRef.current) return;
+    const keepFocus = focusIntent ? focusIntent.isActive() : true;
+    if (refs.length) {
+      imeQueue.enqueueOrRun(refs.join(''), keepFocus, applyInsertNow);
+    } else if (addedItems > 0 && keepFocus) {
+      if (focusIntent) focusIntent.restoreFocus();
+      else ta.current?.focus();
     }
   };
 
-  const dropFiles = (dt: DataTransfer) => {
+  const dropFiles = (dt: DataTransfer, dropPoint?: { x: number; y: number }) => {
     if (!connected || busy || !canAttach) return;
     const entries = extractDroppedEntries(dt);
     if (!entries.length) return;
+    const focusIntent = focusGuard.beginFocusIntent({ activateWindow: true, dropPoint });
     const isLocalHost = host?.config.kind === 'local';
     const inlineImages = aiTool && effectiveMode === 'structured';
     const fs = entries.map((e) => e.file);
@@ -689,7 +733,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         openInPanel: false,
         inlineImages: curInlineImages,
       });
-      await addResolvedFiles(fs, plan.localPaths, plan.dirHints, curInlineImages);
+      await addResolvedFiles(fs, plan.localPaths, plan.dirHints, curInlineImages, focusIntent);
     });
   };
 
@@ -714,6 +758,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
 
   const pickFiles = (fs: File[]) => {
     if (!fs.length || !connected || busy || !canAttach) return;
+    const focusIntent = focusGuard.beginFocusIntent({ activateWindow: true });
     const isLocalHost = host?.config.kind === 'local';
     const inlineImages = aiTool && effectiveMode === 'structured';
     const needsLocalPaths = isLocalHost && !(inlineImages && fs.every((f) => IMAGE_TYPES.includes(f.type)));
@@ -730,7 +775,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
         openInPanel: false,
         inlineImages: curInlineImages,
       });
-      await addResolvedFiles(fs, plan.localPaths, plan.dirHints, curInlineImages);
+      await addResolvedFiles(fs, plan.localPaths, plan.dirHints, curInlineImages, focusIntent);
     });
   };
 
@@ -793,7 +838,8 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
     if (busy || resolvingFilesRef.current > 0 || !cwd.trim() || handoffBlocked || !toolReady || !connected) return;
     setBusy(true);
     const chat = aiTool && effectiveMode === 'structured';
-    const rawPrompt = hasInput && aiTool ? text.trim() : '';
+    const latestText = hasInput && aiTool ? flushPendingIme() : text;
+    const rawPrompt = hasInput && aiTool ? latestText.trim() : '';
     const noteRefPayload: ContextRef | null =
       chat && attachedNote
         ? {
@@ -1327,7 +1373,7 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
               if (!hasExternalFiles(e.dataTransfer)) return;
               e.preventDefault();
               if (!canAttach || !connected || busy) return;
-              dropFiles(e.dataTransfer);
+              dropFiles(e.dataTransfer, { x: e.clientX, y: e.clientY });
             }}
           >
             {attachedNote && (
@@ -1393,7 +1439,14 @@ export function NewSessionPage({ params }: { params: NewSessionParams }) {
                   rows={1}
                   placeholder={placeholder}
                   disabled={!connected || busy}
-                  onChange={(e) => setText(e.target.value)}
+                  onChange={(e) => {
+                    textRef.current = e.target.value;
+                    setText(e.target.value);
+                  }}
+                  onCompositionStart={() => imeQueue.onCompositionStart()}
+                  onCompositionEnd={() => imeQueue.onCompositionEnd((combined, focus) => applyInsertNow(combined, focus))}
+                  onFocus={() => imeQueue.onFocus?.()}
+                  onBlur={() => imeQueue.onBlur((combined, focus) => applyInsertNow(combined, focus))}
                   onKeyDown={onKeyDown}
                   onPaste={(e) => {
                     const fs = Array.from(e.clipboardData.files);

@@ -335,6 +335,88 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// Activate the main desktop window and transfer keyboard focus into the main WebView.
+///
+/// External file drops from Explorer/Finder leave OS foreground focus on the drag source;
+/// on Windows, WebView2's inner HWND also needs `MoveFocus` after foreground activation.
+#[tauri::command]
+async fn focus_main_window(app: tauri::AppHandle, webview: tauri::Webview) {
+    if webview.label() != "main" {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let Some(w) = app.get_webview_window("main") else {
+            return;
+        };
+        if w.is_minimized().unwrap_or(false) {
+            let _ = w.unminimize();
+        }
+        let _ = w.show();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let dispatched = w.with_webview(move |pw| {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+                use webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC;
+                use windows::Win32::Foundation::HWND;
+                use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    BringWindowToTop, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId,
+                    IsIconic, SetForegroundWindow, ShowWindow, GA_ROOT, SW_RESTORE,
+                };
+                let mut parent_hwnd = HWND::default();
+                if pw.controller().ParentWindow(&mut parent_hwnd).is_ok() && !parent_hwnd.is_invalid() {
+                    let root = GetAncestor(parent_hwnd, GA_ROOT);
+                    let top_hwnd = if !root.is_invalid() { root } else { parent_hwnd };
+                    if IsIconic(top_hwnd).as_bool() {
+                        let _ = ShowWindow(top_hwnd, SW_RESTORE);
+                    }
+                    let fg = GetForegroundWindow();
+                    if fg != top_hwnd {
+                        let ok = SetForegroundWindow(top_hwnd).as_bool();
+                        if !ok && !fg.is_invalid() {
+                            let fg_tid = GetWindowThreadProcessId(fg, None);
+                            let cur_tid = GetCurrentThreadId();
+                            if fg_tid != 0 && fg_tid != cur_tid {
+                                let attached = AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                                let _ = BringWindowToTop(top_hwnd);
+                                let _ = SetForegroundWindow(top_hwnd);
+                                if attached {
+                                    let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                                }
+                            } else {
+                                let _ = BringWindowToTop(top_hwnd);
+                            }
+                        }
+                    }
+                }
+                let _ = pw
+                    .controller()
+                    .MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            }));
+            let _ = tx.send(());
+        });
+        if dispatched.is_ok() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), rx).await;
+        } else {
+            let _ = w.set_focus();
+        }
+    }
+    #[cfg(all(desktop, not(windows)))]
+    {
+        if let Some(w) = app.get_webview_window("main") {
+            if w.is_minimized().unwrap_or(false) {
+                let _ = w.unminimize();
+            }
+            let _ = w.show();
+            let _ = w.set_focus();
+        }
+    }
+    #[cfg(mobile)]
+    {
+        let _ = app;
+    }
+}
+
 /// There's no local yi-agentd on mobile; it can only connect to SSH hosts or to computers via a relay
 #[cfg_attr(target_os = "android", allow(dead_code))]
 const LOCAL_SUPPORTED: bool = cfg!(not(any(target_os = "android", target_os = "ios")));
@@ -458,6 +540,7 @@ pub fn run() {
             pick_folder,
             clipfiles::clipboard_files,
             dropfiles::dropped_files,
+            focus_main_window,
             updater::update_check,
             updater::update_install,
             webtab::webtab_open,
