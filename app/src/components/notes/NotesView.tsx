@@ -318,10 +318,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     return merged;
   }, [initialPrimaryPath, initialVaultKey, resolvedSrc, savedWs.tabsByVault, initialLiveDrafts]);
 
-  const hydratedVaultKeyRef = useRef<string | null>(
+  const [hydratedVaultKey, setHydratedVaultKey] = useState<string | null>(
     sourceReady && (Boolean(initVaultId) || !bootstrap?.activeVaultId || vaults.some((v) => v.id === initialVaultId))
       ? `${src}::${initialVaultId}`
       : null,
+  );
+  // Only auto-open the first note on cold start for a vault with no persisted tab history yet;
+  // once the user closes the last tab (or hydrated an empty tab list), keep the workspace cleanly empty.
+  const suppressAutoSelectRef = useRef<boolean>(
+    Boolean(initPath) || (resolvedSrc !== null && savedWs.tabsByVault?.[initialVaultKey] !== undefined),
   );
 
   const [vaultId, setVaultId] = useState<string>(initialVaultId);
@@ -446,9 +451,9 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const hydrateVaultState = useCallback(
     (nextVid: string, explicitPath?: string) => {
       const vk = `${src}::${nextVid}`;
-      hydratedVaultKeyRef.current = vk;
       lastLocalMutationGenRef.current = ++indexGenRef.current;
       const ws = readWorkspaceState();
+      suppressAutoSelectRef.current = Boolean(explicitPath) || ws.tabsByVault?.[vk] !== undefined;
       const liveDrafts = listDraftsForVault(src, nextVid);
       const rememberedDraft = explicitPath ? null : getRememberedDraftPath(src, nextVid);
       const remembered = explicitPath ?? rememberedDraft ?? ws.lastPathByVault?.[vk] ?? null;
@@ -462,12 +467,14 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
           nextTabs.push({ path: d.id });
         }
       }
+      setHydratedVaultKey(vk);
       setVaultId(nextVid);
       setPrimaryPath(remembered);
       setSecondaryPath(ws.secondaryPathByVault?.[vk] ?? null);
       setTabs(nextTabs);
       setPrimaryHistory(emptyHistory());
       setSecondaryHistory(emptyHistory());
+      if (!remembered) setMobileDetailOpen(false);
     },
     [src],
   );
@@ -476,7 +483,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     if (!sourceReady) return;
     if (initVaultId) {
       const vk = `${src}::${initVaultId}`;
-      if (vaultId !== initVaultId || hydratedVaultKeyRef.current !== vk) {
+      if (vaultId !== initVaultId || hydratedVaultKey !== vk) {
         hydrateVaultState(initVaultId, initPath);
       }
       return;
@@ -486,10 +493,10 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       return;
     }
     const vk = `${src}::${vaultId}`;
-    if (hydratedVaultKeyRef.current !== vk) {
+    if (hydratedVaultKey !== vk) {
       hydrateVaultState(vaultId, initPath);
     }
-  }, [sourceReady, src, initVaultId, initPath, bootstrap?.activeVaultId, vaults, vaultId, hydrateVaultState]);
+  }, [sourceReady, src, initVaultId, initPath, bootstrap?.activeVaultId, vaults, vaultId, hydratedVaultKey, hydrateVaultState]);
 
   useEffect(() => {
     if (initPath) {
@@ -507,25 +514,28 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   useEffect(() => {
     if (!sourceReady) return;
     const vk = `${src}::${vaultId}`;
-    if (hydratedVaultKeyRef.current !== vk) return;
+    if (hydratedVaultKey !== vk) return;
     setRememberedDraftPath(src, vaultId, isDraftNotePath(primaryPath) ? primaryPath : null);
-  }, [sourceReady, src, vaultId, primaryPath]);
+  }, [sourceReady, src, vaultId, hydratedVaultKey, primaryPath]);
 
   // Persist workspace state across view switches and restarts (never persist ephemeral __draft__: paths)
   useEffect(() => {
     if (!sourceReady) return;
     const vk = `${src}::${vaultId}`;
-    const canPersist = hydratedVaultKeyRef.current === vk;
+    const canPersist = hydratedVaultKey === vk;
     writeWorkspaceState((cur) => {
       const nextLast = { ...(cur.lastPathByVault ?? {}) };
       const nextSec = { ...(cur.secondaryPathByVault ?? {}) };
       const nextTabs = { ...(cur.tabsByVault ?? {}) };
       if (canPersist) {
+        const savedTabsForPersist = tabs.filter((tb) => !isDraftNotePath(tb.path));
         if (primaryPath && !isDraftNotePath(primaryPath)) nextLast[vk] = primaryPath;
-        else if (!primaryPath) delete nextLast[vk];
+        else if (!primaryPath || !savedTabsForPersist.some((tb) => tb.path === nextLast[vk])) delete nextLast[vk];
         if (secondaryPath && !isDraftNotePath(secondaryPath)) nextSec[vk] = secondaryPath;
-        else if (!secondaryPath) delete nextSec[vk];
-        nextTabs[vk] = tabs.filter((tb) => !isDraftNotePath(tb.path));
+        else if (!secondaryPath || !savedTabsForPersist.some((tb) => tb.path === nextSec[vk])) delete nextSec[vk];
+        if (savedTabsForPersist.length > 0 || suppressAutoSelectRef.current) {
+          nextTabs[vk] = savedTabsForPersist;
+        }
       }
       return {
         ...cur,
@@ -554,6 +564,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     sourceReady,
     src,
     vaultId,
+    hydratedVaultKey,
     primaryPath,
     secondaryPath,
     tabs,
@@ -691,14 +702,17 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     [searchHits, listData?.notes],
   );
 
-  // Auto-select first note on desktop when none selected
+  // Auto-select first note ONLY once on initial cold start for a brand-new vault without saved tab history
   useEffect(() => {
+    if (!sourceReady || hydratedVaultKey !== `${src}::${vaultId}`) return;
+    if (suppressAutoSelectRef.current) return;
     if (!primaryPath && visibleNotes.length > 0 && !narrow) {
+      suppressAutoSelectRef.current = true;
       const first = visibleNotes[0].path;
       setPrimaryPath(first);
       setTabs((cur) => openNoteTab(cur, first, { inNewTab: true }));
     }
-  }, [visibleNotes, primaryPath, narrow]);
+  }, [sourceReady, hydratedVaultKey, src, vaultId, visibleNotes, primaryPath, narrow]);
 
   // Prune stale tab paths only when a fresh full-vault index arrives for the active (src, vaultId)
   // after the last local create/rename/vault-switch mutation. Keep only live in-memory drafts.
@@ -707,13 +721,18 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     if (vaultIndex.gen <= lastLocalMutationGenRef.current) return;
     const valid = new Set(vaultIndex.notes.map((n) => n.path));
     const isAlive = (p: string) => (isDraftNotePath(p) ? Boolean(getDraft(p)) : valid.has(p));
-    setTabs((cur) => {
-      const next = cur.filter((tb) => isAlive(tb.path));
-      return next.length === cur.length ? cur : next;
-    });
+    const survivingTabs = tabsRef.current.filter((tb) => isAlive(tb.path));
+    if (survivingTabs.length !== tabsRef.current.length) {
+      setTabs(survivingTabs);
+    }
     const curPrimary = primaryPathRef.current;
     if (curPrimary && !isAlive(curPrimary)) {
-      setPrimaryPath(vaultIndex.notes[0]?.path ?? null);
+      const nextPrimary = survivingTabs[0]?.path ?? null;
+      if (!nextPrimary) {
+        suppressAutoSelectRef.current = true;
+        setMobileDetailOpen(false);
+      }
+      setPrimaryPath(nextPrimary);
     }
     const curSecondary = secondaryPathRef.current;
     if (curSecondary && !isAlive(curSecondary)) {
@@ -722,7 +741,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     }
   }, [vaultIndex, src, vaultId]);
 
-  // Open a note into the target pane (primary by default, or active split pane), updating tabs + history
+  // Open a note into the target pane (primary by default, or active split pane), opening a new tab unless already open
   const openNote = useCallback(
     (
       path: string,
@@ -732,6 +751,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         setDisplayMode('notes');
         lsSet('notes-view-mode', 'notes');
       }
+      suppressAutoSelectRef.current = true;
       setAiSelection(null);
       setMobileDetailOpen(true);
 
@@ -755,9 +775,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       } else {
         if (!opts?.skipHistory) setPrimaryHistory((h) => pushHistory(h, primaryPath, path));
         setPrimaryPath(path);
-        // Never overwrite an active unsaved draft tab in-place when clicking another note
-        const openAsNew = opts?.newTab || isDraftNotePath(primaryPath);
-        setTabs((cur) => openNoteTab(cur, path, { currentPath: primaryPath, inNewTab: openAsNew }));
+        setTabs((cur) => openNoteTab(cur, path, { inNewTab: true }));
       }
     },
     [displayMode, narrow, effectiveSplit, activePane, primaryPath, secondaryPath],
@@ -824,6 +842,10 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
 
   const removeTabImmediately = useCallback((targetPath: string) => {
     const res = closeNoteTab(tabsRef.current, primaryPathRef.current, targetPath, closedTabsRef.current);
+    if (!res.activePath) {
+      suppressAutoSelectRef.current = true;
+      setMobileDetailOpen(false);
+    }
     setTabs(res.tabs);
     setClosedTabs(res.closedStack);
     setPrimaryPath(res.activePath);
@@ -1038,6 +1060,10 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         mode === 'others'
           ? closeOtherNoteTabs(latestTabs, anchorPath)
           : closeRightNoteTabs(latestTabs, anchorPath, primaryPathRef.current);
+      if (!finalRes.activePath) {
+        suppressAutoSelectRef.current = true;
+        setMobileDetailOpen(false);
+      }
       setTabs(finalRes.tabs);
       setPrimaryPath(finalRes.activePath);
       const finalKept = new Set(finalRes.tabs.map((tb) => tb.path));
@@ -1495,6 +1521,10 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     try {
       await notesCall('notes.folder.delete', { vaultId, path: folder.path, permanent: false }, src);
       const pruned = pruneTabsOnDelete(tabs, primaryPath, folder.path, true);
+      if (!pruned.activePath) {
+        suppressAutoSelectRef.current = true;
+        setMobileDetailOpen(false);
+      }
       setTabs(pruned.tabs);
       setPrimaryPath(pruned.activePath);
       if (secondaryPath && secondaryPath.startsWith(`${folder.path}/`)) {
@@ -1584,6 +1614,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         src,
       );
       const pruned = pruneTabsOnDelete(tabs, primaryPath, meta.path, false);
+      if (!pruned.activePath) suppressAutoSelectRef.current = true;
       setTabs(pruned.tabs);
       setPrimaryPath(pruned.activePath);
       if (secondaryPath === meta.path) {
@@ -3373,6 +3404,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                     onClickStatusMode={() =>
                       setModePersisted(editorMode === 'live' ? 'source' : editorMode === 'source' ? 'read' : 'live')
                     }
+                    onNewNote={() => handleInstantCreate()}
                   />
                 </div>
 

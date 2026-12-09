@@ -978,6 +978,14 @@
   background: var(--bg);
 }
 
+.ne-empty-bar {
+  height: 36px;
+  flex: none;
+  padding: 0 14px;
+  display: flex;
+  align-items: center;
+}
+
 .ne-empty {
   flex: 1;
   display: flex;

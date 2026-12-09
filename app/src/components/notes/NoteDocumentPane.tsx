@@ -100,6 +100,7 @@ export interface NoteDocumentPaneProps {
   onSwapSplit?: () => void;
   onClickStatusBacklinks?: () => void;
   onClickStatusMode?: () => void;
+  onNewNote?: () => void;
 }
 
 export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentPaneProps>(function NoteDocumentPane(
@@ -152,6 +153,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     onSwapSplit,
     onClickStatusBacklinks,
     onClickStatusMode,
+    onNewNote,
   },
   ref,
 ) {
@@ -715,10 +717,43 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
       onMouseDown={onFocusPane}
     >
       {!activeDetail ? (
-        <div className="ne-empty">
-          <Icon name="note" size={28} />
-          <p>{t('selectNoteHint', { mod: MOD })}</p>
-        </div>
+        <>
+          {(onMobileBack || (showListToggle && !narrow && !listOpen && onToggleList)) && (
+            <div className="ne-empty-bar">
+              {onMobileBack && (
+                <button
+                  type="button"
+                  className="icon-btn notes-mobile-back"
+                  onClick={onMobileBack}
+                  title={t('back')}
+                  aria-label={t('back')}
+                >
+                  <Icon name="back" size={15} />
+                </button>
+              )}
+              {showListToggle && !narrow && !listOpen && onToggleList && (
+                <button
+                  type="button"
+                  className="icon-btn ne-hist-btn ne-list-toggle"
+                  onClick={onToggleList}
+                  title={t('showList', { mod: MOD })}
+                  aria-label={t('showList', { mod: MOD })}
+                >
+                  <Icon name="sidebar" size={14} />
+                </button>
+              )}
+            </div>
+          )}
+          <div className="ne-empty">
+            <Icon name="note" size={28} />
+            <p>{t('selectNoteHint', { mod: MOD })}</p>
+            {onNewNote && (
+              <button type="button" className="btn soft small" onClick={onNewNote}>
+                <Icon name="plus" size={13} /> {t('newNote')}
+              </button>
+            )}
+          </div>
+        </>
       ) : (
         <>
           {/* Pane Sub-Toolbar: Back/Forward + Clickable Breadcrumb + Save + Undo/Redo + Find + More */}

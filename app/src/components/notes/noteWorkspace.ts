@@ -41,7 +41,7 @@ export function openNoteTab(
   if (tabs.some((t) => t.path === clean)) return [...tabs];
 
   const next = [...tabs];
-  if (!opts?.inNewTab && opts?.currentPath && !opts.currentPath.startsWith(DRAFT_PREFIX)) {
+  if (opts?.inNewTab === false && opts?.currentPath && !opts.currentPath.startsWith(DRAFT_PREFIX)) {
     const idx = next.findIndex((t) => t.path === opts.currentPath && !t.pinned);
     if (idx >= 0) {
       next[idx] = { path: clean };

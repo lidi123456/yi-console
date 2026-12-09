@@ -66,7 +66,13 @@ describe('noteWorkspace tabs, history, rename propagation & stats', () => {
       ['C.md:true', 'A.md:false', 'B.md:false'],
     );
 
-    // Opening D without inNewTab replaces unpinned active tab A, but never replaces pinned C
+    // Default openNoteTab opens a new tab (or focuses existing) without overwriting active tab
+    const openedNew = openNoteTab(tabs, 'D.md', { currentPath: 'A.md' });
+    assert.deepEqual(
+      openedNew.map((t) => t.path),
+      ['C.md', 'A.md', 'B.md', 'D.md'],
+    );
+    // Explicit inNewTab: false replaces unpinned active tab A, but never replaces pinned C
     const replaced = openNoteTab(tabs, 'D.md', { currentPath: 'A.md', inNewTab: false });
     assert.deepEqual(
       replaced.map((t) => t.path),
