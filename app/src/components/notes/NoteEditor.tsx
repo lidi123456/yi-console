@@ -23,6 +23,7 @@ import {
   type NoteMeta,
   type PendingWrite,
 } from '../../notes';
+import { createNoteReadExtensions } from '../../chatMarkdownHtml';
 import { errorToast, toast } from '../../store';
 import { isAppDark } from '../../theme';
 import { renderDiagramMarkdown } from '../../util';
@@ -253,109 +254,6 @@ export interface NoteEditorProps {
   onHistoryChange?: (state: { canUndo: boolean; canRedo: boolean }) => void;
   onFindStateChange?: (state: NoteFindState) => void;
   whiteboardTrigger?: number;
-}
-
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-/** Replace `[[wikilink]]` outside fenced code blocks and inline code spans, with HTML escaping. */
-function replaceWikilinksOutsideCode(md: string): string {
-  const lines = md.split('\n');
-  let inFence = false;
-  let fenceChar = '`';
-  let fenceLen = 0;
-
-  const replaceInLine = (line: string): string => {
-    let out = '';
-    let i = 0;
-    while (i < line.length) {
-      if (line[i] === '`') {
-        let n = 0;
-        while (i + n < line.length && line[i + n] === '`') n++;
-        let j = i + n;
-        let end = -1;
-        while (j < line.length) {
-          if (line[j] === '`') {
-            let m = 0;
-            while (j + m < line.length && line[j + m] === '`') m++;
-            if (m === n) {
-              end = j + m;
-              break;
-            }
-            j += m;
-            continue;
-          }
-          j++;
-        }
-        if (end >= 0) {
-          out += line.slice(i, end);
-          i = end;
-          continue;
-        }
-        out += line.slice(i, i + n);
-        i += n;
-        continue;
-      }
-      if (line[i] === '=' && line[i + 1] === '=') {
-        const close = line.indexOf('==', i + 2);
-        if (close > i + 2) {
-          const inner = line.slice(i + 2, close);
-          if (inner && !inner.includes('\n')) {
-            out += `<mark class="nw-hl">${escapeHtml(inner)}</mark>`;
-            i = close + 2;
-            continue;
-          }
-        }
-      }
-      if (line[i] === '[' && line[i + 1] === '[' && (i === 0 || line[i - 1] !== '!')) {
-        const close = line.indexOf(']]', i + 2);
-        if (close > i + 2) {
-          const inner = line.slice(i + 2, close);
-          if (!inner.includes('[')) {
-            const [left, alias] = inner.split('|');
-            const target = (left ?? '').split('#')[0].trim();
-            const label = (alias ?? left ?? target).trim();
-            if (target) {
-              out += `<a class="note-read-wikilink" data-wikilink="${escapeHtml(target)}">${escapeHtml(label)}</a>`;
-              i = close + 2;
-              continue;
-            }
-          }
-        }
-      }
-      out += line[i];
-      i++;
-    }
-    return out;
-  };
-
-  return lines
-    .map((line) => {
-      const trimmed = line.trimStart();
-      const fm = /^(`{3,}|~{3,})/.exec(trimmed);
-      if (fm) {
-        const ch = fm[1][0];
-        const len = fm[1].length;
-        if (!inFence) {
-          inFence = true;
-          fenceChar = ch;
-          fenceLen = len;
-          return line;
-        }
-        if (ch === fenceChar && len >= fenceLen && trimmed.slice(len).trim() === '') {
-          inFence = false;
-          return line;
-        }
-      }
-      return inFence ? line : replaceInLine(line);
-    })
-    .join('\n');
 }
 
 export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function NoteEditor(
@@ -974,11 +872,10 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     return computeNoteDiff(detail.raw, proposed);
   }, [detail.raw, pendingWrite, pendingProposedRaw]);
 
-  // Read-only HTML rendering (uses split.body so promoted leading # H1 is not duplicated; supports Mermaid + KaTeX math)
+  // Read-only HTML rendering (uses split.body so promoted leading # H1 is not duplicated; supports Mermaid + KaTeX math + note highlights/wikilinks without raw HTML)
   const readRendered = useMemo(() => {
     if (effectiveMode !== 'read') return { html: '', diagrams: [] as { source: string; closed: boolean }[], maths: [] as { tex: string; display: boolean }[], marker: '' };
-    const withLinks = replaceWikilinksOutsideCode(split.body);
-    return renderDiagramMarkdown(withLinks);
+    return renderDiagramMarkdown(split.body, { extraExtensions: [createNoteReadExtensions()] });
   }, [split.body, effectiveMode]);
   readRenderedRef.current = readRendered;
 

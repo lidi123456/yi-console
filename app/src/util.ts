@@ -1,5 +1,6 @@
 import DOMPurify from 'dompurify';
 import { Marked, marked, type MarkedExtension, type Tokens } from 'marked';
+import { CHAT_ALLOWED_ATTR, CHAT_ALLOWED_TAGS, createNoRawHtmlExtension } from './chatMarkdownHtml';
 import { formatLineRange, parseContextMessage } from './contextRefs';
 import { getT } from './i18n';
 import { createMathMarkdownExtensions, isClosedMathFence, type MathItem } from './mathMarkdown';
@@ -121,27 +122,24 @@ const chatOptions: MarkedExtension = {
     },
   },
 };
-const chatMarked = new Marked(chatOptions);
+const chatMarked = new Marked(chatOptions, createNoRawHtmlExtension());
 
-// Raw HTML in replies keeps its formatting (<br>, <details>, <kbd>, tables…) but loads nothing by itself: <img> becomes
-// the same click-to-load placeholder as ![](…), and the other ways HTML fetches resources are dropped (<style>, srcset,
-// poster, background, src / href on anything but <img> / <a>, url() and image-set() in style attributes).
-// A separate DOMPurify instance, so these hooks don't touch the file preview's or Mermaid's sanitizing.
+// Raw HTML in chat, review, and read-mode notes is disabled at the marked layer (escaped as literal text, with `<br>`
+// permitted only inside GFM table cells). This dedicated DOMPurify instance enforces a strict allowlist as defense in
+// depth without affecting Markdown file previews or Mermaid sanitizing: only `<a>` keeps `href`, only `<img>` keeps
+// `data:image/` `src` (Markdown `![](...)` already emits `.md-rimg` placeholders), and non-checkbox inputs are dropped.
 const chatPurify = DOMPurify(window);
-const LOADS_IN_CSS = /(?:url|image-set|image|cross-fade)\s*\(|@import/i;
 chatPurify.addHook('afterSanitizeAttributes', (node) => {
   const el = node as Element;
   if (!el.getAttribute) return;
-  for (const a of ['srcset', 'poster', 'background', 'ping', 'xlink:href']) el.removeAttribute(a);
   const tag = el.tagName.toLowerCase();
   if (tag !== 'a') el.removeAttribute('href');
-  if (LOADS_IN_CSS.test(el.getAttribute('style') ?? '')) el.removeAttribute('style');
   const src = el.getAttribute('src');
   if (src == null) return;
   if (tag !== 'img') return el.removeAttribute('src');
   const c = classifyImageSrc(src);
   if (c.kind === 'data') return;
-  // Swapped for a placeholder below; the src attribute must not survive into a live document
+  // Never let a non-data src survive into a live document
   el.removeAttribute('src');
   el.setAttribute('data-yi-kind', c.kind);
   el.setAttribute('data-yi-src', c.src);
@@ -149,8 +147,14 @@ chatPurify.addHook('afterSanitizeAttributes', (node) => {
 
 /** Sanitize rendered chat Markdown (see chatPurify) */
 function sanitizeChat(html: string): string {
-  const frag = chatPurify.sanitize(html, { FORBID_TAGS: ['style'], RETURN_DOM_FRAGMENT: true });
-  // Inputs other than task-list checkboxes have no place in a reply (an <input type=image> without its src is an empty button)
+  const frag = chatPurify.sanitize(html, {
+    ALLOWED_TAGS: [...CHAT_ALLOWED_TAGS],
+    ALLOWED_ATTR: [...CHAT_ALLOWED_ATTR],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+    RETURN_DOM_FRAGMENT: true,
+  });
+  // Inputs other than task-list checkboxes have no place in a reply
   for (const el of frag.querySelectorAll('input:not([type="checkbox"])')) el.remove();
   for (const img of frag.querySelectorAll('img[data-yi-kind]')) {
     const kind = img.getAttribute('data-yi-kind')!;
@@ -178,7 +182,7 @@ export function renderMarkdown(src: string): string {
 }
 
 /** Preserve code, diagram and math token boundaries (including fences/blocks nested in lists/quotes) during streaming. */
-export function renderDiagramMarkdown(src: string) {
+export function renderDiagramMarkdown(src: string, opts?: { extraExtensions?: MarkedExtension[] }) {
   const diagrams: { source: string; closed: boolean }[] = [];
   const maths: MathItem[] = [];
   const marker = `yi-${Array.from(crypto.getRandomValues(new Uint32Array(4)), (n) => n.toString(16)).join('')}`;
@@ -209,7 +213,9 @@ export function renderDiagramMarkdown(src: string) {
         },
       },
     },
+    createNoRawHtmlExtension(),
     createMathMarkdownExtensions(marker, maths),
+    ...(opts?.extraExtensions ?? []),
   );
   return { html: sanitizeChat(parser.parse(src, { async: false }) as string), diagrams, maths, marker };
 }

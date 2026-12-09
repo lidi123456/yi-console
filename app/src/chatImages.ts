@@ -1,4 +1,4 @@
-// Images in chat replies: renderMarkdown renders ![](…) and raw <img> as <span class="md-rimg">, and this fills in the content based on the source.
+// Images in chat replies: renderMarkdown renders ![](…) as <span class="md-rimg">, and this fills in the content based on the source.
 // - Files on the host: the local host reads and shows them directly; remote hosts (SSH / relay / forwarded) show a placeholder first, and on click ask for the size, then download
 // - Public URLs: always show a placeholder first; the current device only loads them on click (opening a chat never requests third parties automatically)
 // Images that were opened / confirmed are remembered for this run and shown directly when they reappear (streaming redraws, switching away and back).

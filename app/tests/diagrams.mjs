@@ -130,23 +130,58 @@ await page.evaluate(async () => {
     if (!rejected) throw new Error('Oversized source accepted');
   }
 });
-// Raw HTML in a reply keeps its formatting but loads nothing by itself; <img> becomes a click-to-load placeholder
-await set('A <b>bold</b> <kbd>Ctrl</kbd> <img src="https://example.com/raw.png" alt="raw" srcset="https://example.com/s.png 2x">\n\n<div style="background:url(https://example.com/bg.png)">bg</div>\n\n<style>body{display:none}</style>\n\n<video poster="https://example.com/p.png" src="https://example.com/v.mp4"></video>\n\n<details><summary>more</summary>x<br>y</details>\n\n<svg><image href="https://example.com/i.png"/></svg>', false);
+// Raw HTML in replies is disabled and rendered as literal text (nothing renders widgets, swallows text, or loads resources),
+// while Markdown images stay click-to-load placeholders and `<br>` still breaks lines inside GFM table cells.
+await set(
+  [
+    'Replace native <audio controls>, avoiding locale-bound controls; second item stays visible.',
+    '',
+    'A <b>bold</b> <kbd>Ctrl</kbd> <img src="https://example.com/raw.png" alt="raw" srcset="https://example.com/s.png 2x"> ![md](https://example.com/md.png)',
+    '',
+    '<div style="background:url(https://example.com/bg.png)">bg</div>',
+    '',
+    '<style>body{display:none}</style>',
+    '',
+    '<video poster="https://example.com/p.png" src="https://example.com/v.mp4"></video>',
+    '',
+    '<details><summary>more</summary>x<br>y</details>',
+    '',
+    '<button>rawBtn</button> <svg><image href="https://example.com/i.png"/></svg>',
+    '',
+    '| Col |',
+    '| --- |',
+    '| line1<br>line2 |',
+  ].join('\n'),
+  false,
+);
 await page.locator('.md-rimg[data-kind="web"]').waitFor();
 const raw = await page.evaluate(() => {
   const r = document.getElementById('root');
+  const text = r.textContent ?? '';
   return {
-    kept: ['b', 'kbd', 'details', 'br'].every((t) => r.querySelector(t)),
+    widgets: [...r.querySelectorAll('audio, video, button, details, kbd, b, svg, style, form, input, select, textarea')]
+      .filter((e) => !e.closest('.table-actions, .md-rimg'))
+      .map((e) => e.tagName.toLowerCase()),
     loaders: [...r.querySelectorAll('[src], [srcset], [poster], [href]:not(a), style, [style*="url"]')].map((e) => e.outerHTML),
     img: r.querySelectorAll('img').length,
+    rimg: r.querySelectorAll('.md-rimg[data-kind="web"]').length,
+    tableBr: r.querySelectorAll('td br').length,
+    proseBr: [...r.querySelectorAll('p br')].length,
+    hasAudioLiteral: text.includes('<audio controls>, avoiding locale-bound controls; second item stays visible.'),
+    hasRawImgLiteral: text.includes('<img src="https://example.com/raw.png"'),
   };
 });
-assert.ok(raw.kept, 'formatting tags stay');
+assert.deepEqual(raw.widgets, [], 'no raw HTML widgets or formatting tags render');
 assert.deepEqual(raw.loaders, [], 'nothing in raw HTML loads by itself');
 assert.equal(raw.img, 0);
+assert.equal(raw.rimg, 1, 'Markdown image stays a click-to-load placeholder');
+assert.equal(raw.tableBr, 1, '<br> breaks lines inside GFM table cells');
+assert.equal(raw.proseBr, 0, '<br> in prose stays literal text');
+assert.ok(raw.hasAudioLiteral, 'unclosed <audio controls> stays literal without swallowing trailing text');
+assert.ok(raw.hasRawImgLiteral, 'raw <img> tag stays literal text');
 assert.equal(await page.evaluate(() => getComputedStyle(document.body).display), 'block');
 assert.deepEqual(errors, []);
 console.log(
-  'PASS: streaming, stable portals, source/copy, SVG/PNG downloads, fullscreen zoom/pan/Escape, theme, mobile, errors, nested fences, 10 diagram types, unfiltered syntax without active content, size limits and raw HTML that loads nothing.',
+  'PASS: streaming, stable portals, source/copy, SVG/PNG downloads, fullscreen zoom/pan/Escape, theme, mobile, errors, nested fences, 10 diagram types, unfiltered syntax without active content, size limits and raw HTML disabled.',
 );
 await browser.close();

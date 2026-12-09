@@ -63,7 +63,7 @@ function findClosingBackticksOnLine(src: string, idx: number): number {
 }
 
 /** Match inline `$...$` from index 0 using coding-safe Pandoc/GitHub delimiter rules so currencies and env vars stay plain text */
-function findInlineSingleDollarEnd(src: string, prevChar: string): number {
+export function findInlineSingleDollarEnd(src: string, prevChar: string): number {
   if (src[0] !== '$' || src[1] === undefined || src[1] === '$' || /[ \t\r\n]/.test(src[1])) return -1;
   if (prevChar && /[a-zA-Z0-9$]/.test(prevChar)) return -1;
 

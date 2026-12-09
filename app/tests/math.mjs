@@ -235,24 +235,24 @@ try {
     }));
     assert.deepEqual(katexSec, { links: 0, xss: false, csp: [] });
 
-    // Security check 2: raw HTML <img onerror=...> is sanitized by DOMPurify into a harmless placeholder.
-    // Chrome's DOMParser inside DOMPurify emits a `script-src-attr:inline` CSP report while parsing
-    // the untrusted `onerror` attribute before DOMPurify strips it; verify the attribute is removed from
-    // the DOM and that no other CSP directive fires.
+    // Security check 2: raw HTML <img onerror=...> is escaped as literal text at the marked layer,
+    // so no element or event-handler attribute is ever parsed and zero CSP violations fire.
     await set('<img src="x" onerror="window.__xss=1">', false);
-    await page.locator('.msg-assistant .md-rimg').waitFor();
+    await page.waitForFunction(() => (document.querySelector('.msg-assistant')?.textContent ?? '').includes('<img src="x"'));
     const rawHtmlSec = await page.evaluate(() => {
       const root = document.querySelector('.msg-assistant');
-      const unexpectedCsp = window.__cspViolations.filter((v) => v !== 'script-src-attr:inline');
+      const csp = [...window.__cspViolations];
       window.__cspViolations.length = 0;
       return {
         imgs: root.querySelectorAll('img').length,
-        hasOnerror: /\bonerror\b/i.test(root.innerHTML),
+        rimgs: root.querySelectorAll('.md-rimg').length,
+        onerrorEls: root.querySelectorAll('[onerror]').length,
+        literal: (root.textContent ?? '').includes('<img src="x" onerror="window.__xss=1">'),
         xss: Boolean(window.__xss),
-        unexpectedCsp,
+        csp,
       };
     });
-    assert.deepEqual(rawHtmlSec, { imgs: 0, hasOnerror: false, xss: false, unexpectedCsp: [] });
+    assert.deepEqual(rawHtmlSec, { imgs: 0, rimgs: 0, onerrorEls: 0, literal: true, xss: false, csp: [] });
 
     // MdPreview check
     await page.evaluate(() => {
