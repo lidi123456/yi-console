@@ -1089,6 +1089,7 @@ impl Engine {
                 std::fs::create_dir_all(p)?;
             }
             std::fs::rename(&full, &trash_full)?;
+            let _ = self.store.rename_folder_links(&vault.id, &folder, &trash_rel);
         }
 
         self.refresh_vault(&vault)?;
@@ -1333,7 +1334,29 @@ impl Engine {
             ));
         }
         let case_only = from_path.eq_ignore_ascii_case(&to_path);
-        if !case_only && to_full.exists() {
+        let to_exists = std::fs::symlink_metadata(&to_full).is_ok();
+        let same_underlying_file = if case_only && to_exists {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                match (std::fs::symlink_metadata(&from_full), std::fs::symlink_metadata(&to_full)) {
+                    (Ok(a), Ok(b)) => {
+                        !a.file_type().is_symlink()
+                            && !b.file_type().is_symlink()
+                            && a.dev() == b.dev()
+                            && a.ino() == b.ino()
+                    }
+                    _ => false,
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                is_same_fs_entry(&from_full, &to_full)
+            }
+        } else {
+            false
+        };
+        if to_exists && !same_underlying_file {
             bail!(AppError::coded(
                 error_codes::ALREADY_EXISTS,
                 "notes.alreadyExists",
@@ -1343,10 +1366,23 @@ impl Engine {
         if let Some(p) = to_full.parent() {
             std::fs::create_dir_all(p)?;
         }
-        if case_only {
+        if same_underlying_file {
             let tmp = from_full.with_extension(format!("md.ren-{}", &uuid::Uuid::new_v4().to_string()[..6]));
             std::fs::rename(&from_full, &tmp)?;
-            std::fs::rename(&tmp, &to_full)?;
+            // If `to_full` still exists after moving `from_full` away, `from_full` and `to_full` were two distinct
+            // hardlinks on a case-sensitive filesystem rather than aliases of the same directory entry: roll back.
+            if std::fs::symlink_metadata(&to_full).is_ok() {
+                let _ = std::fs::rename(&tmp, &from_full);
+                bail!(AppError::coded(
+                    error_codes::ALREADY_EXISTS,
+                    "notes.alreadyExists",
+                    format!("A note already exists at: {to_path}"),
+                ));
+            }
+            if let Err(e) = std::fs::rename(&tmp, &to_full) {
+                let _ = std::fs::rename(&tmp, &from_full);
+                return Err(e.into());
+            }
         } else {
             std::fs::rename(&from_full, &to_full)?;
         }
@@ -1391,7 +1427,7 @@ impl Engine {
         let path = ensure_markdown_path(&req_str(args, "path")?)?;
         let permanent = args["permanent"].as_bool().unwrap_or(false);
         let root = Path::new(&vault.root_path);
-        let in_trash = path.starts_with(".trash/");
+        let in_trash = path.split('/').next().is_some_and(|s| s.eq_ignore_ascii_case(".trash"));
         let full = resolve_in_vault(root, &path, in_trash)?;
         let md = std::fs::metadata(&full).map_err(|_| {
             AppError::coded(
@@ -1413,32 +1449,33 @@ impl Engine {
             None
         };
         let undo_id = format!("u-{}", &uuid::Uuid::new_v4().to_string()[..10]);
-        let mut trashed_rel: Option<String> = None;
         if permanent || in_trash {
             std::fs::remove_file(&full)?;
             let _ = self.store.delete_note_metadata(&vault.id, &path);
-        } else {
-            let mut trash_rel = format!(".trash/{path}");
-            let mut trash_full = resolve_in_vault(root, &trash_rel, true)?;
-            if trash_full.exists() {
-                let stem_rel = path.strip_suffix(".md").unwrap_or(&path);
-                let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
-                let short = &uuid::Uuid::new_v4().to_string()[..4];
-                trash_rel = format!(".trash/{stem_rel}-{stamp}-{short}.md");
-                trash_full = resolve_in_vault(root, &trash_rel, true)?;
-            }
-            if let Some(p) = trash_full.parent() {
-                std::fs::create_dir_all(p)?;
-            }
-            std::fs::rename(&full, &trash_full)?;
-            trashed_rel = Some(trash_rel);
+            self.refresh_vault(vault)?;
+            self.emit_changed("note", Some(&vault.id), Some(&path));
+            return Ok(json!({ "deleted": true, "permanent": true }));
         }
+        let mut trash_rel = format!(".trash/{path}");
+        let mut trash_full = resolve_in_vault(root, &trash_rel, true)?;
+        if trash_full.exists() {
+            let stem_rel = path.strip_suffix(".md").unwrap_or(&path);
+            let stamp = chrono::Local::now().format("%Y%m%d%H%M%S");
+            let short = &uuid::Uuid::new_v4().to_string()[..4];
+            trash_rel = format!(".trash/{stem_rel}-{stamp}-{short}.md");
+            trash_full = resolve_in_vault(root, &trash_rel, true)?;
+        }
+        if let Some(p) = trash_full.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::rename(&full, &trash_full)?;
+        let _ = self.store.rename_note_links(&vault.id, &path, &trash_rel);
         let _ = self.store.push_history(&HistoryEntry {
             undo_id: undo_id.clone(),
             vault_id: vault.id.clone(),
             kind: "delete".into(),
             rel_path: path.clone(),
-            from_path: trashed_rel,
+            from_path: Some(trash_rel),
             before_raw,
             after_raw: None,
             asset_rel_path: None,
@@ -1457,7 +1494,7 @@ impl Engine {
         let lock = self.vault_write_lock(&vault.id);
         let _w = lock.lock().unwrap();
         let trash_path = ensure_markdown_path(&req_str(args, "path")?)?;
-        if !trash_path.starts_with(".trash/") {
+        if !trash_path.split('/').next().is_some_and(|s| s.eq_ignore_ascii_case(".trash")) {
             bail!(AppError::coded(
                 error_codes::INVALID_PARAMS,
                 "notes.notInTrash",
@@ -1473,7 +1510,7 @@ impl Engine {
                 format!("Trashed note not found: {trash_path}"),
             ));
         }
-        let mut dst_rel = trash_path.strip_prefix(".trash/").unwrap().to_string();
+        let mut dst_rel = trash_path.split_once('/').map(|(_, rest)| rest).unwrap_or(&trash_path).to_string();
         let mut dst = resolve_in_vault(root, &dst_rel, false)?;
         if dst.exists() {
             let stem = dst_rel.strip_suffix(".md").unwrap_or(&dst_rel);
@@ -1485,6 +1522,8 @@ impl Engine {
             std::fs::create_dir_all(p)?;
         }
         std::fs::rename(&src, &dst)?;
+        let _ = self.store.rename_note_links(&vault.id, &trash_path, &dst_rel);
+        let _ = self.store.delete_trash_tombstones(&vault.id, &trash_path);
         let sessions = self.store.links_for_note(&vault.id, &dst_rel)?;
         let detail = self.get_detail_after_refresh(&vault, &dst_rel, sessions)?;
         self.emit_changed("note", Some(&vault.id), Some(&dst_rel));
@@ -2224,6 +2263,7 @@ impl Engine {
                             let _ = std::fs::remove_file(&trash_full);
                         }
                     }
+                    let _ = self.store.rename_note_links(&vault.id, trash_rel, &rel_path);
                 }
             }
             _ => {}

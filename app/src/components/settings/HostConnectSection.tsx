@@ -109,9 +109,10 @@ function HostKeyBanner({ h, onDone }: { h: HostEntry; onDone: () => void }) {
   const code = h.status.code;
   const fp = (h.status.error ?? '').replace(/^HOSTKEY_[A-Z]+:/, '');
   const changed = code === 'HOSTKEY_CHANGED';
+  const jump = Boolean(h.status.errorDetail?.params?.jump);
   const trust = async () => {
     try {
-      await hubCall('hosts.trustKey', { id: h.config.id, fingerprint: fp });
+      await hubCall('hosts.trustKey', { id: h.config.id, fingerprint: fp, ...(jump ? { jump: true } : {}) });
       await hubCall('hosts.connect', { id: h.config.id });
       onDone();
     } catch (e) {
@@ -119,11 +120,18 @@ function HostKeyBanner({ h, onDone }: { h: HostEntry; onDone: () => void }) {
       refreshHosts();
     }
   };
+  const title = changed
+    ? jump
+      ? tx('jumpHostKeyChanged')
+      : tx('hostKeyChanged')
+    : jump
+      ? tx('firstConnectionConfirmJumpHost')
+      : tx('firstConnectionConfirmTheHost');
   return (
     <div className={`ss-banner ${changed ? 'err' : 'warn'}`}>
       <Icon name="key" size={15} />
       <div className="grow min0">
-        <div style={{ fontWeight: 600 }}>{changed ? tx('hostKeyChanged') : tx('firstConnectionConfirmTheHost')}</div>
+        <div style={{ fontWeight: 600 }}>{title}</div>
         <div className="mono small" style={{ wordBreak: 'break-all' }}>
           {fp}
         </div>

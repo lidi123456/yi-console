@@ -25,7 +25,8 @@ import {
 } from '../../notes';
 import { createNoteReadExtensions } from '../../chatMarkdownHtml';
 import { errorToast, toast } from '../../store';
-import { isAppDark } from '../../theme';
+import { hydrateWebImage } from '../../chatImages';
+import { useTheme } from '../../theme';
 import { renderDiagramMarkdown } from '../../util';
 import { Icon } from '../Icon';
 import { imageMenu } from '../ImageMenu';
@@ -281,6 +282,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   ref,
 ) {
   useLang();
+  const [, appDark] = useTheme();
   const hostRef = useRef<HTMLDivElement>(null);
   const readRef = useRef<HTMLDivElement>(null);
   const readFindRef = useRef<{ query: NoteFindQuery | null; total: number; current: number; capped: boolean; invalidRegex: boolean }>({
@@ -843,7 +845,15 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
 
   // Jump to line (from Outline / Backlinks)
   useEffect(() => {
-    if (!jumpLine || effectiveMode === 'read') return;
+    if (!jumpLine) return;
+    if (effectiveMode === 'read') {
+      const bodyOutline = detail.outline.filter((h) => h.line > split.prefixLines);
+      const idx = bodyOutline.findIndex((h) => h.line === jumpLine.line);
+      const headings = readRef.current?.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6');
+      const targetEl = idx >= 0 && headings && headings[idx] ? headings[idx] : readRef.current;
+      targetEl?.scrollIntoView({ block: 'start' });
+      return;
+    }
     if (effectiveMode === 'live') {
       const bodyOutline = detail.outline.filter((h) => h.line > split.prefixLines);
       const idx = bodyOutline.findIndex((h) => h.line === jumpLine.line);
@@ -884,9 +894,19 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     let alive = true;
     const createdBlobUrls: string[] = [];
     const root = readRef.current;
+    // Enable task-list checkboxes so Read Mode clicks trigger onToggleReadCheck instead of being swallowed by `disabled`
+    root.querySelectorAll<HTMLInputElement>('li > input[type="checkbox"], li > p > input[type="checkbox"]').forEach((cb) => {
+      cb.disabled = false;
+      cb.removeAttribute('disabled');
+    });
     root.querySelectorAll<HTMLElement>('.md-rimg').forEach((el) => {
       const srcAttr = el.dataset.src ?? '';
-      if (!srcAttr || /^https?:\/\//i.test(srcAttr)) return;
+      if (!srcAttr) return;
+      if (/^https?:\/\//i.test(srcAttr)) {
+        // Follow app privacy policy: remote web images require explicit click-to-load and use `no-referrer`
+        hydrateWebImage(el, srcAttr, el.dataset.alt ?? '');
+        return;
+      }
       const isBoard = isExcalidrawAsset(srcAttr);
       if (isBoard) {
         el.classList.add('cm-lp-board-card');
@@ -920,7 +940,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         if (!item) return;
         el.classList.add('cm-lp-diagram');
         el.textContent = 'Mermaid…';
-        void renderDiagram(item.source, isAppDark(), 'Inter, sans-serif', 13)
+        void renderDiagram(item.source, appDark, 'Inter, sans-serif', 13)
           .then((res) => {
             if (!alive || !res.svg) return;
             const blob = new Blob([res.svg], { type: 'image/svg+xml' });
@@ -963,18 +983,33 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       alive = false;
       for (const u of createdBlobUrls) URL.revokeObjectURL(u);
     };
-  }, [readRendered, effectiveMode, src, detail.meta.vaultId, detail.meta.path, assetRev]);
+  }, [readRendered, effectiveMode, src, detail.meta.vaultId, detail.meta.path, assetRev, appDark]);
 
   const checkboxLines = useMemo(() => {
     const lines: number[] = [];
     const bodyLines = split.body.split(/\r?\n/);
-    let inFence = false;
+    let fenceChar = '';
+    let fenceLen = 0;
     for (let i = 0; i < bodyLines.length; i++) {
-      if (/^\s*(`{3,}|~{3,})/.test(bodyLines[i])) {
-        inFence = !inFence;
-        continue;
+      const stripped = bodyLines[i].replace(/^\s*(?:>\s*)*/, '');
+      const fm = /^(`{3,}|~{3,})(.*)$/.exec(stripped);
+      if (fm) {
+        const ch = fm[1][0];
+        const len = fm[1].length;
+        if (!fenceChar) {
+          if (!(ch === '`' && fm[2].includes('`'))) {
+            fenceChar = ch;
+            fenceLen = len;
+          }
+          continue;
+        }
+        if (ch === fenceChar && len >= fenceLen && !fm[2].trim()) {
+          fenceChar = '';
+          fenceLen = 0;
+          continue;
+        }
       }
-      if (!inFence && /^\s*(?:[-*+]|\d+[.)])\s+\[[ xX]\]/.test(bodyLines[i])) {
+      if (!fenceChar && /^(?:[-*+]|\d+[.)])\s+\[[ xX]\](?:\s|$)/.test(stripped)) {
         lines.push(split.prefixLines + i + 1);
       }
     }
@@ -996,15 +1031,36 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
       if (dest) onOpenWikilink(dest, { newTab: e.metaKey || e.ctrlKey });
       return;
     }
+    const relLink = target.closest<HTMLElement>('a.md-file[data-path]');
+    if (relLink?.dataset.path) {
+      const rawPath = relLink.dataset.path.trim();
+      if (/\.md$/i.test(rawPath)) {
+        e.preventDefault();
+        const curDir = detail.meta.path.includes('/') ? detail.meta.path.slice(0, detail.meta.path.lastIndexOf('/')) : '';
+        const parts = (rawPath.startsWith('/') ? rawPath.slice(1) : curDir ? `${curDir}/${rawPath}` : rawPath).split('/');
+        const resolved: string[] = [];
+        for (const p of parts) {
+          if (!p || p === '.') continue;
+          if (p === '..') resolved.pop();
+          else resolved.push(p);
+        }
+        if (resolved.length > 0) {
+          onOpenWikilink(resolved.join('/'), { newTab: e.metaKey || e.ctrlKey });
+        }
+        return;
+      }
+    }
     if (target instanceof HTMLImageElement && target.src && !target.classList.contains('cm-lp-board-img')) {
       e.preventDefault();
       openImage(target.src);
       return;
     }
     if (target instanceof HTMLInputElement && target.type === 'checkbox') {
-      const boxes = Array.from(readRef.current?.querySelectorAll<HTMLInputElement>('input[type="checkbox"]') ?? []);
+      const boxes = Array.from(
+        readRef.current?.querySelectorAll<HTMLInputElement>('li > input[type="checkbox"], li > p > input[type="checkbox"]') ?? [],
+      );
       const idx = boxes.indexOf(target);
-      const lineNo = checkboxLines[idx];
+      const lineNo = idx >= 0 ? checkboxLines[idx] : undefined;
       if (lineNo) onToggleReadCheck(lineNo, target.checked);
     }
   };

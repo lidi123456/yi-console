@@ -240,8 +240,23 @@ pub async fn dial(port: u16) -> Result<tokio::net::TcpStream> {
 }
 
 /// Handle port.connect: reply with one result line first, then relay both ways until either side disconnects
-pub async fn serve<R, W>(mut r: R, mut w: W, id: u64, port: u16)
+pub async fn serve<R, W>(r: R, w: W, id: u64, port: u16)
 where
+    R: AsyncBufRead + AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_with_half_close(r, w, id, port, true).await;
+}
+
+/// Handle `port.connect`, distinguishing transports that support half-close (Unix sockets, Relay `yi_link`)
+/// from transports that cannot deliver an independent FIN (Windows local Named Pipes).
+pub async fn serve_with_half_close<R, W>(
+    mut r: R,
+    mut w: W,
+    id: u64,
+    port: u16,
+    peer_supports_half_close: bool,
+) where
     R: AsyncBufRead + AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -270,13 +285,65 @@ where
         return;
     }
     let (mut tr, mut tw) = tcp.into_split();
-    tokio::select! {
-        _ = tokio::io::copy(&mut r, &mut tw) => {}
-        _ = async {
-            let _ = tokio::io::copy(&mut tr, &mut w).await;
-            let _ = w.flush().await;
-        } => {}
+    // When the client half-closes first (`c2s` done), allow the server up to 30s of idle time to compute/reply.
+    // When the server closes first (`s2c` done), only Windows local Named Pipes lack half-close FIN until handle drop;
+    // Unix sockets and Relay streams keep the full 30s idle window so slow uploads after a server banner are never cut off.
+    let s2c_idle = std::time::Duration::from_secs(30);
+    let c2s_idle = if peer_supports_half_close {
+        std::time::Duration::from_secs(30)
+    } else {
+        std::time::Duration::from_millis(500)
+    };
+    let write_timeout = std::time::Duration::from_secs(30);
+    let peer_done = std::sync::atomic::AtomicBool::new(false);
+    let peer_wake = tokio::sync::Notify::new();
+
+    async fn pump_half<RR: AsyncRead + Unpin, WW: AsyncWrite + Unpin>(
+        src: &mut RR,
+        dst: &mut WW,
+        other_done: &std::sync::atomic::AtomicBool,
+        wake: &tokio::sync::Notify,
+        read_idle: std::time::Duration,
+        write_timeout: std::time::Duration,
+    ) {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let n = if other_done.load(std::sync::atomic::Ordering::Acquire) {
+                match tokio::time::timeout(read_idle, tokio::io::AsyncReadExt::read(src, &mut buf)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                    Ok(Ok(n)) => n,
+                }
+            } else {
+                tokio::select! {
+                    biased;
+                    res = tokio::io::AsyncReadExt::read(src, &mut buf) => match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    },
+                    _ = wake.notified() => continue,
+                }
+            };
+            if tokio::time::timeout(write_timeout, dst.write_all(&buf[..n])).await.ok().and_then(Result::ok).is_none() {
+                break;
+            }
+            if other_done.load(std::sync::atomic::Ordering::Acquire) {
+                if tokio::time::timeout(write_timeout, dst.flush()).await.ok().and_then(Result::ok).is_none() {
+                    break;
+                }
+            }
+        }
+        let _ = tokio::time::timeout(write_timeout, dst.flush()).await;
+        let _ = tokio::time::timeout(write_timeout, dst.shutdown()).await;
+        other_done.store(true, std::sync::atomic::Ordering::Release);
+        wake.notify_waiters();
     }
+
+    // Relay both directions concurrently without dropping buffered bytes on half-close:
+    // once either side finishes and propagates FIN, the opposite direction switches to an idle timeout
+    // so slow responses and long uploads finish cleanly while never-closing peers cannot leak tasks/FDs.
+    let c2s = pump_half(&mut r, &mut tw, &peer_done, &peer_wake, c2s_idle, write_timeout);
+    let s2c = pump_half(&mut tr, &mut w, &peer_done, &peer_wake, s2c_idle, write_timeout);
+    tokio::join!(c2s, s2c);
 }
 
 #[cfg(test)]
@@ -322,5 +389,32 @@ mod tests {
         let mut buf = [0u8; 5];
         ar.read_exact(&mut buf).await.unwrap();
         assert_eq!(&buf, b"hello");
+    }
+
+    #[tokio::test]
+    async fn client_half_close_preserves_full_server_response() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut req = Vec::new();
+            let _ = s.read_to_end(&mut req).await;
+            let _ = s.write_all(b"HTTP/1.0 200 OK\r\n\r\nHALF_CLOSE_OK").await;
+            let _ = s.shutdown().await;
+        });
+        let (a, b) = tokio::io::duplex(1024);
+        let (br, bw) = tokio::io::split(b);
+        tokio::spawn(serve(tokio::io::BufReader::new(br), bw, 9, port));
+        let (ar, mut aw) = tokio::io::split(a);
+        let mut ar = tokio::io::BufReader::new(ar);
+        let mut line = String::new();
+        ar.read_line(&mut line).await.unwrap();
+        assert!(line.contains("\"ok\":true"), "{line}");
+        aw.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+        aw.shutdown().await.unwrap();
+        let mut resp = Vec::new();
+        ar.read_to_end(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).contains("HALF_CLOSE_OK"), "{resp:?}");
     }
 }

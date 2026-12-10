@@ -59,12 +59,17 @@ interface MenuReq {
 }
 
 let dialog: TextReq | ConfirmReq | ChoiceReq | null = null;
+let dialogVersion = 0;
 let menu: MenuReq | null = null;
 const subs = new Set<() => void>();
 let version = 0;
 const bump = () => {
   version++;
   subs.forEach((f) => f());
+};
+const bumpDialog = () => {
+  dialogVersion++;
+  bump();
 };
 const useOverlay = () =>
   useSyncExternalStore(
@@ -78,14 +83,14 @@ const useOverlay = () =>
 export function askText(o: { title: string; label?: string; value?: string; placeholder?: string; okText?: string }) {
   return new Promise<string | null>((resolve) => {
     dialog = { kind: 'text', value: '', okText: t('ok'), ...o, resolve } as TextReq;
-    bump();
+    bumpDialog();
   });
 }
 
 export function askConfirm(o: { title: string; message?: string; okText?: string; danger?: boolean }) {
   return new Promise<boolean>((resolve) => {
     dialog = { kind: 'confirm', okText: t('ok'), ...o, resolve } as ConfirmReq;
-    bump();
+    bumpDialog();
   });
 }
 
@@ -98,7 +103,7 @@ export function askChoice(o: {
 }) {
   return new Promise<ChoiceResult>((resolve) => {
     dialog = { kind: 'choice', ...o, resolve } as ChoiceReq;
-    bump();
+    bumpDialog();
   });
 }
 
@@ -145,7 +150,7 @@ function Dialog({ d }: { d: TextReq | ConfirmReq | ChoiceReq }) {
   useEffect(() => {
     // Handle Escape globally in capture phase so modals underneath don't also close when dismissing this dialog
     const key = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.isComposing || menu) return;
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229 || menu) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       cancelRef.current();
@@ -160,7 +165,7 @@ function Dialog({ d }: { d: TextReq | ConfirmReq | ChoiceReq }) {
         role="dialog"
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={(e) => {
-          if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+          if (e.key !== 'Enter' || e.nativeEvent.isComposing || e.keyCode === 229) return;
           // Let focused buttons trigger their own native onClick (prevents hijacking Tab-focused secondary/cancel buttons)
           if (e.target instanceof HTMLButtonElement) return;
           if (d.kind !== 'text' || v.trim()) {
@@ -247,7 +252,7 @@ function ContextMenu({ m }: { m: MenuReq }) {
       closeMenu();
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.isComposing) return;
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
       e.preventDefault();
       e.stopImmediatePropagation();
       closeMenu();
@@ -304,7 +309,7 @@ export function Overlays() {
   useOverlay();
   return (
     <>
-      {dialog && <Dialog key={version} d={dialog} />}
+      {dialog && <Dialog key={dialogVersion} d={dialog} />}
       {menu && <ContextMenu m={menu} />}
     </>
   );

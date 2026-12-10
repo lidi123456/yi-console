@@ -11,13 +11,72 @@ export interface SplitFrontmatter {
   prefixLines: number;
 }
 
+/**
+ * Validate that text between two `---` lines looks like YAML frontmatter mappings/comments
+ * rather than Markdown prose between horizontal rules (kept in sync with `crates/notes/src/markdown.rs`).
+ */
+function looksLikeYamlFrontmatter(yamlBlock: string): boolean {
+  if (yamlBlock.trim().length === 0) return false;
+  let hasMapping = false;
+  let inBlockScalar = false;
+  for (const rawLine of yamlBlock.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const indented = rawLine.startsWith(' ') || rawLine.startsWith('\t');
+    if (inBlockScalar) {
+      if (indented) continue;
+      inBlockScalar = false;
+    }
+    if (indented) {
+      if (!hasMapping) return false;
+      continue;
+    }
+    if (trimmed.startsWith('- ') || trimmed === '-') {
+      if (!hasMapping) return false;
+      continue;
+    }
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) return false;
+    const key = trimmed.slice(0, colon).trim();
+    const after = trimmed.slice(colon + 1);
+    const validKey =
+      key.length > 0 &&
+      ((key.startsWith('"') && key.endsWith('"')) ||
+        (key.startsWith("'") && key.endsWith("'")) ||
+        !/[\s:#[\]{},&*!|>'"%@`]/.test(key));
+    const validSep = after.length === 0 || after.startsWith(' ') || after.startsWith('\t');
+    if (!validKey || !validSep) return false;
+    hasMapping = true;
+    const valTrim = after.trim();
+    if (valTrim === '|' || valTrim === '|-' || valTrim === '|+' || valTrim === '>' || valTrim === '>-' || valTrim === '>+') {
+      inBlockScalar = true;
+    }
+  }
+  return hasMapping;
+}
+
 /** Losslessly split leading YAML frontmatter from Markdown body without altering line endings. */
 export function splitFrontmatter(raw: string): SplitFrontmatter {
-  const m = /^---\r?\n[\s\S]*?\r?\n(?:---|\.\.\.)(?:\r?\n|$)/.exec(raw);
-  if (!m) {
+  const bom = raw.startsWith('\uFEFF') ? '\uFEFF' : '';
+  const content = bom ? raw.slice(1) : raw;
+  const open = /^---[ \t]*\r?\n/.exec(content);
+  if (!open) {
     return { prefix: '', body: raw, prefixLines: 0 };
   }
-  const prefix = m[0];
+  const rest = content.slice(open[0].length);
+  // Handle empty frontmatter `---\n---`
+  const emptyClose = /^(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(rest);
+  if (emptyClose) {
+    const prefix = bom + open[0] + emptyClose[0];
+    const body = raw.slice(prefix.length);
+    const prefixLines = prefix.replace(/\r?\n$/, '').split(/\r?\n/).length;
+    return { prefix, body, prefixLines };
+  }
+  const m = /^([\s\S]*?)\r?\n(?:---|\.\.\.)[ \t]*(?:\r?\n|$)/.exec(rest);
+  if (!m || !looksLikeYamlFrontmatter(m[1])) {
+    return { prefix: '', body: raw, prefixLines: 0 };
+  }
+  const prefix = bom + open[0] + m[0];
   const body = raw.slice(prefix.length);
   const prefixLines = prefix.replace(/\r?\n$/, '').split(/\r?\n/).length;
   return { prefix, body, prefixLines };

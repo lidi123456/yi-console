@@ -321,33 +321,47 @@ impl Store {
     pub fn delete_folder_metadata(&self, vault_id: &str, folder: &str) -> Result<()> {
         let g = self.conn.lock().unwrap();
         let clean = folder.trim_matches('/');
-        let p1 = format!("{clean}/");
-        let p2 = format!(".trash/{clean}/");
-        let l1 = p1.chars().count() as i64;
-        let l2 = p2.chars().count() as i64;
-        for table in ["note_sessions", "pending_writes", "history"] {
+        let prefix = format!("{clean}/");
+        let len = prefix.chars().count() as i64;
+        for table in ["note_sessions", "pending_writes"] {
             let sql = format!(
-                "DELETE FROM {table} WHERE vault_id = ?1 AND (substr(rel_path, 1, ?3) = ?2 OR substr(rel_path, 1, ?5) = ?4)"
+                "DELETE FROM {table} WHERE vault_id = ?1 AND substr(rel_path, 1, ?3) = ?2"
             );
-            g.execute(&sql, params![vault_id, p1, l1, p2, l2])?;
+            g.execute(&sql, params![vault_id, prefix, len])?;
         }
+        g.execute(
+            "DELETE FROM history WHERE vault_id = ?1 AND (substr(rel_path, 1, ?3) = ?2 OR substr(from_path, 1, ?3) = ?2)",
+            params![vault_id, prefix, len],
+        )?;
         Ok(())
     }
 
     pub fn delete_note_metadata(&self, vault_id: &str, rel_path: &str) -> Result<()> {
         let g = self.conn.lock().unwrap();
-        let clean = rel_path.strip_prefix(".trash/").unwrap_or(rel_path);
+        // Match exact `rel_path` only so permanently deleting `.trash/<name>.md` never wipes
+        // metadata (history, session links, pending writes) belonging to a live `<name>.md`.
         g.execute(
-            "DELETE FROM note_sessions WHERE vault_id = ?1 AND (rel_path = ?2 OR rel_path = ?3)",
-            params![vault_id, rel_path, clean],
+            "DELETE FROM note_sessions WHERE vault_id = ?1 AND rel_path = ?2",
+            params![vault_id, rel_path],
         )?;
         g.execute(
-            "DELETE FROM pending_writes WHERE vault_id = ?1 AND (rel_path = ?2 OR rel_path = ?3)",
-            params![vault_id, rel_path, clean],
+            "DELETE FROM pending_writes WHERE vault_id = ?1 AND rel_path = ?2",
+            params![vault_id, rel_path],
         )?;
+        // Also clear tombstones whose `from_path` points to this exact trashed file so permanently deleted notes cannot be resurrected via `notes.undo`.
         g.execute(
-            "DELETE FROM history WHERE vault_id = ?1 AND (rel_path = ?2 OR rel_path = ?3)",
-            params![vault_id, rel_path, clean],
+            "DELETE FROM history WHERE vault_id = ?1 AND (rel_path = ?2 OR from_path = ?2)",
+            params![vault_id, rel_path],
+        )?;
+        Ok(())
+    }
+
+    /// Remove stale soft-delete tombstones pointing to a trashed file that has just been restored.
+    pub fn delete_trash_tombstones(&self, vault_id: &str, trash_path: &str) -> Result<()> {
+        let g = self.conn.lock().unwrap();
+        g.execute(
+            "DELETE FROM history WHERE vault_id = ?1 AND kind = 'delete' AND from_path = ?2",
+            params![vault_id, trash_path],
         )?;
         Ok(())
     }
@@ -569,7 +583,7 @@ impl Store {
         let mut stmt = g.prepare(
             "SELECT undo_id, vault_id, kind, rel_path, from_path, before_raw, after_raw, asset_rel_path, before_asset_base64, after_asset_base64, actor, created_at
              FROM history
-             WHERE vault_id = ?1 AND rel_path = ?2 AND before_raw IS NOT NULL
+             WHERE vault_id = ?1 AND rel_path = ?2 AND kind != 'delete' AND before_raw IS NOT NULL
              ORDER BY created_at DESC
              LIMIT ?3",
         )?;

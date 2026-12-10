@@ -42,6 +42,66 @@ fn detect_eol(raw: &str) -> &'static str {
     if raw.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
+fn looks_like_yaml_frontmatter(yaml: &str) -> bool {
+    if yaml.is_empty() {
+        return true;
+    }
+    if yaml.trim().is_empty() {
+        return false;
+    }
+    let mut saw_key = false;
+    let mut in_block = false;
+    for raw_line in yaml.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !saw_key {
+                return false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("- ") || trimmed == "-" {
+            if !saw_key {
+                return false;
+            }
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            // Markdown headings like `# Heading` also start with `#`; only treat as YAML comment when keys exist.
+            continue;
+        }
+        if in_block {
+            in_block = false;
+        }
+        let Some(colon) = line.find(':') else {
+            return false;
+        };
+        let key = line[..colon].trim();
+        let after = &line[colon + 1..];
+        let valid_key = !key.is_empty()
+            && ((key.starts_with('"') && key.ends_with('"'))
+                || (key.starts_with('\'') && key.ends_with('\''))
+                || !key.chars().any(|c| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            ':' | '#' | '[' | ']' | '{' | '}' | ',' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`'
+                        )
+                }));
+        if !valid_key || (!after.is_empty() && !after.starts_with([' ', '\t'])) {
+            return false;
+        }
+        saw_key = true;
+        if is_block_scalar_indicator(after.trim()) {
+            in_block = true;
+        }
+    }
+    saw_key
+}
+
 /// Split optional leading YAML frontmatter (`---` on line 1, closing `---` or `...` on its own line).
 /// Returns `(Option<yaml_block_text>, body_slice, frontmatter_line_count, eol)`.
 pub fn split_frontmatter(raw: &str) -> (Option<&str>, &str, usize, &'static str) {
@@ -51,7 +111,7 @@ pub fn split_frontmatter(raw: &str) -> (Option<&str>, &str, usize, &'static str)
         Some(idx) => idx,
         None => return (None, stripped, 0, eol),
     };
-    let first_line = stripped[..first_line_end].trim_end_matches('\r');
+    let first_line = stripped[..first_line_end].trim_end_matches(['\r', ' ', '\t']);
     if first_line != "---" {
         return (None, stripped, 0, eol);
     }
@@ -66,9 +126,12 @@ pub fn split_frontmatter(raw: &str) -> (Option<&str>, &str, usize, &'static str)
             None => (rest, stripped.len() + 1),
         };
         lines += 1;
-        let trimmed = line_raw.trim_end_matches('\r');
+        let trimmed = line_raw.trim_end_matches(['\r', ' ', '\t']);
         if trimmed == "---" || trimmed == "..." {
             let yaml_block = &stripped[yaml_start..pos];
+            if !looks_like_yaml_frontmatter(yaml_block) {
+                return (None, stripped, 0, eol);
+            }
             let body = if next_pos <= stripped.len() { &stripped[next_pos..] } else { "" };
             return (Some(yaml_block), body, lines, eol);
         }
@@ -697,8 +760,16 @@ pub fn count_checks(body: &str) -> (usize, usize) {
 fn checkbox_box_offset(line: &str) -> Option<(usize, bool)> {
     let bytes = line.as_bytes();
     let mut i = 0;
-    while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
-        i += 1;
+    // Allow optional blockquote prefixes (`> - [ ]`) matching Read Mode checkbox rendering
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'>' {
+            i += 1;
+            continue;
+        }
+        break;
     }
     if i >= bytes.len() {
         return None;
@@ -1277,12 +1348,23 @@ pub fn detect_secret(text: &str) -> Option<&'static str> {
             ("JWT Token", Regex::new(r"\beyJ[A-Za-z0-9_-]{16,}\.eyJ[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b").unwrap()),
             (
                 "Plaintext password or secret assignment",
-                Regex::new(r#"(?i)\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)\s*[:=]\s*["']?([^\s"']{8,})["']?"#).unwrap(),
+                Regex::new(r#"(?i)\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token)[ \t]*[:=][ \t]*["']?([^\s"']{8,})["']?"#).unwrap(),
             ),
         ]
     });
+    let is_env_var_ref = |val: &str| -> bool {
+        if let Some(inner) = val.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+            return !inner.is_empty() && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        }
+        if let Some(rest) = val.strip_prefix('$') {
+            return !rest.is_empty()
+                && rest.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                && rest.chars().any(|c| c.is_ascii_uppercase());
+        }
+        false
+    };
     for (label, re) in rules {
-        if let Some(caps) = re.captures(text) {
+        for caps in re.captures_iter(text) {
             if let Some(val) = caps.get(1).map(|m| m.as_str()) {
                 let lower = val.to_ascii_lowercase();
                 if val.chars().all(|c| c == '*' || c == 'x' || c == 'X' || c == '.')
@@ -1292,8 +1374,7 @@ pub fn detect_secret(text: &str) -> Option<&'static str> {
                     || lower.starts_with("changeme")
                     || lower.starts_with("placeholder")
                     || lower.starts_with('<')
-                    || lower.starts_with("${")
-                    || lower.starts_with('$')
+                    || is_env_var_ref(val)
                 {
                     continue;
                 }

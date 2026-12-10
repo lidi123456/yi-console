@@ -43,6 +43,7 @@ const scrollTopByNote = new Map<string, number>();
 export interface NoteDocumentPaneHandle {
   flushPendingSaveAsync: () => Promise<NoteDetail | null>;
   discardPendingSave: (match: (path: string) => boolean, target?: { vaultId?: string; src?: string }) => void;
+  cancelPendingSave: (path?: string) => void;
   openFind: (expandReplace?: boolean) => void;
   closeFind: () => void;
   jumpToLine: (line: number) => void;
@@ -321,7 +322,20 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     return commitSave(d.path, d.raw, d.etag, d.vaultId, d.src);
   }, [commitSave]);
 
-  useEffect(() => () => void flushPendingSaveAsync(), [flushPendingSaveAsync]);
+  const cancelPendingSave = useCallback((targetPath?: string) => {
+    const d = draftRawRef.current;
+    if (targetPath && d && d.path !== targetPath) return;
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    draftRawRef.current = null;
+  }, []);
+
+  // Flush any pending draft once on unmount (target changes flush inside the target effect below)
+  const flushPendingSaveRef = useRef(flushPendingSaveAsync);
+  flushPendingSaveRef.current = flushPendingSaveAsync;
+  useEffect(() => () => void flushPendingSaveRef.current(), []);
 
   const loadDetail = useCallback(
     async (targetPath: string | null, force = false) => {
@@ -474,6 +488,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
     () => ({
       flushPendingSaveAsync,
       discardPendingSave,
+      cancelPendingSave,
       openFind: openNoteFind,
       closeFind: closeNoteFind,
       jumpToLine(line: number) {
@@ -496,7 +511,7 @@ export const NoteDocumentPane = forwardRef<NoteDocumentPaneHandle, NoteDocumentP
         return detailRef.current;
       },
     }),
-    [flushPendingSaveAsync, discardPendingSave, openNoteFind, closeNoteFind, loadDetail, notePath],
+    [flushPendingSaveAsync, discardPendingSave, cancelPendingSave, openNoteFind, closeNoteFind, loadDetail, notePath],
   );
 
   const handleChangeRaw = useCallback(

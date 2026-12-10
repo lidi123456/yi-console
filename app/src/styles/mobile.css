@@ -1429,11 +1429,11 @@
   -webkit-user-select: text;
 }
 
-/* Fullscreen Markdown table viewer modal */
+/* Fullscreen Markdown table viewer modal (above regular modals: 50, below Lightbox: 90 / Palette: 100 / Dialog: 500 / ContextMenu: 1000) */
 .table-viewer-bg {
   position: fixed;
   inset: 0;
-  z-index: 1500;
+  z-index: 80;
   display: flex;
   align-items: center;
   justify-content: center;

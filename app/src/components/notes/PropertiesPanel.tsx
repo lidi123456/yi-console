@@ -10,7 +10,7 @@ import { Icon } from '../Icon';
 
 const t = getT('notes');
 
-const BUILTIN_KEYS = new Set(['status', 'priority', 'project', 'due', 'pinned', 'tags', 'title', 'created', 'updated']);
+const BUILTIN_KEYS = new Set(['status', 'priority', 'project', 'due', 'pinned', 'tags', 'tag', 'title', 'created', 'updated']);
 
 export interface PropertiesPanelProps {
   meta: NoteMeta;
@@ -58,7 +58,6 @@ export function priorityLabel(priority?: string): string {
 }
 
 function extractFrontmatterTags(properties: Record<string, unknown>): string[] {
-  const raw = properties.tags ?? properties.tag;
   const out: string[] = [];
   const push = (s: string) => {
     for (const part of s.split(/[,\s]+/)) {
@@ -66,12 +65,14 @@ function extractFrontmatterTags(properties: Record<string, unknown>): string[] {
       if (clean && !out.includes(clean)) out.push(clean);
     }
   };
-  if (Array.isArray(raw)) {
-    for (const v of raw) {
-      if (typeof v === 'string') push(v);
+  for (const raw of [properties.tags, properties.tag]) {
+    if (Array.isArray(raw)) {
+      for (const v of raw) {
+        if (typeof v === 'string') push(v);
+      }
+    } else if (typeof raw === 'string') {
+      push(raw);
     }
-  } else if (typeof raw === 'string') {
-    push(raw);
   }
   return out;
 }
@@ -133,12 +134,16 @@ export function PropertiesPanel({ meta, properties, allTags = [], onPatch }: Pro
     setTagSugIdx(0);
     if (!clean) return;
     const next = Array.from(new Set([...fmTags, clean]));
-    onPatch({ tags: next });
+    const patch: Record<string, unknown> = { tags: next };
+    if ('tag' in properties) patch.tag = null;
+    onPatch(patch);
   };
 
   const removeTag = (tag: string) => {
     const next = fmTags.filter((x) => x !== tag);
-    onPatch({ tags: next.length ? next : null });
+    const patch: Record<string, unknown> = { tags: next.length ? next : null };
+    if ('tag' in properties) patch.tag = null;
+    onPatch(patch);
   };
 
   const commitCustomEdit = (key: string) => {

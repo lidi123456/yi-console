@@ -154,19 +154,45 @@ pub fn trusted(list: &[Cidr], ip: IpAddr) -> bool {
     list.iter().any(|c| c.contains(ip))
 }
 
-/// When the TCP peer is a trusted proxy, take the first untrusted address from X-Forwarded-For, right to left; otherwise it's the TCP peer
+/// Parse a single X-Forwarded-For hop, accepting bare IPs as well as `ip:port` / `[ipv6]:port`.
+fn parse_xff_hop(raw: &str) -> Option<IpAddr> {
+    let s = raw.trim();
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sa) = s.parse::<std::net::SocketAddr>() {
+        return Some(sa.ip());
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+        if let Ok(ip) = inner.parse::<IpAddr>() {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// When the TCP peer is a trusted proxy, take the first untrusted address from X-Forwarded-For, right to left; otherwise it's the TCP peer.
+/// If an entry on the right cannot be parsed (e.g. `unknown` or malformed), stop immediately and fail closed to `peer` instead of trusting leftmost spoofed hops.
 pub fn real_ip(list: &[Cidr], peer: IpAddr, xff: Option<&str>) -> IpAddr {
     if !trusted(list, peer) {
         return peer;
     }
     let Some(xff) = xff else { return peer };
-    let hops: Vec<IpAddr> = xff.split(',').filter_map(|s| s.trim().parse().ok()).collect();
-    for ip in hops.iter().rev() {
-        if !trusted(list, *ip) {
+    let mut last_trusted: Option<IpAddr> = None;
+    for raw in xff.split(',').rev() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(ip) = parse_xff_hop(trimmed) else {
+            return peer;
+        };
+        if !trusted(list, ip) {
             return ip.to_canonical();
         }
+        last_trusted = Some(ip.to_canonical());
     }
-    hops.first().copied().unwrap_or(peer)
+    last_trusted.unwrap_or(peer)
 }
 
 #[cfg(test)]
@@ -197,6 +223,12 @@ mod tests {
         assert_eq!(real_ip(&t, ip("127.0.0.1"), Some("6.6.6.6, 5.5.5.5")), ip("5.5.5.5"));
         assert_eq!(real_ip(&t, ip("127.0.0.1"), None), ip("127.0.0.1"));
         assert_eq!(real_ip(&[], ip("127.0.0.1"), Some("5.5.5.5")), ip("127.0.0.1"));
+        // Malformed rightmost hop must fail closed to TCP peer rather than trusting leftmost attacker value
+        assert_eq!(real_ip(&t, ip("127.0.0.1"), Some("1.2.3.4, unknown")), ip("127.0.0.1"));
+        assert_eq!(real_ip(&t, ip("127.0.0.1"), Some("1.2.3.4, <invalid>")), ip("127.0.0.1"));
+        // SocketAddr ip:port and bracketed IPv6 hops parse cleanly
+        assert_eq!(real_ip(&t, ip("127.0.0.1"), Some("203.0.113.5:54321")), ip("203.0.113.5"));
+        assert_eq!(real_ip(&t, ip("127.0.0.1"), Some("[2001:db8::1]")), ip("2001:db8::1"));
     }
 
     #[test]

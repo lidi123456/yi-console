@@ -103,6 +103,7 @@ export function MemoryEditorModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
@@ -134,7 +135,16 @@ export function MemoryEditorModal({
         .split(',')
         .map((x) => x.trim())
         .filter(Boolean);
-      const effectiveCwd = scope === 'project' && (!projectKey || projectKey === resolvedProject?.key) ? cwd : undefined;
+      const targetProject =
+        scope === 'project'
+          ? resolvedProject && (!projectKey || projectKey === resolvedProject.key)
+            ? resolvedProject
+            : projects.find((p) => p.key === projectKey)
+          : undefined;
+      const effectiveCwd =
+        scope === 'project'
+          ? targetProject?.rootPath || (!projectKey || projectKey === resolvedProject?.key ? cwd : undefined)
+          : undefined;
       if (kind === 'review' && initial.pendingId) {
         await rpc(hostId, 'memory.resolvePending', {
           pendingId: initial.pendingId,
@@ -331,6 +341,7 @@ export function MemoryPreviewModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
@@ -434,6 +445,7 @@ export function MemoryImportModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
@@ -802,7 +814,7 @@ export function MemoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
     }
   };
 
-  const moveItem = async (m: MemoryMeta, toScope: MemoryScope, toProjectKey?: string) => {
+  const moveItem = async (m: MemoryMeta, toScope: MemoryScope, toProjectKey?: string, toCwd?: string) => {
     try {
       await rpc(hostId, 'memory.move', {
         fromScope: m.scope,
@@ -810,7 +822,7 @@ export function MemoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
         id: m.id,
         toScope,
         toProjectKey,
-        cwd: toScope === 'project' && !toProjectKey ? cwd : undefined,
+        cwd: toScope === 'project' ? toCwd || (!toProjectKey ? cwd : undefined) : undefined,
       });
       toast(t('moved'));
       load();
@@ -821,16 +833,19 @@ export function MemoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
 
   const openItemMenu = (e: React.MouseEvent, m: MemoryMeta) => {
     const r = e.currentTarget.getBoundingClientRect();
-    const projectTargets = data?.projects ?? [];
+    const map = new Map<string, MemoryProjectInfo>();
+    if (data?.resolvedProject) map.set(data.resolvedProject.key, data.resolvedProject);
+    for (const p of data?.projects ?? []) map.set(p.key, p);
+    const projectTargets = [...map.values()];
     openMenu({ clientX: r.right - 180, clientY: r.bottom + 4 }, [
       { label: t('edit'), icon: 'edit', run: () => openEdit(m, 'edit') },
       { label: t('split'), icon: 'columns', run: () => openEdit(m, 'split') },
       ...(m.scope === 'project'
         ? [{ label: t('moveToGlobal'), icon: 'globe', run: () => moveItem(m, 'global') }]
         : projectTargets.map((p) => ({
-            label: `${t('moveToProject')} ${p.displayName}`,
+            label: t('moveToNamedProject', { name: p.displayName }),
             icon: 'folder',
-            run: () => moveItem(m, 'project', p.key),
+            run: () => moveItem(m, 'project', p.key, p.rootPath),
           }))),
       '-',
       { label: t('delete'), icon: 'trash', danger: true, run: () => removeItem(m) },
@@ -1092,7 +1107,7 @@ export function MemoryView({ hostId, cwd }: { hostId: string; cwd?: string }) {
           initial={editor.initial}
           projects={data.projects}
           resolvedProject={data.resolvedProject}
-          cwd={activeProject?.rootPath ?? cwd}
+          cwd={cwd ?? activeProject?.rootPath}
           onSaved={load}
           onClose={() => setEditor(null)}
         />
@@ -1152,6 +1167,7 @@ export function SessionMemoryDrawer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape' && !editor && !previewOpen && !importOpen) onClose();
     };
     window.addEventListener('keydown', onKey);

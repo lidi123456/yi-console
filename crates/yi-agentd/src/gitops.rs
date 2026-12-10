@@ -475,7 +475,13 @@ pub fn changes_with(cwd: &str, with_diff: bool, only: Option<&[String]>) -> Resu
             git_ok(&root, &args)?
         }
     };
-    let stats = numstat(&root, effective_only);
+    let empty_tree = if head.is_none() {
+        empty_tree_oid(&root).unwrap_or_else(|_| "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string())
+    } else {
+        String::new()
+    };
+    let diff_base = if head.is_some() { "HEAD" } else { empty_tree.as_str() };
+    let stats = numstat(&root, diff_base, effective_only);
     let root_canon = root.canonicalize().ok();
     let mut files = vec![];
     let mut ignored = vec![];
@@ -532,10 +538,14 @@ pub fn changes_with(cwd: &str, with_diff: bool, only: Option<&[String]>) -> Resu
             let d = if let Some(ref old) = old_path {
                 let lit_old = literal_pathspec(old);
                 let lit_path = literal_pathspec(path);
-                git_ok(&root, &["diff", "HEAD", "-M", "--no-color", "--", &lit_old, &lit_path]).unwrap_or_default()
+                git_ok(&root, &["diff", diff_base, "-M", "--no-color", "--", &lit_old, &lit_path])
+                    .or_else(|_| git_ok(&root, &["diff", "--cached", "-M", "--no-color", "--", &lit_old, &lit_path]))
+                    .unwrap_or_default()
             } else {
                 let lit_path = literal_pathspec(path);
-                git_ok(&root, &["diff", "HEAD", "--no-color", "--", &lit_path]).unwrap_or_default()
+                git_ok(&root, &["diff", diff_base, "--no-color", "--", &lit_path])
+                    .or_else(|_| git_ok(&root, &["diff", "--cached", "--no-color", "--", &lit_path]))
+                    .unwrap_or_default()
             };
             if d.len() > DIFF_MAX {
                 String::new()
@@ -579,20 +589,23 @@ pub fn changes_with(cwd: &str, with_diff: bool, only: Option<&[String]>) -> Resu
     Ok(res)
 }
 
-/// Lines added/removed relative to HEAD for tracked files, computed in one git diff --numstat (no per-file diff runs);
-/// git reports "-" for binary files, recorded as None
-fn numstat(root: &Path, only: Option<&[String]>) -> std::collections::HashMap<String, (Option<u64>, Option<u64>)> {
+/// Lines added/removed relative to `base` (HEAD or Git's empty tree for unborn HEAD) for tracked files,
+/// computed in one git diff --numstat (no per-file diff runs); git reports "-" for binary files, recorded as None
+fn numstat(root: &Path, base: &str, only: Option<&[String]>) -> std::collections::HashMap<String, (Option<u64>, Option<u64>)> {
     let mut m = std::collections::HashMap::new();
-    let mut args = vec!["diff", "HEAD", "--numstat", "-z", "--no-renames"];
     let lit: Vec<String> = only
         .filter(|p| !p.is_empty())
         .map(|paths| paths.iter().map(|p| literal_pathspec(p)).collect())
         .unwrap_or_default();
-    if !lit.is_empty() {
-        args.push("--");
-        args.extend(lit.iter().map(String::as_str));
-    }
-    let Ok(out) = git_ok(root, &args) else {
+    let run = |base_arg: &str| {
+        let mut args = vec!["diff", base_arg, "--numstat", "-z", "--no-renames"];
+        if !lit.is_empty() {
+            args.push("--");
+            args.extend(lit.iter().map(String::as_str));
+        }
+        git_ok(root, &args)
+    };
+    let Ok(out) = run(base).or_else(|_| run("--cached")) else {
         return m;
     };
     for rec in out.split('\0').filter(|s| !s.is_empty()) {
@@ -4357,7 +4370,18 @@ pub fn review_scope(cwd: &str, params: &Value) -> Result<Value> {
             entries.sort_by(|a, b| a.0.cmp(&b.0));
 
             let has_head = git(&root, &["rev-parse", "--verify", "-q", "HEAD"])?.status.success();
-            let diff_target = if filter == "staged" || !has_head { "--cached" } else { "HEAD" };
+            let empty_tree = if !has_head {
+                empty_tree_oid(&root).unwrap_or_else(|_| "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_string())
+            } else {
+                String::new()
+            };
+            let diff_target = if filter == "staged" {
+                "--cached"
+            } else if has_head {
+                "HEAD"
+            } else {
+                empty_tree.as_str()
+            };
             let stats = if single_chunk {
                 let mut args = vec!["diff", diff_target, "--numstat", "-z", "--no-renames", "--"];
                 args.extend_from_slice(&refs);

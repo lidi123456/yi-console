@@ -80,7 +80,12 @@ export function CommitDialog({
   onClose: () => void;
 }) {
   useLang();
-  useBack(true, onClose);
+  const checkedOutRef = useRef(false);
+  const handleClose = () => {
+    if (checkedOutRef.current) onCommitted();
+    onClose();
+  };
+  useBack(true, handleClose);
   const [selected, setSelected] = useState<Set<string>>(() => new Set(files.map((f) => f.rel)));
   const [message, setMessage] = useState('');
   const [createBranch, setCreateBranch] = useState(false);
@@ -93,12 +98,17 @@ export function CommitDialog({
     requestAnimationFrame(() => msgRef.current?.focus());
   }, []);
 
+  const [curBranch, setCurBranch] = useState(branch);
+  useEffect(() => {
+    setCurBranch(branch);
+  }, [branch]);
+
   const isDefaultBranch = useMemo(() => {
-    const b = branch.trim();
+    const b = curBranch.trim();
     if (!b || b === 'HEAD') return false;
     if (defaultBranch && b === defaultBranch) return true;
     return b === 'main' || b === 'master';
-  }, [branch, defaultBranch]);
+  }, [curBranch, defaultBranch]);
 
   const toggle = (rel: string) =>
     setSelected((cur) => {
@@ -115,7 +125,12 @@ export function CommitDialog({
     setBusy(true);
     try {
       if (createBranch && newBranch.trim()) {
-        await rpc(hostId, 'git.checkout', { cwd, branch: newBranch.trim(), create: true });
+        const targetBranch = newBranch.trim();
+        await rpc(hostId, 'git.checkout', { cwd, branch: targetBranch, create: true });
+        // Branch now exists and is checked out: clear `createBranch` immediately so retrying after a failed hook won't fail with "branch already exists"
+        checkedOutRef.current = true;
+        setCreateBranch(false);
+        setCurBranch(targetBranch);
       }
       const commitPaths = new Set<string>();
       for (const f of files) {
@@ -149,20 +164,20 @@ export function CommitDialog({
   };
 
   return (
-    <div className="modal-bg" onClick={onClose}>
+    <div className="modal-bg" onClick={handleClose}>
       <div className="modal wp-commit-modal" onClick={(e) => e.stopPropagation()}>
         <div className="modal-head">
           <div className="row">
             <Icon name="git-commit" size={16} />
             <h3>{tx('commitChanges')}</h3>
-            {branch && (
+            {curBranch && (
               <span className="wp-commit-branch mono">
                 <Icon name="git-branch" size={12} />
-                {branch}
+                {curBranch}
               </span>
             )}
           </div>
-          <button type="button" className="icon-btn" onClick={onClose} title={tx('close')}>
+          <button type="button" className="icon-btn" onClick={handleClose} title={tx('close')}>
             <Icon name="x" size={15} />
           </button>
         </div>
@@ -171,7 +186,7 @@ export function CommitDialog({
           <div className="wp-commit-guard">
             <div className="wp-commit-guard-row">
               <Icon name="alert" size={14} />
-              <span>{tx('defaultBranchCommitWarn', { branch })}</span>
+              <span>{tx('defaultBranchCommitWarn', { branch: curBranch })}</span>
             </div>
             <label className="wp-commit-newbr-toggle">
               <input type="checkbox" checked={createBranch} onChange={(e) => setCreateBranch(e.target.checked)} />
@@ -244,7 +259,7 @@ export function CommitDialog({
         </label>
 
         <div className="row end">
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="btn" onClick={handleClose} disabled={busy}>
             {tx('cancel')}
           </button>
           <button type="button" className="btn primary" disabled={!canSubmit} onClick={() => void submit()}>

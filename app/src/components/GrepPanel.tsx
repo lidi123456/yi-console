@@ -447,7 +447,7 @@ export function GrepPanel({
       .map(([path, its]) => ({ path, stat: res.stat?.[path], matches: its.map((i) => [i.line, i.col]) }));
     setWorking(true);
     try {
-      const undo: Undo = { files: [] };
+      const undo: Undo & { unundoable?: number } = { files: [], unundoable: 0 };
       let count = 0;
       let nfiles = 0;
       const written: string[] = [];
@@ -458,7 +458,11 @@ export function GrepPanel({
           count += f.count;
           nfiles++;
           written.push(f.abs);
-          if (f.before != null && f.modified != null && f.size != null) undo.files.push({ abs: f.abs, before: f.before, modified: f.modified, size: f.size });
+          if (f.before != null && f.modified != null && f.size != null) {
+            undo.files.push({ abs: f.abs, before: f.before, modified: f.modified, size: f.size });
+          } else {
+            undo.unundoable = (undo.unundoable ?? 0) + 1;
+          }
         }
         skipped.push(...r.skipped);
       }
@@ -511,9 +515,9 @@ export function GrepPanel({
     }
   };
 
-  const runUndo = async (u: Undo) => {
+  const runUndo = async (u: Undo & { unundoable?: number }) => {
     const back: string[] = [];
-    let failed = 0;
+    let failed = u.unundoable ?? 0;
     for (const f of u.files) {
       try {
         await rpc(hostId, 'fs.write', { path: f.abs, content: f.before, expectModified: f.modified, expectSize: f.size });
@@ -640,6 +644,7 @@ export function GrepPanel({
               spellCheck={false}
               onBlur={hq.push}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === 'Escape') setQ('');
                 else if (e.key === 'Enter') hq.push();
                 else hq.onKeyDown(e);
@@ -665,6 +670,7 @@ export function GrepPanel({
                 spellCheck={false}
                 onBlur={hr.push}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Enter' && e.altKey && (e.ctrlKey || e.metaKey)) {
                     e.preventDefault();
                     replaceAll();

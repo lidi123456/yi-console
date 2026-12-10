@@ -800,11 +800,35 @@ fn line_spans(text: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
+fn is_safe_rel_path(r: &str) -> bool {
+    if r.is_empty() || r.contains('\0') {
+        return false;
+    }
+    if r.split(['/', '\\']).any(|c| c == "..") {
+        return false;
+    }
+    if r.as_bytes().get(1) == Some(&b':') || r.starts_with(['/', '\\']) {
+        return false;
+    }
+    let p = Path::new(r);
+    if p.is_absolute() {
+        return false;
+    }
+    !p.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::ParentDir
+        )
+    })
+}
+
 fn files_in(dir: &Path, o: &GrepOpts) -> Result<Vec<String>> {
     let include = glob_set(&o.include)?;
     let exclude = glob_set(&o.exclude)?;
     let mut files = match &o.paths {
-        Some(p) => p.iter().filter(|r| !r.split('/').any(|c| c == "..")).cloned().collect(),
+        Some(p) => p.iter().filter(|r| is_safe_rel_path(r)).cloned().collect(),
         None => file_list(dir).as_ref().clone(),
     };
     files.retain(|rel| !include.as_ref().is_some_and(|g| !g.is_match(rel)) && !exclude.as_ref().is_some_and(|g| g.is_match(rel)));
@@ -827,9 +851,11 @@ pub fn grep(root: &str, query: &str, o: &GrepOpts, limit: usize) -> Result<Value
     }
     let m = Matcher::new(query, o)?;
     let files = files_in(&dir, o)?;
+    let dir_canon = std::fs::canonicalize(&dir)?;
     let started = std::time::Instant::now();
     let mut hits = vec![];
     let mut stat = serde_json::Map::new();
+    let mut matched_files = 0usize;
     let mut count = 0usize;
     let mut truncated = false;
     'files: for rel in files.iter() {
@@ -844,12 +870,19 @@ pub fn grep(root: &str, query: &str, o: &GrepOpts, limit: usize) -> Result<Value
             meta_owned = None;
             text_owned = Cow::Borrowed(ov.as_str());
         } else {
+            if !is_safe_rel_path(rel) {
+                continue;
+            }
             let full = dir.join(rel);
-            let Ok(meta) = std::fs::metadata(&full) else { continue };
+            let Ok(full_c) = std::fs::canonicalize(&full) else { continue };
+            if !full_c.starts_with(&dir_canon) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(&full_c) else { continue };
             if !meta.is_file() || meta.len() > 2 * 1024 * 1024 {
                 continue;
             }
-            let Ok(buf) = std::fs::read(&full) else { continue };
+            let Ok(buf) = std::fs::read(&full_c) else { continue };
             if buf.iter().take(8000).any(|&b| b == 0) {
                 continue;
             }
@@ -866,6 +899,7 @@ pub fn grep(root: &str, query: &str, o: &GrepOpts, limit: usize) -> Result<Value
             if (i & 255) == 0 && started.elapsed() > std::time::Duration::from_secs(8) {
                 truncated = true;
                 if any {
+                    matched_files += 1;
                     if let Some(meta) = meta_owned.as_ref() {
                         stat.insert(rel.clone(), json!([mtime(meta), meta.len()]));
                     }
@@ -927,6 +961,7 @@ pub fn grep(root: &str, query: &str, o: &GrepOpts, limit: usize) -> Result<Value
             let Some((ch, first_len)) = first else {
                 if hit_budget {
                     if any {
+                        matched_files += 1;
                         if let Some(meta) = meta_owned.as_ref() {
                             stat.insert(rel.clone(), json!([mtime(meta), meta.len()]));
                         }
@@ -950,6 +985,7 @@ pub fn grep(root: &str, query: &str, o: &GrepOpts, limit: usize) -> Result<Value
             any = true;
             if hit_budget || count >= limit {
                 truncated = true;
+                matched_files += 1;
                 if let Some(meta) = meta_owned.as_ref() {
                     stat.insert(rel.clone(), json!([mtime(meta), meta.len()]));
                 }
@@ -957,13 +993,13 @@ pub fn grep(root: &str, query: &str, o: &GrepOpts, limit: usize) -> Result<Value
             }
         }
         if any {
+            matched_files += 1;
             if let Some(meta) = meta_owned.as_ref() {
                 stat.insert(rel.clone(), json!([mtime(meta), meta.len()]));
             }
         }
     }
-    let files = stat.len();
-    Ok(json!({ "hits": hits, "truncated": truncated, "files": files, "stat": stat }))
+    Ok(json!({ "hits": hits, "truncated": truncated, "files": matched_files, "stat": stat }))
 }
 
 /// One file to replace in
@@ -996,6 +1032,7 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
         .into());
     }
     let m = Matcher::new(query, o)?;
+    let dir_canon = std::fs::canonicalize(&dir)?;
     let (mut done, mut skipped) = (vec![], vec![]);
     let mut skip = |path: &str, reason: &str, detail: Option<ErrorDetail>| {
         let mut obj = json!({ "path": path, "reason": reason });
@@ -1005,15 +1042,28 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
         skipped.push(obj);
     };
     for f in files {
-        if f.path.is_empty() || f.path.split(['/', '\\']).any(|c| c == "..") || Path::new(&f.path).is_absolute() {
+        if !is_safe_rel_path(&f.path) {
             skip(&f.path, "Invalid path", Some(ErrorDetail::new("fs.invalidPath")));
             continue;
         }
         let full = dir.join(&f.path);
+        let target_path = if f.content.is_some() {
+            full.clone()
+        } else {
+            let Ok(full_c) = std::fs::canonicalize(&full) else {
+                skip(&f.path, "File not found", Some(ErrorDetail::new("fs.replaceNotFound")));
+                continue;
+            };
+            if !full_c.starts_with(&dir_canon) {
+                skip(&f.path, "Invalid path", Some(ErrorDetail::new("fs.invalidPath")));
+                continue;
+            }
+            full_c
+        };
         let text = match &f.content {
             Some(t) => t.clone(),
             None => {
-                let Ok(meta) = std::fs::metadata(&full) else {
+                let Ok(meta) = std::fs::metadata(&target_path) else {
                     skip(&f.path, "File not found", Some(ErrorDetail::new("fs.replaceNotFound")));
                     continue;
                 };
@@ -1029,7 +1079,7 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
                     skip(&f.path, "File exceeds 2MB", Some(ErrorDetail::new("fs.fileExceeds2Mb")));
                     continue;
                 }
-                let Ok(buf) = std::fs::read(&full) else {
+                let Ok(buf) = std::fs::read(&target_path) else {
                     skip(&f.path, "Failed to read file", Some(ErrorDetail::new("fs.readFailed")));
                     continue;
                 };
@@ -1079,7 +1129,7 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
             );
             continue;
         }
-        let abs = full.display().to_string();
+        let abs = strip_verbatim(&target_path.display().to_string());
         if dry_run || f.content.is_some() {
             done.push(json!({ "path": f.path, "abs": abs, "count": count, "before": text, "after": out }));
             continue;
@@ -1096,7 +1146,7 @@ pub fn replace(root: &str, query: &str, o: &GrepOpts, files: &[ReplaceFile], dry
                 "path": f.path,
                 "abs": abs,
                 "count": count,
-                "before": if text.len() <= MAX_READ as usize { Some(text) } else { None },
+                "before": if text.len() <= 2 * 1024 * 1024 { Some(text) } else { None },
                 "modified": r["modified"],
                 "size": r["size"],
             })),
@@ -2107,6 +2157,47 @@ mod tests {
         assert_eq!(stale_out["files"].as_array().unwrap().len(), 0);
         assert_eq!(stale_out["skipped"][0]["reason"], "File was modified after search");
         assert_eq!(stale_out["skipped"][0]["reasonDetail"]["key"], "fs.modifiedAfterSearch");
+    }
+
+    #[test]
+    fn replace_rejects_traversal_absolute_and_symlink_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "secret foo\n").unwrap();
+        let root = workspace.display().to_string();
+
+        let opts = GrepOpts { replace: Some("BAR".into()), ..Default::default() };
+        let trav = ReplaceFile { path: "../outside.txt".into(), stat: None, only: None, content: None };
+        let abs = ReplaceFile { path: outside.display().to_string(), stat: None, only: None, content: None };
+        let res = replace(&root, "foo", &opts, &[trav, abs], false).unwrap();
+        assert_eq!(res["files"].as_array().unwrap().len(), 0);
+        assert_eq!(res["skipped"].as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret foo\n");
+
+        // Valid in-workspace replace returns a non-verbatim `abs` path (no Windows `\\?\` prefix)
+        let inside = workspace.join("ok.txt");
+        std::fs::write(&inside, "hello foo\n").unwrap();
+        let ok_file = ReplaceFile { path: "ok.txt".into(), stat: None, only: None, content: None };
+        let res_ok = replace(&root, "foo", &opts, &[ok_file], false).unwrap();
+        assert_eq!(res_ok["files"].as_array().unwrap().len(), 1);
+        let returned_abs = res_ok["files"][0]["abs"].as_str().unwrap();
+        assert!(
+            !returned_abs.starts_with(r"\\?\"),
+            "replace() must strip Windows verbatim prefix from abs: {returned_abs}"
+        );
+
+        #[cfg(unix)]
+        {
+            let link = workspace.join("escape.txt");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let sym = ReplaceFile { path: "escape.txt".into(), stat: None, only: None, content: None };
+            let res_sym = replace(&root, "foo", &opts, &[sym], false).unwrap();
+            assert_eq!(res_sym["files"].as_array().unwrap().len(), 0);
+            assert_eq!(res_sym["skipped"].as_array().unwrap().len(), 1);
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "secret foo\n");
+        }
     }
 }
 

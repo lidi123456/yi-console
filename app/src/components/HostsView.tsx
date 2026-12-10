@@ -48,21 +48,29 @@ function HostKeyPrompt({ h, onDone }: { h: HostEntry; onDone: () => void }) {
   const code = h.status.code;
   const fp = (h.status.error ?? '').replace(/^HOSTKEY_[A-Z]+:/, '');
   const changed = code === 'HOSTKEY_CHANGED';
+  const jump = Boolean(h.status.errorDetail?.params?.jump);
   const trust = async () => {
     try {
-      await hubCall('hosts.trustKey', { id: h.config.id, fingerprint: fp });
+      await hubCall('hosts.trustKey', { id: h.config.id, fingerprint: fp, ...(jump ? { jump: true } : {}) });
       await hubCall('hosts.connect', { id: h.config.id });
       onDone();
     } catch (e) {
-      // The jump host may also be unknown; go through it again
+      // The target host may also be unknown after trusting the jump host; go through it again
       errorToast(e);
       refreshHosts();
     }
   };
+  const title = changed
+    ? jump
+      ? tx('jumpHostKeyChanged')
+      : tx('hostKeyChanged')
+    : jump
+      ? tx('firstConnectionConfirmJumpHost')
+      : tx('firstConnectionConfirmTheHost');
   return (
     <div className={`callout ${changed ? 'callout-err' : 'callout-warn'}`}>
       <div className="callout-title">
-        <Icon name="key" size={16} /> {changed ? tx('hostKeyChanged') : tx('firstConnectionConfirmTheHost')}
+        <Icon name="key" size={16} /> {title}
       </div>
       <div className="mono small">{fp}</div>
       {changed ? (

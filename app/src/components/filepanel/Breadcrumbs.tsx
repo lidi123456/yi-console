@@ -51,7 +51,8 @@ export function Breadcrumbs({
   const dirAt = (i: number) => (i < 0 ? root : join(root, segs.slice(0, i + 1).join(sepOf(root))));
   const openPop = (e: React.MouseEvent<HTMLElement>, dir: string) => {
     const r = e.currentTarget.getBoundingClientRect();
-    setPop({ dir, x: Math.min(r.left, window.innerWidth - 400), y: r.bottom + 4 });
+    const maxW = Math.min(400, Math.max(200, window.innerWidth - 16));
+    setPop({ dir, x: Math.max(8, Math.min(r.left, window.innerWidth - maxW - 8)), y: r.bottom + 4 });
   };
 
   return (
@@ -153,7 +154,13 @@ function DirPopover({
   }, [onClose]);
   const rows = flatten(dir, 0, kids, expanded);
   return (
-    <div className="wp-pop" ref={box} style={{ left: x, top: y }} role="tree" aria-label={tx('folderContents')}>
+    <div
+      className="wp-pop"
+      ref={box}
+      style={{ left: x, top: y, maxWidth: 'calc(100vw - 16px)' }}
+      role="tree"
+      aria-label={tx('folderContents')}
+    >
       {!kids[dir] ? (
         <div className="wp-tip wp-tip-loading">
           <span className="spinner mini" />

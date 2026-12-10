@@ -1255,14 +1255,14 @@ impl ClientHub {
                     json!({ "token": token, "path": raw_path })
                 }
             }
-            // Open a URL in the system default browser (http / https only)
+            // Open a URL in the system default program (http / https / safe mailto only)
             "url.open" => {
                 let url = args["url"].as_str().unwrap_or("").to_string();
-                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                if !is_safe_open_url(&url) {
                     return Err(AppError::coded(
                         error_codes::INVALID_PARAMS,
                         "url.httpOnly",
-                        "Only http:// and https:// URLs can be opened",
+                        "Only http://, https://, and safe mailto: URLs can be opened",
                     )
                     .into());
                 }
@@ -4217,13 +4217,150 @@ async fn handshake(r: BoxR, mut w: BoxW, req: &Value, name: &str) -> Result<(Box
     Ok((Box::new(br), w))
 }
 
+fn pct_decode_fully(input: &str) -> String {
+    let mut cur = input.to_string();
+    for _ in 0..8 {
+        let next = crate::preview::pct_decode(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn has_encoded_control_char(s: &str, allow_crlf: bool) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b'%' {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                let b = ((hi << 4) | lo) as u8;
+                let is_crlf = b == b'\r' || b == b'\n';
+                if (b < 0x20 && !(allow_crlf && is_crlf)) || b == 0x7f {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Validate a URL for `url.open`: allow `http://`, `https://`, and safe RFC 6068 `mailto:` URLs
+/// without control/shell chars, percent-encoded control bytes, or non-allowlisted query headers.
+fn is_safe_open_url(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return true;
+    }
+    if lower.starts_with("mailto:") {
+        let rest = &url["mailto:".len()..];
+        let (addr, query) = match rest.split_once('?') {
+            Some((a, q)) => (a, Some(q)),
+            None => (rest, None),
+        };
+        if has_encoded_control_char(addr, false)
+            || pct_decode_fully(addr).chars().any(|c| c.is_control())
+        {
+            return false;
+        }
+        if let Some(q) = query {
+            // Reject any percent-encoded control byte (except %0A/%0D newlines inside message body)
+            if has_encoded_control_char(q, true) {
+                return false;
+            }
+            // Split on all common query separators (`&`, `;`, `?`) and require strict RFC 6068 header allowlist
+            for kv in q.split(['&', ';', '?']) {
+                if kv.is_empty() {
+                    continue;
+                }
+                let Some((raw_k, raw_v)) = kv.split_once('=') else {
+                    return false;
+                };
+                // Standard mailto header keys are plain ASCII letters/hyphen and never require percent-encoding
+                if raw_k.contains('%') {
+                    return false;
+                }
+                let kl = raw_k.to_ascii_lowercase();
+                if !matches!(kl.as_str(), "to" | "cc" | "bcc" | "subject" | "body" | "in-reply-to") {
+                    return false;
+                }
+                // Also inspect fully decoded values to block nested `%00` or `%26attach%3d` smuggling
+                let decoded_v = pct_decode_fully(raw_v);
+                if decoded_v
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\r' | '\n'))
+                {
+                    return false;
+                }
+                for sub in decoded_v.split(['&', ';', '?']).skip(1) {
+                    if let Some((sk, _)) = sub.split_once('=') {
+                        let skl = sk.trim().to_ascii_lowercase();
+                        if skl == "attach" || skl == "attachment" {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
 /// Open a URL with the system default program
 fn open_url(url: &str) -> Result<()> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        // Don't go through cmd: it treats & in URLs as a command separator
-        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).creation_flags(0x0800_0000).spawn()?;
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "ole32")]
+        extern "system" {
+            fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+            fn CoUninitialize();
+        }
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let target: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        // Initialize STA COM per Microsoft docs for ShellExecuteW (balanced with CoUninitialize on S_OK/S_FALSE)
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if hr == 0 || hr == 1 {
+            unsafe { CoUninitialize() };
+        }
+        if rc <= 32 {
+            anyhow::bail!("ShellExecuteW failed with code {rc}");
+        }
     }
     #[cfg(target_os = "macos")]
     std::process::Command::new("open").arg(url).spawn()?;
@@ -6990,5 +7127,32 @@ PZJFJNZSyPwAeBgCJlULAAAACbLiytRAtefE1AECAwQ=\n\
         assert_eq!(after_off["maxMb"], 0);
         assert_eq!(after_off["sessionCount"], 0);
         assert_eq!(after_off["totalBytes"], 0);
+    }
+
+    #[test]
+    fn open_url_blocks_encoded_mailto_attach_and_shell_metachars() {
+        use super::is_safe_open_url;
+        assert!(is_safe_open_url("https://example.com/docs?q=a+b#top"));
+        assert!(is_safe_open_url("http://127.0.0.1:3001/path"));
+        assert!(is_safe_open_url("mailto:user@example.com"));
+        assert!(is_safe_open_url(
+            "mailto:user@example.com?subject=Hello%20World&body=Line1%0ALine2%20https%3A%2F%2Fexample.com%3Fid%3D1%26x%3D2"
+        ));
+        assert!(!is_safe_open_url("mailto:user@example.com?attach=C:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?%61ttach=C:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?%2561ttach=C:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?%25252561ttach=C:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?%41TTACHMENT=/etc/passwd"));
+        assert!(!is_safe_open_url("mailto:user@example.com?subject=hi;attach=C:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?subject=hi?attach=C:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?%61ttach%3dC:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?subject=hi%26attach=C:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?subject=hi%26%61ttach%3dC:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?attach%00=C:/Windows/win.ini"));
+        assert!(!is_safe_open_url("mailto:user@example.com?subject=hi%00"));
+        assert!(!is_safe_open_url("mailto:user@example.com?x-custom=evil"));
+        assert!(!is_safe_open_url("https://example.com \"calc\""));
+        assert!(!is_safe_open_url("https://example.com\\evil"));
+        assert!(!is_safe_open_url("file:///etc/passwd"));
     }
 }

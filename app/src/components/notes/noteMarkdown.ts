@@ -230,7 +230,11 @@ function walkInlineTokens(tokens: Token[] | undefined, marks: MdMark[], out: Inl
       case 'html': {
         const t = tok as Tokens.HTML;
         if (t.raw) {
-          out.push({ kind: 'inline', node: marks.length ? { type: 'text', text: t.raw, marks: [...marks] } : { type: 'text', text: t.raw } });
+          if (/^<br\s*\/?>$/i.test(t.raw.trim())) {
+            out.push({ kind: 'inline', node: { type: 'hardBreak' } });
+          } else {
+            out.push({ kind: 'inline', node: marks.length ? { type: 'text', text: t.raw, marks: [...marks] } : { type: 'text', text: t.raw } });
+          }
         }
         break;
       }
@@ -526,11 +530,13 @@ function serializeInline(nodes: MdNode[] | undefined, inTableCell = false): stri
   return out;
 }
 
-function serializeListItem(item: MdNode, marker: string, indent: string): string {
+function serializeListItem(item: MdNode, marker: string, indent: string, childIndentWidth = 2): string {
   const children = item.content ?? [];
   if (children.length === 0) return `${indent}${marker}`;
   const lines: string[] = [];
-  const childIndent = `${indent}  `;
+  // CommonMark aligns nested items to the structural list marker width:
+  // 2 spaces for `- ` / `- [ ] ` (task lists are still `- ` list items!) and marker.length (e.g. 3 for `1. `) for ordered lists.
+  const childIndent = `${indent}${' '.repeat(Math.max(2, childIndentWidth))}`;
   children.forEach((child, idx) => {
     if (idx === 0 && child.type === 'paragraph') {
       const txt = serializeInline(child.content);
@@ -561,12 +567,13 @@ function serializeList(list: MdNode, indent = ''): string {
     .map((item, idx) => {
       if (list.type === 'taskList') {
         const checked = Boolean(item.attrs?.checked);
-        return serializeListItem(item, checked ? '- [x] ' : '- [ ] ', indent);
+        return serializeListItem(item, checked ? '- [x] ' : '- [ ] ', indent, 2);
       }
       if (list.type === 'orderedList') {
-        return serializeListItem(item, `${start + idx}. `, indent);
+        const marker = `${start + idx}. `;
+        return serializeListItem(item, marker, indent, marker.length);
       }
-      return serializeListItem(item, '- ', indent);
+      return serializeListItem(item, '- ', indent, 2);
     })
     .join('\n');
 }
@@ -664,10 +671,13 @@ export function tiptapDocToMarkdown(doc: MdNode): string {
     return '';
   }
   const parts: string[] = [];
-  for (const b of blocks) {
-    parts.push(serializeBlock(b));
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    // Use `***` for a leading horizontal rule so Markdown/Obsidian parsers never confuse it with YAML frontmatter `---`
+    const s = i === 0 && b.type === 'horizontalRule' ? '***' : serializeBlock(b);
+    if (s !== '') parts.push(s);
   }
-  // Collapse runs of empty paragraphs cleanly while preserving intentional blank lines between blocks
-  const md = parts.join('\n\n').replace(/\n{3,}/g, '\n\n');
+  // Join non-empty blocks with blank lines without globally collapsing intentional blank lines inside fenced code blocks
+  const md = parts.join('\n\n');
   return md.endsWith('\n') ? md : `${md}\n`;
 }

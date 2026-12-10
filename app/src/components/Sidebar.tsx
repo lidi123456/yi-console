@@ -944,6 +944,7 @@ export function Sidebar() {
                 placeholder={tx('searchSessionsMessages')}
                 onChange={(e) => setFilter(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                   if (e.key === 'Escape') setFilter('');
                   if (e.key === 'Enter' && filter.trim()) searchMessages();
                 }}

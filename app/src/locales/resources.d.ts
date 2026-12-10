@@ -2883,7 +2883,7 @@ export default interface Resources {
       "waitingBusy": "{{count}} active session(s) running; will upgrade yi-agentd automatically once finished"
     },
     "url": {
-      "httpOnly": "Only http:// and https:// URLs can be opened",
+      "httpOnly": "Only http://, https://, and mailto: URLs can be opened",
       "openInFrontendOnMobile": "Open links via the frontend on mobile: {{url}}"
     },
     "webtab": {
@@ -3871,6 +3871,7 @@ export default interface Resources {
     "edit2": "Edit",
     "expiresInSingleUse": "Expires in {{v}}:{{v2}} · single use",
     "finishStep1First": "Finish step 1 first.",
+    "firstConnectionConfirmJumpHost": "First connection. Confirm the jump host fingerprint.",
     "firstConnectionConfirmTheHost": "First connection. Confirm the host fingerprint.",
     "forwardedVia": "Forwarded via {{name}}",
     "fromSPairingLink": " (from {{name}}’s pairing link)",
@@ -3885,6 +3886,7 @@ export default interface Resources {
     "inviteCodeFromYiRelay": "Invite code (from yi-relay invite; leave empty if already registered)",
     "itIsDisconnectedRightAway": "It is disconnected right away and has to pair again to reconnect.",
     "jumpHost": "Jump host",
+    "jumpHostKeyChanged": "Jump host key changed!",
     "justNow": "just now",
     "keyPassphraseLeaveEmptyIf": "Key passphrase (leave empty if none)",
     "last": "last {{v}}",
@@ -4164,6 +4166,7 @@ export default interface Resources {
     "modeOnDemandHint": "Only title and trigger note are shown at startup; the AI reads the full text via yi_memory when needed",
     "moreActions": "More actions",
     "moveToGlobal": "Move to Global",
+    "moveToNamedProject": "Move to project: {{name}}",
     "moveToProject": "Move to Project…",
     "moved": "Memory moved",
     "newMemory": "New memory",

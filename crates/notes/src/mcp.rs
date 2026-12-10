@@ -945,7 +945,7 @@ fn handle_ai_delete(
 ) -> Result<Value> {
     let vault = engine.resolve_vault(args["vaultId"].as_str())?;
     let path = ensure_markdown_path(args["path"].as_str().unwrap_or(""))?;
-    if path == ".trash" || path.starts_with(".trash/") {
+    if path.split('/').next().is_some_and(|s| s.eq_ignore_ascii_case(".trash")) {
         return Ok(err_text(
             "AI sessions cannot permanently delete notes inside .trash/.",
         ));

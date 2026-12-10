@@ -1,69 +1,14 @@
-import { structuredPatch } from 'diff';
 import { memo, useMemo } from 'react';
+import { diffLines } from '../diffLines';
 import { getT, useLang } from '../i18n';
 import type { FileDiff } from '../types';
 import { basename } from '../util';
 import { Icon } from './Icon';
 
+export { diffLines };
+
 const t = getT('diffView');
 const tx = getT('filePanel');
-
-interface Line {
-  t: 'add' | 'del' | 'ctx' | 'hunk';
-  text: string;
-  /** Line number: from the old file for deleted lines, from the new file for the rest */
-  n?: number;
-}
-
-/** Take the old and new start line numbers from the @@ header, then number every line */
-function numbered(raw: Line[]): Line[] {
-  let o = 0;
-  let nn = 0;
-  return raw.map((l) => {
-    if (l.t === 'hunk') {
-      const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(l.text);
-      if (m) {
-        o = +m[1];
-        nn = +m[2];
-      }
-      return l;
-    }
-    if (l.t === 'del') return { ...l, n: o++ };
-    if (l.t === 'add') return { ...l, n: nn++ };
-    o++;
-    return { ...l, n: nn++ };
-  });
-}
-
-export function diffLines(d: FileDiff): Line[] {
-  if (d.unified) {
-    return numbered(
-      // A patch ends with a newline: drop it so it doesn't show up as an extra empty context line
-      d.unified
-        .replace(/\n$/, '')
-        .split('\n')
-        // "\ No newline at end of file" is a marker, not a line of the file
-        .filter((l) => !l.startsWith('\\'))
-        .map((l): Line => {
-          if (l.startsWith('@@')) return { t: 'hunk', text: l };
-          if (l.startsWith('+++') || l.startsWith('---')) return { t: 'hunk', text: l };
-          if (l.startsWith('+')) return { t: 'add', text: l.slice(1) };
-          if (l.startsWith('-')) return { t: 'del', text: l.slice(1) };
-          return { t: 'ctx', text: l.startsWith(' ') ? l.slice(1) : l };
-        }),
-    );
-  }
-  const p = structuredPatch(d.path, d.path, d.oldText ?? '', d.newText ?? '', '', '', { context: 3 });
-  const out: Line[] = [];
-  for (const h of p.hunks) {
-    out.push({ t: 'hunk', text: `@@ -${h.oldStart},${h.oldLines} +${h.newStart},${h.newLines} @@` });
-    for (const l of h.lines) {
-      if (l.startsWith('\\')) continue;
-      out.push({ t: l[0] === '+' ? 'add' : l[0] === '-' ? 'del' : 'ctx', text: l.slice(1) });
-    }
-  }
-  return numbered(out);
-}
 
 export const DiffView = memo(function DiffView({ diff }: { diff: FileDiff }) {
   useLang();
@@ -107,7 +52,10 @@ function paneLines(d: FileDiff): PLine[] {
   let o = 0;
   let n = 0;
   return raw
-    .filter((l) => !(l.t === 'hunk' && (l.text.startsWith('---') || l.text.startsWith('+++'))))
+    .filter(
+      (l) =>
+        !(l.t === 'hunk' && (l.text.startsWith('---') || l.text.startsWith('+++') || l.text.startsWith('diff --git '))),
+    )
     .map((l) => {
       if (l.t === 'hunk') {
         const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(l.text);
@@ -226,7 +174,9 @@ export const PaneDiff = memo(function PaneDiff({
     return out;
   }, [lines, hunks, layout]);
   const more = (layout === 'split' ? rows.length : lines.length) - PANE_MAX;
-  if (!lines.some((l) => l.t !== 'hunk')) return <div className="pd-empty muted small">{t('bothSidesAreTheSame')}</div>;
+  if (!lines.some((l) => l.t !== 'hunk' || l.text.startsWith('Binary files '))) {
+    return <div className="pd-empty muted small">{t('bothSidesAreTheSame')}</div>;
+  }
 
   const hunkActs = (h?: PaneHunkInfo) =>
     h && (onAddHunk || onCopyHunk) ? (

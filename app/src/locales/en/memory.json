@@ -25,6 +25,7 @@
   "split": "Split",
   "moveToGlobal": "Move to Global",
   "moveToProject": "Move to Project…",
+  "moveToNamedProject": "Move to project: {{name}}",
   "delete": "Delete",
   "deleteConfirm": "Delete {{scope}} memory \"{{title}}\"? You can undo it right away.",
   "deleted": "Deleted memory \"{{title}}\"",

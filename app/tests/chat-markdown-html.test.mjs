@@ -187,7 +187,7 @@ describe('chatMarkdownHtml: disabling raw HTML while preserving Markdown', () =>
     assert.match(html, /<a class="note-read-wikilink" data-wikilink="Design Doc">Design Doc<\/a>/);
     assert.match(html, /<a class="note-read-wikilink" data-wikilink="Design Doc">设计文档<\/a>/);
     assert.match(html, /<a class="note-read-wikilink" data-wikilink="Spec">简介<\/a>/);
-    assert.match(html, /!\[\[diagram\.png\]\]/);
+    assert.match(html, /<span class="md-rimg" data-kind="file" data-src="diagram\.png" data-alt="diagram\.png"><\/span>/);
     assert.match(html, /<code>\[\[code\]\]<\/code>/);
     assert.match(html, /<mark class="nw-hl">&lt;audio controls&gt;<\/mark>/);
     assert.match(html, /<a class="note-read-wikilink" data-wikilink="&lt;script&gt;alert\(1\)&lt;\/script&gt;">&lt;script&gt;alert\(1\)&lt;\/script&gt;<\/a>/);

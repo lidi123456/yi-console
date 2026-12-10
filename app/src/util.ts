@@ -2,12 +2,13 @@ import DOMPurify from 'dompurify';
 import { Marked, marked, type MarkedExtension, type Tokens } from 'marked';
 import { CHAT_ALLOWED_ATTR, CHAT_ALLOWED_TAGS, createNoRawHtmlExtension } from './chatMarkdownHtml';
 import { formatLineRange, parseContextMessage } from './contextRefs';
+import { isUnsafeCssStyle, normalizeCssForFilter, SVG_URL_ATTRS } from './cssFilter';
 import { getT } from './i18n';
 import { createMathMarkdownExtensions, isClosedMathFence, type MathItem } from './mathMarkdown';
 import { fmtTokens } from './statsCore';
 import type { HubEvent, SessionInfo, SessionStatus, Usage } from './types';
 
-export { fmtTokens };
+export { fmtTokens, isUnsafeCssStyle, normalizeCssForFilter };
 
 const tx = getT('util');
 
@@ -128,12 +129,18 @@ const chatMarked = new Marked(chatOptions, createNoRawHtmlExtension());
 // permitted only inside GFM table cells). This dedicated DOMPurify instance enforces a strict allowlist as defense in
 // depth without affecting Markdown file previews or Mermaid sanitizing: only `<a>` keeps `href`, only `<img>` keeps
 // `data:image/` `src` (Markdown `![](...)` already emits `.md-rimg` placeholders), and non-checkbox inputs are dropped.
-const chatPurify = DOMPurify(window);
-chatPurify.addHook('afterSanitizeAttributes', (node) => {
+const chatPurify = typeof window !== 'undefined' ? DOMPurify(window) : null;
+chatPurify?.addHook('afterSanitizeAttributes', (node) => {
   const el = node as Element;
   if (!el.getAttribute) return;
   const tag = el.tagName.toLowerCase();
   if (tag !== 'a') el.removeAttribute('href');
+  const style = el.getAttribute('style') ?? '';
+  if (isUnsafeCssStyle(style)) el.removeAttribute('style');
+  for (const attr of SVG_URL_ATTRS) {
+    const val = el.getAttribute(attr);
+    if (val && isUnsafeCssStyle(val)) el.removeAttribute(attr);
+  }
   const src = el.getAttribute('src');
   if (src == null) return;
   if (tag !== 'img') return el.removeAttribute('src');
@@ -147,6 +154,7 @@ chatPurify.addHook('afterSanitizeAttributes', (node) => {
 
 /** Sanitize rendered chat Markdown (see chatPurify) */
 function sanitizeChat(html: string): string {
+  if (!chatPurify) return html;
   const frag = chatPurify.sanitize(html, {
     ALLOWED_TAGS: [...CHAT_ALLOWED_TAGS],
     ALLOWED_ATTR: [...CHAT_ALLOWED_ATTR],

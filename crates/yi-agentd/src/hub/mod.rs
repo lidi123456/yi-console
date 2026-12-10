@@ -2781,12 +2781,42 @@ impl Hub {
             return;
         }
         let (hub, sid) = (self.clone(), sid.to_string());
-        // Not from inside the adapter's own call
-        tokio::spawn(async move {
-            if let Err(e) = hub.relaunch(&rt) {
-                let detail = ErrorDetail::new("session.restartFailed")
+        // Run off the adapter task and off the tokio async worker thread (relaunch calls blocking spec_for/spawn),
+        // re-verifying settled state under delivery_lock so a newly started turn is never killed mid-flight.
+        tokio::task::spawn_blocking(move || {
+            let err = {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                let still_settled = !rt.deleted.load(Ordering::Acquire) && {
+                    let i = rt.info.lock().unwrap();
+                    i.status == SessionStatus::Idle
+                        && i.background_tasks.is_empty()
+                        && !rt.watch_active.load(std::sync::atomic::Ordering::Relaxed)
+                };
+                if hub.alive(&sid, gen).is_none() {
+                    return;
+                }
+                if !still_settled {
+                    if !rt.deleted.load(Ordering::Acquire) {
+                        rt.proc.lock().unwrap().restart_pending = true;
+                    }
+                    return;
+                }
+                if let Err(e) = hub.relaunch(&rt) {
+                    rt.proc.lock().unwrap().restart_pending = true;
+                    let detail = ErrorDetail::new("session.restartFailed")
+                        .param_cause("cause", error_detail_of(&e), e.to_string());
+                    hub.emit(&sid, 0, EventBody::error_coded(detail, format!("Failed to restart session: {e}")));
+                    return;
+                }
+                if rt.deleted.load(Ordering::Acquire) || rt.busy_transition_error().is_some() {
+                    return;
+                }
+                hub.dispatch_next_queued_locked(&rt, false, false)
+            };
+            if let Some(e) = err {
+                let detail = ErrorDetail::new("session.sendQueuedFailed")
                     .param_cause("cause", error_detail_of(&e), e.to_string());
-                hub.emit(&sid, 0, EventBody::error_coded(detail, format!("Failed to restart session: {e}")));
+                hub.emit(&sid, 0, EventBody::error_coded(detail, format!("Failed to send queued message: {e}")));
             }
         });
     }

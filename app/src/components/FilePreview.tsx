@@ -8,11 +8,30 @@ import { getKatexSync, hydrateMath, loadKatex } from '../math';
 import { createMathMarkdownExtensions, isClosedMathFence, type MathItem } from '../mathMarkdown';
 import { rpc } from '../transport';
 import { enhanceTables, fitTables, handleBlockActionClick } from '../tableEnhance';
+import { isUnsafeCssStyle, SVG_URL_ATTRS } from '../cssFilter';
+import { decodeRelPath, resolvePath } from '../previewPath';
 import { Icon } from './Icon';
 import { openImage } from './Lightbox';
 import { TableViewer } from './TableViewer';
 
+export { resolvePath };
+
 const t = getT('filePreview');
+const previewPurify = typeof window !== 'undefined' ? DOMPurify(window) : null;
+previewPurify?.addHook('afterSanitizeAttributes', (node) => {
+  const el = node as Element;
+  if (!el.getAttribute) return;
+  for (const a of ['srcset', 'poster', 'background', 'ping', 'xlink:href']) el.removeAttribute(a);
+  const tag = el.tagName.toLowerCase();
+  if (tag !== 'a') el.removeAttribute('href');
+  if (tag !== 'img') el.removeAttribute('src');
+  const style = el.getAttribute('style') ?? '';
+  if (isUnsafeCssStyle(style)) el.removeAttribute('style');
+  for (const attr of SVG_URL_ATTRS) {
+    const val = el.getAttribute(attr);
+    if (val && isUnsafeCssStyle(val)) el.removeAttribute(attr);
+  }
+});
 
 // PDF, CSV and Markdown previews in the file panel
 
@@ -381,30 +400,20 @@ export function renderMdPreview(src: string): { html: string; maths: MathItem[];
     }
     line += (t.raw.match(/\n/g) ?? []).length;
   }
-  // Don't let the browser load relative-path images; the component reads them via yi-agentd and fills them in
-  const clean = DOMPurify.sanitize(html).replace(/<img([^>]*?) src="(?![a-zA-Z][a-zA-Z0-9+.-]*:|\/\/|#)([^"]*)"/g, '<img$1 data-src="$2"');
+  // Defer relative & Windows-drive images (`C:/...`) to `data-src` BEFORE DOMPurify so DOMPurify does not strip
+  // single-letter drive prefixes as unknown URI schemes, while leaving real `2+`-char schemes (including `javascript:`)
+  // in `src` for DOMPurify to validate or strip.
+  const preSanitize = html.replace(
+    /<img([^>]*?)\ssrc="(?![a-zA-Z][a-zA-Z0-9+.-]+:|\/\/|#)([^"]*)"/g,
+    '<img$1 data-src="$2"',
+  );
+  const clean = previewPurify ? previewPurify.sanitize(preSanitize, { FORBID_TAGS: ['style'] }) : preSanitize;
   return { html: clean, maths, marker };
 }
 
 /** Render top-level blocks, inserting an empty anchor with the source line number before each */
 export function renderMdLines(src: string): string {
   return renderMdPreview(src).html;
-}
-
-const isAbs = (p: string) => /^([a-zA-Z]:)?[\\/]/.test(p);
-
-/** Resolve a path relative to dir, handling . and ..; keeps dir's separator */
-export function resolvePath(dir: string, rel: string): string {
-  const sep = dir.includes('\\') && !dir.includes('/') ? '\\' : '/';
-  const parts = (isAbs(rel) ? rel : `${dir}/${rel}`).split(/[\\/]+/);
-  const out: string[] = [];
-  for (const x of parts) {
-    if (x === '.' || (x === '' && out.length)) continue;
-    if (x === '..') {
-      if (out.length > 1) out.pop();
-    } else out.push(x);
-  }
-  return out.join(sep) || sep;
 }
 
 const slug = (s: string) =>
@@ -440,6 +449,7 @@ function topToLine(as: Anchor[], y: number): number {
 
 export function MdPreview({
   hostId,
+  root,
   path,
   text,
   onOpen,
@@ -448,6 +458,8 @@ export function MdPreview({
   goto,
 }: {
   hostId: string;
+  /** Optional workspace root so root-relative links like `/README.md` resolve inside the workspace */
+  root?: string;
   /** Absolute path of this Markdown file; relative links and images resolve against its directory */
   path: string;
   text: string;
@@ -532,13 +544,8 @@ export function MdPreview({
     measure();
     for (const img of el.querySelectorAll<HTMLImageElement>('img[data-src]')) {
       const raw = img.dataset.src ?? '';
-      let rel = raw.split(/[?#]/)[0];
-      try {
-        rel = decodeURI(rel);
-      } catch {
-        /* keep as is */
-      }
-      const abs = resolvePath(dir, rel);
+      const rel = decodeRelPath(raw);
+      const abs = resolvePath(dir, rel, root);
       const mime = IMG_MIME[rel.slice(rel.lastIndexOf('.') + 1).toLowerCase()];
       if (!mime) continue;
       const p = imgs.current.getOrLoad(abs, () =>
@@ -618,24 +625,24 @@ export function MdPreview({
     if (!a || !href) return;
     if (href.startsWith('#')) {
       e.preventDefault();
-      const want = decodeURIComponent(href.slice(1));
+      let want = href.slice(1);
+      try {
+        want = decodeURIComponent(want);
+      } catch {
+        /* keep raw anchor when percent sequences are literal, e.g. #100%-done */
+      }
       const h = [...box.current!.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')].find((x) => x.id === want || slug(x.textContent ?? '') === slug(want));
       h?.scrollIntoView({ block: 'start' });
       return;
     }
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:|^\/\//.test(href)) {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]+:|^\/\//.test(href)) {
       a.target = '_blank';
       a.rel = 'noreferrer';
       return;
     }
     e.preventDefault();
-    let rel = href.split(/[?#]/)[0];
-    try {
-      rel = decodeURI(rel);
-    } catch {
-      /* keep as is */
-    }
-    if (rel) onOpen(resolvePath(dir, rel));
+    const rel = decodeRelPath(href);
+    if (rel) onOpen(resolvePath(dir, rel, root));
   };
 
   const onClick = (e: React.MouseEvent) => {

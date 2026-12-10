@@ -10,9 +10,19 @@ import { askConfirm } from './Overlay';
 const t = getT('composer');
 const DRAG = 'application/x-yc-queue';
 
+export type RecalledImage = { mimeType: string; data: string };
+
 /** Messages queued behind the current turn, above the input box: edit, drag to reorder, send now, recall, and pause /
  *  resume the whole queue. The queue lives on yi-agentd and survives its restarts, after which it waits for "Resume" */
-export function QueueList({ hostId, info, onRecall }: { hostId: string; info: SessionInfo; onRecall: (text: string) => void }) {
+export function QueueList({
+  hostId,
+  info,
+  onRecall,
+}: {
+  hostId: string;
+  info: SessionInfo;
+  onRecall: (text: string, images?: RecalledImage[]) => void;
+}) {
   useLang();
   const queued = info.queued ?? [];
   const [editing, setEditing] = useState<{ id: string; text: string; refs: ContextRef[] } | null>(null);
@@ -23,7 +33,10 @@ export function QueueList({ hostId, info, onRecall }: { hostId: string; info: Se
 
   const act = async (params: Record<string, unknown>) => {
     try {
-      return await rpc<{ text?: string } | null>(hostId, 'session.queue', { sessionId: info.id, ...params });
+      return await rpc<{ text?: string; images?: RecalledImage[] } | null>(hostId, 'session.queue', {
+        sessionId: info.id,
+        ...params,
+      });
     } catch (e) {
       errorToast(e);
       return null;
@@ -31,7 +44,7 @@ export function QueueList({ hostId, info, onRecall }: { hostId: string; info: Se
   };
   const recall = async (id: string) => {
     const r = await act({ id, action: 'remove' });
-    if (r?.text != null) onRecall(r.text);
+    if (r?.text != null) onRecall(r.text, r.images);
   };
   const saveEdit = async () => {
     if (!editing) return;
@@ -125,15 +138,16 @@ export function QueueList({ hostId, info, onRecall }: { hostId: string; info: Se
               <Icon name="grip" size={14} />
             </span>
             {editing?.id === q.id ? (
-              <input
+              <textarea
                 className="queue-edit"
+                rows={Math.max(1, Math.min(6, editing.text.split('\n').length))}
                 autoFocus
                 value={editing.text}
                 onChange={(e) => setEditing({ id: q.id, text: e.target.value, refs: editing.refs })}
                 onBlur={saveEdit}
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
-                  if (e.key === 'Enter') {
+                  if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
                     saveEdit();
                   } else if (e.key === 'Escape') {

@@ -1060,6 +1060,7 @@ export interface PendingMemory {
   scope: MemoryScope;
   projectKey?: string | null;
   projectName?: string | null;
+  cwd?: string | null;
   id: string;
   title: string;
   description: string;

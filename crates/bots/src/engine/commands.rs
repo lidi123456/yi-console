@@ -1604,6 +1604,22 @@ impl Engine {
 
         let dest = ext_root.join(&manifest.id);
         let canon_src = std::fs::canonicalize(&src_dir)?;
+        let canon_ext_root = std::fs::canonicalize(&ext_root)?;
+        let canon_dest_planned = canon_ext_root.join(&manifest.id);
+        // Reject any overlap between source and either the extensions root (where stage_dest is created)
+        // or the final destination path, even on fresh installs before `dest` exists.
+        if canon_src == canon_ext_root
+            || canon_ext_root.starts_with(&canon_src)
+            || canon_src == canon_dest_planned
+            || canon_src.starts_with(&canon_dest_planned)
+            || canon_dest_planned.starts_with(&canon_src)
+        {
+            bail!(
+                "Source directory `{}` overlaps installation destination `{}`",
+                src_dir.display(),
+                dest.display()
+            );
+        }
         let dest_existed = match std::fs::symlink_metadata(&dest) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -1625,7 +1641,11 @@ impl Engine {
         // Stage into a sibling directory and swap atomically so copy failures never destroy an existing connector.
         let stage_dest = ext_root.join(format!(".{}.install-{}", manifest.id, short_id("tmp")));
         let _stage_dest_guard = TempDirGuard(stage_dest.clone());
-        copy_dir_filtered(&src_dir, &stage_dest)?;
+        let src_clone = src_dir.clone();
+        let stage_clone = stage_dest.clone();
+        tokio::task::spawn_blocking(move || copy_dir_filtered(&src_clone, &stage_clone, 0))
+            .await
+            .map_err(|e| anyhow!("Connector copy task failed: {e}"))??;
 
         if dest_existed {
             let backup_dest = ext_root.join(format!(".{}.bak-{}", manifest.id, short_id("tmp")));
@@ -2014,34 +2034,55 @@ impl Engine {
             row.manifest_dir = md.trim().to_string();
         }
         // When switching standalone -> managed (or if managed token is missing), ensure a managed token exists.
+        // When switching managed -> standalone, rotate a fresh token so the caller can immediately display it.
+        // Stop managed child and persist DB BEFORE clearing `_managed_tokens` or kicking WS so a DB failure never leaves dirty state.
+        let mut revealed_token: Option<String> = None;
+        let mut pending_managed_tok: Option<Option<String>> = None;
+        let mut kick_reason: Option<&'static str> = None;
         if row.mode == "managed" {
             if self.store.kv_get("_managed_tokens", &row.id).ok().flatten().is_none() {
                 let (raw_token, token_hash, token_prefix) = ycp::generate_token(&row.id);
                 row.token_hash = token_hash;
                 row.token_prefix = token_prefix;
-                let _ = self.store.kv_set("_managed_tokens", &row.id, Some(&raw_token));
+                pending_managed_tok = Some(Some(raw_token));
                 if prev_mode != "managed" {
-                    self.ycp.kick(&row.id, "Connector switched to managed mode");
+                    kick_reason = Some("Connector switched to managed mode");
                 }
             }
         } else if prev_mode == "managed" {
-            let _ = self.store.kv_set("_managed_tokens", &row.id, None);
+            let (raw_token, token_hash, token_prefix) = ycp::generate_token(&row.id);
+            row.token_hash = token_hash;
+            row.token_prefix = token_prefix;
+            pending_managed_tok = Some(None);
+            kick_reason = Some("Connector switched to standalone mode");
+            revealed_token = Some(raw_token);
         }
         row.updated_at = now_ms();
         self.store.save_external_connector(&row)?;
 
+        if !(row.enabled && row.mode == "managed" && !row.command.is_empty()) {
+            self.ycp.stop_managed(&row.id);
+        }
+        if let Some(tok_opt) = pending_managed_tok {
+            let _ = self.store.kv_set("_managed_tokens", &row.id, tok_opt.as_deref());
+        }
+        if let Some(reason) = kick_reason {
+            self.ycp.kick(&row.id, reason);
+        }
         if row.enabled && row.mode == "managed" && !row.command.is_empty() {
             let raw_tok = self.store.kv_get("_managed_tokens", &row.id).ok().flatten();
             self.ycp.start_managed(self.arc(), row.clone(), raw_tok);
-        } else {
-            self.ycp.stop_managed(&row.id);
-            if !row.enabled {
-                self.ycp.kick(&row.id, "Connector disabled");
-            }
+        } else if !row.enabled {
+            self.ycp.kick(&row.id, "Connector disabled");
         }
         self.changed();
         let manifests = ycp::discover_local_manifests(&self.backend.data_dir(), None);
-        Ok(json!({ "connector": self.redacted_connector(&row, &manifests) }))
+        let mut out = json!({ "connector": self.redacted_connector(&row, &manifests) });
+        if let Some(tok) = revealed_token {
+            out["token"] = json!(tok);
+            out["gateway"] = json!(self.ycp.status());
+        }
+        Ok(out)
     }
 }
 
@@ -2067,8 +2108,33 @@ fn is_allowed_git_source(source: &str) -> bool {
     false
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
+const MAX_COPY_DIR_DEPTH: usize = 32;
+
+fn is_reparse_or_symlink(path: &Path, ft: &std::fs::FileType) -> bool {
+    if ft.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    false
+}
+
+fn copy_dir_filtered(src: &Path, dst: &Path, depth: usize) -> Result<()> {
+    if depth > MAX_COPY_DIR_DEPTH {
+        bail!("Connector directory nesting exceeds maximum depth ({MAX_COPY_DIR_DEPTH})");
+    }
     std::fs::create_dir_all(dst)?;
+    let canon_dst = std::fs::canonicalize(dst).ok();
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -2077,13 +2143,18 @@ fn copy_dir_filtered(src: &Path, dst: &Path) -> Result<()> {
             continue;
         }
         let ft = entry.file_type()?;
-        if ft.is_symlink() {
+        let from = entry.path();
+        if is_reparse_or_symlink(&from, &ft) {
             continue;
         }
-        let from = entry.path();
+        if let Some(ref cd) = canon_dst {
+            if std::fs::canonicalize(&from).ok().as_ref() == Some(cd) {
+                continue;
+            }
+        }
         let to = dst.join(&name);
         if ft.is_dir() {
-            copy_dir_filtered(&from, &to)?;
+            copy_dir_filtered(&from, &to, depth + 1)?;
         } else if ft.is_file() {
             std::fs::copy(&from, &to)?;
         }

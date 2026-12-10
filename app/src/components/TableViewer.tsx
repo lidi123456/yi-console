@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { openFileLink } from '../chatFiles';
-import type { ImgCtx } from '../chatImages';
+import { hydrateImages, type ImgCtx } from '../chatImages';
 import { getT, useLang } from '../i18n';
 import { toast } from '../store';
 import { cloneCleanTable, copyTableElement, enhanceTables, fitTables } from '../tableEnhance';
@@ -32,6 +32,7 @@ export function TableViewer({
 }) {
   useLang();
   useBack(true, onClose);
+  const bgRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const closeBtn = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState(false);
@@ -49,7 +50,12 @@ export function TableViewer({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.isComposing) return;
+      if (e.key !== 'Escape' || e.isComposing || e.keyCode === 229) return;
+      // Yield Escape to any higher-layer overlay (Lightbox, Palette, Dialog, ContextMenu, Upgrade)
+      // rendered above TableViewer regardless of React portal DOM order.
+      if (document.querySelector('.lightbox, .palette-scrim, .modal-bg.dlg-bg, .ctx-menu, .ctx-scrim, .upgrade-bg')) {
+        return;
+      }
       e.preventDefault();
       e.stopImmediatePropagation();
       onClose();
@@ -63,6 +69,13 @@ export function TableViewer({
     if (!host) return;
     const cloned = cloneCleanTable(table);
     host.replaceChildren(cloned);
+    // Cloned `.md-rimg` placeholders lose their JS onclick listeners; clear data-done so hydrateImages rebinds them
+    host.querySelectorAll<HTMLElement>('span.md-rimg').forEach((el) => {
+      if (!el.querySelector('img')) {
+        delete el.dataset.done;
+      }
+    });
+    hydrateImages(host, ctx);
     enhanceTables(host, undefined, false);
     let prevW = host.clientWidth;
     const ro = new ResizeObserver(() => {
@@ -76,7 +89,7 @@ export function TableViewer({
       ro.disconnect();
       host.replaceChildren();
     };
-  }, [table]);
+  }, [table, ctx]);
 
   const onCopy = async () => {
     const live = hostRef.current?.querySelector<HTMLTableElement>('table') ?? table;
@@ -91,6 +104,7 @@ export function TableViewer({
 
   return createPortal(
     <div
+      ref={bgRef}
       className="table-viewer-bg"
       role="dialog"
       aria-modal="true"

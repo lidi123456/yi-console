@@ -336,7 +336,7 @@ export function toggleDraftCheckboxLine(draft: NoteDraft, lineNumber1Based: numb
   if (idx < 0 || idx >= lines.length) return draft;
   const line = lines[idx];
   const nextLine = line.replace(
-    /^(\s*(?:[-*+]|\d+[.)])\s+\[)[ xX](\])/,
+    /^(\s*(?:>\s*)*(?:[-*+]|\d+[.)])\s+\[)[ xX](\])/,
     `$1${checked ? 'x' : ' '}$2`,
   );
   if (nextLine === line) return draft;

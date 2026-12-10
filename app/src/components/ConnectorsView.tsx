@@ -55,7 +55,7 @@ import {
 } from './ConnectAppModal';
 
 const t = getT('bots');
-const ALL_SCOPES = ['inbox:write', 'outbox:write', 'mcp:expose', 'interactions:resolve'] as const;
+const ALL_SCOPES = ['inbox:write', 'outbox:write', 'mcp:expose', 'interactions:resolve', 'resources:read'] as const;
 const DEV_MODE_KEY = 'conn-dev-mode';
 
 async function copyClip(text: string, label: string) {
@@ -842,7 +842,11 @@ function CustomConnectorModal({
     setBusy(true);
     try {
       if (isEdit && initial) {
-        await botCall('connectors.update', {
+        const res = await botCall<{
+          connector?: ExternalConnector;
+          token?: string;
+          gateway?: { url: string };
+        }>('connectors.update', {
           id: initial.id,
           name: name.trim(),
           mode,
@@ -851,8 +855,17 @@ function CustomConnectorModal({
           cwd: cwd.trim(),
           config: parsedConfig,
         });
-        toast(t('saved'), 'info');
-        onSaved();
+        if (mode === 'standalone' && res?.token) {
+          onSaved({
+            connectorId: initial.id,
+            name: name.trim(),
+            token: res.token,
+            gatewayUrl: res.gateway?.url ?? '',
+          });
+        } else {
+          toast(t('saved'), 'info');
+          onSaved();
+        }
       } else {
         const res = await botCall<{
           connector: ExternalConnector;
@@ -1232,7 +1245,7 @@ function ExternalDetailModal({
                       <dd className="muted small">{live.capabilities.map(capLabel).join(' · ')}</dd>
                     </>
                   )}
-                  {(devMode || (c.mode === 'standalone' && !group)) && (
+                  {(devMode || c.mode === 'standalone') && (
                     <>
                       <dt>{t('connectorIdReadOnly')}</dt>
                       <dd className="mono small">{c.id}</dd>
@@ -1280,7 +1293,7 @@ function ExternalDetailModal({
                     {t('disconnectConn')}
                   </button>
                 )}
-                {(devMode || (c.mode === 'standalone' && !group)) && (
+                {(devMode || c.mode === 'standalone') && (
                   <button type="button" className="btn small" onClick={() => onRotateToken(c)}>
                     <Icon name="key" size={12} /> {t('rotateToken')}
                   </button>

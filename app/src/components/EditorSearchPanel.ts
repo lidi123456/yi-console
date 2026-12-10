@@ -473,21 +473,22 @@ function createEditorSearchPanel(view: EditorView): Panel {
     // Never intercept IME confirmation keys (macOS WebKit may fire keyCode 229 after compositionend)
     if (e.isComposing || e.keyCode === 229) return;
 
-    if (e.altKey && !e.ctrlKey && !e.metaKey) {
+    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       const k = e.key.toLowerCase();
-      if (k === 'c') {
+      // On macOS Option+C/W/R produces ç/∑/®; match those exact glyphs (never physical e.code on AZERTY Option+Z or Dvorak Alt+,)
+      if (k === 'c' || (IS_MAC && k === 'ç')) {
         e.preventDefault();
         caseSensitive = !caseSensitive;
         commit(true);
         return;
       }
-      if (k === 'w') {
+      if (k === 'w' || (IS_MAC && k === '∑')) {
         e.preventDefault();
         wholeWord = !wholeWord;
         commit(true);
         return;
       }
-      if (k === 'r') {
+      if (k === 'r' || (IS_MAC && k === '®')) {
         e.preventDefault();
         regexp = !regexp;
         commit(true);

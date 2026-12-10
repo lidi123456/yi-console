@@ -214,6 +214,10 @@ export function NoteGraphView({ vaultId, focusPath, src, version, onOpenNote }: 
   const handlePointerUp = () => {
     if (dragRef.current?.kind === 'node' && dragRef.current.moved) {
       suppressClickRef.current = true;
+      // Clear on the next macrotask so a drag ending outside the node never poisons a later legitimate click
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
     }
     dragRef.current = null;
   };
@@ -328,7 +332,8 @@ export function NoteGraphView({ vaultId, focusPath, src, version, onOpenNote }: 
                     onMouseLeave={() => setHoveredPath((cur) => (cur === nd.path ? null : cur))}
                     onPointerDown={(e) => {
                       e.stopPropagation();
-                      svgRef.current?.setPointerCapture(e.pointerId);
+                      suppressClickRef.current = false;
+                      e.currentTarget.setPointerCapture(e.pointerId);
                       dragRef.current = {
                         kind: 'node',
                         path: nd.path,

@@ -1201,7 +1201,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       if (e.isComposing || e.keyCode === 229) return;
       const hasModal = Boolean(
         document.querySelector(
-          '.excalidraw-modal-bg, .notes-qc-modal, .notes-history-modal, .notes-settings-modal, .modal.dlg, .notes-qs-modal',
+          '.modal, .modal-bg, .ui-modal, .excalidraw-modal-bg, .palette-scrim, .lightbox, .ctx-scrim, [role="dialog"]',
         ),
       );
 
@@ -1257,17 +1257,17 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
       if ((e.key === '\\' || e.code === 'Backslash') && !e.shiftKey && !hasModal) {
         e.preventDefault();
         setListCollapsed((v) => !v);
-      } else if (k === 'o' && !e.shiftKey) {
+      } else if (k === 'o' && !e.shiftKey && !hasModal) {
         e.preventDefault();
         openQuickSwitcher();
-      } else if (k === 'e' && !e.shiftKey) {
+      } else if (k === 'e' && !e.shiftKey && !hasModal) {
         e.preventDefault();
         setEditorMode((cur) => {
           const next: NoteEditorMode = cur === 'live' ? 'source' : 'live';
           lsSet('notes-ed-mode', next);
           return next;
         });
-      } else if (k === 'j' && !e.shiftKey) {
+      } else if (k === 'j' && !e.shiftKey && !hasModal) {
         e.preventDefault();
         toggleRightDock('ai');
       } else if (k === 't' && e.shiftKey && !hasModal) {
@@ -1617,6 +1617,9 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     if (permanent && !(await askConfirm({ title: t('deletePermanentConfirm', { title: meta.title }), danger: true }))) {
       return;
     }
+    // Cancel any debounced autosave targeting this note before deleting it so it won't fire notes.save after deletion
+    primaryPaneRef.current?.cancelPendingSave(meta.path);
+    secondaryPaneRef.current?.cancelPendingSave(meta.path);
     try {
       const res = await notesCall<{ undoId?: string }>(
         'notes.delete',
@@ -1729,16 +1732,20 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
   const handleOpenWikilink = async (target: string, opts?: { newTab?: boolean }, pane?: NotePaneId) => {
     const rawTarget = target.trim();
     if (!rawTarget) return;
-    const clean = rawTarget.toLowerCase();
+    // Strip optional Obsidian `#Heading` or `#^block` anchor before resolving or creating the target note
+    const hashIdx = rawTarget.indexOf('#');
+    const pageTarget = (hashIdx >= 0 ? rawTarget.slice(0, hashIdx) : rawTarget).trim();
+    if (!pageTarget) return;
+    const clean = pageTarget.toLowerCase();
     const cleanNoMd = clean.replace(/\.md$/, '');
     const paneDetail = pane === 'secondary' ? secondaryDetail : pane === 'primary' ? primaryDetail : activeDetail;
 
     // 1. Prefer backend-resolved outlink path from the active note detail
-    const resolvedOutlink = paneDetail?.outlinks.find(
-      (o) =>
-        o.resolvedPath &&
-        (o.target.trim().toLowerCase() === clean || o.target.trim().toLowerCase().replace(/\.md$/, '') === cleanNoMd),
-    );
+    const resolvedOutlink = paneDetail?.outlinks.find((o) => {
+      if (!o.resolvedPath) return false;
+      const ot = o.target.split('#')[0].trim().toLowerCase();
+      return ot === clean || ot.replace(/\.md$/, '') === cleanNoMd;
+    });
     if (resolvedOutlink?.resolvedPath) {
       openNote(resolvedOutlink.resolvedPath, { newTab: opts?.newTab, pane });
       return;
@@ -1770,7 +1777,16 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
     }
 
     try {
-      const res = await notesCall<{ note: NoteDetail }>('notes.create', { vaultId, title: rawTarget }, src);
+      const normalized = pageTarget.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\.md$/i, '');
+      const slashIdx = normalized.lastIndexOf('/');
+      const folder = slashIdx > 0 ? normalized.slice(0, slashIdx) : undefined;
+      const title = slashIdx >= 0 ? normalized.slice(slashIdx + 1).trim() : normalized;
+      if (!title) return;
+      const res = await notesCall<{ note: NoteDetail }>(
+        'notes.create',
+        { vaultId, ...(folder ? { folder } : {}), title, openIfExists: true },
+        src,
+      );
       registerLocalNote(res.note.meta);
       openNote(res.note.meta.path, { newTab: opts?.newTab, pane });
     } catch (e) {
@@ -2364,46 +2380,38 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
 
   const openNoteContextMenu = (e: React.MouseEvent, n: NoteMeta) => {
     const pos = { clientX: e.clientX, clientY: e.clientY };
+    if (n.inTrash) {
+      openMenu(e, [
+        { label: t('restoreNote'), icon: 'undo', run: () => void handleRestore(n) },
+        { label: t('deletePermanent'), icon: 'trash', danger: true, run: () => void handleDelete(n, true) },
+      ]);
+      return;
+    }
     openMenu(e, [
-      ...(!n.inTrash
-        ? [
-            { label: t('openInNewTab'), icon: 'external', run: () => openNote(n.path, { newTab: true, pane: 'primary' }) },
-            ...(!narrow
-              ? [{ label: t('openInSplit'), icon: 'columns', run: () => openNote(n.path, { inSplit: true }) }]
-              : []),
-            '-' as const,
-          ]
-        : []),
+      { label: t('openInNewTab'), icon: 'external', run: () => openNote(n.path, { newTab: true, pane: 'primary' }) },
+      ...(!narrow ? [{ label: t('openInSplit'), icon: 'columns', run: () => openNote(n.path, { inSplit: true }) }] : []),
+      '-',
       {
         label: n.pinned ? t('unpinNote') : t('pinNote'),
         icon: 'pin',
         run: () => void notesCall('notes.save', { vaultId, path: n.path, properties: { pinned: n.pinned ? null : true } }, src),
       },
-      ...(!n.inTrash
-        ? [
-            { label: t('renameNote'), icon: 'edit', run: () => void handleRenameNotePrompt(n) },
-            { label: t('duplicateNote'), icon: 'copy', run: () => void handleDuplicateNote(n) },
-            { label: t('moveToFolder'), icon: 'folder', run: () => openMoveNoteMenu(pos, n) },
-            {
-              label: t('copyWikilink'),
-              icon: 'link',
-              run: () => void writeClipboard(`[[${n.title}]]`).then(() => toast(t('copiedText'))),
-            },
-            {
-              label: t('copyPath'),
-              icon: 'file',
-              run: () => void writeClipboard(n.path).then(() => toast(t('copiedText'))),
-            },
-          ]
-        : []),
+      { label: t('renameNote'), icon: 'edit', run: () => void handleRenameNotePrompt(n) },
+      { label: t('duplicateNote'), icon: 'copy', run: () => void handleDuplicateNote(n) },
+      { label: t('moveToFolder'), icon: 'folder', run: () => openMoveNoteMenu(pos, n) },
+      {
+        label: t('copyWikilink'),
+        icon: 'link',
+        run: () => void writeClipboard(`[[${n.title}]]`).then(() => toast(t('copiedText'))),
+      },
+      {
+        label: t('copyPath'),
+        icon: 'file',
+        run: () => void writeClipboard(n.path).then(() => toast(t('copiedText'))),
+      },
       { label: t('dispatchNewSession'), icon: 'spark', run: () => dispatchNoteToNewSession(n, false) },
       '-',
-      n.inTrash
-        ? { label: t('restoreNote'), icon: 'undo', run: () => void handleRestore(n) }
-        : { label: t('deleteNote'), icon: 'trash', danger: true, run: () => void handleDelete(n, false) },
-      ...(n.inTrash
-        ? [{ label: t('deletePermanent'), icon: 'trash', danger: true, run: () => void handleDelete(n, true) }]
-        : []),
+      { label: t('deleteNote'), icon: 'trash', danger: true, run: () => void handleDelete(n, false) },
     ]);
   };
 
@@ -2516,9 +2524,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         draggable={!n.inTrash}
         onDragStart={(e) => onNoteDragStart(e, n)}
         onDragEnd={onNoteDragEnd}
-        onClick={(e) => openNote(n.path, { newTab: e.metaKey || e.ctrlKey })}
+        onClick={(e) => {
+          if (n.inTrash) {
+            openNoteContextMenu(e, n);
+            return;
+          }
+          openNote(n.path, { newTab: e.metaKey || e.ctrlKey });
+        }}
         onAuxClick={(e) => {
-          if (e.button === 1) {
+          if (e.button === 1 && !n.inTrash) {
             e.preventDefault();
             openNote(n.path, { newTab: true });
           }
@@ -2615,9 +2629,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         draggable={!n.inTrash}
         onDragStart={(e) => onNoteDragStart(e, n)}
         onDragEnd={onNoteDragEnd}
-        onClick={(e) => openNote(n.path, { newTab: e.metaKey || e.ctrlKey })}
+        onClick={(e) => {
+          if (n.inTrash) {
+            openNoteContextMenu(e, n);
+            return;
+          }
+          openNote(n.path, { newTab: e.metaKey || e.ctrlKey });
+        }}
         onAuxClick={(e) => {
-          if (e.button === 1) {
+          if (e.button === 1 && !n.inTrash) {
             e.preventDefault();
             openNote(n.path, { newTab: true });
           }
@@ -2651,9 +2671,15 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         draggable={!n.inTrash}
         onDragStart={(e) => onNoteDragStart(e, n)}
         onDragEnd={onNoteDragEnd}
-        onClick={(e) => openNote(n.path, { newTab: e.metaKey || e.ctrlKey })}
+        onClick={(e) => {
+          if (n.inTrash) {
+            openNoteContextMenu(e, n);
+            return;
+          }
+          openNote(n.path, { newTab: e.metaKey || e.ctrlKey });
+        }}
         onAuxClick={(e) => {
-          if (e.button === 1) {
+          if (e.button === 1 && !n.inTrash) {
             e.preventDefault();
             openNote(n.path, { newTab: true });
           }
@@ -2726,12 +2752,16 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
         active: scope.kind === 'inbox',
         run: () => setScope({ kind: 'inbox' }),
       },
-      {
-        label: `${t('trash')} (${listData?.counts.trash ?? 0})`,
-        icon: 'trash',
-        active: scope.kind === 'trash',
-        run: () => setScope({ kind: 'trash' }),
-      },
+      ...(displayMode !== 'kanban'
+        ? [
+            {
+              label: `${t('trash')} (${listData?.counts.trash ?? 0})`,
+              icon: 'trash',
+              active: scope.kind === 'trash',
+              run: () => setScope({ kind: 'trash' }),
+            },
+          ]
+        : []),
       ...((listData?.projects.length ?? 0) > 0
         ? [
             '-' as const,
@@ -2824,7 +2854,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
             </div>
 
             <NotesKanban
-              notes={visibleNotes}
+              notes={visibleNotes.filter((n) => !n.inTrash)}
               onOpenNote={(p) => openNote(p, { newTab: true, pane: 'primary' })}
               onMoveStatus={async (note, nextStatus) => {
                 try {
@@ -2935,6 +2965,7 @@ export function NotesView({ vaultId: initVaultId, path: initPath, src: initSrc }
                       type="button"
                       className="nl-quick-btn"
                       onClick={() => {
+                        if (scope.kind === 'trash') setScope({ kind: 'all' });
                         setDisplayMode('kanban');
                         lsSet('notes-view-mode', 'kanban');
                       }}

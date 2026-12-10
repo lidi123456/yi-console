@@ -172,7 +172,9 @@ impl Hub {
         self.clear_auto_resume_paused_and_tripped(id);
         self.desktop.resume_if_paused(id);
         self.browsers.resume_if_paused(id);
-        let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission);
+        let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+            || (info.status == SessionStatus::Starting
+                && info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()));
         if info.tool == ToolKind::Cursor {
             if let Some(res) = self.accounts.resolve(ToolKind::Cursor, info.account_id.as_deref()) {
                 if res.auth_kind == AccountAuthKind::Oauth {
@@ -906,12 +908,24 @@ impl Hub {
         };
         let text = item.text.clone();
         if action == "remove" {
-            self.remove_images(id, &item.images);
             self.sync_queue(&rt);
-            return Ok(json!({ "text": text }));
+            // Release delivery_lock before reading/base64-encoding attached images from disk so other operations aren't stalled.
+            drop(_delivery);
+            let images: Vec<Value> = item
+                .images
+                .iter()
+                .filter_map(|r| self.image(id, &r.id).ok())
+                .collect();
+            let payload = json!({ "text": text, "images": images });
+            self.remove_images(id, &item.images);
+            return Ok(payload);
         }
-        let status = rt.info.lock().unwrap().status;
-        let busy = matches!(status, SessionStatus::Running | SessionStatus::WaitingPermission);
+        let busy = {
+            let i = rt.info.lock().unwrap();
+            matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                || (i.status == SessionStatus::Starting
+                    && i.turn.as_ref().is_some_and(|t| t.ended_at.is_none()))
+        };
         match self.running_tx(&rt) {
             Some(tx) if busy => {
                 rt.queue.lock().unwrap().push_front(Queued { now: true, ..item });
@@ -996,21 +1010,63 @@ impl Hub {
                 self.run_deferred_enter_worktree(sid, &rt, req, limited);
                 return;
             }
-            if std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
-                if let Err(e) = self.relaunch(&rt) {
-                    let detail = ErrorDetail::new("session.restartFailed")
-                        .param_cause("cause", error_detail_of(&e), e.to_string());
-                    self.emit(sid, 0, EventBody::error_coded(detail, format!("Failed to restart session: {e}")));
+            let needs_relaunch = rt.proc.lock().unwrap().restart_pending;
+            let run_relaunch_and_drain = || -> (Option<anyhow::Error>, Option<anyhow::Error>) {
+                let mut restart_err: Option<anyhow::Error> = None;
+                let mut dispatch_err: Option<anyhow::Error> = None;
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                let idle = rt.info.lock().unwrap().status == SessionStatus::Idle;
+                if !idle || self.alive(sid, gen).is_none() || rt.busy_transition_error().is_some() {
+                    return (None, None);
                 }
+                if std::mem::take(&mut rt.proc.lock().unwrap().restart_pending) {
+                    if let Err(e) = self.relaunch(&rt) {
+                        // Restore restart_pending and hold queued messages instead of dispatching them to the stale pre-restart process
+                        rt.proc.lock().unwrap().restart_pending = true;
+                        restart_err = Some(e);
+                    }
+                }
+                // `relaunch` sets status to `Starting` (and `emit_user_message` transitions `Starting` -> `Running`
+                // when starting a turn); keep holding `delivery_lock` so no concurrent turn starts before the queued item is dispatched.
+                if restart_err.is_none()
+                    && !rt.deleted.load(std::sync::atomic::Ordering::Acquire)
+                    && rt.busy_transition_error().is_none()
+                {
+                    dispatch_err = self.dispatch_next_queued_locked(&rt, limited, was_interrupted);
+                }
+                (restart_err, dispatch_err)
+            };
+            // On multi-threaded Tokio runtimes, avoid starving async worker threads while holding `delivery_lock`
+            // across blocking `relaunch` (spec building + process spawn).
+            let (restart_err, dispatch_err) = if needs_relaunch
+                && tokio::runtime::Handle::try_current()
+                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            {
+                tokio::task::block_in_place(run_relaunch_and_drain)
+            } else {
+                run_relaunch_and_drain()
+            };
+            if let Some(e) = restart_err {
+                let detail = ErrorDetail::new("session.restartFailed")
+                    .param_cause("cause", error_detail_of(&e), e.to_string());
+                self.emit(sid, 0, EventBody::error_coded(detail, format!("Failed to restart session: {e}")));
+            } else if let Some(e) = dispatch_err {
+                let detail = ErrorDetail::new("session.sendQueuedFailed")
+                    .param_cause("cause", error_detail_of(&e), e.to_string());
+                self.emit(sid, 0, EventBody::error_coded(detail, format!("Failed to send queued message: {e}")));
             }
-        } else if rt.turn.lock().unwrap().pending_enter_worktree.is_some() {
-            // Keep queued messages held until background tasks settle and `restart_when_settled` migrates
-            // the session into the new worktree, rather than dispatching them into the old main repo.
+            return;
+        } else if rt.turn.lock().unwrap().pending_enter_worktree.is_some()
+            || rt.proc.lock().unwrap().restart_pending
+        {
+            // Keep queued messages held until background tasks settle and `restart_when_settled` migrates/relaunches
+            // the session, rather than dispatching them into the old process or main repo.
             return;
         }
         let err = {
             let _delivery = rt.delivery_lock.lock().unwrap();
-            if self.alive(sid, gen).is_none() || rt.busy_transition_error().is_some() {
+            let idle = rt.info.lock().unwrap().status == SessionStatus::Idle;
+            if !idle || self.alive(sid, gen).is_none() || rt.busy_transition_error().is_some() {
                 return;
             }
             self.dispatch_next_queued_locked(&rt, limited, was_interrupted)

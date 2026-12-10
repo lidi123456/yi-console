@@ -39,7 +39,13 @@ pub fn normalize_rel_path(rel: &str) -> Result<String> {
     }
     let mut parts: Vec<&str> = Vec::new();
     for seg in trimmed.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.trim_end_matches(['.', ' ']).is_empty()
+            || seg.contains(':')
+            || seg.contains('\0')
+        {
             bail!(AppError::coded(
                 error_codes::INVALID_PARAMS,
                 "notes.invalidPath",
@@ -49,6 +55,35 @@ pub fn normalize_rel_path(rel: &str) -> Result<String> {
         parts.push(seg);
     }
     Ok(parts.join("/"))
+}
+
+/// Returns true if a single path segment targets a reserved vault metadata folder (`.git`, `.obsidian`, `.yi-notes`, or `.trash`),
+/// handling case-insensitivity, Windows trailing dot/space normalization (e.g. `.obsidian.`), and NTFS 8.3 short aliases (e.g. `.OBSID~1`).
+fn is_reserved_segment(seg: &str, allow_trash: bool) -> bool {
+    let trimmed = seg.trim_end_matches(['.', ' ']);
+    if trimmed.eq_ignore_ascii_case(".git")
+        || trimmed.eq_ignore_ascii_case(".obsidian")
+        || trimmed.eq_ignore_ascii_case(".yi-notes")
+        || (!allow_trash && trimmed.eq_ignore_ascii_case(".trash"))
+    {
+        return true;
+    }
+    // Reject Windows NTFS 8.3 short-name aliases for hidden reserved directories.
+    // Real NTFS strips leading dots (e.g. `OBSIDI~1`, `YI-NOT~1`, `TRASH~1`, `GIT~1`); also block dot-prefixed forms.
+    if trimmed.contains('~') {
+        let upper = trimmed.to_ascii_uppercase();
+        let base = upper.trim_start_matches('.');
+        if let Some((prefix, suffix)) = base.split_once('~') {
+            let digits_only = !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit());
+            if digits_only
+                && (matches!(prefix, "OBSIDI" | "OBSID" | "YI-NOT" | "YI-NO" | "YINOTE" | "YINOT" | "GIT")
+                    || (!allow_trash && prefix == "TRASH"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Normalize a vault-relative Markdown note path and enforce the `.md` extension.
@@ -148,10 +183,12 @@ pub fn sanitize_filename(title: &str) -> String {
     }
 }
 
-/// Ensure `target` resolves strictly inside `vault_root` (checks canonicalized parent when target doesn't exist yet).
+/// Ensure `target` resolves strictly inside `vault_root` (blocks reserved folders, symlinks/dangling symlinks
+/// escaping the vault or redirecting into reserved folders, and Windows drive/trailing-dot tricks).
 pub fn resolve_in_vault(vault_root: &Path, rel: &str, allow_trash: bool) -> Result<PathBuf> {
     let clean = normalize_rel_path(rel)?;
-    if !allow_trash && (clean == ".trash" || clean.starts_with(".trash/")) {
+    let lower_first = clean.split('/').next().unwrap_or("").trim_end_matches(['.', ' ']);
+    if !allow_trash && lower_first.eq_ignore_ascii_case(".trash") {
         bail!(AppError::coded(
             error_codes::INVALID_PARAMS,
             "notes.invalidPath",
@@ -159,7 +196,7 @@ pub fn resolve_in_vault(vault_root: &Path, rel: &str, allow_trash: bool) -> Resu
         ));
     }
     for seg in clean.split('/') {
-        if seg == ".git" || seg == ".obsidian" || seg == ".yi-notes" {
+        if is_reserved_segment(seg, allow_trash) {
             bail!(AppError::coded(
                 error_codes::INVALID_PARAMS,
                 "notes.invalidPath",
@@ -177,22 +214,67 @@ pub fn resolve_in_vault(vault_root: &Path, rel: &str, allow_trash: bool) -> Resu
     let mut full = canon_root.clone();
     for seg in clean.split('/') {
         full.push(seg);
+        // Inspect every existing prefix via symlink_metadata so dangling symlinks and in-vault symlinks
+        // pointing into `.obsidian`/`.trash`/`.git` or outside the vault are caught immediately.
+        if let Ok(md) = std::fs::symlink_metadata(&full) {
+            if md.file_type().is_symlink() {
+                let target = std::fs::canonicalize(&full).map_err(|_| {
+                    AppError::forbidden("notes.pathEscape", "Path escapes vault root")
+                })?;
+                if !target.starts_with(&canon_root) {
+                    bail!(AppError::forbidden(
+                        "notes.pathEscape",
+                        "Path escapes vault root",
+                    ));
+                }
+                if let Ok(rel_target) = target.strip_prefix(&canon_root) {
+                    for comp in rel_target.components() {
+                        if let Component::Normal(os) = comp {
+                            let s = os.to_string_lossy();
+                            if is_reserved_segment(&s, allow_trash) {
+                                bail!(AppError::coded(
+                                    error_codes::INVALID_PARAMS,
+                                    "notes.invalidPath",
+                                    format!("Access to reserved folder '{s}' is forbidden"),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    // Check symlink containment on the deepest existing ancestor
+    // Check canonicalized deepest existing ancestor for containment and reserved-folder redirection
     let mut check = full.as_path();
-    while !check.exists() {
+    while std::fs::symlink_metadata(check).is_err() {
         match check.parent() {
             Some(p) => check = p,
             None => break,
         }
     }
-    if check.exists() {
-        let canon_existing = std::fs::canonicalize(check)?;
+    if std::fs::symlink_metadata(check).is_ok() {
+        let canon_existing = std::fs::canonicalize(check).map_err(|_| {
+            AppError::forbidden("notes.pathEscape", "Path escapes vault root")
+        })?;
         if !canon_existing.starts_with(&canon_root) {
             bail!(AppError::forbidden(
                 "notes.pathEscape",
                 "Path escapes vault root",
             ));
+        }
+        if let Ok(rel_canon) = canon_existing.strip_prefix(&canon_root) {
+            for comp in rel_canon.components() {
+                if let Component::Normal(os) = comp {
+                    let s = os.to_string_lossy();
+                    if is_reserved_segment(&s, allow_trash) {
+                        bail!(AppError::coded(
+                            error_codes::INVALID_PARAMS,
+                            "notes.invalidPath",
+                            format!("Access to reserved folder '{s}' is forbidden"),
+                        ));
+                    }
+                }
+            }
         }
     }
     // Also reject any `..` components defensively

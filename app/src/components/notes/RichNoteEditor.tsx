@@ -32,13 +32,14 @@ import {
   useRef,
   useState,
 } from 'react';
+import { allowWebImage, isWebImageAllowed } from '../../chatImages';
 import { writeClipboard } from '../../clipboard';
 import { getT, useLang } from '../../i18n';
 import { loadKatex } from '../../math';
 import { renderDiagram } from '../../mermaid';
 import { loadNoteAssetUrl, notesCall, type NoteDetail, type NoteMeta } from '../../notes';
 import { errorToast, toast } from '../../store';
-import { isAppDark } from '../../theme';
+import { useTheme } from '../../theme';
 import { Icon } from '../Icon';
 import { imageMenu } from '../ImageMenu';
 import { openImage } from '../Lightbox';
@@ -168,19 +169,44 @@ const RichEditorCtx = createContext<RichEditorContextValue>({
 // Custom Atom NodeViews: Excalidraw Whiteboard, Vault Image, Mermaid, Math, Wikilink
 // ---------------------------------------------------------------------------
 
+function webImgHost(src: string): string {
+  try {
+    return new URL(src).host || src;
+  } catch {
+    return src;
+  }
+}
+
+const tImg = getT('chatImages');
+
 function WhiteboardNodeView({ node, deleteNode, selected }: NodeViewProps) {
   useLang();
   const ctx = useContext(RichEditorCtx);
   const src = String(node.attrs.src ?? '');
   const alt = String(node.attrs.alt ?? '');
+  const isRemote = /^https?:\/\//i.test(src);
+  const isInlineData = /^(?:data:image\/|blob:)/i.test(src);
+  const [webAllowedNow, setWebAllowedNow] = useState(() => (isRemote ? isWebImageAllowed(src) : false));
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    setWebAllowedNow(isRemote ? isWebImageAllowed(src) : false);
+  }, [isRemote, src]);
+
+  useEffect(() => {
     let alive = true;
     setFailed(false);
-    if (!src || /^https?:\/\//i.test(src)) {
-      setUrl(src || null);
+    if (!src) {
+      setUrl(null);
+      return;
+    }
+    if (isInlineData) {
+      setUrl(src);
+      return;
+    }
+    if (isRemote) {
+      setUrl(webAllowedNow ? src : null);
       return;
     }
     void loadNoteAssetUrl(ctx.vaultId, src, isDraftNotePath(ctx.notePath) ? undefined : ctx.notePath, ctx.notesSrc).then((u) => {
@@ -191,7 +217,7 @@ function WhiteboardNodeView({ node, deleteNode, selected }: NodeViewProps) {
     return () => {
       alive = false;
     };
-  }, [ctx.notesSrc, ctx.vaultId, ctx.notePath, src, ctx.assetRev]);
+  }, [ctx.notesSrc, ctx.vaultId, ctx.notePath, src, ctx.assetRev, isInlineData, isRemote, webAllowedNow]);
 
   return (
     <NodeViewWrapper className={`nw-block-wrap ${selected ? 'is-selected' : ''}`} contentEditable={false}>
@@ -206,7 +232,30 @@ function WhiteboardNodeView({ node, deleteNode, selected }: NodeViewProps) {
         }}
       >
         {url ? (
-          <img className="cm-lp-img cm-lp-board-img" src={url} alt={alt || t('whiteboardAlt')} draggable={false} />
+          <img
+            className="cm-lp-img cm-lp-board-img"
+            src={url}
+            alt={alt || t('whiteboardAlt')}
+            referrerPolicy="no-referrer"
+            draggable={false}
+          />
+        ) : isRemote && !webAllowedNow ? (
+          <button
+            type="button"
+            className="md-rimg-ph"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              allowWebImage(src);
+              setWebAllowedNow(true);
+            }}
+          >
+            <span className="md-rimg-icon" aria-hidden="true">
+              <Icon name="image" size={14} />
+            </span>
+            <span className="md-rimg-name">{alt || t('whiteboardAlt')}</span>
+            <span className="md-rimg-hint">{`${webImgHost(src)} · ${tImg('clickToLoad')}`}</span>
+          </button>
         ) : failed ? (
           <span className="cm-lp-img-missing">{`[whiteboard: ${src}]`}</span>
         ) : (
@@ -248,15 +297,30 @@ function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
   const ctx = useContext(RichEditorCtx);
   const src = String(node.attrs.src ?? '');
   const alt = String(node.attrs.alt ?? '');
+  const isRemote = /^https?:\/\//i.test(src);
+  const isInlineData = /^(?:data:image\/|blob:)/i.test(src);
+  const [webAllowedNow, setWebAllowedNow] = useState(() => (isRemote ? isWebImageAllowed(src) : false));
   const [url, setUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    setWebAllowedNow(isRemote ? isWebImageAllowed(src) : false);
+  }, [isRemote, src]);
+
+  useEffect(() => {
     let alive = true;
     setFailed(false);
-    if (!src) return;
-    if (/^https?:\/\//i.test(src)) {
+    if (!src) {
+      setUrl(null);
+      return;
+    }
+    if (isInlineData) {
       setUrl(src);
+      return;
+    }
+    if (isRemote) {
+      // Follow app privacy policy: never auto-fetch external http(s) images in Live Mode before explicit click
+      setUrl(webAllowedNow ? src : null);
       return;
     }
     void loadNoteAssetUrl(ctx.vaultId, src, isDraftNotePath(ctx.notePath) ? undefined : ctx.notePath, ctx.notesSrc).then((u) => {
@@ -267,7 +331,7 @@ function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
     return () => {
       alive = false;
     };
-  }, [ctx.notesSrc, ctx.vaultId, ctx.notePath, src, ctx.assetRev]);
+  }, [ctx.notesSrc, ctx.vaultId, ctx.notePath, src, ctx.assetRev, isInlineData, isRemote, webAllowedNow]);
 
   return (
     <NodeViewWrapper className={`nw-block-wrap ${selected ? 'is-selected' : ''}`} contentEditable={false}>
@@ -278,6 +342,7 @@ function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
             src={url}
             alt={alt}
             title={t('zoomImage')}
+            referrerPolicy="no-referrer"
             draggable={false}
             onClick={(e) => {
               e.stopPropagation();
@@ -289,6 +354,23 @@ function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
               imageMenu(e, url);
             }}
           />
+        ) : isRemote && !webAllowedNow ? (
+          <button
+            type="button"
+            className="md-rimg-ph"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              allowWebImage(src);
+              setWebAllowedNow(true);
+            }}
+          >
+            <span className="md-rimg-icon" aria-hidden="true">
+              <Icon name="image" size={14} />
+            </span>
+            <span className="md-rimg-name">{alt || tImg('image')}</span>
+            <span className="md-rimg-hint">{`${webImgHost(src)} · ${tImg('clickToLoad')}`}</span>
+          </button>
         ) : failed ? (
           <span className="cm-lp-img-missing">{`[img: ${src}]`}</span>
         ) : (
@@ -333,6 +415,7 @@ function ImageNodeView({ node, deleteNode, selected }: NodeViewProps) {
 
 function MermaidNodeView({ node, updateAttributes, deleteNode, selected, getPos }: NodeViewProps) {
   useLang();
+  const [, appDark] = useTheme();
   const ctx = useContext(RichEditorCtx);
   const code = String(node.attrs.code ?? '');
   const [editing, setEditing] = useState(!code.trim());
@@ -348,7 +431,7 @@ function MermaidNodeView({ node, updateAttributes, deleteNode, selected, getPos 
       setSvgUrl(null);
       return;
     }
-    void renderDiagram(trimmed, isAppDark(), 'Inter, sans-serif', 13)
+    void renderDiagram(trimmed, appDark, 'Inter, sans-serif', 13)
       .then((res) => {
         if (!alive) return;
         if (res.svg) {
@@ -366,7 +449,7 @@ function MermaidNodeView({ node, updateAttributes, deleteNode, selected, getPos 
       alive = false;
       if (objUrl) URL.revokeObjectURL(objUrl);
     };
-  }, [code]);
+  }, [code, appDark]);
 
   const nodePos = typeof getPos === 'function' ? getPos() : undefined;
   const isFindHit = typeof nodePos === 'number' && ctx.cardFindHits.has(nodePos);
@@ -524,15 +607,15 @@ function MathNodeView({ node, updateAttributes, deleteNode, selected, getPos }: 
         </div>
         {editing && (
           <div className="nw-inline-src" onClick={(e) => e.stopPropagation()}>
-            <input
-              type="text"
+            <textarea
               className="nw-inline-input mono"
+              rows={Math.max(2, Math.min(8, tex.split('\n').length))}
               value={tex}
               placeholder={t('mathPlaceholder')}
               autoFocus
               onChange={(e) => updateAttributes({ tex: e.target.value })}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === 'Escape') {
+                if (e.key === 'Escape' || ((e.metaKey || e.ctrlKey) && e.key === 'Enter')) {
                   e.preventDefault();
                   setEditing(false);
                 }

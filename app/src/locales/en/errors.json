@@ -1059,7 +1059,7 @@
     "waitingBusy": "{{count}} active session(s) running; will upgrade yi-agentd automatically once finished"
   },
   "url": {
-    "httpOnly": "Only http:// and https:// URLs can be opened",
+    "httpOnly": "Only http://, https://, and mailto: URLs can be opened",
     "openInFrontendOnMobile": "Open links via the frontend on mobile: {{url}}"
   },
   "webtab": {

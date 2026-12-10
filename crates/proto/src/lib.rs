@@ -2024,6 +2024,9 @@ pub struct PendingMemory {
     pub project_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_name: Option<String>,
+    /// Working directory captured when the proposal was queued so approving a first memory for a 0-memory project writes `project.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
     pub id: String,
     #[serde(default)]
     pub title: String,

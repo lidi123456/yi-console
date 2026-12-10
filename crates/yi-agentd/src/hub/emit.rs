@@ -812,7 +812,9 @@ impl Hub {
                         }
                         rt.title_auto.store(true, Ordering::Release);
                     }
-                    if info.status == SessionStatus::Idle {
+                    if info.status == SessionStatus::Idle
+                        || (start_turn && info.status == SessionStatus::Starting)
+                    {
                         info.status = SessionStatus::Running;
                     }
                     changed = true;

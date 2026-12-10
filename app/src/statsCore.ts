@@ -154,27 +154,33 @@ export function fmtTokens(n: number): string {
 }
 
 export function dayKey(d: Date): string {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  return `${String(d.getFullYear()).padStart(4, '0')}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
 function parseDayUtc(day: string): Date {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+  const m = /^(\d{4,})-(\d{2})-(\d{2})$/.exec(day);
   if (!m) return new Date(NaN);
-  return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+  const dt = new Date(0);
+  // Use setUTCFullYear so years 0000-0099 are not shifted to 1900-1999 by Date.UTC
+  dt.setUTCFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  dt.setUTCHours(12, 0, 0, 0);
+  return dt;
 }
 
 export function isValidDay(day: string | undefined): day is string {
   if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
   const dt = parseDayUtc(day);
   if (Number.isNaN(dt.getTime())) return false;
-  const round = `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+  const round = `${String(dt.getUTCFullYear()).padStart(4, '0')}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
   return round === day;
 }
 
 export function shiftDay(day: string, deltaDays: number): string {
   const dt = parseDayUtc(day);
   dt.setUTCDate(dt.getUTCDate() + deltaDays);
-  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+  const y = dt.getUTCFullYear();
+  if (!Number.isFinite(y) || y < 0) return '0000-01-01';
+  return `${String(y).padStart(4, '0')}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
 }
 
 export function dayDiff(from: string, to: string): number {
@@ -559,15 +565,22 @@ export function buildChartBuckets(
   }
 
   if (span <= 420) {
-    // Monday-aligned weekly buckets
+    // Monday-aligned weekly buckets using numeric date differences (avoids 5-digit year lexicographical loops like "10000-01-03" <= "9999-12-31")
     const bucketsMap = new Map<string, { start: string; end: string; byTool: Record<string, number>; total: number }>();
-    let curMon = shiftDay(start, -weekdayMon0(start));
-    while (curMon <= end) {
-      const wEnd = shiftDay(curMon, 6);
-      const visStart = curMon < start ? start : curMon;
-      const visEnd = wEnd > end ? end : wEnd;
+    const startMs = parseDayUtc(start).getTime();
+    const endMs = parseDayUtc(end).getTime();
+    const firstMonMs = startMs - weekdayMon0(start) * 86_400_000;
+    const fmtMs = (ms: number) => {
+      const dt = new Date(ms);
+      return `${String(dt.getUTCFullYear()).padStart(4, '0')}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+    };
+    const MAX_WEEK_BUCKETS = 80;
+    for (let curMs = firstMonMs; curMs <= endMs && bucketsMap.size < MAX_WEEK_BUCKETS; curMs += 7 * 86_400_000) {
+      const wEndMs = curMs + 6 * 86_400_000;
+      const curMon = fmtMs(curMs);
+      const visStart = curMs < startMs ? start : curMon;
+      const visEnd = wEndMs > endMs ? end : fmtMs(wEndMs);
       bucketsMap.set(curMon, { start: visStart, end: visEnd, byTool: {}, total: 0 });
-      curMon = shiftDay(curMon, 7);
     }
     for (const [d, toolMap] of Object.entries(merged.byDayTool)) {
       if (d < start || d > end) continue;
@@ -593,22 +606,54 @@ export function buildChartBuckets(
     return { buckets, max, granularity: 'week' };
   }
 
-  // Monthly buckets for > 420-day ranges
+  // Monthly buckets for > 420-day ranges (using numeric year/month comparisons to avoid 4-digit vs 5-digit
+  // lexicographical bugs such as "10000-01" <= "9999-12", and capping huge empty spans to keep the UI responsive).
+  const parseYm = (ymd: string): [number, number] => {
+    const [y, m] = ymd.slice(0, 7).split('-').map(Number);
+    return [Number.isFinite(y) ? y : 2020, Number.isFinite(m) && m >= 1 && m <= 12 ? m : 1];
+  };
+  const ymIndex = (y: number, m: number) => y * 12 + (m - 1);
+  const fmtYm = (idx: number) => {
+    const y = Math.floor(idx / 12);
+    const m = (idx % 12) + 1;
+    return `${String(y).padStart(4, '0')}-${String(m).padStart(2, '0')}`;
+  };
+  const [startY, startM] = parseYm(start);
+  const [endY, endM] = parseYm(end);
+  let startIdx = ymIndex(startY, startM);
+  let endIdx = ymIndex(endY, endM);
+  const MAX_MONTH_BUCKETS = 120;
+  if (endIdx - startIdx + 1 > MAX_MONTH_BUCKETS) {
+    const [todayY, todayM] = parseYm(isValidDay(today) ? today : dayKey(new Date()));
+    let boundIdx = ymIndex(todayY, todayM);
+    for (const d of Object.keys(merged.byDayTool)) {
+      if (d < start || d > end) continue;
+      const [dy, dm] = parseYm(d);
+      boundIdx = Math.max(boundIdx, ymIndex(dy, dm));
+    }
+    if (startIdx > boundIdx) {
+      // Pure future range with no data: cap forward to MAX_MONTH_BUCKETS rather than collapsing to 1 bucket
+      endIdx = Math.min(endIdx, startIdx + MAX_MONTH_BUCKETS - 1);
+    } else {
+      endIdx = Math.min(endIdx, Math.max(startIdx, boundIdx));
+      if (endIdx - startIdx + 1 > MAX_MONTH_BUCKETS) {
+        // Keep the most recent MAX_MONTH_BUCKETS window up to endIdx
+        startIdx = endIdx - MAX_MONTH_BUCKETS + 1;
+      }
+    }
+  }
   const monthsMap = new Map<string, { byTool: Record<string, number>; total: number }>();
-  let curMonth = start.slice(0, 7);
-  const endMonth = end.slice(0, 7);
-  while (curMonth <= endMonth) {
-    monthsMap.set(curMonth, { byTool: {}, total: 0 });
-    const [y, m] = curMonth.split('-').map(Number);
-    const nextY = m === 12 ? y + 1 : y;
-    const nextM = m === 12 ? 1 : m + 1;
-    curMonth = `${nextY}-${String(nextM).padStart(2, '0')}`;
+  for (let idx = startIdx; idx <= endIdx; idx++) {
+    monthsMap.set(fmtYm(idx), { byTool: {}, total: 0 });
   }
   for (const [d, toolMap] of Object.entries(merged.byDayTool)) {
     if (d < start || d > end) continue;
     const mk = d.slice(0, 7);
-    const bk = monthsMap.get(mk);
-    if (!bk) continue;
+    let bk = monthsMap.get(mk);
+    if (!bk) {
+      bk = { byTool: {}, total: 0 };
+      monthsMap.set(mk, bk);
+    }
     for (const [tool, u] of Object.entries(toolMap)) {
       const v = metricValue(u, metric);
       if (v > 0) {
@@ -617,13 +662,15 @@ export function buildChartBuckets(
       }
     }
   }
-  const buckets: ChartBucket[] = [...monthsMap.entries()].map(([mk, bk]) => ({
-    key: mk,
-    label: mk,
-    rangeText: mk,
-    byTool: bk.byTool,
-    total: bk.total,
-  }));
+  const buckets: ChartBucket[] = [...monthsMap.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([mk, bk]) => ({
+      key: mk,
+      label: mk,
+      rangeText: mk,
+      byTool: bk.byTool,
+      total: bk.total,
+    }));
   const max = Math.max(1e-9, ...buckets.map((x) => x.total));
   return { buckets, max, granularity: 'month' };
 }
@@ -647,9 +694,11 @@ export function buildHeatmapGrid(
   const monthLabels: { col: number; month: number; year: number }[] = [];
   let prevMonth = -1;
 
+  const startDayMs = parseDayUtc(startDay).getTime();
+  const endDayMs = parseDayUtc(endDay).getTime();
   for (let col = 0; col < weeksCount; col++) {
     const colStart = shiftDay(firstMon, col * 7);
-    const labelDay = col === 0 && startDay > colStart ? startDay : colStart;
+    const labelDay = col === 0 && parseDayUtc(colStart).getTime() < startDayMs ? startDay : colStart;
     const colMonth = Number(labelDay.slice(5, 7));
     const colYear = Number(labelDay.slice(0, 4));
     if (colMonth !== prevMonth) {
@@ -658,8 +707,9 @@ export function buildHeatmapGrid(
     }
     for (let row = 0; row < 7; row++) {
       const day = shiftDay(colStart, row);
-      const future = day > endDay;
-      const hidden = day < startDay || future;
+      const dayMs = parseDayUtc(day).getTime();
+      const future = dayMs > endDayMs;
+      const hidden = dayMs < startDayMs || future;
       const inRange = !hidden;
       const byTool = inRange ? (merged?.byDayTool[day] ?? {}) : {};
       let tokens = 0;

@@ -50,14 +50,17 @@ pub fn spawned_by_daemon(pid: u32) -> bool {
 
 fn descends_from(pid: u32, ancestor: u32, parent: impl Fn(u32) -> Option<u32>) -> bool {
     let mut cur = pid;
-    for _ in 0..64 {
+    let mut seen = [0u32; 64];
+    for i in 0..seen.len() {
+        seen[i] = cur;
         match parent(cur) {
             Some(p) if p == ancestor => return true,
-            Some(p) if p != cur => cur = p,
+            Some(p) if p != cur && !seen[..=i].contains(&p) => cur = p,
             _ => return false,
         }
     }
-    false
+    // Fail closed if the process ancestry exceeds 64 distinct hops so deeply nested tool subshells cannot bypass `is_tool`.
+    true
 }
 
 struct Ticket {
@@ -315,5 +318,7 @@ mod tests {
         assert!(!descends_from(10, 10, tree));
         assert!(!descends_from(30, 99, tree));
         assert!(!descends_from(5, 99, |p| Some(if p == 5 { 6 } else { 5 })));
+        // Deeply nested ancestry (>64 distinct hops) must fail closed
+        assert!(descends_from(200, 1, |p| if p > 1 { Some(p - 1) } else { None }));
     }
 }

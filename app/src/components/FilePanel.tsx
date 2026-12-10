@@ -2520,6 +2520,7 @@ export function FilePanel({
       else await rpc(hostId, 'fs.mkdir', { path });
       if (dir !== root) setExpanded((s) => new Set(s).add(dir));
       await load(dir);
+      void loadGit(false);
       if (kind === 'file') openFile(path);
     } catch (e) {
       errorToast(e);
@@ -2556,6 +2557,8 @@ export function FilePanel({
       setExpanded((x) => new Set([...x].map(move)));
       await load(parentOf(path));
       for (const d of moved) load(d, true);
+      // Force an immediate non-quiet refresh so the 2s background-poll cooldown never skips git status updates after rename
+      void loadGit(false);
     } catch (err) {
       errorToast(err);
     }
@@ -3901,7 +3904,8 @@ export function FilePanel({
   const md = !!file && hasTextBuffer(file) && isMarkdown(curDiskPath ?? file.path);
   const csv = !!file && hasTextBuffer(file) && isCsv(curDiskPath ?? file.path);
   const html = !!file && hasTextBuffer(file) && isHtml(curDiskPath ?? file.path);
-  const relOpen = (r: string) => (root ? join(root, r.split('/').join(sepOf(root))) : r);
+  const relOpen = (r: string) =>
+    !root || /^([a-zA-Z]:)?[\\/]/.test(r) ? r : join(root, r.split('/').join(sepOf(root)));
   const layout: 'split' | 'unified' = diffLayout === 'split' && wide() ? 'split' : 'unified';
   const flipLayout = () => {
     flushActiveEditor();
@@ -5145,7 +5149,7 @@ export function FilePanel({
       </div>
     </div>
   ) : md && preview && hasTextBuffer(file) ? (
-    <MdPreview hostId={hostId} path={file.path} text={file.draft} onOpen={(p) => openFile(p)} goto={mdGoto} />
+    <MdPreview hostId={hostId} root={root ?? undefined} path={file.path} text={file.draft} onOpen={(p) => openFile(p)} goto={mdGoto} />
   ) : md && mdSplit && wide() && hasTextBuffer(file) ? (
     <div className="wp-md-split">
       <div className="wp-md-half" onPointerEnter={() => (syncFrom.current = 'editor')} onFocus={() => (syncFrom.current = 'editor')}>
@@ -5159,6 +5163,7 @@ export function FilePanel({
       >
         <MdPreview
           hostId={hostId}
+          root={root ?? undefined}
           path={file.path}
           text={file.draft}
           onOpen={(p) => openFile(p)}

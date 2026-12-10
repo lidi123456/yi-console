@@ -14,7 +14,7 @@ import { writeClipboard } from '../clipboard';
 import { getT } from '../i18n';
 import { isHttpPreviewBase } from '../previewSupport';
 import { errorToast, hostStatus, sessionInfo, toast, useStore } from '../store';
-import { hubCall, isTauri, rpc } from '../transport';
+import { hubCall, isTauri, onHubEvent, rpc } from '../transport';
 import type { BrowserDownload } from '../types';
 import { AI_PREFIX, handToAiBrowser, isAiTab } from './AiBrowser';
 import { BookmarkStarPopover, BrowserBookmarksBar } from './BrowserBookmarksBar';
@@ -73,6 +73,17 @@ export function normalizeUrl(s: string): string {
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1']);
 
 const tokens = new Map<string, Promise<string>>();
+let transportGen = 0;
+const transportSubs = new Set<() => void>();
+onHubEvent((ev) => {
+  if (ev?.type === 'transport' && (ev.status === 'closed' || ev.status === 'open')) {
+    tokens.clear();
+    if (ev.status === 'open') {
+      transportGen++;
+      for (const fn of transportSubs) fn();
+    }
+  }
+});
 let cachedPreviewBase: string | null = null;
 async function previewBaseUrl(): Promise<string> {
   if (cachedPreviewBase) return cachedPreviewBase;
@@ -96,9 +107,12 @@ export async function previewUrl(hostId: string, root: string, abs: string): Pro
   const k = `${hostId}\n${root}`;
   let t = tokens.get(k);
   if (!t) {
-    t = hubCall<{ token: string }>('preview.root', { id: hostId, root }).then((r) => r.token);
-    tokens.set(k, t);
-    t.catch(() => tokens.delete(k));
+    const p = hubCall<{ token: string }>('preview.root', { id: hostId, root }).then((r) => r.token);
+    t = p;
+    tokens.set(k, p);
+    p.catch(() => {
+      if (tokens.get(k) === p) tokens.delete(k);
+    });
   }
   const token = await t;
   const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
@@ -172,6 +186,14 @@ export function BrowserPane({
   const [input, setInput] = useState(file ?? url);
   const [res, setRes] = useState<Resolved | null>(null);
   const [n, setN] = useState(0);
+  const [tGen, setTGen] = useState(transportGen);
+  useEffect(() => {
+    const bump = () => setTGen(transportGen);
+    transportSubs.add(bump);
+    return () => {
+      transportSubs.delete(bump);
+    };
+  }, []);
   const [loading, setLoading] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const addrWrapRef = useRef<HTMLDivElement>(null);
@@ -271,7 +293,7 @@ export function BrowserPane({
     return () => {
       alive = false;
     };
-  }, [tab, hostId, root, isLocal]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tab, hostId, root, isLocal, file ? tGen : 0, n]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (reload) setN((x) => x + 1);
@@ -727,7 +749,8 @@ export function BrowserPane({
                     ? 'allow-scripts allow-forms allow-modals allow-popups allow-downloads'
                     : 'allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox allow-downloads'
                 }
-                allow="clipboard-read; clipboard-write; fullscreen"
+                referrerPolicy="no-referrer"
+                allow="clipboard-write; fullscreen"
                 onLoad={() => setLoading(false)}
               />
             </div>

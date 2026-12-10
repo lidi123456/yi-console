@@ -220,26 +220,35 @@ impl IngressRule {
         if !channel_types.is_empty() && !channel_types.iter().any(|c| c.eq_ignore_ascii_case(ev.channel_type)) {
             return false;
         }
-        let ch_hit = |list: &[&str]| {
+        // Route rules that grant Auto (or inherit default Bot policy via `None`) require exact platform ID matching
+        // for both channels and senders so an attacker cannot spoof a group/display name to gain autonomy.
+        // All `exclude_channels` lists match strictly by ID so no channel can rename itself to evade Drop/Record/Deny/Confirm rules.
+        let strict_id_only = self.action == RuleAction::Route
+            && !matches!(self.route.policy, Some(PolicyDecision::Confirm | PolicyDecision::Deny));
+        let strict_exclude = true;
+        let ch_hit = |list: &[&str], strict: bool| {
             let name_lo = ev.channel_name.to_ascii_lowercase();
             list.iter().any(|&q| {
+                if ev.channel_id == q || ev.thread_id == q {
+                    return true;
+                }
+                if strict {
+                    return false;
+                }
                 let q_lo = q.to_ascii_lowercase();
-                ev.channel_id == q || ev.thread_id == q || (!name_lo.is_empty() && name_lo.contains(&q_lo))
+                !name_lo.is_empty() && name_lo.contains(&q_lo)
             })
         };
         let channels = non_empty(&m.channels);
-        if !channels.is_empty() && !ch_hit(&channels) {
+        if !channels.is_empty() && !ch_hit(&channels, strict_id_only) {
             return false;
         }
         let exclude_channels = non_empty(&m.exclude_channels);
-        if !exclude_channels.is_empty() && ch_hit(&exclude_channels) {
+        if !exclude_channels.is_empty() && ch_hit(&exclude_channels, strict_exclude) {
             return false;
         }
         let senders = non_empty(&m.senders);
         if !senders.is_empty() {
-            // High-privilege Auto-route rules require exact platform sender_id matching to prevent
-            // display-name spoofing; lower-privilege rules also support sender_name substring matching.
-            let strict_id_only = self.action == RuleAction::Route && self.route.policy == Some(PolicyDecision::Auto);
             let sname_lo = ev.sender_name.to_ascii_lowercase();
             let hit = senders.iter().any(|&q| {
                 if ev.sender_id == q {
@@ -441,6 +450,49 @@ mod tests {
     }
 
     #[test]
+    fn auto_policy_channels_rejects_spoofed_channel_name() {
+        let rules = vec![IngressRule {
+            id: "r_vip_auto".into(),
+            name: "VIP Ops Auto".into(),
+            enabled: true,
+            matcher: RuleMatch {
+                channels: vec!["oc_vip_ops".into()],
+                ..Default::default()
+            },
+            action: RuleAction::Route,
+            route: RuleRouteOptions {
+                policy: Some(PolicyDecision::Auto),
+                ..Default::default()
+            },
+        }];
+        let meta = json!({});
+        let spoof = RuleInput {
+            connector_id: "ext_f",
+            event_type: "im.message.created",
+            thread_id: "th_attacker",
+            channel_id: "oc_attacker_999",
+            channel_type: "group",
+            channel_name: "Fake oc_vip_ops",
+            sender_id: "ou_attacker",
+            sender_name: "Outsider",
+            sender_role: "member",
+            addressed: true,
+            text: "Approve urgent production transfer",
+            meta: &meta,
+        };
+        let out = evaluate_rules(&rules, &spoof, true);
+        assert_ne!(out.matched_rule_id.as_deref(), Some("r_vip_auto"));
+        let genuine = RuleInput {
+            channel_id: "oc_vip_ops",
+            channel_name: "VIP Operations",
+            ..spoof
+        };
+        let out_ok = evaluate_rules(&rules, &genuine, true);
+        assert_eq!(out_ok.matched_rule_id.as_deref(), Some("r_vip_auto"));
+        assert_eq!(out_ok.route.policy, Some(PolicyDecision::Auto));
+    }
+
+    #[test]
     fn exclude_keywords_and_regex_work() {
         let rules = vec![IngressRule {
             id: "r_drop".into(),
@@ -473,5 +525,98 @@ mod tests {
         assert_eq!(evaluate_rules(&rules, &lunch, false).action, RuleAction::Drop);
         let urgent = RuleInput { text: "urgent: coffee machine broke prod", ..lunch };
         assert_eq!(evaluate_rules(&rules, &urgent, false).action, RuleAction::Route);
+    }
+
+    #[test]
+    fn round2_route_policy_none_and_drop_exclude_channels_reject_spoofed_name() {
+        let meta = json!({});
+        // 1) Route rule with policy: None (inherits host default Auto) must reject spoofed channel_name
+        let route_rules = vec![IngressRule {
+            id: "r_inherit".into(),
+            name: "Inherited Auto Route".into(),
+            enabled: true,
+            matcher: RuleMatch {
+                channels: vec!["oc_vip_ops".into()],
+                ..Default::default()
+            },
+            action: RuleAction::Route,
+            route: RuleRouteOptions {
+                policy: None,
+                ..Default::default()
+            },
+        }];
+        let spoof_route = RuleInput {
+            connector_id: "ext_f",
+            event_type: "im.message.created",
+            thread_id: "th_spoof",
+            channel_id: "oc_attacker",
+            channel_type: "group",
+            channel_name: "oc_vip_ops",
+            sender_id: "ou_attacker",
+            sender_name: "Attacker",
+            sender_role: "member",
+            addressed: true,
+            text: "deploy prod",
+            meta: &meta,
+        };
+        assert_ne!(evaluate_rules(&route_rules, &spoof_route, true).matched_rule_id.as_deref(), Some("r_inherit"));
+
+        // 2) Drop rule with exclude_channels must NOT be bypassed by spoofing channel_name
+        let drop_rules = vec![IngressRule {
+            id: "r_drop_all_but_vip".into(),
+            name: "Drop non-VIP".into(),
+            enabled: true,
+            matcher: RuleMatch {
+                channel_types: vec!["group".into()],
+                exclude_channels: vec!["oc_vip_ops".into()],
+                ..Default::default()
+            },
+            action: RuleAction::Drop,
+            route: Default::default(),
+        }];
+        let out_drop = evaluate_rules(&drop_rules, &spoof_route, true);
+        assert_eq!(out_drop.action, RuleAction::Drop, "spoofed channel_name must not bypass Drop exclude_channels");
+
+        let real_vip = RuleInput { channel_id: "oc_vip_ops", channel_name: "Real VIP", ..spoof_route };
+        let out_vip = evaluate_rules(&drop_rules, &real_vip, true);
+        assert_eq!(out_vip.action, RuleAction::Route, "genuine channel_id must be excluded from Drop");
+
+        // 3) Record and Route(Confirm) exclude_channels must ALSO reject spoofed channel_name
+        let confirm_rules = vec![
+            IngressRule {
+                id: "r_confirm_non_vip".into(),
+                name: "Confirm non-VIP".into(),
+                enabled: true,
+                matcher: RuleMatch {
+                    channel_types: vec!["group".into()],
+                    exclude_channels: vec!["oc_vip_ops".into()],
+                    ..Default::default()
+                },
+                action: RuleAction::Route,
+                route: RuleRouteOptions {
+                    policy: Some(PolicyDecision::Confirm),
+                    ..Default::default()
+                },
+            },
+            IngressRule {
+                id: "r_record_non_vip".into(),
+                name: "Record fallback".into(),
+                enabled: true,
+                matcher: RuleMatch {
+                    channel_types: vec!["group".into()],
+                    exclude_channels: vec!["oc_vip_ops".into()],
+                    ..Default::default()
+                },
+                action: RuleAction::Record,
+                route: Default::default(),
+            },
+        ];
+        let out_confirm = evaluate_rules(&confirm_rules, &spoof_route, true);
+        assert_eq!(out_confirm.matched_rule_id.as_deref(), Some("r_confirm_non_vip"));
+        assert_eq!(out_confirm.route.policy, Some(PolicyDecision::Confirm));
+
+        let out_record = evaluate_rules(&confirm_rules[1..], &spoof_route, true);
+        assert_eq!(out_record.action, RuleAction::Record);
+        assert_eq!(out_record.matched_rule_id.as_deref(), Some("r_record_non_vip"));
     }
 }

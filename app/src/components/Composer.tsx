@@ -978,11 +978,20 @@ export function Composer({
     });
   };
 
-  const restoreMessageToComposer = (rawText: string) => {
+  const restoreMessageToComposer = (rawText: string, recalledImages?: Array<{ mimeType: string; data: string }>) => {
     const parsed = parseContextMessage(rawText);
     if (parsed.refs.length) {
       const fresh = parsed.refs.map((r) => ({ ...r, id: nextContextRefId() }));
       setRefs((cur) => [...cur, ...fresh.filter((r) => !cur.some((x) => sameContextRef(x, r)))]);
+    }
+    if (recalledImages?.length) {
+      const nextImgs: Attached[] = recalledImages.map((im, i) => ({
+        mimeType: im.mimeType,
+        data: im.data,
+        url: `data:${im.mimeType};base64,${im.data}`,
+        name: `image-${i + 1}`,
+      }));
+      setImgs((cur) => [...cur, ...nextImgs]);
     }
     if (parsed.text) setText((cur) => (cur.trim() ? `${cur}\n${parsed.text}` : parsed.text));
     ta.current?.focus();
@@ -1135,8 +1144,12 @@ export function Composer({
   /** Recall a queued message into the input box (↑ in an empty input box) */
   const recallQueued = async (id: string) => {
     try {
-      const r = await rpc<{ text: string }>(hostId, 'session.queue', { sessionId: info.id, id, action: 'remove' });
-      restoreMessageToComposer(r.text);
+      const r = await rpc<{ text: string; images?: Array<{ mimeType: string; data: string }> }>(hostId, 'session.queue', {
+        sessionId: info.id,
+        id,
+        action: 'remove',
+      });
+      restoreMessageToComposer(r.text, r.images);
     } catch (e) {
       errorToast(e);
     }
@@ -1207,6 +1220,14 @@ export function Composer({
     const max = Math.max(28, Math.min(6 * 24 + 4, Math.round(window.innerHeight * 0.35)));
     setMobH(Math.min(Math.max(28, need), max));
   }, [text]);
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+    },
+    [],
+  );
+
   const syncCaret = () => setCaret(ta.current?.selectionStart ?? 0);
   const hasText = !!text.trim() || imgs.length > 0 || refs.length > 0;
   const loadingReeditImages = (reedit?.loadingImages ?? 0) > 0;
@@ -1276,7 +1297,7 @@ export function Composer({
             ))}
           </div>
         )}
-        {popOpen && at && files?.length === 0 && <div className="pop muted small pad-x">{t('noMatchingFiles')}</div>}
+        {popOpen && at && files?.length === 0 && items.length === 0 && <div className="pop muted small pad-x">{t('noMatchingFiles')}</div>}
         {uploads.length > 0 && (
           <div className="upload-row" aria-live="polite">
             {uploads.map((u) => (
@@ -1366,9 +1387,17 @@ export function Composer({
             onCompositionEnd={() => imeQueue.onCompositionEnd((combined, focus) => applyInsertNow(combined, focus))}
             onBlur={() => {
               imeQueue.onBlur((combined, focus) => applyInsertNow(combined, focus));
-              setTimeout(() => setDismissed(trigger), 150);
+              if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+              blurTimerRef.current = setTimeout(() => {
+                blurTimerRef.current = null;
+                if (document.activeElement !== ta.current) setDismissed(trigger);
+              }, 150);
             }}
             onFocus={() => {
+              if (blurTimerRef.current) {
+                clearTimeout(blurTimerRef.current);
+                blurTimerRef.current = null;
+              }
               imeQueue.onFocus?.();
               setDismissed('');
             }}

@@ -12,6 +12,13 @@ interface NoteWikilinkToken extends Tokens.Generic {
   label: string;
 }
 
+interface NoteEmbedToken extends Tokens.Generic {
+  type: 'noteEmbed';
+  target: string;
+  alt: string;
+  isMedia: boolean;
+}
+
 const escHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/'/g, '&#39;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
@@ -309,7 +316,46 @@ export function createNoteReadExtensions(): MarkedExtension {
     },
   };
 
+  const noteEmbed: TokenizerAndRendererExtension = {
+    name: 'noteEmbed',
+    level: 'inline',
+    start(src: string) {
+      for (let i = 0; i < src.length - 2; i++) {
+        if (src[i] === '!' && src[i + 1] === '[' && src[i + 2] === '[' && !isEscaped(src, i)) {
+          return i;
+        }
+      }
+      return undefined;
+    },
+    tokenizer(src: string, tokens: Token[]) {
+      if (!src.startsWith('![[') || prevIsEscapeOf(tokens, '!')) return undefined;
+      const m = /^!\[\[([^[\]\r\n]+?)\]\]/.exec(src);
+      if (!m) return undefined;
+      const inner = m[1];
+      const [left, alias] = inner.split('|');
+      const rawTarget = (left ?? '').trim();
+      const targetNoFrag = rawTarget.split('#')[0].trim();
+      const alt = (alias ?? rawTarget).trim();
+      if (!targetNoFrag) return undefined;
+      const isMedia = /\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif|excalidraw)$/i.test(targetNoFrag);
+      return {
+        type: 'noteEmbed',
+        raw: m[0],
+        target: isMedia ? targetNoFrag : rawTarget,
+        alt,
+        isMedia,
+      } as NoteEmbedToken;
+    },
+    renderer(token) {
+      const t = token as NoteEmbedToken;
+      if (t.isMedia) {
+        return `<span class="md-rimg" data-kind="file" data-src="${escHtml(t.target)}" data-alt="${escHtml(t.alt)}"></span>`;
+      }
+      return `<a class="note-read-wikilink" data-wikilink="${escHtml(t.target)}">${escHtml(t.alt)}</a>`;
+    },
+  };
+
   return {
-    extensions: [noteHighlight, noteWikilink],
+    extensions: [noteHighlight, noteEmbed, noteWikilink],
   };
 }

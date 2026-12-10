@@ -49,9 +49,17 @@ const pending = new Map<number, { res: (v: any) => void; rej: (e: Error) => void
 let webStatus: 'connecting' | 'open' | 'closed' = 'connecting';
 
 function webToken(): string {
-  const q = new URLSearchParams(location.search).get('token');
+  const params = new URLSearchParams(location.search);
+  const q = params.get('token');
   try {
-    if (q) sessionStorage.setItem('yi-console-token', q);
+    if (q) {
+      sessionStorage.setItem('yi-console-token', q);
+      // Strip `?token=` from the address bar so history and Referer headers never leak the secret
+      params.delete('token');
+      const nextSearch = params.toString();
+      const cleanUrl = `${location.pathname}${nextSearch ? `?${nextSearch}` : ''}${location.hash}`;
+      history.replaceState(history.state, '', cleanUrl);
+    }
     return q || sessionStorage.getItem('yi-console-token') || '';
   } catch {
     return q || '';

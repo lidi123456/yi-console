@@ -2141,13 +2141,19 @@ async fn empty_trash_handles_case_variant_prefix_and_partial_purge_sync() {
         assert_eq!(mid_trash["counts"]["trash"], 1, "index should immediately drop already-deleted note");
         let a_links = notes
             .engine
-            .command("notes.links.list", json!({ "path": "Batch/aa_deletable.md" }))
+            .command("notes.links.list", json!({ "path": ".trash/Batch/aa_deletable.md" }))
             .await
             .unwrap();
         assert_eq!(a_links["links"].as_array().unwrap().len(), 0, "deleted folder note metadata must not orphan");
+        let a_orig_links = notes
+            .engine
+            .command("notes.links.list", json!({ "path": "Batch/aa_deletable.md" }))
+            .await
+            .unwrap();
+        assert_eq!(a_orig_links["links"].as_array().unwrap().len(), 0, "original path must not retain trashed links");
         let z_links = notes
             .engine
-            .command("notes.links.list", json!({ "path": "Batch/zz_locked.md" }))
+            .command("notes.links.list", json!({ "path": ".trash/Batch/zz_locked.md" }))
             .await
             .unwrap();
         assert_eq!(z_links["links"].as_array().unwrap().len(), 1, "remaining locked note metadata must stay intact");
@@ -2158,10 +2164,195 @@ async fn empty_trash_handles_case_variant_prefix_and_partial_purge_sync() {
         assert_eq!(retry_res["deletedNotes"], 1);
         let final_z_links = notes
             .engine
-            .command("notes.links.list", json!({ "path": "Batch/zz_locked.md" }))
+            .command("notes.links.list", json!({ "path": ".trash/Batch/zz_locked.md" }))
             .await
             .unwrap();
         assert_eq!(final_z_links["links"].as_array().unwrap().len(), 0);
         assert!(!root.join(".trash").exists() && !upper_trash.exists());
     }
+}
+
+#[test]
+fn round2_vault_path_hardening_blocks_drive_trailing_dots_shortnames_and_symlinks() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("vault");
+    std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+    std::fs::write(root.join(".obsidian/secret.md"), "top secret").unwrap();
+    let outside = tmp.path().join("outside.md");
+    std::fs::write(&outside, "outside secret").unwrap();
+
+    // Colon/drive in non-first segment, Windows trailing dots/spaces, and 8.3 short names must all be rejected
+    assert!(resolve_in_vault(&root, "sub/Z:evil.md", false).is_err());
+    assert!(resolve_in_vault(&root, ".. /a.md", false).is_err());
+    assert!(resolve_in_vault(&root, ". /a.md", false).is_err());
+    assert!(resolve_in_vault(&root, ".obsidian./a.md", false).is_err());
+    assert!(resolve_in_vault(&root, ".obsidian /a.md", false).is_err());
+    assert!(resolve_in_vault(&root, ".OBSID~1/a.md", false).is_err());
+    assert!(resolve_in_vault(&root, ".TRASH~1/a.md", false).is_err());
+    assert!(resolve_in_vault(&root, ".YI-NO~1/a.md", false).is_err());
+    assert!(resolve_in_vault(&root, ".GIT~1/config", false).is_err());
+    // Real Windows NTFS 8.3 short names strip the leading dot
+    assert!(resolve_in_vault(&root, "OBSIDI~1/a.md", false).is_err());
+    assert!(resolve_in_vault(&root, "TRASH~1/a.md", false).is_err());
+    assert!(resolve_in_vault(&root, "YI-NOT~1/a.md", false).is_err());
+    assert!(resolve_in_vault(&root, "GIT~1/config", false).is_err());
+
+    #[cfg(unix)]
+    {
+        // In-vault symlink pointing to reserved `.obsidian` directory must be rejected
+        std::os::unix::fs::symlink(root.join(".obsidian"), root.join("sneaky")).unwrap();
+        assert!(resolve_in_vault(&root, "sneaky/secret.md", false).is_err());
+
+        // Dangling symlink pointing outside the vault must also be rejected (prevents write-through creation)
+        std::os::unix::fs::symlink(tmp.path().join("dangling-target.md"), root.join("dangling.md")).unwrap();
+        assert!(resolve_in_vault(&root, "dangling.md", false).is_err());
+    }
+}
+
+#[tokio::test]
+async fn round2_trash_history_isolation_permanent_delete_and_hardlink_rename() {
+    let tmp = TempDir::new().unwrap();
+    let hub = ClientHub::new(
+        tmp.path().join("client"),
+        None,
+        false,
+        Arc::new(|_| {}),
+    );
+    let notes = crate::start(&hub, &tmp.path().join("app"), "TestPC").unwrap();
+
+    // 1. Create a note, save an edit, then soft-delete it
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "Specs", "body": "Old trashed secret v1\n" }))
+        .await
+        .unwrap();
+    let del_soft = notes
+        .engine
+        .command("notes.delete", json!({ "path": "Specs.md", "permanent": false }))
+        .await
+        .unwrap();
+    let soft_undo = del_soft["undoId"].as_str().unwrap().to_string();
+    assert!(!soft_undo.is_empty());
+
+    // 2. Recreate a brand-new note with the exact same path
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "Specs", "body": "Fresh brand new note\n" }))
+        .await
+        .unwrap();
+    let hist = notes
+        .engine
+        .command("notes.history.list", json!({ "path": "Specs.md" }))
+        .await
+        .unwrap();
+    let items = hist["entries"].as_array().unwrap();
+    for item in items {
+        assert_ne!(item["kind"], "delete", "soft-delete snapshot leaked into live note history: {item}");
+        let raw_preview = item["preview"].as_str().unwrap_or("");
+        assert!(
+            !raw_preview.contains("Old trashed secret"),
+            "old trashed content leaked into new same-name note history: {item}"
+        );
+    }
+
+    // 2b. Permanently deleting a trashed note with NO live same-name conflict must purge its `from_path` undo tombstone
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "Ghost", "body": "Must stay dead\n" }))
+        .await
+        .unwrap();
+    let del_ghost = notes
+        .engine
+        .command("notes.delete", json!({ "path": "Ghost.md", "permanent": false }))
+        .await
+        .unwrap();
+    let ghost_undo = del_ghost["undoId"].as_str().unwrap().to_string();
+    notes
+        .engine
+        .command("notes.delete", json!({ "path": ".trash/Ghost.md", "permanent": true }))
+        .await
+        .unwrap();
+    let revive = notes.engine.command("notes.undo", json!({ "undoId": ghost_undo })).await;
+    assert!(
+        revive.is_err(),
+        "permanently deleted trashed note must not be resurrectable via old undoId"
+    );
+    let err_msg = revive.unwrap_err().to_string();
+    assert!(
+        err_msg.to_ascii_lowercase().contains("not found") || err_msg.contains("undo"),
+        "expected undo-not-found error (tombstone purged), got: {err_msg}"
+    );
+    assert!(
+        notes.engine.command("notes.get", json!({ "path": "Ghost.md" })).await.is_err(),
+        "Ghost.md must remain deleted on disk"
+    );
+
+    // 3. Permanent delete must NOT write deleted prose back into SQLite history
+    notes
+        .engine
+        .command("notes.create", json!({ "title": "BurnMe", "body": "Ephemeral private note\n" }))
+        .await
+        .unwrap();
+    let perm = notes
+        .engine
+        .command("notes.delete", json!({ "path": "BurnMe.md", "permanent": true }))
+        .await
+        .unwrap();
+    assert_eq!(perm["deleted"], true);
+    assert!(perm["undoId"].is_null());
+    let perm_hist = notes
+        .engine
+        .command("notes.history.list", json!({ "path": "BurnMe.md" }))
+        .await
+        .unwrap();
+    assert_eq!(perm_hist["entries"].as_array().unwrap().len(), 0);
+
+    // 4. On Unix, renaming a note onto a distinct hardlinked destination (including case-only variant) must fail and roll back
+    #[cfg(unix)]
+    {
+        let boot = notes.engine.command("notes.bootstrap", json!({})).await.unwrap();
+        let vault_root = std::path::PathBuf::from(boot["vaults"][0]["rootPath"].as_str().unwrap());
+        notes
+            .engine
+            .command("notes.create", json!({ "title": "SrcNote", "body": "Source\n" }))
+            .await
+            .unwrap();
+        std::fs::hard_link(vault_root.join("SrcNote.md"), vault_root.join("HardDst.md")).unwrap();
+        let res = notes
+            .engine
+            .command("notes.rename", json!({ "fromPath": "SrcNote.md", "toPath": "HardDst.md" }))
+            .await;
+        assert!(res.is_err(), "rename onto existing hardlink at distinct path must be rejected");
+        assert!(vault_root.join("SrcNote.md").is_file());
+        assert!(vault_root.join("HardDst.md").is_file());
+
+        // Case-only hardlink variant on case-sensitive Unix filesystems must also be rejected and rolled back cleanly
+        if std::fs::hard_link(vault_root.join("SrcNote.md"), vault_root.join("srcnote.md")).is_ok() {
+            let res_case = notes
+                .engine
+                .command("notes.rename", json!({ "fromPath": "SrcNote.md", "toPath": "srcnote.md" }))
+                .await;
+            assert!(res_case.is_err(), "case-only rename onto distinct hardlink must be rejected");
+            assert!(vault_root.join("SrcNote.md").is_file(), "SrcNote.md must be restored after rollback");
+            assert!(vault_root.join("srcnote.md").is_file(), "srcnote.md must remain untouched");
+        }
+    }
+}
+
+#[test]
+fn round3_detect_secret_and_blockquote_checkbox() {
+    // Cross-line heading followed by normal prose must NOT trigger secret detection
+    assert!(crate::markdown::detect_secret("### Password:\nRequirements and design overview.\n").is_none());
+    // Valid shell environment variable placeholders remain allowed
+    assert!(crate::markdown::detect_secret("password = $DB_PASSWORD\n").is_none());
+    assert!(crate::markdown::detect_secret("api_key = ${API_SECRET_KEY}\n").is_none());
+    // Real secrets starting with `$` (passwords, bcrypt hashes) MUST still be caught
+    assert!(crate::markdown::detect_secret("password = \"$uperSecretPass123!\"\n").is_some());
+    assert!(crate::markdown::detect_secret("password = \"$2b$12$abcdefghij1234567890\"\n").is_some());
+
+    // Blockquoted checkboxes (`> - [ ]`) toggle cleanly on the backend to match Read Mode UI
+    let toggled = crate::markdown::toggle_check_at_line("> - [ ] Quoted task\n", 1, true).unwrap();
+    assert_eq!(toggled, "> - [x] Quoted task\n");
+    let untoggled = crate::markdown::toggle_check_at_line(">> - [x] Deep quoted\n", 1, false).unwrap();
+    assert_eq!(untoggled, ">> - [ ] Deep quoted\n");
 }

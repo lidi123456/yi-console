@@ -141,6 +141,18 @@ function fillFile(el: HTMLElement, ctx: ImgCtx, path: string, alt: string) {
   });
 }
 
+export function isWebImageAllowed(url: string): boolean {
+  return webAllowed.has(url);
+}
+
+export function allowWebImage(url: string): void {
+  webAllowed.add(url);
+}
+
+export function hydrateWebImage(el: HTMLElement, url: string, alt: string) {
+  fillWeb(el, url, alt);
+}
+
 function fillWeb(el: HTMLElement, url: string, alt: string) {
   const load = () => {
     webAllowed.add(url);

@@ -171,7 +171,21 @@ pub async fn handle(state: Arc<State>, limits: Arc<Limits>, mut slot: ConnSlot, 
             io,
             |req: &Request, resp: Response| {
                 path = req.uri().path().to_string();
-                xff = req.headers().get("x-forwarded-for").and_then(|v| v.to_str().ok()).map(str::to_string);
+                let mut xff_vals: Vec<String> = Vec::new();
+                for v in req.headers().get_all("x-forwarded-for") {
+                    match v.to_str() {
+                        Ok(s) => {
+                            let trimmed = s.trim();
+                            if !trimmed.is_empty() {
+                                xff_vals.push(trimmed.to_string());
+                            }
+                        }
+                        // Preserve malformed/non-UTF-8 header entries as an unparseable sentinel so rightmost
+                        // parsing fails closed to the TCP peer rather than falling back to a spoofed leftmost header.
+                        Err(_) => xff_vals.push("<invalid>".to_string()),
+                    }
+                }
+                xff = (!xff_vals.is_empty()).then(|| xff_vals.join(", "));
                 // Also accept it when the reverse proxy didn't strip the path prefix
                 if !["/v1/agent", "/v1/client", "/v1/stream"].iter().any(|p| path.ends_with(p)) {
                     return Err(reject(StatusCode::NOT_FOUND, "not found"));

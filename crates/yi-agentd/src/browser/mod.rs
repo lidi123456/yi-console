@@ -296,17 +296,25 @@ pub fn container_dir(profile_id: &str) -> PathBuf {
 }
 
 pub fn dir_size_bytes(path: &std::path::Path) -> u64 {
+    dir_size_bytes_depth(path, 0)
+}
+
+fn dir_size_bytes_depth(path: &std::path::Path, depth: usize) -> u64 {
+    if depth >= MAX_PROFILE_COPY_DEPTH {
+        return 0;
+    }
     let Ok(rd) = std::fs::read_dir(path) else { return 0 };
     let mut total = 0u64;
     for entry in rd.flatten() {
         let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
+        let ep = entry.path();
+        if is_browser_reparse_or_symlink(&ep, &ft) {
             continue;
         }
         if ft.is_file() {
             total = total.saturating_add(entry.metadata().map(|m| m.len()).unwrap_or(0));
         } else if ft.is_dir() {
-            total = total.saturating_add(dir_size_bytes(&entry.path()));
+            total = total.saturating_add(dir_size_bytes_depth(&ep, depth + 1));
         }
     }
     total
@@ -329,15 +337,47 @@ fn should_skip_clone_entry(name: &str) -> bool {
     ) || name.starts_with("Singleton")
 }
 
+const MAX_PROFILE_COPY_DEPTH: usize = 32;
+
+fn is_browser_reparse_or_symlink(path: &std::path::Path, ft: &std::fs::FileType) -> bool {
+    if ft.is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if let Ok(md) = std::fs::symlink_metadata(path) {
+            if (md.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
+    false
+}
+
 fn copy_dir_filtered(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
-    if !src.exists() {
+    copy_dir_filtered_depth(src, dst, 0)
+}
+
+fn copy_dir_filtered_depth(src: &std::path::Path, dst: &std::path::Path, depth: usize) -> Result<()> {
+    if !src.exists() || depth > MAX_PROFILE_COPY_DEPTH {
         return Ok(());
     }
+    if let (Ok(cs), Ok(cd)) = (std::fs::canonicalize(src), std::fs::canonicalize(dst)) {
+        if cs == cd || cd.starts_with(&cs) || cs.starts_with(&cd) {
+            return Ok(());
+        }
+    }
     std::fs::create_dir_all(dst)?;
+    let canon_dst = std::fs::canonicalize(dst).ok();
     for entry in std::fs::read_dir(src)? {
         let Ok(entry) = entry else { continue };
         let Ok(ft) = entry.file_type() else { continue };
-        if ft.is_symlink() {
+        let s = entry.path();
+        if is_browser_reparse_or_symlink(&s, &ft) {
             continue;
         }
         let name = entry.file_name();
@@ -345,10 +385,14 @@ fn copy_dir_filtered(src: &std::path::Path, dst: &std::path::Path) -> Result<()>
         if should_skip_clone_entry(&name_str) {
             continue;
         }
-        let s = entry.path();
+        if let Some(ref cd) = canon_dst {
+            if std::fs::canonicalize(&s).ok().as_ref() == Some(cd) {
+                continue;
+            }
+        }
         let d = dst.join(&name);
         if ft.is_dir() {
-            let _ = copy_dir_filtered(&s, &d);
+            let _ = copy_dir_filtered_depth(&s, &d, depth + 1);
         } else if ft.is_file() {
             // Best-effort copy: ignore transient/locked browser lock files if source Chrome is running
             let _ = std::fs::copy(&s, &d);

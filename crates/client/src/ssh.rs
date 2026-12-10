@@ -200,7 +200,14 @@ pub async fn connect(
     };
     let (handle, jump_sess) = match jump {
         Some(j) => {
-            let js = Box::pin(connect(j, None, known.clone())).await?;
+            let js = Box::pin(connect(j, None, known.clone())).await.map_err(|e| {
+                if let Some(app) = e.downcast_ref::<AppError>() {
+                    if matches!(app.key(), Some("ssh.hostKeyUnknown" | "ssh.hostKeyChanged")) {
+                        return anyhow::Error::from(app.clone().param("jump", true));
+                    }
+                }
+                e
+            })?;
             let r = tokio::time::timeout(CONNECT_TIMEOUT, async {
                 let ch = js
                     .handle

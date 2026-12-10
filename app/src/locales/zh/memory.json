@@ -25,6 +25,7 @@
   "split": "拆分",
   "moveToGlobal": "移到全局",
   "moveToProject": "移到项目…",
+  "moveToNamedProject": "移到项目：{{name}}",
   "delete": "删除",
   "deleteConfirm": "删除{{scope}}记忆「{{title}}」？可从历史记录中撤销。",
   "deleted": "已删除记忆「{{title}}」",

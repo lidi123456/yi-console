@@ -92,6 +92,23 @@ fn clients_changed(hub: &Hub) {
     }));
 }
 
+/// Strict allowlist of IPC methods that daemon-spawned AI tools (and their child processes) may call.
+/// Every allowed MCP proxy method performs its own per-session ticket & policy verification.
+fn is_tool_allowed_method(method: &str) -> bool {
+    matches!(
+        method,
+        methods::PING
+            | methods::COMPUTER_USE_MCP
+            | methods::BROWSER_USE_MCP
+            | methods::MEMORY_MCP
+            | methods::SESSION_MCP
+            | methods::REVIEW_MCP
+            | methods::CONSOLE_MCP
+            | methods::BOT_MCP
+            | methods::CLIENT_MCP_PROXY
+    )
+}
+
 pub async fn serve_conn<R, W>(hub: Arc<Hub>, r: R, mut w: W, peer: &str)
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -104,8 +121,11 @@ where
         return;
     }
     // `yi-agentd bridge` coming in over SSH first sends a marker line: this connection on local IPC is actually remote.
-    // Record `local_ipc` BEFORE downgrading `peer` so a daemon-spawned AI tool cannot send BRIDGE_REMOTE_MARK to bypass tool guards.
+    // Determine `is_tool` from local IPC peer credentials BEFORE honoring `BRIDGE_REMOTE_MARK` or raw tunnel handoffs
+    // (`proxy.connect` / `port.connect`), so a daemon-spawned AI tool can never bypass tool restrictions.
     let local_ipc = peer == "local";
+    let peer_pid = crate::transport::PEER_PID.try_with(|pid| *pid).ok().flatten();
+    let is_tool = local_ipc && from_tool(peer_pid);
     let mut peer = peer;
     if local_ipc && first.trim() == yi_proto::BRIDGE_REMOTE_MARK {
         peer = "ssh";
@@ -114,18 +134,36 @@ where
             return;
         }
     }
+    let local = peer == "local";
     crate::info!("client connected ({peer})");
-    // If the first message is proxy.connect, the whole connection is handed to the target host (see proxy.rs)
+    // If the first message is proxy.connect or port.connect, reject tool subprocesses before handing off the raw stream.
     if let Ok(req) = serde_json::from_str::<Request>(&first) {
-        if req.method == methods::PROXY_CONNECT {
-            let target = req.params["hostId"].as_str().unwrap_or("").to_string();
-            crate::proxy::serve(reader, w, req.id, &target).await;
-            return;
-        }
-        if req.method == methods::PORT_CONNECT {
+        if req.method == methods::PROXY_CONNECT || req.method == methods::PORT_CONNECT {
+            if is_tool {
+                let err = AppError::forbidden(
+                    "server.toolProcessForbidden",
+                    format!("Processes started by AI tools cannot call {} directly", req.method),
+                )
+                .param("method", req.method.clone());
+                let resp = Response {
+                    id: req.id,
+                    result: None,
+                    error: Some(to_rpc_error(&err.into())),
+                };
+                let mut line = serde_json::to_string(&resp).unwrap();
+                line.push('\n');
+                let _ = w.write_all(line.as_bytes()).await;
+                let _ = w.flush().await;
+                return;
+            }
+            if req.method == methods::PROXY_CONNECT {
+                let target = req.params["hostId"].as_str().unwrap_or("").to_string();
+                crate::proxy::serve(reader, w, req.id, &target).await;
+                return;
+            }
             let port = req.params["port"].as_u64().unwrap_or(0).min(65535) as u16;
             crate::info!("port.connect {port} ({peer})");
-            crate::ports::serve(reader, w, req.id, port).await;
+            crate::ports::serve_with_half_close(reader, w, req.id, port, !(cfg!(windows) && local_ipc)).await;
             return;
         }
     }
@@ -207,60 +245,65 @@ where
         let _ = dead_tx.send(true);
     });
 
-    let mut bus = hub.bus.subscribe();
-    let subs2 = subs.clone();
-    let ev_tx2 = ev_tx.clone();
-    let resync_needed_f = resync_needed.clone();
-    let resync_wake_f = resync_wake.clone();
-    let bg_f = background.clone();
-    let forward = tokio::spawn(async move {
-        loop {
-            match bus.recv().await {
-                Ok(ob) => {
-                    if bg_f.load(Ordering::Acquire) {
-                        let keep = match ob.method {
-                            methods::EV_NOTIFY => true,
-                            methods::EV_BOTS_EVENT => matches!(
-                                ob.params["type"].as_str(),
-                                Some("bots.notify" | "bots.attention" | "bots.interaction")
-                            ),
-                            _ => false,
-                        };
-                        if !keep {
-                            continue;
-                        }
-                    }
-                    if let Some(sid) = &ob.session_id {
-                        if !subs2.lock().unwrap().contains_key(sid) {
-                            continue;
-                        }
-                    }
-                    let n = Notification {
-                        method: ob.method.to_string(),
-                        params: ob.params.clone(),
-                    };
-                    match ev_tx2.try_send(serde_json::to_string(&n).unwrap()) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            if !bg_f.load(Ordering::Acquire) {
-                                resync_needed_f.store(true, Ordering::Release);
-                                resync_wake_f.notify_one();
+    // Tool subprocesses never receive global hub broadcasts (`session.updated`, `notify`, confirm prompts, etc.).
+    let forward = if is_tool {
+        tokio::spawn(async {})
+    } else {
+        let mut bus = hub.bus.subscribe();
+        let subs2 = subs.clone();
+        let ev_tx2 = ev_tx.clone();
+        let resync_needed_f = resync_needed.clone();
+        let resync_wake_f = resync_wake.clone();
+        let bg_f = background.clone();
+        tokio::spawn(async move {
+            loop {
+                match bus.recv().await {
+                    Ok(ob) => {
+                        if bg_f.load(Ordering::Acquire) {
+                            let keep = match ob.method {
+                                methods::EV_NOTIFY => true,
+                                methods::EV_BOTS_EVENT => matches!(
+                                    ob.params["type"].as_str(),
+                                    Some("bots.notify" | "bots.attention" | "bots.interaction")
+                                ),
+                                _ => false,
+                            };
+                            if !keep {
+                                continue;
                             }
                         }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        if let Some(sid) = &ob.session_id {
+                            if !subs2.lock().unwrap().contains_key(sid) {
+                                continue;
+                            }
+                        }
+                        let n = Notification {
+                            method: ob.method.to_string(),
+                            params: ob.params.clone(),
+                        };
+                        match ev_tx2.try_send(serde_json::to_string(&n).unwrap()) {
+                            Ok(()) => {}
+                            Err(mpsc::error::TrySendError::Full(_)) => {
+                                if !bg_f.load(Ordering::Acquire) {
+                                    resync_needed_f.store(true, Ordering::Release);
+                                    resync_wake_f.notify_one();
+                                }
+                            }
+                            Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        }
                     }
-                }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
-                    // The client was too slow and dropped messages: have it resubscribe from lastSeq (deferred until foreground when backgrounded)
-                    if !bg_f.load(Ordering::Acquire) {
-                        resync_needed_f.store(true, Ordering::Release);
-                        resync_wake_f.notify_one();
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // The client was too slow and dropped messages: have it resubscribe from lastSeq (deferred until foreground when backgrounded)
+                        if !bg_f.load(Ordering::Acquire) {
+                            resync_needed_f.store(true, Ordering::Release);
+                            resync_wake_f.notify_one();
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
-        }
-    });
+        })
+    };
 
     let mut lines = reader.lines();
     let mut pending = Some(first);
@@ -286,10 +329,29 @@ where
                 continue;
             }
         };
-        let local = peer == "local";
-        let peer_pid = crate::transport::PEER_PID.try_with(|pid| *pid).ok().flatten();
-        let is_tool = (local && from_tool(peer_pid))
-            || (local_ipc && peer_pid.is_some_and(crate::bot_mcp::spawned_by_daemon));
+        if is_tool && !is_tool_allowed_method(&req.method) {
+            let err = if grants_session_read(&req.method, &req.params) {
+                AppError::forbidden(
+                    "server.toolProcessSessionReadForbidden",
+                    format!("Processes started by AI tools cannot grant or read other sessions ({})", req.method),
+                )
+            } else {
+                AppError::forbidden(
+                    "server.toolProcessForbidden",
+                    format!("Processes started by AI tools cannot call {} directly", req.method),
+                )
+            }
+            .param("method", req.method.clone());
+            let resp = Response {
+                id: req.id,
+                result: None,
+                error: Some(to_rpc_error(&err.into())),
+            };
+            if resp_tx.send(serde_json::to_string(&resp).unwrap()).await.is_err() {
+                break;
+            }
+            continue;
+        }
         if req.method == methods::CLIENT_STATE {
             let bg = req.params["background"].as_bool().unwrap_or(false);
             background.store(bg, Ordering::Release);
@@ -391,6 +453,22 @@ where
             continue;
         }
         if req.method == methods::SESSION_SUBSCRIBE {
+            if is_tool {
+                let err = AppError::forbidden(
+                    "server.toolProcessSessionReadForbidden",
+                    format!("Processes started by AI tools cannot grant or read other sessions ({})", req.method),
+                )
+                .param("method", req.method.clone());
+                let resp = Response {
+                    id: req.id,
+                    result: None,
+                    error: Some(to_rpc_error(&err.into())),
+                };
+                if resp_tx.send(serde_json::to_string(&resp).unwrap()).await.is_err() {
+                    break;
+                }
+                continue;
+            }
             // Register the subscription inline in the read loop BEFORE spawning the backlog fetch so
             // back-to-back unsubscribe/subscribe RPCs always apply in strict wire FIFO order.
             let sid_opt = s(&req.params, "sessionId").ok().map(str::to_string);
@@ -482,7 +560,7 @@ where
                     (Err(e), _) | (_, Err(e)) => Err(e),
                 }
             } else if is_tool
-                && matches!(
+                && (matches!(
                     req.method.as_str(),
                     methods::MEMORY_SAVE
                         | methods::MEMORY_DELETE
@@ -494,7 +572,13 @@ where
                         | methods::CONSOLE_RESOLVE_CONFIRM
                         | methods::REVIEW_START
                         | methods::REVIEW_FINDING_RESOLVE
-                )
+                        | methods::SETTINGS_SET
+                        | methods::DAEMON_SHUTDOWN
+                        | methods::PROXY_SET_HOSTS
+                        | methods::FS_OPEN
+                        | methods::SESSION_COMPUTER_USE
+                ) || req.method.starts_with("relay.")
+                    || req.method.starts_with("tools.accounts."))
             {
                 // AI tools and their subprocesses must go through `yi_console` MCP gateway, never direct admin/approval RPCs
                 Err(AppError::forbidden(
@@ -609,6 +693,7 @@ where
                 methods::SESSION_SUBSCRIBE
                     | methods::SESSION_HISTORY
                     | methods::SESSION_LIST
+                    | methods::SESSION_QUEUE
                     | methods::FS_READ
                     | methods::FS_LIST
                     | methods::FS_GREP
@@ -688,7 +773,17 @@ fn is_browser_admin_method(method: &str) -> bool {
 /// only the user's client may make them, never an AI tool (or its subprocesses) talking to the socket directly
 fn grants_session_read(method: &str, p: &Value) -> bool {
     match method {
-        methods::SESSION_DIGEST => true,
+        methods::SESSION_DIGEST
+        | methods::SESSION_LIST
+        | methods::SESSION_HISTORY
+        | methods::SESSION_SUBSCRIBE
+        | methods::SESSION_USER_MESSAGES
+        | methods::SESSION_IMAGE
+        | methods::SESSION_TASK_EVENTS
+        | methods::SESSION_LOG_FILE
+        | methods::HISTORY_LIST
+        | methods::HISTORY_READ
+        | methods::SEARCH_MESSAGES => true,
         methods::SESSION_SEND => !read_sessions(p).is_empty(),
         methods::SESSION_CREATE => p["handoffFrom"].as_str().is_some_and(|f| !f.is_empty()),
         _ => false,
@@ -2661,6 +2756,9 @@ mod tests {
     #[test]
     fn session_read_granting_requests_are_classified() {
         assert!(grants_session_read(methods::SESSION_DIGEST, &json!({"sessionId": "a"})));
+        assert!(grants_session_read(methods::SESSION_LIST, &json!({})));
+        assert!(grants_session_read(methods::SESSION_HISTORY, &json!({"sessionId": "a"})));
+        assert!(grants_session_read(methods::SESSION_SUBSCRIBE, &json!({"sessionId": "a"})));
         assert!(grants_session_read(methods::SESSION_SEND, &json!({"sessionId": "a", "readSessions": ["b"]})));
         assert!(!grants_session_read(methods::SESSION_SEND, &json!({"sessionId": "a", "readSessions": []})));
         assert!(!grants_session_read(methods::SESSION_SEND, &json!({"sessionId": "a", "text": "hi"})));
@@ -2689,7 +2787,7 @@ mod tests {
             let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
             let (mut client, server) = tokio::io::duplex(4096);
             let (r, w) = tokio::io::split(server);
-            let task = tokio::spawn(serve_conn(hub, r, w, peer));
+            let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, peer)));
             let request = json!({"id":1,"method":method,"params":{}});
             let packet = format!("{}{}{}\n", marker, if marker.is_empty() { "" } else { "\n" }, request);
             client.write_all(packet.as_bytes()).await.unwrap();
@@ -2731,7 +2829,7 @@ mod tests {
 
         let (mut client, server) = tokio::io::duplex(4096);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, "local")));
         let request = json!({
             "id": 1,
             "method": methods::TOOLS_ACCOUNTS_REVEAL,
@@ -2761,7 +2859,7 @@ mod tests {
         let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
         let (mut client, server) = tokio::io::duplex(8192);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, "local")));
 
         let def_req = json!({
             "id": 1,
@@ -2840,7 +2938,7 @@ mod tests {
         let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
         let (client, server) = tokio::io::duplex(4096);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, "local")));
         let mut reader = BufReader::new(client);
 
         for (id, params) in [
@@ -2867,7 +2965,7 @@ mod tests {
         let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
         let (client, server) = tokio::io::duplex(256);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(serve_conn(hub.clone(), r, w, "local"));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub.clone(), r, w, "local")));
         let mut reader = BufReader::new(client);
 
         // Complete one warmup RPC so serve_conn has subscribed to hub.bus and spawned forward/writer.
@@ -2921,7 +3019,7 @@ mod tests {
         let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
         let (client, server) = tokio::io::duplex(4096);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, "local")));
         let mut reader = BufReader::new(client);
 
         let batch = format!(
@@ -2952,7 +3050,7 @@ mod tests {
         let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
         let (client, server) = tokio::io::duplex(4096);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, "local")));
         let mut reader = BufReader::new(client);
 
         let missing = dir.path().join("missing.txt");
@@ -3133,7 +3231,7 @@ mod tests {
         let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
         let (client, server) = tokio::io::duplex(8192);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(serve_conn(hub, r, w, "local"));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, "local")));
         let mut reader = BufReader::new(client);
 
         for (id, params) in [
@@ -3165,7 +3263,7 @@ mod tests {
         let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
         let (client, server) = tokio::io::duplex(8192);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(serve_conn(hub.clone(), r, w, "local"));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub.clone(), r, w, "local")));
         let mut reader = BufReader::new(client);
 
         // Warmup + ping check
@@ -3268,7 +3366,7 @@ mod tests {
         let hub = Hub::new(store, DaemonSettings::default());
         let (client, server) = tokio::io::duplex(65536);
         let (r, w) = tokio::io::split(server);
-        let task = tokio::spawn(serve_conn(hub.clone(), r, w, "local"));
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub.clone(), r, w, "local")));
         let mut reader = BufReader::new(client);
 
         let mut req_id = 1u64;
@@ -3504,7 +3602,7 @@ mod tests {
             let hub = Hub::new(crate::store::Store::open_memory().unwrap(), settings.clone());
             let (mut client, server) = tokio::io::duplex(8192);
             let (r, w) = tokio::io::split(server);
-            let task = tokio::spawn(serve_conn(hub, r, w, peer));
+            let task = tokio::spawn(crate::transport::PEER_PID.scope(Some(u32::MAX), serve_conn(hub, r, w, peer)));
 
             let req1 = json!({"id": 1, "method": methods::SESSION_CREATE, "params": {"tool": "browser", "cwd": ""}});
             let packet1 = format!("{}{}{}\n", marker, if marker.is_empty() { "" } else { "\n" }, req1);
@@ -3553,6 +3651,77 @@ mod tests {
         reader.get_mut().write_all(format!("{req3}\n").as_bytes()).await.unwrap();
         let resp3 = read_resp(&mut reader, 3).await;
         assert_eq!(resp3["result"]["browser"]["engine"], "native");
+
+        drop(reader);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tool_process_allowlist_blocks_accounts_proxy_port_session_and_bus() {
+        async fn read_resp(reader: &mut BufReader<tokio::io::DuplexStream>, id: u64) -> Value {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if v.get("id").and_then(Value::as_u64) == Some(id) {
+                    return v;
+                }
+            }
+        }
+
+        // PEER_PID = None fails closed as `is_tool = true` on local IPC, even if the peer sends BRIDGE_REMOTE_MARK
+        let hub = Hub::new(crate::store::Store::open_memory().unwrap(), DaemonSettings::default());
+        let (mut client, server) = tokio::io::duplex(16384);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(crate::transport::PEER_PID.scope(None, serve_conn(hub.clone(), r, w, "local")));
+
+        let probe_methods: &[(&str, Value)] = &[
+            (methods::TOOLS_ACCOUNTS_REVEAL, json!({ "tool": "claude", "id": "default" })),
+            (methods::TOOLS_ACCOUNTS_EXPORT, json!({})),
+            (methods::PROXY_CONNECT, json!({ "host": "127.0.0.1", "port": 80 })),
+            (methods::PORT_CONNECT, json!({ "port": 80 })),
+            (methods::SESSION_SET_PERMISSION_MODE, json!({ "sessionId": "s1", "mode": "bypass" })),
+            (methods::SESSION_CREATE, json!({ "tool": "claude", "cwd": "." })),
+            (methods::SESSION_LIST, json!({})),
+            (methods::FS_WRITE, json!({ "path": "x.txt", "content": "hi" })),
+        ];
+
+        // Prepend BRIDGE_REMOTE_MARK to verify a tool process cannot downgrade `is_tool`
+        let mut first = format!("{}\n", yi_proto::BRIDGE_REMOTE_MARK);
+        first.push_str(&format!("{}\n", json!({ "id": 1, "method": methods::PING, "params": {} })));
+        client.write_all(first.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(client);
+        let ping_resp = read_resp(&mut reader, 1).await;
+        assert!(ping_resp["error"].is_null(), "ping must stay allowed: {ping_resp}");
+
+        // Broadcast an unrelated hub event: a tool process must NEVER receive global bus events
+        hub.memory_changed();
+
+        for (idx, (method, params)) in probe_methods.iter().enumerate() {
+            let id = (idx + 2) as u64;
+            let req = json!({ "id": id, "method": method, "params": params });
+            reader.get_mut().write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let resp: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(
+                resp.get("id").and_then(Value::as_u64),
+                Some(id),
+                "unexpected notification/bus leak before response to {method}: {resp}"
+            );
+            assert_eq!(
+                resp["error"]["code"],
+                json!(yi_proto::error_codes::FORBIDDEN),
+                "expected -32009 FORBIDDEN for {method}, got {resp}"
+            );
+        }
 
         drop(reader);
         task.await.unwrap();

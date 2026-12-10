@@ -1059,7 +1059,7 @@
     "waitingBusy": "有 {{count}} 个会话正在进行，结束后自动升级 yi-agentd"
   },
   "url": {
-    "httpOnly": "只能打开 http / https 地址",
+    "httpOnly": "只能打开 http / https / mailto 地址",
     "openInFrontendOnMobile": "手机上请用前端打开链接：{{url}}"
   },
   "webtab": {

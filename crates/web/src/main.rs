@@ -80,7 +80,7 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&a.data)?;
     let _notes = yi_notes::start(&hub, &a.data, "yi-web")?;
     let listener = TcpListener::bind(&a.listen).await?;
-    println!("Yi Console Web: http://{}/?token={}", a.listen, a.token);
+    println!("Yi Console Web: http://{}/?token={}", a.listen, pct_encode_query(&a.token));
     let dist = Arc::new(a.dist);
     let token = Arc::new(a.token);
     loop {
@@ -90,6 +90,86 @@ async fn main() -> Result<()> {
             let _ = handle(s, hub, tx, &dist, &token).await;
         });
     }
+}
+
+fn pct_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn strip_default_port<'a>(authority: &'a str, default_port: &str) -> &'a str {
+    let suffix = format!(":{default_port}");
+    if let Some(rest) = authority.strip_suffix(suffix.as_str()) {
+        // Ensure we only strip a real `:port` (not part of an unbracketed IPv6 literal)
+        if rest.starts_with('[') && rest.ends_with(']') || !rest.contains(':') {
+            return rest;
+        }
+    }
+    authority
+}
+
+/// Validate parsed WebSocket `Host` and `Origin` headers: reject opaque (`null`), malformed, and cross-origin
+/// browser requests while permitting same-origin requests (normalizing default `:80`/`:443` ports and case)
+/// and non-browser WS clients that omit `Origin`.
+fn ws_origin_allowed_headers(host: Option<&str>, origin: Option<&str>) -> bool {
+    let Some(origin) = origin else {
+        return true;
+    };
+    let origin = origin.trim();
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Some(host) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        "80"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        "443"
+    } else {
+        return false;
+    };
+    let origin_auth = rest.trim_end_matches('/');
+    if origin_auth.is_empty() || origin_auth.contains(['/', '?', '#', '@']) {
+        return false;
+    }
+    let norm_origin = strip_default_port(origin_auth, default_port);
+    let norm_host = strip_default_port(host, default_port);
+    norm_origin.eq_ignore_ascii_case(norm_host)
+}
+
+fn ws_token_matches(query: Option<&str>, expected_token: &str) -> bool {
+    query
+        .map(|q| {
+            q.split('&').any(|kv| {
+                kv.split_once('=').is_some_and(|(k, v)| {
+                    k == "token" && ct_eq(yi_client::preview::pct_decode(v).as_bytes(), expected_token.as_bytes())
+                })
+            })
+        })
+        .unwrap_or(false)
 }
 
 async fn handle(
@@ -103,15 +183,8 @@ async fn handle(
     let n = s.peek(&mut peek).await?;
     let head = String::from_utf8_lossy(&peek[..n]).to_string();
     let path = head.split_whitespace().nth(1).unwrap_or("/").to_string();
-    if path.starts_with("/ws") {
-        let ok = path
-            .split_once('?')
-            .map(|(_, q)| q.split('&').any(|kv| kv == format!("token={token}")))
-            .unwrap_or(false);
-        if !ok {
-            return http(s, 403, "text/plain", b"bad token".to_vec()).await;
-        }
-        return ws(s, hub, tx).await;
+    if path == "/ws" || path.starts_with("/ws?") || path.starts_with("/ws/") {
+        return ws(s, hub, tx, token).await;
     }
     // Browser tabs previewing web pages on the host (the token is the credential, see yi_client::preview)
     if let Some(rest) = path.strip_prefix("/fsv/") {
@@ -122,8 +195,15 @@ async fn handle(
             Ok((b, m)) => (200, m, b),
             Err(e) => (404, "text/plain; charset=utf-8", format!("{e:#}").into_bytes()),
         };
+        // Isolate previewed workspace documents in an opaque origin so opening /fsv/ directly
+        // cannot access yi-web's sessionStorage token or same-origin WebSocket RPC.
+        let preview_csp = if ctype.starts_with("application/pdf") {
+            "default-src 'none'; script-src 'none'; object-src 'self'"
+        } else {
+            "sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+        };
         let head = format!(
-            "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {code} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {preview_csp}\r\nConnection: close\r\n\r\n",
             if code == 200 { "OK" } else { "Not Found" },
             body.len()
         );
@@ -135,8 +215,45 @@ async fn handle(
     serve_file(s, dist, &path).await
 }
 
-async fn ws(s: TcpStream, hub: Arc<ClientHub>, tx: broadcast::Sender<Value>) -> Result<()> {
-    let ws = tokio_tungstenite::accept_async(s).await?;
+async fn ws(s: TcpStream, hub: Arc<ClientHub>, tx: broadcast::Sender<Value>, token: &str) -> Result<()> {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+    use tokio_tungstenite::tungstenite::http::StatusCode;
+
+    let expected = token.to_string();
+    let reject = |msg: &str| -> ErrorResponse {
+        let mut r = ErrorResponse::new(Some(msg.to_string()));
+        *r.status_mut() = StatusCode::FORBIDDEN;
+        r
+    };
+    // Validate Origin, Host, and query token on the COMPLETE parsed HTTP upgrade request
+    // (immune to >4KB query padding pushing `Origin:` past a fixed-size peek buffer).
+    let ws = match tokio_tungstenite::accept_hdr_async(s, move |req: &Request, resp: Response| {
+        if req.headers().get_all("host").iter().count() > 1
+            || req.headers().get_all("origin").iter().count() > 1
+        {
+            return Err(reject("ambiguous headers"));
+        }
+        let host = req.headers().get("host").and_then(|v| v.to_str().ok());
+        let origin = match req.headers().get("origin") {
+            None => None,
+            Some(v) => match v.to_str() {
+                Ok(s) => Some(s),
+                Err(_) => return Err(reject("forbidden origin")),
+            },
+        };
+        if !ws_origin_allowed_headers(host, origin) {
+            return Err(reject("forbidden origin"));
+        }
+        if !ws_token_matches(req.uri().query(), &expected) {
+            return Err(reject("bad token"));
+        }
+        Ok(resp)
+    })
+    .await
+    {
+        Ok(ws) => ws,
+        Err(_) => return Ok(()),
+    };
     let (mut sink, mut stream) = ws.split();
     let (resp_tx, mut resp_rx) = mpsc::channel::<String>(WEB_CHAN_CAP);
     let (ev_tx, mut ev_rx) = mpsc::channel::<String>(WEB_CHAN_CAP);
@@ -288,20 +405,64 @@ fn csp() -> &'static str {
     })
 }
 
+/// Resolve a URL request path strictly inside `dist`, rejecting traversal (`..`),
+/// Windows separators (`\`), drive prefixes (`C:`), NUL bytes, and symlink escapes.
+fn resolve_dist_path(dist: &Path, path: &str) -> std::result::Result<PathBuf, ()> {
+    let clean = path.split(['?', '#']).next().unwrap_or("/");
+    let rel = clean.trim_start_matches('/');
+    if rel.is_empty() {
+        return Ok(dist.join("index.html"));
+    }
+    let mut out = dist.to_path_buf();
+    for raw_seg in rel.split('/') {
+        let seg = yi_client::preview::pct_decode(raw_seg);
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".."
+            || seg.contains(['\\', '/', ':', '\0'])
+            || !matches!(
+                Path::new(&seg).components().collect::<Vec<_>>().as_slice(),
+                [std::path::Component::Normal(_)]
+            )
+        {
+            return Err(());
+        }
+        out.push(&seg);
+    }
+    if out == dist {
+        return Ok(dist.join("index.html"));
+    }
+    Ok(out)
+}
+
 async fn serve_file(mut s: TcpStream, dist: &Path, path: &str) -> Result<()> {
     // Consume the request headers
     let mut buf = vec![0u8; 8192];
     let _ = s.read(&mut buf).await?;
-    let clean = path.split('?').next().unwrap_or("/");
-    let rel = clean.trim_start_matches('/');
-    if rel.split('/').any(|seg| seg == "..") {
+    let Ok(mut file) = resolve_dist_path(dist, path) else {
         return http(s, 400, "text/plain", b"bad path".to_vec()).await;
-    }
-    let mut file = dist.join(if rel.is_empty() { "index.html" } else { rel });
-    if !tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file()) {
-        // The frontend is a single-page app; unknown paths all return index.html
-        file = dist.join("index.html");
-    }
+    };
+    let dist_canon = tokio::fs::canonicalize(dist).await.unwrap_or_else(|_| dist.to_path_buf());
+    let resolved = match tokio::fs::metadata(&file).await {
+        Ok(m) if m.is_file() => tokio::fs::canonicalize(&file)
+            .await
+            .ok()
+            .filter(|c| c.starts_with(&dist_canon)),
+        _ => None,
+    };
+    file = match resolved {
+        Some(c) => c,
+        // The frontend is a single-page app; unknown safe paths return canonical index.html inside dist
+        None => match tokio::fs::canonicalize(dist.join("index.html"))
+            .await
+            .ok()
+            .filter(|c| c.starts_with(&dist_canon))
+        {
+            Some(c) => c,
+            None => return http(s, 404, "text/plain", b"not found (build the frontend first)".to_vec()).await,
+        },
+    };
     match tokio::fs::read(&file).await {
         Ok(body) => {
             let ctype = mime(&file);
@@ -325,7 +486,7 @@ async fn respond(mut s: TcpStream, code: u16, ctype: &str, extra: &str, body: Ve
         _ => "Not Found",
     };
     let head = format!(
-        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n{extra}Connection: close\r\n\r\n",
+        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\n{extra}Connection: close\r\n\r\n",
         body.len()
     );
     s.write_all(head.as_bytes()).await?;
@@ -343,5 +504,91 @@ mod tests {
         assert!(p.contains("script-src 'self'"));
         assert_eq!(p.matches("frame-ancestors 'none'").count(), 1);
         assert!(!p.contains("unsafe-eval"));
+    }
+
+    #[test]
+    fn resolve_dist_path_blocks_traversal_and_drive_prefixes() {
+        let dist = std::path::Path::new("/srv/dist");
+        assert!(super::resolve_dist_path(dist, "/C:/Windows/win.ini").is_err());
+        assert!(super::resolve_dist_path(dist, r"/..\..\Cargo.toml").is_err());
+        assert!(super::resolve_dist_path(dist, "/%2e%2e/Cargo.toml").is_err());
+        assert!(super::resolve_dist_path(dist, "/%5c..%5cCargo.toml").is_err());
+        assert_eq!(super::resolve_dist_path(dist, "/").unwrap(), dist.join("index.html"));
+        assert_eq!(super::resolve_dist_path(dist, "/assets/app.js?v=1").unwrap(), dist.join("assets").join("app.js"));
+    }
+
+    #[test]
+    fn ws_origin_policy_query_encoding_and_ct_eq() {
+        // Non-browser client (no Origin header) is allowed
+        assert!(super::ws_origin_allowed_headers(Some("127.0.0.1:3001"), None));
+        // Same-origin browser request is allowed, including default port normalization and uppercase scheme
+        assert!(super::ws_origin_allowed_headers(Some("127.0.0.1:3001"), Some("http://127.0.0.1:3001")));
+        assert!(super::ws_origin_allowed_headers(Some("example.com:443"), Some("HTTPS://EXAMPLE.COM")));
+        assert!(super::ws_origin_allowed_headers(Some("example.com"), Some("HTTP://example.com:80")));
+        // Sandboxed iframe (`Origin: null`), cross-origin, and missing Host are rejected
+        assert!(!super::ws_origin_allowed_headers(Some("127.0.0.1:3001"), Some("null")));
+        assert!(!super::ws_origin_allowed_headers(Some("127.0.0.1:3001"), Some("https://evil.example")));
+        assert!(!super::ws_origin_allowed_headers(None, Some("http://127.0.0.1:3001")));
+        assert!(super::ws_token_matches(Some("foo=1&token=a%2Bb"), "a+b"));
+        assert!(!super::ws_token_matches(Some("token=wrong"), "a+b"));
+        assert_eq!(super::pct_encode_query("a+b&c=d#e f"), "a%2Bb%26c%3Dd%23e%20f");
+        assert!(super::ct_eq(b"secret-token", b"secret-token"));
+        assert!(!super::ct_eq(b"secret-token", b"secret-tokeN"));
+        assert!(!super::ct_eq(b"short", b"longer"));
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_null_origin_past_4kb_query_padding() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = std::env::temp_dir().join(format!("yi-web-ws-origin-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let hub = yi_client::ClientHub::new(
+            dir.clone(),
+            None,
+            false,
+            std::sync::Arc::new(|_| {}),
+        );
+        let (tx, _) = tokio::sync::broadcast::channel::<serde_json::Value>(8);
+        let dist = dir.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (s, _) = listener.accept().await.unwrap();
+                let _ = super::handle(s, hub.clone(), tx.clone(), &dist, "sec+tok").await;
+            }
+        });
+
+        // 1) Pad query string past 4096 bytes so `Origin: null` sits beyond the initial `peek` buffer
+        let pad = "a".repeat(4200);
+        let req = format!(
+            "GET /ws?token=sec%2Btok&pad={pad} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: null\r\n\r\n"
+        );
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        let _ = client.read_to_end(&mut resp).await;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 403"),
+            "expected 403 Forbidden for Origin: null after >4KB query padding, got: {resp_str}"
+        );
+
+        // 2) Duplicate Origin headers must also be rejected with 403
+        let req2 = format!(
+            "GET /ws?token=sec%2Btok HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: http://{addr}\r\nOrigin: https://evil.example\r\n\r\n"
+        );
+        let mut client2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client2.write_all(req2.as_bytes()).await.unwrap();
+        let mut resp2 = Vec::new();
+        let _ = client2.read_to_end(&mut resp2).await;
+        let resp2_str = String::from_utf8_lossy(&resp2);
+        assert!(
+            resp2_str.starts_with("HTTP/1.1 403"),
+            "expected 403 Forbidden for duplicate Origin headers, got: {resp2_str}"
+        );
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

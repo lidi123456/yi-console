@@ -878,7 +878,9 @@ impl MemoryStore {
                         )
                         .into());
                     }
-                    let info = self.project_info(k);
+                    let info = self.project_info(k).or_else(|| {
+                        cwd.and_then(|c| self.resolve_project(c)).filter(|p| p.key == k)
+                    });
                     if let Some(ref p) = info {
                         self.ensure_project_manifest(p)?;
                     }
@@ -1258,6 +1260,8 @@ impl MemoryStore {
         let item = list.remove(pos);
         let result = if approve {
             let scope = scope_override.unwrap_or(item.scope);
+            let orig_pkey = item.project_key.clone();
+            let same_project = project_key_override.is_none() || project_key_override == orig_pkey;
             let pkey = project_key_override.or(item.project_key);
             let id = id_override.filter(|s| !s.trim().is_empty()).unwrap_or(item.id);
             match item.action.as_str() {
@@ -1266,10 +1270,17 @@ impl MemoryStore {
                     None
                 }
                 _ => {
+                    let resolved_cwd = pkey
+                        .as_deref()
+                        .and_then(|k| self.project_info(k))
+                        .map(|p| p.root_path)
+                        .filter(|r| !r.trim().is_empty())
+                        .or_else(|| if same_project { item.cwd.filter(|r| !r.trim().is_empty()) } else { None })
+                        .map(PathBuf::from);
                     let saved = self.save_locked(SaveInput {
                         scope,
                         project_key: pkey,
-                        cwd: None,
+                        cwd: resolved_cwd,
                         id,
                         prev_id: None,
                         title: title_override.or(Some(item.title)),
@@ -2051,7 +2062,11 @@ fn unquote_yaml(s: &str) -> String {
 fn fm_value(fm: &str, key: &str) -> Option<String> {
     let prefix = format!("{key}:");
     for line in fm.lines() {
-        let l = line.trim();
+        // Only match top-level YAML keys starting at column 0 (never indented sub-keys like `meta:\n  mode: always`)
+        if line.starts_with([' ', '\t']) {
+            continue;
+        }
+        let l = line.trim_end();
         if let Some(rest) = l.strip_prefix(&prefix) {
             let val = unquote_yaml(rest);
             if !val.is_empty() {
@@ -2062,31 +2077,82 @@ fn fm_value(fm: &str, key: &str) -> Option<String> {
     None
 }
 
+fn split_yaml_flow_list(inner: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('"') => {
+                cur.push(ch);
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        cur.push(esc);
+                    }
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                cur.push(ch);
+                if ch == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        quote = None;
+                    }
+                }
+            }
+            None => {
+                if ch == ',' {
+                    items.push(std::mem::take(&mut cur));
+                } else {
+                    if (ch == '"' || ch == '\'') && cur.trim().is_empty() {
+                        quote = Some(ch);
+                    }
+                    cur.push(ch);
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() || !items.is_empty() {
+        items.push(cur);
+    }
+    items
+}
+
 fn fm_tags(fm: &str) -> Vec<String> {
     let mut tags = vec![];
     let mut in_list = false;
     for line in fm.lines() {
+        let indented = line.starts_with(' ') || line.starts_with('\t');
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("tags:") {
-            let rest = rest.trim();
-            if rest.starts_with('[') && rest.ends_with(']') {
-                for item in rest[1..rest.len() - 1].split(',') {
-                    let v = unquote_yaml(item);
+        if !indented {
+            if let Some(rest) = line.strip_prefix("tags:") {
+                let rest = rest.trim();
+                if rest.starts_with('[') && rest.ends_with(']') {
+                    for item in split_yaml_flow_list(&rest[1..rest.len() - 1]) {
+                        let v = unquote_yaml(&item);
+                        if !v.is_empty() {
+                            tags.push(v);
+                        }
+                    }
+                    in_list = false;
+                } else if rest.is_empty() {
+                    in_list = true;
+                } else {
+                    let v = unquote_yaml(rest);
                     if !v.is_empty() {
                         tags.push(v);
                     }
+                    in_list = false;
                 }
-                in_list = false;
-            } else if rest.is_empty() {
-                in_list = true;
-            } else {
-                let v = unquote_yaml(rest);
-                if !v.is_empty() {
-                    tags.push(v);
-                }
-                in_list = false;
+                continue;
             }
-        } else if in_list {
+        }
+        if in_list {
             if let Some(item) = trimmed.strip_prefix("- ") {
                 let v = unquote_yaml(item);
                 if !v.is_empty() {
@@ -2104,9 +2170,12 @@ fn yaml_scalar(s: &str) -> String {
     let single = s.replace(['\r', '\n'], " ");
     let needs_quote = single.is_empty()
         || single.starts_with([' ', '\t', '-', '?', ':', '#', '[', ']', '{', '}', '"', '\'', '&', '*', '!', '|', '>', '%', '@', '`'])
-        || single.ends_with([' ', '\t'])
+        || single.ends_with([' ', '\t', ':'])
+        || single.contains([',', '[', ']', '{', '}', '"', '\'', '\\'])
         || single.contains(": ")
+        || single.contains(":\t")
         || single.contains(" #")
+        || single.contains("\t#")
         || matches!(
             single.to_ascii_lowercase().as_str(),
             "true" | "false" | "null" | "yes" | "no" | "~"
@@ -2610,6 +2679,7 @@ mod tests {
                 scope: MemoryScope::Global,
                 project_key: None,
                 project_name: None,
+                cwd: None,
                 id: "lang".into(),
                 title: "Language".into(),
                 description: "Reply language".into(),
@@ -2976,5 +3046,91 @@ mod tests {
         assert!(store.undo_scoped(&mv.undo_id, Some(&key_a)).is_err());
         store.undo_scoped(&mv.undo_id, Some(&key_b)).unwrap();
         assert!(store.get(MemoryScope::Project, Some(&key_b), None, "move-me").is_ok());
+    }
+
+    #[test]
+    fn round2_move_entry_creates_project_manifest_and_yaml_hardening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::new(Some(tmp.path().join("memories")));
+        let proj_zero = tmp.path().join("proj-zero");
+        std::fs::create_dir_all(&proj_zero).unwrap();
+        let proj_info = store.resolve_project(&proj_zero).unwrap();
+
+        // Save a global memory, then move it to a project that has 0 existing memories (and no project.json yet)
+        store
+            .save(SaveInput {
+                scope: MemoryScope::Global,
+                project_key: None,
+                cwd: None,
+                id: "seed-mem".into(),
+                prev_id: None,
+                title: Some("Seed: trailing:".into()),
+                description: Some("has\t#tab-hash".into()),
+                mode: Some(MemoryMode::OnDemand),
+                tags: Some(vec!["ops:prod".into(), "note\t#1".into()]),
+                content: "Body text".into(),
+            })
+            .unwrap();
+
+        store
+            .move_entry(
+                MemoryScope::Global,
+                None,
+                "seed-mem",
+                MemoryScope::Project,
+                Some(&proj_info.key),
+                Some(&proj_zero),
+                None,
+            )
+            .unwrap();
+
+        // Project manifest must exist immediately and appear in list().projects
+        let projects = store.list(None, None).projects;
+        assert!(
+            projects.iter().any(|p| p.key == proj_info.key && p.count == 1),
+            "expected proj-zero manifest in list_projects(), got: {projects:?}"
+        );
+
+        // Verify YAML escaping roundtrip for trailing `:` and `\t#`
+        let got = store.get(MemoryScope::Project, Some(&proj_info.key), None, "seed-mem").unwrap();
+        assert_eq!(got.meta.title, "Seed: trailing:");
+        assert_eq!(got.meta.description, "has\t#tab-hash");
+        assert_eq!(got.meta.tags, vec!["ops:prod".to_string(), "note\t#1".to_string()]);
+
+        // Verify fm_value and fm_tags ignore indented nested YAML keys, and yaml_scalar quotes `:\t`
+        let fm = "title: Top\nmeta:\n  mode: always\n  tags: [nested]\nmode: on_demand\ntags: [real]\n";
+        assert_eq!(fm_value(fm, "mode").as_deref(), Some("on_demand"));
+        assert_eq!(fm_tags(fm), vec!["real".to_string()]);
+        assert!(yaml_scalar("k:\tv").starts_with('"'));
+
+        // Pending proposal for a 0-memory project persists cwd and writes project.json upon approval
+        let proj_pending = tmp.path().join("proj-pending");
+        std::fs::create_dir_all(&proj_pending).unwrap();
+        let pending_info = store.resolve_project(&proj_pending).unwrap();
+        let pending = PendingMemory {
+            pending_id: "pend-1".into(),
+            action: "save".into(),
+            session_id: Some("sess-1".into()),
+            scope: MemoryScope::Project,
+            project_key: Some(pending_info.key.clone()),
+            project_name: Some(pending_info.display_name.clone()),
+            cwd: Some(proj_pending.display().to_string()),
+            id: "from-pending".into(),
+            title: "Pending Rule".into(),
+            description: "Created via approval".into(),
+            mode: MemoryMode::OnDemand,
+            tags: vec![],
+            content: "Approved content".into(),
+            created_at: 1,
+        };
+        store.enqueue_pending(pending).unwrap();
+        store
+            .resolve_pending("pend-1", true, None, None, None, None, None, None, None, None)
+            .unwrap();
+        let projects_after = store.list(None, None).projects;
+        assert!(
+            projects_after.iter().any(|p| p.key == pending_info.key && p.count == 1),
+            "expected proj-pending manifest after resolving pending proposal, got: {projects_after:?}"
+        );
     }
 }
