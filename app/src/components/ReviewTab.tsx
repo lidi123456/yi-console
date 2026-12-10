@@ -46,16 +46,20 @@ import {
 import { lsGet, lsSet, timeAgo } from '../util';
 import { ChatMarkdown } from './ChatMarkdown';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
+import { BgTasks } from './BgTasks';
 import { Composer, startReeditToComposer } from './Composer';
 import type { BranchesResult } from './GitOpsDialogs';
 import { Icon, ToolBadge } from './Icon';
+import { LimitDock } from './LimitDock';
 import { INSERT_COMPOSER } from '../composerBridge';
 import { isUnknownMethod, rpcErrorMessage } from '../rpcError';
 import { ModelMenu } from './ModelPicker';
 import { PermPicker } from './PermPicker';
+import { PlanDock } from './PlanDock';
 import { askConfirm, askText } from './Overlay';
 import { bringSideChatToMain } from '../sideChat';
 import { StatusLine } from './StatusLine';
+import { MobileSubagentDrawer } from './SubagentTab';
 
 export type { ReviewIssue };
 export { parseReviewIssues };
@@ -1737,6 +1741,7 @@ export function ReviewSidePane({
   useEffect(() => (visible ? registerVisibleChildSession(hostId, reviewSessionId) : undefined), [hostId, reviewSessionId, visible]);
 
   const busy = info?.status === 'running' || info?.status === 'starting';
+  const alive = !!info && info.status !== 'exited' && info.status !== 'error';
   const tool: ToolKind = inMemMeta?.tool ?? info?.tool ?? 'claude';
   const effCwd = info?.cwd ?? inMemMeta?.cwd;
 
@@ -2364,10 +2369,17 @@ export function ReviewSidePane({
 
       {info && (
         <div className="composer-wrap wp-side-composer">
+          <LimitDock hostId={hostId} info={info} connected={connected} />
           <Composer
             hostId={hostId}
             info={info}
             connected={connected}
+            sheets={
+              <>
+                <BgTasks hostId={hostId} info={info} />
+                <PlanDock events={data.events} busy={busy} alive={connected && alive} />
+              </>
+            }
             onInterrupt={stop}
             onRename={rename}
             placeholder={tx('reviewFollowUpPlaceholder')}
@@ -2391,6 +2403,7 @@ export function ReviewSidePane({
           <StatusLine hostId={hostId} info={info} events={data.events} compact />
         </div>
       )}
+      {visible && info && <MobileSubagentDrawer hostId={hostId} info={info} />}
     </div>
   );
 }

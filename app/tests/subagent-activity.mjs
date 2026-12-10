@@ -319,6 +319,74 @@ try {
       `expanded PlanDock list (${planListBox.y + planListBox.height}) must sit above composer (${composerBox.y})`,
     );
 
+    // 1c. Side chat subagent BgTasks strip + desktop FilePanel inspection (back to light theme for clear review shot)
+    await page.evaluate(() => window.fixtureSetTheme('light'));
+    await page.evaluate(() => window.fixtureOpenSideChat('side-review-1'));
+    await page.locator('.wp-side-pane').waitFor();
+    const sideBgHead = page.locator('.wp-side-pane .bg-tasks-head');
+    await sideBgHead.waitFor();
+    assert.match(await page.locator('.wp-side-pane .bg-tasks-count').innerText(), /3 个运行中的子代理/);
+    await sideBgHead.click();
+    await page.locator('.wp-side-pane .bg-task-row').first().waitFor();
+    assert.equal(await page.locator('.wp-side-pane .bg-task-row').count(), 3, 'side chat BgTasks lists all 3 running subagents');
+    const sideRowBox = await page.locator('.wp-side-pane .bg-task-row').first().boundingBox();
+    assert.ok(sideRowBox && sideRowBox.height <= 40, `side chat BgTasks row must stay single-line <= 40px, got ${sideRowBox?.height}px`);
+    await saveShot(page, '05-sidechat-subagents-bgtasks-light.png');
+
+    // Clicking a side-chat subagent in BgTasks opens a child-owned subagent tab querying side-review-1 (NOT main-sub-1)
+    await page.locator('.wp-side-pane .bg-task-title').first().click();
+    await page.locator('.sub-pane').waitFor();
+    await page.locator('.wp-ftab-subagent').waitFor();
+    assert.match(await page.locator('.sub-title').innerText(), /Java\/Rust 业务等价性审查/);
+    assert.match(await page.locator('.sub-status-pill').innerText(), /运行中 · 每 2s 同步/);
+    assert.equal(await page.locator('.sub-stop-btn').count(), 1, 'live side-chat subagent shows Stop button');
+    assert.equal(await page.locator('.sub-empty').count(), 0, 'side-chat subagent must load real events, not missing');
+    const sideTaskCalls = await page.evaluate(() =>
+      window.fixtureCalls.filter((c) => c.method === 'session.taskEvents' && c.params.taskId === 'side-sub-1'),
+    );
+    assert.ok(sideTaskCalls.length >= 1, 'expected session.taskEvents RPC for side-sub-1');
+    assert.ok(
+      sideTaskCalls.every((c) => c.params.sessionId === 'side-review-1'),
+      `side-chat subagent taskEvents must target side-review-1, got ${JSON.stringify(sideTaskCalls)}`,
+    );
+    await saveShot(page, '06-sidechat-subagent-inspector-light.png');
+
+    // Back button returns directly to the side chat tab
+    await page.locator('.sub-head .wp-nav-btns button').first().click();
+    await page.locator('.wp-side-pane').waitFor();
+
+    // Clicking a subagent row directly inside the side chat timeline opens the 2nd side-chat subagent tab
+    const sideActHead = page.locator('.wp-side-pane .ag-head').first();
+    if (await sideActHead.isVisible()) await sideActHead.click();
+    await page.locator('.wp-side-pane .mt-head-inspect').nth(1).waitFor();
+    await page.locator('.wp-side-pane .mt-head-inspect').nth(1).click();
+    await page.waitForFunction(() => document.querySelector('.sub-title')?.textContent?.includes('Rust 稳定性与故障模式审查'));
+    const side2Calls = await page.evaluate(() =>
+      window.fixtureCalls.filter((c) => c.method === 'session.taskEvents' && c.params.taskId === 'side-sub-2'),
+    );
+    assert.ok(side2Calls.length >= 1 && side2Calls.every((c) => c.params.sessionId === 'side-review-1'));
+
+    // Switching to another session in the same cwd must not leak side-chat subagent tabs; switching back restores them
+    await page.locator('.sidebar').getByText('DRC 规则矩阵梳理').click();
+    await page.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('DRC 规则矩阵梳理'));
+    assert.equal(await page.locator('.wp-ftab-subagent').count(), 0, 'other session must not see side-chat subagent tabs');
+    await page.locator('.sidebar').getByText('PCB 符号、封装与 3D 导出验证').click();
+    await page.waitForFunction(() => document.querySelector('.session-name')?.textContent?.includes('PCB 符号、封装与 3D 导出验证'));
+    await page.locator('.sub-pane').waitFor();
+    assert.equal(await page.locator('.wp-ftab-subagent').count(), 2, 'both side-chat subagent tabs restored on parent session');
+    assert.match(await page.locator('.sub-title').innerText(), /Rust 稳定性与故障模式审查/);
+
+    // Finishing a side-chat subagent settles the tab cleanly
+    await page.evaluate(() => window.fixtureFinishLiveSubagent('side-sub-2', 'side-review-1'));
+    await page.waitForFunction(() => document.querySelector('.sub-status-pill')?.textContent?.includes('已完成'));
+    assert.equal(await page.locator('.sub-stop-btn').count(), 0);
+
+    // Deleting the side chat automatically closes both the side chat tab and its subagent tabs
+    await page.evaluate(() => window.fixtureDeleteSession('side-review-1'));
+    await page.waitForFunction(() => document.querySelectorAll('.wp-ftab-subagent').length === 0);
+    assert.equal(await page.locator('.wp-side-pane').count(), 0, 'deleted side chat pane closes');
+    assert.equal(await page.locator('.sub-pane').count(), 0, 'deleted side chat subagent tab closes');
+
     assert.deepEqual(errors, [], `desktop page errors: ${errors.join('; ')}`);
     await ctx.close();
 
@@ -383,6 +451,43 @@ try {
     // Android back closes drawer
     const handled = await mPage.evaluate(() => window.fixtureBack());
     assert.equal(handled, true);
+    await mPage.waitForFunction(() => !document.querySelector('.sub-drawer'));
+
+    // 2b. Mobile side chat: BgTasks renders above side chat composer, and tapping a subagent opens portaled MobileSubagentDrawer above FilePanel
+    await mPage.evaluate(() => window.fixtureOpenSideChat('side-review-1'));
+    await mPage.locator('.wp-side-pane').waitFor();
+    const mSideBgHead = mPage.locator('.wp-side-pane .bg-tasks-head');
+    await mSideBgHead.waitFor();
+    assert.match(await mPage.locator('.wp-side-pane .bg-tasks-count').innerText(), /3 个运行中的子代理/);
+    await mSideBgHead.click();
+    await mPage.locator('.wp-side-pane .bg-task-title').first().waitFor();
+    await mPage.locator('.wp-side-pane .bg-task-title').first().click();
+    await mPage.locator('.sub-drawer').waitFor();
+    assert.equal(await mPage.locator('.sub-drawer-pill').count(), 3, 'mobile side-chat drawer pill switcher lists all 3 side-chat subagents');
+    assert.match(await mPage.locator('.sub-drawer .sub-title').innerText(), /Java\/Rust 业务等价性审查/);
+    await saveShot(mPage, '07-sidechat-subagent-mobile-drawer.png');
+
+    // Escape must yield when a higher-layer overlay (e.g. TableViewer / Lightbox / ContextMenu) sits above the drawer
+    await mPage.evaluate(() => {
+      const overlay = document.createElement('div');
+      overlay.className = 'table-viewer-bg';
+      overlay.dataset.testOverlay = '1';
+      document.body.appendChild(overlay);
+    });
+    await mPage.keyboard.press('Escape');
+    await mPage.waitForTimeout(80);
+    assert.equal(await mPage.locator('.sub-drawer').count(), 1, 'Escape must not close subagent drawer while a higher overlay is open');
+    await mPage.evaluate(() => document.querySelector('[data-test-overlay="1"]')?.remove());
+
+    const mSideHandled = await mPage.evaluate(() => window.fixtureBack());
+    assert.equal(mSideHandled, true, 'Android back closes mobile side-chat subagent drawer first');
+    await mPage.waitForFunction(() => !document.querySelector('.sub-drawer'));
+    assert.equal(await mPage.locator('.wp-side-pane').count(), 1, 'side chat stays open after closing subagent drawer');
+
+    // Reopen drawer and verify plain Escape closes it when no higher overlay exists
+    await mPage.locator('.wp-side-pane .bg-task-title').first().click();
+    await mPage.locator('.sub-drawer').waitFor();
+    await mPage.keyboard.press('Escape');
     await mPage.waitForFunction(() => !document.querySelector('.sub-drawer'));
 
     assert.deepEqual(mErrors, [], `mobile page errors: ${mErrors.join('; ')}`);

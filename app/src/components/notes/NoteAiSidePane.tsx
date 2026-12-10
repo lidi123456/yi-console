@@ -51,6 +51,7 @@ import { computeCaretInsertion } from '../../composerFocus';
 import { useComposerFocusGuard, useImeInsertQueue } from '../useComposerFocusGuard';
 import { openAccountManager } from '../AccountManagerModal';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from '../ChatView';
+import { BgTasks } from '../BgTasks';
 import { Composer, refOf, startReeditToComposer } from '../Composer';
 import { Icon, ToolBadge } from '../Icon';
 import { LimitDock } from '../LimitDock';
@@ -58,7 +59,9 @@ import { ModelMenu } from '../ModelPicker';
 import { pickConfig, prefModel, PREFS_KEY, type ToolPrefs } from '../NewSession';
 import { askText, openMenu } from '../Overlay';
 import { nextPerm, PermPicker } from '../PermPicker';
+import { PlanDock } from '../PlanDock';
 import { StatusLine } from '../StatusLine';
+import { MobileSubagentDrawer } from '../SubagentTab';
 import { computeNoteDiff } from './noteDiff';
 import type { NoteSelectionContext } from './NoteEditor';
 
@@ -994,6 +997,16 @@ export function NoteAiSidePane({
               info={activeInfo}
               connected={connected}
               compact
+              sheets={
+                <>
+                  <BgTasks hostId={activeRef.hostId} info={activeInfo} />
+                  <PlanDock
+                    events={data.events}
+                    busy={activeInfo.status === 'running' || activeInfo.status === 'starting'}
+                    alive={connected && activeInfo.status !== 'exited' && activeInfo.status !== 'error'}
+                  />
+                </>
+              }
               placeholder={t('aiSidePlaceholder')}
               onInterrupt={() =>
                 rpc(activeRef.hostId, 'session.interrupt', { sessionId: activeRef.sessionId }).catch(errorToast)
@@ -1002,6 +1015,7 @@ export function NoteAiSidePane({
               onAfterSend={() => onClearSelection()}
             />
             {!mobile && <StatusLine hostId={activeRef.hostId} info={activeInfo} events={data.events} compact />}
+            <MobileSubagentDrawer hostId={activeRef.hostId} info={activeInfo} />
           </div>
         ) : (
           <div

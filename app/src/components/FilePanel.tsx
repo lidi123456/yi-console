@@ -121,8 +121,9 @@ import {
   getDesktopSubagentTabs,
   getSubagentMeta,
   isSubagentTab,
+  parseSubagentTab,
   setDesktopActiveSubagent,
-  subagentTabPath,
+  subagentTabOwnerSession,
   subagentTabTaskId,
   syncDesktopSubagentTabs,
   useSubagentUiVersion,
@@ -427,7 +428,13 @@ export function FilePanel({
   const isNavPathAvailableRef = useRef<(path: string) => boolean>(() => true);
   isNavPathAvailableRef.current = (p: string) => {
     if (isSideTab(p)) return !rawHostSessions || hostSessions.some((s) => s.id === sideTabSession(p));
-    if (isSubagentTab(p)) return true;
+    if (isSubagentTab(p)) {
+      const parsed = parseSubagentTab(p);
+      if (parsed?.ownerSessionId && rawHostSessions) {
+        return hostSessions.some((s) => s.id === parsed.ownerSessionId);
+      }
+      return true;
+    }
     if (isReviewTab(p)) return !rawHostSessions || hostSessions.some((s) => s.id === reviewTabSession(p)) || !!getReviewMeta(reviewTabSession(p));
     return true;
   };
@@ -1789,10 +1796,11 @@ export function FilePanel({
   const sideTabInfo = (t: string) => hostSessions.find((x) => x.id === sideTabSession(t));
   const sideTabLabel = (t: string) => sideChatTitle(sideTabInfo(t));
   const subagentTabInfo = (t: string) => {
+    const ownerSid = subagentTabOwnerSession(t, sessionId);
     const tid = subagentTabTaskId(t);
-    const parentSess = hostSessions.find((x) => x.id === sessionId);
-    const liveTask = parentSess?.backgroundTasks?.find((b) => b.id === tid);
-    const meta = getSubagentMeta(hostId, sessionId, tid);
+    const ownerSess = hostSessions.find((x) => x.id === ownerSid);
+    const liveTask = ownerSess?.backgroundTasks?.find((b) => b.id === tid);
+    const meta = getSubagentMeta(hostId, ownerSid, tid);
     const running = !!liveTask;
     const status = running ? 'running' : meta?.status ?? 'completed';
     const raw = liveTask?.description || meta?.title || tid.slice(0, 8);
@@ -1963,7 +1971,7 @@ export function FilePanel({
       cleanupReviewTab(path);
       cleanupSideTab(path);
       if (!standalone && isSubagentTab(path)) {
-        forgetDesktopSubagentTabs(hostId, sessionId, [subagentTabTaskId(path)]);
+        forgetDesktopSubagentTabs(hostId, sessionId, [path]);
       }
     }
     await reconcileAfterTabClose(rest, closingSet, idx >= 0 ? idx : rest.length - 1);
@@ -1988,8 +1996,8 @@ export function FilePanel({
       cleanupSideTab(x);
     });
     if (!standalone) {
-      const closedSubIds = actuallyClosed.filter(isSubagentTab).map(subagentTabTaskId);
-      if (closedSubIds.length) forgetDesktopSubagentTabs(hostId, sessionId, closedSubIds);
+      const closedSubPaths = actuallyClosed.filter(isSubagentTab);
+      if (closedSubPaths.length) forgetDesktopSubagentTabs(hostId, sessionId, closedSubPaths);
     }
     const prefIdx = rest.indexOf(t);
     await reconcileAfterTabClose(rest, closingSet, prefIdx >= 0 ? prefIdx : rest.length - 1, t);
@@ -2081,16 +2089,20 @@ export function FilePanel({
   }, []);
   const syncSubagentTabsNow = (curTabs: readonly string[], curFile: OpenFile | null) => {
     if (standalone || !mountedRef.current) return;
-    const openSubIds = curTabs.filter(isSubagentTab).map(subagentTabTaskId);
-    const selectedSubId = curFile?.kind === 'subagent' && curTabs.includes(curFile.path) ? subagentTabTaskId(curFile.path) : null;
-    syncDesktopSubagentTabs(hostId, sessionId, openSubIds, selectedSubId);
+    const openSubPaths = curTabs.filter(isSubagentTab);
+    const selectedSubPath = curFile?.kind === 'subagent' && curTabs.includes(curFile.path) ? curFile.path : null;
+    syncDesktopSubagentTabs(hostId, sessionId, openSubPaths, selectedSubPath);
   };
   useEffect(() => {
     if (!root || restored.current) return;
     restored.current = true;
     const saved = lsGet<{ tabs: string[]; current: string | null } | null>(tabsKey, null);
-    const memSub = standalone ? { openedIds: [], selectedTaskId: null } : getDesktopSubagentTabs(hostId, sessionId);
-    const memSubTabs = memSub.openedIds.map(subagentTabPath);
+    const memSub = standalone ? { openedPaths: [], selectedPath: null } : getDesktopSubagentTabs(hostId, sessionId);
+    const memSubTabs = memSub.openedPaths.filter((p) => {
+      const parsed = parseSubagentTab(p);
+      if (!parsed) return false;
+      return !parsed.ownerSessionId || !rawHostSessions || hostSessions.some((s) => s.id === parsed.ownerSessionId);
+    });
     if (!saved?.tabs?.length && !memSubTabs.length) return;
     const r = norm(root);
     const inRoot = (p: string) => norm(p).startsWith(r + '/');
@@ -2111,7 +2123,7 @@ export function FilePanel({
         ? saved.current
         : unverbatim(saved.current)
       : null;
-    const memSubCur = memSub.selectedTaskId ? subagentTabPath(memSub.selectedTaskId) : null;
+    const memSubCur = memSub.selectedPath && memSubTabs.includes(memSub.selectedPath) ? memSub.selectedPath : null;
     const cur =
       memSubCur && keep.includes(memSubCur)
         ? memSubCur
@@ -2182,12 +2194,14 @@ export function FilePanel({
 
   // Track which subagent tab is active on desktop so BgTasks highlights "Viewing"
   useEffect(() => {
-    const activeSubId = visible && file?.kind === 'subagent' ? subagentTabTaskId(file.path) : null;
-    setDesktopActiveSubagent(hostId, sessionId, activeSubId);
-    return () => setDesktopActiveSubagent(hostId, sessionId, null);
+    if (!visible || file?.kind !== 'subagent') return;
+    const ownerSid = subagentTabOwnerSession(file.path, sessionId);
+    const tid = subagentTabTaskId(file.path);
+    setDesktopActiveSubagent(hostId, ownerSid, tid);
+    return () => setDesktopActiveSubagent(hostId, ownerSid, null);
   }, [hostId, sessionId, visible, file?.kind, file?.path]);
 
-  // Drop side chat tabs and history entries whose underlying session was deleted elsewhere (e.g. from the topbar side chat menu)
+  // Drop side chat tabs (and child-owned subagent tabs) whose underlying session was deleted elsewhere (e.g. from the topbar side chat menu)
   useEffect(() => {
     if (!rawHostSessions) return;
     if (navHistRef.current.entries.some((e) => !isNavPathAvailableRef.current(e.path))) {
@@ -2195,9 +2209,14 @@ export function FilePanel({
     }
     const curTabs = openTabsRef.current;
     const isDeadSide = (t: string) => isSideTab(t) && !hostSessions.some((s) => s.id === sideTabSession(t));
-    const dead = curTabs.filter(isDeadSide);
+    const isDeadSideSubagent = (t: string) => {
+      const parsed = parseSubagentTab(t);
+      return !!parsed?.ownerSessionId && !hostSessions.some((s) => s.id === parsed.ownerSessionId);
+    };
+    const isDead = (t: string) => isDeadSide(t) || isDeadSideSubagent(t);
+    const dead = curTabs.filter(isDead);
     const pending = pendingOpenPathRef.current;
-    const pendingIsDead = !!pending && isDeadSide(pending);
+    const pendingIsDead = !!pending && isDead(pending);
     if (!dead.length && !pendingIsDead) return;
     if (pendingIsDead) {
       ++openSeqRef.current;
@@ -2205,6 +2224,10 @@ export function FilePanel({
       setOpeningPath(null);
     }
     if (!dead.length) return;
+    if (!standalone) {
+      const deadSubs = dead.filter(isSubagentTab);
+      if (deadSubs.length) forgetDesktopSubagentTabs(hostId, sessionId, deadSubs);
+    }
     const deadSet = new Set(dead);
     const alive = commitTabs(curTabs.filter((t) => !deadSet.has(t)));
     const curFile = fileRef.current;
@@ -5026,19 +5049,26 @@ export function FilePanel({
       onDeleted={() => void closeTab(file.path)}
     />
   ) : file.kind === 'subagent' ? (
-    <SubagentView
-      key={subagentTabTaskId(file.path)}
-      hostId={hostId}
-      sessionId={sessionId}
-      taskId={subagentTabTaskId(file.path)}
-      navBtns={navBtns}
-    />
+    (() => {
+      const ownerSid = subagentTabOwnerSession(file.path, sessionId);
+      const tid = subagentTabTaskId(file.path);
+      return (
+        <SubagentView
+          key={`${ownerSid}:${tid}`}
+          hostId={hostId}
+          sessionId={ownerSid}
+          taskId={tid}
+          navBtns={navBtns}
+        />
+      );
+    })()
   ) : file.kind === 'review' ? (
     <ReviewPane
       key={reviewTabSession(file.path)}
       hostId={hostId}
       reviewSessionId={reviewTabSession(file.path)}
       parentSessionId={sessionId}
+      visible={sidePaneVisible}
       navBtns={navBtns}
       onOpenFile={(relPath, line) => openReviewFile(reviewTabSession(file.path), relPath, line)}
     />

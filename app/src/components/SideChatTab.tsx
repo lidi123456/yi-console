@@ -17,12 +17,15 @@ import { errorToast, hydrateSessionFromCache, loadOlder, loadSession, registerVi
 import { rpc } from '../transport';
 import { TOOL_LABEL, type QuestionAnswer, type SessionInfo, type ToolKind } from '../types';
 import { AsyncAskCard, ChatView, openAsyncAsk, PermissionCard } from './ChatView';
+import { BgTasks } from './BgTasks';
 import { Composer, startReeditToComposer } from './Composer';
 import { Icon, ToolBadge } from './Icon';
 import { LimitDock } from './LimitDock';
 import { askConfirm, askText } from './Overlay';
+import { PlanDock } from './PlanDock';
 import { deleteReviewMeta, getReviewMeta, ReviewSidePane } from './ReviewTab';
 import { StatusLine } from './StatusLine';
+import { MobileSubagentDrawer } from './SubagentTab';
 
 export * from '../sideChat';
 
@@ -482,6 +485,7 @@ function RegularSideChatPane({
 
   const openAsk = useMemo(() => openAsyncAsk(data.events), [data.events, data.events.length]);
   const busy = info?.status === 'running' || info?.status === 'starting';
+  const alive = !!info && info.status !== 'exited' && info.status !== 'error';
   const hasMessages = useMemo(
     () => data.events.some((e) => e.kind === 'user_message' || e.kind === 'assistant_text'),
     [data.events, data.events.length],
@@ -647,6 +651,12 @@ function RegularSideChatPane({
           hostId={hostId}
           info={info}
           connected={connected}
+          sheets={
+            <>
+              <BgTasks hostId={hostId} info={info} />
+              <PlanDock events={data.events} busy={busy} alive={connected && alive} />
+            </>
+          }
           onInterrupt={stop}
           onRename={rename}
           placeholder={tx('sideChatPlaceholder')}
@@ -654,6 +664,7 @@ function RegularSideChatPane({
         />
         <StatusLine hostId={hostId} info={info} events={data.events} compact />
       </div>
+      {visible && <MobileSubagentDrawer hostId={hostId} info={info} />}
     </div>
   );
 }

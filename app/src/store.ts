@@ -1703,7 +1703,7 @@ export function takeOpenFile(hostId: string, sessionId: string): OpenFileReq | u
 export function panelSessionId(hostId: string, sessionId: string): string {
   const info = sessionInfo(hostId, sessionId);
   const parentId = info?.parentId;
-  if (!parentId || !(info?.sideChat || info?.review)) return sessionId;
+  if (!parentId || !(info?.sideChat || info?.review || (info?.mode === 'structured' && info.tool !== 'shell'))) return sessionId;
   return state.sessions[hostId]?.some((x) => x.id === parentId) ? parentId : sessionId;
 }
 

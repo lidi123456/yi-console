@@ -5,7 +5,7 @@ import '@fontsource-variable/inter';
 import { App } from '../src/App';
 import { handleBack } from '../src/back';
 import { setLangPref } from '../src/i18n';
-import { loadSession, setState } from '../src/store';
+import { loadSession, openFileInPanel, setState } from '../src/store';
 import { setTheme } from '../src/theme';
 import type { HubEvent, SessionInfo, TaskEventsResponse, Usage } from '../src/types';
 import '../src/styles.css';
@@ -66,6 +66,62 @@ function makeInitialSessions(): SessionInfo[] {
           description: 'pytest full python suite',
           startedAt: NOW - 26_000,
           outputFile: '/tmp/bash_99.output',
+        },
+      ],
+    },
+    {
+      id: 'side-review-1',
+      parentId: 'main-sub-1',
+      sideChat: true,
+      tool: 'claude',
+      mode: 'structured',
+      cwd: '/repo/hardware-eda',
+      title: '评估 gts-api-rs 生产就绪度',
+      status: 'idle',
+      model: 'claude-opus-5-5',
+      permissionMode: 'bypass',
+      externalId: 'ext-side-1',
+      createdAt: NOW - 300_000,
+      updatedAt: NOW - 5_000,
+      lastSeq: 6,
+      pendingPermissions: 0,
+      usage: { ...ZERO_USAGE, inputTokens: 12000, outputTokens: 2400, costUsd: 0.999 },
+      backgroundTasks: [
+        {
+          id: 'side-sub-1',
+          kind: 'local_agent',
+          description: 'Java/Rust 业务等价性审查',
+          startedAt: NOW - 45_000,
+          toolUseId: 'toolu_side_1',
+          activity: 'Read',
+          activityDetail: '/repo/hardware-eda/src/parity.rs :1-120',
+          toolUses: 7,
+          totalTokens: 15800,
+          inspectable: true,
+        },
+        {
+          id: 'side-sub-2',
+          kind: 'local_agent',
+          description: 'Rust 稳定性与故障模式审查',
+          startedAt: NOW - 44_000,
+          toolUseId: 'toolu_side_2',
+          activity: 'Grep',
+          activityDetail: 'unwrap() in src/',
+          toolUses: 5,
+          totalTokens: 11200,
+          inspectable: true,
+        },
+        {
+          id: 'side-sub-3',
+          kind: 'local_agent',
+          description: 'Rust HTTP 层与安全审查',
+          startedAt: NOW - 43_000,
+          toolUseId: 'toolu_side_3',
+          activity: 'Read',
+          activityDetail: '/repo/hardware-eda/src/http.rs',
+          toolUses: 4,
+          totalTokens: 9400,
+          inspectable: true,
         },
       ],
     },
@@ -142,7 +198,110 @@ const MAIN_EVENTS: HubEvent[] = [
   { seq: 8, ts: NOW - 58_000, kind: 'turn_end' },
 ];
 
-function taskEventsFor(taskId: string): TaskEventsResponse {
+const SIDE_EVENTS: HubEvent[] = [
+  { seq: 1, ts: NOW - 90_000, kind: 'user_message', text: '你来评估下主会话重构的rs版本，看下它是否具备上生产的能力' },
+  {
+    seq: 2,
+    ts: NOW - 45_000,
+    kind: 'tool_call',
+    id: 'toolu_side_1',
+    name: 'Agent',
+    title: 'Java/Rust 业务等价性审查',
+    input: { description: 'Java/Rust 业务等价性审查', prompt: 'Compare Java and Rust business logic parity.', _yiTaskId: 'side-sub-1' },
+    diffs: [],
+  },
+  {
+    seq: 3,
+    ts: NOW - 44_000,
+    kind: 'tool_call',
+    id: 'toolu_side_2',
+    name: 'Agent',
+    title: 'Rust 稳定性与故障模式审查',
+    input: { description: 'Rust 稳定性与故障模式审查', prompt: 'Audit Rust failure modes and timeouts.', _yiTaskId: 'side-sub-2' },
+    diffs: [],
+  },
+  {
+    seq: 4,
+    ts: NOW - 43_000,
+    kind: 'tool_call',
+    id: 'toolu_side_3',
+    name: 'Agent',
+    title: 'Rust HTTP 层与安全审查',
+    input: { description: 'Rust HTTP 层与安全审查', prompt: 'Audit HTTP layer and security headers.', _yiTaskId: 'side-sub-3' },
+    diffs: [],
+  },
+  {
+    seq: 5,
+    ts: NOW - 10_000,
+    kind: 'assistant_text',
+    id: 'side-msg-1',
+    text: 'Three review agents are still running in parallel. I will put the combined conclusion together once their results come back.',
+  },
+  { seq: 6, ts: NOW - 5_000, kind: 'turn_end' },
+];
+
+function taskEventsFor(sessionId: string, taskId: string): TaskEventsResponse {
+  if (taskId.startsWith('side-sub-')) {
+    if (sessionId !== 'side-review-1') {
+      return {
+        taskId,
+        tool: 'claude',
+        status: 'unknown',
+        description: '',
+        missing: true,
+        truncated: false,
+        events: [],
+      };
+    }
+    const done = finishedTasks.has(taskId);
+    const title =
+      taskId === 'side-sub-1'
+        ? 'Java/Rust 业务等价性审查'
+        : taskId === 'side-sub-2'
+          ? 'Rust 稳定性与故障模式审查'
+          : 'Rust HTTP 层与安全审查';
+    return {
+      taskId,
+      tool: 'claude',
+      status: done ? 'completed' : 'running',
+      description: title,
+      prompt: `Side-chat audit prompt for ${title}`,
+      startedAt: NOW - 45_000,
+      endedAt: done ? NOW : undefined,
+      toolUses: done ? 9 : 7,
+      totalTokens: done ? 18400 : 15800,
+      missing: false,
+      truncated: false,
+      source: `subagents/agent-${taskId}.jsonl`,
+      events: [
+        {
+          seq: 1,
+          ts: NOW - 30_000,
+          kind: 'tool_call',
+          id: `${taskId}-c1`,
+          name: 'Read',
+          title: 'src/parity.rs',
+          input: { file_path: 'src/parity.rs' },
+          diffs: [],
+        },
+        { seq: 2, ts: NOW - 28_000, kind: 'tool_result', id: `${taskId}-c1`, output: 'pub fn evaluate_route() -> bool { true }', isError: false },
+        ...(done
+          ? [{ seq: 3, ts: NOW - 1_000, kind: 'assistant_text' as const, id: `${taskId}-m1`, text: `${title} 完成，未发现阻断性回归。` }]
+          : []),
+      ],
+    };
+  }
+  if (sessionId !== 'main-sub-1') {
+    return {
+      taskId,
+      tool: 'claude',
+      status: 'unknown',
+      description: '',
+      missing: true,
+      truncated: false,
+      events: [],
+    };
+  }
   if (taskId === 'a90b1234') {
     const done = finishedTasks.has(taskId);
     return {
@@ -317,15 +476,19 @@ class FixtureSocket {
 
       if (method === 'session.subscribe') {
         const info = currentSessions.find((s) => s.id === params.sessionId) ?? currentSessions[0];
-        result = { info, events: info.id === 'main-sub-1' ? mainEvents : [], hasMore: false, reset: true };
+        const events = info.id === 'main-sub-1' ? mainEvents : info.id === 'side-review-1' ? SIDE_EVENTS : [];
+        result = { info, events, hasMore: false, reset: true };
       } else if (method === 'session.unsubscribe') {
         result = { ok: true };
       } else if (method === 'session.userMessages') {
-        result = { messages: [{ seq: 1, ts: NOW - 120_000, text: MAIN_EVENTS[0].kind === 'user_message' ? MAIN_EVENTS[0].text : '' }] };
+        const sid = String(params.sessionId ?? 'main-sub-1');
+        const src = sid === 'side-review-1' ? SIDE_EVENTS : MAIN_EVENTS;
+        const first = src[0];
+        result = { messages: [{ seq: 1, ts: first.ts, text: first.kind === 'user_message' ? first.text : '' }] };
       } else if (method === 'session.statusLine') {
         result = { branch: 'feat/3d-exporter', dirty: true, ahead: 1, behind: 0, trusted: true };
       } else if (method === 'session.taskEvents') {
-        result = taskEventsFor(String(params.taskId ?? ''));
+        result = taskEventsFor(String(params.sessionId ?? ''), String(params.taskId ?? ''));
       } else if (method === 'fs.read') {
         const p = String(params.path ?? '');
         if (p === '/tmp/bash_99.output') {
@@ -423,13 +586,25 @@ Object.assign(window, {
   fixtureBack: handleBack,
   fixtureSetTheme: setTheme,
   fixtureSetLang: setLangPref,
-  fixtureFinishLiveSubagent: (taskId: string) => {
+  fixtureFinishLiveSubagent: (taskId: string, sessionId = 'main-sub-1') => {
     finishedTasks.add(taskId);
     currentSessions = currentSessions.map((x) =>
-      x.id === 'main-sub-1'
+      x.id === sessionId
         ? { ...x, backgroundTasks: (x.backgroundTasks ?? []).filter((b) => b.id !== taskId) }
         : x,
     );
+    setState((s) => ({
+      sessions: {
+        ...s.sessions,
+        local: currentSessions,
+      },
+    }));
+  },
+  fixtureOpenSideChat: (sideSessionId = 'side-review-1') => {
+    openFileInPanel('local', 'main-sub-1', `side:${sideSessionId}`);
+  },
+  fixtureDeleteSession: (sessionId: string) => {
+    currentSessions = currentSessions.filter((x) => x.id !== sessionId);
     setState((s) => ({
       sessions: {
         ...s.sessions,

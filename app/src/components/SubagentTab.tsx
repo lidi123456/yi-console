@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { errorToast, useStore } from '../store';
@@ -386,12 +387,14 @@ export function SubagentView({ hostId, sessionId, taskId, compact, navBtns, onCl
   );
 }
 
-/** Dedicated mobile bottom drawer for inspecting running and historical subagents without entering FilePanel. */
+const HIGHER_OVERLAY_SELECTOR =
+  '.table-viewer-bg, .select-text-modal, .excalidraw-modal-bg, .lightbox, .palette-scrim, .modal-bg.dlg-bg, .ctx-menu, .ctx-scrim, .upgrade-bg';
+
+/** Dedicated mobile & standalone-pane bottom drawer for inspecting running and historical subagents without entering FilePanel. */
 export function MobileSubagentDrawer({ hostId, info }: { hostId: string; info: SessionInfo }) {
   useLang();
   const ui = useSessionSubagentUi(hostId, info.id);
   const close = () => closeMobileSubagentDrawer(hostId, info.id);
-  useBack(ui.mobileOpen, close);
 
   const liveSubs = useMemo(
     () => (info.backgroundTasks ?? []).filter((t) => t.inspectable || t.kind === 'local_agent'),
@@ -421,11 +424,29 @@ export function MobileSubagentDrawer({ hostId, info }: { hostId: string; info: S
     return list;
   }, [liveSubs, ui.mobileOpenedIds, ui.metas]);
 
-  if (!ui.mobileOpen) return null;
   const activeId = ui.mobileActiveTaskId || pills[0]?.id;
-  if (!activeId) return null;
+  const open = ui.mobileOpen && !!activeId;
 
-  return (
+  useBack(open, close);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key !== 'Escape') return;
+      // Yield Escape to any higher-layer overlay opened above the subagent drawer (z-index > 70)
+      if (document.querySelector(HIGHER_OVERLAY_SELECTOR)) return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      closeMobileSubagentDrawer(hostId, info.id);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [open, hostId, info.id]);
+
+  if (!open || !activeId) return null;
+
+  return createPortal(
     <div className="sub-drawer-scrim" onClick={close} role="dialog" aria-modal="true" aria-label={tx('subagentDetails')}>
       <div className="sub-drawer" onClick={(e) => e.stopPropagation()}>
         <div className="sub-drawer-grab" aria-hidden />
@@ -459,6 +480,7 @@ export function MobileSubagentDrawer({ hostId, info }: { hostId: string; info: S
           onClose={close}
         />
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

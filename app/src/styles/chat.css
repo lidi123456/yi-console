@@ -1135,18 +1135,20 @@
   color: var(--text-2);
 }
 
-/* Mobile dedicated bottom drawer for inspecting subagents */
+/* Mobile & standalone-pane dedicated bottom drawer for inspecting subagents */
 .sub-drawer-scrim {
   position: fixed;
   inset: 0;
-  z-index: 60;
+  z-index: 70;
   display: flex;
   align-items: flex-end;
+  justify-content: center;
   background: rgba(0, 0, 0, 0.42);
 }
 
 .sub-drawer {
   width: 100%;
+  max-width: 820px;
   height: min(82vh, 720px);
   display: flex;
   flex-direction: column;

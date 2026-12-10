@@ -99,13 +99,14 @@ export function sideChatHasMessages(hostId: string, sideSid: string, info?: Sess
   return !!info && (info.lastSeq > 0 || info.turn != null || info.status === 'running');
 }
 
-/** Whether a side chat currently has an active turn or pending approval/question */
-export function isSideChatBusy(info: Pick<SessionInfo, 'status' | 'pendingPermissions'>): boolean {
+/** Whether a side chat currently has an active turn, running background tasks, or pending approval/question */
+export function isSideChatBusy(info: Pick<SessionInfo, 'status' | 'pendingPermissions' | 'backgroundTasks'>): boolean {
   return (
     info.status === 'running' ||
     info.status === 'starting' ||
     info.status === 'waiting-permission' ||
-    info.pendingPermissions > 0
+    info.pendingPermissions > 0 ||
+    (info.backgroundTasks?.length ?? 0) > 0
   );
 }
 
