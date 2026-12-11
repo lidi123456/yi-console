@@ -4,7 +4,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, navigate, toast, useStore } from '../store';
+import { requestChatScrollToBottom } from '../chatScrollState';
+import { errorToast, navigate, skey, toast, useStore } from '../store';
 import { selectableTools } from '../newSessionTools';
 import { TOOL_LABEL } from '../types';
 import { permLabel } from '../perm';
@@ -30,7 +31,6 @@ import {
   type SopRef,
 } from '../bots';
 import {
-  InteractionCards,
   TaskAnsweredBanner,
   TaskQuestionCard,
   answeredWaitingTasks,
@@ -911,7 +911,7 @@ export function BotView({ botId }: { botId: string }) {
   const answered = entry ? answeredWaitingTasks(entry) : [];
   const attn = entry ? visibleAttention(entry) : [];
   const readyTasks = entry ? entry.tasks.filter((x) => x.state === 'ready') : [];
-  const needsTotal = interactions.length + questions.length + readyTasks.length + attn.length;
+  const otherNeedsTotal = questions.length + readyTasks.length + attn.length;
 
   const openTaskDiff = (task: { host: string; sessionId?: string | null }) => {
     if (!task.sessionId) return;
@@ -962,15 +962,39 @@ export function BotView({ botId }: { botId: string }) {
       </p>
       {entry?.error && <div className="card bot-error">{entry.error}</div>}
 
-      {/* Section 1: Needs You */}
-      {entry && (needsTotal > 0 || answered.length > 0) && (
+      {/* Lightweight 1-line notice redirecting pending approvals to Bot chat cards */}
+      {entry && interactions.length > 0 && (
+        <div className="bot-pending-banner">
+          <span className="bot-inline-dot" aria-hidden="true" />
+          <span className="bot-pending-banner-text">
+            {t('pendingApprovalsBanner', { n: interactions.length })}
+          </span>
+          <span className="bot-bar-fill" />
+          {entry.session ? (
+            <button
+              type="button"
+              className="link-btn small bot-pending-banner-cta"
+              onClick={() => {
+                requestChatScrollToBottom(skey(normSrc(src), entry.session!.sessionId));
+                openSession();
+              }}
+            >
+              {t('goToChatApprove')} <Icon name="chevron" size={12} />
+            </button>
+          ) : (
+            <span className="muted small">{t('pendingApprovalsNoSession')}</span>
+          )}
+        </div>
+      )}
+
+      {/* Section 1: Needs You (tasks & reminders outside chat approval cards) */}
+      {entry && (otherNeedsTotal > 0 || answered.length > 0) && (
         <div className="card bot-needs-card">
           <div className="card-title">
             <span>
-              {t('needsYou')} <span className="pill pill-attn">{needsTotal}</span>
+              {t('needsYou')} <span className="pill pill-attn">{otherNeedsTotal}</span>
             </span>
           </div>
-          {interactions.length > 0 && <InteractionCards bot={entry} src={src} inline />}
           {questions.map((qt) => (
             <TaskQuestionCard key={`${qt.id}:${qt.lastReport?.at ?? 0}`} task={qt} src={src} showTaskLink />
           ))}

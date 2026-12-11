@@ -786,5 +786,22 @@
   "switchTool": "切换工具",
   "switchBotTool": "切换 AI 工具…",
   "botToolSwitched": "已切换到 {{tool}}",
-  "switchConnectorHost": "切换主机"
+  "switchConnectorHost": "切换主机",
+  "interKindUpgradeWorktree": "升级工作区",
+  "interStatusApproved": "已批准",
+  "interStatusAlwaysAllowed": "已设为始终允许",
+  "interStatusConfirmed": "已确认",
+  "interStatusRejected": "已拒绝",
+  "interStatusExpired": "已过期",
+  "interResolvedInApp": "已在 App 处理",
+  "interResolvedBy": "由 {{who}} 处理",
+  "interResolvedExpired": "超时未响应，已作废",
+  "interEditedContent": "修改后的内容",
+  "interOwnerNote": "批注",
+  "interResultLabel": "结果",
+  "interAlreadyHandled": "已处理",
+  "interHandledElsewhere": "已在其他位置处理或已过期",
+  "pendingApprovalsBanner": "有 {{n}} 条待审批，请在 Bot 对话中处理",
+  "goToChatApprove": "去对话处理",
+  "pendingApprovalsNoSession": "启用 Bot 会话后即可在对话中处理"
 }

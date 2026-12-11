@@ -55,6 +55,7 @@ impl Engine {
                     Some("confirmation expired"),
                 );
                 self.sync_interaction_cards(&expired, "Expired (no response in time)").await;
+                self.emit_interaction_card(&expired);
                 self.push(
                     &expired.bot_id,
                     format!(

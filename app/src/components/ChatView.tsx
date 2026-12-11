@@ -15,7 +15,7 @@ import { sessionImageCache } from '../imageCache';
 import { getT, trErr, trKey, useLang } from '../i18n';
 import { rpcErrorDetail, rpcErrorKey, rpcErrorMessage, type ErrorDetail } from '../rpcError';
 import { rpc } from '../transport';
-import { TOOL_LABEL, type ConsoleActionEvent, type FileDiff, type HostStatus, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
+import { TOOL_LABEL, type BotInteractionEvent, type ConsoleActionEvent, type FileDiff, type HostStatus, type HubEvent, type ImageRef, type MemoryEntry, type MemoryEvent, type MemoryListResponse, type PermissionOption, type PlanEntry, type Question, type QuestionAnswer, type SessionInfo, type TurnCheckpoint, type Usage } from '../types';
 import { isMobile } from '../util';
 import { writeClipboard } from '../clipboard';
 import {
@@ -38,7 +38,9 @@ import {
   type LiveSegmentMeta,
 } from '../sessionStream';
 import { errorToast, getHostClockOffset, navigate, skey, toast, useStore } from '../store';
-import { BotMemoryReceiptRow, ConnectorOfferCard } from './BotChatCards';
+import { BotInteractionCard, BotMemoryReceiptRow, ConnectorOfferCard, interactionRowToEvent } from './BotChatCards';
+import { TaskQuestionCard, pendingInteractions, questionTasks } from './BotsSection';
+import { normSrc, useBots } from '../bots';
 import { unmapHost } from '../bots';
 import { effectiveNotesSrc, openQuickCapture } from '../notes';
 import { handoffSession } from './SessionActions';
@@ -112,6 +114,7 @@ type Item =
   | { k: 'console_action'; key: string; ev: ConsoleActionEvent }
   | { k: 'connector_offer'; key: string; ev: HubEvent & { kind: 'connector_offer' } }
   | { k: 'bot_memory_receipt'; key: string; ev: HubEvent & { kind: 'bot_memory_receipt' } }
+  | { k: 'bot_interaction'; key: string; ev: BotInteractionEvent }
   | {
       k: 'turn';
       key: string;
@@ -179,6 +182,7 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
   const earlyGateways: PendingGateway[] = [];
   const perms = new Map<string, Item & { k: 'perm' }>();
   const consoleActions = new Map<string, Item & { k: 'console_action' }>();
+  const botInteractions = new Map<string, Item & { k: 'bot_interaction' }>();
   let planIdx = -1;
   const adjustPlanIdx = (removedIdx: number) => {
     if (planIdx > removedIdx) planIdx--;
@@ -392,6 +396,20 @@ function buildItems(events: HubEvent[], hideCompactCmd = false, allowPostTurnCom
       case 'bot_memory_receipt':
         items.push({ k: 'bot_memory_receipt', key, ev: e });
         break;
+      case 'bot_interaction': {
+        const existing = botInteractions.get(e.interactionId);
+        if (existing) {
+          existing.ev = {
+            ...e,
+            createdAt: existing.ev.createdAt ?? e.createdAt,
+          };
+        } else {
+          const item: Item & { k: 'bot_interaction' } = { k: 'bot_interaction', key, ev: e };
+          botInteractions.set(e.interactionId, item);
+          items.push(item);
+        }
+        break;
+      }
       case 'console_action': {
         const existing = consoleActions.get(e.confirmId);
         if (existing) {
@@ -2229,6 +2247,7 @@ function groupBotTurns(items: Item[], liveText: string, liveThought: string, bus
     const procItems: Item[] = [];
     const enginePrefixes: string[] = [];
     const visibleTail: MBlock[] = [];
+    const turnInteractions: MBlock[] = [];
     let startTs: number | null = null;
     let endTs: number | null = null;
 
@@ -2294,6 +2313,10 @@ function groupBotTurns(items: Item[], liveText: string, liveThought: string, bus
         visibleTail.push(it);
         continue;
       }
+      if (it.k === 'bot_interaction') {
+        turnInteractions.push(it);
+        continue;
+      }
 
       // Everything else (thinking, tools, intermediate text, engine triggers, plan, bgdone, desktop, compact, resolved cards) folds into process
       procItems.push(it);
@@ -2328,6 +2351,7 @@ function groupBotTurns(items: Item[], liveText: string, liveThought: string, bus
     }
 
     for (const v of visibleTail) out.push(v);
+    for (const inter of turnInteractions) out.push(inter);
   }
   return out;
 }
@@ -2908,7 +2932,40 @@ export const ChatView = memo(function ChatView({
   const liveThoughtStartLocal = earliestLiveStartLocal(liveThinkingMeta, clockOffsetMs);
   const busy = info && (info.status === 'running' || info.status === 'starting');
   const isBotChat = info?.bot?.role === 'bot';
+  const sessionBot = useBots((s) =>
+    info?.bot
+      ? (s.byHost[normSrc(hostId)]?.list?.find((b) => b.config.id === info.bot!.botId) ?? null)
+      : null,
+  );
   const shown = useMemo(() => items.slice(Math.max(0, items.length - limit)), [items, limit]);
+  const shownInteractionIds = useMemo(() => {
+    const set = new Set<string>();
+    for (const it of shown) {
+      if (it.k === 'bot_interaction') set.add(it.ev.interactionId);
+    }
+    return set;
+  }, [shown]);
+  const fallbackPendingInteractions = useMemo(() => {
+    if (!info?.bot || !sessionBot || !loaded) return [];
+    const list = pendingInteractions(sessionBot);
+    let filtered = list;
+    if (info.bot.role === 'task') {
+      const task = sessionBot.tasks.find((tk) => tk.id === info.bot!.taskId);
+      // Do not project new-phase pending approvals onto archived prior-phase task sessions
+      if (task?.sessionId && task.sessionId !== info.id) return [];
+      filtered = list.filter((x) => x.taskId === info.bot!.taskId);
+    }
+    return filtered
+      .filter((x) => !shownInteractionIds.has(x.id))
+      .map((x) => {
+        const taskTitle = x.taskId ? sessionBot.tasks.find((tk) => tk.id === x.taskId)?.title : undefined;
+        return interactionRowToEvent(x, taskTitle);
+      });
+  }, [info?.bot, info?.id, sessionBot, loaded, shownInteractionIds]);
+  const fallbackQuestionTasks = useMemo(() => {
+    if (!isBotChat || !sessionBot) return [];
+    return questionTasks(sessionBot);
+  }, [isBotChat, sessionBot]);
   const blocks: MBlock[] = useMemo(() => {
     // Task-type tool calls are shown by the task list instead; failed ones are shown as usual
     const list = shown.filter((x) => !(x.k === 'tool' && isPlanTool(x.name, x.input) && !x.result?.isError));
@@ -3149,7 +3206,12 @@ export const ChatView = memo(function ChatView({
   const hostEntry = useStore((st) => (hostId ? st.hosts.find((h) => h.config.id === hostId) : undefined));
   const host = hostEntry?.config;
   const effectiveHostStatus = hostStatusProp !== undefined ? hostStatusProp : hostEntry?.status.status;
-  const hasVisibleContent = blocks.length > 0 || !!liveText.trim() || !!liveThought;
+  const hasVisibleContent =
+    blocks.length > 0 ||
+    fallbackPendingInteractions.length > 0 ||
+    fallbackQuestionTasks.length > 0 ||
+    !!liveText.trim() ||
+    !!liveThought;
   const rawSyncState = resolveChatSyncState({
     hostStatus: effectiveHostStatus,
     loaded,
@@ -3356,10 +3418,20 @@ export const ChatView = memo(function ChatView({
     }
   });
 
-  // The last group counts as running (expanded, timed) while it's in this turn and the reply body hasn't started
-  const lastBlock = blocks[blocks.length - 1];
-  const tailGroup = lastBlock?.k === 'group' && !!busy && !liveText.trim() && liveKeys.has(lastBlock.items[0].key) ? lastBlock : null;
-  const tailBotProc = lastBlock?.k === 'bot_process' && lastBlock.running ? lastBlock : null;
+  // The last group/process counts as running (expanded, timed) while it's in this turn and the reply body hasn't started;
+  // skip trailing non-terminating inline Bot cards (e.g. an approval card emitted mid-turn) so we never duplicate the fold or spinner.
+  let tailIdx = blocks.length - 1;
+  while (
+    tailIdx >= 0 &&
+    (blocks[tailIdx].k === 'bot_interaction' ||
+      blocks[tailIdx].k === 'connector_offer' ||
+      blocks[tailIdx].k === 'bot_memory_receipt')
+  ) {
+    tailIdx--;
+  }
+  const tailBlock = tailIdx >= 0 ? blocks[tailIdx] : undefined;
+  const tailGroup = tailBlock?.k === 'group' && !!busy && !liveText.trim() && liveKeys.has(tailBlock.items[0].key) ? tailBlock : null;
+  const tailBotProc = tailBlock?.k === 'bot_process' && tailBlock.running ? tailBlock : null;
   const lastTurnKey = useMemo(() => {
     for (let i = blocks.length - 1; i >= 0; i--) if (blocks[i].k === 'turn') return blocks[i].key;
     return '';
@@ -3746,6 +3818,8 @@ export const ChatView = memo(function ChatView({
               return <ConnectorOfferCard key={it.key} ev={it.ev} hostId={hostId} />;
             case 'bot_memory_receipt':
               return <BotMemoryReceiptRow key={it.key} ev={it.ev} hostId={hostId} />;
+            case 'bot_interaction':
+              return <BotInteractionCard key={it.key} ev={it.ev} hostId={hostId} sessionId={info?.id} />;
           }
         })}
         {!isBotChat && liveThought && !liveText && !tailGroup && (
@@ -3785,7 +3859,20 @@ export const ChatView = memo(function ChatView({
         {busy && !compactingTail && !liveText.trim() && !liveThought && !tailBotProc && !tailGroup?.items.some((x) => x.k === 'tool' && !x.result) && (
           <ModernWaiting key={`${scrollKey ?? ''}:${lastEventSeq}`} since={lastChange.current} starting={info?.status === 'starting'} />
         )}
-        {blocks.length === 0 && !busy && rawSyncState.phase === 'none' && !liveText.trim() && (
+        {fallbackPendingInteractions.map((ev) => (
+          <BotInteractionCard key={`bi-fb-${ev.interactionId}`} ev={ev} hostId={hostId} sessionId={info?.id} />
+        ))}
+        {fallbackQuestionTasks.map((qt) => (
+          <div key={`qt-fb-${qt.id}:${qt.lastReport?.at ?? 0}`} className="bot-chat-question-wrap">
+            <TaskQuestionCard task={qt} src={normSrc(hostId)} showTaskLink />
+          </div>
+        ))}
+        {blocks.length === 0 &&
+          fallbackPendingInteractions.length === 0 &&
+          fallbackQuestionTasks.length === 0 &&
+          !busy &&
+          rawSyncState.phase === 'none' &&
+          !liveText.trim() && (
           onboardingWaiting ? (
             <div className="empty bot-greeting-wait">
               <span className="spinner mini" />

@@ -575,6 +575,7 @@ impl Engine {
                             now_ms(),
                         ) {
                             self.sync_interaction_cards(&claimed, "Answered in App").await;
+                            self.emit_interaction_card(&claimed);
                         }
                     }
                 }

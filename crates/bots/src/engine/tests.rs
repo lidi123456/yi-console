@@ -3167,3 +3167,431 @@ async fn event_disposition_review_hardening_guards() {
         "NeedsYou follow-up idle must keep Attached disposition"
     );
 }
+
+#[tokio::test]
+async fn bot_interaction_cards_emit_lifecycle_to_bot_and_task_sessions() {
+    let (engine, backend) = make_engine();
+    let (bot, bot_sid) = create_bot(&engine, "CardBot", json!({})).await;
+
+    // 1. Direct Bot interaction: pending -> resolved with comment & edited text
+    let inter = engine
+        .create_interaction(
+            &bot,
+            crate::store::InteractionRow {
+                kind: "confirm".into(),
+                title: "Deploy release?".into(),
+                summary: "Ready to ship v1.2".into(),
+                details: Some("{\"version\":\"1.2\"}".into()),
+                payload: json!({ "text": "Ship v1.2 now" }),
+                allow_edit: true,
+                allow_always: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        assert!(
+            emitted.iter().any(|(s, b)| {
+                s == &bot_sid
+                    && matches!(
+                        b,
+                        yi_proto::EventBody::BotInteraction {
+                            interaction_id,
+                            state,
+                            interaction_kind,
+                            draft_text,
+                            allow_edit: true,
+                            allow_always: true,
+                            ..
+                        } if interaction_id == &inter.id
+                            && state == "pending"
+                            && interaction_kind == "confirm"
+                            && draft_text.as_deref() == Some("Ship v1.2 now")
+                    )
+            }),
+            "pending BotInteraction card must be emitted to Bot session"
+        );
+    }
+
+    let _ = engine
+        .resolve_interaction(&inter.id, "allow_once", None, Some("Ship v1.2.1"), Some("LGTM"), "owner (app)")
+        .await
+        .unwrap();
+
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        assert!(
+            emitted.iter().any(|(s, b)| {
+                s == &bot_sid
+                    && matches!(
+                        b,
+                        yi_proto::EventBody::BotInteraction {
+                            interaction_id,
+                            state,
+                            decision,
+                            edited_text,
+                            comment,
+                            resolved_by,
+                            ..
+                        } if interaction_id == &inter.id
+                            && state == "resolved"
+                            && decision.as_deref() == Some("allow_once")
+                            && edited_text.as_deref() == Some("Ship v1.2.1")
+                            && comment.as_deref() == Some("LGTM")
+                            && resolved_by.as_deref() == Some("owner (app)")
+                    )
+            }),
+            "resolved BotInteraction card update must be emitted to Bot session"
+        );
+    }
+
+    // 2. Task-linked interaction (`task_decision`): emitted to BOTH Bot session and Task session,
+    //    and updated on both when answered via `tasks.answer`.
+    let task_sid = "sess_task_card_1".to_string();
+    let task_id = "task_card_1".to_string();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: task_id.clone(),
+                bot_id: bot.id.clone(),
+                title: "Fix login race".into(),
+                state: TaskState::NeedsYou,
+                host: "local".into(),
+                cwd: "/tmp/demo".into(),
+                session_id: Some(task_sid.clone()),
+                spec: json!({ "mode": "worktree" }),
+                last_report: Some(json!({ "state": "blocked", "question": "Use mutex or channel?" })),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+
+    let task_inter = engine
+        .create_interaction(
+            &bot,
+            crate::store::InteractionRow {
+                task_id: Some(task_id.clone()),
+                kind: "task_decision".into(),
+                title: "Task needs decision: Fix login race".into(),
+                summary: "Use mutex or channel?".into(),
+                payload: json!({ "taskId": task_id, "mode": "worktree" }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        for target_sid in [&bot_sid, &task_sid] {
+            assert!(
+                emitted.iter().any(|(s, b)| {
+                    s == target_sid
+                        && matches!(
+                            b,
+                            yi_proto::EventBody::BotInteraction {
+                                interaction_id,
+                                state,
+                                task_id: tid,
+                                meta: Some(m),
+                                ..
+                            } if interaction_id == &task_inter.id
+                                && state == "pending"
+                                && tid.as_deref() == Some(task_id.as_str())
+                                && m["taskTitle"].as_str() == Some("Fix login race")
+                        )
+                }),
+                "task-linked pending BotInteraction card must be emitted to {target_sid}"
+            );
+        }
+    }
+
+    engine
+        .command(yi_proto::methods::TASKS_ANSWER, json!({ "id": task_id, "answer": "Use channel" }))
+        .await
+        .unwrap();
+
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        for target_sid in [&bot_sid, &task_sid] {
+            assert!(
+                emitted.iter().any(|(s, b)| {
+                    s == target_sid
+                        && matches!(
+                            b,
+                            yi_proto::EventBody::BotInteraction {
+                                interaction_id,
+                                state,
+                                edited_text,
+                                ..
+                            } if interaction_id == &task_inter.id
+                                && state == "resolved"
+                                && edited_text.as_deref() == Some("Use channel")
+                        )
+                }),
+                "tasks.answer must emit resolved BotInteraction update to {target_sid}"
+            );
+        }
+    }
+
+    // 3. Rejection emits `state = "rejected"` with comment
+    let rej_inter = engine
+        .create_interaction(
+            &bot,
+            crate::store::InteractionRow {
+                kind: "send".into(),
+                title: "Send update?".into(),
+                summary: "Broadcast outage notice".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let _ = engine
+        .resolve_interaction(&rej_inter.id, "reject", None, None, Some("Hold off"), "owner (app)")
+        .await
+        .unwrap();
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        assert!(
+            emitted.iter().any(|(s, b)| {
+                s == &bot_sid
+                    && matches!(
+                        b,
+                        yi_proto::EventBody::BotInteraction {
+                            interaction_id,
+                            state,
+                            comment,
+                            resolved_by,
+                            ..
+                        } if interaction_id == &rej_inter.id
+                            && state == "rejected"
+                            && comment.as_deref() == Some("Hold off")
+                            && resolved_by.as_deref() == Some("owner (app)")
+                    )
+            }),
+            "rejected BotInteraction update must be emitted to Bot session"
+        );
+    }
+
+    // 4. Expiration via tick emits `state = "expired"`
+    let exp_inter = engine
+        .create_interaction(
+            &bot,
+            crate::store::InteractionRow {
+                kind: "confirm".into(),
+                title: "Stale approval".into(),
+                summary: "Will time out".into(),
+                expires_at: Some(now_ms() - 1_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    engine.tick().await;
+
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        assert!(
+            emitted.iter().any(|(s, b)| {
+                s == &bot_sid
+                    && matches!(
+                        b,
+                        yi_proto::EventBody::BotInteraction {
+                            interaction_id,
+                            state,
+                            ..
+                        } if interaction_id == &exp_inter.id && state == "expired"
+                    )
+            }),
+            "tick expiration must emit expired BotInteraction update"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bot_interaction_upgrade_worktree_settles_prior_session_and_blocks_cross_bot_task_id() {
+    let (engine, backend) = make_engine();
+    let (bot_a, bot_a_sid) = create_bot(
+        &engine,
+        "BotA",
+        json!({ "workspaces": [{ "host": "local", "cwd": "/tmp/repo-a", "name": "repo-a" }] }),
+    )
+    .await;
+    let (bot_b, _bot_b_sid) = create_bot(&engine, "BotB", json!({})).await;
+
+    // 1. [ri-0] upgrade_worktree settles on the original `repo` session, never polluting the new worktree session
+    let old_repo_sid = "sess_repo_phase1".to_string();
+    let upg_tid = "task_upg_1".to_string();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: upg_tid.clone(),
+                bot_id: bot_a.id.clone(),
+                title: "Investigate timeout".into(),
+                state: TaskState::NeedsYou,
+                host: "local".into(),
+                cwd: "/tmp/repo-a".into(),
+                workspace: "/tmp/repo-a".into(),
+                session_id: Some(old_repo_sid.clone()),
+                spec: json!({ "mode": "repo" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+
+    let upg_inter = engine
+        .create_interaction(
+            &bot_a,
+            crate::store::InteractionRow {
+                task_id: Some(upg_tid.clone()),
+                kind: "upgrade_worktree".into(),
+                title: "Upgrade \"Investigate timeout\" to worktree".into(),
+                summary: "Create isolated worktree and apply fix".into(),
+                payload: json!({ "taskId": upg_tid, "text": "Apply fix in worktree" }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        upg_inter.payload["_cardTaskSessionId"].as_str(),
+        Some(old_repo_sid.as_str()),
+        "create_interaction must record the original task session id"
+    );
+
+    let _ = engine
+        .resolve_interaction(&upg_inter.id, "allow_once", None, None, None, "owner (app)")
+        .await
+        .unwrap();
+
+    let upgraded_task = engine.store.task(&upg_tid).unwrap();
+    let new_wt_sid = upgraded_task.session_id.clone().expect("upgraded task has new session");
+    assert_ne!(new_wt_sid, old_repo_sid, "upgrade_worktree must replace session_id");
+
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        assert!(
+            emitted.iter().any(|(s, b)| {
+                s == &bot_a_sid
+                    && matches!(
+                        b,
+                        yi_proto::EventBody::BotInteraction { interaction_id, state, .. }
+                            if interaction_id == &upg_inter.id && state == "resolved"
+                    )
+            }),
+            "resolved upgrade_worktree card must update Bot session"
+        );
+        assert!(
+            emitted.iter().any(|(s, b)| {
+                s == &old_repo_sid
+                    && matches!(
+                        b,
+                        yi_proto::EventBody::BotInteraction { interaction_id, state, .. }
+                            if interaction_id == &upg_inter.id && state == "resolved"
+                    )
+            }),
+            "resolved upgrade_worktree card must settle original prior-phase task session"
+        );
+        assert!(
+            !emitted.iter().any(|(s, b)| {
+                s == &new_wt_sid
+                    && matches!(
+                        b,
+                        yi_proto::EventBody::BotInteraction { interaction_id, .. }
+                            if interaction_id == &upg_inter.id
+                    )
+            }),
+            "new worktree session must NOT receive an orphan settled card for the upgrade approval"
+        );
+    }
+
+    // 2. [ri-1] Cross-Bot task_id is rejected by ask_confirm and ignored by emit_interaction_card
+    let other_task_sid = "sess_bot_b_secret_task".to_string();
+    let other_tid = "task_bot_b_secret".to_string();
+    engine
+        .store
+        .spawn(
+            &crate::store::TaskRow {
+                id: other_tid.clone(),
+                bot_id: bot_b.id.clone(),
+                title: "Top Secret BotB Task".into(),
+                state: TaskState::Working,
+                host: "local".into(),
+                cwd: "/tmp/secret".into(),
+                session_id: Some(other_task_sid.clone()),
+                spec: json!({ "mode": "worktree" }),
+                created_at: now_ms(),
+                ..Default::default()
+            },
+            &[],
+            None,
+        )
+        .unwrap();
+
+    let denied = engine
+        .mcp_call(
+            &bot_a_sid,
+            BOT_SERVER,
+            "bot_call",
+            json!({
+                "action": "ask_confirm",
+                "args": { "title": "Spoof?", "summary": "Attempt cross-bot", "task_id": other_tid }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        denied["isError"],
+        json!(true),
+        "ask_confirm must reject task_id belonging to another Bot: {denied}"
+    );
+
+    // Defense in depth: even a direct create_interaction with a foreign task_id never leaks title or emits to foreign session
+    let foreign_inter = engine
+        .create_interaction(
+            &bot_a,
+            crate::store::InteractionRow {
+                task_id: Some(other_tid.clone()),
+                kind: "confirm".into(),
+                title: "Direct foreign ref".into(),
+                summary: "Must not leak".into(),
+                payload: json!({ "_cardTaskSessionId": other_task_sid }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    {
+        let emitted = backend.session_events.lock().unwrap();
+        assert!(
+            !emitted.iter().any(|(s, _)| s == &other_task_sid),
+            "emit_interaction_card must NEVER inject events into another Bot's task session"
+        );
+        assert!(
+            emitted.iter().any(|(s, b)| {
+                s == &bot_a_sid
+                    && matches!(
+                        b,
+                        yi_proto::EventBody::BotInteraction { interaction_id, meta, .. }
+                            if interaction_id == &foreign_inter.id
+                                && meta.as_ref().and_then(|m| m.get("taskTitle")).is_none()
+                    )
+            }),
+            "emit_interaction_card must NEVER leak foreign Bot taskTitle into meta"
+        );
+    }
+}

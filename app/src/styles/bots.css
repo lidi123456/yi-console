@@ -2663,18 +2663,6 @@
   color: var(--text-2);
 }
 
-.bot-inline-bar {
-  border-bottom: 1px solid var(--border);
-  background: color-mix(in srgb, var(--bg-2) 55%, transparent);
-}
-.bot-inline-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 16px;
-  min-height: 36px;
-  font-size: 12.5px;
-}
 .bot-inline-dot {
   flex: none;
   width: 6px;
@@ -2682,42 +2670,29 @@
   border-radius: 999px;
   background: var(--warn, #d97706);
 }
-.bot-inline-text {
-  flex: 1 1 auto;
-  min-width: 0;
+.bot-pending-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 9px 14px;
+  border: 1px solid color-mix(in srgb, var(--warn, #d97706) 28%, var(--border));
+  border-radius: var(--r-lg, 12px);
+  background: var(--warn-bg);
+  font-size: var(--ts-ui, 13px);
+}
+.bot-pending-banner-text {
   color: var(--text);
   font-weight: 500;
+  min-width: 0;
 }
-.bot-inline-count {
-  flex: none;
-  font-variant-numeric: tabular-nums;
-}
-.bot-inline-acts {
-  flex: none;
+.bot-pending-banner-cta {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-}
-.bot-inline-detail {
-  padding: 0 16px 10px;
-}
-.bot-inline-flat {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 6px 0 2px 14px;
-  border-left: 2px solid var(--border-2, var(--border));
-  line-height: 1.45;
-}
-.bot-inline-flat-quote {
-  color: var(--text);
-  white-space: pre-wrap;
-  word-break: break-word;
-}
-.bot-inline-flat-foot {
-  gap: 8px;
-  align-items: center;
-  padding-top: 2px;
+  gap: 2px;
+  flex: none;
+  font-weight: 600;
+  white-space: nowrap;
 }
 .bot-greeting-wait {
   display: inline-flex;
@@ -2799,16 +2774,10 @@
   .bot-strip-right {
     gap: 6px;
   }
-  .bot-inline-row {
-    padding: 6px 12px;
+  .bot-pending-banner {
     flex-wrap: wrap;
-    row-gap: 6px;
-  }
-  .bot-inline-text {
-    flex: 1 1 160px;
-  }
-  .bot-inline-acts {
-    margin-left: auto;
+    row-gap: 4px;
+    padding: 8px 12px;
   }
 }
 
@@ -2903,6 +2872,126 @@
   gap: 10px;
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+/* ---------- Inline Bot Interaction Card (Chat Timeline) ---------- */
+.bot-inter-card .bot-approval-title {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.bot-inter-card.is-pending {
+  margin: 10px 0 8px;
+  background: var(--elevated);
+  border-color: color-mix(in srgb, var(--brand-accent, var(--accent)) 28%, var(--border));
+  box-shadow: var(--card-shadow);
+}
+.bot-inter-card.is-settled {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 0 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--r-lg, 12px);
+  background: var(--surface);
+  font-size: var(--ts-ui, 13px);
+}
+.bot-inter-settled-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.bot-inter-status-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+}
+.bot-inter-status-icon.is-ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.bot-inter-status-icon.is-err {
+  background: var(--err-bg);
+  color: var(--err);
+}
+.bot-inter-status-icon.is-muted {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.bot-inter-status-pill {
+  border-color: transparent;
+  flex: none;
+}
+.bot-inter-status-pill.is-ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.bot-inter-status-pill.is-err {
+  background: var(--err-bg);
+  color: var(--err);
+}
+.bot-inter-status-pill.is-muted {
+  background: var(--surface-2);
+  color: var(--text-2);
+}
+.bot-inter-settled-title {
+  font-weight: 500;
+  color: var(--text);
+  min-width: 0;
+}
+.bot-inter-task-link {
+  max-width: 180px;
+  flex: 0 1 auto;
+}
+.bot-inter-settled-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding-left: 27px;
+  font-size: var(--ts-meta, 12px);
+}
+.bot-inter-settled-time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+.bot-inter-settled-err {
+  padding-left: 27px;
+  color: var(--err);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.bot-inter-settled-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+  padding: 8px 0 2px 27px;
+  border-top: 1px solid var(--hairline);
+}
+.bot-inter-settled-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.bot-inter-settled-text {
+  color: var(--text);
+  font-family: var(--font-chat);
+  font-size: var(--fs-chat);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.bot-inter-settled-text.is-err {
+  color: var(--err);
+}
+.bot-chat-question-wrap {
+  margin: 10px 0 8px;
 }
 
 /* ---------- P1: Bot Memory & Look Around Side Drawers ---------- */

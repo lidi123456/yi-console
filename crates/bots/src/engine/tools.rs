@@ -1296,7 +1296,18 @@ impl Engine {
         } else {
             self.single_turn_event_id(&c.id)
         };
-        let task_id = opt_str(a, "task_id").map(str::to_string);
+        let task_id = if let Some(tid) = opt_str(a, "task_id") {
+            let t = self
+                .store
+                .task(tid)
+                .map_err(|_| anyhow!("Task not found: {tid}"))?;
+            if t.bot_id != c.id {
+                bail!("Task `{tid}` does not belong to this Bot.");
+            }
+            Some(tid.to_string())
+        } else {
+            None
+        };
         let options: Vec<InteractionOption> = a["options"]
             .as_array()
             .map(|arr| {

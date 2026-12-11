@@ -31,6 +31,7 @@ import {
   type TaskRow,
 } from '../bots';
 import { AdoptSessionModalHost } from './AdoptSessionModal';
+import { expiresLabel, interactionIcon, interactionKindLabel } from './BotChatCards';
 import { BotMemoryDrawer, type BotMemoryTab } from './BotMemoryDrawer';
 import { BotSuggestionsDrawer } from './BotSuggestionsDrawer';
 import { openUrl } from './PortsView';
@@ -576,51 +577,6 @@ export async function newBot(src = 'local', pickedTool?: ToolKind): Promise<bool
   }
 }
 
-function expiresLabel(expiresAt?: number | null) {
-  if (!expiresAt) return '';
-  const min = Math.max(0, Math.round((expiresAt - Date.now()) / 60_000));
-  return min >= 60 ? t('expiresInHours', { n: Math.floor(min / 60), m: min % 60 }) : t('expiresInMinutes', { n: min });
-}
-
-function interactionIcon(kind: string): 'shield' | 'settings' | 'bot' | 'chat' | 'play' | 'key' {
-  switch (kind) {
-    case 'config_change':
-      return 'settings';
-    case 'spawn_task':
-      return 'play';
-    case 'task_decision':
-      return 'bot';
-    case 'claim_owner':
-      return 'key';
-    case 'reply':
-    case 'send':
-      return 'chat';
-    default:
-      return 'shield';
-  }
-}
-
-function interactionKindLabel(kind: string): string {
-  switch (kind) {
-    case 'reply':
-      return t('interKindReply');
-    case 'send':
-      return t('interKindSend');
-    case 'tool':
-      return t('interKindTool');
-    case 'spawn_task':
-      return t('interKindSpawnTask');
-    case 'task_decision':
-      return t('interKindTaskDecision');
-    case 'config_change':
-      return t('interKindConfigChange');
-    case 'claim_owner':
-      return t('interKindClaimOwner');
-    default:
-      return t('interKindConfirm');
-  }
-}
-
 /** Unified human-in-the-loop Interaction card (supports approve, always allow, reject, custom options, inline edit, comment). */
 export function InteractionCard({ item, src, compact }: { item: InteractionRow; src: string; compact?: boolean }) {
   const [busy, setBusy] = useState(false);
@@ -771,7 +727,7 @@ export function InteractionCard({ item, src, compact }: { item: InteractionRow; 
           </button>
         )}
         <span className="bot-bar-fill" />
-        {hasCustomOpts ? (
+        {hasCustomOpts && !editing ? (
           <>
             {customOpts.map((opt) => (
               <button
@@ -793,8 +749,13 @@ export function InteractionCard({ item, src, compact }: { item: InteractionRow; 
             <button type="button" className="btn small" disabled={busy} onClick={() => resolve('reject')}>
               {t('reject')}
             </button>
-            {item.allowAlways && (
-              <button type="button" className="btn small" disabled={busy} onClick={() => resolve('allow_always')}>
+            {item.allowAlways && !hasCustomOpts && (
+              <button
+                type="button"
+                className="btn small"
+                disabled={busy || (editing && !editedText.trim())}
+                onClick={() => resolve('allow_always')}
+              >
                 {t('allowAlways')}
               </button>
             )}
@@ -802,33 +763,13 @@ export function InteractionCard({ item, src, compact }: { item: InteractionRow; 
               type="button"
               className="btn small primary"
               disabled={busy || (editing && !editedText.trim())}
-              onClick={() => resolve('allow_once')}
+              onClick={() => resolve(hasCustomOpts ? 'reply' : 'allow_once')}
             >
-              {editing ? t('approveEdited') : t('approveOnce')}
+              {editing ? (hasCustomOpts ? t('answerSubmit') : t('approveEdited')) : t('approveOnce')}
             </button>
           </>
         )}
       </div>
-    </div>
-  );
-}
-
-/** Pending unified Interactions of a Bot, oldest first */
-export function InteractionCards({ bot, src, inline }: { bot: BotEntry; src: string; inline?: boolean }) {
-  const [all, setAll] = useState(false);
-  const list = pendingInteractions(bot);
-  if (list.length === 0) return null;
-  const shown = all ? list : list.slice(0, inline ? 5 : 1);
-  return (
-    <div className={`bot-approvals ${inline ? 'inline' : ''}`}>
-      {shown.map((item) => (
-        <InteractionCard key={item.id} item={item} src={src} />
-      ))}
-      {list.length > shown.length && (
-        <button className="link-btn small bot-approvals-more" onClick={() => setAll(!all)}>
-          {all ? t('approvalsFold') : t('approvalsMore', { n: list.length - shown.length })}
-        </button>
-      )}
     </div>
   );
 }
@@ -1067,11 +1008,6 @@ export function SessionBotBar({ hostId, info }: { hostId: string; info: SessionI
             </button>
           </div>
         )}
-        {taskInter && (
-          <div className="bot-approvals">
-            <InteractionCard key={taskInter.id} item={taskInter} src={hostId} />
-          </div>
-        )}
         {hasQuestion && task && (
           <div className="bot-approvals">
             <TaskQuestionCard key={`${task.id}:${task.lastReport?.at ?? 0}`} task={task} src={hostId} />
@@ -1088,257 +1024,7 @@ export function SessionBotBar({ hostId, info }: { hostId: string; info: SessionI
   return <BotChatTopBar bot={bot} hostId={hostId} />;
 }
 
-/** Flat, card-free 1-line inline bar for pending Bot confirmations/owner claims inside Bot chat (details expand flat without duplicating buttons). */
-function BotInlineActionBar({ bot, src }: { bot: BotEntry; src: string }) {
-  const interactions = pendingInteractions(bot);
-  const questions = questionTasks(bot);
-  const total = interactions.length + questions.length;
-  const [idx, setIdx] = useState(0);
-  const [expanded, setExpanded] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [editedText, setEditedText] = useState('');
-
-  const safeIdx = total === 0 ? 0 : Math.min(idx, total - 1);
-  const isInter = safeIdx < interactions.length;
-  const inter = total > 0 && isInter ? interactions[safeIdx] : null;
-  const qTask = total > 0 && !isInter ? questions[safeIdx - interactions.length] : null;
-  const activeKey = inter ? `i:${inter.id}` : qTask ? `q:${qTask.id}:${qTask.lastReport?.at ?? 0}` : '';
-
-  useEffect(() => {
-    setIdx((cur) => (total === 0 ? 0 : Math.min(cur, total - 1)));
-  }, [total]);
-
-  useEffect(() => {
-    setExpanded(false);
-    setEditing(false);
-    setEditedText('');
-  }, [activeKey]);
-
-  if (total === 0) return null;
-
-  const quickResolve = async (item: InteractionRow, decision: string, optionId?: string, nextText?: string) => {
-    setBusy(true);
-    try {
-      await botCall(
-        'interactions.resolve',
-        {
-          id: item.id,
-          decision,
-          optionId: optionId || undefined,
-          editedText: nextText && nextText.trim() ? nextText : undefined,
-        },
-        src,
-      );
-      setEditing(false);
-    } catch (e) {
-      errorToast(e);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  let prompt = '';
-  let rejectLabel: string = t('reject');
-  let approveLabel: string = t('approveOnce');
-  let claimWho = '';
-  let claimSample = '';
-  if (inter) {
-    if (inter.kind === 'claim_owner') {
-      claimWho =
-        (typeof inter.payload?.senderName === 'string' && inter.payload.senderName) ||
-        (typeof inter.payload?.senderId === 'string' && inter.payload.senderId) ||
-        (typeof inter.payload?.connectorId === 'string' && inter.payload.connectorId) ||
-        '';
-      claimSample = typeof inter.payload?.sampleText === 'string' ? inter.payload.sampleText.trim() : '';
-      prompt = t('claimOwnerTitle', { sender: claimWho });
-      rejectLabel = t('claimOwnerNotMe');
-      approveLabel = t('claimOwnerConfirm');
-    } else {
-      prompt = `${interactionKindLabel(inter.kind)} · ${inter.title}`;
-    }
-  } else if (qTask) {
-    prompt = `${qTask.title} · ${qTask.lastReport?.question ?? ''}`;
-  }
-
-  const customOpts = (inter?.options ?? []).filter((o) => !['allow_once', 'allow_always', 'reject'].includes(o.id));
-
-  return (
-    <div className="bot-inline-bar">
-      <div className="bot-inline-row">
-        <span className="bot-inline-dot" aria-hidden="true" />
-        <span className="bot-inline-text truncate" title={prompt}>
-          {prompt}
-        </span>
-        {total > 1 && (
-          <button
-            type="button"
-            className="link-btn small bot-inline-count"
-            onClick={() => {
-              setIdx((cur) => (Math.min(cur, total - 1) + 1) % total);
-              setExpanded(false);
-              setEditing(false);
-              setEditedText('');
-            }}
-          >
-            {safeIdx + 1}/{total}
-          </button>
-        )}
-        <div className="bot-inline-acts">
-          {!(inter && customOpts.length > 0 && !expanded) && (
-            <button
-              type="button"
-              className="link-btn small"
-              onClick={() => setExpanded((v) => !v)}
-            >
-              {expanded ? t('hideDetailsInline') : t('showDetailsInline')}
-            </button>
-          )}
-          {inter && customOpts.length > 0 && !expanded && (
-            <>
-              <button
-                type="button"
-                className="btn small ghost"
-                disabled={busy}
-                onClick={() => void quickResolve(inter, 'reject')}
-              >
-                {rejectLabel}
-              </button>
-              <button
-                type="button"
-                className="btn small primary"
-                disabled={busy}
-                onClick={() => setExpanded(true)}
-              >
-                {t('chooseOptionInline')}
-              </button>
-            </>
-          )}
-          {inter && customOpts.length === 0 && (
-            <>
-              <button
-                type="button"
-                className="btn small ghost"
-                disabled={busy}
-                onClick={() => void quickResolve(inter, 'reject')}
-              >
-                {rejectLabel}
-              </button>
-              <button
-                type="button"
-                className="btn small primary"
-                disabled={busy || (editing && !editedText.trim())}
-                onClick={() => void quickResolve(inter, 'allow_once', undefined, editing ? editedText : undefined)}
-              >
-                {editing ? t('approveEdited') : approveLabel}
-              </button>
-            </>
-          )}
-        </div>
-      </div>
-      {expanded && (
-        <div className="bot-inline-detail">
-          {inter ? (
-            inter.kind === 'claim_owner' ? (
-              <div className="bot-inline-flat small">
-                <div className="bot-inline-flat-quote">
-                  {claimSample
-                    ? t('claimOwnerSample', { sender: claimWho, text: claimSample })
-                    : t('claimOwnerNoSample', { sender: claimWho })}
-                </div>
-                <div className="muted">
-                  {t('claimOwnerHint', { sender: claimWho })}
-                  {inter.expiresAt ? ` · ${expiresLabel(inter.expiresAt)}` : ''}
-                </div>
-              </div>
-            ) : (
-              <div className="bot-inline-flat small">
-                {editing ? (
-                  <textarea
-                    className="bot-approval-edit"
-                    autoFocus
-                    value={editedText}
-                    rows={Math.min(8, Math.max(3, editedText.split('\n').length + 1))}
-                    onChange={(e) => setEditedText(e.target.value)}
-                  />
-                ) : (
-                  <>
-                    <div className="bot-inline-flat-quote">{inter.summary}</div>
-                    {inter.details && inter.details.trim() !== inter.summary.trim() && (
-                      <pre className="bot-approval-input">{inter.details}</pre>
-                    )}
-                  </>
-                )}
-                <div className="row wrap bot-inline-flat-foot">
-                  {inter.expiresAt && <span className="muted">{expiresLabel(inter.expiresAt)}</span>}
-                  <span className="bot-bar-fill" />
-                  {inter.allowEdit && (
-                    <button
-                      type="button"
-                      className="link-btn small"
-                      disabled={busy}
-                      onClick={() => {
-                        if (!editing) {
-                          const init =
-                            typeof inter.payload?.text === 'string'
-                              ? inter.payload.text
-                              : inter.details ?? inter.summary;
-                          setEditedText(init);
-                          setEditing(true);
-                        } else {
-                          setEditing(false);
-                        }
-                      }}
-                    >
-                      {editing ? t('cancelEdit') : t('edit')}
-                    </button>
-                  )}
-                  {inter.allowAlways && customOpts.length === 0 && (
-                    <button
-                      type="button"
-                      className="btn small"
-                      disabled={busy || (editing && !editedText.trim())}
-                      onClick={() => void quickResolve(inter, 'allow_always', undefined, editing ? editedText : undefined)}
-                    >
-                      {t('allowAlways')}
-                    </button>
-                  )}
-                  {customOpts.length > 0 && (
-                    <>
-                      {customOpts.map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          className={`btn small ${opt.style === 'primary' ? 'primary' : opt.style === 'danger' ? 'danger' : ''}`}
-                          disabled={busy}
-                          onClick={() => void quickResolve(inter, 'option', opt.id, editing ? editedText : undefined)}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                      <button
-                        type="button"
-                        className="btn small ghost"
-                        disabled={busy}
-                        onClick={() => void quickResolve(inter, 'reject')}
-                      >
-                        {rejectLabel}
-                      </button>
-                    </>
-                  )}
-                </div>
-              </div>
-            )
-          ) : qTask ? (
-            <TaskQuestionCard key={`${qTask.id}:${qTask.lastReport?.at ?? 0}`} task={qTask} src={src} showTaskLink compact />
-          ) : null}
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** Ultra-minimal 1-line utility strip for Bot chat: quiet app links + today funnel link + ⋯ menu (zero cards). */
+/** Ultra-minimal 1-line utility strip for Bot chat: quiet app links + today funnel link + ⋯ menu (approvals live inline in the chat timeline). */
 function BotChatTopBar({ bot, hostId }: { bot: BotEntry; hostId: string }) {
   const [overview, setOverview] = useState<ConnectorsOverview | null>(null);
   const [funnelOpen, setFunnelOpen] = useState(false);
@@ -1513,8 +1199,6 @@ function BotChatTopBar({ bot, hostId }: { bot: BotEntry; hostId: string }) {
           </button>
         </div>
       </div>
-
-      <BotInlineActionBar bot={bot} src={hostId} />
 
       {funnelOpen && (
         <TodayFunnelDrawer

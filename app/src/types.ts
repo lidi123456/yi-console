@@ -605,6 +605,48 @@ export type BotMemoryReceiptEvent = {
   merged?: number | null;
   archived?: number | null;
 };
+/** Option button on an inline Bot interaction card */
+export type BotInteractionOption = {
+  id: string;
+  label: string;
+  style?: 'primary' | 'default' | 'danger' | string;
+};
+/** Inline Bot human-in-the-loop approval / confirmation card emitted on Bot (and linked Task) chat timelines */
+export type BotInteractionEvent = {
+  kind: 'bot_interaction';
+  interactionId: string;
+  botId: string;
+  taskId?: string | null;
+  interactionKind:
+    | 'reply'
+    | 'send'
+    | 'tool'
+    | 'spawn_task'
+    | 'upgrade_worktree'
+    | 'task_decision'
+    | 'config_change'
+    | 'claim_owner'
+    | 'confirm'
+    | string;
+  state: 'pending' | 'resolved' | 'rejected' | 'expired' | string;
+  title: string;
+  summary: string;
+  details?: string | null;
+  draftText?: string | null;
+  meta?: Record<string, unknown> | null;
+  options?: BotInteractionOption[];
+  allowEdit?: boolean;
+  allowAlways?: boolean;
+  createdAt?: number | null;
+  expiresAt?: number | null;
+  decision?: string | null;
+  optionId?: string | null;
+  editedText?: string | null;
+  comment?: string | null;
+  resolvedBy?: string | null;
+  result?: string | null;
+  resolvedAt?: number | null;
+};
 /** Personal long-term memory change made or proposed by the AI via `yi_console` / `yi_memory` */
 export type MemoryEvent = {
   kind: 'memory';
@@ -640,6 +682,7 @@ export type EventBody =
   | ConsoleActionEvent
   | ConnectorOfferEvent
   | BotMemoryReceiptEvent
+  | BotInteractionEvent
   /** `origin`: who sent it when not the person (`bot-engine`: the desktop app's Bot engine) */
   | { kind: 'user_message'; text: string; images?: ImageRef[]; origin?: string }
   | { kind: 'assistant_text'; id: string; text: string }

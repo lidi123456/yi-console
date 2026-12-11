@@ -213,7 +213,28 @@ impl Engine {
             }
         }
 
+        // Record the task session that receives the pending card (verified to belong to this Bot)
+        // so later upgrades (e.g. `upgrade_worktree`) still settle the card on the original session.
+        if let Some(obj) = inter.payload.as_object_mut() {
+            obj.remove("_cardTaskSessionId");
+        }
+        if let Some(tsid) = inter
+            .task_id
+            .as_deref()
+            .and_then(|tid| self.store.task(tid).ok())
+            .filter(|t| t.bot_id == inter.bot_id)
+            .and_then(|t| t.session_id)
+        {
+            if inter.payload.is_null() {
+                inter.payload = json!({});
+            }
+            if let Some(obj) = inter.payload.as_object_mut() {
+                obj.insert("_cardTaskSessionId".into(), json!(tsid));
+            }
+        }
+
         self.store.save_interaction(&inter)?;
+        self.emit_interaction_card(&inter);
         self.backend.emit_bot_event(json!({
             "type": "bots.interaction",
             "botId": c.id,
@@ -439,6 +460,7 @@ impl Engine {
             let inter_id = inter.id.clone();
             let inter = self.store.interaction(&inter_id).unwrap_or(inter);
             self.sync_interaction_cards(&inter, &format!("Rejected by {resolved_by}")).await;
+            self.emit_interaction_card(&inter);
             let reject_msg = format!(
                 "<interaction id=\"{}\" kind=\"{}\" state=\"rejected\" title=\"{}\">Owner ({resolved_by}) rejected: {reason}</interaction>",
                 inter.id,
@@ -448,7 +470,7 @@ impl Engine {
             if inter.kind == "tool" {
                 if let Some(tid) = inter.task_id.as_deref() {
                     if let Ok(mut t) = self.store.task(tid) {
-                        if !t.manual && t.state.is_active() && t.session_id.is_some() {
+                        if t.bot_id == inter.bot_id && !t.manual && t.state.is_active() && t.session_id.is_some() {
                             let _ = self.send_to_task(&mut t, reject_msg.clone()).await;
                         }
                     }
@@ -475,6 +497,15 @@ impl Engine {
             return Ok(inter);
         }
 
+        // Snapshot the task session before execution so legacy rows (without `_cardTaskSessionId`)
+        // still settle their original session if `execute_resolved_interaction` upgrades it in place.
+        let pre_exec_task_sid = inter
+            .task_id
+            .as_deref()
+            .and_then(|tid| self.store.task(tid).ok())
+            .filter(|t| t.bot_id == inter.bot_id)
+            .and_then(|t| t.session_id);
+
         // Carry out the confirmed action
         let outcome = self
             .execute_resolved_interaction(&inter, decision, option_id, effective_edited, comment)
@@ -495,6 +526,7 @@ impl Engine {
             _ => format!("Approved by {resolved_by}"),
         };
         self.sync_interaction_cards(&inter, &badge_text).await;
+        self.emit_interaction_card_with_fallback(&inter, pre_exec_task_sid.as_deref());
 
         // Wake the Bot with Review trust (except task_decision on worktree/scratch which resumed the task directly)
         let wake = !(inter.kind == "task_decision" && inter.payload["mode"].as_str() != Some("repo"));
@@ -521,7 +553,7 @@ impl Engine {
         if inter.kind == "tool" {
             if let Some(tid) = inter.task_id.as_deref() {
                 if let Ok(mut t) = self.store.task(tid) {
-                    if !t.manual && t.state.is_active() && t.session_id.is_some() {
+                    if t.bot_id == inter.bot_id && !t.manual && t.state.is_active() && t.session_id.is_some() {
                         let _ = self.send_to_task(&mut t, resolved_msg.clone()).await;
                     }
                 }
@@ -758,6 +790,116 @@ impl Engine {
                     .and_then(|oid| inter.options.iter().find(|o| o.id == oid).map(|o| o.label.clone()))
                     .unwrap_or_else(|| decision.to_string());
                 Ok(format!("confirmed: {chosen}"))
+            }
+        }
+    }
+
+    /// Emit an inline `EventBody::BotInteraction` card to the Bot's chat session (and to the
+    /// linked Task session belonging to the same Bot) so approvals appear and settle in place.
+    pub(super) fn emit_interaction_card(&self, inter: &InteractionRow) {
+        self.emit_interaction_card_with_fallback(inter, None);
+    }
+
+    fn emit_interaction_card_with_fallback(&self, inter: &InteractionRow, fallback_task_sid: Option<&str>) {
+        let bot_sid = self
+            .store
+            .bot(&inter.bot_id)
+            .ok()
+            .and_then(|b| b.session.map(|s| s.session_id));
+        let task_row = inter
+            .task_id
+            .as_deref()
+            .and_then(|tid| self.store.task(tid).ok())
+            .filter(|t| t.bot_id == inter.bot_id);
+        let recorded_task_sid = inter
+            .payload
+            .get("_cardTaskSessionId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let task_owns_sid = |t: &crate::store::TaskRow, sid: &str| {
+            t.session_id.as_deref() == Some(sid)
+                || t.spec["priorSessions"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|p| p["sessionId"].as_str() == Some(sid)))
+        };
+        // Always anchor task card updates on the task session that originally received the card
+        // (verified against task ownership) so in-place worktree upgrades settle the prior session
+        // rather than emitting an orphan settled card into the fresh worktree session.
+        let task_sid = task_row.as_ref().and_then(|t| {
+            recorded_task_sid
+                .filter(|sid| task_owns_sid(t, sid))
+                .or_else(|| fallback_task_sid.filter(|sid| task_owns_sid(t, sid)))
+                .or(t.session_id.as_deref())
+        });
+        if bot_sid.is_none() && task_sid.is_none() {
+            return;
+        }
+
+        let draft_text = if inter.allow_edit {
+            inter
+                .payload
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else {
+            None
+        };
+        let mut meta_obj = serde_json::Map::new();
+        if inter.kind == "claim_owner" {
+            for k in ["connectorId", "connectorName", "senderId", "senderName", "sampleText"] {
+                if let Some(v) = inter.payload.get(k) {
+                    meta_obj.insert(k.into(), v.clone());
+                }
+            }
+        }
+        if let Some(t) = &task_row {
+            meta_obj.insert("taskTitle".into(), json!(t.title));
+        }
+        let meta = if meta_obj.is_empty() {
+            None
+        } else {
+            Some(Value::Object(meta_obj))
+        };
+
+        let body = yi_proto::EventBody::BotInteraction {
+            interaction_id: inter.id.clone(),
+            bot_id: inter.bot_id.clone(),
+            task_id: inter.task_id.clone(),
+            interaction_kind: inter.kind.clone(),
+            state: inter.state.as_str().to_string(),
+            title: inter.title.clone(),
+            summary: inter.summary.clone(),
+            details: inter.details.clone(),
+            draft_text,
+            meta,
+            options: inter
+                .options
+                .iter()
+                .map(|o| yi_proto::BotInteractionOption {
+                    id: o.id.clone(),
+                    label: o.label.clone(),
+                    style: o.style.clone(),
+                })
+                .collect(),
+            allow_edit: inter.allow_edit,
+            allow_always: inter.allow_always,
+            created_at: Some(inter.created_at),
+            expires_at: inter.expires_at,
+            decision: inter.decision.clone(),
+            option_id: inter.option_id.clone(),
+            edited_text: inter.edited_text.clone(),
+            comment: inter.comment.clone(),
+            resolved_by: inter.resolved_by.clone(),
+            result: inter.result.clone(),
+            resolved_at: inter.resolved_at,
+        };
+
+        if let Some(sid) = bot_sid.as_deref() {
+            let _ = self.backend.emit_session_event(sid, body.clone());
+        }
+        if let Some(tsid) = task_sid {
+            if bot_sid.as_deref() != Some(tsid) {
+                let _ = self.backend.emit_session_event(tsid, body);
             }
         }
     }

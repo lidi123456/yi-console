@@ -1376,7 +1376,7 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
-    /// Compact Bot memory / overnight Tidy-Up receipt emitted on a Bot session timeline
+    /// Compact Bot memory or overnight Tidy-Up receipt emitted on a Bot session timeline
     BotMemoryReceipt {
         bot_id: String,
         /// saved | forgotten | tidy_up | soul_updated
@@ -1393,6 +1393,63 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         archived: Option<u32>,
     },
+    /// Inline Bot human-in-the-loop approval card emitted on Bot (and linked Task) chat timelines.
+    /// Emitted once on creation (`state = "pending"`) and again on resolution/rejection/expiration,
+    /// merged in place by `interaction_id` on the frontend.
+    BotInteraction {
+        interaction_id: String,
+        bot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
+        /// reply | send | tool | spawn_task | upgrade_worktree | task_decision | config_change | claim_owner | confirm
+        interaction_kind: String,
+        /// pending | resolved | rejected | expired
+        state: String,
+        title: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<String>,
+        /// Initial editable draft text when `allow_edit` is true (e.g. reply/send drafts)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft_text: Option<String>,
+        /// Compact display metadata (e.g. claim_owner sender/connector info, task title)
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<BotInteractionOption>,
+        #[serde(default)]
+        allow_edit: bool,
+        #[serde(default)]
+        allow_always: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        created_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decision: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        option_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        edited_text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_by: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resolved_at: Option<i64>,
+    },
+}
+
+/// Selectable action button carried on `EventBody::BotInteraction`
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct BotInteractionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub style: String,
 }
 
 impl EventBody {
