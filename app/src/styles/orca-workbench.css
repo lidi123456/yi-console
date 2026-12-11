@@ -261,28 +261,6 @@
   flex-shrink: 0;
 }
 
-.tb-awake-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 22px;
-  padding: 0 7px;
-  margin-right: 6px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: transparent;
-  color: var(--text-2);
-  font-size: 11px;
-  cursor: pointer;
-  -webkit-app-region: no-drag;
-}
-
-.tb-awake-btn.on {
-  color: var(--brand-accent, #2563eb);
-  border-color: color-mix(in srgb, var(--brand-accent, #2563eb) 40%, var(--border));
-  background: color-mix(in srgb, var(--brand-accent, #2563eb) 9%, transparent);
-}
-
 /* ---------- M2: Rewind Popover ---------- */
 .rewind-pop {
   position: fixed;

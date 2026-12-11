@@ -1544,11 +1544,6 @@ export default interface Resources {
     "failed": "Failed",
     "fetchingMessagesFromHost": "Fetching messages from host…",
     "files": ", {{length}} files",
-    "forkFromReply": "Fork session from here",
-    "forkFromReplyHint": "Fork a new session from this reply (right-click to fork into a new worktree)",
-    "forkIntoNewWorktree": "Fork into new worktree",
-    "forkedIntoWorktreeToast": "Forked into a new isolated worktree session",
-    "forkedSessionToast": "Forked into a new session",
     "guideToolBot": "Read Bot playbook",
     "guideToolBrowser": "Read browser guide",
     "guideToolDesktop": "Read computer-use guide",
@@ -1716,7 +1711,6 @@ export default interface Resources {
     "failedToReadImage": "Failed to read image",
     "file": "File",
     "files": "Files",
-    "forkSessionSlashDesc": "Fork this conversation into a new parallel session",
     "hostNotConnected": "Host not connected",
     "image": "(Image)",
     "imageExceeds5mbMbPlease": "Image exceeds 5MB ({{v}}MB). Please compress before sending.",
@@ -2349,9 +2343,6 @@ export default interface Resources {
       "cliFailed": "`{{cli}}` command failed: {{cause}}",
       "cliNotFound": "GitHub CLI (gh) or GitLab CLI (glab) was not found on this host",
       "timeout": "Forge CLI command timed out"
-    },
-    "fork": {
-      "unsupportedSession": "Only structured chat sessions can be forked"
     },
     "forward": {
       "daemonTooOld": "yi-agentd on {{name}} is too old to support port forwarding; please upgrade first",
@@ -6005,12 +5996,6 @@ export default interface Resources {
     "close": "Close",
     "forwardAlt": "Forward ({{key}})",
     "hideSidebar": "Hide Sidebar ({{mod}}+B)",
-    "keepAwakeAlways": "Keep awake: Always on (click to cycle)",
-    "keepAwakeAuto": "Keep awake: Active while sessions run (click to cycle)",
-    "keepAwakeBadgeAuto": "Auto",
-    "keepAwakeBadgeOff": "Off",
-    "keepAwakeBadgeOn": "Awake",
-    "keepAwakeOff": "Keep awake: Off (click to cycle)",
     "maximize": "Maximize",
     "minimize": "Minimize",
     "restore": "Restore",
