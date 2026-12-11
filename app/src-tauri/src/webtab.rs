@@ -65,6 +65,8 @@ static PROFILES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mut
 static ISOLATED_LABELS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 /// Tracks explicit navigation requests against WebView2 `NavigationId` per webtab label.
 static NAV_TRACKERS: LazyLock<Mutex<HashMap<String, NavTracker>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Active Design Mode nonces per webtab label (present only while inspection is toggled on).
+static INSPECT_NONCES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_DL_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -958,7 +960,7 @@ pub async fn webtab_open(
             take_pwstr, BytesReceivedChangedEventHandler, ContentLoadingEventHandler,
             DocumentTitleChangedEventHandler, DownloadStartingEventHandler, NavigationCompletedEventHandler,
             NavigationStartingEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
-            StateChangedEventHandler,
+            StateChangedEventHandler, WebMessageReceivedEventHandler,
         };
         use windows::core::{Interface, PWSTR};
 
@@ -968,6 +970,50 @@ pub async fn webtab_open(
                 if let Ok(settings) = core.Settings() {
                     let _ = settings.SetAreDevToolsEnabled(true);
                 }
+
+                let app_wm = app_z.clone();
+                let label_wm = label_z.clone();
+                let mut wm_token = 0i64;
+                let _ = core.add_WebMessageReceived(
+                    &WebMessageReceivedEventHandler::create(Box::new(move |_, args| {
+                        catch_com("webtab.WebMessageReceived", || {
+                            let Some(args) = args else { return Ok(()); };
+                            let mut raw_pwstr = PWSTR::null();
+                            let raw = if args.TryGetWebMessageAsString(&mut raw_pwstr).is_ok() {
+                                take_pwstr(raw_pwstr)
+                            } else {
+                                return Ok(());
+                            };
+                            let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                                return Ok(());
+                            };
+                            let Some(nonce) = val.get("__yiInspectNonce").and_then(|v| v.as_str()) else {
+                                return Ok(());
+                            };
+                            let valid = {
+                                let map = lock_or_recover(&INSPECT_NONCES);
+                                map.get(&label_wm).is_some_and(|n| n == nonce)
+                            };
+                            if !valid {
+                                return Ok(());
+                            }
+                            if val.get("kind").and_then(|v| v.as_str()) == Some("cancel") {
+                                lock_or_recover(&INSPECT_NONCES).remove(&label_wm);
+                                let _ = app_wm.emit_to("main", "webtab-inspect-cancelled", serde_json::json!({ "label": label_wm }));
+                                return Ok(());
+                            }
+                            if let Some(payload) = val.get("picked") {
+                                let mut out = payload.clone();
+                                if let Some(obj) = out.as_object_mut() {
+                                    obj.insert("label".into(), serde_json::json!(label_wm));
+                                }
+                                let _ = app_wm.emit_to("main", "webtab-inspect-picked", out);
+                            }
+                            Ok(())
+                        })
+                    })),
+                    &mut wm_token,
+                );
 
                 let app_pf = app_z.clone();
                 let label_pf = label_z.clone();
@@ -1024,6 +1070,12 @@ pub async fn webtab_open(
                             let is_allowed = Url::parse(&uri).is_ok_and(|parsed| allowed(origin_start.as_deref(), &parsed));
                             if !is_allowed {
                                 let _ = args.SetCancel(true);
+                            } else if lock_or_recover(&INSPECT_NONCES).remove(&label_start).is_some() {
+                                let _ = app_start.emit_to(
+                                    "main",
+                                    "webtab-inspect-cancelled",
+                                    serde_json::json!({ "label": label_start }),
+                                );
                             }
                             let action = {
                                 let mut map = lock_or_recover(&NAV_TRACKERS);
@@ -1492,6 +1544,162 @@ fn set_holes(w: &tauri::Webview, b: &Bounds, holes: Vec<Bounds>, scale: f64) {
 }
 
 /// JPEG of the page as a data URL, shown in place of the view while a modal covers it
+/// Toggle isolated Design Mode element inspection overlay on a Windows child webview.
+/// Injects an ephemeral nonce-bound script only while enabled; removes listeners and clears nonce on disable.
+#[tauri::command]
+pub async fn webtab_toggle_inspect(app: AppHandle, label: String, enabled: bool) -> WtResult<bool> {
+    use windows::core::HSTRING;
+    check_label(&label)?;
+    let w = app.get_webview(&label).ok_or_else(|| wt_err("webtab.closed", "Web page is closed"))?;
+    let script = if !enabled {
+        lock_or_recover(&INSPECT_NONCES).remove(&label);
+        r#"(function(){
+            if (window.__yiDesignModeCleanup) { try { window.__yiDesignModeCleanup(); } catch(_){} delete window.__yiDesignModeCleanup; }
+            const el = document.getElementById('__yi_design_overlay');
+            if (el) el.remove();
+        })()"#.to_string()
+    } else {
+        use sha2::{Digest, Sha256};
+        let seq = NEXT_DL_ID.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = Sha256::new();
+        h.update(std::process::id().to_le_bytes());
+        h.update(seq.to_le_bytes());
+        h.update(nanos.to_le_bytes());
+        h.update(label.as_bytes());
+        let nonce: String = h.finalize().iter().take(16).map(|b| format!("{b:02x}")).collect();
+        lock_or_recover(&INSPECT_NONCES).insert(label.clone(), nonce.clone());
+        format!(
+            r#"(function(NONCE){{
+                if (window.__yiDesignModeCleanup) {{ try {{ window.__yiDesignModeCleanup(); }} catch(_){{}} }}
+                const box = document.createElement('div');
+                box.id = '__yi_design_overlay';
+                box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #2563eb;background:rgba(37,99,235,0.10);border-radius:3px;display:none;box-sizing:border-box;';
+                const tip = document.createElement('div');
+                tip.style.cssText = 'position:absolute;left:0;top:-22px;background:#1e293b;color:#f8fafc;font:11px/1.3 ui-monospace,monospace;padding:2px 6px;border-radius:4px;white-space:nowrap;';
+                box.appendChild(tip);
+                (document.documentElement || document.body).appendChild(box);
+                function cssSelector(node) {{
+                    if (node.id && /^[A-Za-z_][\w-]*$/.test(node.id)) return '#' + node.id;
+                    const parts = [];
+                    let cur = node;
+                    while (cur && cur.nodeType === 1 && parts.length < 5) {{
+                        let seg = cur.tagName.toLowerCase();
+                        if (cur.id && /^[A-Za-z_][\w-]*$/.test(cur.id)) {{ parts.unshift('#' + cur.id); break; }}
+                        const cls = typeof cur.className === 'string' ? cur.className.trim().split(/\s+/).filter(Boolean).slice(0, 2) : [];
+                        if (cls.length) seg += '.' + cls.join('.');
+                        parts.unshift(seg);
+                        cur = cur.parentElement;
+                    }}
+                    return parts.join(' > ');
+                }}
+                const onMove = (ev) => {{
+                    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+                    if (!el || el === box || box.contains(el)) {{ box.style.display = 'none'; return; }}
+                    const r = el.getBoundingClientRect();
+                    box.style.display = 'block';
+                    box.style.left = r.left + 'px'; box.style.top = r.top + 'px';
+                    box.style.width = Math.max(2, r.width) + 'px'; box.style.height = Math.max(2, r.height) + 'px';
+                    tip.textContent = (el.tagName || 'node').toLowerCase() + '  ' + Math.round(r.width) + 'x' + Math.round(r.height);
+                    tip.style.top = r.top < 26 ? (r.height + 4) + 'px' : '-22px';
+                }};
+                const onClick = (ev) => {{
+                    ev.preventDefault(); ev.stopPropagation(); ev.stopImmediatePropagation();
+                    box.style.display = 'none';
+                    const el = document.elementFromPoint(ev.clientX, ev.clientY);
+                    if (!el) return;
+                    const r = el.getBoundingClientRect();
+                    const cs = window.getComputedStyle(el);
+                    let component = null, sourceFile = null, sourceLine = null, sourceColumn = null;
+                    try {{
+                        const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+                        if (fk) {{
+                            let f = el[fk], hops = 0;
+                            while (f && hops++ < 24) {{
+                                if (!sourceFile && f._debugSource && f._debugSource.fileName) {{
+                                    sourceFile = String(f._debugSource.fileName);
+                                    sourceLine = Number(f._debugSource.lineNumber) || null;
+                                    sourceColumn = Number(f._debugSource.columnNumber) || null;
+                                }}
+                                const t = f.type;
+                                if (!component && t && (typeof t === 'function' || typeof t === 'object')) {{
+                                    const nm = t.displayName || t.name;
+                                    if (nm && /^[A-Z]/.test(nm)) component = String(nm);
+                                }}
+                                if (component && sourceFile) break;
+                                f = f.return || f._debugOwner;
+                            }}
+                        }}
+                    }} catch(_){{}}
+                    try {{
+                        if (!component && el.__vueParentComponent) {{
+                            const t = el.__vueParentComponent.type || {{}};
+                            component = t.name || t.__name || null;
+                            if (!sourceFile && t.__file) sourceFile = String(t.__file);
+                        }}
+                    }} catch(_){{}}
+                    const styleKeys = ['display','position','width','height','margin','padding','fontSize','fontWeight','lineHeight','color','backgroundColor','border','borderRadius','gap','flexDirection','alignItems','justifyContent'];
+                    const computedStyles = {{}};
+                    for (const k of styleKeys) {{
+                        const v = cs[k];
+                        if (v && v !== 'none' && v !== 'normal' && v !== '0px' && v !== 'auto' && v !== 'rgba(0, 0, 0, 0)') computedStyles[k] = v;
+                    }}
+                    let html = ''; try {{ html = String(el.outerHTML || '').slice(0, 2048); }} catch(_){{}}
+                    let text = ''; try {{ text = String(el.innerText || el.textContent || '').trim().slice(0, 300); }} catch(_){{}}
+                    const msg = JSON.stringify({{
+                        __yiInspectNonce: NONCE,
+                        picked: {{
+                            tag: (el.tagName || '').toLowerCase(),
+                            id: el.id || null,
+                            classes: typeof el.className === 'string' ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 12) : [],
+                            selector: cssSelector(el),
+                            component, sourceFile, sourceLine, sourceColumn,
+                            outerHtml: html, text, url: location.href, computedStyles,
+                            rect: {{ x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height), viewportWidth: window.innerWidth, viewportHeight: window.innerHeight, devicePixelRatio: window.devicePixelRatio || 1 }}
+                        }}
+                    }});
+                    if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(msg);
+                }};
+                const onKey = (ev) => {{
+                    if (ev.key === 'Escape') {{
+                        if (window.__yiDesignModeCleanup) window.__yiDesignModeCleanup();
+                        if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(JSON.stringify({{ __yiInspectNonce: NONCE, kind: 'cancel' }}));
+                    }}
+                }};
+                window.addEventListener('mousemove', onMove, true);
+                window.addEventListener('click', onClick, true);
+                window.addEventListener('keydown', onKey, true);
+                window.__yiDesignModeCleanup = () => {{
+                    window.removeEventListener('mousemove', onMove, true);
+                    window.removeEventListener('click', onClick, true);
+                    window.removeEventListener('keydown', onKey, true);
+                    box.remove();
+                }};
+            }})({nonce:?})"#,
+        )
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    w.with_webview(move |pw| {
+        catch_ui("webtab.toggle_inspect", move || unsafe {
+            let res = (|| -> windows::core::Result<()> {
+                let core = pw.controller().CoreWebView2()?;
+                let h = HSTRING::from(script);
+                core.ExecuteScript(&h, None)
+            })();
+            let _ = tx.send(res.map_err(|e| e.to_string()));
+        });
+    })
+    .map_err(|e| e.to_string())?;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(3), rx)
+        .await
+        .map_err(|_| wt_err("webtab.inspectTimeout", "Design mode toggle timed out"))?
+        .map_err(|_| wt_err("webtab.inspectFailed", "Design mode toggle failed"))??;
+    Ok(enabled)
+}
+
 #[tauri::command]
 pub async fn webtab_capture(app: AppHandle, label: String) -> WtResult<String> {
     use base64::Engine;
@@ -1761,6 +1969,7 @@ pub async fn webtab_close(app: AppHandle, label: String) -> WtResult<()> {
     lock_or_recover(&PROFILES).remove(&label);
     lock_or_recover(&ISOLATED_LABELS).remove(&label);
     lock_or_recover(&NAV_TRACKERS).remove(&label);
+    lock_or_recover(&INSPECT_NONCES).remove(&label);
     if let Some(w) = app.get_webview(&label) {
         w.close().map_err(|e| e.to_string())?;
     }
@@ -1782,6 +1991,7 @@ pub async fn webtab_reset(app: AppHandle) {
     lock_or_recover(&PROFILES).clear();
     lock_or_recover(&ISOLATED_LABELS).clear();
     lock_or_recover(&NAV_TRACKERS).clear();
+    lock_or_recover(&INSPECT_NONCES).clear();
     if let Some(m) = app.get_webview("main") {
         let _ = m.with_webview(|_| {
             catch_ui("webtab.reset_downloads", || {
@@ -2084,6 +2294,7 @@ pub async fn webtab_profile_delete(app: AppHandle, profile_id: String) -> WtResu
     for l in &labels {
         lock_or_recover(&ISOLATED_LABELS).remove(l);
         lock_or_recover(&NAV_TRACKERS).remove(l);
+        lock_or_recover(&INSPECT_NONCES).remove(l);
         if let Some(w) = app.get_webview(l) {
             let _ = w.close();
         }

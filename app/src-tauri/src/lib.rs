@@ -4,6 +4,7 @@
 #[cfg(target_os = "android")]
 mod android_bg;
 mod clipfiles;
+mod desktop_power;
 mod diagnostics;
 mod dropfiles;
 mod hub_events;
@@ -58,6 +59,11 @@ mod webtab {
     #[tauri::command]
     pub async fn webtab_capture(label: String) -> Result<String, crate::HubCallError> {
         let _ = label;
+        Err(unsupported())
+    }
+    #[tauri::command]
+    pub async fn webtab_toggle_inspect(label: String, enabled: bool) -> Result<bool, crate::HubCallError> {
+        let _ = (label, enabled);
         Err(unsupported())
     }
     #[tauri::command]
@@ -520,6 +526,8 @@ pub fn run() {
                 }
                 #[cfg(desktop)]
                 {
+                    desktop_power::setup_tray(app);
+                    desktop_power::spawn_sleep_resume_watcher(hub.clone());
                     // Unified Notes run in the desktop app; phones and yi-web reach them through the desktop.
                     // Bots run directly inside yi-agentd.
                     let h_notes = hub.clone();
@@ -545,6 +553,8 @@ pub fn run() {
             clipfiles::clipboard_files,
             dropfiles::dropped_files,
             focus_main_window,
+            desktop_power::set_keep_awake,
+            desktop_power::set_tray_badge,
             updater::update_check,
             updater::update_download,
             updater::update_install,
@@ -554,6 +564,7 @@ pub fn run() {
             webtab::webtab_close,
             webtab::webtab_reset,
             webtab::webtab_capture,
+            webtab::webtab_toggle_inspect,
             webtab::webtab_cookies_list,
             webtab::webtab_cookies_set,
             webtab::webtab_cookies_import,
@@ -653,6 +664,8 @@ pub fn run() {
                 diagnostics::log_event("app.exitRequested", &format!("code={code:?}"));
             }
             tauri::RunEvent::Exit => {
+                #[cfg(desktop)]
+                desktop_power::release_keep_awake();
                 diagnostics::log_event("app.exit", "process exiting normally");
             }
             _ => {}
