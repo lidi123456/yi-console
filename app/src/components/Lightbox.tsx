@@ -1,44 +1,59 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useBack } from '../back';
 import { getT } from '../i18n';
+import { useStore } from '../store';
 import { Icon } from './Icon';
 import { imageMenu, saveImage } from './ImageMenu';
+import { LightboxAnnotator, resolveLightboxComposerTarget } from './LightboxAnnotator';
 
 const t = getT('lightbox');
 
 // Enlarged image view: wheel to zoom, drag to pan, rotate; Esc or clicking empty space closes it
 
-let current: string | null = null;
+export interface LightboxTarget {
+  hostId: string;
+  sessionId: string;
+}
+
+interface LightboxEntry {
+  src: string;
+  target?: LightboxTarget;
+}
+
+let current: LightboxEntry | null = null;
 const subs = new Set<() => void>();
-const set = (v: string | null) => {
+const set = (v: LightboxEntry | null) => {
   current = v;
   subs.forEach((f) => f());
 };
 
-export const openImage = (src: string) => set(src);
+export const openImage = (src: string, target?: LightboxTarget) => set({ src, target });
 
 export function Lightbox() {
-  const src = useSyncExternalStore(
+  const entry = useSyncExternalStore(
     (cb) => {
       subs.add(cb);
       return () => subs.delete(cb);
     },
     () => current,
   );
-  return src ? <Viewer key={src} src={src} /> : null;
+  return entry ? <Viewer key={entry.src} src={entry.src} target={entry.target} /> : null;
 }
 
-function Viewer({ src }: { src: string }) {
+function Viewer({ src, target }: { src: string; target?: LightboxTarget }) {
   const box = useRef<HTMLDivElement>(null);
   const [scale, setScale] = useState(1);
   const [pos, setPos] = useState({ x: 0, y: 0 });
   const [rot, setRot] = useState(0);
+  const [annotating, setAnnotating] = useState(false);
+  const canAnnotate = useStore((st) => resolveLightboxComposerTarget(st, target) !== null);
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef<{ x: number; y: number; px: number; py: number; dist: number; s: number; moved: boolean } | null>(null);
   const close = () => set(null);
   useBack(true, close);
 
   useEffect(() => {
+    if (annotating) return;
     const k = (e: KeyboardEvent) => {
       if (e.key === 'Escape') close();
       else if (e.key === '+' || e.key === '=') zoom(1.25);
@@ -102,6 +117,14 @@ function Viewer({ src }: { src: string }) {
     if (g && !g.moved && (e.target as HTMLElement).tagName !== 'IMG') close();
   };
 
+  if (annotating) {
+    return (
+      <div className="lightbox" onClick={(e) => e.stopPropagation()}>
+        <LightboxAnnotator src={src} target={target} onCancel={() => setAnnotating(false)} onDone={close} />
+      </div>
+    );
+  }
+
   return (
     <div
       ref={box}
@@ -136,6 +159,11 @@ function Viewer({ src }: { src: string }) {
         <button title={t('rotateRightR')} onClick={() => setRot((r) => r + 90)}>
           <Icon name="rotate-r" size={16} />
         </button>
+        {canAnnotate && (
+          <button title={t('annotateForAi')} onClick={() => setAnnotating(true)}>
+            <Icon name="annotate" size={16} />
+          </button>
+        )}
         <button title={t('saveAs')} onClick={() => saveImage(src)}>
           <Icon name="download" size={16} />
         </button>

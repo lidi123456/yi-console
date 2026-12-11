@@ -1343,4 +1343,37 @@ describe('sessionStream', () => {
     });
     assert.equal(aged?.offsetMs, 6000);
   });
+
+  test('rewound event truncates prior events >= toSeq and updates userMessages & contiguousSeq cleanly', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    applyEventsToStream(
+      d,
+      [
+        userEv(1, 'turn 1', 1000),
+        { kind: 'assistant_text', seq: 2, ts: 1100, id: 'a1', text: 'ans 1' },
+        userEv(3, 'turn 2 bad', 1200),
+        { kind: 'assistant_text', seq: 4, ts: 1300, id: 'a2', text: 'ans 2 bad' },
+      ],
+      { authoritative: true, sinceSeq: 0, reset: true },
+    );
+    assert.equal(d.events.length, 4);
+    assert.equal(d.userMessages.length, 2);
+
+    const r = applyEventsToStream(d, [
+      { kind: 'rewound', seq: 5, ts: 1400, toSeq: 3, turn: 2, filesRestored: true, undoRef: 'refs/yi/checkpoints/s/undo-1' },
+    ]);
+    assert.equal(r.changed, true);
+    assert.equal(r.diffChanged, true);
+    assert.equal(r.gapDetected, false);
+    assert.deepEqual(
+      d.events.map((e) => e.seq),
+      [1, 2, 5],
+    );
+    assert.deepEqual(
+      d.userMessages.map((u) => u.seq),
+      [1],
+    );
+    assert.equal(d.contiguousSeq, 5);
+  });
 });

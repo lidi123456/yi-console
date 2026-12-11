@@ -147,7 +147,7 @@ function painted(cs: CSSStyleDeclaration) {
 }
 
 const OVERLAY_SEL =
-  '.modal-bg, .ctx-scrim, .ctx-menu, .palette-scrim, .palette, .pop, .wp-pop, .cref-pop, .toasts, .upgrade-bg, .tb-status-pop, .acc-drawer, .nav-picker, .nav-peek, .bs-drawer.mobile-sheet, [role="dialog"], [role="menu"], [role="listbox"]';
+  '.modal-bg, .ctx-scrim, .ctx-menu, .palette-scrim, .palette, .pop, .wp-pop, .cref-pop, .toasts, .upgrade-bg, .tb-status-pop, .acc-drawer, .nav-picker, .nav-peek, .bs-drawer.mobile-sheet, .dm-card, .dm-tray, [role="dialog"], [role="menu"], [role="listbox"]';
 
 function hasVisibleOverlay(el: HTMLElement, r: DOMRect): boolean {
   const els = document.querySelectorAll(OVERLAY_SEL);
@@ -876,4 +876,46 @@ export function nativeOpenPath(path: string, reveal: boolean): Promise<void> {
 
 export function nativeCancelDownload(label: string, downloadId: string): Promise<void> {
   return invoke<void>('webtab_cancel_download', { label, downloadId });
+}
+
+export function nativeToggleInspect(label: string, enabled: boolean): Promise<boolean> {
+  return invoke<boolean>('webtab_toggle_inspect', { label, enabled });
+}
+
+/**
+ * Best-effort cropped element thumbnail for Windows WebView2 Design Mode using `webtab_capture` + offscreen canvas.
+ */
+export async function nativeCaptureElement(
+  label: string,
+  rect?: { x: number; y: number; width: number; height: number; viewportWidth?: number; viewportHeight?: number },
+): Promise<string | null> {
+  if (!label || !rect || rect.width <= 0 || rect.height <= 0) return null;
+  try {
+    const dataUrl = await invoke<string>('webtab_capture', { label });
+    if (!dataUrl || !dataUrl.startsWith('data:image/')) return null;
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('load failed'));
+      img.src = dataUrl;
+    });
+    const vw = rect.viewportWidth && rect.viewportWidth > 0 ? rect.viewportWidth : img.naturalWidth;
+    const vh = rect.viewportHeight && rect.viewportHeight > 0 ? rect.viewportHeight : img.naturalHeight;
+    const sxScale = img.naturalWidth / Math.max(1, vw);
+    const syScale = img.naturalHeight / Math.max(1, vh);
+    const pad = 12;
+    const sx = Math.max(0, Math.floor((rect.x - pad) * sxScale));
+    const sy = Math.max(0, Math.floor((rect.y - pad) * syScale));
+    const sw = Math.min(img.naturalWidth - sx, Math.max(8, Math.ceil((rect.width + pad * 2) * sxScale)));
+    const sh = Math.min(img.naturalHeight - sy, Math.max(8, Math.ceil((rect.height + pad * 2) * syScale)));
+    const canvas = document.createElement('canvas');
+    canvas.width = sw;
+    canvas.height = sh;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+    return canvas.toDataURL('image/png');
+  } catch {
+    return null;
+  }
 }

@@ -147,3 +147,53 @@ test('extracts local note image refs and emits lazy yi_notes get_asset hint with
   assert.equal(parsed.refs.length, 1);
   assert.equal(parsed.refs[0].content, md);
 });
+
+test('round-trips quote, paste, and dom context refs cleanly', () => {
+  const refs = [
+    {
+      kind: 'quote',
+      path: '#12',
+      label: 'Quote #12',
+      quoteSeq: 12,
+      quoteSource: 'chat',
+      fromLine: 1,
+      toLine: 2,
+      content: 'Upstream gateway returned 504\nRetry with backoff',
+    },
+    {
+      kind: 'paste',
+      path: 'paste.txt',
+      label: 'Pasted text',
+      fromLine: 1,
+      toLine: 20,
+      content: 'Error: ECONNREFUSED\n    at TCPConnectWrap',
+    },
+    {
+      kind: 'dom',
+      path: 'app/src/PayButton.tsx',
+      label: '<PayButton>',
+      selector: 'button.pay-cta',
+      component: 'PayButton',
+      sourceFile: 'app/src/PayButton.tsx',
+      sourceLine: 42,
+      comment: 'Remove extra top margin',
+      fromLine: 42,
+      toLine: 42,
+      content: 'Selector: button.pay-cta\nmargin-top: 14px;',
+    },
+  ];
+  const msg = serializeContextMessage('Please fix all three', refs);
+  const parsed = parseContextMessage(msg);
+  assert.equal(parsed.text, 'Please fix all three');
+  assert.equal(parsed.refs.length, 3);
+  assert.equal(parsed.refs[0].kind, 'quote');
+  assert.equal(parsed.refs[0].quoteSeq, 12);
+  assert.equal(parsed.refs[0].quoteSource, 'chat');
+  assert.equal(parsed.refs[1].kind, 'paste');
+  assert.equal(parsed.refs[1].toLine, 20);
+  assert.equal(parsed.refs[2].kind, 'dom');
+  assert.equal(parsed.refs[2].component, 'PayButton');
+  assert.equal(parsed.refs[2].sourceFile, 'app/src/PayButton.tsx');
+  assert.equal(parsed.refs[2].sourceLine, 42);
+  assert.equal(parsed.refs[2].comment, 'Remove extra top margin');
+});

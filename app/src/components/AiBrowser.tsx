@@ -1,10 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
 import { errorToast, onBrowserView, sessionInfo, useStore } from '../store';
 import { rpc } from '../transport';
 import type { BrowserViewStatus } from '../types';
 import { Icon } from './Icon';
 import { askText, openMenu } from './Overlay';
+import { DesignModeOverlay, type DesignPickedElement, type DesignTrayItem } from './DesignModeOverlay';
 
 const t = getT('browserUse');
 
@@ -90,6 +92,9 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
   const [busy, setBusy] = useState(false);
   const [promptText, setPromptText] = useState('');
   const [hasDisplay, setHasDisplay] = useState(false);
+  const [designMode, setDesignMode] = useState(false);
+  const [picked, setPicked] = useState<DesignPickedElement | null>(null);
+  const [designTray, setDesignTray] = useState<DesignTrayItem[]>([]);
   const canvas = useRef<HTMLCanvasElement>(null);
   const box = useRef<HTMLDivElement>(null);
   const keys = useRef<HTMLTextAreaElement>(null);
@@ -247,9 +252,63 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
   const canInput = !!status?.running && hasFrame;
   // Touch: a drag scrolls, a tap clicks (the page sees a desktop mouse, like the AI's clicks)
   const touch = useRef<{ x: number; y: number; moved: boolean } | null>(null);
+  const designModeRef = useRef(designMode);
+  designModeRef.current = designMode;
+
+  const toggleDesignMode = async (next?: boolean) => {
+    const target = next ?? !designModeRef.current;
+    setDesignMode(target);
+    if (!target) setPicked(null);
+    try {
+      await rpc(hostId, 'browser.inspect.toggle', { sessionId, enabled: target });
+    } catch (e) {
+      if (target) {
+        setDesignMode(false);
+        errorToast(e);
+      }
+    }
+  };
+
+  useBack(designMode, () => void toggleDesignMode(false));
+
+  useEffect(() => {
+    if (!status?.running) return;
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const onKey = (e: KeyboardEvent) => {
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+        if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim')) return;
+        e.preventDefault();
+        void toggleDesignMode();
+      } else if (e.key === 'Escape' && designModeRef.current) {
+        e.preventDefault();
+        void toggleDesignMode(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status?.running, hostId, sessionId]);
+
+  useEffect(
+    () => () => {
+      if (designModeRef.current) void rpc(hostId, 'browser.inspect.toggle', { sessionId, enabled: false }).catch(() => {});
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
   const pointerHandlers = {
     onPointerDown: (e: React.PointerEvent<HTMLCanvasElement>) => {
       if (!canInput) return;
+      if (designMode) {
+        e.preventDefault();
+        const pt = at(e);
+        void rpc<DesignPickedElement>(hostId, 'browser.inspect.pick', { sessionId, x: pt.x, y: pt.y })
+          .then((res) => setPicked(res))
+          .catch(errorToast);
+        return;
+      }
       keys.current?.focus({ preventScroll: true });
       e.preventDefault();
       if (e.pointerType === 'touch') {
@@ -455,6 +514,17 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
             {tabs.length}
           </button>
         )}
+        <button
+          type="button"
+          className={`dm-toggle-pill ${designMode ? 'active' : ''}`}
+          title={t('designModeToggleHint')}
+          aria-pressed={designMode}
+          disabled={!running || busy}
+          onClick={() => void toggleDesignMode()}
+        >
+          <Icon name="target" size={13} />
+          <span className="dm-toggle-label">{t('pickElementShort')}</span>
+        </button>
         <button className="icon-btn" title={t('sizeMenu')} disabled={!running || busy} onClick={sizeMenu}>
           <Icon name="maximize" size={14} />
         </button>
@@ -480,6 +550,31 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
             <Icon name={status?.headless ? 'external' : 'minimize'} size={14} />
           </button>
         )}
+        <button
+          type="button"
+          className="icon-btn"
+          title={t('browserStatusSettings')}
+          disabled={busy}
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            openMenu({ clientX: r.right - 180, clientY: r.bottom + 4 }, [
+              {
+                label: status?.paused ? t('viewResume') : t('viewPause'),
+                icon: status?.paused ? 'play' : 'pause',
+                run: () => void control(status?.paused ? 'resume' : 'pause'),
+              },
+              '-',
+              {
+                label: t('disable'),
+                icon: 'power',
+                danger: true,
+                run: () => void rpc(hostId, 'session.browserUse', { sessionId, action: 'stop' }).catch(errorToast),
+              },
+            ]);
+          }}
+        >
+          <Icon name="more" size={14} />
+        </button>
       </div>
       <div className={`aiweb-status ${status?.busy || glow ? 'acting' : ''} ${status?.paused ? 'paused' : ''}`} role="status">
         <span className="aiweb-dot" />
@@ -504,10 +599,21 @@ export function AiBrowserPane({ hostId, sessionId }: { hostId: string; sessionId
         </div>
       )}
       <div className="aiweb-body" ref={box}>
-        <div className={`aiweb-stage ${hasFrame && running ? '' : 'hidden'} ${glow ? 'glow' : ''}`}>
+        <div className={`aiweb-stage ${hasFrame && running ? '' : 'hidden'} ${glow ? 'glow' : ''} ${designMode ? 'design-mode' : ''}`}>
           <canvas ref={canvas} className="aiweb-canvas" tabIndex={-1} aria-label={t('viewCanvas')} {...pointerHandlers} />
           {status?.pointer && hasFrame && <AiCursor p={status.pointer} w={meta.current.deviceWidth || canvas.current?.width || 1} h={meta.current.deviceHeight || canvas.current?.height || 1} />}
         </div>
+        <DesignModeOverlay
+          hostId={hostId}
+          sessionId={sessionId}
+          picked={picked}
+          onDismissPicked={() => setPicked(null)}
+          tray={designTray}
+          onAddToTray={(item) => setDesignTray((cur) => [...cur, item])}
+          onRemoveFromTray={(id) => setDesignTray((cur) => cur.filter((x) => x.id !== id))}
+          onClearTray={() => setDesignTray([])}
+          onSent={() => void toggleDesignMode(false)}
+        />
         {/* Outside the stage so it shows while the first frame is still coming */}
         {glow && (
           <div className="aiweb-acting" role="status">

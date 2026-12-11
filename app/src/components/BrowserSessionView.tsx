@@ -37,14 +37,17 @@ import { Icon } from './Icon';
 import {
   NATIVE_WEB,
   NativeWeb,
+  nativeCaptureElement,
   nativeClearProfileData,
   nativeCookiesList,
   nativeOpenDevTools,
   nativeProfileStorageId,
   nativeSetZoom,
+  nativeToggleInspect,
   registerWebTabs,
   type WebEvent,
 } from './NativeWeb';
+import { DesignModeOverlay, type DesignPickedElement, type DesignTrayItem } from './DesignModeOverlay';
 import { askConfirm, askText, openMenu } from './Overlay';
 import { openUrlExternal } from './PortsView';
 
@@ -840,6 +843,111 @@ export function BrowserSessionView({
   const copilotBusy = copilotChats.some(
     (s) => s.status === 'running' || s.status === 'starting' || s.pendingPermissions > 0,
   );
+  const designTargetSessionId =
+    (selectedSideId && copilotChats.some((s) => s.id === selectedSideId) ? selectedSideId : copilotChats[0]?.id) ?? undefined;
+  const [designMode, setDesignMode] = useState(false);
+  const [picked, setPicked] = useState<DesignPickedElement | null>(null);
+  const [designTray, setDesignTray] = useState<DesignTrayItem[]>([]);
+  const designModeRef = useRef(designMode);
+  designModeRef.current = designMode;
+
+  const canDesignMode =
+    effectiveEngine === 'native'
+      ? !!activeNativeLabel && !!activeNativeTab.url && activeNativeTab.url !== 'about:blank'
+      : !!cdpStatus?.running && hasFrame;
+
+  const toggleDesignMode = useCallback(
+    async (next?: boolean) => {
+      const target = next ?? !designModeRef.current;
+      setDesignMode(target);
+      if (!target) setPicked(null);
+      try {
+        if (effectiveEngine === 'native') {
+          if (activeNativeLabel) await nativeToggleInspect(activeNativeLabel, target);
+        } else if (cdpStatus?.running) {
+          await rpc(hostId, 'browser.inspect.toggle', { sessionId, enabled: target });
+        }
+      } catch (e) {
+        if (target) {
+          setDesignMode(false);
+          errorToast(e);
+        }
+      }
+    },
+    [effectiveEngine, activeNativeLabel, cdpStatus?.running, hostId, sessionId],
+  );
+
+  useBack(designMode, () => void toggleDesignMode(false));
+
+  // Tear down active inspect overlay cleanly when switching tabs, engine, or unmounting.
+  useEffect(() => {
+    const labelAtStart = activeNativeLabel;
+    const engineAtStart = effectiveEngine;
+    return () => {
+      if (designModeRef.current) {
+        if (engineAtStart === 'native' && labelAtStart) {
+          void nativeToggleInspect(labelAtStart, false).catch(() => {});
+        } else if (engineAtStart === 'cdp') {
+          void rpc(hostId, 'browser.inspect.toggle', { sessionId, enabled: false }).catch(() => {});
+        }
+      }
+      setDesignMode(false);
+      setPicked(null);
+    };
+  }, [effectiveEngine, activeNativeLabel, activeNativeTab.id, hostId, sessionId]);
+
+  // Listen for Windows native WebView2 element pick/cancel events
+  useEffect(() => {
+    if (effectiveEngine !== 'native' || !activeNativeLabel || !isTauri) return;
+    let unlistenPick: (() => void) | undefined;
+    let unlistenCancel: (() => void) | undefined;
+    let alive = true;
+    void import('@tauri-apps/api/event')
+      .then(async ({ listen }) => {
+        if (!alive) return;
+        unlistenPick = await listen<DesignPickedElement & { label?: string }>('webtab-inspect-picked', (ev) => {
+          if (ev.payload?.label && ev.payload.label !== activeNativeLabel) return;
+          const payload = ev.payload;
+          setPicked(payload);
+          if (!payload.screenshot && payload.rect) {
+            void nativeCaptureElement(activeNativeLabel, payload.rect).then((shot) => {
+              if (!alive || !shot) return;
+              setPicked((cur) => (cur === payload ? { ...cur, screenshot: shot } : cur));
+            });
+          }
+        });
+        unlistenCancel = await listen<{ label?: string }>('webtab-inspect-cancelled', (ev) => {
+          if (ev.payload?.label && ev.payload.label !== activeNativeLabel) return;
+          setDesignMode(false);
+          setPicked(null);
+        });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlistenPick?.();
+      unlistenCancel?.();
+    };
+  }, [effectiveEngine, activeNativeLabel]);
+
+  // Cmd/Ctrl+Shift+C toggles Design Mode; Escape exits Design Mode in standalone BrowserSessionView
+  useEffect(() => {
+    if (!canDesignMode) return;
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const onKey = (e: KeyboardEvent) => {
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+        if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim')) return;
+        e.preventDefault();
+        void toggleDesignMode();
+      } else if (e.key === 'Escape' && designModeRef.current) {
+        e.preventDefault();
+        void toggleDesignMode(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [canDesignMode, toggleDesignMode]);
   const aiActing = copilotBusy && !cdpStatus?.paused;
   const [glow, setGlow] = useState(false);
   const lastAiToolRef = useRef('');
@@ -979,6 +1087,14 @@ export function BrowserSessionView({
   const pointerHandlers = {
     onPointerDown: (e: React.PointerEvent<HTMLCanvasElement>) => {
       if (!canInput) return;
+      if (designModeRef.current) {
+        e.preventDefault();
+        const pt = pointerAt(e);
+        void rpc<DesignPickedElement>(hostId, 'browser.inspect.pick', { sessionId, x: pt.x, y: pt.y })
+          .then((res) => setPicked(res))
+          .catch(errorToast);
+        return;
+      }
       keysRef.current?.focus({ preventScroll: true });
       e.preventDefault();
       if (e.pointerType === 'touch') {
@@ -1683,6 +1799,18 @@ export function BrowserSessionView({
               )}
             </>
           )}
+          {canDesignMode && (
+            <button
+              type="button"
+              className={`dm-toggle-pill ${designMode ? 'active' : ''}`}
+              title={tu('designModeToggleHint')}
+              aria-pressed={designMode}
+              onClick={() => void toggleDesignMode()}
+            >
+              <Icon name="target" size={13} />
+              <span className="dm-toggle-label">{tu('pickElementShort')}</span>
+            </button>
+          )}
           <button
             type="button"
             className="icon-btn hide-mobile bs-devtools-btn"
@@ -1854,7 +1982,7 @@ export function BrowserSessionView({
             )
           ) : (
             <>
-              <div className={`aiweb-stage ${hasFrame && runningCdp && !showStartPage ? '' : 'hidden'} ${glow ? 'glow' : ''}`}>
+              <div className={`aiweb-stage ${hasFrame && runningCdp && !showStartPage ? '' : 'hidden'} ${glow ? 'glow' : ''} ${designMode ? 'design-mode' : ''}`}>
                 <canvas ref={canvasRef} className="aiweb-canvas" tabIndex={-1} aria-label={tu('viewCanvas')} {...pointerHandlers} />
                 {cdpStatus?.pointer && hasFrame && !showStartPage && (
                   <AiCursor
@@ -1921,6 +2049,24 @@ export function BrowserSessionView({
               ) : null}
             </>
           )}
+          <DesignModeOverlay
+            hostId={hostId}
+            sessionId={designTargetSessionId}
+            picked={picked}
+            onDismissPicked={() => setPicked(null)}
+            tray={designTray}
+            onAddToTray={(item) => setDesignTray((cur) => [...cur, item])}
+            onRemoveFromTray={(id) => setDesignTray((cur) => cur.filter((x) => x.id !== id))}
+            onClearTray={() => setDesignTray([])}
+            onSent={() => {
+              setDrawerMode('copilot');
+              void toggleDesignMode(false);
+            }}
+            onNoTarget={() => {
+              setDrawerMode('copilot');
+              toast(tu('designStartCopilotFirst'));
+            }}
+          />
         </div>
       </div>
 

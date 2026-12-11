@@ -73,10 +73,14 @@ export async function saveImage(src: string) {
   }
 }
 
-export function imageMenu(e: { clientX: number; clientY: number; preventDefault?: () => void }, src: string, opts: { zoom?: boolean } = {}) {
+export function imageMenu(
+  e: { clientX: number; clientY: number; preventDefault?: () => void },
+  src: string,
+  opts: { zoom?: boolean; target?: { hostId: string; sessionId: string } } = {},
+) {
   openMenu(e, [
     { label: t('copyImage'), icon: 'copy', run: () => copyImage(src) },
     { label: t('saveImageAs'), icon: 'download', run: () => saveImage(src) },
-    ...(opts.zoom === false ? [] : ['-' as const, { label: t('zoomIn'), icon: 'zoom', run: () => openImage(src) }]),
+    ...(opts.zoom === false ? [] : ['-' as const, { label: t('zoomIn'), icon: 'zoom', run: () => openImage(src, opts.target) }]),
   ]);
 }

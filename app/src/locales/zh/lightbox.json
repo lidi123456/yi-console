@@ -1,9 +1,23 @@
 {
-  "zoomOut": "缩小（-）",
+  "annotateExportFailed": "导出标注图片失败",
+  "annotateForAi": "批注并追问",
+  "annotateImageLoadFailed": "无法加载该图片进行标注（可能被跨域策略拦截或加载失败）",
+  "annotateOpenSessionFirst": "请先打开一个对话会话以附入标注截图",
+  "annotatedAttachedToast": "已将标注截图与编号说明填入输入框",
+  "cancel": "取消",
+  "clearAll": "清空",
+  "closeEsc": "关闭（Esc）",
   "originalSize0": "原始比例（0）",
-  "zoomIn": "放大（+）",
+  "pinNotePlaceholder": "输入编号 {{n}} 的修改说明…",
+  "remove": "移除",
   "rotateLeftShiftR": "向左旋转（Shift+R）",
   "rotateRightR": "向右旋转（R）",
   "saveAs": "另存为",
-  "closeEsc": "关闭（Esc）"
+  "sendAnnotatedToChat": "填入对话输入框",
+  "toolArrow": "箭头",
+  "toolPin": "编号钉",
+  "toolRect": "红框",
+  "undoAction": "撤销 (Ctrl/Cmd+Z)",
+  "zoomIn": "放大（+）",
+  "zoomOut": "缩小（-）"
 }

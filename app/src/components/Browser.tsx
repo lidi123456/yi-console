@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useBack } from '../back';
 import {
   cancelNativeDownload,
   clearFinishedNativeDownloads,
@@ -22,7 +23,8 @@ import { BrowserDownloadsControl, useBrowserBookmarks, useDownloadsAutoPop } fro
 import { BrowserCookieDrawer } from './BrowserCookieDrawer';
 import { BrowserZoomControl } from './BrowserZoomControl';
 import { Icon } from './Icon';
-import { NATIVE_WEB, NativeWeb, nativeOpenDevTools, nativeSetZoom, type WebEvent } from './NativeWeb';
+import { NATIVE_WEB, NativeWeb, nativeCaptureElement, nativeOpenDevTools, nativeSetZoom, nativeToggleInspect, type WebEvent } from './NativeWeb';
+import { DesignModeOverlay, type DesignPickedElement, type DesignTrayItem } from './DesignModeOverlay';
 import { openMenu } from './Overlay';
 import { forwardPort, isMobileApp, openUrl, openUrlExternal } from './PortsView';
 
@@ -203,6 +205,9 @@ export function BrowserPane({
   const [activeNativeLabel, setActiveNativeLabel] = useState('');
   const [zoomState, setZoomState] = useState<{ view: string; value: number }>({ view: '', value: 1 });
   const [cookieOpen, setCookieOpen] = useState(false);
+  const [designMode, setDesignMode] = useState(false);
+  const [picked, setPicked] = useState<DesignPickedElement | null>(null);
+  const [designTray, setDesignTray] = useState<DesignTrayItem[]>([]);
   const [dlPopOpen, setDlPopOpen] = useState(false);
   const dlPopOpenRef = useRef(dlPopOpen);
   dlPopOpenRef.current = dlPopOpen;
@@ -320,6 +325,84 @@ export function BrowserPane({
   const src = res && 'src' in res ? res.src : '';
   const native = NATIVE_WEB && !!res && 'src' in res && !res.sandboxed;
   const nativeReady = native && 'view' in res && res.view === view;
+  const designModeRef = useRef(designMode);
+  designModeRef.current = designMode;
+  const activeNativeLabelRef = useRef(activeNativeLabel);
+  activeNativeLabelRef.current = activeNativeLabel;
+
+  const exitDesignMode = useCallback(() => {
+    const lbl = activeNativeLabelRef.current;
+    setDesignMode(false);
+    setPicked(null);
+    if (lbl) void nativeToggleInspect(lbl, false).catch(() => {});
+  }, []);
+
+  useBack(designMode, exitDesignMode);
+
+  // Cleanly tear down injected Design Mode overlay on label change, tab switch, or unmount so WebView2 never stays desynced.
+  useEffect(() => {
+    return () => {
+      if (designModeRef.current && activeNativeLabel) {
+        void nativeToggleInspect(activeNativeLabel, false).catch(() => {});
+      }
+      setDesignMode(false);
+      setPicked(null);
+    };
+  }, [activeNativeLabel, view]);
+
+  useEffect(() => {
+    if (!native || !activeNativeLabel || !isTauri) return;
+    let unlistenPick: (() => void) | undefined;
+    let unlistenCancel: (() => void) | undefined;
+    let alive = true;
+    void import('@tauri-apps/api/event')
+      .then(async ({ listen }) => {
+        if (!alive) return;
+        unlistenPick = await listen<DesignPickedElement & { label?: string }>('webtab-inspect-picked', (ev) => {
+          if (ev.payload?.label && ev.payload.label !== activeNativeLabel) return;
+          const payload = ev.payload;
+          setPicked(payload);
+          if (!payload.screenshot && payload.rect) {
+            void nativeCaptureElement(activeNativeLabel, payload.rect).then((shot) => {
+              if (!alive || !shot) return;
+              setPicked((cur) => (cur === payload ? { ...cur, screenshot: shot } : cur));
+            });
+          }
+        });
+        unlistenCancel = await listen<{ label?: string }>('webtab-inspect-cancelled', (ev) => {
+          if (ev.payload?.label && ev.payload.label !== activeNativeLabel) return;
+          setDesignMode(false);
+          setPicked(null);
+        });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+      unlistenPick?.();
+      unlistenCancel?.();
+    };
+  }, [native, activeNativeLabel]);
+
+  useEffect(() => {
+    if (!native || file || !activeNativeLabel) return;
+    const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const onKey = (e: KeyboardEvent) => {
+      const mod = isMac ? e.metaKey : e.ctrlKey;
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'c') {
+        if (document.querySelector('.modal-bg, .dlg-bg, .palette-scrim')) return;
+        e.preventDefault();
+        const next = !designModeRef.current;
+        setDesignMode(next);
+        if (!next) setPicked(null);
+        void nativeToggleInspect(activeNativeLabel, next).catch((err) => {
+          setDesignMode(false);
+          errorToast(err);
+        });
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [native, file, activeNativeLabel]);
   const external = res && 'src' in res && !res.sandboxed ? (native && shown) || res.src : '';
   const remoteHint = !native && !file && url && !LOOPBACK.has(safeHost(url));
   /** A page address in the webview -> the address as the user knows it (undoing the port forward) */
@@ -627,6 +710,26 @@ export function BrowserPane({
             <Icon name="bot" size={14} />
           </button>
         )}
+        {native && !file && activeNativeLabel && (
+          <button
+            type="button"
+            className={`dm-toggle-pill ${designMode ? 'active' : ''}`}
+            title={ai('designModeToggleHint')}
+            aria-pressed={designMode}
+            onClick={() => {
+              const next = !designMode;
+              setDesignMode(next);
+              if (!next) setPicked(null);
+              void nativeToggleInspect(activeNativeLabel, next).catch((e) => {
+                setDesignMode(false);
+                errorToast(e);
+              });
+            }}
+          >
+            <Icon name="target" size={13} />
+            <span className="dm-toggle-label">{ai('pickElementShort')}</span>
+          </button>
+        )}
         {native && !file && (
           <>
             <button
@@ -768,6 +871,20 @@ export function BrowserPane({
           </aside>
         )}
       </div>
+      <DesignModeOverlay
+        hostId={hostId}
+        sessionId={sessionId}
+        picked={picked}
+        onDismissPicked={() => setPicked(null)}
+        tray={designTray}
+        onAddToTray={(item) => setDesignTray((cur) => [...cur, item])}
+        onRemoveFromTray={(id) => setDesignTray((cur) => cur.filter((x) => x.id !== id))}
+        onClearTray={() => setDesignTray([])}
+        onSent={() => {
+          setDesignMode(false);
+          if (activeNativeLabel) void nativeToggleInspect(activeNativeLabel, false).catch(() => {});
+        }}
+      />
     </div>
   );
 }

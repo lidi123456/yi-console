@@ -5,7 +5,10 @@ import { getT, trErr } from '../i18n';
 import { errorToast } from '../store';
 import { rpc } from '../transport';
 import type { SessionInfo } from '../types';
+import { AI_PREFIX } from './AiBrowser';
 import { Icon } from './Icon';
+import { openMenu } from './Overlay';
+import { openFileInPanel } from './SessionActions';
 
 const t = getT('browserUse');
 
@@ -65,6 +68,39 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
   const current = state?.tabs?.find((x) => x.current);
   const statusLabel = state?.paused ? t('paused') : state?.running ? t('browserRunning') : t('ready');
   const turn = info.status === 'running' || info.status === 'waiting-permission';
+  const openLive = () => openFileInPanel(hostId, info.id, `${AI_PREFIX}${info.id}`);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressFiredRef = useRef(false);
+  const clearLongPress = () => {
+    longPressOriginRef.current = null;
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+  };
+  useEffect(() => () => clearLongPress(), []);
+  const openEnabledMenu = (pos: { clientX: number; clientY: number }) => {
+    openMenu(pos, [
+      { label: t('openLiveView'), icon: 'eye', run: openLive },
+      {
+        label: t('browserStatusSettings'),
+        icon: 'settings',
+        run: () => {
+          setOpen(true);
+          void refresh();
+        },
+      },
+      '-',
+      {
+        label: t('disable'),
+        icon: 'power',
+        danger: true,
+        disabled: busy || !connected,
+        run: () => void change('stop'),
+      },
+    ]);
+  };
   return (
     <>
       <div className="computer-use-bar">
@@ -73,10 +109,47 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
           aria-pressed={enabled}
           disabled={!connected}
           aria-label={t('title')}
-          title={enabled ? (current?.url ? t('activeTitle', { url: current.url, status: statusLabel }) : statusLabel) : t('title')}
+          title={
+            enabled
+              ? `${current?.url ? t('activeTitle', { url: current.url, status: statusLabel }) : statusLabel} · ${t('clickToOpenLiveHint')}`
+              : t('title')
+          }
+          onPointerDown={(e) => {
+            if (!enabled || e.pointerType !== 'touch') return;
+            longPressFiredRef.current = false;
+            clearLongPress();
+            const coords = { clientX: e.clientX, clientY: e.clientY };
+            longPressOriginRef.current = { x: e.clientX, y: e.clientY };
+            longPressTimerRef.current = window.setTimeout(() => {
+              longPressTimerRef.current = null;
+              longPressOriginRef.current = null;
+              longPressFiredRef.current = true;
+              openEnabledMenu(coords);
+            }, 450);
+          }}
+          onPointerUp={clearLongPress}
+          onPointerCancel={clearLongPress}
+          onPointerMove={(e) => {
+            const origin = longPressOriginRef.current;
+            if (!origin) return;
+            if (Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > 8) clearLongPress();
+          }}
           onClick={() => {
+            if (longPressFiredRef.current) {
+              longPressFiredRef.current = false;
+              return;
+            }
+            if (enabled) {
+              openLive();
+              return;
+            }
             setOpen(true);
             void refresh();
+          }}
+          onContextMenu={(e) => {
+            if (!enabled) return;
+            e.preventDefault();
+            openEnabledMenu({ clientX: e.clientX, clientY: e.clientY });
           }}
         >
           <Icon name="globe" size={15} />
@@ -127,9 +200,20 @@ export function BrowserUsePanel({ hostId, info, connected, revision }: { hostId:
                       {state.enabled ? t('close') : t('cancel')}
                     </button>
                     {state.enabled ? (
-                      <button className="btn danger" disabled={busy || !connected} onClick={() => void change('stop')}>
-                        {t('disable')}
-                      </button>
+                      <>
+                        <button className="btn danger" disabled={busy || !connected} onClick={() => void change('stop')}>
+                          {t('disable')}
+                        </button>
+                        <button
+                          className="btn primary"
+                          onClick={() => {
+                            setOpen(false);
+                            openLive();
+                          }}
+                        >
+                          {t('openLiveView')}
+                        </button>
+                      </>
                     ) : (
                       <button className="btn primary" disabled={busy || turn} onClick={() => void change('enable')}>
                         {t('enable')}

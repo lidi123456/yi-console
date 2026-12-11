@@ -1,0 +1,183 @@
+import { describe, test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { applyEventsToStream, createSessionStream } from '../src/sessionStream.ts';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const srcDir = path.resolve(__dirname, '../src');
+
+describe('M4 audit regression guards', () => {
+  test('multiple chronological rewound markers in one replay never resurrect earlier rewound turns', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    let rewindCalls = 0;
+
+    const res = applyEventsToStream(
+      d,
+      [
+        { kind: 'user_message', seq: 1, ts: 1000, text: 'turn 1' },
+        { kind: 'assistant_text', seq: 2, ts: 2000, id: 'a1', text: 'ans 1' },
+        { kind: 'user_message', seq: 3, ts: 3000, text: 'turn 2 (to be rewound first)' },
+        { kind: 'assistant_text', seq: 4, ts: 4000, id: 'a2', text: 'ans 2' },
+        { kind: 'rewound', seq: 5, ts: 5000, toSeq: 3, turn: 2, filesRestored: false },
+        { kind: 'user_message', seq: 6, ts: 6000, text: 'turn 2b (to be rewound second)' },
+        { kind: 'assistant_text', seq: 7, ts: 7000, id: 'a2b', text: 'ans 2b' },
+        { kind: 'rewound', seq: 8, ts: 8000, toSeq: 6, turn: 2, filesRestored: true },
+        { kind: 'user_message', seq: 9, ts: 9000, text: 'turn 2c final' },
+      ],
+      {
+        authoritative: true,
+        sinceSeq: 0,
+        reset: true,
+        onRewind: () => {
+          rewindCalls++;
+        },
+      },
+    );
+
+    assert.equal(res.changed, true);
+    assert.equal(rewindCalls, 1);
+    const seqs = d.events.map((e) => e.seq);
+    assert.deepEqual(seqs, [1, 2, 5, 8, 9]);
+    assert.equal(d.contiguousSeq, 9);
+    assert.deepEqual(
+      d.userMessages.map((u) => u.seq),
+      [1, 9],
+    );
+  });
+
+  test('rewound event must not advance contiguousSeq across an earlier genuine seq gap', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    applyEventsToStream(d, [{ kind: 'user_message', seq: 1, ts: 1000, text: 'turn 1' }], {
+      authoritative: true,
+      sinceSeq: 0,
+      reset: true,
+    });
+    assert.equal(d.contiguousSeq, 1);
+
+    // Events 2..4 were missed (gap before toSeq=5). Receiving rewound(toSeq=5, seq=7) must NOT mask gap at seq 2..4!
+    const res = applyEventsToStream(d, [
+      { kind: 'rewound', seq: 7, ts: 7000, toSeq: 5, turn: 3, filesRestored: false },
+    ]);
+    assert.equal(d.contiguousSeq, 1);
+    assert.equal(res.gapDetected, true);
+  });
+
+  test('Windows NativeWeb OVERLAY_SEL includes Design Mode card and annotation tray', () => {
+    const src = fs.readFileSync(path.join(srcDir, 'components/NativeWeb.tsx'), 'utf8');
+    const m = /const OVERLAY_SEL\s*=\s*([\s\S]*?);/.exec(src);
+    assert.ok(m, 'OVERLAY_SEL must be defined in NativeWeb.tsx');
+    assert.match(m[1], /\.dm-card\b/);
+    assert.match(m[1], /\.dm-tray\b/);
+  });
+
+  test('orca-workbench.css uses only valid design tokens (no --muted or --hover) and isolates .wb positioning', () => {
+    const css = fs.readFileSync(path.join(srcDir, 'styles/orca-workbench.css'), 'utf8');
+    assert.equal(/var\(--muted\b/.test(css), false, 'orca-workbench.css must not use undefined var(--muted)');
+    assert.equal(/var\(--hover\b/.test(css), false, 'orca-workbench.css must not use undefined var(--hover)');
+    assert.match(css, /\.wb\s*\{[\s\S]*?position:\s*relative;/);
+  });
+
+  test('Cmd+F and QuestionCard use real .wp-side-pane selector (never nonexistent .wp-side-chat) and ignore hidden keep-alive panes', () => {
+    const chatSrc = fs.readFileSync(path.join(srcDir, 'components/ChatView.tsx'), 'utf8');
+    const qSrc = fs.readFileSync(path.join(srcDir, 'components/QuestionCard.tsx'), 'utf8');
+    const focusSrc = fs.readFileSync(path.join(srcDir, 'paneFocus.ts'), 'utf8');
+    assert.equal(chatSrc.includes('.wp-side-chat'), false, 'ChatView.tsx must not reference nonexistent .wp-side-chat');
+    assert.equal(qSrc.includes('.wp-side-chat'), false, 'QuestionCard.tsx must not reference nonexistent .wp-side-chat');
+    assert.match(focusSrc, /\.wp-side-pane/);
+    assert.match(chatSrc, /offsetParent\s*===\s*null/);
+    assert.match(chatSrc, /contentRev=/);
+  });
+
+  test('CombinedDiffView diffFingerprint is deterministic without lazy diffText and FilePanel guards headers with !combinedDiffOpen', () => {
+    const cdSrc = fs.readFileSync(path.join(srcDir, 'components/filepanel/CombinedDiffView.tsx'), 'utf8');
+    const fpSrc = fs.readFileSync(path.join(srcDir, 'components/FilePanel.tsx'), 'utf8');
+    assert.match(cdSrc, /export function diffFingerprint\(entry:\s*CombinedDiffEntry\):\s*string/);
+    assert.match(fpSrc, /!combinedDiffOpen\s*&&\s*file\?\.kind\s*===\s*'commit'/);
+    assert.match(fpSrc, /!combinedDiffOpen\s*&&\s*isWorkspaceFileTab\(file\)/);
+  });
+
+  test('LightboxAnnotator fails fast without tainted CORS fallback, hides in non-chat sessions, and renumbers pins contiguously', () => {
+    const annSrc = fs.readFileSync(path.join(srcDir, 'components/LightboxAnnotator.tsx'), 'utf8');
+    const lbSrc = fs.readFileSync(path.join(srcDir, 'components/Lightbox.tsx'), 'utf8');
+    assert.equal(annSrc.includes('tryLoad(false)'), false, 'must not fall back to tainted non-CORS image load');
+    assert.match(annSrc, /export function renumberPins/);
+    assert.match(lbSrc, /resolveLightboxComposerTarget/);
+    assert.match(lbSrc, /\{canAnnotate && \(/);
+  });
+
+  test('rewinding to seq 1 clears hasMore so empty timeline does not show stale load-earlier button', () => {
+    const d = createSessionStream();
+    d.loaded = true;
+    d.hasMore = true;
+    applyEventsToStream(
+      d,
+      [
+        { kind: 'user_message', seq: 1, ts: 1000, text: 'first' },
+        { kind: 'rewound', seq: 2, ts: 2000, toSeq: 1, turn: 1, filesRestored: false },
+      ],
+      { authoritative: true, sinceSeq: 0, reset: true },
+    );
+    assert.equal(d.hasMore, false);
+  });
+
+  test('P0-1/P0-2/P0-3/P1-4/P1-5/P1-6 UX polish structural invariants hold', () => {
+    const qSrc = fs.readFileSync(path.join(srcDir, 'components/QuestionCard.tsx'), 'utf8');
+    const cmCss = fs.readFileSync(path.join(srcDir, 'styles/chat-modern.css'), 'utf8');
+    const crCss = fs.readFileSync(path.join(srcDir, 'styles/chat-refresh.css'), 'utf8');
+    const cdSrc = fs.readFileSync(path.join(srcDir, 'components/filepanel/CombinedDiffView.tsx'), 'utf8');
+    const buSrc = fs.readFileSync(path.join(srcDir, 'components/BrowserUsePanel.tsx'), 'utf8');
+    const sbSrc = fs.readFileSync(path.join(srcDir, 'components/Sidebar.tsx'), 'utf8');
+    const svSrc = fs.readFileSync(path.join(srcDir, 'components/SessionView.tsx'), 'utf8');
+    const zhFp = JSON.parse(fs.readFileSync(path.join(srcDir, 'locales/zh/filePanel.json'), 'utf8'));
+
+    // P0-2: QuestionCard radio mark must never collide with global .dot status class
+    assert.equal(qSrc.includes("? 'box' : 'dot'"), false);
+    assert.match(qSrc, /is-radio/);
+    assert.match(cmCss, /\.q-mark\s*\{[\s\S]*?background:\s*transparent;/);
+
+    // P0-3: Queue tray must have positive bottom gap (never -8px overlapping composer focus ring)
+    assert.equal(/composer-sheets[\s\S]{0,120}-8px/.test(crCss), false);
+
+    // P0-1: Shared terminal sits below .workbench-columns spanning both split sessions
+    assert.match(svSrc, /className="workbench-main"/);
+    assert.match(svSrc, /className="workbench-columns"/);
+
+    // P1-4: Combined Diff is localized in zh (not raw English) and renders PaneDiff + human-inline-review
+    assert.notEqual(zhFp.combinedDiffTitle, 'Combined Diff');
+    assert.ok(zhFp.combinedDiffTitle.trim().length > 0);
+    assert.match(cdSrc, /<PaneDiff\b/);
+    assert.match(cdSrc, /human-inline-review/);
+
+    // P1-5: Enabled AI browser globe button opens live panel directly
+    assert.match(buSrc, /openFileInPanel\(hostId,\s*info\.id,\s*`\$\{AI_PREFIX\}\$\{info\.id\}`\)/);
+
+    // P1-6: Sidebar grouped sessions hide duplicate worktree subtitle and use terminal icon pill
+    assert.match(sbSrc, /hideWorktreeSub/);
+    assert.match(sbSrc, /wt-term-pill/);
+    assert.match(sbSrc, /openWorktreeSpaceModal/);
+
+    // Post-review polish invariants (all 5 review catches)
+    const fpSrc = fs.readFileSync(path.join(srcDir, 'components/FilePanel.tsx'), 'utf8');
+    const tbSrc = fs.readFileSync(path.join(srcDir, 'components/filepanel/TabBar.tsx'), 'utf8');
+    const owCss = fs.readFileSync(path.join(srcDir, 'styles/orca-workbench.css'), 'utf8');
+    // 1. CombinedDiffView parses real hunk ranges (not raw patch line counts), filters commit reviews, merges k1/k2, and caches ref callbacks
+    assert.match(cdSrc, /export function diffNewLineRange/);
+    assert.equal(cdSrc.includes("rawDiff.split('\\n').length"), false);
+    assert.match(cdSrc, /r\.reviewSource \|\| r\.commit/);
+    assert.match(cdSrc, /refCallbacksRef/);
+    // 2. TabBar clears active tab highlight while combinedDiffOpen and FilePanel resets combinedDiffOpen before setTree(true) in OPEN_CHANGES
+    assert.match(tbSrc, /const cur = !combinedDiffOpen && t === file\.path;/);
+    assert.match(fpSrc, /forChanges\.current = true;\s*\n\s*setCombinedDiffOpen\(false\);/);
+    // 3. FilePanel delegates Worktree Space Manager to global WorktreeSpaceModalHost (no duplicate local wtSpaceOpen modal)
+    assert.equal(fpSrc.includes('wtSpaceOpen'), false);
+    // 4. Queue action primary button uses brand cobalt accent matching the normal send button
+    assert.match(owCss, /\.send-split \.queue-action-btn\s*\{[\s\S]*?background:\s*var\(--brand-accent\);/);
+    // 5. Touch long-press on enabled BrowserUsePanel globe button opens status/disable menu
+    assert.match(buSrc, /onPointerDown/);
+    assert.match(buSrc, /openEnabledMenu/);
+  });
+});
