@@ -442,5 +442,18 @@
   "draftCloseMessage": "This draft has not been saved to disk yet. If you don't save, it will be lost.",
   "draftDontSave": "Don't save",
   "draftUntitledPrefix": "Untitled",
-  "draftSaveFirstHint": "Save this draft first to use AI Side-Chat or History."
+  "draftSaveFirstHint": "Save this draft first to use AI Side-Chat or History.",
+  "selectionBarLabel": "Selection formatting toolbar",
+  "selectionAiShort": "AI",
+  "selectionBlockType": "Turn into",
+  "blockTextShort": "Text",
+  "blockListShort": "List",
+  "blockOlShort": "1. List",
+  "blockTodoShort": "Todo",
+  "blockQuoteShort": "Quote",
+  "fmtClear": "Clear formatting",
+  "fmtUnlink": "Remove link",
+  "fmtApplyLink": "Apply link",
+  "fmtMore": "More actions",
+  "invalidLinkUrl": "Enter a valid URL"
 }

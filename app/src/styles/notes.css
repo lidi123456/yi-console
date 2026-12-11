@@ -1811,26 +1811,33 @@ textarea.ne-title-input::placeholder {
   margin-bottom: 10px;
   display: inline-flex;
   align-items: center;
-  gap: 2px;
-  padding: 4px 6px;
-  border-radius: 9px;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+  gap: 1px;
+  padding: 4px 5px;
+  border-radius: 10px;
   background: var(--elevated);
   border: 1px solid var(--hairline-strong);
   box-shadow: var(--shadow);
 }
 
 .nsb-btn {
-  height: 26px;
-  padding: 0 8px;
+  height: 28px;
+  padding: 0 7px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--text-2);
   font-size: 12.5px;
+  line-height: 1;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 4px;
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 100ms ease, color 100ms ease;
 }
 
 .nsb-btn:hover {
@@ -1838,17 +1845,192 @@ textarea.ne-title-input::placeholder {
   color: var(--text);
 }
 
+.nsb-btn.nsb-ico {
+  width: 28px;
+  min-width: 28px;
+  padding: 0;
+}
+
 .nsb-btn.nsb-ai {
-  background: var(--note-accent-soft);
+  padding: 0 8px;
   color: var(--note-link);
   font-weight: 600;
 }
 
+.nsb-btn.nsb-ai:hover {
+  background: var(--note-accent-soft);
+  color: var(--note-link);
+}
+
+.nsb-btn.nsb-block-trigger {
+  padding: 0 6px 0 8px;
+  gap: 3px;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.nsb-btn.nsb-danger:hover {
+  background: var(--err-bg);
+  color: var(--err);
+}
+
 .nsb-sep {
   width: 1px;
-  height: 15px;
+  height: 14px;
   background: var(--hairline-strong);
   margin: 0 3px;
+  flex-shrink: 0;
+}
+
+.nsb-pop-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.nsb-popover {
+  position: absolute;
+  min-width: 168px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--note-bubble-bg);
+  border: 1px solid var(--note-bubble-border);
+  box-shadow: var(--note-bubble-shadow);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  z-index: 64;
+}
+
+.nsb-popover.is-down {
+  top: calc(100% + 6px);
+}
+
+.nsb-popover.is-up {
+  bottom: calc(100% + 6px);
+}
+
+.nsb-popover.nsb-pop-left {
+  left: 0;
+}
+
+.nsb-popover.nsb-pop-right {
+  right: 0;
+}
+
+.nsb-pop-item {
+  width: 100%;
+  height: 29px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text);
+  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.nsb-pop-item:hover {
+  background: var(--surface);
+}
+
+.nsb-pop-item.active {
+  background: var(--note-accent-soft);
+  color: var(--note-link);
+  font-weight: 500;
+}
+
+.nsb-pop-badge {
+  width: 18px;
+  text-align: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+.nsb-pop-item.active .nsb-pop-badge {
+  color: var(--note-link);
+}
+
+.nsb-pop-ico {
+  width: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+.nsb-pop-lbl {
+  flex: 1;
+  min-width: 0;
+}
+
+.nsb-pop-chk {
+  color: var(--note-link);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.nsb-pop-sep {
+  height: 1px;
+  background: var(--hairline);
+  margin: 3px 4px;
+}
+
+.nsb-link-form {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: nowrap;
+}
+
+.nsb-link-ico {
+  width: 22px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  flex-shrink: 0;
+}
+
+.nsb-link-input {
+  width: 212px;
+  max-width: calc(100vw - 140px);
+  height: 26px;
+  padding: 0 7px;
+  border: 1px solid var(--hairline-strong);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+
+.nsb-link-input:focus {
+  border-color: var(--note-link);
+  background: var(--bg);
+}
+
+.nsb-link-apply {
+  color: var(--note-link);
+}
+
+.nsb-link-apply:hover {
+  background: var(--note-accent-soft);
+  color: var(--note-link);
 }
 
 /* Inline AI Diff Review Hunks inside Document */
@@ -5199,22 +5381,48 @@ mark.nl-search-hit {
   font-size: 12px !important;
 }
 
-/* Floating Selection Bubble & Table Toolbars (ZERO Layout Shift) */
+/* Floating Selection Bubble Toolbar (Feishu-style, measured exact coords, ZERO wrap/collapse) */
+@keyframes nsb-enter-above {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes nsb-enter-below {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
 .note-selection-bar.is-floating {
   position: fixed;
-  top: auto;
+  width: max-content;
+  max-width: calc(100vw - 24px);
   margin-bottom: 0;
   z-index: 62;
-  transform: translate(-50%, -100%);
   background: var(--note-bubble-bg);
   border-color: var(--note-bubble-border);
   box-shadow: var(--note-bubble-shadow);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.note-selection-bar.is-floating.is-above {
+  animation: nsb-enter-above 150ms var(--ease-out) both;
 }
 
 .note-selection-bar.is-floating.is-below {
-  transform: translate(-50%, 0);
+  animation: nsb-enter-below 150ms var(--ease-out) both;
 }
 
 /* Hover Block Gutter Handles (+ Insert / Drag & Menu) */

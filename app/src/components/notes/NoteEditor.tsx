@@ -9,7 +9,7 @@ import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
 import { defaultHighlightStyle, syntaxHighlighting } from '@codemirror/language';
 import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state';
 import { Decoration, type DecorationSet, EditorView, keymap } from '@codemirror/view';
-import { Suspense, forwardRef, lazy, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { Suspense, forwardRef, lazy, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { getT, useLang } from '../../i18n';
 import { loadKatex } from '../../math';
 import { renderDiagram } from '../../mermaid';
@@ -34,6 +34,20 @@ import { openImage } from '../Lightbox';
 import type { WhiteboardSaveResult } from './ExcalidrawModal';
 import type { WhiteboardPreset } from './diagramTemplates';
 import { RichNoteEditor, type RichNoteEditorHandle } from './RichNoteEditor';
+import { NoteSelectionBar } from './NoteSelectionBar';
+import {
+  SELECTION_BAR_REVEAL_DELAY_MS,
+  computeClickCount,
+  formatMarkdownLinkDest,
+  getSelectionBounds,
+  inferSelectionDirection,
+  readDomSelectionLines,
+  shouldTriggerPointerSelection,
+  type LastPointerDown,
+  type RectBox,
+  type SelectionLines,
+  type SelectionPointerHint,
+} from './noteSelection';
 import { createLivePreviewExtension, refreshAssetsEffect, wrapSelection } from './livePreview';
 import { computeNoteDiff, splitFrontmatter } from './noteDiff';
 import { isDraftNotePath } from './noteDrafts';
@@ -360,9 +374,43 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
   prefixRef.current = split.prefix;
   prefixLinesRef.current = split.prefixLines;
 
-  const [selectionCtx, setSelectionCtx] = useState<NoteSelectionContext | null>(null);
-  const [selectionRange, setSelectionRange] = useState<{ from: number; to: number } | null>(null);
-  const [selectionPos, setSelectionPos] = useState<{ x: number; y: number; below: boolean } | null>(null);
+  const [sourceSel, setSourceSel] = useState<{
+    ctx: NoteSelectionContext;
+    range: { from: number; to: number };
+    lines: SelectionLines;
+    bounds: RectBox;
+    pointer?: SelectionPointerHint;
+  } | null>(null);
+  const sourceSelRef = useRef(sourceSel);
+  sourceSelRef.current = sourceSel;
+  const cmPointerSelectingRef = useRef<{
+    active: boolean;
+    pointerType: string;
+    startX: number;
+    startY: number;
+    clickCount: number;
+  }>({
+    active: false,
+    pointerType: 'mouse',
+    startX: 0,
+    startY: 0,
+    clickCount: 1,
+  });
+  const cmLastPointerDownRef = useRef<LastPointerDown | null>(null);
+  const cmLastInputModeRef = useRef<'mouse' | 'touch' | 'keyboard'>('mouse');
+  const cmRevealTimerRef = useRef<number | null>(null);
+  const cancelCmReveal = useCallback(() => {
+    if (cmRevealTimerRef.current !== null) {
+      window.clearTimeout(cmRevealTimerRef.current);
+      cmRevealTimerRef.current = null;
+    }
+  }, []);
+  const dismissSourceSel = useCallback(() => {
+    cancelCmReveal();
+    sourceSelRef.current = null;
+    setSourceSel(null);
+  }, [cancelCmReveal]);
+  useEffect(() => () => cancelCmReveal(), [cancelCmReveal]);
   const wbReqSeqRef = useRef(0);
   const [whiteboardReq, setWhiteboardReq] = useState<{
     reqId: number;
@@ -729,9 +777,130 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     reader.readAsDataURL(file);
   };
 
+  const buildSourceSelection = useCallback(
+    (
+      view: EditorView,
+      opts?: {
+        dragDistance?: number;
+        clickCount?: number;
+        requireTriggerCheck?: boolean;
+        startY?: number;
+        endX?: number;
+        endY?: number;
+      },
+    ) => {
+      const sel = view.state.selection.main;
+      if (sel.empty) return null;
+      // Ignore full-document multi-line selection (e.g. Ctrl+A)
+      if (view.state.doc.lines > 1 && sel.from === 0 && sel.to === view.state.doc.length) return null;
+      const slice = view.state.doc.sliceString(sel.from, sel.to).trim();
+      if (opts?.requireTriggerCheck) {
+        if (!shouldTriggerPointerSelection(slice, { dragDistance: opts.dragDistance ?? 0, clickCount: opts.clickCount ?? 1 })) {
+          return null;
+        }
+      } else if (!slice) {
+        return null;
+      }
+      const bounds = getSelectionBounds(hostRef.current);
+      const cFrom = view.coordsAtPos(sel.from);
+      const cTo = view.coordsAtPos(sel.to);
+      const fallbackRects: RectBox[] = [];
+      if (cFrom) fallbackRects.push({ left: cFrom.left, right: Math.max(cFrom.right, cFrom.left + 2), top: cFrom.top, bottom: cFrom.bottom });
+      if (cTo) fallbackRects.push({ left: cTo.left, right: Math.max(cTo.right, cTo.left + 2), top: cTo.top, bottom: cTo.bottom });
+      const lines = readDomSelectionLines(hostRef.current, bounds, fallbackRects);
+      if (!lines) return null;
+      const fromLine = view.state.doc.lineAt(sel.from).number;
+      const toLine = view.state.doc.lineAt(Math.max(sel.from, sel.to - 1)).number;
+      const pointer: SelectionPointerHint | undefined =
+        typeof opts?.endX === 'number' && typeof opts?.endY === 'number'
+          ? {
+              endX: opts.endX,
+              endY: opts.endY,
+              direction: inferSelectionDirection(opts.startY ?? opts.endY, opts.endY, lines),
+            }
+          : sourceSelRef.current?.pointer;
+      return {
+        ctx: { text: slice, fromLine, toLine },
+        range: { from: sel.from, to: sel.to },
+        lines,
+        bounds,
+        pointer,
+      };
+    },
+    [],
+  );
+
+  // Dismiss Source-mode floating selection bar on scroll/resize and handle pointer-up / touch long-press reveal
+  useEffect(() => {
+    if (effectiveMode !== 'source') {
+      cmPointerSelectingRef.current.active = false;
+      dismissSourceSel();
+      return;
+    }
+    const scroller = hostRef.current?.closest('.ne-doc-scroll');
+    const onPointerUp = (e: PointerEvent) => {
+      if (!cmPointerSelectingRef.current.active) return;
+      const { startX, startY, clickCount, pointerType } = cmPointerSelectingRef.current;
+      cmPointerSelectingRef.current.active = false;
+      const endX = e.clientX;
+      const endY = e.clientY;
+      const dragDistance = Math.hypot(endX - startX, endY - startY);
+      const isTouch = pointerType === 'touch' || e.pointerType === 'touch';
+      cancelCmReveal();
+      cmRevealTimerRef.current = window.setTimeout(() => {
+        cmRevealTimerRef.current = null;
+        const view = viewRef.current;
+        if (!view || cmPointerSelectingRef.current.active) return;
+        if (!isTouch && !view.hasFocus) return;
+        const next = buildSourceSelection(view, {
+          dragDistance,
+          clickCount,
+          requireTriggerCheck: !isTouch,
+          startY,
+          endX,
+          endY,
+        });
+        sourceSelRef.current = next;
+        setSourceSel(next);
+      }, SELECTION_BAR_REVEAL_DELAY_MS);
+    };
+    const onPointerCancel = (e: PointerEvent) => {
+      const wasTouch =
+        cmPointerSelectingRef.current.active &&
+        (cmPointerSelectingRef.current.pointerType === 'touch' || e.pointerType === 'touch');
+      cmPointerSelectingRef.current.active = false;
+      if (!wasTouch) {
+        cancelCmReveal();
+        return;
+      }
+      // Mobile WebView long-press selection hands off to native selection handles via pointercancel
+      cancelCmReveal();
+      cmRevealTimerRef.current = window.setTimeout(() => {
+        cmRevealTimerRef.current = null;
+        const view = viewRef.current;
+        if (!view || cmPointerSelectingRef.current.active || cmLastInputModeRef.current !== 'touch') return;
+        const next = buildSourceSelection(view);
+        sourceSelRef.current = next;
+        setSourceSel(next);
+      }, SELECTION_BAR_REVEAL_DELAY_MS);
+    };
+    scroller?.addEventListener('scroll', dismissSourceSel, { passive: true });
+    window.addEventListener('resize', dismissSourceSel, { passive: true });
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerCancel, true);
+    return () => {
+      scroller?.removeEventListener('scroll', dismissSourceSel);
+      window.removeEventListener('resize', dismissSourceSel);
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerCancel, true);
+    };
+  }, [effectiveMode, buildSourceSelection, cancelCmReveal, dismissSourceSel]);
+
   // Mount / destroy CodeMirror 6 ONLY for Source mode (Live mode uses RichNoteEditor WYSIWYG)
   useEffect(() => {
     lastEmittedRawRef.current = null;
+    cmPointerSelectingRef.current.active = false;
+    dismissSourceSel();
     if (effectiveMode !== 'source' || !hostRef.current) {
       viewRef.current?.destroy();
       viewRef.current = null;
@@ -781,30 +950,41 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
             });
           }
           if (u.selectionSet || u.docChanged || u.focusChanged) {
-            const sel = u.state.selection.main;
-            if (u.view.hasFocus && !sel.empty && sel.to - sel.from >= 2) {
-              const slice = u.state.doc.sliceString(sel.from, sel.to).trim();
-              if (slice) {
-                const fromLine = u.state.doc.lineAt(sel.from).number;
-                const toLine = u.state.doc.lineAt(Math.max(sel.from, sel.to - 1)).number;
-                const cFrom = u.view.coordsAtPos(sel.from);
-                const cTo = u.view.coordsAtPos(sel.to);
-                if (cFrom && cTo) {
-                  const midX = (cFrom.left + cTo.right) / 2;
-                  const halfW = 190;
-                  const x = Math.max(12 + halfW, Math.min(midX, window.innerWidth - halfW - 12));
-                  const below = cFrom.top < 104;
-                  const y = below ? Math.min(window.innerHeight - 48, cTo.bottom + 8) : cFrom.top - 8;
-                  setSelectionPos({ x, y, below });
-                }
-                setSelectionCtx({ text: slice, fromLine, toLine });
-                setSelectionRange({ from: sel.from, to: sel.to });
-                return;
-              }
+            if (cmPointerSelectingRef.current.active) {
+              if (sourceSelRef.current) dismissSourceSel();
+              return;
             }
-            setSelectionCtx(null);
-            setSelectionRange(null);
-            setSelectionPos(null);
+            if (u.focusChanged && !u.view.hasFocus) {
+              cancelCmReveal();
+              window.setTimeout(() => {
+                if (viewRef.current?.hasFocus) return;
+                if (!document.activeElement?.closest('.note-selection-bar')) {
+                  dismissSourceSel();
+                }
+              }, 100);
+              return;
+            }
+            if (u.docChanged && !sourceSelRef.current) {
+              cancelCmReveal();
+            }
+            const selEmpty = u.state.selection.main.empty;
+            if (selEmpty) {
+              if (sourceSelRef.current || cmRevealTimerRef.current !== null) dismissSourceSel();
+            } else if (sourceSelRef.current) {
+              const next = buildSourceSelection(u.view);
+              sourceSelRef.current = next;
+              setSourceSel(next);
+            } else if (cmLastInputModeRef.current === 'touch' && u.selectionSet) {
+              cancelCmReveal();
+              cmRevealTimerRef.current = window.setTimeout(() => {
+                cmRevealTimerRef.current = null;
+                const curView = viewRef.current;
+                if (!curView || cmPointerSelectingRef.current.active || cmLastInputModeRef.current !== 'touch') return;
+                const next = buildSourceSelection(curView);
+                sourceSelRef.current = next;
+                setSourceSel(next);
+              }, SELECTION_BAR_REVEAL_DELAY_MS);
+            }
           }
         }),
       ],
@@ -814,6 +994,8 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     viewRef.current = view;
     dataRef.current.onHistoryChange?.({ canUndo: false, canRedo: false });
     return () => {
+      cmPointerSelectingRef.current.active = false;
+      dismissSourceSel();
       view.destroy();
       viewRef.current = null;
     };
@@ -830,6 +1012,7 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
     lastEmittedRawRef.current = null;
     const cur = view.state.doc.toString();
     if (cur === expectedDoc) return;
+    dismissSourceSel();
     externalSyncRef.current = true;
     try {
       const sel = view.state.selection.main;
@@ -1184,79 +1367,53 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         </div>
       )}
 
-      {/* Floating Selection Bubble Format + AI Bar (Source mode CM6; fixed above selection, zero layout shift) */}
-      {selectionCtx && selectionRange && selectionPos && effectiveMode === 'source' && (
-        <div
-          className={`note-selection-bar is-floating ${selectionPos.below ? 'is-below' : 'is-above'}`}
-          style={{ left: selectionPos.x, top: selectionPos.y }}
-        >
-          {onAskAiSelection && (
-            <button
-              type="button"
-              className="nsb-btn nsb-ai"
-              onMouseDown={(e) => e.preventDefault()}
-              onClick={() => {
-                onAskAiSelection(selectionCtx);
-                setSelectionCtx(null);
-                setSelectionRange(null);
-              }}
-            >
-              <Icon name="spark" size={12} />
-              <span>{t('aiRewriteSelection')}</span>
-            </button>
-          )}
-          <span className="nsb-sep" />
-          <button
-            type="button"
-            className="nsb-btn"
-            title={t('fmtBold')}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => applyInlineFormat('**')}
-          >
-            <strong>{'B'}</strong>
-          </button>
-          <button
-            type="button"
-            className="nsb-btn"
-            title={t('fmtItalic')}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => applyInlineFormat('*')}
-          >
-            <em>{'I'}</em>
-          </button>
-          <button
-            type="button"
-            className="nsb-btn"
-            title={t('fmtCode')}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => applyInlineFormat('`')}
-          >
-            <Icon name="code" size={13} />
-          </button>
-          <button
-            type="button"
-            className="nsb-btn"
-            title={t('fmtWikilink')}
-            onMouseDown={(e) => e.preventDefault()}
-            onClick={() => applyInlineFormat('[[', ']]')}
-          >
-            <Icon name="link" size={12} />
-          </button>
-          {onExtractSelection && (
-            <>
-              <span className="nsb-sep" />
-              <button
-                type="button"
-                className="nsb-btn"
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => {
-                  const range = selectionRange;
+      {/* Compact, non-wrapping Feishu-style floating selection toolbar (Source mode CM6) */}
+      {sourceSel && effectiveMode === 'source' && (
+        <NoteSelectionBar
+          selectionKey={`${sourceSel.range.from}:${sourceSel.range.to}`}
+          text={sourceSel.ctx.text}
+          lines={sourceSel.lines}
+          bounds={sourceSel.bounds}
+          pointer={sourceSel.pointer}
+          onAskAi={onAskAiSelection ? () => onAskAiSelection(sourceSel.ctx) : undefined}
+          onBold={() => applyInlineFormat('**')}
+          onItalic={() => applyInlineFormat('*')}
+          onStrike={() => applyInlineFormat('~~')}
+          onCode={() => applyInlineFormat('`')}
+          onHighlight={() => applyInlineFormat('==')}
+          onApplyLink={(href) => {
+            const view = viewRef.current;
+            if (!view) return;
+            const { from, to } = sourceSel.range;
+            if (from < 0 || to > view.state.doc.length) return;
+            const selected = view.state.doc.sliceString(from, to);
+            const insert = `[${selected}](${formatMarkdownLinkDest(href)})`;
+            view.dispatch({
+              changes: { from, to, insert },
+              selection: { anchor: from + 1, head: from + 1 + selected.length },
+            });
+            view.focus();
+          }}
+          onCancelLinkEdit={() => {
+            const view = viewRef.current;
+            if (!view) return;
+            const { from, to } = sourceSel.range;
+            if (from >= 0 && to <= view.state.doc.length) {
+              view.dispatch({ selection: { anchor: from, head: to } });
+            }
+            view.focus();
+          }}
+          onWikilink={() => applyInlineFormat('[[', ']]')}
+          onExtract={
+            onExtractSelection
+              ? () => {
+                  const range = sourceSel.range;
                   const originView = viewRef.current;
                   const originSrc = dataRef.current.src;
                   const originVault = dataRef.current.vaultId;
                   const originPath = dataRef.current.notePath;
-                  const expectedText = selectionCtx.text;
-                  onExtractSelection(selectionCtx.text, (rep) => {
+                  const expectedText = sourceSel.ctx.text;
+                  onExtractSelection(sourceSel.ctx.text, (rep) => {
                     if (
                       !originView ||
                       viewRef.current !== originView ||
@@ -1275,15 +1432,11 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
                     }
                     originView.dispatch({ changes: { from: range.from, to: range.to, insert: rep } });
                   });
-                  setSelectionCtx(null);
-                  setSelectionRange(null);
-                }}
-              >
-                <span>{t('extractToNote')}</span>
-              </button>
-            </>
-          )}
-        </div>
+                }
+              : undefined
+          }
+          onDismiss={dismissSourceSel}
+        />
       )}
 
       {effectiveMode === 'read' ? (
@@ -1322,6 +1475,48 @@ export const NoteEditor = forwardRef<NoteEditorHandle, NoteEditorProps>(function
         <div
           ref={hostRef}
           className="note-cm-host mode-source"
+          onPointerDown={(e) => {
+            const target = e.target as HTMLElement | null;
+            if (!target?.closest('.cm-content') || target.closest('button, input, textarea, select')) {
+              dismissSourceSel();
+              return;
+            }
+            if (e.pointerType === 'mouse' && e.button !== 0) {
+              dismissSourceSel();
+              return;
+            }
+            dismissSourceSel();
+            cmLastInputModeRef.current = e.pointerType === 'touch' ? 'touch' : 'mouse';
+            const clickInfo = computeClickCount(cmLastPointerDownRef.current, Date.now(), e.clientX, e.clientY, e.detail);
+            cmLastPointerDownRef.current = clickInfo;
+            cmPointerSelectingRef.current = {
+              active: true,
+              pointerType: e.pointerType || 'mouse',
+              startX: e.clientX,
+              startY: e.clientY,
+              clickCount: clickInfo.count,
+            };
+          }}
+          onContextMenu={dismissSourceSel}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              const hadBar = Boolean(sourceSelRef.current);
+              dismissSourceSel();
+              if (hadBar) e.preventDefault();
+              return;
+            }
+            if (e.key === 'Shift' || e.key === 'Control' || e.key === 'Meta' || e.key === 'Alt') return;
+            cmLastInputModeRef.current = 'keyboard';
+            const keyLower = e.key.toLowerCase();
+            const mod = e.metaKey || e.ctrlKey;
+            if (mod && (keyLower === 'c' || keyLower === 'x' || keyLower === 'a')) {
+              dismissSourceSel();
+              return;
+            }
+            if (!mod) {
+              dismissSourceSel();
+            }
+          }}
         />
       )}
 

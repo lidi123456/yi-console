@@ -3,7 +3,7 @@
 // KaTeX math, and Excalidraw whiteboards directly without raw Markdown syntax popping up on click,
 // while keeping clean Obsidian-compatible Markdown (.md) as the underlying disk format.
 
-import { Mark, markInputRule, textblockTypeInputRule, type JSONContent } from '@tiptap/core';
+import { Mark, markInputRule, textblockTypeInputRule, type Editor as TiptapEditor, type JSONContent } from '@tiptap/core';
 import {
   EditorContent,
   Extension,
@@ -43,7 +43,20 @@ import { useTheme } from '../../theme';
 import { Icon } from '../Icon';
 import { imageMenu } from '../ImageMenu';
 import { openImage } from '../Lightbox';
-import { askText, openMenu, type MenuItem } from '../Overlay';
+import { openMenu, type MenuItem } from '../Overlay';
+import { NoteSelectionBar, type SelectionBlockOption } from './NoteSelectionBar';
+import {
+  SELECTION_BAR_REVEAL_DELAY_MS,
+  computeClickCount,
+  getSelectionBounds,
+  inferSelectionDirection,
+  readDomSelectionLines,
+  shouldTriggerPointerSelection,
+  type LastPointerDown,
+  type RectBox,
+  type SelectionLines,
+  type SelectionPointerHint,
+} from './noteSelection';
 import type { WhiteboardPreset } from './diagramTemplates';
 import { highlightCodeSpans, subscribeCodeHighlight } from './noteCodeHighlight';
 import { isDraftNotePath } from './noteDrafts';
@@ -60,7 +73,6 @@ import {
 } from './noteSearch';
 
 const t = getT('notes');
-const BADGE_H2 = 'H2';
 const BADGE_WIKI = '[[';
 const CODE_LANGS = [
   'typescript',
@@ -89,9 +101,11 @@ export interface RichSelectionContext {
   toLine: number;
   fromPos: number;
   toPos: number;
-  x: number;
-  y: number;
-  below: boolean;
+  lines: SelectionLines;
+  bounds: RectBox;
+  pointer?: SelectionPointerHint;
+  inTable: boolean;
+  linkHref: string;
 }
 
 export type CalloutKind = 'note' | 'tip' | 'important' | 'warning' | 'caution';
@@ -1427,6 +1441,36 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
   const [menu, setMenu] = useState<FloatingMenuState | null>(null);
   const [menuIdx, setMenuIdx] = useState(0);
   const [selectionCtx, setSelectionCtx] = useState<RichSelectionContext | null>(null);
+  const selectionCtxRef = useRef<RichSelectionContext | null>(null);
+  selectionCtxRef.current = selectionCtx;
+  const pointerSelectingRef = useRef<{
+    active: boolean;
+    pointerType: string;
+    startX: number;
+    startY: number;
+    clickCount: number;
+  }>({
+    active: false,
+    pointerType: 'mouse',
+    startX: 0,
+    startY: 0,
+    clickCount: 1,
+  });
+  const lastPointerDownRef = useRef<LastPointerDown | null>(null);
+  const lastInputModeRef = useRef<'mouse' | 'touch' | 'keyboard'>('mouse');
+  const selectionRevealTimerRef = useRef<number | null>(null);
+  const cancelSelectionReveal = useCallback(() => {
+    if (selectionRevealTimerRef.current !== null) {
+      window.clearTimeout(selectionRevealTimerRef.current);
+      selectionRevealTimerRef.current = null;
+    }
+  }, []);
+  const dismissSelectionBar = useCallback(() => {
+    cancelSelectionReveal();
+    selectionCtxRef.current = null;
+    setSelectionCtx(null);
+  }, [cancelSelectionReveal]);
+  useEffect(() => () => cancelSelectionReveal(), [cancelSelectionReveal]);
   const [tableHover, setTableHover] = useState<TableHoverState | null>(null);
   const [tableHighlight, setTableHighlight] = useState<'row' | 'col' | null>(null);
   const tableHoverRef = useRef<TableHoverState | null>(null);
@@ -1616,6 +1660,78 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   useEffect(() => () => cancelGutterLeave(), [cancelGutterLeave]);
 
+  const buildRichSelection = useCallback(
+    (
+      ed: TiptapEditor,
+      opts?: {
+        dragDistance?: number;
+        clickCount?: number;
+        requireTriggerCheck?: boolean;
+        startY?: number;
+        endX?: number;
+        endY?: number;
+      },
+    ): RichSelectionContext | null => {
+      const sel = ed.state.selection;
+      const { from, to, empty } = sel;
+      if (empty || ed.isActive('codeBlock')) return null;
+      // Ignore multi-cell ProseMirror CellSelection (dragging across table cells)
+      if ('$anchorCell' in sel) return null;
+      // Ignore full multi-block document selection (e.g. Ctrl+A)
+      if (ed.state.doc.childCount > 1 && from <= 1 && to >= ed.state.doc.content.size - 1) return null;
+
+      const text = ed.state.doc.textBetween(from, to, '\n').trim();
+      if (opts?.requireTriggerCheck) {
+        if (!shouldTriggerPointerSelection(text, { dragDistance: opts.dragDistance ?? 0, clickCount: opts.clickCount ?? 1 })) {
+          return null;
+        }
+      } else if (!text) {
+        return null;
+      }
+
+      try {
+        const bounds = getSelectionBounds(rootRef.current);
+        const startCoords = ed.view.coordsAtPos(from);
+        const endCoords = ed.view.coordsAtPos(to);
+        const fallbackRects: RectBox[] = [
+          { left: startCoords.left, right: Math.max(startCoords.right, startCoords.left + 2), top: startCoords.top, bottom: startCoords.bottom },
+          { left: endCoords.left, right: Math.max(endCoords.right, endCoords.left + 2), top: endCoords.top, bottom: endCoords.bottom },
+        ];
+        const pmEl = rootRef.current?.querySelector<HTMLElement>('.nw-prosemirror') ?? null;
+        const lines = readDomSelectionLines(pmEl, bounds, fallbackRects);
+        if (!lines) return null;
+
+        const beforeText = ed.state.doc.textBetween(0, from, '\n');
+        const fromLine = beforeText.split('\n').length + callbacksRef.current.prefixLines;
+        const toLine = fromLine + text.split('\n').length - 1;
+        const linkHref = String(ed.getAttributes('link')?.href ?? '');
+        const pointer: SelectionPointerHint | undefined =
+          typeof opts?.endX === 'number' && typeof opts?.endY === 'number'
+            ? {
+                endX: opts.endX,
+                endY: opts.endY,
+                direction: inferSelectionDirection(opts.startY ?? opts.endY, opts.endY, lines),
+              }
+            : selectionCtxRef.current?.pointer;
+        return {
+          text,
+          fromLine,
+          toLine,
+          fromPos: from,
+          toPos: to,
+          lines,
+          bounds,
+          pointer,
+          inTable: ed.isActive('table'),
+          linkHref,
+        };
+      } catch {
+        return null;
+      }
+    },
+    [],
+  );
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
@@ -1710,34 +1826,61 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       },
       handleKeyDown(_view, event) {
         const st = menuStateRef.current;
-        if (!st.menu) return false;
-        const count = st.menu.kind === 'slash' ? st.filteredSlash.length : st.filteredWiki.length;
-        if (event.key === 'Escape') {
-          event.preventDefault();
-          setMenu(null);
-          return true;
-        }
-        if (count === 0) return false;
-        if (event.key === 'ArrowDown') {
-          event.preventDefault();
-          setMenuIdx((i) => (i + 1) % count);
-          return true;
-        }
-        if (event.key === 'ArrowUp') {
-          event.preventDefault();
-          setMenuIdx((i) => (i - 1 + count) % count);
-          return true;
-        }
-        if (event.key === 'Enter' || event.key === 'Tab') {
-          event.preventDefault();
-          if (st.menu.kind === 'slash') {
-            const pick = st.filteredSlash[st.menuIdx] ?? st.filteredSlash[0];
-            if (pick) runSlashItemRef.current(pick);
-          } else {
-            const pick = st.filteredWiki[st.menuIdx] ?? st.filteredWiki[0];
-            if (pick) runWikiItemRef.current(pick);
+        if (st.menu) {
+          const count = st.menu.kind === 'slash' ? st.filteredSlash.length : st.filteredWiki.length;
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            setMenu(null);
+            return true;
           }
-          return true;
+          if (count === 0) return false;
+          if (event.key === 'ArrowDown') {
+            event.preventDefault();
+            setMenuIdx((i) => (i + 1) % count);
+            return true;
+          }
+          if (event.key === 'ArrowUp') {
+            event.preventDefault();
+            setMenuIdx((i) => (i - 1 + count) % count);
+            return true;
+          }
+          if (event.key === 'Enter' || event.key === 'Tab') {
+            event.preventDefault();
+            if (st.menu.kind === 'slash') {
+              const pick = st.filteredSlash[st.menuIdx] ?? st.filteredSlash[0];
+              if (pick) runSlashItemRef.current(pick);
+            } else {
+              const pick = st.filteredWiki[st.menuIdx] ?? st.filteredWiki[0];
+              if (pick) runWikiItemRef.current(pick);
+            }
+            return true;
+          }
+          return false;
+        }
+
+        // Feishu-style unobtrusive keyboard dismissal (synchronously clears ref so same-tick transactions cannot resurrect)
+        if (event.key === 'Escape') {
+          const hadBar = Boolean(selectionCtxRef.current);
+          dismissSelectionBar();
+          if (hadBar) {
+            event.preventDefault();
+            return true;
+          }
+          return false;
+        }
+        if (event.key === 'Shift' || event.key === 'Control' || event.key === 'Meta' || event.key === 'Alt') {
+          return false;
+        }
+        lastInputModeRef.current = 'keyboard';
+        const keyLower = event.key.toLowerCase();
+        const mod = event.metaKey || event.ctrlKey;
+        if (mod && (keyLower === 'c' || keyLower === 'x' || keyLower === 'a')) {
+          dismissSelectionBar();
+          return false;
+        }
+        if (!mod) {
+          // Typing or arrow/Shift+arrow/Tab navigation cancels pending reveal and dismisses the floating bar
+          dismissSelectionBar();
         }
         return false;
       },
@@ -1747,6 +1890,19 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         canUndo: ed.can().undo(),
         canRedo: ed.can().redo(),
       });
+      if (externalSyncRef.current) {
+        dismissSelectionBar();
+      } else if (selectionCtxRef.current && !pointerSelectingRef.current.active) {
+        window.requestAnimationFrame(() => {
+          if (ed.isDestroyed || pointerSelectingRef.current.active || !selectionCtxRef.current) return;
+          const next = buildRichSelection(ed);
+          selectionCtxRef.current = next;
+          setSelectionCtx(next);
+        });
+      } else {
+        // Any edit (typing, IME, paste, delete) during the post-mouseup delay cancels pending reveal
+        cancelSelectionReveal();
+      }
       if (tableHoverRef.current) {
         window.requestAnimationFrame(() => {
           const cur = tableHoverRef.current;
@@ -1772,36 +1928,44 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         canRedo: ed.can().redo(),
       });
 
-      const { from, to, empty } = ed.state.selection;
-      if (!empty && !ed.isActive('codeBlock')) {
-        const text = ed.state.doc.textBetween(from, to, '\n').trim();
-        if (text.length >= 2) {
-          const beforeText = ed.state.doc.textBetween(0, from, '\n');
-          const fromLine = beforeText.split('\n').length + callbacksRef.current.prefixLines;
-          const toLine = fromLine + text.split('\n').length - 1;
-          try {
-            const startCoords = ed.view.coordsAtPos(from);
-            const endCoords = ed.view.coordsAtPos(to);
-            const midX = (startCoords.left + endCoords.right) / 2;
-            const halfW = 215;
-            const paneEl = rootRef.current?.closest('.note-doc-pane');
-            const paneRect = paneEl?.getBoundingClientRect();
-            const minX = paneRect ? Math.max(12 + halfW, paneRect.left + halfW + 8) : 12 + halfW;
-            const maxX = paneRect
-              ? Math.min(window.innerWidth - halfW - 12, paneRect.right - halfW - 8)
-              : window.innerWidth - halfW - 12;
-            const x = minX <= maxX ? Math.max(minX, Math.min(midX, maxX)) : Math.max(12 + halfW, Math.min(midX, window.innerWidth - halfW - 12));
-            const below = startCoords.top < 104;
-            const y = below ? Math.min(window.innerHeight - 48, endCoords.bottom + 8) : startCoords.top - 8;
-            setSelectionCtx({ text, fromLine, toLine, fromPos: from, toPos: to, x, y, below });
-          } catch {
-            setSelectionCtx(null);
-          }
-          setMenu(null);
-          return;
+      const { from, empty } = ed.state.selection;
+      if (pointerSelectingRef.current.active) {
+        // Never pop up or chase the cursor while dragging a selection
+        if (selectionCtxRef.current) dismissSelectionBar();
+      } else if (empty) {
+        if (selectionCtxRef.current || selectionRevealTimerRef.current !== null) {
+          dismissSelectionBar();
         }
+      } else if (selectionCtxRef.current) {
+        // Keep bar alive & updated while applying formatting on an active pointer/touch selection
+        const next = buildRichSelection(ed);
+        selectionCtxRef.current = next;
+        setSelectionCtx(next);
+      } else if (lastInputModeRef.current === 'touch') {
+        // Mobile touch long-press / native selection handle adjustments arrive via selectionchange without pointerup
+        cancelSelectionReveal();
+        selectionRevealTimerRef.current = window.setTimeout(() => {
+          selectionRevealTimerRef.current = null;
+          if (ed.isDestroyed || pointerSelectingRef.current.active || lastInputModeRef.current !== 'touch') return;
+          const next = buildRichSelection(ed);
+          if (next) {
+            selectionCtxRef.current = next;
+            setSelectionCtx(next);
+            setMenu(null);
+            cancelTableLeave();
+            setTableHover(null);
+            setTableHighlight(null);
+            setHoveredBlock(null);
+          } else {
+            dismissSelectionBar();
+          }
+        }, SELECTION_BAR_REVEAL_DELAY_MS);
       }
-      setSelectionCtx(null);
+
+      if (!empty) {
+        setMenu(null);
+        return;
+      }
 
       // Detect `/` slash menu or `[[` wikilink menu at collapsed caret inside non-code textblock
       if (empty && !ed.isActive('codeBlock')) {
@@ -1856,11 +2020,12 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       syncFindStateFromEditor(ed);
     },
     onBlur({ editor: ed }) {
+      cancelSelectionReveal();
       window.setTimeout(() => {
         if (ed.isFocused) return;
         if (!document.activeElement?.closest('.nw-slash-pop, .note-selection-bar, .nw-tbl-ctrl, .nw-prosemirror')) {
           setMenu(null);
-          setSelectionCtx(null);
+          dismissSelectionBar();
         }
       }, 120);
     },
@@ -2222,20 +2387,88 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
     });
   }, [editor]);
 
-  // Dismiss floating selection/table bars on document scroll so fixed overlays stay grounded
+  // Dismiss floating selection/table bars on document scroll or window resize so fixed overlays stay grounded
   useEffect(() => {
     const scroller = rootRef.current?.closest('.ne-doc-scroll');
-    if (!scroller) return;
-    const onScroll = () => {
-      setSelectionCtx(null);
+    const onScrollOrResize = () => {
+      dismissSelectionBar();
       cancelTableLeave();
       setTableHover(null);
       setTableHighlight(null);
       setHoveredBlock(null);
     };
-    scroller.addEventListener('scroll', onScroll, { passive: true });
-    return () => scroller.removeEventListener('scroll', onScroll);
-  }, [cancelTableLeave]);
+    scroller?.addEventListener('scroll', onScrollOrResize, { passive: true });
+    window.addEventListener('resize', onScrollOrResize, { passive: true });
+    return () => {
+      scroller?.removeEventListener('scroll', onScrollOrResize);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [cancelTableLeave, dismissSelectionBar]);
+
+  // Feishu-style pointer-up reveal (plus touch pointercancel handoff for mobile OS long-press selection)
+  useEffect(() => {
+    if (!editor) return;
+    const revealSelection = (next: RichSelectionContext | null) => {
+      if (next) {
+        selectionCtxRef.current = next;
+        setSelectionCtx(next);
+        setMenu(null);
+        cancelTableLeave();
+        setTableHover(null);
+        setTableHighlight(null);
+        setHoveredBlock(null);
+      } else {
+        dismissSelectionBar();
+      }
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (!pointerSelectingRef.current.active) return;
+      const { startX, startY, clickCount, pointerType } = pointerSelectingRef.current;
+      pointerSelectingRef.current.active = false;
+      const endX = e.clientX;
+      const endY = e.clientY;
+      const dragDistance = Math.hypot(endX - startX, endY - startY);
+      const isTouch = pointerType === 'touch' || e.pointerType === 'touch';
+      cancelSelectionReveal();
+      selectionRevealTimerRef.current = window.setTimeout(() => {
+        selectionRevealTimerRef.current = null;
+        if (editor.isDestroyed || pointerSelectingRef.current.active) return;
+        if (!isTouch && !editor.isFocused) return;
+        const next = buildRichSelection(editor, {
+          dragDistance,
+          clickCount,
+          requireTriggerCheck: !isTouch,
+          startY,
+          endX,
+          endY,
+        });
+        revealSelection(next);
+      }, SELECTION_BAR_REVEAL_DELAY_MS);
+    };
+    const onPointerCancel = (e: PointerEvent) => {
+      const wasTouch =
+        pointerSelectingRef.current.active &&
+        (pointerSelectingRef.current.pointerType === 'touch' || e.pointerType === 'touch');
+      pointerSelectingRef.current.active = false;
+      if (!wasTouch) {
+        cancelSelectionReveal();
+        return;
+      }
+      // On mobile WebView, long-press selection hands off to native selection handles via pointercancel
+      cancelSelectionReveal();
+      selectionRevealTimerRef.current = window.setTimeout(() => {
+        selectionRevealTimerRef.current = null;
+        if (editor.isDestroyed || pointerSelectingRef.current.active || lastInputModeRef.current !== 'touch') return;
+        revealSelection(buildRichSelection(editor));
+      }, SELECTION_BAR_REVEAL_DELAY_MS);
+    };
+    window.addEventListener('pointerup', onPointerUp, true);
+    window.addEventListener('pointercancel', onPointerCancel, true);
+    return () => {
+      window.removeEventListener('pointerup', onPointerUp, true);
+      window.removeEventListener('pointercancel', onPointerCancel, true);
+    };
+  }, [editor, buildRichSelection, cancelSelectionReveal, dismissSelectionBar, cancelTableLeave]);
 
   useEffect(
     () => () => {
@@ -2562,6 +2795,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
 
   const handleRootContextMenu = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
+      dismissSelectionBar();
       const target = e.target as HTMLElement | null;
       if (!target || target.closest('img, .nw-wikilink, .nw-img-card, .nw-wb-card')) return;
       const cell = target.closest<HTMLTableCellElement>('.nw-prosemirror td, .nw-prosemirror th');
@@ -2629,7 +2863,7 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         },
       ]);
     },
-    [runOnTableCell],
+    [runOnTableCell, dismissSelectionBar],
   );
 
   const handleRootMouseMove = useCallback(
@@ -2639,6 +2873,15 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
       const pm = root?.querySelector<HTMLElement>('.nw-prosemirror');
       if (!root || !pm) return;
       const target = e.target as HTMLElement | null;
+      if (pointerSelectingRef.current.active || selectionCtxRef.current) {
+        if (tableHoverRef.current) {
+          cancelTableLeave();
+          setTableHover(null);
+          setTableHighlight(null);
+        }
+        setHoveredBlock(null);
+        return;
+      }
       if (target?.closest('.nw-tbl-ctrl')) {
         cancelTableLeave();
         return;
@@ -2851,6 +3094,33 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
         ref={rootRef}
         className="nw-editor-root"
         onContextMenu={handleRootContextMenu}
+        onPointerDown={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('.note-selection-bar')) return;
+          // Ignore clicks on editor overlay controls or embedded NodeView buttons/inputs so they never re-arm selection reveal
+          if (
+            !target?.closest('.nw-prosemirror') ||
+            target.closest('.nw-block-gutter, .nw-tbl-ctrl, .nw-slash-pop, .nw-wiki-preview, button, input, textarea, select')
+          ) {
+            dismissSelectionBar();
+            return;
+          }
+          if (e.pointerType === 'mouse' && e.button !== 0) {
+            dismissSelectionBar();
+            return;
+          }
+          dismissSelectionBar();
+          lastInputModeRef.current = e.pointerType === 'touch' ? 'touch' : 'mouse';
+          const clickInfo = computeClickCount(lastPointerDownRef.current, Date.now(), e.clientX, e.clientY, e.detail);
+          lastPointerDownRef.current = clickInfo;
+          pointerSelectingRef.current = {
+            active: true,
+            pointerType: e.pointerType || 'mouse',
+            startX: e.clientX,
+            startY: e.clientY,
+            clickCount: clickInfo.count,
+          };
+        }}
         onMouseEnter={cancelGutterLeave}
         onMouseMove={(e) => {
           cancelGutterLeave();
@@ -3079,142 +3349,227 @@ export const RichNoteEditor = forwardRef<RichNoteEditorHandle, RichNoteEditorPro
           </>
         )}
 
-        {/* Floating Selection Bubble Formatting + AI Bar (positioned right above selection, zero layout shift) */}
-        {editor && selectionCtx && (
-          <div
-            className={`note-selection-bar is-floating ${selectionCtx.below ? 'is-below' : 'is-above'}`}
-            style={{ left: selectionCtx.x, top: selectionCtx.y }}
-            onMouseDown={(e) => e.preventDefault()}
-          >
-            {onAskAiSelection && (
-              <button
-                type="button"
-                className="nsb-btn nsb-ai"
-                onClick={() => {
-                  onAskAiSelection({
-                    text: selectionCtx.text,
-                    fromLine: selectionCtx.fromLine,
-                    toLine: selectionCtx.toLine,
-                  });
-                  setSelectionCtx(null);
+        {/* Compact, non-wrapping Feishu-style floating selection toolbar */}
+        {editor &&
+          selectionCtx &&
+          (() => {
+            const refreshBar = () => {
+              window.requestAnimationFrame(() => {
+                if (editor.isDestroyed || pointerSelectingRef.current.active || !selectionCtxRef.current) return;
+                const next = buildRichSelection(editor);
+                selectionCtxRef.current = next;
+                setSelectionCtx(next);
+              });
+            };
+            const applyHeading = (level: 1 | 2 | 3) => {
+              if (editor.isActive('heading', { level })) {
+                editor.chain().focus().clearNodes().setParagraph().run();
+              } else if (
+                editor.isActive('bulletList') ||
+                editor.isActive('orderedList') ||
+                editor.isActive('taskList') ||
+                editor.isActive('blockquote')
+              ) {
+                // ListItem / TaskItem schema requires paragraph children; lift out via clearNodes first
+                editor.chain().focus().clearNodes().setHeading({ level }).run();
+              } else {
+                editor.chain().focus().setHeading({ level }).run();
+              }
+              refreshBar();
+            };
+            const showBlockPicker = !selectionCtx.inTable;
+            const blockLabel = showBlockPicker
+              ? editor.isActive('heading', { level: 1 })
+                ? 'H1'
+                : editor.isActive('heading', { level: 2 })
+                  ? 'H2'
+                  : editor.isActive('heading', { level: 3 })
+                    ? 'H3'
+                    : editor.isActive('taskList')
+                      ? t('blockTodoShort')
+                      : editor.isActive('bulletList')
+                        ? t('blockListShort')
+                        : editor.isActive('orderedList')
+                          ? t('blockOlShort')
+                          : editor.isActive('blockquote')
+                            ? t('blockQuoteShort')
+                            : t('blockTextShort')
+              : undefined;
+            const blockOptions: SelectionBlockOption[] | undefined = showBlockPicker
+              ? [
+                  {
+                    id: 'paragraph',
+                    badge: 'T',
+                    label: t('blockParagraph'),
+                    active:
+                      editor.isActive('paragraph') &&
+                      !editor.isActive('bulletList') &&
+                      !editor.isActive('orderedList') &&
+                      !editor.isActive('taskList') &&
+                      !editor.isActive('blockquote'),
+                    onSelect: () => {
+                      editor.chain().focus().clearNodes().setParagraph().run();
+                      refreshBar();
+                    },
+                  },
+                  {
+                    id: 'h1',
+                    badge: 'H1',
+                    label: t('slashH1'),
+                    active: editor.isActive('heading', { level: 1 }),
+                    onSelect: () => applyHeading(1),
+                  },
+                  {
+                    id: 'h2',
+                    badge: 'H2',
+                    label: t('slashH2'),
+                    active: editor.isActive('heading', { level: 2 }),
+                    onSelect: () => applyHeading(2),
+                  },
+                  {
+                    id: 'h3',
+                    badge: 'H3',
+                    label: t('slashH3'),
+                    active: editor.isActive('heading', { level: 3 }),
+                    onSelect: () => applyHeading(3),
+                  },
+                  {
+                    id: 'bulletList',
+                    badge: '•',
+                    label: t('slashList'),
+                    active: editor.isActive('bulletList'),
+                    onSelect: () => {
+                      editor.chain().focus().toggleBulletList().run();
+                      refreshBar();
+                    },
+                  },
+                  {
+                    id: 'orderedList',
+                    badge: '1.',
+                    label: t('slashOl'),
+                    active: editor.isActive('orderedList'),
+                    onSelect: () => {
+                      editor.chain().focus().toggleOrderedList().run();
+                      refreshBar();
+                    },
+                  },
+                  {
+                    id: 'taskList',
+                    badge: '☑',
+                    label: t('slashTodo'),
+                    active: editor.isActive('taskList'),
+                    onSelect: () => {
+                      editor.chain().focus().toggleTaskList().run();
+                      refreshBar();
+                    },
+                  },
+                  {
+                    id: 'blockquote',
+                    badge: '❝',
+                    label: t('slashQuote'),
+                    active: editor.isActive('blockquote'),
+                    onSelect: () => {
+                      editor.chain().focus().toggleBlockquote().run();
+                      refreshBar();
+                    },
+                  },
+                ]
+              : undefined;
+            return (
+              <NoteSelectionBar
+                selectionKey={`${selectionCtx.fromPos}:${selectionCtx.toPos}`}
+                text={selectionCtx.text}
+                lines={selectionCtx.lines}
+                bounds={selectionCtx.bounds}
+                pointer={selectionCtx.pointer}
+                activeMarks={{
+                  bold: editor.isActive('bold'),
+                  italic: editor.isActive('italic'),
+                  strike: editor.isActive('strike'),
+                  code: editor.isActive('code'),
+                  highlight: editor.isActive('highlight'),
+                  link: editor.isActive('link'),
                 }}
-              >
-                <Icon name="spark" size={12} />
-                <span>{t('aiRewriteSelection')}</span>
-              </button>
-            )}
-            <span className="nsb-sep" />
-            <button
-              type="button"
-              className={`nsb-btn ${editor.isActive('bold') ? 'active' : ''}`}
-              title={t('fmtBold')}
-              onClick={() => editor.chain().focus().toggleBold().run()}
-            >
-              <strong>B</strong>
-            </button>
-            <button
-              type="button"
-              className={`nsb-btn ${editor.isActive('italic') ? 'active' : ''}`}
-              title={t('fmtItalic')}
-              onClick={() => editor.chain().focus().toggleItalic().run()}
-            >
-              <em>I</em>
-            </button>
-            <button
-              type="button"
-              className={`nsb-btn ${editor.isActive('strike') ? 'active' : ''}`}
-              title={t('fmtStrike')}
-              onClick={() => editor.chain().focus().toggleStrike().run()}
-            >
-              <s>S</s>
-            </button>
-            <button
-              type="button"
-              className={`nsb-btn ${editor.isActive('code') ? 'active' : ''}`}
-              title={t('fmtCode')}
-              onClick={() => editor.chain().focus().toggleCode().run()}
-            >
-              <Icon name="code" size={13} />
-            </button>
-            <button
-              type="button"
-              className={`nsb-btn ${editor.isActive('highlight') ? 'active' : ''}`}
-              title={t('fmtHighlight')}
-              onClick={() => editor.chain().focus().toggleMark('highlight').run()}
-            >
-              <Icon name="highlight" size={13} />
-            </button>
-            <button
-              type="button"
-              className={`nsb-btn ${editor.isActive('link') ? 'active' : ''}`}
-              title={t('fmtLink')}
-              onClick={() => {
-                if (editor.isActive('link')) {
-                  editor.chain().focus().unsetLink().run();
-                  return;
+                currentLinkHref={selectionCtx.linkHref}
+                blockLabel={blockLabel}
+                blockOptions={blockOptions}
+                onAskAi={
+                  onAskAiSelection
+                    ? () =>
+                        onAskAiSelection({
+                          text: selectionCtx.text,
+                          fromLine: selectionCtx.fromLine,
+                          toLine: selectionCtx.toLine,
+                        })
+                    : undefined
                 }
-                const savedFrom = selectionCtx.fromPos;
-                const savedTo = selectionCtx.toPos;
-                void askText({ title: t('fmtLink'), placeholder: t('linkUrlPrompt') }).then((url) => {
-                  const clean = url?.trim();
-                  if (!clean) return;
-                  editor.chain().focus().setTextSelection({ from: savedFrom, to: savedTo }).setLink({ href: clean }).run();
-                });
-              }}
-            >
-              <Icon name="external" size={12} />
-            </button>
-            <button
-              type="button"
-              className={`nsb-btn ${editor.isActive('heading', { level: 2 }) ? 'active' : ''}`}
-              title={t('slashH2')}
-              onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
-            >
-              <span style={{ fontSize: 11, fontWeight: 700 }}>{BADGE_H2}</span>
-            </button>
-            <button
-              type="button"
-              className="nsb-btn"
-              title={t('fmtWikilink')}
-              onClick={() => {
-                const { fromPos, toPos, text } = selectionCtx;
-                editor
-                  .chain()
-                  .focus()
-                  .deleteRange({ from: fromPos, to: toPos })
-                  .insertContent({ type: 'noteWikilink', attrs: { target: text, alias: null } })
-                  .run();
-                setSelectionCtx(null);
-              }}
-            >
-              <Icon name="link" size={12} />
-            </button>
-            {onExtractSelection && (
-              <>
-                <span className="nsb-sep" />
-                <button
-                  type="button"
-                  className="nsb-btn"
-                  onClick={() => {
-                    const { fromPos, toPos, text } = selectionCtx;
-                    onExtractSelection(text, (rep) => {
-                      const target = rep.replace(/^\[\[|\]\]$/g, '').trim() || text;
-                      editor
-                        .chain()
-                        .focus()
-                        .deleteRange({ from: fromPos, to: toPos })
-                        .insertContent({ type: 'noteWikilink', attrs: { target, alias: null } })
-                        .run();
-                    });
-                    setSelectionCtx(null);
-                  }}
-                >
-                  <span>{t('extractToNote')}</span>
-                </button>
-              </>
-            )}
-          </div>
-        )}
+                onBold={() => {
+                  editor.chain().focus().toggleBold().run();
+                  refreshBar();
+                }}
+                onItalic={() => {
+                  editor.chain().focus().toggleItalic().run();
+                  refreshBar();
+                }}
+                onStrike={() => {
+                  editor.chain().focus().toggleStrike().run();
+                  refreshBar();
+                }}
+                onCode={() => {
+                  editor.chain().focus().toggleCode().run();
+                  refreshBar();
+                }}
+                onHighlight={() => {
+                  editor.chain().focus().toggleMark('highlight').run();
+                  refreshBar();
+                }}
+                onApplyLink={(href) => {
+                  const { fromPos, toPos } = selectionCtx;
+                  editor.chain().focus().setTextSelection({ from: fromPos, to: toPos }).setLink({ href }).run();
+                  refreshBar();
+                }}
+                onUnlink={() => {
+                  const { fromPos, toPos } = selectionCtx;
+                  editor.chain().focus().setTextSelection({ from: fromPos, to: toPos }).unsetLink().run();
+                  refreshBar();
+                }}
+                onCancelLinkEdit={() => {
+                  const { fromPos, toPos } = selectionCtx;
+                  editor.chain().focus().setTextSelection({ from: fromPos, to: toPos }).run();
+                }}
+                onWikilink={() => {
+                  const { fromPos, toPos, text } = selectionCtx;
+                  editor
+                    .chain()
+                    .focus()
+                    .deleteRange({ from: fromPos, to: toPos })
+                    .insertContent({ type: 'noteWikilink', attrs: { target: text, alias: null } })
+                    .run();
+                }}
+                onExtract={
+                  onExtractSelection
+                    ? () => {
+                        const { fromPos, toPos, text } = selectionCtx;
+                        onExtractSelection(text, (rep) => {
+                          const target = rep.replace(/^\[\[|\]\]$/g, '').trim() || text;
+                          editor
+                            .chain()
+                            .focus()
+                            .deleteRange({ from: fromPos, to: toPos })
+                            .insertContent({ type: 'noteWikilink', attrs: { target, alias: null } })
+                            .run();
+                        });
+                      }
+                    : undefined
+                }
+                onClearFormat={() => {
+                  editor.chain().focus().unsetAllMarks().run();
+                  refreshBar();
+                }}
+                onDismiss={dismissSelectionBar}
+              />
+            );
+          })()}
 
         <EditorContent editor={editor} className="nw-editor-host" />
 

@@ -430,5 +430,18 @@
   "draftCloseMessage": "该草稿尚未保存到本地磁盘，如果不保存，内容将丢失。",
   "draftDontSave": "不保存",
   "draftUntitledPrefix": "未命名",
-  "draftSaveFirstHint": "请先保存草稿后再使用 AI 旁路或历史版本。"
+  "draftSaveFirstHint": "请先保存草稿后再使用 AI 旁路或历史版本。",
+  "selectionBarLabel": "选中文本格式工具栏",
+  "selectionAiShort": "AI",
+  "selectionBlockType": "切换块样式",
+  "blockTextShort": "正文",
+  "blockListShort": "列表",
+  "blockOlShort": "编号",
+  "blockTodoShort": "待办",
+  "blockQuoteShort": "引用",
+  "fmtClear": "清除格式",
+  "fmtUnlink": "移除链接",
+  "fmtApplyLink": "应用链接",
+  "fmtMore": "更多操作",
+  "invalidLinkUrl": "请输入有效的链接地址"
 }
