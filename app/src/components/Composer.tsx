@@ -725,22 +725,6 @@ export function Composer({
         icon: 'refresh',
         apply: () => (clearSlash(), rpc(hostId, 'session.compact', { sessionId: info.id }).then(() => toast(t('compactingContext')), errorToast)),
       });
-    if (info.mode !== 'terminal' && !compact && !isBotMain)
-      builtin.splice(insertIdx + 1, 0, {
-        key: 'b-fork',
-        label: 'fork',
-        desc: t('forkSessionSlashDesc'),
-        group: 'Yi Console',
-        icon: 'branch',
-        apply: () => {
-          clearSlash();
-          void rpc<SessionInfo>(hostId, 'session.fork', { sessionId: info.id })
-            .then((forked) => {
-              if (forked?.id) navigate({ kind: 'session', hostId, sessionId: forked.id });
-            })
-            .catch(errorToast);
-        },
-      });
     if (info.mode !== 'terminal')
       builtin.splice(insertIdx + 1, 0, {
         key: 'b-clear',

@@ -1683,7 +1683,6 @@ pub(crate) fn strip_handoff_prefix(text: &str) -> &str {
         ("<yi-workspace-handoff>", "</yi-workspace-handoff>"),
         ("<yi-side-context>", "</yi-side-context>"),
         ("<yi-rewind-context>", "</yi-rewind-context>"),
-        ("<yi-fork-context>", "</yi-fork-context>"),
         ("<yi-session-naming>", "</yi-session-naming>"),
     ];
     let mut t = text.trim();

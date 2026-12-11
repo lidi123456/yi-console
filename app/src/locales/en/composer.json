@@ -34,7 +34,6 @@
   "failedToReadImage": "Failed to read image",
   "file": "File",
   "files": "Files",
-  "forkSessionSlashDesc": "Fork this conversation into a new parallel session",
   "hostNotConnected": "Host not connected",
   "image": "(Image)",
   "imageExceeds5mbMbPlease": "Image exceeds 5MB ({{v}}MB). Please compress before sending.",

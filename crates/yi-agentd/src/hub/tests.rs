@@ -7382,7 +7382,6 @@ fn rewind_truncates_events_restores_files_and_supports_undo_and_fork() {
     hub.emit("s-rw", 0, EventBody::UserMessage { text: "turn one".into(), images: vec![], origin: None });
     let seq1 = hub.info("s-rw").unwrap().last_seq;
     hub.emit("s-rw", 0, EventBody::AssistantText { id: "a1".into(), text: "answer one".into() });
-    let seq_a1 = hub.info("s-rw").unwrap().last_seq;
 
     // Capture base checkpoint for Turn 2
     let base_ref = "refs/yi/checkpoints/s-rw/t2-base";
@@ -7410,13 +7409,6 @@ fn rewind_truncates_events_restores_files_and_supports_undo_and_fork() {
             paths: vec!["app.txt".into()],
         });
     }
-
-    // Fork up through turn 1 assistant reply
-    let forked = hub.fork("s-rw", Some(seq_a1), false, None, None).unwrap();
-    assert_ne!(forked.id, "s-rw");
-    let forked_events = hub.backlog(&forked.id, 0).unwrap();
-    assert!(forked_events.iter().any(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "turn one")));
-    assert!(!forked_events.iter().any(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "turn two bad edit")));
 
     // Rewind to turn 2 with file restore
     let res = hub.rewind("s-rw", seq2, true).unwrap();

@@ -464,9 +464,6 @@
     "cliNotFound": "GitHub CLI (gh) or GitLab CLI (glab) was not found on this host",
     "timeout": "Forge CLI command timed out"
   },
-  "fork": {
-    "unsupportedSession": "Only structured chat sessions can be forked"
-  },
   "forward": {
     "daemonTooOld": "yi-agentd on {{name}} is too old to support port forwarding; please upgrade first",
     "invalidPort": "Invalid port",

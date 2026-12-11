@@ -2307,9 +2307,6 @@ pub mod methods {
     pub const SESSION_REWIND: &str = "session.rewind";
     /// Undo a recent workspace file restore performed by `session.rewind`: {sessionId, undoRef} -> {ok}
     pub const SESSION_REWIND_UNDO: &str = "session.rewindUndo";
-    /// Fork a session into a new top-level session through an optional `throughSeq` (optionally in a fresh worktree):
-    /// {sessionId, throughSeq?, worktree?, worktreeBase?, title?} -> SessionInfo
-    pub const SESSION_FORK: &str = "session.fork";
     /// {cwd, baseRef, endRef, diff?, paths?} -> {repo, baseRef, endRef, total?, files}: diff between two hidden checkpoint refs
     pub const GIT_REF_DIFF: &str = "git.refDiff";
     /// Inspect repo worktree config (`.yi/worktree.yaml` / `orca.yaml` + `.worktreeinclude`) and script trust state

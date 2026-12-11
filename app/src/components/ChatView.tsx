@@ -2490,7 +2490,6 @@ function ModernTurnFooter({
   onBringBack,
   onSelectText,
   onSaveNote,
-  onFork,
 }: {
   it: Item & { k: 'turn' };
   latest: boolean;
@@ -2499,7 +2498,6 @@ function ModernTurnFooter({
   onBringBack?: (text: string) => void;
   onSelectText?: (text: string) => void;
   onSaveNote?: (text: string) => void;
-  onFork?: (throughSeq: number, worktree: boolean) => void;
 }) {
   useLang();
   const u = it.usage;
@@ -2556,24 +2554,6 @@ function ModernTurnFooter({
               onClick={() => onSaveNote(it.text)}
             >
               <Icon name="note" size={14} />
-            </button>
-          )}
-          {onFork && (
-            <button
-              type="button"
-              className="m-act-btn"
-              title={t('forkFromReplyHint')}
-              aria-label={t('forkFromReply')}
-              onClick={() => onFork(it.seq, false)}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                openMenu(e, [
-                  { label: t('forkFromReply'), icon: 'branch', run: () => onFork(it.seq, false) },
-                  { label: t('forkIntoNewWorktree'), icon: 'git-worktree', run: () => onFork(it.seq, true) },
-                ]);
-              }}
-            >
-              <Icon name="branch" size={14} />
             </button>
           )}
           {onSelectText && (
@@ -2922,22 +2902,6 @@ export const ChatView = memo(function ChatView({
     };
   }, [inSubagentView, info?.id]);
 
-  const handleFork = async (throughSeq: number, worktree: boolean) => {
-    if (!hostId || !info) return;
-    try {
-      const forked = await rpc<SessionInfo>(hostId, 'session.fork', {
-        sessionId: info.id,
-        throughSeq,
-        worktree,
-      });
-      if (forked?.id) {
-        toast(worktree ? t('forkedIntoWorktreeToast') : t('forkedSessionToast'));
-        navigate({ kind: 'session', hostId, sessionId: forked.id });
-      }
-    } catch (e) {
-      errorToast(e);
-    }
-  };
   const liveThoughtStartLocal = earliestLiveStartLocal(liveThinkingMeta, clockOffsetMs);
   const busy = info && (info.status === 'running' || info.status === 'starting');
   const isBotChat = info?.bot?.role === 'bot';
@@ -3730,7 +3694,6 @@ export const ChatView = memo(function ChatView({
                   onOpenTurnDiff={onOpenTurnDiff}
                   onBringBack={onBringBack}
                   onSelectText={setSelectingText}
-                  onFork={!inSubagentView && hostId && info && info.mode === 'structured' && !info.sideChat && !info.review && !info.bot ? handleFork : undefined}
                   onSaveNote={(replyText) => {
                     const src = effectiveNotesSrc() ?? '';
                     const linkHost = hostId ? (src ? unmapHost(src, hostId) ?? hostId : hostId) : undefined;

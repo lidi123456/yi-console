@@ -577,7 +577,6 @@ where
                         | methods::PROXY_SET_HOSTS
                         | methods::FS_OPEN
                         | methods::SESSION_COMPUTER_USE
-                        | methods::SESSION_FORK
                         | methods::SESSION_REWIND
                         | methods::SESSION_REWIND_UNDO
                         | methods::GIT_WORKTREE_RUN_HOOK
@@ -789,7 +788,6 @@ fn grants_session_read(method: &str, p: &Value) -> bool {
         | methods::SESSION_IMAGE
         | methods::SESSION_TASK_EVENTS
         | methods::SESSION_LOG_FILE
-        | methods::SESSION_FORK
         | methods::HISTORY_LIST
         | methods::HISTORY_READ
         | methods::SEARCH_MESSAGES => true,
@@ -872,7 +870,6 @@ fn is_bot_session_control_rpc(hub: &Hub, method: &str, p: &Value) -> bool {
         | methods::SESSION_CLEAR
         | methods::SESSION_REWIND
         | methods::SESSION_REWIND_UNDO
-        | methods::SESSION_FORK
         | methods::SESSION_COMPACT
         | methods::SESSION_SET_PERMISSION_MODE
         | methods::SESSION_PERMISSION
@@ -2191,19 +2188,6 @@ async fn dispatch_inner(
             let undo_ref = s(&p, "undoRef")?.to_string();
             let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || hub2.rewind_undo(&sid, &undo_ref)).await??
-        }
-        SESSION_FORK => {
-            let sid = s(&p, "sessionId")?.to_string();
-            let through_seq = p["throughSeq"].as_i64();
-            let worktree = p["worktree"].as_bool().unwrap_or(false);
-            let worktree_base = p["worktreeBase"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
-            let title = p["title"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
-            let hub2 = hub.clone();
-            let info = tokio::task::spawn_blocking(move || {
-                hub2.fork(&sid, through_seq, worktree, worktree_base, title)
-            })
-            .await??;
-            serde_json::to_value(info)?
         }
         SESSION_COMPACT => {
             let sid = s(&p, "sessionId")?.to_string();

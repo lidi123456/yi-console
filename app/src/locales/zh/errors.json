@@ -464,9 +464,6 @@
     "cliNotFound": "当前主机未安装 GitHub CLI (gh) 或 GitLab CLI (glab)",
     "timeout": "代码托管 CLI 命令执行超时"
   },
-  "fork": {
-    "unsupportedSession": "仅支持分叉结构化对话会话"
-  },
   "forward": {
     "daemonTooOld": "{{name}} 上的 yi-agentd 版本太旧，不支持端口转发，请先升级",
     "invalidPort": "端口无效",

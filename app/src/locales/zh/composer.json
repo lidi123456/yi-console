@@ -33,7 +33,6 @@
   "failedToReadImage": "读取图片失败",
   "file": "文件",
   "files": "文件",
-  "forkSessionSlashDesc": "将当前对话分叉为一个平行新会话",
   "hostNotConnected": "主机未连接",
   "image": "（图片）",
   "imageExceeds5mbMbPlease": "图片超过 5MB（{{v}}MB），请压缩后再发",
