@@ -2,7 +2,9 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperti
 import { createPortal } from 'react-dom';
 import { useBack } from '../back';
 import { getT, useLang } from '../i18n';
-import { errorToast, toast } from '../store';
+import { focusComposerAtEnd, insertOrAppendComposerText } from '../composerState';
+import { rpcErrorDetail, rpcErrorKey } from '../rpcError';
+import { errorToast, skey as sessionKey, toast } from '../store';
 import { rpc } from '../transport';
 import { isHostSession, normDirPath, type SessionInfo } from '../types';
 import { isMobile } from '../util';
@@ -63,6 +65,7 @@ export interface CommitFileItem {
 export function CommitDialog({
   hostId,
   cwd,
+  sessionId,
   branch,
   defaultBranch,
   defaultPush = false,
@@ -72,6 +75,7 @@ export function CommitDialog({
 }: {
   hostId: string;
   cwd: string;
+  sessionId?: string;
   branch: string;
   defaultBranch?: string | null;
   defaultPush?: boolean;
@@ -92,7 +96,37 @@ export function CommitDialog({
   const [newBranch, setNewBranch] = useState('');
   const [pushAfter, setPushAfter] = useState(!!defaultPush);
   const [busy, setBusy] = useState(false);
+  const [generatingMsg, setGeneratingMsg] = useState(false);
+  const [hookError, setHookError] = useState<string | null>(null);
   const msgRef = useRef<HTMLTextAreaElement>(null);
+
+  const generateMessage = async () => {
+    if (generatingMsg || selected.size === 0) return;
+    setGeneratingMsg(true);
+    try {
+      const res = await rpc<{ message?: string }>(hostId, 'git.generateCommitMsg', {
+        cwd,
+        paths: [...selected],
+      });
+      if (res?.message) {
+        setMessage(res.message);
+        requestAnimationFrame(() => msgRef.current?.focus());
+      }
+    } catch (e) {
+      errorToast(e);
+    } finally {
+      setGeneratingMsg(false);
+    }
+  };
+
+  const fixHookWithAi = () => {
+    if (!sessionId || !hookError) return;
+    const key = sessionKey(hostId, sessionId);
+    insertOrAppendComposerText(key, tx('fixCommitHookPrompt', { output: hookError.slice(0, 4000) }));
+    focusComposerAtEnd(key);
+    onClose();
+    toast(tx('sentToComposerToast'));
+  };
 
   useEffect(() => {
     requestAnimationFrame(() => msgRef.current?.focus());
@@ -123,6 +157,7 @@ export function CommitDialog({
   const submit = async () => {
     if (!canSubmit) return;
     setBusy(true);
+    setHookError(null);
     try {
       if (createBranch && newBranch.trim()) {
         const targetBranch = newBranch.trim();
@@ -158,7 +193,12 @@ export function CommitDialog({
       onCommitted();
       onClose();
     } catch (e) {
-      errorToast(e);
+      if (rpcErrorKey(e) === 'git.commitHookFailed') {
+        const out = String(rpcErrorDetail(e)?.params?.hookOutput ?? (e instanceof Error ? e.message : String(e)));
+        setHookError(out);
+      } else {
+        errorToast(e);
+      }
       setBusy(false);
     }
   };
@@ -237,7 +277,19 @@ export function CommitDialog({
         </div>
 
         <label className="wp-review-field">
-          <span>{tx('commitMessageLabel')}</span>
+          <span className="wp-commit-msg-head">
+            <span>{tx('commitMessageLabel')}</span>
+            <button
+              type="button"
+              className="btn small ghost"
+              disabled={generatingMsg || selected.size === 0 || busy}
+              onClick={() => void generateMessage()}
+              title={tx('generateCommitMsgHint')}
+            >
+              <Icon name="sparkles" size={12} />
+              <span>{generatingMsg ? tx('generatingCommitMsg') : tx('generateCommitMsg')}</span>
+            </button>
+          </span>
           <textarea
             ref={msgRef}
             rows={3}
@@ -252,6 +304,22 @@ export function CommitDialog({
             }}
           />
         </label>
+
+        {hookError && (
+          <div className="wp-hook-err">
+            <div className="wp-hook-err-head">
+              <Icon name="alert" size={14} />
+              <strong>{tx('commitHookFailedTitle')}</strong>
+              {sessionId && (
+                <button type="button" className="btn small primary" onClick={fixHookWithAi}>
+                  <Icon name="sparkles" size={12} />
+                  <span>{tx('fixHookWithAi')}</span>
+                </button>
+              )}
+            </div>
+            <pre className="wp-hook-err-out mono">{hookError}</pre>
+          </div>
+        )}
 
         <label className="wp-commit-push-toggle">
           <input type="checkbox" checked={pushAfter} onChange={(e) => setPushAfter(e.target.checked)} />
@@ -466,6 +534,7 @@ export function BranchWorktreePopover({
   onDeleteBranch,
   onDeleteWorktree,
   onCleanupMergedWorktrees,
+  onManageWorktreeSpace,
   onFetch,
   onCopyPath,
   onClose,
@@ -495,6 +564,7 @@ export function BranchWorktreePopover({
   onDeleteBranch: (branch: string) => void;
   onDeleteWorktree: (wt: WorktreeEntry) => void;
   onCleanupMergedWorktrees: (candidates: WorktreeEntry[]) => void;
+  onManageWorktreeSpace?: () => void;
   onFetch: () => void;
   onCopyPath: (path: string) => void;
   onClose: () => void;
@@ -1456,6 +1526,22 @@ export function BranchWorktreePopover({
             <Icon name="plus" size={12} />
             <span>{tx('newBranch')}</span>
           </button>
+          {onManageWorktreeSpace && (
+            <>
+              <span className="wp-bw-foot-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className="wp-bw-foot-btn"
+                onClick={() => {
+                  onClose();
+                  onManageWorktreeSpace();
+                }}
+              >
+                <Icon name="git-worktree" size={12} />
+                <span>{tx('worktreeSpaceShort')}</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
     </div>,

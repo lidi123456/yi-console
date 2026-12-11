@@ -23,6 +23,7 @@ const tx = getT('filePanel');
 export function TabBar({
   hostId,
   file,
+  combinedDiffOpen,
   dirty,
   tabs,
   tabsRef,
@@ -61,6 +62,7 @@ export function TabBar({
 }: {
   hostId: string;
   file: OpenFile;
+  combinedDiffOpen?: boolean;
   dirty: boolean;
   tabs: string[];
   tabsRef: RefObject<HTMLDivElement | null>;
@@ -98,7 +100,7 @@ export function TabBar({
   copyRef: (path: string, isDir: boolean) => void;
 }) {
   const copy = async (text: string, ok: string = tx('pathCopied')) => toast((await writeClipboard(text)) ? ok : tx('couldNotCopy'));
-  const activeCommit = file.kind === 'commit' ? file.commit : null;
+  const activeCommit = combinedDiffOpen ? null : file.kind === 'commit' ? file.commit : null;
 
   return (
     <div className="wp-top wp-tabbar" onDoubleClick={(e) => e.target === e.currentTarget && newUntitled()}>
@@ -116,7 +118,7 @@ export function TabBar({
         onDoubleClick={(e) => e.target === e.currentTarget && newUntitled()}
       >
         {tabs.map((t) => {
-          const cur = t === file.path;
+          const cur = !combinedDiffOpen && t === file.path;
           if (isSideTab(t)) {
             const sinfo = sideTabInfo(t);
             const sattn = (sinfo?.pendingPermissions ?? 0) > 0 || sinfo?.status === 'waiting-permission';

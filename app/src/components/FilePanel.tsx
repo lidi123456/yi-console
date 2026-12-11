@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useBack } from '../back';
+import { focusComposerAtEnd, getComposerSnapshot, insertOrAppendComposerText, setComposerRefs, subscribeComposer } from '../composerState';
 import { deleteChatScrollState, deleteReviewPaneState } from '../chatScrollState';
 import { deleteDirtyDraft, getDirtyDraft, setDirtyDraft } from '../draftCache';
 import { getT, trErr, useLang } from '../i18n';
@@ -63,6 +64,9 @@ import {
   worktreeSlug,
   type WorktreeEntry,
 } from './GitOpsDialogs';
+import { CombinedDiffView } from './filepanel/CombinedDiffView';
+import { PrStatusBadge } from './PrDialogs';
+import { maybeApproveArchiveHook, openWorktreeSpaceModal, WorktreeHookBanner } from './WorktreeSpaceModal';
 import {
   adoptReviewFindings,
   deleteReviewMeta,
@@ -259,8 +263,14 @@ export function FilePanel({
   const tabsKey = standalone ? `wp-open-s-${hostId}/${sessionId}` : `wp-open-${hostId}/${cwd}`;
   const untitled = untitledStore(tabsKey);
   const [treeOpen, setTreeOpen] = useState(() => lsGet(treeOpenKey, true));
+  const treeOpenRef = useRef(treeOpen);
+  treeOpenRef.current = treeOpen;
+  const combinedDiffOpenRef = useRef(false);
+  const prevTreeBeforeCombinedRef = useRef<boolean | null>(null);
+  const userToggledTreeInCombinedRef = useRef(false);
   const setTree = useCallback(
     (open: boolean) => {
+      if (combinedDiffOpenRef.current) userToggledTreeInCombinedRef.current = true;
       lsSet(treeOpenKey, open);
       setTreeOpen(open);
     },
@@ -304,6 +314,14 @@ export function FilePanel({
   const hostSessions = useMemo(() => rawHostSessions ?? [], [rawHostSessions]);
   const sessInfo = useMemo(() => hostSessions.find((x) => x.id === sessionId), [hostSessions, sessionId]);
   const canSideChat = !standalone && !!sessInfo && sessInfo.mode === 'structured' && sessInfo.tool !== 'shell' && sessInfo.tool !== 'files' && sessInfo.tool !== 'browser' && !sessInfo.sideChat;
+  // Structured chat sessions with a mounted Composer (excludes Files/Shell/Browser/terminal mode)
+  const canAttachToChat =
+    !standalone &&
+    !!sessInfo &&
+    sessInfo.mode === 'structured' &&
+    sessInfo.tool !== 'shell' &&
+    sessInfo.tool !== 'files' &&
+    sessInfo.tool !== 'browser';
   const [bwOpen, setBwOpen] = useState(false);
   const bwBtnRef = useRef<HTMLButtonElement>(null);
   const [commitOpen, setCommitOpen] = useState(false);
@@ -311,7 +329,47 @@ export function FilePanel({
   const [preferCommitPush, setPreferCommitPush] = useState(() => lsGet('wp-prefer-commit-push', true));
   const [newWtOpen, setNewWtOpen] = useState(false);
   const [newWtBase, setNewWtBase] = useState<string | null>(null);
+  const [combinedDiffOpen, setCombinedDiffOpenState] = useState(false);
+  const setCombinedDiffOpen = useCallback((next: boolean | ((cur: boolean) => boolean)) => {
+    const cur = combinedDiffOpenRef.current;
+    const resolved = typeof next === 'function' ? next(cur) : next;
+    if (resolved === cur) return;
+    combinedDiffOpenRef.current = resolved;
+    setCombinedDiffOpenState(resolved);
+    if (resolved) {
+      prevTreeBeforeCombinedRef.current = treeOpenRef.current;
+      userToggledTreeInCombinedRef.current = false;
+      setTreeOpen(false);
+    } else {
+      if (!userToggledTreeInCombinedRef.current && prevTreeBeforeCombinedRef.current !== null) {
+        setTreeOpen(prevTreeBeforeCombinedRef.current);
+      }
+      prevTreeBeforeCombinedRef.current = null;
+      userToggledTreeInCombinedRef.current = false;
+    }
+  }, []);
+  const [prRefreshTick, setPrRefreshTick] = useState(0);
+  const [conflictStatus, setConflictStatus] = useState<{ inConflict: boolean; operation?: string | null; files: string[] } | null>(null);
   const [reviewPreset, setReviewPreset] = useState<ReviewLaunchPreset | null>(null);
+  const composerSnap = useSyncExternalStore(
+    useCallback((cb: () => void) => subscribeComposer(sessionKey, cb), [sessionKey]),
+    () => getComposerSnapshot(sessionKey),
+    () => getComposerSnapshot(sessionKey),
+  );
+  const humanReviewRefs = useMemo(
+    () => composerSnap.refs.filter((r) => r.kind === 'review' && !r.reviewSource),
+    [composerSnap.refs],
+  );
+  const refreshConflictStatus = useCallback(() => {
+    if (!visible || !hostId || !cwd) return;
+    rpc<{ inConflict?: boolean; operation?: string | null; files?: string[] }>(hostId, 'git.conflictStatus', { cwd })
+      .then((res) =>
+        setConflictStatus(
+          res?.inConflict ? { inConflict: true, operation: res.operation ?? null, files: res.files ?? [] } : null,
+        ),
+      )
+      .catch(() => setConflictStatus(null));
+  }, [visible, hostId, cwd]);
   const refreshCurDiff = useRef(() => {});
   const revalidateActiveRef = useRef<(cached: OpenDiskFile, quiet?: boolean, reqPath?: string) => Promise<void>>(async () => {});
   const { nextFileRev, dropCachedFile, clearFileCache, putCachedFile, getCachedFile, hasCachedFile } = useFileCache();
@@ -362,6 +420,9 @@ export function FilePanel({
     onSwitchCwd,
     refreshCurDiff,
   });
+  useEffect(() => {
+    refreshConflictStatus();
+  }, [refreshConflictStatus, git?.head, git?.files.size]);
   const [pushing, setPushing] = useState(false);
   const [fetching, setFetching] = useState(false);
   const [gitBusy, setGitBusy] = useState(false);
@@ -409,8 +470,12 @@ export function FilePanel({
   >(async () => 'failed');
   const fileRef = useRef(file);
   fileRef.current = file;
+  const mruTabsRef = useRef<string[]>([]);
   const commitFile = (next: OpenFile | null) => {
     fileRef.current = next;
+    if (next?.path) {
+      mruTabsRef.current = [next.path, ...mruTabsRef.current.filter((p) => p !== next.path)].slice(0, 40);
+    }
     setFile(next);
   };
   const clearActiveFile = () => {
@@ -1360,6 +1425,7 @@ export function FilePanel({
     at?: Omit<GotoTarget, 'n'>,
     opts?: { skipHistory?: boolean; comparePath?: string; quiet?: boolean },
   ): Promise<'opened' | 'cancelled' | 'failed'> => {
+    setCombinedDiffOpen(false);
     const seq = ++openSeqRef.current;
     setOpeningPath(null);
     const rawPath = unverbatim(path0);
@@ -2021,7 +2087,7 @@ export function FilePanel({
   }, []);
   const emptyPane = desktop && !file;
   // The panel is wide whenever the preview area shows (a file is open, or the empty placeholder on desktop)
-  const paneShown = !!file || emptyPane;
+  const paneShown = !!file || emptyPane || combinedDiffOpen;
   useEffect(() => onFileOpen?.(paneShown), [paneShown]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Remember opened files (per host + working directory; Files sessions per session) and restore the tabs and current file next time the panel opens
@@ -2828,12 +2894,26 @@ export function FilePanel({
     setCommitOpen(true);
   };
 
-  const doPush = async () => {
+  const doPush = async (forceWithLease = false) => {
     if (pushing || gitBusy || !git) return;
+    if (forceWithLease) {
+      const ok = await askConfirm({
+        title: tx('forcePushLeaseConfirmTitle'),
+        message: tx('forcePushLeaseConfirmMsg', { branch: git.branch || 'HEAD' }),
+        okText: tx('forcePushLeaseAction'),
+        danger: true,
+      });
+      if (!ok) return;
+    }
     setPushing(true);
     try {
-      const r = await rpc<{ branch: string; remote: string }>(hostId, 'git.push', { cwd, setUpstream: true });
+      const r = await rpc<{ branch: string; remote: string }>(hostId, 'git.push', {
+        cwd,
+        setUpstream: true,
+        forceWithLease,
+      });
       toast(tx('pushedBranch', { branch: r.branch, remote: r.remote }));
+      setPrRefreshTick((n) => n + 1);
       refreshGitAll(bwOpen);
     } catch (e) {
       errorToast(e);
@@ -2997,12 +3077,21 @@ export function FilePanel({
     if (!ok) return;
     setGitBusy(true);
     try {
-      const r = await rpc<{ alreadyUpToDate?: boolean }>(hostId, 'git.merge', { cwd, source: sourceBranch });
-      toast(
-        r?.alreadyUpToDate
-          ? tx('mergeAlreadyUpToDateToast', { source: sourceBranch, target: git.branch || 'HEAD' })
-          : tx('mergedBranchToast', { source: sourceBranch, target: git.branch || 'HEAD' }),
-      );
+      const r = await rpc<{ alreadyUpToDate?: boolean; conflicts?: boolean; files?: string[] }>(hostId, 'git.merge', {
+        cwd,
+        source: sourceBranch,
+        keepConflicts: true,
+      });
+      if (r?.conflicts) {
+        toast(tx('gitConflictsDetectedToast', { count: r.files?.length ?? 0 }), 'error');
+        refreshConflictStatus();
+      } else {
+        toast(
+          r?.alreadyUpToDate
+            ? tx('mergeAlreadyUpToDateToast', { source: sourceBranch, target: git.branch || 'HEAD' })
+            : tx('mergedBranchToast', { source: sourceBranch, target: git.branch || 'HEAD' }),
+        );
+      }
       refreshGitAll(true);
     } catch (err) {
       errorToast(err);
@@ -3021,14 +3110,57 @@ export function FilePanel({
     if (!ok) return;
     setGitBusy(true);
     try {
-      await rpc(hostId, 'git.rebase', { cwd, onto });
-      toast(tx('rebasedBranchToast', { branch: git.branch || 'HEAD', onto }));
+      const r = await rpc<{ conflicts?: boolean; files?: string[] }>(hostId, 'git.rebase', {
+        cwd,
+        onto,
+        keepConflicts: true,
+      });
+      if (r?.conflicts) {
+        toast(tx('gitConflictsDetectedToast', { count: r.files?.length ?? 0 }), 'error');
+        refreshConflictStatus();
+      } else {
+        toast(tx('rebasedBranchToast', { branch: git.branch || 'HEAD', onto }));
+      }
       refreshGitAll(true);
     } catch (err) {
       errorToast(err);
     } finally {
       setGitBusy(false);
     }
+  };
+
+  const doAbortConflict = async () => {
+    if (gitBusy) return;
+    const ok = await askConfirm({
+      title: tx('abortConflictConfirmTitle'),
+      message: tx('abortConflictConfirmMsg'),
+      okText: tx('abortConflictBtn'),
+      danger: true,
+    });
+    if (!ok) return;
+    setGitBusy(true);
+    try {
+      await rpc(hostId, 'git.conflictAbort', { cwd });
+      toast(tx('conflictAbortedToast'));
+      setConflictStatus(null);
+      refreshGitAll(true);
+    } catch (err) {
+      errorToast(err);
+    } finally {
+      setGitBusy(false);
+    }
+  };
+
+  const resolveConflictsWithAi = () => {
+    if (standalone || !conflictStatus?.inConflict) return;
+    const filesText = conflictStatus.files.join('\n- ');
+    const prompt = tx('resolveConflictsAiPrompt', {
+      op: conflictStatus.operation || 'merge',
+      files: filesText ? `- ${filesText}` : '',
+    });
+    insertOrAppendComposerText(sessionKey, prompt);
+    focusComposerAtEnd(sessionKey);
+    toast(tx('sentToComposerToast'));
   };
 
   const doCompareBranch = (branch: string) => {
@@ -3125,11 +3257,13 @@ export function FilePanel({
     const fallbackCwd = baseCwd && norm(baseCwd) !== norm(wt.path) ? baseCwd : mainWt && norm(mainWt.path) !== norm(wt.path) ? mainWt.path : cwd;
     const force = dirtyCount > 0 || hasRunning;
     try {
+      const approveArchiveSha256 = await maybeApproveArchiveHook(hostId, fallbackCwd);
       await rpc(hostId, 'git.worktreeRemove', {
         cwd: fallbackCwd,
         path: wt.path,
         force,
         deleteBranch: !!wt.merged,
+        approveArchiveSha256,
       });
       toast(tx('deletedWorktreeToast', { name: label }));
       if (isViewingTarget && onSwitchCwd && norm(fallbackCwd) !== norm(cwd)) {
@@ -3484,7 +3618,7 @@ export function FilePanel({
   };
   const pushReviewComment = (
     targetPath: string,
-    snip: { kind: 'diff' | 'code'; fromLine: number; toLine: number; added?: number; deleted?: number; content: string },
+    snip: { kind: 'diff' | 'code'; fromLine: number; toLine: number; side?: 'a' | 'b' | 'del-file'; added?: number; deleted?: number; content: string },
     comment: string,
     commitHash?: string,
   ) => {
@@ -3500,6 +3634,7 @@ export function FilePanel({
         untitled: unt || undefined,
         fromLine: snip.fromLine,
         toLine: snip.toLine,
+        diffSide: snip.side === 'a' ? 'a' : undefined,
         added: snip.added,
         deleted: snip.deleted,
         comment,
@@ -3638,7 +3773,23 @@ export function FilePanel({
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || getState().palette) return;
+      // Ctrl+Tab / Ctrl+Shift+Tab: MRU tab switcher across open FilePanel tabs
+      if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Tab') {
+        const list = openTabsRef.current;
+        if (list.length >= 2) {
+          e.preventDefault();
+          const curPath = fileRef.current?.path;
+          const mru = mruTabsRef.current.filter((p) => list.includes(p));
+          const ordered = [...mru, ...list.filter((p) => !mru.includes(p))];
+          const nextPath = e.shiftKey
+            ? ordered[ordered.length - 1]
+            : ordered.find((p) => p !== curPath) ?? ordered[0];
+          if (nextPath) void openFileInternalRef.current(nextPath, isDiffTab(nextPath));
+        }
+        return;
+      }
       if (!(e.ctrlKey || e.metaKey)) return;
+      if (getState().palette || document.querySelector('.modal-bg, .dlg-bg, .palette-scrim')) return;
       const k = e.key.toLowerCase();
       if (e.altKey) {
         if (!e.shiftKey && (k === 'n' || e.code === 'KeyN')) {
@@ -3652,13 +3803,21 @@ export function FilePanel({
       e.preventDefault();
       openQuick(m);
     };
+    const onGlobalQuick = (e: Event) => {
+      const d = (e as CustomEvent<{ hostId?: string; sessionId?: string; mode?: QuickMode }>).detail;
+      if (d?.hostId && d.hostId !== hostId) return;
+      if (d?.sessionId && d.sessionId !== sessionId) return;
+      openQuick(d?.mode ?? '');
+    };
     window.addEventListener('keydown', onNavKey, true);
     window.addEventListener('keydown', onKey);
+    window.addEventListener('yi-console:open-quick', onGlobalQuick);
     return () => {
       window.removeEventListener('keydown', onNavKey, true);
       window.removeEventListener('keydown', onKey);
+      window.removeEventListener('yi-console:open-quick', onGlobalQuick);
     };
-  }, [visible, openQuick]);
+  }, [visible, openQuick, hostId, sessionId]);
 
   const conflictMenu = (e: React.MouseEvent<HTMLElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -3867,6 +4026,7 @@ export function FilePanel({
       if (!takeOpenChanges(hostId, sessionId)) return;
       const reqTurn = takeOpenTurn(hostId, sessionId);
       forChanges.current = true;
+      setCombinedDiffOpen(false);
       pickView('changes');
       if (reqTurn != null) {
         autoOpenTurnRef.current = reqTurn;
@@ -3891,7 +4051,7 @@ export function FilePanel({
     const first = [...turnDiff.files.values()][0];
     if (first) void openFileRef.current(first.path, true);
   }, [diffScope, activeTurnCkpt, turnDiff]);
-  const showTree = treeOpen || !file;
+  const showTree = treeOpen || (!file && !combinedDiffOpen);
   const pageVisible = usePageVisible();
   const [narrowViewport, setNarrowViewport] = useState(() =>
     typeof window !== 'undefined' && typeof window.matchMedia === 'function'
@@ -3919,6 +4079,7 @@ export function FilePanel({
   }, [hostId, cwd, git, gitLoading]);
   // On mobile, after opening a file from the tree, back returns to the tree first; pressing again closes the whole file panel
   useBack(visible && !!file && !treeOpen && narrowViewport, () => setTreeOpen(true));
+  useBack(visible && combinedDiffOpen, () => setCombinedDiffOpen(false));
   useBack(visible && quick !== null, () => setQuick(null));
   const fileDiff = file ? diffOf(file.path) : null;
   const fileSessionDiffs = file ? sessionDiffsOf(file.path) : [];
@@ -4167,43 +4328,100 @@ export function FilePanel({
             setHighlightedFindingId(id);
             setGoto({ line, n: Date.now() });
           }}
-          inlineReviews={
-            showInlineReviews && activeReviewId
-              ? fileIssues.map((it) => ({ id: it.id, line: it.line ?? 1, severity: it.severity, title: it.title }))
-              : undefined
-          }
+          inlineReviews={(() => {
+            const targetPaths = new Set([
+              normalizeReviewPath(displayRefPath(refPath, commitHash)),
+              normalizeReviewPath(rel(refPath)),
+              normalizeReviewPath(refPath),
+            ]);
+            const humanHere = standalone
+              ? []
+              : humanReviewRefs
+                  .filter((r) => targetPaths.has(normalizeReviewPath(r.path)) && (r.commit ?? '') === (commitHash ?? ''))
+                  .map((r) => ({
+                    id: `human:${r.id}`,
+                    line: r.fromLine || 1,
+                    side: r.diffSide,
+                    severity: 'low' as const,
+                    title: r.comment || '',
+                  }));
+            const aiHere =
+              showInlineReviews && activeReviewId
+                ? fileIssues.map((it) => ({ id: it.id, line: it.line ?? 1, severity: it.severity, title: it.title }))
+                : [];
+            const merged = [...aiHere, ...humanHere];
+            return merged.length > 0 ? merged : undefined;
+          })()}
           reviewMarkers={
             activeReviewId && fileIssues.length > 0
               ? fileIssues.map((it) => ({ id: it.id, line: it.line ?? 1, severity: it.severity, title: it.title }))
               : undefined
           }
-          renderInlineReview={
-            showInlineReviews && activeReviewId
-              ? (fid) => {
-                  const it = fileIssuesById.get(fid);
-                  if (!it || !activeReviewInfo) return null;
-                  return (
-                    <ReviewInlineWidget
-                      hostId={hostId}
-                      parentSessionId={sessionId}
-                      reviewSessionId={activeReviewId}
-                      tool={activeReviewInfo.tool}
-                      issue={it}
-                      disposition={getFindingDisposition(hostId, activeReviewId, it.id)}
-                      thread={activeReviewThreads.get(it.id) ?? []}
-                      streamingText={activeReviewStream?.findingId === it.id ? activeReviewStream.liveText : undefined}
-                      busy={activeReviewBusy}
-                      connected={connected}
-                      pendingPerms={activeReviewPendingPerms}
-                      onAnswerPerm={answerActiveReviewPerm}
-                      highlighted={highlightedFindingId === it.id}
-                      commitHash={commitHash}
-                      onOpenSideChat={() => void openFile(sideTabPath(activeReviewId))}
-                    />
-                  );
-                }
-              : undefined
-          }
+          renderInlineReview={(fid) => {
+            if (fid.startsWith('human:')) {
+              const refId = fid.slice(6);
+              const hr = humanReviewRefs.find((r) => r.id === refId);
+              if (!hr) return null;
+              return (
+                <div className="human-inline-review">
+                  <div className="human-inline-review-head">
+                    <Icon name="comment" size={12} />
+                    <strong>{tx('myInlineReviewLabel')}</strong>
+                    <span className="muted small mono">L{hr.fromLine}{hr.toLine > hr.fromLine ? `-${hr.toLine}` : ''}</span>
+                    <div className="grow" />
+                    <button
+                      type="button"
+                      className="btn small ghost"
+                      onClick={async () => {
+                        const next = (
+                          await askText({
+                            title: tx('editInlineReviewTitle'),
+                            label: `${hr.path}:${hr.fromLine}`,
+                            value: hr.comment ?? '',
+                          })
+                        )?.trim();
+                        if (next) {
+                          setComposerRefs(sessionKey, (cur) => cur.map((x) => (x.id === hr.id ? { ...x, comment: next } : x)));
+                        }
+                      }}
+                    >
+                      <Icon name="edit" size={11} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn small ghost"
+                      onClick={() => setComposerRefs(sessionKey, (cur) => cur.filter((x) => x.id !== hr.id))}
+                    >
+                      <Icon name="x" size={11} />
+                    </button>
+                  </div>
+                  <div className="human-inline-review-body">{hr.comment}</div>
+                </div>
+              );
+            }
+            if (!showInlineReviews || !activeReviewId) return null;
+            const it = fileIssuesById.get(fid);
+            if (!it || !activeReviewInfo) return null;
+            return (
+              <ReviewInlineWidget
+                hostId={hostId}
+                parentSessionId={sessionId}
+                reviewSessionId={activeReviewId}
+                tool={activeReviewInfo.tool}
+                issue={it}
+                disposition={getFindingDisposition(hostId, activeReviewId, it.id)}
+                thread={activeReviewThreads.get(it.id) ?? []}
+                streamingText={activeReviewStream?.findingId === it.id ? activeReviewStream.liveText : undefined}
+                busy={activeReviewBusy}
+                connected={connected}
+                pendingPerms={activeReviewPendingPerms}
+                onAnswerPerm={answerActiveReviewPerm}
+                highlighted={highlightedFindingId === it.id}
+                commitHash={commitHash}
+                onOpenSideChat={() => void openFile(sideTabPath(activeReviewId))}
+              />
+            );
+          }}
         />
       </div>
     );
@@ -4281,10 +4499,46 @@ export function FilePanel({
     [uncommittedKeys, git],
   );
 
+  const combinedRefreshSeqRef = useRef(0);
+  const combinedRefreshRev = useMemo(
+    () => String(++combinedRefreshSeqRef.current),
+    [git, branchDiff, turnDiff, diffScope, effBranchBase, activeTurnCkpt?.endRef],
+  );
+  const combinedDiffEntries = useMemo(
+    () =>
+      allChanged
+        .map((k) => activeChangesGit?.files.get(k))
+        .filter((f): f is GitFile => !!f)
+        .map((f) => {
+          const abs = relOpen(f.rel);
+          return {
+            rel: f.rel,
+            abs,
+            refPath: displayRefPath(abs),
+            status: f.status,
+            added: f.added,
+            deleted: f.deleted,
+            oldPath: f.oldPath,
+          };
+        }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allChanged, activeChangesGit, root],
+  );
+  const combinedInitialDiffs = useMemo(() => {
+    const out: Record<string, string | null> = {};
+    for (const f of combinedDiffEntries) {
+      const g = activeChangesGit?.files.get(diskNorm(f.abs));
+      const d = g?.diff || fileDiffs[diffCacheKey(f.abs)];
+      if (d != null) out[f.rel] = d;
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [combinedDiffEntries, activeChangesGit, fileDiffs, diffScope, branchDiff?.mergeBase, activeTurnCkpt?.baseRef, activeTurnCkpt?.endRef]);
+
   // Changes view with nothing uncommitted: the commit history box below takes the remaining height
   const histGrow = view === 'changes' && !!git && gitReady && cRows.length === 0;
   const tree = (
-    <div className="wp-side" ref={sideRef} style={file || emptyPane ? { width: treeW } : undefined}>
+    <div className="wp-side" ref={sideRef} style={paneShown ? { width: treeW } : undefined}>
       <div className="wp-side-head">
         <div className="wp-views" role="tablist" aria-label={tx('fileViews')}>
           {viewTab('all', tx('files'))}
@@ -4344,6 +4598,15 @@ export function FilePanel({
               <Icon name="down" size={10} />
             </button>
             <div className="grow" />
+            <WorktreeHookBanner hostId={hostId} cwd={cwd} />
+            <PrStatusBadge
+              hostId={hostId}
+              cwd={cwd}
+              sessionId={standalone ? undefined : sessionId}
+              branch={git.branch}
+              defaultBranch={effDefaultBranch}
+              onRefreshTrigger={prRefreshTick}
+            />
             {onSwitchCwd && isOtherWorktree && baseCwd && (
               <button
                 type="button"
@@ -4518,6 +4781,17 @@ export function FilePanel({
               </div>
               <div className="wp-scope-right">
                 {totals && changed.length > 0 && <LineStat a={totals.a} d={totals.d} />}
+                {combinedDiffEntries.length > 0 && (
+                  <button
+                    type="button"
+                    className={`icon-btn wp-scope-act ${combinedDiffOpen ? 'active' : ''}`}
+                    title={tx('combinedDiffTitle')}
+                    aria-label={tx('combinedDiffTitle')}
+                    onClick={() => setCombinedDiffOpen((v) => !v)}
+                  >
+                    <Icon name="layers" size={13} />
+                  </button>
+                )}
                 {diffScope === 'uncommitted' && uncommittedKeys.length > 0 && (
                   <button
                     type="button"
@@ -4528,6 +4802,31 @@ export function FilePanel({
                     onClick={discardAllUncommitted}
                   >
                     <Icon name="rotate-l" size={13} />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+          {view === 'changes' && conflictStatus?.inConflict && (
+            <div className="wp-conflict-banner" role="alert">
+              <div className="wp-conflict-head">
+                <Icon name="alert" size={13} />
+                <strong>{tx('gitConflictBannerTitle', { op: conflictStatus.operation || 'merge', count: conflictStatus.files.length })}</strong>
+              </div>
+              {conflictStatus.files.length > 0 && (
+                <div className="wp-conflict-files mono small">
+                  {conflictStatus.files.slice(0, 6).join(', ')}
+                  {conflictStatus.files.length > 6 ? ` +${conflictStatus.files.length - 6}` : ''}
+                </div>
+              )}
+              <div className="wp-conflict-acts">
+                <button type="button" className="btn small" disabled={gitBusy} onClick={() => void doAbortConflict()}>
+                  {tx('abortConflictBtn')}
+                </button>
+                {!standalone && (
+                  <button type="button" className="btn small primary" onClick={resolveConflictsWithAi}>
+                    <Icon name="sparkles" size={12} />
+                    <span>{tx('resolveWithAiBtn')}</span>
                   </button>
                 )}
               </div>
@@ -4838,7 +5137,23 @@ export function FilePanel({
                   icon: 'upload',
                   hint: aheadCount > 0 ? `↑${aheadCount}` : undefined,
                   disabled: busyDock,
-                  run: () => void doPush(),
+                  run: () => void doPush(false),
+                },
+                ...(aheadCount > 0 && behindCount > 0
+                  ? [
+                      {
+                        label: tx('forcePushLeaseAction'),
+                        icon: 'upload',
+                        danger: true,
+                        disabled: busyDock,
+                        run: () => void doPush(true),
+                      },
+                    ]
+                  : []),
+                {
+                  label: tx('worktreeSpaceMenuBtn'),
+                  icon: 'git-worktree',
+                  run: () => openWorktreeSpaceModal(hostId),
                 },
                 {
                   label: tx('pullSyncAction'),
@@ -5101,7 +5416,7 @@ export function FilePanel({
   ) : file.kind === 'web' && isAiTab(file.path) ? (
     <AiBrowserPane hostId={hostId} sessionId={aiTabSession(file.path)} />
   ) : file.kind === 'web' ? (
-    <BrowserPane hostId={hostId} root={root ?? cwd} tab={file.path} onNavigate={(t) => navigateWeb(file.path, t)} sessionId={sessionId} onOpenTab={(t) => openFile(t)} />
+    <BrowserPane hostId={hostId} root={root ?? cwd} tab={file.path} onNavigate={(t) => navigateWeb(file.path, t)} sessionId={canAttachToChat ? sessionId : undefined} onOpenTab={(t) => openFile(t)} />
   ) : html && preview && viewing === 'file' ? (
     <BrowserPane hostId={hostId} root={root ?? cwd} tab={`${WEB_PREFIX}file:${file.path}`} reload={file.kind === 'text' ? file.modified : undefined} onNavigate={(t) => openFile(t)} />
   ) : viewing === 'compare' && full ? (
@@ -5265,7 +5580,7 @@ export function FilePanel({
 
   return (
     <aside
-      className={`file-panel ${fullscreen ? 'full' : ''} ${file || emptyPane ? '' : 'browse'} ${standalone ? 'standalone' : ''} ${visible ? '' : 'wp-hidden'}`}
+      className={`file-panel ${fullscreen ? 'full' : ''} ${paneShown ? '' : 'browse'} ${standalone ? 'standalone' : ''} ${visible ? '' : 'wp-hidden'}`}
       style={{ '--tree-w': `${treeW}px` } as React.CSSProperties}
       onMouseDown={(e) => {
         if (hasFileNav && (e.button === 3 || e.button === 4)) {
@@ -5288,6 +5603,16 @@ export function FilePanel({
             {baseName(root ?? cwd) || root || cwd}
           </span>
           <div className="grow" />
+          {combinedDiffOpen && (
+            <button
+              type="button"
+              className={`icon-btn ${treeOpen ? 'active' : ''}`}
+              title={treeOpen ? tx('hideFileTree') : tx('showFileTree')}
+              onClick={() => setTree(!treeOpen)}
+            >
+              <Icon name="fileTree" size={14} />
+            </button>
+          )}
           <button
             className="icon-btn"
             title={canSideChat ? tx('sideChatPlusTip') : tx('openWebPageNewBrowser')}
@@ -5301,6 +5626,7 @@ export function FilePanel({
         <TabBar
           hostId={hostId}
           file={file}
+          combinedDiffOpen={combinedDiffOpen}
           dirty={dirty}
           tabs={tabs}
           tabsRef={tabsRef}
@@ -5345,7 +5671,7 @@ export function FilePanel({
         />
       )}
 
-      {file?.kind === 'commit' && (
+      {!combinedDiffOpen && file?.kind === 'commit' && (
         <div className="wp-head">
           {navBtns}
           {file.commit.baseHash ? (
@@ -5390,12 +5716,12 @@ export function FilePanel({
           </div>
         </div>
       )}
-      {file?.kind === 'commit' && !file.commit.baseHash && commitInfo && (
+      {!combinedDiffOpen && file?.kind === 'commit' && !file.commit.baseHash && commitInfo && (
         <div className="wp-commit-detail">
           <CommitDetails hash={file.commit.hash} author={file.commit.author} time={file.commit.time} message={file.commit.message} />
         </div>
       )}
-      {isWorkspaceFileTab(file) && (
+      {!combinedDiffOpen && isWorkspaceFileTab(file) && (
         <div className="wp-head">
           {navBtns}
           {compare ? (
@@ -5513,7 +5839,7 @@ export function FilePanel({
       )}
 
       <div className="wp-body" ref={bodyRef}>
-        {file && (
+        {!combinedDiffOpen && file && (
           <div className="wp-main" ref={mainRef}>
             {secondPane ? (
               <div className="wp-panes">
@@ -5532,7 +5858,28 @@ export function FilePanel({
             )}
           </div>
         )}
-        {emptyPane && (
+        {combinedDiffOpen && git && (
+          <div className="wp-main">
+            <CombinedDiffView
+              hostId={hostId}
+              cwd={cwd}
+              sessionId={canAttachToChat ? sessionId : undefined}
+              scope={diffScope}
+              branchBase={effBranchBase}
+              turnBaseRef={activeTurnCkpt?.baseRef}
+              turnEndRef={activeTurnCkpt?.endRef ?? undefined}
+              refreshRev={combinedRefreshRev}
+              entries={combinedDiffEntries}
+              initialDiffs={combinedInitialDiffs}
+              onOpenSingleFile={(absPath) => {
+                setCombinedDiffOpen(false);
+                void openFile(absPath, true);
+              }}
+              onClose={() => setCombinedDiffOpen(false)}
+            />
+          </div>
+        )}
+        {!combinedDiffOpen && emptyPane && (
           <div className="wp-main wp-empty" onDoubleClick={newUntitled}>
             <Icon name="file" size={28} />
             <div>
@@ -5553,7 +5900,7 @@ export function FilePanel({
         )}
         {showTree && (
           <>
-            {(file || emptyPane) && (
+            {paneShown && (
               <div
                 className="wp-split hide-mobile"
                 title={tx('dragToResizeDoubleClick')}
@@ -5599,11 +5946,15 @@ export function FilePanel({
         <CommitDialog
           hostId={hostId}
           cwd={cwd}
+          sessionId={standalone ? undefined : sessionId}
           branch={git.branch}
           defaultBranch={branchesInfo?.defaultBranch ?? wtDefaultBranch}
           defaultPush={commitDefaultPush}
           files={commitFiles}
-          onCommitted={() => refreshGitAll(true)}
+          onCommitted={() => {
+            setPrRefreshTick((n) => n + 1);
+            refreshGitAll(true);
+          }}
           onClose={() => setCommitOpen(false)}
         />
       )}
@@ -5674,6 +6025,7 @@ export function FilePanel({
           onDeleteBranch={(br) => void doDeleteBranch(br)}
           onDeleteWorktree={(wt) => void doDeleteWorktree(wt)}
           onCleanupMergedWorktrees={(candidates) => void doCleanupMergedWorktrees(candidates)}
+          onManageWorktreeSpace={() => openWorktreeSpaceModal(hostId)}
           onFetch={() => void doFetch()}
           onCopyPath={(p) => void copy(p)}
           onClose={() => setBwOpen(false)}

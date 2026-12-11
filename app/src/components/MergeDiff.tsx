@@ -69,6 +69,7 @@ const CTX_LINES = 3;
 export interface InlineReviewPlacement {
   id: string;
   line: number;
+  side?: 'a' | 'b';
   severity?: 'high' | 'medium' | 'low';
   title?: string;
 }
@@ -367,6 +368,7 @@ export interface DiffSnippet {
   kind: 'diff' | 'code';
   fromLine: number;
   toLine: number;
+  side?: 'a' | 'b' | 'del-file';
   added?: number;
   deleted?: number;
   content: string;
@@ -503,12 +505,13 @@ function extractSelectionSnippet(
       } else lines.push(` ${docA.line(l).text}`);
     }
     if (!deleted) {
-      return { kind: 'code', fromLine, toLine, content: docA.sliceString(docA.line(fromLine).from, docA.line(toLine).to) };
+      return { kind: 'code', fromLine, toLine, side: 'a', content: docA.sliceString(docA.line(fromLine).from, docA.line(toLine).to) };
     }
     return {
       kind: 'diff',
       fromLine,
       toLine,
+      side: 'a',
       deleted,
       content: [`@@ -${fromLine},${toLine - fromLine + 1} @@`, ...lines].join('\n'),
     };
@@ -667,7 +670,7 @@ export const MergeDiff = forwardRef<
     }
   };
   const inlineItems = useMemo(() => inlineReviews ?? [], [inlineReviews]);
-  const inlineKey = useMemo(() => inlineItems.map((x) => `${x.id}@${x.line}`).join('|'), [inlineItems]);
+  const inlineKey = useMemo(() => inlineItems.map((x) => `${x.id}@${x.line}:${x.side ?? 'b'}`).join('|'), [inlineItems]);
   const inlineItemsRef = useRef<InlineReviewPlacement[]>(inlineItems);
   inlineItemsRef.current = inlineItems;
 
@@ -1358,14 +1361,29 @@ export const MergeDiff = forwardRef<
   useEffect(() => {
     const l = live.current;
     if (!l) return;
-    const reviewView = l.kind === 'split' ? l.b : l.view;
-    reviewView.dispatch({
-      effects: setInlineReviewsEffect.of({
-        items: inlineItemsRef.current,
-        mount: mountSlot,
-        unmount: unmountSlot,
-      }),
-    });
+    if (l.kind === 'split') {
+      const sideA = inlineItemsRef.current.filter((it) => it.side === 'a');
+      const sideB = inlineItemsRef.current.filter((it) => it.side !== 'a');
+      l.a.dispatch({
+        effects: setInlineReviewsEffect.of({ items: sideA, mount: mountSlot, unmount: unmountSlot }),
+      });
+      l.b.dispatch({
+        effects: setInlineReviewsEffect.of({ items: sideB, mount: mountSlot, unmount: unmountSlot }),
+      });
+    } else {
+      // In unified mode `l.view` renders docB, so never mis-anchor old-side (`side === 'a'`) line numbers onto docB.
+      const items =
+        l.kind === 'unified'
+          ? inlineItemsRef.current.filter((it) => it.side !== 'a')
+          : inlineItemsRef.current;
+      l.view.dispatch({
+        effects: setInlineReviewsEffect.of({
+          items,
+          mount: mountSlot,
+          unmount: unmountSlot,
+        }),
+      });
+    }
   }, [inlineKey, docKey, layout, emptyReadOnly, deletedFile]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -1441,7 +1459,7 @@ export const MergeDiff = forwardRef<
       phrasesComp.current.of(phrases()),
       wrapComp.current.of(wrapRef.current ? EditorView.lineWrapping : []),
       langComp.current.of([]),
-      ...(selSide !== 'a' ? [inlineReviewsField] : []),
+      inlineReviewsField,
       EditorView.updateListener.of((u) => {
         if (editableSide && !patchingRef.current && u.docChanged && !committedRef.current.readOnly && committedRef.current.onChange) {
           dirtyRef.current = true;
@@ -1536,12 +1554,22 @@ export const MergeDiff = forwardRef<
       views = [mv.a, mv.b];
       live.current = { kind: 'split', a: mv.a, b: mv.b };
       if (inlineItemsRef.current.length) {
-        mv.b.dispatch({
-          effects: setInlineReviewsEffect.of({ items: inlineItemsRef.current, mount: mountSlot, unmount: unmountSlot }),
-        });
+        const sideA = inlineItemsRef.current.filter((it) => it.side === 'a');
+        const sideB = inlineItemsRef.current.filter((it) => it.side !== 'a');
+        if (sideA.length) {
+          mv.a.dispatch({
+            effects: setInlineReviewsEffect.of({ items: sideA, mount: mountSlot, unmount: unmountSlot }),
+          });
+        }
+        if (sideB.length) {
+          mv.b.dispatch({
+            effects: setInlineReviewsEffect.of({ items: sideB, mount: mountSlot, unmount: unmountSlot }),
+          });
+        }
       }
       const unsync = syncScroll(mv.a, mv.b);
-      const stopObserve = observeReviewViewport(mv.b);
+      const stopObserveA = observeReviewViewport(mv.a);
+      const stopObserveB = observeReviewViewport(mv.b);
       const rulerRo = new ResizeObserver(() => scheduleMeasureRuler());
       rulerRo.observe(mv.b.scrollDOM);
       rulerRo.observe(mv.b.contentDOM);
@@ -1563,7 +1591,8 @@ export const MergeDiff = forwardRef<
         mv.a.scrollDOM.removeEventListener('scroll', onSc);
         mv.b.scrollDOM.removeEventListener('scroll', onSc);
         rulerRo.disconnect();
-        stopObserve();
+        stopObserveA();
+        stopObserveB();
         unsync();
         mv.destroy();
       };
@@ -1589,9 +1618,10 @@ export const MergeDiff = forwardRef<
       });
       views = [v];
       live.current = { kind: 'unified', view: v };
-      if (inlineItemsRef.current.length) {
+      const unifiedItems = inlineItemsRef.current.filter((it) => it.side !== 'a');
+      if (unifiedItems.length) {
         v.dispatch({
-          effects: setInlineReviewsEffect.of({ items: inlineItemsRef.current, mount: mountSlot, unmount: unmountSlot }),
+          effects: setInlineReviewsEffect.of({ items: unifiedItems, mount: mountSlot, unmount: unmountSlot }),
         });
       }
       const stopObserve = observeReviewViewport(v);

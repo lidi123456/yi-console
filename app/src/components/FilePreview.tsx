@@ -12,6 +12,8 @@ import { isUnsafeCssStyle, SVG_URL_ATTRS } from '../cssFilter';
 import { decodeRelPath, resolvePath } from '../previewPath';
 import { Icon } from './Icon';
 import { openImage } from './Lightbox';
+import { SelectionQuoteBar } from './SelectionQuoteBar';
+import { useStore } from '../store';
 import { TableViewer } from './TableViewer';
 
 export { resolvePath };
@@ -473,6 +475,7 @@ export function MdPreview({
   goto?: { line: number; n: number } | null;
 }) {
   const [, lang] = useLang();
+  const activeSessionId = useStore((s) => (s.view.kind === 'session' ? s.view.sessionId : undefined));
   const box = useRef<HTMLDivElement>(null);
   const src = useDeferredValue(text);
   const model = useMemo(() => renderMdPreview(src), [src]);
@@ -653,6 +656,7 @@ export function MdPreview({
   return (
     <>
       <div ref={box} className="wp-md md" onScroll={onScroll} onClick={onClick} dangerouslySetInnerHTML={{ __html: model.html }} />
+      <SelectionQuoteBar containerRef={box} sessionId={activeSessionId} source="file" filePath={path} />
       {expandedTable && <TableViewer table={expandedTable} onLinkClick={onLinkClick} onClose={() => setExpandedTable(null)} />}
     </>
   );
