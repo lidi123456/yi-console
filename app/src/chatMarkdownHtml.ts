@@ -151,6 +151,23 @@ export const CHAT_ALLOWED_TAGS: readonly string[] = [
   'mark',
 ];
 
+/** Hydration `data-*` attributes emitted by our Markdown renderers.
+ *  Passed to DOMPurify `ADD_URI_SAFE_ATTR` because `ALLOW_DATA_ATTR: false` otherwise runs
+ *  DOMPurify's URI-scheme check against `data-path` / `data-src` / `data-title`, stripping
+ *  Windows drive paths (`D:/...`) and colon-containing values as unknown URL schemes. */
+export const CHAT_URI_SAFE_DATA_ATTR: readonly string[] = [
+  'data-path',
+  'data-line',
+  'data-kind',
+  'data-src',
+  'data-alt',
+  'data-title',
+  'data-diagram',
+  'data-math',
+  'data-index',
+  'data-wikilink',
+];
+
 /** Explicit DOMPurify attribute allowlist for chat/review/note Markdown output and its hydration placeholders. */
 export const CHAT_ALLOWED_ATTR: readonly string[] = [
   'href',
@@ -165,16 +182,7 @@ export const CHAT_ALLOWED_ATTR: readonly string[] = [
   'disabled',
   'role',
   'tabindex',
-  'data-path',
-  'data-line',
-  'data-kind',
-  'data-src',
-  'data-alt',
-  'data-title',
-  'data-diagram',
-  'data-math',
-  'data-index',
-  'data-wikilink',
+  ...CHAT_URI_SAFE_DATA_ATTR,
 ];
 
 function isEscaped(src: string, idx: number): boolean {

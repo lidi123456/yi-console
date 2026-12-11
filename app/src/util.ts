@@ -1,6 +1,6 @@
 import DOMPurify from 'dompurify';
 import { Marked, marked, type MarkedExtension, type Tokens } from 'marked';
-import { CHAT_ALLOWED_ATTR, CHAT_ALLOWED_TAGS, createNoRawHtmlExtension } from './chatMarkdownHtml';
+import { CHAT_ALLOWED_ATTR, CHAT_ALLOWED_TAGS, CHAT_URI_SAFE_DATA_ATTR, createNoRawHtmlExtension } from './chatMarkdownHtml';
 import { formatLineRange, parseContextMessage } from './contextRefs';
 import { isUnsafeCssStyle, normalizeCssForFilter, SVG_URL_ATTRS } from './cssFilter';
 import { getT } from './i18n';
@@ -158,6 +158,7 @@ function sanitizeChat(html: string): string {
   const frag = chatPurify.sanitize(html, {
     ALLOWED_TAGS: [...CHAT_ALLOWED_TAGS],
     ALLOWED_ATTR: [...CHAT_ALLOWED_ATTR],
+    ADD_URI_SAFE_ATTR: [...CHAT_URI_SAFE_DATA_ATTR],
     ALLOW_DATA_ATTR: false,
     ALLOW_ARIA_ATTR: false,
     RETURN_DOM_FRAGMENT: true,

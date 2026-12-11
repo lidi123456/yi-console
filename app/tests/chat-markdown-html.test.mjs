@@ -1,9 +1,13 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { Lexer, Marked } from 'marked';
 import {
   CHAT_ALLOWED_ATTR,
   CHAT_ALLOWED_TAGS,
+  CHAT_URI_SAFE_DATA_ATTR,
   createNoRawHtmlExtension,
   createNoteReadExtensions,
 } from '../src/chatMarkdownHtml.ts';
@@ -221,5 +225,18 @@ describe('chatMarkdownHtml: disabling raw HTML while preserving Markdown', () =>
     for (const forbiddenAttr of ['style', 'srcset', 'poster', 'background', 'ping', 'onclick', 'onerror']) {
       assert.equal(attrs.has(forbiddenAttr), false, `attribute ${forbiddenAttr} must not be allowed`);
     }
+    const uriSafeData = new Set(CHAT_URI_SAFE_DATA_ATTR);
+    for (const a of CHAT_ALLOWED_ATTR) {
+      if (a.startsWith('data-')) {
+        assert.equal(uriSafeData.has(a), true, `${a} must be listed in CHAT_URI_SAFE_DATA_ATTR so Windows drive paths survive ALLOW_DATA_ATTR: false`);
+      }
+    }
+    assert.equal(uriSafeData.has('href'), false);
+    assert.equal(uriSafeData.has('src'), false);
+    const utilSrc = fs.readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), '../src/util.ts'),
+      'utf8',
+    );
+    assert.match(utilSrc, /ADD_URI_SAFE_ATTR:\s*\[\.\.\.CHAT_URI_SAFE_DATA_ATTR\]/);
   });
 });

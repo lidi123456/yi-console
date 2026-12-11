@@ -8,7 +8,8 @@ const context = await browser.newContext({ acceptDownloads: true, permissions: [
 const page = await context.newPage();
 const errors = [];
 page.on('pageerror', (e) => errors.push(e.message));
-await page.goto('http://127.0.0.1:3001/tests/diagrams.html');
+const baseUrl = (process.env.VITE_URL || 'http://127.0.0.1:3001').replace(/\/+$/, '');
+await page.goto(`${baseUrl}/tests/diagrams.html`);
 await page.waitForFunction(() => window.setMessage);
 const source = 'flowchart TD\n A[开始] --> B{成功?}\n B -->|是| C[完成]\n B -->|否| A';
 const fence = '```mermaid\n' + source;
@@ -180,8 +181,51 @@ assert.equal(raw.proseBr, 0, '<br> in prose stays literal text');
 assert.ok(raw.hasAudioLiteral, 'unclosed <audio controls> stays literal without swallowing trailing text');
 assert.ok(raw.hasRawImgLiteral, 'raw <img> tag stays literal text');
 assert.equal(await page.evaluate(() => getComputedStyle(document.body).display), 'block');
+// Real DOMPurify sanitization through ChatMarkdown / renderDiagramMarkdown must preserve Windows drive paths
+// (`D:/...`) and colon-containing metadata in allowlisted `data-*` hydration attributes when `ALLOW_DATA_ATTR: false`,
+// while continuing to block `javascript:` links and non-allowlisted `data-*` attributes.
+await set(
+  [
+    'Open [nuxt.config.ts#L243](file:///D:/git/tcl/meeting-summary/nuxt.config.ts#L243) and [a.ts](D:/repo/a.ts:12).',
+    '',
+    'Inline path `D:/repo/src/app.ts:42` and image ![win shot](D:/img/a.png "title: detail").',
+    '',
+    'Bad link [xss](javascript:alert(1)) and raw <a data-evil="1" href="javascript:alert(2)">raw</a>.',
+  ].join('\n'),
+  false,
+);
+await page.locator('a.md-file[data-path="D:/git/tcl/meeting-summary/nuxt.config.ts"]').waitFor();
+const winSanitize = await page.evaluate(() => {
+  const r = document.getElementById('root');
+  const links = [...r.querySelectorAll('a.md-file')].map((a) => ({
+    path: a.getAttribute('data-path'),
+    line: a.getAttribute('data-line'),
+    stroke: a.querySelector('.md-file-icon svg')?.getAttribute('stroke') ?? '',
+  }));
+  const cand = r.querySelector('code.md-pathcand');
+  const img = r.querySelector('.md-rimg[data-kind="file"]');
+  return {
+    links,
+    candPath: cand?.getAttribute('data-path') ?? null,
+    candLine: cand?.getAttribute('data-line') ?? null,
+    imgSrc: img?.getAttribute('data-src') ?? null,
+    imgTitle: img?.getAttribute('data-title') ?? null,
+    jsHrefCount: r.querySelectorAll('a[href^="javascript:"], a[href*="javascript:"]').length,
+    evilAttrCount: r.querySelectorAll('[data-evil]').length,
+  };
+});
+assert.deepEqual(winSanitize.links, [
+  { path: 'D:/git/tcl/meeting-summary/nuxt.config.ts', line: '243', stroke: '#3178c6' },
+  { path: 'D:/repo/a.ts', line: '12', stroke: '#3178c6' },
+]);
+assert.equal(winSanitize.candPath, 'D:/repo/src/app.ts');
+assert.equal(winSanitize.candLine, '42');
+assert.equal(winSanitize.imgSrc, 'D:/img/a.png');
+assert.equal(winSanitize.imgTitle, 'title: detail');
+assert.equal(winSanitize.jsHrefCount, 0, 'javascript: links must stay blocked');
+assert.equal(winSanitize.evilAttrCount, 0, 'non-allowlisted data-* attributes must stay blocked');
 assert.deepEqual(errors, []);
 console.log(
-  'PASS: streaming, stable portals, source/copy, SVG/PNG downloads, fullscreen zoom/pan/Escape, theme, mobile, errors, nested fences, 10 diagram types, unfiltered syntax without active content, size limits and raw HTML disabled.',
+  'PASS: streaming, stable portals, source/copy, SVG/PNG downloads, fullscreen zoom/pan/Escape, theme, mobile, errors, nested fences, 10 diagram types, unfiltered syntax without active content, size limits, raw HTML disabled, and Windows drive data-* preservation.',
 );
 await browser.close();
