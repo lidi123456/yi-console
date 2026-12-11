@@ -822,6 +822,7 @@ mod tests {
             restart_interrupted: false,
             background_tasks: vec![],
             parent_id: Some("p-1".into()),
+            workspace_dir: None,
             side_chat: true,
             synced_users: None,
             auto_resume: None,

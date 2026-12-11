@@ -1370,12 +1370,23 @@ fn commit_with_options(
             )?;
         }
         let payload = nul_pathspec_payload(&lit_refs);
-        git_stdin_ok(
+        let commit_out = git_stdin(
             &root,
             &["commit", "-m", msg, "--pathspec-from-file=-", "--pathspec-file-nul"],
             &idx_env,
             &payload,
         )?;
+        if !commit_out.status.success() {
+            let combined = combine_git_output(&commit_out);
+            let summary = combined.lines().next().unwrap_or("git commit failed").trim().to_string();
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "git.commitHookFailed",
+                if summary.is_empty() { "git commit failed".into() } else { summary },
+            )
+            .param("hookOutput", combined)
+            .into());
+        }
     } else {
         if !to_add.is_empty() {
             let mut add_args = vec!["add", "-A", "--"];
@@ -1384,7 +1395,18 @@ fn commit_with_options(
         }
         let mut commit_args = vec!["commit", "-m", msg, "--"];
         commit_args.extend_from_slice(&lit_refs);
-        git_env_ok(&root, &commit_args, &idx_env)?;
+        let commit_out = git_env(&root, &commit_args, &idx_env)?;
+        if !commit_out.status.success() {
+            let combined = combine_git_output(&commit_out);
+            let summary = combined.lines().next().unwrap_or("git commit failed").trim().to_string();
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "git.commitHookFailed",
+                if summary.is_empty() { "git commit failed".into() } else { summary },
+            )
+            .param("hookOutput", combined)
+            .into());
+        }
     }
     let head = git_ok(&root, &["rev-parse", "--short", "HEAD"])?;
     let commit_id = head.trim();
@@ -2226,10 +2248,55 @@ pub fn worktree_add_with(
     Ok(json!({ "path": path, "branch": created_branch, "repo": repo.to_string_lossy() }))
 }
 
-/// Unlink symlinked/junctioned dependency directories inside a worktree before removal so git never trips on them
+/// Unlink symlinked/junctioned dependency directories inside a worktree before removal so git never trips on them.
+/// Includes both standard dependency dirs and any custom `sharedDirectories` from `.yi/worktree.yaml` / `orca.yaml`.
 fn unlink_worktree_deps(wt_dir: &Path) {
-    for rel in ["node_modules", "app/node_modules", ".venv", "venv"] {
-        let p = wt_dir.join(rel);
+    let Ok(wt_canon) = wt_dir.canonicalize() else {
+        return;
+    };
+    let mut rels: Vec<String> = ["node_modules", "app/node_modules", ".venv", "venv"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    for custom in crate::worktree_config::custom_shared_dirs(wt_dir) {
+        if !rels.iter().any(|r| r == &custom) {
+            rels.push(custom);
+        }
+    }
+    for rel in rels {
+        let trimmed = rel.trim_matches('/');
+        if trimmed.is_empty() || trimmed.contains('\\') || Path::new(trimmed).is_absolute() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('/').collect();
+        if parts.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+            continue;
+        }
+        // Reject any intermediate symlink in ancestor components so we never unlink outside `wt_dir`.
+        let mut cur = wt_dir.to_path_buf();
+        let mut ancestor_ok = true;
+        for seg in &parts[..parts.len().saturating_sub(1)] {
+            cur.push(seg);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {}
+                _ => {
+                    ancestor_ok = false;
+                    break;
+                }
+            }
+        }
+        if !ancestor_ok {
+            continue;
+        }
+        let p = wt_dir.join(trimmed);
+        if let Some(parent) = p.parent() {
+            let Ok(parent_canon) = parent.canonicalize() else {
+                continue;
+            };
+            if !parent_canon.starts_with(&wt_canon) {
+                continue;
+            }
+        }
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             continue;
         };
@@ -2247,6 +2314,108 @@ fn unlink_worktree_deps(wt_dir: &Path) {
             }
         }
     }
+}
+
+/// Validate that a worktree is eligible to be removed (and clean when `force == false`) BEFORE
+/// stopping workspace terminals or running `scripts.archive`. Returns the resolved worktree path.
+pub fn preflight_worktree_remove(
+    root: &Path,
+    cwd: Option<&str>,
+    path: &str,
+    force: bool,
+) -> Result<String> {
+    if let Some(repo_cwd) = cwd.map(str::trim).filter(|s| !s.is_empty()) {
+        let dir_input = crate::paths::expand(repo_cwd);
+        let _repo = repo_root(&dir_input).ok_or_else(not_git_repo)?;
+        let listed = worktrees_with(repo_cwd, false)?;
+        let req_canon_key = Path::new(path)
+            .canonicalize()
+            .ok()
+            .map(|p| norm_path_key(&p.to_string_lossy()));
+        let req_raw_key = norm_path_key(path);
+        let entry = listed["worktrees"]
+            .as_array()
+            .and_then(|arr| {
+                arr.iter().find(|w| {
+                    let Some(wp) = w["path"].as_str() else { return false };
+                    if norm_path_key(wp) == req_raw_key {
+                        return true;
+                    }
+                    if let Some(ref ck) = req_canon_key {
+                        let wp_canon = Path::new(wp)
+                            .canonicalize()
+                            .ok()
+                            .map(|p| norm_path_key(&p.to_string_lossy()));
+                        if wp_canon.as_deref() == Some(ck.as_str()) {
+                            return true;
+                        }
+                    }
+                    false
+                })
+            })
+            .ok_or_else(|| worktree_not_found(path))?;
+        if entry["isMain"].as_bool().unwrap_or(false) {
+            return Err(AppError::forbidden(
+                "git.cannotRemoveMainWorktree",
+                "Cannot remove the main repository directory",
+            )
+            .into());
+        }
+        if entry["bare"].as_bool().unwrap_or(false) {
+            return Err(AppError::forbidden(
+                "git.cannotRemoveBareRepo",
+                "Cannot remove a bare repository",
+            )
+            .into());
+        }
+        let wt_path = entry["path"]
+            .as_str()
+            .ok_or_else(|| AppError::i18n("git.invalidWorktreePath", "Invalid worktree path"))?
+            .to_string();
+        let prunable = entry["prunable"].as_bool().unwrap_or(false);
+        if !force && !prunable && Path::new(&wt_path).is_dir() {
+            let dirty = git_ok(Path::new(&wt_path), &["status", "--porcelain=v1", "-uall"])
+                .unwrap_or_default();
+            if !dirty.trim().is_empty() {
+                return Err(AppError::coded(
+                    error_codes::CONFLICT,
+                    "git.worktreeDirty",
+                    "Worktree contains modified or untracked files; use force to remove",
+                )
+                .into());
+            }
+        }
+        return Ok(wt_path);
+    }
+
+    let dir = Path::new(path).canonicalize().map_err(|_| worktree_not_found(path))?;
+    let root_canon = root.canonicalize().map_err(|_| {
+        AppError::coded(
+            error_codes::NOT_FOUND,
+            "git.worktreeRootNotFound",
+            "Worktree root directory does not exist",
+        )
+    })?;
+    if !dir.starts_with(&root_canon) || dir == root_canon {
+        return Err(AppError::forbidden(
+            "git.worktreeOutsideRoot",
+            format!("Only worktrees inside the worktree root can be removed: {path}"),
+        )
+        .param("path", path)
+        .into());
+    }
+    if !force {
+        let dirty = git_ok(&dir, &["status", "--porcelain=v1", "-uall"]).unwrap_or_default();
+        if !dirty.trim().is_empty() {
+            return Err(AppError::coded(
+                error_codes::CONFLICT,
+                "git.worktreeDirty",
+                "Worktree contains modified or untracked files; use force to remove",
+            )
+            .into());
+        }
+    }
+    Ok(path.to_string())
 }
 
 /// Remove a worktree made by `worktree_add`; only paths under the worktree root are accepted
@@ -2390,6 +2559,21 @@ pub fn worktree_prune_excluding(
     delete_branches: bool,
     exclude_keys: &std::collections::HashSet<String>,
 ) -> Result<Value> {
+    worktree_prune_excluding_with_hook(cwd, paths, delete_branches, exclude_keys, |_| {})
+}
+
+/// Same as [`worktree_prune_excluding`], invoking `before_remove(wt_path)` right before removing each
+/// validated clean, merged worktree (e.g. to run trusted archive hooks and tear down shared workspace terminals).
+pub fn worktree_prune_excluding_with_hook<F>(
+    cwd: &str,
+    paths: Option<&[String]>,
+    delete_branches: bool,
+    exclude_keys: &std::collections::HashSet<String>,
+    mut before_remove: F,
+) -> Result<Value>
+where
+    F: FnMut(&str),
+{
     let listed = worktrees_with(cwd, true)?;
     let filter_keys: Option<std::collections::HashSet<String>> = paths.map(|ps| {
         let mut keys = std::collections::HashSet::new();
@@ -2453,6 +2637,7 @@ pub fn worktree_prune_excluding(
                 }));
                 continue;
             }
+            before_remove(wt_path);
             match worktree_remove_in_repo(cwd, wt_path, false, delete_branches) {
                 Ok(()) => removed.push(wt_path.to_string()),
                 Err(e) => {
@@ -2483,12 +2668,12 @@ pub fn worktree_remove_best_effort(root: &Path, path: &str, force: bool, delete_
     false
 }
 
-fn is_git_ignored(repo: &Path, rel: &str) -> bool {
+pub(crate) fn is_git_ignored(repo: &Path, rel: &str) -> bool {
     git(repo, &["check-ignore", "-q", "--", rel])
         .is_ok_and(|o| o.status.success())
 }
 
-fn link_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
+pub(crate) fn link_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         std::os::unix::fs::symlink(src, dst)
@@ -2520,7 +2705,7 @@ fn link_dir(src: &Path, dst: &Path) -> std::io::Result<()> {
 
 /// Trailing-slash rules like `node_modules/` ignore directories in the main repo but do not match
 /// Unix symlinks; add `/<rel>` to shared `.git/info/exclude` when a linked dependency is unignored
-fn ensure_worktree_link_ignored(wt_dir: &Path, rel: &str) {
+pub(crate) fn ensure_worktree_link_ignored(wt_dir: &Path, rel: &str) {
     if is_git_ignored(wt_dir, rel) {
         return;
     }
@@ -2546,7 +2731,7 @@ fn ensure_worktree_link_ignored(wt_dir: &Path, rel: &str) {
 }
 
 /// Validate that `rel` stays strictly inside `wt_dir` without traversing or overwriting symlinks.
-fn safe_worktree_dest(wt_dir: &Path, wt_canon: &Path, rel: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn safe_worktree_dest(wt_dir: &Path, wt_canon: &Path, rel: &str) -> Option<std::path::PathBuf> {
     let rel = rel.trim_matches('/');
     if rel.is_empty() || Path::new(rel).is_absolute() {
         return None;
@@ -2660,6 +2845,7 @@ fn prepare_worktree_env(main_repo: &Path, wt_dir: &Path) {
             ensure_worktree_link_ignored(wt_dir, rel);
         }
     }
+    crate::worktree_config::apply_repo_worktree_files(main_repo, wt_dir, &wt_canon);
 }
 
 /// Create a managed Git worktree for a user session (`worktree_add` + `.env` / dependency linking)
@@ -3259,6 +3445,17 @@ pub fn checkout(cwd: &str, branch: &str, create: bool, base: Option<&str>) -> Re
 
 /// Push the current branch to its upstream or to `remote` (setting upstream when absent)
 pub fn push(cwd: &str, remote: Option<&str>, branch: Option<&str>, set_upstream: bool) -> Result<Value> {
+    push_with(cwd, remote, branch, set_upstream, false)
+}
+
+/// Push the current branch, optionally using `--force-with-lease`.
+pub fn push_with(
+    cwd: &str,
+    remote: Option<&str>,
+    branch: Option<&str>,
+    set_upstream: bool,
+    force_with_lease: bool,
+) -> Result<Value> {
     let dir = crate::paths::expand(cwd);
     let root = repo_root(&dir).ok_or_else(not_git_repo)?;
     let current_branch = match branch.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3289,7 +3486,7 @@ pub fn push(cwd: &str, remote: Option<&str>, branch: Option<&str>, set_upstream:
     let has_upstream = git(&root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
         .is_ok_and(|o| o.status.success());
 
-    let (chosen_remote, args): (String, Vec<String>) = if has_upstream && explicit_remote.is_none() && branch.is_none() {
+    let (chosen_remote, mut args): (String, Vec<String>) = if has_upstream && explicit_remote.is_none() && branch.is_none() {
         let up = git_ok(&root, &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
             .unwrap_or_default();
         let rem = up.trim().split('/').next().unwrap_or("origin").to_string();
@@ -3322,6 +3519,9 @@ pub fn push(cwd: &str, remote: Option<&str>, branch: Option<&str>, set_upstream:
         a.push(current_branch.clone());
         (rem, a)
     };
+    if force_with_lease {
+        args.insert(1, "--force-with-lease".into());
+    }
 
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = git(&root, &arg_refs)?;
@@ -3336,6 +3536,7 @@ pub fn push(cwd: &str, remote: Option<&str>, branch: Option<&str>, set_upstream:
         "branch": current_branch,
         "remote": chosen_remote,
         "output": combined,
+        "forceWithLease": force_with_lease,
     }))
 }
 
@@ -3411,6 +3612,18 @@ pub fn pull(cwd: &str, rebase: bool) -> Result<Value> {
 /// Merge `source` into `target` (or current HEAD branch when `target` is omitted).
 /// Automatically resolves the worktree directory holding `target` if it is checked out elsewhere, and aborts cleanly on conflicts.
 pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, message: Option<&str>) -> Result<Value> {
+    merge_with(cwd, source, target, squash, message, false)
+}
+
+/// Merge `source` into `target`, optionally preserving conflict markers in the working tree when `keep_conflicts` is true.
+pub fn merge_with(
+    cwd: &str,
+    source: &str,
+    target: Option<&str>,
+    squash: bool,
+    message: Option<&str>,
+    keep_conflicts: bool,
+) -> Result<Value> {
     let source = source.trim();
     if source.is_empty() || !is_safe_ref_token(source) {
         return Err(invalid_branch_name(source));
@@ -3510,7 +3723,19 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
 
     if squash {
         let out = git(&target_dir, &["merge", "--squash", source])?;
+        let combined = combine_git_output(&out);
         if !out.status.success() {
+            if keep_conflicts {
+                let files = conflicted_paths(&target_dir);
+                return Ok(json!({
+                    "source": source,
+                    "target": target_branch,
+                    "conflicts": true,
+                    "operation": "merge",
+                    "files": files,
+                    "output": combined,
+                }));
+            }
             let _ = git(&target_dir, &["reset", "--merge"]);
             return Err(AppError::coded(
                 error_codes::CONFLICT,
@@ -3551,6 +3776,17 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
         let out = git(&target_dir, &["merge", "--no-edit", source])?;
         let combined = combine_git_output(&out);
         if !out.status.success() {
+            if keep_conflicts {
+                let files = conflicted_paths(&target_dir);
+                return Ok(json!({
+                    "source": source,
+                    "target": target_branch,
+                    "conflicts": true,
+                    "operation": "merge",
+                    "files": files,
+                    "output": combined,
+                }));
+            }
             let _ = git(&target_dir, &["merge", "--abort"]);
             return Err(AppError::coded(
                 error_codes::CONFLICT,
@@ -3573,6 +3809,11 @@ pub fn merge(cwd: &str, source: &str, target: Option<&str>, squash: bool, messag
 
 /// Rebase the current branch onto `onto`, aborting cleanly if conflicts occur
 pub fn rebase(cwd: &str, onto: &str) -> Result<Value> {
+    rebase_with(cwd, onto, false)
+}
+
+/// Rebase the current branch onto `onto`, optionally keeping conflict markers when `keep_conflicts` is true.
+pub fn rebase_with(cwd: &str, onto: &str, keep_conflicts: bool) -> Result<Value> {
     let onto = onto.trim();
     if onto.is_empty() || !is_safe_ref_token(onto) {
         return Err(invalid_base_ref(onto));
@@ -3607,6 +3848,17 @@ pub fn rebase(cwd: &str, onto: &str) -> Result<Value> {
     let out = git(&root, &["rebase", onto])?;
     let combined = combine_git_output(&out);
     if !out.status.success() {
+        if keep_conflicts {
+            let files = conflicted_paths(&root);
+            return Ok(json!({
+                "branch": current_branch,
+                "onto": onto,
+                "conflicts": true,
+                "operation": "rebase",
+                "files": files,
+                "output": combined,
+            }));
+        }
         let _ = git(&root, &["rebase", "--abort"]);
         return Err(AppError::coded(
             error_codes::CONFLICT,
@@ -3620,6 +3872,229 @@ pub fn rebase(cwd: &str, onto: &str) -> Result<Value> {
         "onto": onto,
         "output": combined,
     }))
+}
+
+fn conflicted_paths(root: &Path) -> Vec<String> {
+    let Ok(out) = git_ok(root, &["diff", "--name-only", "--diff-filter=U"]) else {
+        return Vec::new();
+    };
+    out.lines().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect()
+}
+
+fn active_conflict_op(root: &Path) -> Option<&'static str> {
+    let git_dir_s = git_ok(root, &["rev-parse", "--path-format=absolute", "--git-dir"]).ok()?;
+    let gd = Path::new(git_dir_s.trim());
+    if gd.join("rebase-merge").exists() || gd.join("rebase-apply").exists() || gd.join("REBASE_HEAD").exists() {
+        return Some("rebase");
+    }
+    if gd.join("MERGE_HEAD").exists() {
+        return Some("merge");
+    }
+    if gd.join("CHERRY_PICK_HEAD").exists() {
+        return Some("cherry-pick");
+    }
+    if gd.join("SQUASH_MSG").exists() {
+        return Some("squash");
+    }
+    None
+}
+
+/// Inspect active merge/rebase/cherry-pick conflict state and unmerged paths.
+pub fn conflict_status(cwd: &str) -> Result<Value> {
+    let dir = crate::paths::expand(cwd);
+    let Some(root) = repo_root(&dir) else {
+        return Ok(json!({ "inConflict": false, "operation": null, "files": [] }));
+    };
+    let op = active_conflict_op(&root);
+    let files = conflicted_paths(&root);
+    let in_conflict = op.is_some() || !files.is_empty();
+    Ok(json!({
+        "inConflict": in_conflict,
+        "operation": op,
+        "files": files,
+    }))
+}
+
+/// Abort an in-progress merge, rebase, cherry-pick, or squash conflict.
+pub fn conflict_abort(cwd: &str) -> Result<Value> {
+    let dir = crate::paths::expand(cwd);
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
+    let op = active_conflict_op(&root);
+    let out = match op {
+        Some("rebase") => git(&root, &["rebase", "--abort"])?,
+        Some("merge") => git(&root, &["merge", "--abort"])?,
+        Some("cherry-pick") => git(&root, &["cherry-pick", "--abort"])?,
+        Some("squash") | None => git(&root, &["reset", "--merge"])?,
+        _ => git(&root, &["reset", "--merge"])?,
+    };
+    let combined = combine_git_output(&out);
+    if !out.status.success() {
+        bail!("{}", if combined.is_empty() { "Failed to abort git conflict".to_string() } else { combined });
+    }
+    Ok(json!({ "aborted": op.unwrap_or("merge"), "output": combined }))
+}
+
+/// Synthesize a concise Conventional Commit message from the selected (or all changed) files.
+pub fn generate_commit_msg(cwd: &str, paths: Option<&[String]>) -> Result<Value> {
+    let dir = crate::paths::expand(cwd);
+    let root = repo_root(&dir).ok_or_else(not_git_repo)?;
+    if let Some(ps) = paths {
+        check_paths(ps)?;
+    }
+    let ch = changes_with(cwd, false, paths)?;
+    let files = ch["files"].as_array().cloned().unwrap_or_default();
+    if files.is_empty() {
+        return Ok(json!({ "message": "", "files": 0 }));
+    }
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    let mut modified = 0usize;
+    let mut docs_only = true;
+    let mut tests_only = true;
+    let mut styles_only = true;
+    let mut scopes: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut file_names: Vec<String> = Vec::new();
+    for f in &files {
+        let p = f["path"].as_str().unwrap_or("");
+        let st = f["status"].as_str().unwrap_or("M");
+        match st {
+            "A" | "?" | "new" => added += 1,
+            "D" | "deleted" => deleted += 1,
+            _ => modified += 1,
+        }
+        let lower = p.to_ascii_lowercase();
+        if !(lower.ends_with(".md") || lower.starts_with("docs/")) {
+            docs_only = false;
+        }
+        if !(lower.contains("test") || lower.contains("spec") || lower.starts_with("tests/")) {
+            tests_only = false;
+        }
+        if !(lower.ends_with(".css") || lower.ends_with(".scss")) {
+            styles_only = false;
+        }
+        let parts: Vec<&str> = p.split('/').collect();
+        if parts.len() >= 2 {
+            let scope = if (parts[0] == "crates" || parts[0] == "packages" || parts[0] == "apps") && parts.len() >= 3 {
+                parts[1]
+            } else if parts[0] == "app" && parts.len() >= 3 && parts[1] == "src" {
+                parts.get(2).copied().unwrap_or("app")
+            } else {
+                parts[0]
+            };
+            *scopes.entry(scope.to_string()).or_insert(0) += 1;
+        }
+        if let Some(name) = Path::new(p).file_stem().and_then(|s| s.to_str()) {
+            file_names.push(name.to_string());
+        }
+    }
+    let branch_hint = current_branch(&root).unwrap_or_default().to_ascii_lowercase();
+    let kind = if docs_only {
+        "docs"
+    } else if tests_only {
+        "test"
+    } else if styles_only {
+        "style"
+    } else if branch_hint.starts_with("fix/") || branch_hint.starts_with("bugfix/") || branch_hint.starts_with("hotfix/") {
+        "fix"
+    } else if branch_hint.starts_with("refactor/") {
+        "refactor"
+    } else if branch_hint.starts_with("perf/") {
+        "perf"
+    } else if branch_hint.starts_with("chore/") {
+        "chore"
+    } else if added > 0 && modified == 0 && deleted == 0 {
+        "feat"
+    } else if deleted > 0 && added == 0 && modified == 0 {
+        "refactor"
+    } else {
+        "feat"
+    };
+    // Inspect a bounded diff snippet to extract changed symbols (functions/types/components)
+    let mut symbols: Vec<String> = Vec::new();
+    let diff_sample_paths: Vec<String> = files
+        .iter()
+        .filter_map(|f| f["path"].as_str().map(str::to_string))
+        .take(6)
+        .collect();
+    if let Ok(detailed) = changes_with(cwd, true, Some(&diff_sample_paths)) {
+        if let Some(arr) = detailed["files"].as_array() {
+            for f in arr {
+                let Some(diff) = f["diff"].as_str() else { continue };
+                for line in diff.lines().take(240) {
+                    let Some(body) = line.strip_prefix('+') else { continue };
+                    if body.starts_with("++") {
+                        continue;
+                    }
+                    let t = body.trim();
+                    for kw in [
+                        "pub async fn ", "pub fn ", "async fn ", "fn ",
+                        "export async function ", "export function ", "export const ", "export class ",
+                        "export interface ", "function ", "def ", "class ", "struct ", "enum ",
+                    ] {
+                        if let Some(rest) = t.strip_prefix(kw) {
+                            let ident: String = rest
+                                .chars()
+                                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                .collect();
+                            if ident.len() >= 3 && !symbols.contains(&ident) {
+                                symbols.push(ident);
+                                if symbols.len() >= 3 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if symbols.len() >= 3 {
+                        break;
+                    }
+                }
+                if symbols.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    let top_scope = scopes
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(s, _)| s)
+        .filter(|s| !s.is_empty() && s.len() <= 24);
+    let prefix = match top_scope {
+        Some(ref s) => format!("{kind}({s})"),
+        None => kind.to_string(),
+    };
+    let multi_verb = if added > 0 && modified == 0 && deleted == 0 {
+        "add"
+    } else if deleted > 0 && added == 0 && modified == 0 {
+        "remove"
+    } else {
+        "update"
+    };
+    let subject = if files.len() == 1 {
+        let p = files[0]["path"].as_str().unwrap_or("file");
+        let verb = match files[0]["status"].as_str().unwrap_or("M") {
+            "A" | "?" | "new" => "add",
+            "D" | "deleted" => "remove",
+            _ => "update",
+        };
+        if !symbols.is_empty() {
+            format!("{prefix}: {verb} {} in {p}", symbols.join(", "))
+        } else {
+            format!("{prefix}: {verb} {p}")
+        }
+    } else if !symbols.is_empty() {
+        let sample: Vec<String> = file_names.into_iter().take(3).collect();
+        format!("{prefix}: {multi_verb} {} ({})", symbols.join(", "), sample.join(", "))
+    } else {
+        let sample: Vec<String> = file_names.into_iter().take(3).collect();
+        let tail = if files.len() > 3 {
+            format!(" and {} more files", files.len() - 3)
+        } else {
+            String::new()
+        };
+        format!("{prefix}: {multi_verb} {}{tail}", sample.join(", "))
+    };
+    Ok(json!({ "message": subject, "files": files.len() }))
 }
 
 /// Delete a local branch (refusing if currently checked out in any worktree)
@@ -5403,6 +5878,167 @@ pub fn ref_diff(cwd: &str, base_ref: &str, end_ref: &str, with_diff: bool, only:
         "total": if only.is_none() && total > files.len() { Some(total) } else { None },
         "files": files,
     }))
+}
+
+/// Restore working-tree files back to a hidden checkpoint ref (`refs/yi/checkpoints/...`) without mutating
+/// `.git/index`, `HEAD`, or gitignored files.
+///
+/// When `only_paths` is `Some`, only paths in that slice are touched (used when multiple sessions share a directory).
+/// Returns the number of files restored or removed.
+pub fn restore_checkpoint(cwd: &str, base_ref: &str, only_paths: Option<&[String]>) -> Result<u32> {
+    if !is_valid_checkpoint_ref(base_ref) {
+        return Err(invalid_checkpoint_ref(base_ref));
+    }
+    if let Some(o) = only_paths {
+        check_paths(o)?;
+        if o.is_empty() {
+            return Ok(0);
+        }
+    }
+    let dir = crate::paths::expand(cwd);
+    let Some(root) = repo_root(&dir) else {
+        return Err(AppError::coded(error_codes::NOT_FOUND, "git.notRepo", "Not a Git repository").into());
+    };
+    if !git(&root, &["rev-parse", "--verify", "-q", &format!("{base_ref}^{{commit}}")])?
+        .status
+        .success()
+    {
+        return Err(AppError::coded(
+            error_codes::NOT_FOUND,
+            "rewind.checkpointMissing",
+            format!("Checkpoint snapshot is no longer available: {base_ref}"),
+        )
+        .into());
+    }
+    let Some(cur_tree) = write_working_tree(&root)? else {
+        return Err(AppError::coded(
+            error_codes::CONFLICT,
+            "rewind.tooManyUntracked",
+            "Too many untracked files to restore checkpoint safely",
+        )
+        .into());
+    };
+
+    let mut diff_args = vec!["diff", "--name-status", "-z", "--no-renames", base_ref, &cur_tree];
+    let lit: Vec<String> = only_paths
+        .filter(|p| !p.is_empty())
+        .map(|paths| paths.iter().map(|p| literal_pathspec(p)).collect())
+        .unwrap_or_default();
+    if !lit.is_empty() {
+        diff_args.push("--");
+        diff_args.extend(lit.iter().map(String::as_str));
+    }
+    let names = git_ok(&root, &diff_args)?;
+    let mut to_delete: Vec<String> = Vec::new();
+    let mut to_checkout: Vec<String> = Vec::new();
+    let mut parts = names.split('\0').filter(|s| !s.is_empty());
+    while let (Some(code), Some(rel)) = (parts.next(), parts.next()) {
+        if let Some(only) = only_paths {
+            if !only.iter().any(|p| p == rel) {
+                continue;
+            }
+        }
+        if code == "A" {
+            // File did not exist in `base_ref`; remove it from the working tree
+            to_delete.push(rel.to_string());
+        } else {
+            // Modified, deleted, or type-changed relative to `base_ref`: restore exact blob from `base_ref`
+            to_checkout.push(rel.to_string());
+        }
+    }
+
+    let root_canon = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let mut changed = 0u32;
+
+    // Delete files/dirs that did not exist in `base_ref` FIRST so file-vs-directory type collisions
+    // (e.g. a file replaced by a directory of the same name) never block `git checkout-index`.
+    for rel in &to_delete {
+        if rel.is_empty() || Path::new(rel).is_absolute() || rel.split(['/', '\\']).any(|c| c == "..") {
+            continue;
+        }
+        // Reject any intermediate symlink parent component that could escape the repository root
+        let mut cursor = root.clone();
+        let mut escaped = false;
+        let comps: Vec<&str> = rel.split(['/', '\\']).filter(|c| !c.is_empty()).collect();
+        for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+            cursor.push(comp);
+            if let Ok(m) = std::fs::symlink_metadata(&cursor) {
+                if is_symlink_or_reparse(&m) {
+                    escaped = true;
+                    break;
+                }
+            }
+        }
+        if escaped {
+            continue;
+        }
+        let full = root.join(rel);
+        if let Some(parent) = full.parent() {
+            if let Ok(pc) = parent.canonicalize() {
+                if !pc.starts_with(&root_canon) {
+                    continue;
+                }
+            }
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&full) {
+            if meta.is_dir() && !is_symlink_or_reparse(&meta) {
+                let _ = std::fs::remove_dir_all(&full);
+            } else {
+                let _ = remove_file_readonly_retry(&full);
+            }
+            changed = changed.saturating_add(1);
+            // Prune empty ancestor directories up to repo root
+            let mut cur = full.parent();
+            while let Some(parent) = cur {
+                if parent == root || !parent.starts_with(&root) {
+                    break;
+                }
+                if std::fs::remove_dir(parent).is_err() {
+                    break;
+                }
+                cur = parent.parent();
+            }
+        }
+    }
+
+    if !to_checkout.is_empty() {
+        // Also clear any conflicting directory where `base_ref` expects a regular file (or vice versa)
+        for rel in &to_checkout {
+            if rel.is_empty() || Path::new(rel).is_absolute() || rel.split(['/', '\\']).any(|c| c == "..") {
+                continue;
+            }
+            let full = root.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                if meta.is_dir() && !is_symlink_or_reparse(&meta) {
+                    if let Ok(fc) = full.canonicalize() {
+                        if fc.starts_with(&root_canon) && fc != root_canon {
+                            let _ = std::fs::remove_dir_all(&full);
+                        }
+                    }
+                }
+            }
+        }
+        let tmp = TempIndex::new();
+        let idx = tmp.as_str();
+        let env = [("GIT_INDEX_FILE", idx.as_str())];
+        git_env_ok(&root, &["read-tree", base_ref], &env)?;
+        // Stream NUL-delimited paths to `git checkout-index -f -z --stdin` so arbitrary filenames and large sets stay safe
+        let mut stdin_buf = Vec::new();
+        for p in &to_checkout {
+            stdin_buf.extend_from_slice(p.as_bytes());
+            stdin_buf.push(0);
+        }
+        let out = git_stdin(&root, &["checkout-index", "-f", "-z", "--stdin"], &env, &stdin_buf)?;
+        if !out.status.success() {
+            bail!(
+                "git checkout-index failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        changed = changed.saturating_add(to_checkout.len() as u32);
+    }
+
+    Ok(changed)
 }
 
 /// Delete a single hidden checkpoint ref if it exists
@@ -7486,5 +8122,94 @@ mod tests {
         assert_eq!(res["commit"].as_str(), Some(head.trim()));
         assert!(res["indexSyncWarning"].as_str().is_some_and(|s| !s.is_empty()), "{res}");
         assert_eq!(blob(&cwd, "f.txt", "HEAD").unwrap()["text"], "v2\n");
+    }
+
+    #[test]
+    fn restore_checkpoint_restores_modified_and_deletes_new_files_without_touching_ignored() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join(".gitignore"), "ignored.log\n").unwrap();
+        std::fs::write(repo.join("keep.txt"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+        std::fs::write(repo.join("ignored.log"), "secret\n").unwrap();
+
+        let cwd = repo.to_string_lossy().to_string();
+        let ref_base = "refs/yi/checkpoints/test-s/t1-base";
+        capture_checkpoint(&cwd, ref_base).unwrap();
+
+        std::fs::write(repo.join("keep.txt"), "v2-bad\n").unwrap();
+        std::fs::write(repo.join("added.txt"), "extra\n").unwrap();
+
+        let restored = restore_checkpoint(&cwd, ref_base, None).unwrap();
+        assert!(restored >= 2, "expected >=2 restored paths, got {restored}");
+        assert_eq!(std::fs::read_to_string(repo.join("keep.txt")).unwrap(), "v1\n");
+        assert!(!repo.join("added.txt").exists());
+        assert_eq!(std::fs::read_to_string(repo.join("ignored.log")).unwrap(), "secret\n");
+    }
+
+    #[test]
+    fn merge_keep_conflicts_reports_status_and_aborts_cleanly() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        run(&["config", "core.autocrlf", "false"]);
+        std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        run(&["checkout", "-qb", "feat"]);
+        std::fs::write(repo.join("shared.txt"), "feat-version\n").unwrap();
+        run(&["commit", "-qam", "feat change"]);
+
+        run(&["checkout", "-q", "main"]);
+        std::fs::write(repo.join("shared.txt"), "main-version\n").unwrap();
+        run(&["commit", "-qam", "main change"]);
+
+        let cwd = repo.to_string_lossy().to_string();
+        let res = merge_with(&cwd, "feat", None, false, None, true).unwrap();
+        assert_eq!(res["conflicts"], true);
+        assert_eq!(res["operation"], "merge");
+
+        let st = conflict_status(&cwd).unwrap();
+        assert_eq!(st["inConflict"], true);
+        assert_eq!(st["operation"], "merge");
+        assert_eq!(st["files"][0], "shared.txt");
+
+        let ab = conflict_abort(&cwd).unwrap();
+        assert_eq!(ab["aborted"], "merge");
+        let st2 = conflict_status(&cwd).unwrap();
+        assert_eq!(st2["inConflict"], false);
+        assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "main-version\n");
+    }
+
+    #[test]
+    fn generate_commit_msg_summarizes_changes() {
+        let d = tempfile::tempdir().unwrap();
+        let repo = d.path().join("repo");
+        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        let run = |a: &[&str]| assert!(git(&repo, a).unwrap().status.success(), "{a:?}");
+        run(&["init", "-q", "-b", "main"]);
+        run(&["config", "user.email", "t@t"]);
+        run(&["config", "user.name", "t"]);
+        std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "init"]);
+
+        std::fs::write(repo.join("docs/guide.md"), "updated\n").unwrap();
+        let cwd = repo.to_string_lossy().to_string();
+        let res = generate_commit_msg(&cwd, None).unwrap();
+        let msg = res["message"].as_str().unwrap();
+        assert!(msg.starts_with("docs(docs):"), "unexpected msg: {msg}");
     }
 }

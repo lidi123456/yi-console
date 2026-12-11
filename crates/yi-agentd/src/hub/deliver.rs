@@ -138,6 +138,21 @@ impl Hub {
         origin: Option<String>,
         reads: Vec<String>,
     ) -> Result<()> {
+        self.send_with_delivery(id, text, images, queue, SendDelivery::Auto, origin, reads)
+    }
+
+    /// `send_with_reads` with explicit delivery policy (`Auto` / `Queue` / `Steer`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_with_delivery(
+        self: &Arc<Self>,
+        id: &str,
+        text: &str,
+        images: Vec<IncomingImage>,
+        queue: bool,
+        delivery: SendDelivery,
+        origin: Option<String>,
+        reads: Vec<String>,
+    ) -> Result<()> {
         let rt = self.get(id)?;
         if let Some(err) = rt.busy_transition_error() {
             return Err(err.into());
@@ -201,10 +216,14 @@ impl Hub {
         let queue_empty = rt.queue.lock().unwrap().is_empty();
         let restart_pending = rt.proc.lock().unwrap().restart_pending;
         let pending_worktree = rt.turn.lock().unwrap().pending_enter_worktree.is_some();
-        let steer = supports_mid_turn_steer(info.tool, info.status, text, !refs.is_empty())
-            && queue_empty
+        let can_steer = supports_mid_turn_steer(info.tool, info.status, text, !refs.is_empty())
             && !restart_pending
             && !pending_worktree;
+        let steer = match delivery {
+            SendDelivery::Queue => false,
+            SendDelivery::Steer => can_steer,
+            SendDelivery::Auto => can_steer && queue_empty,
+        };
         if queue && busy && !steer && info.mode == SessionMode::Structured && self.running_tx(&rt).is_some() {
             rt.queue.lock().unwrap().push_back(Queued {
                 id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
@@ -851,6 +870,91 @@ impl Hub {
                     self.remove_images(id, &it.images);
                 }
                 return Ok(Value::Null);
+            }
+            "mergeAll" => {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                if let Some(err) = rt.busy_transition_error() {
+                    return Err(err.into());
+                }
+                let merged_count = {
+                    let mut q = rt.queue.lock().unwrap();
+                    if q.len() < 2 {
+                        return Ok(json!({ "merged": q.len() }));
+                    }
+                    let count = q.len();
+                    let items: Vec<Queued> = q.drain(..).collect();
+                    let mut texts = Vec::with_capacity(items.len());
+                    let mut images = Vec::new();
+                    let mut reads = Vec::new();
+                    let mut seen_reads = std::collections::HashSet::new();
+                    let mut origin = None;
+                    for it in items {
+                        if !it.text.trim().is_empty() {
+                            texts.push(it.text);
+                        }
+                        images.extend(it.images);
+                        for r in it.reads {
+                            if seen_reads.insert(r.clone()) {
+                                reads.push(r);
+                            }
+                        }
+                        if origin.is_none() {
+                            origin = it.origin;
+                        }
+                    }
+                    q.push_back(Queued {
+                        id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+                        text: texts.join("\n\n"),
+                        images,
+                        now: false,
+                        origin,
+                        reads,
+                    });
+                    count
+                };
+                self.sync_queue(&rt);
+                return Ok(json!({ "merged": merged_count }));
+            }
+            "steer" => {
+                let _delivery = rt.delivery_lock.lock().unwrap();
+                if let Some(err) = rt.busy_transition_error() {
+                    return Err(err.into());
+                }
+                let qid_opt = p["id"].as_str().filter(|s| !s.is_empty());
+                let gone = || AppError::coded(error_codes::NOT_FOUND, "session.queueAlreadySent", "This message has already been sent");
+                let item = {
+                    let mut q = rt.queue.lock().unwrap();
+                    if let Some(qid) = qid_opt {
+                        let pos = q.iter().position(|x| x.id == qid).ok_or_else(gone)?;
+                        q.remove(pos).unwrap()
+                    } else {
+                        q.pop_front().ok_or_else(gone)?
+                    }
+                };
+                let text = item.text.clone();
+                let info = rt.info.lock().unwrap().clone();
+                let busy = matches!(info.status, SessionStatus::Running | SessionStatus::WaitingPermission)
+                    || (info.status == SessionStatus::Starting
+                        && info.turn.as_ref().is_some_and(|t| t.ended_at.is_none()));
+                let restart_pending = rt.proc.lock().unwrap().restart_pending;
+                let pending_worktree = rt.turn.lock().unwrap().pending_enter_worktree.is_some();
+                let can_steer = supports_mid_turn_steer(info.tool, info.status, &item.text, !item.images.is_empty())
+                    && !restart_pending
+                    && !pending_worktree;
+                if busy && self.running_tx(&rt).is_some() && !can_steer {
+                    // Tool cannot steer this prompt mid-turn (e.g. ACP slash command or Kiro image):
+                    // keep it safely at the front of the queue instead of interrupting/killing the running turn.
+                    rt.queue.lock().unwrap().push_front(item);
+                    self.sync_queue(&rt);
+                    return Err(AppError::unsupported(
+                        "session.steerUnavailable",
+                        "Mid-turn steering is not available for this message right now; it remains queued",
+                    )
+                    .into());
+                }
+                self.sync_queue(&rt);
+                self.send_queued_locked(&rt, item, None)?;
+                return Ok(json!({ "text": text, "steered": true }));
             }
             _ => {}
         }
@@ -1578,6 +1682,8 @@ pub(crate) fn strip_handoff_prefix(text: &str) -> &str {
         ("<yi-account-handoff>", "</yi-account-handoff>"),
         ("<yi-workspace-handoff>", "</yi-workspace-handoff>"),
         ("<yi-side-context>", "</yi-side-context>"),
+        ("<yi-rewind-context>", "</yi-rewind-context>"),
+        ("<yi-fork-context>", "</yi-fork-context>"),
         ("<yi-session-naming>", "</yi-session-naming>"),
     ];
     let mut t = text.trim();

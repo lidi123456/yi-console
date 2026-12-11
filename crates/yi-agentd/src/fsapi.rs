@@ -1650,6 +1650,38 @@ fn score(path: &str, q: &str) -> Option<i64> {
     Some(1000 - len)
 }
 
+/// Fast shallow walk (depth <= 2) for dotfiles and gitignored root/config files not returned by `git ls-files`.
+fn shallow_ignored_files(root: &std::path::Path, existing: &std::collections::HashSet<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < 2 && !SKIP_DIRS.contains(&name.as_str()) && name != ".git" {
+                    stack.push((e.path(), depth + 1));
+                }
+            } else if ft.is_file() {
+                if let Ok(rel) = e.path().strip_prefix(root) {
+                    #[cfg(windows)]
+                    let rel_str = rel.to_string_lossy().replace('\\', "/");
+                    #[cfg(not(windows))]
+                    let rel_str = rel.to_string_lossy().into_owned();
+                    if !existing.contains(rel_str.as_str()) {
+                        out.push(rel_str);
+                        if out.len() >= 1000 {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// @ files in the input box: fuzzy-find files and directories by name under root
 pub fn search(root: &str, query: &str, limit: usize) -> Result<Value> {
     let dir = crate::paths::expand(root);
@@ -1669,20 +1701,35 @@ pub fn search(root: &str, query: &str, limit: usize) -> Result<Value> {
             p = parent;
         }
     }
-    let mut hits: Vec<(i64, &str, bool)> = vec![];
+    let mut hits: Vec<(i64, String, bool, bool)> = vec![];
     if q.is_empty() {
         // With no input, return top-level directories and files
-        hits.extend(dirs.iter().filter(|d| !d.contains('/')).map(|d| (0, *d, true)));
-        hits.extend(files.iter().filter(|f| !f.contains('/')).map(|f| (0, f.as_str(), false)));
+        hits.extend(dirs.iter().filter(|d| !d.contains('/')).map(|d| (0, (*d).to_string(), true, false)));
+        hits.extend(files.iter().filter(|f| !f.contains('/')).map(|f| (0, f.clone(), false, false)));
     } else {
-        hits.extend(dirs.iter().filter_map(|d| score(d, &q).map(|s| (s + 50, *d, true))));
-        hits.extend(files.iter().filter_map(|f| score(f, &q).map(|s| (s, f.as_str(), false))));
-        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        hits.extend(dirs.iter().filter_map(|d| score(d, &q).map(|s| (s + 50, (*d).to_string(), true, false))));
+        hits.extend(files.iter().filter_map(|f| score(f, &q).map(|s| (s, f.clone(), false, false))));
+        // Second pass: include shallow gitignored files (e.g. `.env.local`, `.yi/worktree.yaml`) ranked below tracked files
+        if hits.len() < limit {
+            let existing: std::collections::HashSet<&str> = files.iter().map(|s| s.as_str()).collect();
+            for extra in shallow_ignored_files(&dir, &existing) {
+                if let Some(s) = score(&extra, &q) {
+                    hits.push((s - 2500, extra, false, true));
+                }
+            }
+        }
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     }
     let list: Vec<Value> = hits
         .into_iter()
         .take(limit)
-        .map(|(_, p, d)| json!({ "path": p, "isDir": d }))
+        .map(|(_, p, d, ignored)| {
+            if ignored {
+                json!({ "path": p, "isDir": d, "ignored": true })
+            } else {
+                json!({ "path": p, "isDir": d })
+            }
+        })
         .collect();
     Ok(json!(list))
 }

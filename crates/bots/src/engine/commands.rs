@@ -227,7 +227,8 @@ impl Engine {
                 let images = a.get("images").cloned().unwrap_or(Value::Null);
                 let read_sessions = a.get("readSessions").cloned().unwrap_or(Value::Null);
                 let queue = a["queue"].as_bool().unwrap_or(false);
-                self.send_owner_message(id, sid, text, images, read_sessions, queue)
+                let delivery = opt_str(&a, "delivery").map(str::to_string);
+                self.send_owner_message(id, sid, text, images, read_sessions, queue, delivery)
                     .await?;
                 Ok(json!({ "ok": true }))
             }

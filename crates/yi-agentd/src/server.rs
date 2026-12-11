@@ -577,6 +577,12 @@ where
                         | methods::PROXY_SET_HOSTS
                         | methods::FS_OPEN
                         | methods::SESSION_COMPUTER_USE
+                        | methods::SESSION_FORK
+                        | methods::SESSION_REWIND
+                        | methods::SESSION_REWIND_UNDO
+                        | methods::GIT_WORKTREE_RUN_HOOK
+                        | methods::GIT_WORKTREE_DISK_USAGE
+                        | methods::GIT_PR_CREATE
                 ) || req.method.starts_with("relay.")
                     || req.method.starts_with("tools.accounts."))
             {
@@ -763,6 +769,8 @@ fn is_browser_admin_method(method: &str) -> bool {
             | methods::BROWSER_BOOKMARKS_DELETE
             | methods::SESSION_BROWSER_USE
             | methods::BROWSER_VIEW_INPUT
+            | methods::BROWSER_INSPECT_TOGGLE
+            | methods::BROWSER_INSPECT_PICK
             | methods::BROWSER_VIEW_ATTACH
             | methods::BROWSER_VIEW_DETACH
             | methods::BROWSER_VIEW_ACK
@@ -781,6 +789,7 @@ fn grants_session_read(method: &str, p: &Value) -> bool {
         | methods::SESSION_IMAGE
         | methods::SESSION_TASK_EVENTS
         | methods::SESSION_LOG_FILE
+        | methods::SESSION_FORK
         | methods::HISTORY_LIST
         | methods::HISTORY_READ
         | methods::SEARCH_MESSAGES => true,
@@ -861,6 +870,9 @@ fn is_bot_session_control_rpc(hub: &Hub, method: &str, p: &Value) -> bool {
         | methods::SESSION_KILL
         | methods::SESSION_DELETE
         | methods::SESSION_CLEAR
+        | methods::SESSION_REWIND
+        | methods::SESSION_REWIND_UNDO
+        | methods::SESSION_FORK
         | methods::SESSION_COMPACT
         | methods::SESSION_SET_PERMISSION_MODE
         | methods::SESSION_PERMISSION
@@ -882,6 +894,8 @@ fn is_bot_session_control_rpc(hub: &Hub, method: &str, p: &Value) -> bool {
         | methods::SESSION_COMPUTER_USE
         | methods::SESSION_BROWSER_USE
         | methods::BROWSER_VIEW_INPUT
+        | methods::BROWSER_INSPECT_TOGGLE
+        | methods::BROWSER_INSPECT_PICK
         | methods::SESSION_ENTER_WORKTREE
         | methods::SESSION_RENAME_WORKTREE
         | methods::PTY_INPUT
@@ -1000,6 +1014,17 @@ async fn dispatch_inner(
             let events = p["events"].as_array().cloned().unwrap_or_default();
             hub.browsers.input(s(&p, "sessionId")?, &events).await?;
             Value::Null
+        }
+        BROWSER_INSPECT_TOGGLE => {
+            let sid = s(&p, "sessionId")?.to_string();
+            let enabled = p["enabled"].as_bool().unwrap_or(false);
+            hub.browsers.inspect_toggle(&sid, enabled).await?
+        }
+        BROWSER_INSPECT_PICK => {
+            let sid = s(&p, "sessionId")?.to_string();
+            let x = p["x"].as_f64().unwrap_or(0.0);
+            let y = p["y"].as_f64().unwrap_or(0.0);
+            hub.browsers.inspect_pick(&sid, x, y).await?
         }
         BROWSER_PROFILES_LIST => {
             let hub2 = hub.clone();
@@ -1501,10 +1526,14 @@ async fn dispatch_inner(
                 return Err(AppError::coded(error_codes::INVALID_PARAMS, "session.messageEmpty", "Message cannot be empty").into());
             }
             let queue = p["queue"].as_bool().unwrap_or(false);
+            let delivery: yi_proto::SendDelivery = p
+                .get("delivery")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or(yi_proto::SendDelivery::Auto);
             let origin = p["origin"].as_str().filter(|o| !o.is_empty()).map(|o| o.chars().take(32).collect::<String>());
             let reads = read_sessions(&p);
             let hub2 = hub.clone();
-            tokio::task::spawn_blocking(move || hub2.send_with_reads(&sid, &text, images, queue, origin, reads)).await??;
+            tokio::task::spawn_blocking(move || hub2.send_with_delivery(&sid, &text, images, queue, delivery, origin, reads)).await??;
             Value::Null
         }
         SESSION_QUEUE => {
@@ -1657,12 +1686,33 @@ async fn dispatch_inner(
             let cwd = p["cwd"].as_str().map(str::to_string);
             let force = p["force"].as_bool().unwrap_or(false);
             let delete_branch = p["deleteBranch"].as_bool().unwrap_or(false);
+            let approve_archive = p["approveArchiveSha256"].as_str().map(str::to_string);
             let root = crate::gitops::worktree_root(&hub.settings.read().unwrap());
+            let hub2 = hub.clone();
             tokio::task::spawn_blocking(move || {
+                // Validate eligibility and cleanliness BEFORE running archive hooks or tearing down
+                // shared workspace terminals so a rejected removal never kills live user processes.
+                let resolved = crate::gitops::preflight_worktree_remove(
+                    &root,
+                    cwd.as_deref(),
+                    &path,
+                    force,
+                )?;
+                let archive_repo = cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&resolved);
+                crate::worktree_config::run_trusted_archive_hook_if_any(
+                    archive_repo,
+                    &resolved,
+                    approve_archive.as_deref(),
+                );
+                hub2.delete_workspace_terminals(&resolved);
                 if let Some(repo_cwd) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                    crate::gitops::worktree_remove_in_repo(repo_cwd, &path, force, delete_branch)
+                    crate::gitops::worktree_remove_in_repo(repo_cwd, &resolved, force, delete_branch)
                 } else {
-                    crate::gitops::worktree_remove(&root, &path, force, delete_branch)
+                    crate::gitops::worktree_remove(&root, &resolved, force, delete_branch)
                 }
             })
             .await??;
@@ -1814,7 +1864,11 @@ async fn dispatch_inner(
             let remote = p["remote"].as_str().map(str::to_string);
             let branch = p["branch"].as_str().map(str::to_string);
             let set_upstream = p["setUpstream"].as_bool().unwrap_or(true);
-            tokio::task::spawn_blocking(move || crate::gitops::push(&cwd, remote.as_deref(), branch.as_deref(), set_upstream)).await??
+            let force_with_lease = p["forceWithLease"].as_bool().unwrap_or(false);
+            tokio::task::spawn_blocking(move || {
+                crate::gitops::push_with(&cwd, remote.as_deref(), branch.as_deref(), set_upstream, force_with_lease)
+            })
+            .await??
         }
         GIT_FETCH => {
             let cwd = s(&p, "cwd")?.to_string();
@@ -1835,8 +1889,9 @@ async fn dispatch_inner(
             let target = p["target"].as_str().map(str::to_string);
             let squash = p["squash"].as_bool().unwrap_or(false);
             let message = p["message"].as_str().map(str::to_string);
+            let keep_conflicts = p["keepConflicts"].as_bool().unwrap_or(false);
             let val = tokio::task::spawn_blocking(move || {
-                crate::gitops::merge(&cwd, &source, target.as_deref(), squash, message.as_deref())
+                crate::gitops::merge_with(&cwd, &source, target.as_deref(), squash, message.as_deref(), keep_conflicts)
             })
             .await??;
             crate::statusline::invalidate_all();
@@ -1845,9 +1900,97 @@ async fn dispatch_inner(
         GIT_REBASE => {
             let cwd = s(&p, "cwd")?.to_string();
             let onto = s(&p, "onto")?.to_string();
-            let val = tokio::task::spawn_blocking(move || crate::gitops::rebase(&cwd, &onto)).await??;
+            let keep_conflicts = p["keepConflicts"].as_bool().unwrap_or(false);
+            let val = tokio::task::spawn_blocking(move || {
+                crate::gitops::rebase_with(&cwd, &onto, keep_conflicts)
+            })
+            .await??;
             crate::statusline::invalidate_all();
             val
+        }
+        GIT_CONFLICT_STATUS => {
+            let cwd = s(&p, "cwd")?.to_string();
+            tokio::task::spawn_blocking(move || crate::gitops::conflict_status(&cwd)).await??
+        }
+        GIT_CONFLICT_ABORT => {
+            let cwd = s(&p, "cwd")?.to_string();
+            let val = tokio::task::spawn_blocking(move || crate::gitops::conflict_abort(&cwd)).await??;
+            crate::statusline::invalidate_all();
+            val
+        }
+        GIT_GENERATE_COMMIT_MSG => {
+            let cwd = s(&p, "cwd")?.to_string();
+            let paths: Option<Vec<String>> = p["paths"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
+            tokio::task::spawn_blocking(move || crate::gitops::generate_commit_msg(&cwd, paths.as_deref())).await??
+        }
+        GIT_WORKTREE_CONFIG => {
+            let cwd = s(&p, "cwd")?.to_string();
+            tokio::task::spawn_blocking(move || crate::worktree_config::inspect_worktree_config(&cwd)).await??
+        }
+        GIT_WORKTREE_RUN_HOOK => {
+            let cwd = s(&p, "cwd")?.to_string();
+            let wt_path = p["worktreePath"].as_str().map(str::to_string).unwrap_or_else(|| cwd.clone());
+            let hook = s(&p, "hook")?.to_string();
+            let approve_sha256 = p["approveSha256"].as_str().map(str::to_string);
+            let trust_only = p["trustOnly"].as_bool().unwrap_or(false);
+            tokio::task::spawn_blocking(move || {
+                crate::worktree_config::run_worktree_hook_with(
+                    &cwd,
+                    &wt_path,
+                    &hook,
+                    approve_sha256.as_deref(),
+                    trust_only,
+                )
+            })
+            .await??
+        }
+        GIT_WORKTREE_DISK_USAGE => {
+            let root = crate::gitops::worktree_root(&hub.settings.read().unwrap());
+            let sessions = hub.list();
+            tokio::task::spawn_blocking(move || {
+                crate::worktree_config::worktree_disk_usage(&root, &sessions)
+            })
+            .await??
+        }
+        GIT_FORGE_STATUS => {
+            let cwd = s(&p, "cwd")?.to_string();
+            tokio::task::spawn_blocking(move || crate::forge::forge_status(&cwd)).await??
+        }
+        GIT_PR_TEMPLATE => {
+            let cwd = s(&p, "cwd")?.to_string();
+            tokio::task::spawn_blocking(move || crate::forge::pr_template(&cwd)).await??
+        }
+        GIT_PR_CREATE => {
+            let cwd = s(&p, "cwd")?.to_string();
+            let title = s(&p, "title")?.to_string();
+            let body = p["body"].as_str().unwrap_or("").to_string();
+            let base = p["base"].as_str().map(str::to_string);
+            let draft = p["draft"].as_bool().unwrap_or(false);
+            tokio::task::spawn_blocking(move || {
+                crate::forge::pr_create(&cwd, &title, &body, base.as_deref(), draft)
+            })
+            .await??
+        }
+        GIT_PR_CHECKS => {
+            let cwd = s(&p, "cwd")?.to_string();
+            let number = p["number"].as_u64();
+            tokio::task::spawn_blocking(move || crate::forge::pr_checks(&cwd, number)).await??
+        }
+        GIT_PR_CHECK_LOG => {
+            let cwd = s(&p, "cwd")?.to_string();
+            let run_id = p["runId"].as_str().map(str::to_string);
+            let job_id = p["jobId"].as_str().map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                crate::forge::pr_check_log(&cwd, run_id.as_deref(), job_id.as_deref())
+            })
+            .await??
+        }
+        GIT_PR_COMMENTS => {
+            let cwd = s(&p, "cwd")?.to_string();
+            let number = p["number"].as_u64();
+            tokio::task::spawn_blocking(move || crate::forge::pr_comments(&cwd, number)).await??
         }
         GIT_BRANCH_DELETE => {
             let cwd = s(&p, "cwd")?.to_string();
@@ -1863,8 +2006,19 @@ async fn dispatch_inner(
                 .as_array()
                 .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect());
             let delete_branches = p["deleteBranches"].as_bool().unwrap_or(false);
+            let hub2 = hub.clone();
             let val = tokio::task::spawn_blocking(move || {
-                crate::gitops::worktree_prune(&cwd, paths.as_deref(), delete_branches)
+                let cwd_cb = cwd.clone();
+                crate::gitops::worktree_prune_excluding_with_hook(
+                    &cwd,
+                    paths.as_deref(),
+                    delete_branches,
+                    &std::collections::HashSet::new(),
+                    |wt_path| {
+                        crate::worktree_config::run_trusted_archive_hook_if_any(&cwd_cb, wt_path, None);
+                        hub2.delete_workspace_terminals(wt_path);
+                    },
+                )
             })
             .await??;
             crate::statusline::invalidate_all();
@@ -2018,6 +2172,38 @@ async fn dispatch_inner(
                 bots.reset_session_sync(&sid);
             }
             Value::Null
+        }
+        SESSION_REWIND => {
+            let sid = s(&p, "sessionId")?.to_string();
+            let target_user_seq = p["targetUserSeq"]
+                .as_i64()
+                .or_else(|| p["targetSeq"].as_i64())
+                .ok_or_else(|| {
+                    AppError::coded(error_codes::INVALID_PARAMS, "common.missingParam", "Missing parameter: targetUserSeq")
+                        .param("param", "targetUserSeq")
+                })?;
+            let restore_files = p["restoreFiles"].as_bool().unwrap_or(false);
+            let hub2 = hub.clone();
+            tokio::task::spawn_blocking(move || hub2.rewind(&sid, target_user_seq, restore_files)).await??
+        }
+        SESSION_REWIND_UNDO => {
+            let sid = s(&p, "sessionId")?.to_string();
+            let undo_ref = s(&p, "undoRef")?.to_string();
+            let hub2 = hub.clone();
+            tokio::task::spawn_blocking(move || hub2.rewind_undo(&sid, &undo_ref)).await??
+        }
+        SESSION_FORK => {
+            let sid = s(&p, "sessionId")?.to_string();
+            let through_seq = p["throughSeq"].as_i64();
+            let worktree = p["worktree"].as_bool().unwrap_or(false);
+            let worktree_base = p["worktreeBase"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            let title = p["title"].as_str().filter(|s| !s.is_empty()).map(str::to_string);
+            let hub2 = hub.clone();
+            let info = tokio::task::spawn_blocking(move || {
+                hub2.fork(&sid, through_seq, worktree, worktree_base, title)
+            })
+            .await??;
+            serde_json::to_value(info)?
         }
         SESSION_COMPACT => {
             let sid = s(&p, "sessionId")?.to_string();

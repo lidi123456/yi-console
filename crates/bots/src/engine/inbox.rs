@@ -202,6 +202,7 @@ impl Engine {
         images: Value,
         read_sessions: Value,
         queue: bool,
+        delivery: Option<String>,
     ) -> Result<()> {
         let row = self.store.bot(bot_id)?;
         let Some(s) = row.session.as_ref().filter(|sr| sr.session_id == sid).cloned() else {
@@ -220,6 +221,9 @@ impl Engine {
                     Some("/compact" | "/clear")
                 );
             let mut msg = json!({"sessionId": s.session_id, "text": text, "queue": queue});
+            if let Some(ref d) = delivery {
+                msg["delivery"] = json!(d);
+            }
             if !images.is_null() {
                 msg["images"] = images;
             }
@@ -285,6 +289,9 @@ impl Engine {
                 "origin": "bot-owner",
             })
         };
+        if let Some(ref d) = delivery {
+            msg["delivery"] = json!(d);
+        }
         if !images.is_null() {
             msg["images"] = images;
         }

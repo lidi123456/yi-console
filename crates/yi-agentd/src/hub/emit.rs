@@ -674,7 +674,16 @@ impl Hub {
         if wake && kind_turn_end && rt.info.lock().unwrap().turn.as_ref().is_some_and(|t| t.ended_at.is_none()) {
             return (0, None, false);
         }
-        let prepared_ckpt = if kind_turn_end {
+        let finalize_ckpt = kind_turn_end
+            || matches!(
+                body,
+                EventBody::Interrupted { .. }
+                    | EventBody::Status {
+                        status: SessionStatus::Exited | SessionStatus::Error,
+                        ..
+                    }
+            );
+        let prepared_ckpt = if finalize_ckpt {
             // Take under a separate binding so `rt.turn` drops before `prepare_turn_checkpoint` locks `turn_files`.
             let active = rt.turn.lock().unwrap().active_checkpoint.take();
             active.and_then(|a| self.prepare_turn_checkpoint(&rt, a))
@@ -914,6 +923,9 @@ impl Hub {
                         notify = Some((title, Some(title_detail), snippet(&reply, 240), None));
                     }
                 }
+                EventBody::Rewound { .. } => {
+                    changed = true;
+                }
                 EventBody::AccountSwitched { .. } => {
                     update_activity_time = false;
                 }
@@ -976,6 +988,7 @@ impl Hub {
                         | EventBody::ToolCall { .. }
                         | EventBody::TurnEnd { .. }
                         | EventBody::Cleared {}
+                        | EventBody::Rewound { .. }
                         | EventBody::Interrupted { .. }
                         | EventBody::Status {
                             status: SessionStatus::Exited | SessionStatus::Error,
@@ -1004,6 +1017,7 @@ impl Hub {
                         turn_rt.last_text.clear();
                     }
                     EventBody::Cleared {}
+                    | EventBody::Rewound { .. }
                     | EventBody::Interrupted { .. }
                     | EventBody::Status {
                         status: SessionStatus::Exited | SessionStatus::Error,
@@ -1133,7 +1147,11 @@ impl Hub {
         for other in list {
             let (eligible, other_cwd, is_busy) = {
                 let i = other.info.lock().unwrap();
-                let eligible = i.id != sid && i.parent_id.is_none() && i.tool.has_process();
+                let eligible = i.id != sid
+                    && i.parent_id.is_none()
+                    && i.workspace_dir.is_none()
+                    && i.tool.has_process()
+                    && i.tool != ToolKind::Shell;
                 let is_busy = matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
                     || i.turn.as_ref().is_some_and(|t| t.ended_at.is_none());
                 (eligible, i.cwd.clone(), is_busy)
@@ -1164,12 +1182,16 @@ impl Hub {
         hit
     }
 
-    fn has_concurrent_turn_in_cwd(&self, sid: &str, target_key: &str) -> bool {
+    pub(super) fn has_concurrent_turn_in_cwd(&self, sid: &str, target_key: &str) -> bool {
         let list: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
         list.into_iter().any(|other| {
             let (eligible, other_cwd, is_busy) = {
                 let i = other.info.lock().unwrap();
-                let eligible = i.id != sid && i.parent_id.is_none() && i.tool.has_process();
+                let eligible = i.id != sid
+                    && i.parent_id.is_none()
+                    && i.workspace_dir.is_none()
+                    && i.tool.has_process()
+                    && i.tool != ToolKind::Shell;
                 let is_busy = matches!(i.status, SessionStatus::Running | SessionStatus::WaitingPermission)
                     || i.turn.as_ref().is_some_and(|t| t.ended_at.is_none());
                 (eligible, i.cwd.clone(), is_busy)

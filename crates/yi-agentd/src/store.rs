@@ -599,6 +599,51 @@ impl Store {
         Ok(())
     }
 
+    /// Delete events from `from_seq` (inclusive) onward for `session.rewind`.
+    pub fn truncate_events_from(&self, id: &str, from_seq: i64) -> Result<usize> {
+        let c = self.conn.lock().unwrap();
+        let n = c.execute(
+            "DELETE FROM events WHERE session_id = ?1 AND seq >= ?2",
+            params![id, from_seq],
+        )?;
+        Ok(n)
+    }
+
+    /// Read persisted events in ascending `seq` order up to an optional `up_to_seq` (inclusive).
+    pub fn events_up_to(&self, session_id: &str, up_to_seq: Option<i64>, limit: usize) -> Result<Vec<Event>> {
+        let c = self.conn.lock().unwrap();
+        let mut out = Vec::new();
+        if let Some(max_s) = up_to_seq {
+            let mut st = c.prepare(
+                "SELECT seq, ts, body FROM events WHERE session_id = ?1 AND seq <= ?2 ORDER BY seq DESC LIMIT ?3",
+            )?;
+            let rows = st.query_map(params![session_id, max_s, limit as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            })?;
+            for row in rows {
+                let (seq, ts, raw) = row?;
+                if let Ok(body) = serde_json::from_str(&raw) {
+                    out.push(Event { seq, ts, body });
+                }
+            }
+        } else {
+            let mut st = c.prepare(
+                "SELECT seq, ts, body FROM events WHERE session_id = ?1 ORDER BY seq DESC LIMIT ?2",
+            )?;
+            let rows = st.query_map(params![session_id, limit as i64], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))
+            })?;
+            for row in rows {
+                let (seq, ts, raw) = row?;
+                if let Ok(body) = serde_json::from_str(&raw) {
+                    out.push(Event { seq, ts, body });
+                }
+            }
+        }
+        out.reverse();
+        Ok(out)
+    }
+
     /// Persist a pending `yi_console` L2 confirmation request so it survives daemon restarts.
     pub fn save_console_pending_confirm(&self, item: &PendingConsoleConfirm) -> Result<()> {
         let args_json = serde_json::to_string(&item.args)?;
@@ -1209,7 +1254,8 @@ impl Store {
                 EventBody::UserMessage { .. }
                 | EventBody::Handoff { .. }
                 | EventBody::AccountSwitched { .. }
-                | EventBody::Cleared { .. } => break,
+                | EventBody::Cleared { .. }
+                | EventBody::Rewound { .. } => break,
                 EventBody::RateLimit {
                     phase,
                     resets_at,
@@ -1459,6 +1505,7 @@ mod tests {
             model_config_pending: false,
             pinned: false,
             parent_id: None,
+            workspace_dir: None,
             side_chat: false,
             synced_users: None,
             auto_resume: None,

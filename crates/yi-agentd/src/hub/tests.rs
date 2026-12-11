@@ -647,6 +647,7 @@ pub(super) fn live(hub: &Hub, id: &str, mode: SessionMode, status: SessionStatus
         restart_interrupted: false,
         background_tasks: vec![],
         parent_id: None,
+        workspace_dir: None,
         side_chat: false,
         synced_users: None,
         auto_resume: None,
@@ -2513,6 +2514,7 @@ fn restore_repairs_updated_at_polluted_by_account_switched() {
         model_config_pending: false,
         pinned: false,
         parent_id: None,
+        workspace_dir: None,
         side_chat: false,
         synced_users: None,
         auto_resume: None,
@@ -7311,4 +7313,371 @@ fn live_buffer_sliding_window_truncates_utf8_cleanly_at_cap() {
     assert_eq!(buf.segments[0].id, "seg2");
     assert_eq!(buf.segments[0].text, "ABCDEFGHIJKL");
     assert!(buf.segments[0].truncated);
+}
+
+#[test]
+fn send_delivery_queue_holds_message_while_running_and_merge_all_combines() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let mut rx = live(&hub, "s-q", SessionMode::Structured, SessionStatus::Running, 100);
+    hub.get("s-q").unwrap().info.lock().unwrap().tool = ToolKind::Claude;
+
+    // Explicit Queue mode never steers into the live process while Running.
+    hub.send_with_delivery("s-q", "first follow-up", vec![], true, SendDelivery::Queue, None, vec![])
+        .unwrap();
+    assert_eq!(hub.info("s-q").unwrap().queued.len(), 1);
+    assert!(rx.try_recv().is_err(), "Queue delivery must not write to live running process");
+
+    hub.send_with_delivery("s-q", "second follow-up", vec![], true, SendDelivery::Queue, None, vec![])
+        .unwrap();
+    assert_eq!(hub.info("s-q").unwrap().queued.len(), 2);
+
+    // mergeAll collapses multiple queued messages into a single entry.
+    hub.queue_action("s-q", &json!({ "action": "mergeAll" })).unwrap();
+    let info = hub.info("s-q").unwrap();
+    assert_eq!(info.queued.len(), 1);
+    assert!(info.queued[0].text.contains("first follow-up"));
+    assert!(info.queued[0].text.contains("second follow-up"));
+
+    // Explicit Steer action dispatches the queued item immediately into the live process.
+    let qid = info.queued[0].id.clone();
+    hub.queue_action("s-q", &json!({ "action": "steer", "id": qid })).unwrap();
+    assert!(hub.info("s-q").unwrap().queued.is_empty());
+    let cmd = rx.try_recv().expect("Steer should dispatch to live adapter channel");
+    assert!(matches!(cmd, AdapterCmd::Send { .. }));
+}
+
+#[test]
+fn rewind_truncates_events_restores_files_and_supports_undo_and_fork() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run = |a: &[&str]| {
+        let st = std::process::Command::new("git")
+            .args(a)
+            .current_dir(&repo)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .status()
+            .unwrap();
+        assert!(st.success(), "{a:?}");
+    };
+    run(&["init", "-q", "-b", "main"]);
+    run(&["config", "user.email", "t@t"]);
+    run(&["config", "user.name", "t"]);
+    run(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("app.txt"), "initial\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-qm", "init"]);
+
+    let cwd = repo.to_string_lossy().to_string();
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx = live(&hub, "s-rw", SessionMode::Structured, SessionStatus::Idle, 100);
+    {
+        let rt = hub.get("s-rw").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Claude;
+        info.cwd = cwd.clone();
+    }
+
+    // Turn 1
+    hub.emit("s-rw", 0, EventBody::UserMessage { text: "turn one".into(), images: vec![], origin: None });
+    let seq1 = hub.info("s-rw").unwrap().last_seq;
+    hub.emit("s-rw", 0, EventBody::AssistantText { id: "a1".into(), text: "answer one".into() });
+    let seq_a1 = hub.info("s-rw").unwrap().last_seq;
+
+    // Capture base checkpoint for Turn 2
+    let base_ref = "refs/yi/checkpoints/s-rw/t2-base";
+    crate::gitops::capture_checkpoint(&cwd, base_ref).unwrap();
+    hub.emit("s-rw", 0, EventBody::UserMessage { text: "turn two bad edit".into(), images: vec![], origin: None });
+    let seq2 = hub.info("s-rw").unwrap().last_seq;
+    std::fs::write(repo.join("app.txt"), "broken-by-turn-2\n").unwrap();
+    let end_ref = "refs/yi/checkpoints/s-rw/t2-end";
+    crate::gitops::capture_checkpoint(&cwd, end_ref).unwrap();
+    hub.emit("s-rw", 0, EventBody::AssistantText { id: "a2".into(), text: "answer two".into() });
+    hub.emit("s-rw", 0, EventBody::TurnEnd { stop_reason: None, model: None });
+    {
+        let rt = hub.get("s-rw").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.status = SessionStatus::Idle;
+        info.checkpoints.push(TurnCheckpoint {
+            turn: 2,
+            user_seq: seq2,
+            turn_end_seq: None,
+            base_ref: base_ref.into(),
+            end_ref: Some(end_ref.into()),
+            files_changed: 1,
+            added: 1,
+            deleted: 1,
+            paths: vec!["app.txt".into()],
+        });
+    }
+
+    // Fork up through turn 1 assistant reply
+    let forked = hub.fork("s-rw", Some(seq_a1), false, None, None).unwrap();
+    assert_ne!(forked.id, "s-rw");
+    let forked_events = hub.backlog(&forked.id, 0).unwrap();
+    assert!(forked_events.iter().any(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "turn one")));
+    assert!(!forked_events.iter().any(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "turn two bad edit")));
+
+    // Rewind to turn 2 with file restore
+    let res = hub.rewind("s-rw", seq2, true).unwrap();
+    assert_eq!(res["filesRestored"], true);
+    assert_eq!(res["restoredPrompt"]["text"], "turn two bad edit");
+    assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "initial\n");
+    let undo_ref = res["undoRef"].as_str().unwrap().to_string();
+    let after_events = hub.backlog("s-rw", 0).unwrap();
+    assert!(after_events.iter().any(|e| e.seq == seq1));
+    assert!(!after_events.iter().any(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "turn two bad edit")));
+    assert!(after_events.iter().any(|e| matches!(&e.body, EventBody::Rewound { files_restored: true, .. })));
+
+    // Undo file restore brings back turn 2's file state
+    let undone = hub.rewind_undo("s-rw", &undo_ref).unwrap();
+    assert!(undone["restoredFiles"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "broken-by-turn-2\n");
+}
+
+#[test]
+fn workspace_terminal_survives_chat_session_delete() {
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx_chat = live(&hub, "chat-1", SessionMode::Structured, SessionStatus::Idle, 100);
+    let _rx_term = live(&hub, "term-ws", SessionMode::Terminal, SessionStatus::Running, 100);
+    {
+        let rt = hub.get("term-ws").unwrap();
+        let mut info = rt.info.lock().unwrap();
+        info.tool = ToolKind::Shell;
+        info.parent_id = None;
+        info.workspace_dir = Some("/tmp/repo-wt".into());
+        info.cwd = "/tmp/repo-wt".into();
+    }
+    hub.delete("chat-1").unwrap();
+    assert!(hub.get("chat-1").is_err());
+    assert!(hub.get("term-ws").is_ok(), "workspace-scoped terminal must survive chat deletion");
+    let removed = hub.delete_workspace_terminals("/tmp/repo-wt");
+    assert_eq!(removed, 1);
+    assert!(hub.get("term-ws").is_err());
+}
+
+#[test]
+fn shared_terminal_does_not_downgrade_ai_checkpoint_and_rewind_handles_file_dir_collision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo-ckpt");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("tracked.txt"), "v1\n").unwrap();
+    std::fs::write(repo.join("slot"), "i-am-a-file\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    let repo_str = repo.to_str().unwrap().to_string();
+    let hub = Hub::new(Store::open_memory().unwrap(), DaemonSettings::default());
+    let _rx_ai = live(&hub, "s-ai", SessionMode::Structured, SessionStatus::Running, 100);
+    let _rx_ws_term = live(&hub, "s-ws-term", SessionMode::Terminal, SessionStatus::Running, 100);
+    {
+        let rt_ai = hub.get("s-ai").unwrap();
+        let mut info = rt_ai.info.lock().unwrap();
+        info.cwd = repo_str.clone();
+        info.tool = ToolKind::Claude;
+    }
+    {
+        let rt_t = hub.get("s-ws-term").unwrap();
+        let mut info = rt_t.info.lock().unwrap();
+        info.cwd = repo_str.clone();
+        info.tool = ToolKind::Shell;
+        info.workspace_dir = Some(repo_str.clone());
+    }
+    let key = norm_cwd(&crate::paths::expand(&repo_str).to_string_lossy());
+    assert!(
+        !hub.has_concurrent_turn_in_cwd("s-ai", &key),
+        "workspace-scoped shell terminal must not trigger concurrent-AI partial checkpoint downgrade"
+    );
+
+    // Turn 1: pure Q&A (no file changes), turn 2: bash script creates untracked file AND turns `slot` file into a directory.
+    let base1_ref = "refs/yi/checkpoints/s-ai/1-base";
+    let end1_ref = "refs/yi/checkpoints/s-ai/1-end";
+    let base2_ref = "refs/yi/checkpoints/s-ai/2-base";
+    let end2_ref = "refs/yi/checkpoints/s-ai/2-end";
+    assert!(crate::gitops::capture_checkpoint(&repo_str, base1_ref).unwrap().is_some());
+    assert!(crate::gitops::capture_checkpoint(&repo_str, end1_ref).unwrap().is_some());
+    assert!(crate::gitops::capture_checkpoint(&repo_str, base2_ref).unwrap().is_some());
+    std::fs::write(repo.join("tracked.txt"), "v2-broken\n").unwrap();
+    std::fs::write(repo.join("script-created.txt"), "from-bash\n").unwrap();
+    std::fs::remove_file(repo.join("slot")).unwrap();
+    std::fs::create_dir_all(repo.join("slot")).unwrap();
+    std::fs::write(repo.join("slot/nested.txt"), "nested\n").unwrap();
+    assert!(crate::gitops::capture_checkpoint(&repo_str, end2_ref).unwrap().is_some());
+
+    hub.emit("s-ai", 0, EventBody::UserMessage { text: "turn 1 question".into(), images: vec![], origin: None });
+    hub.emit("s-ai", 0, EventBody::AssistantText { id: "a1".into(), text: "turn 1 answer".into() });
+    hub.emit("s-ai", 0, EventBody::UserMessage { text: "turn 2 edit".into(), images: vec![], origin: None });
+    hub.emit("s-ai", 0, EventBody::AssistantText { id: "a2".into(), text: "turn 2 done".into() });
+    let events = hub.store.events_up_to("s-ai", None, 100).unwrap();
+    let u1_seq = events.iter().find(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "turn 1 question")).unwrap().seq;
+    let u2_seq = events.iter().find(|e| matches!(&e.body, EventBody::UserMessage { text, .. } if text == "turn 2 edit")).unwrap().seq;
+
+    {
+        let rt_ai = hub.get("s-ai").unwrap();
+        let mut info = rt_ai.info.lock().unwrap();
+        info.status = SessionStatus::Idle;
+        info.checkpoints = vec![
+            yi_proto::TurnCheckpoint {
+                turn: 1,
+                user_seq: u1_seq,
+                turn_end_seq: Some(u1_seq + 1),
+                base_ref: base1_ref.into(),
+                end_ref: Some(end1_ref.into()),
+                files_changed: 0,
+                added: 0,
+                deleted: 0,
+                paths: vec![],
+            },
+            yi_proto::TurnCheckpoint {
+                turn: 2,
+                user_seq: u2_seq,
+                turn_end_seq: Some(u2_seq + 1),
+                base_ref: base2_ref.into(),
+                end_ref: Some(end2_ref.into()),
+                files_changed: 3,
+                added: 2,
+                deleted: 1,
+                paths: vec![],
+            },
+        ];
+    }
+
+    // Rewind back to turn 1 (even though turn 1 itself had files_changed == 0, turn 2 edited files!)
+    let res = hub.rewind("s-ai", u1_seq, true).unwrap();
+    assert_eq!(res["filesRestored"], true);
+    let undo_ref = res["undoRef"].as_str().unwrap().to_string();
+    assert_eq!(std::fs::read_to_string(repo.join("tracked.txt")).unwrap(), "v1\n");
+    assert!(!repo.join("script-created.txt").exists(), "untracked script-created file must be removed on rewind");
+    assert!(repo.join("slot").is_file(), "directory colliding with tracked file must be restored back to file");
+    assert_eq!(std::fs::read_to_string(repo.join("slot")).unwrap(), "i-am-a-file\n");
+
+    // Undo file restore cleanly brings back turn 2 state including file->dir change
+    let undone = hub.rewind_undo("s-ai", &undo_ref).unwrap();
+    assert!(undone["restoredFiles"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(std::fs::read_to_string(repo.join("tracked.txt")).unwrap(), "v2-broken\n");
+    assert!(repo.join("script-created.txt").exists());
+    assert!(repo.join("slot/nested.txt").exists());
+}
+
+#[test]
+fn truncate_native_jsonl_handles_claude_codex_and_codebuddy_safely() {
+    // 1. Claude: skips isSidechain & tool_result-only user messages; rewrites sessionId
+    let claude_ok = [
+        r#"{"type":"user","sessionId":"old-1","message":{"role":"user","content":"turn 1"}}"#,
+        r#"{"type":"assistant","sessionId":"old-1","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}"#,
+        r#"{"type":"user","sessionId":"old-1","isSidechain":true,"message":{"role":"user","content":"subagent prompt"}}"#,
+        r#"{"type":"user","sessionId":"old-1","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#,
+        r#"{"type":"assistant","sessionId":"old-1","message":{"role":"assistant","content":[{"type":"text","text":"done 1"}]}}"#,
+        r#"{"type":"user","sessionId":"old-1","message":{"role":"user","content":"turn 2"}}"#,
+        r#"{"type":"assistant","sessionId":"old-1","message":{"role":"assistant","content":[{"type":"text","text":"done 2"}]}}"#,
+    ]
+    .join("\n");
+    let trunc = super::rewind::truncate_native_jsonl_content(ToolKind::Claude, &claude_ok, 1, "new-1")
+        .expect("closed Claude turn 1 should truncate natively");
+    assert!(trunc.contains("done 1"));
+    assert!(trunc.contains("\"sessionId\":\"new-1\""));
+    assert!(!trunc.contains("turn 2"));
+
+    // 2. Claude: unclosed tool_use at truncation boundary must return None (fall back to digest so API never 400s)
+    let claude_open_tool = [
+        r#"{"type":"user","sessionId":"old-2","message":{"role":"user","content":"turn 1"}}"#,
+        r#"{"type":"assistant","sessionId":"old-2","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash"}]}}"#,
+        r#"{"type":"user","sessionId":"old-2","message":{"role":"user","content":"turn 2 interrupting tool"}}"#,
+    ]
+    .join("\n");
+    assert!(
+        super::rewind::truncate_native_jsonl_content(ToolKind::Claude, &claude_open_tool, 1, "new-2").is_none(),
+        "unclosed Claude tool_use must refuse native JSONL truncation"
+    );
+
+    // 3. Codex: new `item_completed` UserMessage format strips turn-2 `turn_context` + `response_item(role:user)` prelude
+    let codex_new = [
+        r#"{"type":"session_meta","payload":{"id":"codex-old","cwd":"/tmp"}}"#,
+        r#"{"type":"turn_context","payload":{"turn_id":"1"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"turn 1"}]}}"#,
+        r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"turn 1"}]}}}"#,
+        r#"{"type":"event_msg","payload":{"type":"agent_message","message":"ans 1"}}"#,
+        r#"{"type":"turn_context","payload":{"turn_id":"2"}}"#,
+        r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"turn 2"}]}}"#,
+        r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"turn 2"}]}}}"#,
+        r#"{"type":"event_msg","payload":{"type":"agent_message","message":"ans 2"}}"#,
+    ]
+    .join("\n");
+    let codex_trunc = super::rewind::truncate_native_jsonl_content(ToolKind::Codex, &codex_new, 1, "codex-new")
+        .expect("Codex item_completed format should truncate cleanly");
+    assert!(codex_trunc.contains("\"id\":\"codex-new\""));
+    assert!(codex_trunc.contains("ans 1"));
+    assert!(!codex_trunc.contains("turn 2"), "turn-2 response_item prelude must be stripped: {codex_trunc}");
+    assert!(!codex_trunc.contains("\"turn_id\":\"2\""));
+
+    // 4. CodeBuddy: `{type:"message", role:"user"}` format
+    let cb = [
+        r#"{"type":"message","role":"user","content":"cb 1"}"#,
+        r#"{"type":"message","role":"assistant","content":"cb ans 1"}"#,
+        r#"{"type":"message","role":"user","content":"cb 2"}"#,
+        r#"{"type":"message","role":"assistant","content":"cb ans 2"}"#,
+    ]
+    .join("\n");
+    let cb_trunc = super::rewind::truncate_native_jsonl_content(ToolKind::Codebuddy, &cb, 1, "cb-new")
+        .expect("CodeBuddy should truncate cleanly");
+    assert!(cb_trunc.contains("cb ans 1"));
+    assert!(!cb_trunc.contains("cb 2"));
+}
+
+#[test]
+fn preflight_worktree_remove_rejects_dirty_and_commit_msg_detects_new() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let wt_root = tmp.path().join("wts");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&wt_root).unwrap();
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    git(&repo, &["init"]);
+    git(&repo, &["config", "user.email", "t@e.st"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let wt_val = crate::gitops::worktree_add(&wt_root, repo.to_str().unwrap(), "feat-preflight", None, None).unwrap();
+    let wt_path = wt_val["path"].as_str().unwrap().to_string();
+    std::fs::write(std::path::Path::new(&wt_path).join("brand-new.rs"), "fn main() {}\n").unwrap();
+
+    // Commit message generator must classify untracked ("new") files as add, not update
+    let msg_val = crate::gitops::generate_commit_msg(&wt_path, None).unwrap();
+    assert!(
+        msg_val["message"].as_str().unwrap_or("").contains(": add "),
+        "expected ': add ' for untracked new file, got {:?}",
+        msg_val["message"]
+    );
+
+    // Preflight with force=false MUST fail with git.worktreeDirty before callers kill shared terminals
+    let err = crate::gitops::preflight_worktree_remove(&wt_root, Some(repo.to_str().unwrap()), &wt_path, false).unwrap_err();
+    let ae = err.downcast_ref::<yi_proto::AppError>().expect("AppError");
+    assert_eq!(ae.key(), Some("git.worktreeDirty"));
+
+    // Preflight with force=true succeeds and returns the resolved worktree path
+    let resolved = crate::gitops::preflight_worktree_remove(&wt_root, Some(repo.to_str().unwrap()), &wt_path, true).unwrap();
+    assert!(!resolved.is_empty());
 }

@@ -28,13 +28,13 @@ fn path_matches(a: &str, b: &str) -> bool {
 fn has_bound_open_session(hub: &Hub, path: &str) -> bool {
     hub.list()
         .iter()
-        .any(|s| s.parent_id.is_none() && path_matches(&s.cwd, path))
+        .any(|s| s.parent_id.is_none() && s.workspace_dir.is_none() && path_matches(&s.cwd, path))
 }
 
 fn occupied_worktree_keys(hub: &Hub) -> HashSet<String> {
     let mut keys = HashSet::new();
     for s in hub.list() {
-        if s.parent_id.is_none() {
+        if s.parent_id.is_none() && s.workspace_dir.is_none() {
             keys.insert(crate::gitops::norm_path_key(&s.cwd));
             keys.insert(crate::gitops::canonical_path_key(&s.cwd));
         }
@@ -191,7 +191,14 @@ pub(crate) async fn execute_confirm_with_detail(
                         ErrorDetail::new("console.worktreeBoundToSession"),
                     );
                 }
-                match crate::gitops::worktree_remove_in_repo(&cwd, &path, false, delete_branch) {
+                let root = crate::gitops::worktree_root(&h.settings.read().unwrap());
+                let resolved = match crate::gitops::preflight_worktree_remove(&root, Some(&cwd), &path, false) {
+                    Ok(r) => r,
+                    Err(e) => return ConfirmExecResult::from_anyhow(&e),
+                };
+                crate::worktree_config::run_trusted_archive_hook_if_any(&cwd, &resolved, None);
+                h.delete_workspace_terminals(&resolved);
+                match crate::gitops::worktree_remove_in_repo(&cwd, &resolved, false, delete_branch) {
                     Ok(()) => ConfirmExecResult::ok(
                         &format!("Removed clean worktree {path}."),
                         json!({"ok": true, "path": path, "deleteBranch": delete_branch}),
@@ -214,7 +221,17 @@ pub(crate) async fn execute_confirm_with_detail(
             });
             blocking_confirm(move || {
                 let occupied = occupied_worktree_keys(&h);
-                match crate::gitops::worktree_prune_excluding(&cwd, paths.as_deref(), delete_branches, &occupied) {
+                let cwd_cb = cwd.clone();
+                match crate::gitops::worktree_prune_excluding_with_hook(
+                    &cwd,
+                    paths.as_deref(),
+                    delete_branches,
+                    &occupied,
+                    |wt_path| {
+                        crate::worktree_config::run_trusted_archive_hook_if_any(&cwd_cb, wt_path, None);
+                        h.delete_workspace_terminals(wt_path);
+                    },
+                ) {
                     Ok(v) => {
                         let removed = v["removed"].as_array().map(Vec::len).unwrap_or(0);
                         let skipped = v["skipped"].as_array().map(Vec::len).unwrap_or(0);
@@ -254,7 +271,7 @@ fn call_worktree_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
             let wt_path = wt["path"].as_str().unwrap_or("");
             let bound: Vec<Value> = sessions
                 .iter()
-                .filter(|s| s.parent_id.is_none() && path_matches(&s.cwd, wt_path))
+                .filter(|s| s.parent_id.is_none() && s.workspace_dir.is_none() && path_matches(&s.cwd, wt_path))
                 .map(|s| {
                     json!({
                         "sessionId": s.id,

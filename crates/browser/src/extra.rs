@@ -798,6 +798,233 @@ impl Browser {
         }
         Ok(())
     }
+
+    /// Toggle an unobtrusive Design Mode hover highlight overlay inside the active page.
+    pub async fn inspect_toggle(&self, enabled: bool) -> Result<Value> {
+        let tab = self.current_raw()?;
+        if !enabled {
+            let cleanup = r#"(function(){
+                if (window.__yiDesignModeCleanup) { try { window.__yiDesignModeCleanup(); } catch(_){} delete window.__yiDesignModeCleanup; }
+                const el = document.getElementById('__yi_design_overlay');
+                if (el) el.remove();
+                return true;
+            })()"#;
+            let _ = self.cdp().call(Some(&tab.session), "Runtime.evaluate", json!({
+                "expression": cleanup,
+                "returnByValue": true
+            })).await;
+            return Ok(json!({ "enabled": false }));
+        }
+        let setup = r#"(function(){
+            if (window.__yiDesignModeCleanup) { try { window.__yiDesignModeCleanup(); } catch(_){} }
+            const box = document.createElement('div');
+            box.id = '__yi_design_overlay';
+            box.style.cssText = 'position:fixed;pointer-events:none;z-index:2147483647;border:2px solid #2563eb;background:rgba(37,99,235,0.10);border-radius:3px;display:none;box-sizing:border-box;transition:all 40ms linear;';
+            const tip = document.createElement('div');
+            tip.style.cssText = 'position:absolute;left:0;top:-22px;background:#1e293b;color:#f8fafc;font:11px/1.3 ui-monospace,monospace;padding:2px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 2px 8px rgba(0,0,0,.25);';
+            box.appendChild(tip);
+            (document.documentElement || document.body).appendChild(box);
+            const onMove = (ev) => {
+                const el = document.elementFromPoint(ev.clientX, ev.clientY);
+                if (!el || el === box || box.contains(el)) { box.style.display = 'none'; return; }
+                const r = el.getBoundingClientRect();
+                box.style.display = 'block';
+                box.style.left = r.left + 'px';
+                box.style.top = r.top + 'px';
+                box.style.width = Math.max(2, r.width) + 'px';
+                box.style.height = Math.max(2, r.height) + 'px';
+                const tag = el.tagName ? el.tagName.toLowerCase() : 'node';
+                const id = el.id ? '#' + el.id : '';
+                const cls = typeof el.className === 'string' && el.className.trim()
+                    ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.')
+                    : '';
+                tip.textContent = tag + id + cls + '  ' + Math.round(r.width) + '×' + Math.round(r.height);
+                tip.style.top = r.top < 26 ? (r.height + 4) + 'px' : '-22px';
+            };
+            window.addEventListener('mousemove', onMove, true);
+            window.__yiDesignModeCleanup = () => {
+                window.removeEventListener('mousemove', onMove, true);
+                box.remove();
+            };
+            return true;
+        })()"#;
+        let _ = self.cdp().call(Some(&tab.session), "Runtime.evaluate", json!({
+            "expression": setup,
+            "returnByValue": true
+        })).await?;
+        Ok(json!({ "enabled": true }))
+    }
+
+    /// Inspect the DOM element at viewport coordinates `(x, y)` (CSS pixels), returning selector,
+    /// component / source location hints (React Fiber / Vue / Vite), computed layout styles, outerHTML,
+    /// bounding box, and a clipped PNG screenshot (base64 data URL).
+    pub async fn inspect_pick(&self, x: f64, y: f64) -> Result<Value> {
+        let tab = self.current_raw()?;
+        let probe = format!(
+            r#"(function(px, py) {{
+                const ov = document.getElementById('__yi_design_overlay');
+                if (ov) ov.style.display = 'none';
+                const el = document.elementFromPoint(px, py);
+                if (!el) return null;
+                const r = el.getBoundingClientRect();
+                const cs = window.getComputedStyle(el);
+                function cssSelector(node) {{
+                    if (node.id && /^[A-Za-z_][\w-]*$/.test(node.id)) return '#' + node.id;
+                    const parts = [];
+                    let cur = node;
+                    while (cur && cur.nodeType === 1 && parts.length < 5) {{
+                        let seg = cur.tagName.toLowerCase();
+                        if (cur.id && /^[A-Za-z_][\w-]*$/.test(cur.id)) {{
+                            parts.unshift('#' + cur.id);
+                            break;
+                        }}
+                        const cls = typeof cur.className === 'string'
+                            ? cur.className.trim().split(/\s+/).filter(Boolean).slice(0, 2)
+                            : [];
+                        if (cls.length) seg += '.' + cls.join('.');
+                        if (cur.parentElement) {{
+                            const sibs = Array.from(cur.parentElement.children).filter(c => c.tagName === cur.tagName);
+                            if (sibs.length > 1) seg += ':nth-of-type(' + (sibs.indexOf(cur) + 1) + ')';
+                        }}
+                        parts.unshift(seg);
+                        cur = cur.parentElement;
+                    }}
+                    return parts.join(' > ');
+                }}
+                let component = null;
+                let sourceFile = null;
+                let sourceLine = null;
+                let sourceColumn = null;
+                // React Fiber inspection
+                try {{
+                    const fk = Object.keys(el).find(k => k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$'));
+                    if (fk) {{
+                        let f = el[fk];
+                        let hops = 0;
+                        while (f && hops < 24) {{
+                            hops++;
+                            if (!sourceFile && f._debugSource && f._debugSource.fileName) {{
+                                sourceFile = String(f._debugSource.fileName);
+                                sourceLine = Number(f._debugSource.lineNumber) || null;
+                                sourceColumn = Number(f._debugSource.columnNumber) || null;
+                            }}
+                            const t = f.type;
+                            if (!component && t && (typeof t === 'function' || typeof t === 'object')) {{
+                                const nm = t.displayName || t.name || (t.render && (t.render.displayName || t.render.name));
+                                if (nm && /^[A-Z]/.test(nm)) component = String(nm);
+                            }}
+                            if (component && sourceFile) break;
+                            f = f.return || f._debugOwner;
+                        }}
+                    }}
+                }} catch(_) {{}}
+                // Vue 3 inspection
+                try {{
+                    if (!component && el.__vueParentComponent) {{
+                        const v = el.__vueParentComponent;
+                        const t = v.type || {{}};
+                        component = t.name || t.__name || null;
+                        if (!sourceFile && t.__file) sourceFile = String(t.__file);
+                    }}
+                }} catch(_) {{}}
+                // Vite / Inspector attributes
+                try {{
+                    let cur = el;
+                    let depth = 0;
+                    while (cur && depth < 6 && !sourceFile) {{
+                        depth++;
+                        const attr = cur.getAttribute && (cur.getAttribute('data-v-inspector') || cur.getAttribute('data-source-loc') || cur.getAttribute('data-inspector-line'));
+                        if (attr) {{
+                            const m = attr.match(/^(.+?):(\d+)(?::(\d+))?$/);
+                            if (m) {{
+                                sourceFile = m[1];
+                                sourceLine = Number(m[2]) || null;
+                                sourceColumn = m[3] ? Number(m[3]) : null;
+                            }} else {{
+                                sourceFile = attr;
+                            }}
+                            break;
+                        }}
+                        cur = cur.parentElement;
+                    }}
+                }} catch(_) {{}}
+                const styleKeys = ['display','position','width','height','margin','padding','fontSize','fontWeight','lineHeight','color','backgroundColor','border','borderRadius','gap','flexDirection','alignItems','justifyContent','zIndex'];
+                const computedStyles = {{}};
+                for (const k of styleKeys) {{
+                    const v = cs[k];
+                    if (v && v !== 'none' && v !== 'normal' && v !== '0px' && v !== 'auto' && v !== 'rgba(0, 0, 0, 0)') {{
+                        computedStyles[k] = v;
+                    }}
+                }}
+                let html = '';
+                try {{ html = String(el.outerHTML || ''); }} catch(_) {{}}
+                if (html.length > 2048) html = html.slice(0, 2048) + '...';
+                let text = '';
+                try {{ text = String(el.innerText || el.textContent || '').trim().slice(0, 300); }} catch(_) {{}}
+                return {{
+                    tag: el.tagName ? el.tagName.toLowerCase() : '',
+                    id: el.id || null,
+                    classes: typeof el.className === 'string' ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 12) : [],
+                    selector: cssSelector(el),
+                    component,
+                    sourceFile,
+                    sourceLine,
+                    sourceColumn,
+                    outerHtml: html,
+                    text,
+                    url: location.href,
+                    computedStyles,
+                    rect: {{
+                        x: Math.round(r.left * 100) / 100,
+                        y: Math.round(r.top * 100) / 100,
+                        width: Math.round(r.width * 100) / 100,
+                        height: Math.round(r.height * 100) / 100,
+                        pageX: Math.round((r.left + window.scrollX) * 100) / 100,
+                        pageY: Math.round((r.top + window.scrollY) * 100) / 100,
+                        viewportWidth: window.innerWidth,
+                        viewportHeight: window.innerHeight
+                    }}
+                }};
+            }})({x}, {y})"#
+        );
+        let res = self.cdp().call(Some(&tab.session), "Runtime.evaluate", json!({
+            "expression": probe,
+            "returnByValue": true
+        })).await?;
+        let mut val = res["result"]["value"].clone();
+        if val.is_null() {
+            bail!("No element found at ({x}, {y})");
+        }
+        // Capture a clipped screenshot around the picked element with 12px padding.
+        if let Some(rect) = val.get("rect") {
+            let rx = rect["pageX"].as_f64().unwrap_or(0.0);
+            let ry = rect["pageY"].as_f64().unwrap_or(0.0);
+            let rw = rect["width"].as_f64().unwrap_or(0.0);
+            let rh = rect["height"].as_f64().unwrap_or(0.0);
+            if rw >= 1.0 && rh >= 1.0 {
+                let pad = 12.0;
+                let clip_x = (rx - pad).max(0.0);
+                let clip_y = (ry - pad).max(0.0);
+                let clip_w = (rw + pad * 2.0).clamp(16.0, 1280.0);
+                let clip_h = (rh + pad * 2.0).clamp(16.0, 960.0);
+                if let Ok(shot) = self.cdp().call(Some(&tab.session), "Page.captureScreenshot", json!({
+                    "format": "png",
+                    "clip": {
+                        "x": clip_x,
+                        "y": clip_y,
+                        "width": clip_w,
+                        "height": clip_h,
+                        "scale": 1.0
+                    }
+                })).await {
+                    if let Some(b64) = shot["data"].as_str().filter(|s| !s.is_empty()) {
+                        val["screenshot"] = json!(format!("data:image/png;base64,{b64}"));
+                    }
+                }
+            }
+        }
+        Ok(val)
+    }
 }
 
 /// Line diff of two snapshots: `+` added, `-` removed, unchanged lines left out. LCS on lines; very large pairs

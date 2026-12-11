@@ -1358,6 +1358,7 @@ mod tests {
             restart_interrupted: false,
             background_tasks: vec![],
             parent_id: None,
+            workspace_dir: None,
             side_chat: false,
             synced_users: None,
             auto_resume: None,

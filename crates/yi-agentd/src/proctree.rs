@@ -16,6 +16,17 @@ pub fn prepare(cmd: &mut Command) {
     let _ = cmd;
 }
 
+/// Call before spawning a blocking `std::process::Command`
+pub fn prepare_std(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = cmd;
+}
+
 /// Owns the process tree of one child. Dropping it kills whatever is still running in the tree
 pub struct Tree {
     #[cfg(windows)]
@@ -34,6 +45,18 @@ impl Tree {
         #[cfg(unix)]
         {
             Tree { pgid: child.id().map(|p| p as i32) }
+        }
+    }
+
+    /// Call right after spawning a blocking `std::process::Child`
+    pub fn attach_std(child: &std::process::Child) -> Tree {
+        #[cfg(windows)]
+        {
+            Tree { job: win::job_for_std(child) }
+        }
+        #[cfg(unix)]
+        {
+            Tree { pgid: Some(child.id() as i32) }
         }
     }
 
@@ -147,6 +170,15 @@ mod win {
     /// Create a kill-on-close job holding the child; 0 if that fails (we then fall back to killing the child only)
     pub fn job_for(child: &tokio::process::Child) -> isize {
         let Some(proc) = child.raw_handle() else { return 0 };
+        job_for_handle(proc)
+    }
+
+    pub fn job_for_std(child: &std::process::Child) -> isize {
+        use std::os::windows::io::AsRawHandle;
+        job_for_handle(child.as_raw_handle())
+    }
+
+    fn job_for_handle(proc: *mut std::ffi::c_void) -> isize {
         unsafe {
             let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             if job.is_null() {

@@ -1793,6 +1793,26 @@ impl Browsers {
         Ok(())
     }
 
+    /// Toggle Design Mode element inspection overlay in a session's browser.
+    pub async fn inspect_toggle(&self, sid: &str, enabled: bool) -> Result<Value> {
+        let slot = self.slot(sid)?;
+        let b = slot.live().ok_or_else(|| {
+            AppError::i18n("browser.notRunning", "Browser is not running")
+        })?;
+        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        b.inspect_toggle(enabled).await
+    }
+
+    /// Pick and inspect the DOM element at viewport coordinates `(x, y)` in a session's browser.
+    pub async fn inspect_pick(&self, sid: &str, x: f64, y: f64) -> Result<Value> {
+        let slot = self.slot(sid)?;
+        let b = slot.live().ok_or_else(|| {
+            AppError::i18n("browser.notRunning", "Browser is not running")
+        })?;
+        *slot.last_used.lock().unwrap() = Some(Instant::now());
+        b.inspect_pick(x, y).await
+    }
+
     /// Settings changed: browsers launched with another executable or allowlist close, the next call starts new ones
     pub fn settings_changed(&self, old: &DaemonSettings, new: &DaemonSettings) {
         if launch_policy(&old.browser) == launch_policy(&new.browser) {

@@ -235,7 +235,7 @@ pub fn validate_confirm(hub: &Hub, caller: &SessionInfo, act: &ActionDef, args: 
             if target.bot.is_some() {
                 return Err(tool_error("Cannot inject messages into a Bot session via session.send"));
             }
-            if target.parent_id.is_some() || target.review.is_some() {
+            if target.parent_id.is_some() || target.review.is_some() || target.workspace_dir.is_some() {
                 return Err(tool_error(
                     "session.send only targets top-level sessions; use session.send_side_chat for side chats, or review.follow_up / review.rerun for code reviews",
                 ));
@@ -424,7 +424,7 @@ pub(crate) async fn execute_confirm_with_detail(
                     ErrorDetail::new("console.sendToBotForbidden"),
                 );
             }
-            if target.parent_id.is_some() || target.review.is_some() {
+            if target.parent_id.is_some() || target.review.is_some() || target.workspace_dir.is_some() {
                 return ConfirmExecResult::err(
                     "session.send only targets top-level sessions; use session.send_side_chat for side chats, or review.follow_up / review.rerun for code reviews",
                     error_codes::INVALID_PARAMS,
@@ -792,7 +792,7 @@ fn call_session_list(hub: &Hub, caller: &SessionInfo, args: &Value) -> Value {
     let mut sessions: Vec<SessionInfo> = hub
         .list()
         .into_iter()
-        .filter(|s| s.parent_id.is_none() && s.bot.is_none())
+        .filter(|s| s.parent_id.is_none() && s.workspace_dir.is_none() && s.bot.is_none())
         .filter(|s| {
             cwd_filter.is_none_or(|c| {
                 s.cwd == c || s.worktree.as_ref().is_some_and(|w| w.repo_root == c)

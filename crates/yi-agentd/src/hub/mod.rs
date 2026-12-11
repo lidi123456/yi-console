@@ -4,6 +4,7 @@ mod deliver;
 mod emit;
 mod failover;
 mod models;
+mod rewind;
 mod terminal;
 mod worktree;
 #[cfg(test)]
@@ -360,6 +361,8 @@ struct TurnRt {
     next_checkpoint_turn: u32,
     /// Monotonic unique suffix for hidden git checkpoint refs
     next_checkpoint_ref: u64,
+    /// Scoped path lists for recent rewind undo snapshots (`undo_ref -> only_paths`) so undo never overwrites sibling sessions
+    undo_paths: HashMap<String, Option<Vec<String>>>,
 }
 
 impl TurnRt {
@@ -384,6 +387,7 @@ impl TurnRt {
             qoder_plan: None,
             next_checkpoint_turn: max_checkpoint_turn,
             next_checkpoint_ref: 0,
+            undo_paths: HashMap::new(),
         }
     }
 
@@ -408,6 +412,7 @@ impl TurnRt {
             qoder_plan,
             next_checkpoint_turn,
             next_checkpoint_ref: _,
+            undo_paths,
         } = self;
         *resume_token += 1;
         *limited = false;
@@ -429,6 +434,7 @@ impl TurnRt {
                 *side_context_pending = false;
                 *pending_handoff = None;
                 *next_checkpoint_turn = 0;
+                undo_paths.clear();
             }
             ResetKind::ModeSwitch => {}
         }
@@ -776,6 +782,9 @@ pub struct CreateParams {
     /// Bottom terminal panel: the chat session it belongs to
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// Shared workspace/worktree directory for persistent bottom-panel terminals (`tmux`-backed, survives chat deletions)
+    #[serde(default)]
+    pub workspace_dir: Option<String>,
     /// Start as a hidden side chat attached to `parent_id`, inheriting a compact digest of the parent's recent context
     #[serde(default)]
     pub side_chat: bool,
@@ -1700,6 +1709,7 @@ impl Hub {
             restart_interrupted: false,
             background_tasks: vec![],
             parent_id: p.parent_id.clone(),
+            workspace_dir: p.workspace_dir.clone().filter(|s| !s.trim().is_empty()),
             side_chat,
             synced_users: None,
             auto_resume: None,
@@ -2025,7 +2035,6 @@ impl Hub {
             && info.tool.has_process()
             && info.tool != ToolKind::Shell
             && resume.is_none()
-            && info.account_id.is_some()
         {
             if let Ok(rt) = self.get(&info.id) {
                 let need_handoff = rt.turn.lock().unwrap().pending_handoff.is_none();
@@ -3416,9 +3425,18 @@ impl Hub {
                 .zip(root_canon.as_ref())
                 .is_some_and(|(d, r)| d.starts_with(r) && d != r);
             let others: Vec<Arc<SessionRt>> = self.sessions.lock().unwrap().values().cloned().collect();
+            // Hidden workspace-shared bottom terminals must NOT block managed worktree cleanup or stay leaked
+            // once the last real top-level session in that worktree is deleted.
             let other_cwds: Vec<String> = others
                 .into_iter()
-                .map(|other| other.info.lock().unwrap().cwd.clone())
+                .filter_map(|other| {
+                    let oi = other.info.lock().unwrap();
+                    if oi.workspace_dir.is_some() || oi.parent_id.is_some() {
+                        None
+                    } else {
+                        Some(oi.cwd.clone())
+                    }
+                })
                 .collect();
             let still_in_use = wt_canon.as_ref().is_some_and(|d| {
                 other_cwds.iter().any(|oc| {
@@ -3427,12 +3445,17 @@ impl Hub {
                     oc_canon == *d || oc_canon.starts_with(d)
                 })
             });
-            if under_root && !still_in_use && crate::gitops::worktree_is_clean_and_merged(&session_cwd, &wt) {
+            if under_root && !still_in_use {
                 let wt_remove_path = wt_dir.to_string_lossy().into_owned();
-                if crate::gitops::worktree_remove(&wt_root, &wt_remove_path, true, true).is_err() {
-                    std::thread::spawn(move || {
-                        let _ = crate::gitops::worktree_remove_best_effort(&wt_root, &wt_remove_path, true, true);
-                    });
+                // Always clean up hidden shared terminals for this managed worktree once no chat/files session remains
+                self.delete_workspace_terminals(&wt_remove_path);
+                if crate::gitops::worktree_is_clean_and_merged(&session_cwd, &wt) {
+                    crate::worktree_config::run_trusted_archive_hook_if_any(&wt.repo_root, &wt_remove_path, None);
+                    if crate::gitops::worktree_remove(&wt_root, &wt_remove_path, true, true).is_err() {
+                        std::thread::spawn(move || {
+                            let _ = crate::gitops::worktree_remove_best_effort(&wt_root, &wt_remove_path, true, true);
+                        });
+                    }
                 }
             }
         }
@@ -3769,6 +3792,7 @@ impl Hub {
             restart_interrupted: false,
             background_tasks: vec![],
             parent_id: None,
+            workspace_dir: None,
             side_chat: false,
             synced_users: None,
             auto_resume: None,

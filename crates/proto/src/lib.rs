@@ -312,6 +312,18 @@ impl ToolKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SendDelivery {
+    /// Legacy behavior: steer mid-turn when supported and the queue is empty, otherwise queue.
+    #[default]
+    Auto,
+    /// Always queue behind the active turn when busy without interrupting or steering it.
+    Queue,
+    /// Explicitly steer mid-turn when the tool supports it (falls back to queuing if ineligible).
+    Steer,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionMode {
@@ -424,6 +436,10 @@ pub struct SessionInfo {
     /// Terminal opened in the session page's bottom panel: id of the chat session it belongs to. Not listed separately in the sidebar; deleted along with the chat
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// Shared workspace/worktree directory for persistent bottom-panel terminals. Hidden from the main sidebar like `parent_id`,
+    /// but kept alive across session switches, hand-offs, and single-session deletions (cleaned up only on explicit close or worktree removal).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dir: Option<String>,
     /// True when this child session (`parent_id` set) is a hidden side chat started beside the parent thread
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub side_chat: bool,
@@ -1313,6 +1329,16 @@ pub enum EventBody {
     },
     /// /clear: all events before this one were deleted; on receipt the client drops events it holds with a smaller seq
     Cleared {},
+    /// Rewind to an earlier user turn: events with `seq >= to_seq` before this event were truncated;
+    /// on receipt the client drops events in `[to_seq, ev.seq)` while keeping monotonic `seq`.
+    Rewound {
+        to_seq: i64,
+        turn: u32,
+        #[serde(default)]
+        files_restored: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        undo_ref: Option<String>,
+    },
     /// Account switched within the same session (manual switch, host-active change, or automatic rate-limit failover)
     AccountSwitched {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2276,8 +2302,44 @@ pub mod methods {
     pub const SESSION_RESUME: &str = "session.resume";
     /// {sessionId}: clear the conversation (/clear): delete the chat history and reset usage; the next message starts a new tool session; the Yi Console session stays
     pub const SESSION_CLEAR: &str = "session.clear";
+    /// Rewind a session back to before `targetUserSeq` (optionally restoring workspace files from its pre-turn checkpoint):
+    /// {sessionId, targetUserSeq, restoreFiles?} -> {session, restoredPrompt: {text, images}, undoRef?}
+    pub const SESSION_REWIND: &str = "session.rewind";
+    /// Undo a recent workspace file restore performed by `session.rewind`: {sessionId, undoRef} -> {ok}
+    pub const SESSION_REWIND_UNDO: &str = "session.rewindUndo";
+    /// Fork a session into a new top-level session through an optional `throughSeq` (optionally in a fresh worktree):
+    /// {sessionId, throughSeq?, worktree?, worktreeBase?, title?} -> SessionInfo
+    pub const SESSION_FORK: &str = "session.fork";
     /// {cwd, baseRef, endRef, diff?, paths?} -> {repo, baseRef, endRef, total?, files}: diff between two hidden checkpoint refs
     pub const GIT_REF_DIFF: &str = "git.refDiff";
+    /// Inspect repo worktree config (`.yi/worktree.yaml` / `orca.yaml` + `.worktreeinclude`) and script trust state
+    pub const GIT_WORKTREE_CONFIG: &str = "git.worktreeConfig";
+    /// Trust (by SHA-256) and execute a worktree `setup` or `archive` hook script
+    pub const GIT_WORKTREE_RUN_HOOK: &str = "git.worktreeRunHook";
+    /// Inspect disk usage and cleanup eligibility of managed worktrees under `worktree_root`
+    pub const GIT_WORKTREE_DISK_USAGE: &str = "git.worktreeDiskUsage";
+    /// Inspect active merge/rebase/cherry-pick conflict state in a repository
+    pub const GIT_CONFLICT_STATUS: &str = "git.conflictStatus";
+    /// Abort an in-progress merge, rebase, or cherry-pick
+    pub const GIT_CONFLICT_ABORT: &str = "git.conflictAbort";
+    /// Inspect GitHub / GitLab forge CLI availability and open PR/MR summary for current branch
+    pub const GIT_FORGE_STATUS: &str = "git.forgeStatus";
+    /// Create a PR/MR via host `gh` / `glab` CLI
+    pub const GIT_PR_CREATE: &str = "git.prCreate";
+    /// List CI checks/pipelines for the branch's PR/MR
+    pub const GIT_PR_CHECKS: &str = "git.prChecks";
+    /// Fetch failed CI check/job log snippet
+    pub const GIT_PR_CHECK_LOG: &str = "git.prCheckLog";
+    /// List review comments / discussions on the branch's PR/MR
+    pub const GIT_PR_COMMENTS: &str = "git.prComments";
+    /// Read repository PR template (`.github/pull_request_template.md`, etc.) if present
+    pub const GIT_PR_TEMPLATE: &str = "git.prTemplate";
+    /// Generate a Conventional Commit message suggestion from staged/selected changes
+    pub const GIT_GENERATE_COMMIT_MSG: &str = "git.generateCommitMsg";
+    /// Toggle Design Mode element inspection on a CDP browser view: {sessionId, enabled} -> {enabled}
+    pub const BROWSER_INSPECT_TOGGLE: &str = "browser.inspect.toggle";
+    /// Pick DOM element metadata, computed styles, framework source location, and cropped screenshot at viewport (x, y)
+    pub const BROWSER_INSPECT_PICK: &str = "browser.inspect.pick";
     /// The desktop client syncs forwardable SSH hosts to the local yi-agentd (local connections only)
     pub const PROXY_SET_HOSTS: &str = "proxy.setHosts";
     /// Paired devices query the hosts reachable through this machine
@@ -2605,6 +2667,8 @@ pub mod methods {
     pub const EV_REVIEW_UPDATED: &str = "review.updated";
     /// {sessionId, confirmId, status}: a pending `yi_console` confirmation changed state
     pub const EV_CONSOLE_CONFIRM_UPDATED: &str = "console.confirmUpdated";
+    /// Design Mode picked element payload from a CDP browser view
+    pub const EV_BROWSER_INSPECT_PICKED: &str = "browser.inspect.picked";
 
     /// Returns true if `method` belongs to the daemon-hosted Bot / Connector / Interaction control plane.
     pub fn is_bot_rpc(method: &str) -> bool {
@@ -2767,5 +2831,29 @@ mod tests {
         assert!(bm_raw.contains(r#""parentId":"bm-folder""#));
         let bm_back: BrowserBookmark = serde_json::from_str(&bm_raw).unwrap();
         assert_eq!(bm_back, bm);
+    }
+
+    #[test]
+    fn delivery_and_rewound_roundtrip() {
+        assert_eq!(SendDelivery::default(), SendDelivery::Auto);
+        assert_eq!(serde_json::to_string(&SendDelivery::Queue).unwrap(), r#""queue""#);
+        assert_eq!(serde_json::to_string(&SendDelivery::Steer).unwrap(), r#""steer""#);
+        let ev = Event {
+            seq: 12,
+            ts: 99,
+            body: EventBody::Rewound {
+                to_seq: 5,
+                turn: 2,
+                files_restored: true,
+                undo_ref: Some("refs/yi/checkpoints/s1/undo-123".into()),
+            },
+        };
+        let raw = serde_json::to_string(&ev).unwrap();
+        assert!(raw.contains(r#""kind":"rewound""#));
+        assert!(raw.contains(r#""toSeq":5"#));
+        assert!(raw.contains(r#""filesRestored":true"#));
+        assert!(raw.contains(r#""undoRef":"refs/yi/checkpoints/s1/undo-123""#));
+        let back: Event = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.body, ev.body);
     }
 }
